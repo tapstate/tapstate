@@ -31,6 +31,21 @@ public interface PipelineIntentStore {
         return loadForActuation(pipelineId).map(intent -> new ActuationReading(intent, java.util.OptionalLong.empty()));
     }
 
+    /** Returns the retained permission even after CACHE has committed the matching Stop. */
+    default Optional<StopReservation.StopPermit> stopCompletionPermit(PipelineIntentSnapshot original) {
+        throw new UnsupportedOperationException("Stop completion permits require CONFIG");
+    }
+
+    /** Acquires this exact permission against the current CONFIG intent. */
+    default boolean acquireStopCompletion(PipelineIntentSnapshot original, StopReservation.StopPermit permit) {
+        throw new UnsupportedOperationException("Stop completion permits require CONFIG");
+    }
+
+    /** Releases this exact permission after CACHE has completed or fenced its write. */
+    default void releaseStopCompletion(PipelineIntentSnapshot original, StopReservation.StopPermit permit) {
+        throw new UnsupportedOperationException("Stop completion permits require CONFIG");
+    }
+
     /** Expected zero means never written; a refusal leaves the latest value and all versions unchanged. */
     boolean compareAndSet(PipelineIntentScope scope, long expectedIntentRevision, DesiredState desired);
 

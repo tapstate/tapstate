@@ -1864,6 +1864,113 @@ class ApplyServiceTest {
             tables: [ ORDERS, ORDER_ITEMS, CUSTOMERS ]
             """;
 
+    @Test
+    void changedSharedDefinitionsReverifyMatchFieldConsumers() {
+        var verified = new ArrayList<String>();
+        var capturedViewStores = new ArrayList<Boolean>();
+        var derivation = new SchemaDerivation() {
+            @Override
+            public void derive(String pipelineId) {}
+
+            @Override
+            public boolean sameTargetDatabase(SourceResource original, SourceResource replacement) {
+                return original.config().get("uri").equals(replacement.config().get("uri"));
+            }
+
+            @Override
+            public void validateMatchFields(PipelineResource pipeline, PublishedInputs inputs) {
+                verified.add(pipeline.id());
+                capturedViewStores.add(inputs.definitions().containsKey("atlas-store"));
+            }
+        };
+        var checked = new ApplyService(TapstateCatalog::load, store, new AuditGate(auditStore, FIXED_CLOCK),
+                new EmptySchemaStore(), PlanAdvisories.none(), derivation);
+        String src = """
+                version: tapstate/v1
+                kind: source
+                id: src_mysql
+                connector: mysql
+                config: { host: 10.0.0.1 }
+                mode: cdc
+                tables: [orders]
+                """;
+        String mongo = """
+                version: tapstate/v1
+                kind: source
+                id: tgt_mongo
+                connector: mongodb
+                config: { uri: 'mongodb://a/orders' }
+                """;
+        String atlasStore = """
+                version: tapstate/v1
+                kind: source
+                id: atlas-store
+                connector: mongodb
+                config: { uri: 'mongodb://a/orders' }
+                """;
+        String map = """
+                version: tapstate/v1
+                kind: transform
+                id: shared_map
+                type: map
+                fields: { num: "$id" }
+                """;
+        String serve = """
+                version: tapstate/v1
+                kind: serve
+                id: shared_serve
+                sync: [{ id: out, source: tgt_mongo, match_fields: [num] }]
+                """;
+        String view = """
+                version: tapstate/v1
+                kind: view
+                id: shared_view
+                primary_key: id
+                storage: { warm: { collection: view_orders } }
+                """;
+        String consumer = """
+                version: tapstate/v1
+                kind: pipeline
+                id: keyed_consumer
+                source: src_mysql
+                transforms: [{ id: mapped, use: shared_map, from: src_mysql.orders }]
+                view: { use: shared_view, from: mapped }
+                serve: { use: shared_serve, from: mapped }
+                """;
+        checked.apply("alice", List.of(draft(src), draft(mongo), draft(atlasStore), draft(map), draft(serve), draft(view), draft(consumer)));
+        verified.clear();
+        capturedViewStores.clear();
+
+        // Editing ViewResource storage or primary_key reverifies the ViewBlock.Use consumer and includes the view store.
+        checked.plan(List.of(draft(view.replace("view_orders", "orders"))));
+        assertThat(verified).containsExactly("keyed_consumer");
+        assertThat(capturedViewStores).containsExactly(true);
+
+        verified.clear();
+        checked.plan(List.of(draft(view.replace("primary_key: id", "primary_key: num"))));
+        assertThat(verified).containsExactly("keyed_consumer");
+
+        // Unchanged ViewResource / ServeResource / TransformResource metadata edits skip consumer re-verification.
+        verified.clear();
+        checked.plan(List.of(
+                draft(view.replace("id: shared_view", "id: shared_view\nmetadata: { description: d }")),
+                draft(serve.replace("id: shared_serve", "id: shared_serve\nmetadata: { description: d }")),
+                draft(map.replace("id: shared_map", "id: shared_map\nmetadata: { description: d }"))));
+        assertThat(verified).isEmpty();
+
+        // Changed ServeResource, TransformResource, and moved target SourceResource each reverify the consumer.
+        checked.plan(List.of(draft(serve.replace("[num]", "[id]"))));
+        assertThat(verified).containsExactly("keyed_consumer");
+
+        verified.clear();
+        checked.plan(List.of(draft(map.replace("$id", "$other"))));
+        assertThat(verified).containsExactly("keyed_consumer");
+
+        verified.clear();
+        checked.plan(List.of(draft(mongo.replace("a/orders", "b/archive"))));
+        assertThat(verified).containsExactly("keyed_consumer");
+    }
+
     // The same oracle source with no pipeline referencing it — a standalone resource for batch tests.
     private static final String SRC_ORA_STANDALONE = SRC_ORA;
 

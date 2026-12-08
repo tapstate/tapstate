@@ -101,6 +101,12 @@ final class ConvergenceDriver implements AutoCloseable {
         failureRedactor = Objects.requireNonNull(redactor);
         return this;
     }
+    private boolean durableStopCompletion;
+
+    ConvergenceDriver withDurableStopCompletion(boolean enabled) {
+        durableStopCompletion = enabled;
+        return this;
+    }
     private final Map<String, PipelineIntentScope> unavailableObservations = new ConcurrentHashMap<>();
 
     /** The fixed store root and per-pass bindings; no current-scope or current-claim lookup is supplied. */
@@ -492,185 +498,291 @@ final class ConvergenceDriver implements AutoCloseable {
         reconcileCurrentPipeline(candidate, stopOperation, false);
     }
 
+    private static final class ReconcileAttempt {
+        final PipelineIntentStore.ScanCandidate candidate;
+        final String pipelineId;
+        final boolean stopOperation;
+        final boolean initialStart;
+        final boolean refreshTerminal;
+        PipelineIntentStore.ActuationReading observationOrigin;
+        PipelineConvergencePass pass;
+        PipelineActuationOwnership.Pass localPass;
+        boolean periodic;
+        boolean initialStartAwaitingProof;
+
+        ReconcileAttempt(PipelineIntentStore.ScanCandidate candidate, boolean stopOperation,
+                boolean initialStart, boolean refreshTerminal) {
+            this.candidate = candidate;
+            this.pipelineId = candidate.pipelineId();
+            this.stopOperation = stopOperation;
+            this.initialStart = initialStart;
+            this.refreshTerminal = refreshTerminal;
+        }
+    }
+
     private void reconcileCurrentPipeline(PipelineIntentStore.ScanCandidate candidate, boolean stopOperation, boolean initialStart) {
         String pipelineId = candidate.pipelineId();
-        if (!reconcileEligible.getAsBoolean()
-                || !stopOperation && pipelineConvergences != null && pipelineConvergences.stopping(pipelineId)) return;
+        if (!isReconcileEligible(pipelineId, stopOperation)) return;
         var previousTerminal = terminalPasses.remove(pipelineId);
         boolean refreshTerminal = previousTerminal != null && previousTerminal.stopped() != null;
-        if (scoped != null && scoped.stoppedRecheck() != null && !actuation.finishStoppedRelease(pipelineId)) return;
-        if (initialStart && candidate.equals(waitingStarts.get(pipelineId)) && actuation.awaitingNextAcquisition(candidate.scope())) return;
+        if (!finishStoppedReleaseIfNeeded(pipelineId)) return;
+        if (awaitingInitialAcquisition(candidate, initialStart)) return;
         waitingStarts.remove(pipelineId);
         // Attribute every line logged while reconciling this pipeline to it, so the logs read face can
         // tail per pipeline. Cleared per pipeline so the slot never leaks onto the next one or an idle tick.
         MDC.put(PipelineLogAppender.PIPELINE_ID_MDC_KEY, pipelineId);
-        PipelineConvergencePass pass = null;
-        PipelineActuationOwnership.Pass localPass = null;
-        boolean periodic = false;
-        boolean initialStartAwaitingProof = false;
+        var attempt = new ReconcileAttempt(candidate, stopOperation, initialStart, refreshTerminal);
         try {
-            PipelineIntentStore.ActuationReading observationOrigin = null;
-            PipelineActuationOwnership.Permit permit;
-            if (scoped == null) {
-                permit = actuation.permit(pipelineId);
-            } else {
-                Optional<PipelineIntentSnapshot> snapshot;
-                if (scoped.observations() == null) {
-                    snapshot = scoped.intents().loadForActuation(pipelineId);
-                } else {
-                    var reading = scoped.intents().readForActuation(pipelineId);
-                    observationOrigin = reading.orElse(null);
-                    snapshot = reading.map(PipelineIntentStore.ActuationReading::intent);
-                }
-                if (snapshot.isEmpty() && (stopOperation || pipelineConvergences == null)
-                        && reconcileFirstClear(pipelineId)) return;
-                if (stopOperation && snapshot.filter(intent -> intent.desired() != null
-                        && intent.desired().targetState() == PipelineState.STOPPED).isEmpty()) return;
-                if (snapshot.isEmpty()) {
-                    var pendingStart = scoped.prepareStart() == null
-                            ? Optional.<PipelineIntentStore.PendingStart>empty()
-                            : runProgress.tracksTaskAttempts() ? scoped.intents().pendingStartForActuation(pipelineId)
-                                    : scoped.intents().pendingStart(pipelineId);
-                    if (pendingStart.isPresent()) {
-                        var pending = pendingStart.orElseThrow();
-                        if (pending.rejection() != null) {
-                            runProgress.rejectedStart(pending.intent(), pending.rejection().code().code(), pending.rejection().at());
-                            return;
-                        }
-                        runProgress.requested(pending.intent());
-                        MDC.put(io.tapstate.core.logging.PipelineAttribution.STATE_GENERATION_MDC_KEY,
-                                Long.toString(pending.intent().scope().stateGeneration()));
-                        PipelineDiagnostics.intent(pending.intent());
-                        try (var timing = PipelineDiagnostics.phase(Phase.PIPELINE_PREPARATION)) {
-                            if (!prepareStart(pending)) return;
-                        }
-                        if (scoped.observations() == null) {
-                            snapshot = PipelineDiagnostics.measure(pipelineId, Phase.PIPELINE_INTENT,
-                                    () -> scoped.intents().loadForActuation(pipelineId).filter(pending.intent()::equals));
-                        } else {
-                            var reading = PipelineDiagnostics.measure(pipelineId, Phase.PIPELINE_INTENT,
-                                    () -> scoped.intents().readForActuation(pipelineId)
-                                            .filter(value -> pending.intent().equals(value.intent())));
-                            observationOrigin = reading.orElse(null);
-                            snapshot = reading.map(PipelineIntentStore.ActuationReading::intent);
-                        }
-                        if (snapshot.isEmpty()) return;
-                    } else {
-                        if (scoped.resumeRebuild() != null) scoped.resumeRebuild().accept(pipelineId);
-                        return;
-                    }
-                }
-                PipelineDiagnostics.intent(snapshot.orElseThrow());
-                if (snapshot.get().deleted()) return;
-                if (!pipelineId.equals(snapshot.get().scope().pipelineId())) {
-                    throw new TapstateException(
-                            IoError.PIPELINE_INTENT_FENCED, Map.of(), null);
-                }
-                if (!stopOperation && pipelineConvergences != null
-                        && snapshot.get().desired().targetState() == PipelineState.STOPPED) {
-                    pipelineConvergences.beginStop(pipelineId, () -> reconcilePipeline(candidate, true));
-                    return;
-                }
-                MDC.put(io.tapstate.core.logging.PipelineAttribution.STATE_GENERATION_MDC_KEY,
-                        Long.toString(snapshot.get().scope().stateGeneration()));
-                try (var timing = PipelineDiagnostics.phase(Phase.PIPELINE_CLAIM)) {
-                    var intent = snapshot.orElseThrow();
-                    boolean priority = initialStart && isNewStart(candidate) && initialClaimMatches(candidate, intent);
-                    permit = priority ? actuation.permit(intent.scope(), true) : actuation.permit(intent.scope());
-                    if (priority && !permit.granted() && actuation.awaitingNextAcquisition(intent.scope()))
-                        waitingStarts.put(pipelineId, candidate);
-                }
-                if (permit.granted()) {
-                    if (candidate.startRevision() != 0 && snapshot.get().intentRevision() == candidate.startRevision()
-                            && snapshot.get().desired().targetState() == PipelineState.RUNNING) {
-                        initialStartAwaitingProof = isNewStart(candidate);
-                        attemptedStarts.merge(pipelineId, candidate.startRevision(), Math::max);
-                    }
-                    localPass = Objects.requireNonNull(actuation.enterPass(snapshot.get().scope()), "local convergence pass");
-                    pass = new PipelineConvergencePass(snapshot.get(), permit.claim(),
-                            scoped.stores(), scoped.requireActive(), this::expectingPublication);
-                    runProgress.requested(pass.intent());
-                    runProgress.observeTransitions(pass.intent(), pass.metricState());
-                    actuation.renewalFailure(pass.scope(), permit.claim()).ifPresent(pass::renewalFailed);
-                }
-            }
-            if (!permit.granted()) {
-                // Another member drives this pipeline. Observe desired and actual; drive neither. Both
-                // halves matter: converging here would call the same lifecycle verb a second time --
-                // this member is carrying no job, which is exactly the condition the converge side
-                // starts one in -- and publishing here would overwrite the driver's observation with
-                // this member's own run statistics, which are absent because the run is not here.
-                return;
-            }
-            PipelineConvergencePass originalPass = pass;
-            if (scoped != null) expectingPublication(originalPass);
-            LifecycleActuator actuator = scoped == null ? null : scoped.actuators().apply(pass);
-            RebuildAdmission rebuilds = scoped == null ? null : scoped.rebuilds().apply(pass);
-            initialStartAwaitingProof = false;
-            ConvergeResult result;
-            try (var timing = PipelineDiagnostics.phase(Phase.PIPELINE_CONVERGE)) {
-                result = scoped == null ? converger.converge(pipelineId) : convergeScoped(originalPass, stopOperation, actuator, rebuilds);
-            }
-            if (result.status() == ConvergeStatus.RECOVERING) return;
-            if (periodicObservations != null && result.status() == ConvergeStatus.CONVERGED
-                    && result.checkpoint().filter(checkpoint ->
-                            StateJson.parse(checkpoint.stateJson()) == PipelineState.RUNNING).isPresent()) {
-                var observedPass = Objects.requireNonNull(pass);
-                var original = observedPass.claim();
-                var checkpoint = result.checkpoint().orElseThrow();
-                // The worker owns observations only, never the local lifecycle pass.
-                periodic = true;
-                var config = observationOrigin;
-                periodicObservations.offer(pipelineId,
-                        new ObservationVersion(observedPass.intent(), original, checkpoint),
-                        admitted -> publishPeriodicObservation(observedPass, original, checkpoint, config, admitted));
-                reconcileFailures.remove(pipelineId);
-                return;
-            }
-            discardPeriodic(pipelineId);
-            ObservationFailure failure;
-            if (result.status() == ConvergeStatus.FAILED) {
-                // Only the winning transition logs and counts a new failure. Subsequent passes read
-                // the stored reason along with the observation and do not report another failure.
-                failure = failedObservation(pipelineId, result);
-            } else failure = null;
-            PipelineConvergencePass sampledPass = pass;
-            var config = observationOrigin;
-            writeObservationNow(pipelineId, () -> publishObservation(pipelineId, sampledPass, result, config, failure, actuator, rebuilds, refreshTerminal));
-            // A clean pass ends the failure streak; the next throw starts counting from one again.
-            reconcileFailures.remove(pipelineId);
+            executeReconcilePass(attempt);
         } catch (RuntimeException e) {
-            PipelineDiagnostics.failed(e);
-            if (initialStartAwaitingProof && e instanceof TapstateException failure && failure.code() == IoError.STORE_UNAVAILABLE)
-                attemptedStarts.remove(pipelineId, candidate.startRevision());
-            discardPeriodic(pipelineId);
-            PipelineConvergencePass failedPass = pass;
-            if (scoped != null) alert(() -> scoped.alerts().unavailable(failedPass));
-            // A pass that keeps throwing never reaches publish(), so the read face would stay empty and a
-            // permanently broken pipeline would look identical to a slow one. Count the consecutive
-            // failures and publish them as an error observation so the failure is observable, not just
-            // logged. Isolate this pipeline: one bad pipeline must not starve the rest of the pass.
-            PipelineIntentScope failedScope = pass == null ? null : pass.scope();
-            FailureStreak previous = reconcileFailures.get(pipelineId);
-            long failures = previous != null && Objects.equals(previous.scope(), failedScope) ? previous.count() + 1 : 1;
-            reconcileFailures.put(pipelineId, new FailureStreak(failedScope, failures));
-            LOG.warn("Reconcile pass for pipeline {} failed {} time(s) in a row; retrying on the next tick",
-                    pipelineId, failures, e);
-            try {
-                if (scoped == null) publisher.publishReconcileFailure(pipelineId, failures);
-                else if (pass != null) writeObservationNow(pipelineId, () -> publisher.publishReconcileFailureScoped(
-                        failedPass.scope(), failedPass.state(), failedPass.observationSample(), failures));
-            } catch (RuntimeException unpublishable) {
-                // The read face is unreachable too (e.g. the same store backs both), so nothing can be
-                // surfaced this tick; the warning above is the only record.
-                LOG.warn("Could not publish the reconcile failure for pipeline {}", pipelineId, unpublishable);
-            }
+            handleReconcileFailure(attempt, e);
         } finally {
-            if (!periodic) discardPeriodic(pipelineId);
-            if (localPass != null) localPass.close();
-            MDC.remove(io.tapstate.core.logging.PipelineAttribution.STATE_GENERATION_MDC_KEY);
-            MDC.remove(PipelineLogAppender.PIPELINE_ID_MDC_KEY);
+            finishReconcilePass(attempt);
         }
+    }
+
+    private boolean isReconcileEligible(String pipelineId, boolean stopOperation) {
+        return reconcileEligible.getAsBoolean()
+                && (stopOperation || pipelineConvergences == null || !pipelineConvergences.stopping(pipelineId));
+    }
+
+    private boolean finishStoppedReleaseIfNeeded(String pipelineId) {
+        return scoped == null || scoped.stoppedRecheck() == null || actuation.finishStoppedRelease(pipelineId);
+    }
+
+    private boolean awaitingInitialAcquisition(PipelineIntentStore.ScanCandidate candidate, boolean initialStart) {
+        return initialStart && candidate.equals(waitingStarts.get(candidate.pipelineId()))
+                && actuation.awaitingNextAcquisition(candidate.scope());
+    }
+
+    private void executeReconcilePass(ReconcileAttempt attempt) {
+        PipelineActuationOwnership.Permit permit = scoped == null
+                ? actuation.permit(attempt.pipelineId)
+                : resolveScopedPermit(attempt);
+        if (permit == null || !permit.granted()) {
+            // Another member drives this pipeline. Observe desired and actual; drive neither. Both
+            // halves matter: converging here would call the same lifecycle verb a second time --
+            // this member is carrying no job, which is exactly the condition the converge side
+            // starts one in -- and publishing here would overwrite the driver's observation with
+            // this member's own run statistics, which are absent because the run is not here.
+            return;
+        }
+        PipelineConvergencePass originalPass = attempt.pass;
+        if (scoped != null) expectingPublication(originalPass);
+        LifecycleActuator actuator = scoped == null ? null : scoped.actuators().apply(originalPass);
+        RebuildAdmission rebuilds = scoped == null ? null : scoped.rebuilds().apply(originalPass);
+        attempt.initialStartAwaitingProof = false;
+        ConvergeResult result;
+        try (var timing = PipelineDiagnostics.phase(Phase.PIPELINE_CONVERGE)) {
+            result = scoped == null
+                    ? converger.converge(attempt.pipelineId)
+                    : convergeScoped(originalPass, attempt.stopOperation, actuator, rebuilds);
+        }
+        if (result.status() == ConvergeStatus.RECOVERING) return;
+        publishPassOutcome(attempt, result, actuator, rebuilds);
+    }
+
+    private PipelineActuationOwnership.Permit resolveScopedPermit(ReconcileAttempt attempt) {
+        Optional<PipelineIntentSnapshot> snapshot = readScopedSnapshot(attempt);
+        if (snapshot.isEmpty()) {
+            snapshot = resolveEmptySnapshot(attempt);
+            if (snapshot.isEmpty()) return null;
+        }
+        var intent = snapshot.orElseThrow();
+        if (shouldSkipScopedIntent(attempt, intent)) return null;
+        return enterScopedPermit(attempt, intent);
+    }
+
+    private Optional<PipelineIntentSnapshot> readScopedSnapshot(ReconcileAttempt attempt) {
+        if (scoped.observations() == null) {
+            return scoped.intents().loadForActuation(attempt.pipelineId);
+        }
+        var reading = scoped.intents().readForActuation(attempt.pipelineId);
+        attempt.observationOrigin = reading.orElse(null);
+        return reading.map(PipelineIntentStore.ActuationReading::intent);
+    }
+
+    private Optional<PipelineIntentSnapshot> resolveEmptySnapshot(ReconcileAttempt attempt) {
+        if ((attempt.stopOperation || pipelineConvergences == null) && reconcileFirstClear(attempt.pipelineId)) {
+            return Optional.empty();
+        }
+        if (attempt.stopOperation) {
+            resumeRebuildIfConfigured(attempt.pipelineId);
+            return Optional.empty();
+        }
+        var pendingStart = loadPendingStart(attempt.pipelineId);
+        if (pendingStart.isEmpty()) {
+            resumeRebuildIfConfigured(attempt.pipelineId);
+            return Optional.empty();
+        }
+        return preparePendingStart(attempt, pendingStart.orElseThrow());
+    }
+
+    private void resumeRebuildIfConfigured(String pipelineId) {
+        if (scoped.resumeRebuild() != null) scoped.resumeRebuild().accept(pipelineId);
+    }
+
+    private Optional<PipelineIntentStore.PendingStart> loadPendingStart(String pipelineId) {
+        if (scoped.prepareStart() == null) return Optional.empty();
+        return runProgress.tracksTaskAttempts()
+                ? scoped.intents().pendingStartForActuation(pipelineId)
+                : scoped.intents().pendingStart(pipelineId);
+    }
+
+    private Optional<PipelineIntentSnapshot> preparePendingStart(ReconcileAttempt attempt,
+            PipelineIntentStore.PendingStart pending) {
+        if (pending.rejection() != null) {
+            runProgress.rejectedStart(pending.intent(), pending.rejection().code().code(), pending.rejection().at());
+            return Optional.empty();
+        }
+        runProgress.requested(pending.intent());
+        MDC.put(io.tapstate.core.logging.PipelineAttribution.STATE_GENERATION_MDC_KEY,
+                Long.toString(pending.intent().scope().stateGeneration()));
+        PipelineDiagnostics.intent(pending.intent());
+        try (var timing = PipelineDiagnostics.phase(Phase.PIPELINE_PREPARATION)) {
+            if (!prepareStart(pending)) return Optional.empty();
+        }
+        return reloadPreparedSnapshot(attempt, pending.intent());
+    }
+
+    private Optional<PipelineIntentSnapshot> reloadPreparedSnapshot(ReconcileAttempt attempt,
+            PipelineIntentSnapshot expected) {
+        if (scoped.observations() == null) {
+            return PipelineDiagnostics.measure(attempt.pipelineId, Phase.PIPELINE_INTENT,
+                    () -> scoped.intents().loadForActuation(attempt.pipelineId).filter(expected::equals));
+        }
+        var reading = PipelineDiagnostics.measure(attempt.pipelineId, Phase.PIPELINE_INTENT,
+                () -> scoped.intents().readForActuation(attempt.pipelineId)
+                        .filter(value -> expected.equals(value.intent())));
+        attempt.observationOrigin = reading.orElse(null);
+        return reading.map(PipelineIntentStore.ActuationReading::intent);
+    }
+
+    private boolean shouldSkipScopedIntent(ReconcileAttempt attempt, PipelineIntentSnapshot intent) {
+        if (attempt.stopOperation && (intent.desired() == null
+                || intent.desired().targetState() != PipelineState.STOPPED)) return true;
+        PipelineDiagnostics.intent(intent);
+        if (intent.deleted()) return true;
+        if (!attempt.pipelineId.equals(intent.scope().pipelineId())) {
+            throw new TapstateException(IoError.PIPELINE_INTENT_FENCED, Map.of(), null);
+        }
+        if (!attempt.stopOperation && pipelineConvergences != null
+                && intent.desired().targetState() == PipelineState.STOPPED) {
+            pipelineConvergences.beginStop(attempt.pipelineId, () -> reconcilePipeline(attempt.candidate, true));
+            return true;
+        }
+        return false;
+    }
+
+    private PipelineActuationOwnership.Permit enterScopedPermit(ReconcileAttempt attempt,
+            PipelineIntentSnapshot intent) {
+        MDC.put(io.tapstate.core.logging.PipelineAttribution.STATE_GENERATION_MDC_KEY,
+                Long.toString(intent.scope().stateGeneration()));
+        PipelineActuationOwnership.Permit permit;
+        try (var timing = PipelineDiagnostics.phase(Phase.PIPELINE_CLAIM)) {
+            boolean priority = attempt.initialStart && isNewStart(attempt.candidate)
+                    && initialClaimMatches(attempt.candidate, intent);
+            permit = priority ? actuation.permit(intent.scope(), true) : actuation.permit(intent.scope());
+            if (priority && !permit.granted() && actuation.awaitingNextAcquisition(intent.scope())) {
+                waitingStarts.put(attempt.pipelineId, attempt.candidate);
+            }
+        }
+        if (permit.granted()) {
+            recordGrantedScopedPass(attempt, intent, permit);
+        }
+        return permit;
+    }
+
+    private void recordGrantedScopedPass(ReconcileAttempt attempt, PipelineIntentSnapshot intent,
+            PipelineActuationOwnership.Permit permit) {
+        if (attempt.candidate.startRevision() != 0 && intent.intentRevision() == attempt.candidate.startRevision()
+                && intent.desired().targetState() == PipelineState.RUNNING) {
+            attempt.initialStartAwaitingProof = isNewStart(attempt.candidate);
+            attemptedStarts.merge(attempt.pipelineId, attempt.candidate.startRevision(), Math::max);
+        }
+        attempt.localPass = Objects.requireNonNull(actuation.enterPass(intent.scope()), "local convergence pass");
+        attempt.pass = new PipelineConvergencePass(intent, permit.claim(),
+                scoped.stores(), scoped.requireActive(), this::expectingPublication);
+        runProgress.requested(attempt.pass.intent());
+        runProgress.observeTransitions(attempt.pass.intent(), attempt.pass.metricState());
+        actuation.renewalFailure(attempt.pass.scope(), permit.claim()).ifPresent(attempt.pass::renewalFailed);
+    }
+
+    private void publishPassOutcome(ReconcileAttempt attempt, ConvergeResult result,
+            LifecycleActuator actuator, RebuildAdmission rebuilds) {
+        if (periodicObservations != null && result.status() == ConvergeStatus.CONVERGED
+                && result.checkpoint().filter(checkpoint ->
+                        StateJson.parse(checkpoint.stateJson()) == PipelineState.RUNNING).isPresent()) {
+            var observedPass = Objects.requireNonNull(attempt.pass);
+            var original = observedPass.claim();
+            var checkpoint = result.checkpoint().orElseThrow();
+            // The worker owns observations only, never the local lifecycle pass.
+            attempt.periodic = true;
+            var config = attempt.observationOrigin;
+            periodicObservations.offer(attempt.pipelineId,
+                    new ObservationVersion(observedPass.intent(), original, checkpoint),
+                    admitted -> publishPeriodicObservation(observedPass, original, checkpoint, config, admitted));
+            reconcileFailures.remove(attempt.pipelineId);
+            return;
+        }
+        discardPeriodic(attempt.pipelineId);
+        ObservationFailure failure;
+        if (result.status() == ConvergeStatus.FAILED) {
+            // Only the winning transition logs and counts a new failure.
+            failure = failedObservation(attempt.pipelineId, result);
+        } else if (result.status() == ConvergeStatus.STOP_PENDING && result.failure().isPresent()) {
+            failure = failureProjection(attempt.pipelineId,
+                    new FailureFact(result.failure().orElseThrow(), result.diagnostic(), result.publicFailure()));
+        } else {
+            failure = null;
+        }
+        PipelineConvergencePass sampledPass = attempt.pass;
+        var config = attempt.observationOrigin;
+        writeObservationNow(attempt.pipelineId, () -> publishObservation(attempt.pipelineId, sampledPass,
+                result, config, failure, actuator, rebuilds, attempt.refreshTerminal));
+        // A clean pass ends the failure streak; the next throw starts counting from one again.
+        reconcileFailures.remove(attempt.pipelineId);
+    }
+
+    private void handleReconcileFailure(ReconcileAttempt attempt, RuntimeException e) {
+        PipelineDiagnostics.failed(e);
+        if (attempt.initialStartAwaitingProof && e instanceof TapstateException failure
+                && failure.code() == IoError.STORE_UNAVAILABLE) {
+            attemptedStarts.remove(attempt.pipelineId, attempt.candidate.startRevision());
+        }
+        discardPeriodic(attempt.pipelineId);
+        PipelineConvergencePass failedPass = attempt.pass;
+        if (scoped != null) alert(() -> scoped.alerts().unavailable(failedPass));
+        // A pass that keeps throwing never reaches publish(), so the read face would stay empty and a
+        // permanently broken pipeline would look identical to a slow one. Count the consecutive
+        // failures and publish them as an error observation so the failure is observable, not just
+        // logged. Isolate this pipeline: one bad pipeline must not starve the rest of the pass.
+        PipelineIntentScope failedScope = failedPass == null ? null : failedPass.scope();
+        FailureStreak previous = reconcileFailures.get(attempt.pipelineId);
+        long failures = previous != null && Objects.equals(previous.scope(), failedScope) ? previous.count() + 1 : 1;
+        reconcileFailures.put(attempt.pipelineId, new FailureStreak(failedScope, failures));
+        LOG.warn("Reconcile pass for pipeline {} failed {} time(s) in a row; retrying on the next tick",
+                attempt.pipelineId, failures, e);
+        publishReconcileFailureSafely(attempt.pipelineId, failedPass, failures);
+    }
+
+    private void publishReconcileFailureSafely(String pipelineId, PipelineConvergencePass failedPass, long failures) {
+        try {
+            if (scoped == null) publisher.publishReconcileFailure(pipelineId, failures);
+            else if (failedPass != null) writeObservationNow(pipelineId, () -> publisher.publishReconcileFailureScoped(
+                    failedPass.scope(), failedPass.state(), failedPass.observationSample(), failures));
+        } catch (RuntimeException unpublishable) {
+            // The read face is unreachable too (e.g. the same store backs both), so nothing can be
+            // surfaced this tick; the warning above is the only record.
+            LOG.warn("Could not publish the reconcile failure for pipeline {}", pipelineId, unpublishable);
+        }
+    }
+
+    private void finishReconcilePass(ReconcileAttempt attempt) {
+        if (!attempt.periodic) discardPeriodic(attempt.pipelineId);
+        if (attempt.localPass != null) attempt.localPass.close();
+        MDC.remove(io.tapstate.core.logging.PipelineAttribution.STATE_GENERATION_MDC_KEY);
+        MDC.remove(PipelineLogAppender.PIPELINE_ID_MDC_KEY);
     }
 
     private ConvergeResult convergeScoped(PipelineConvergencePass pass, boolean stopOperation,
@@ -684,8 +796,13 @@ final class ConvergenceDriver implements AutoCloseable {
                     .ifPresent(observed -> runProgress.observation(pass.intent(), pass.claim(), observed)));
         };
         BooleanSupplier currentIntent = () -> currentIntent(pass);
+        Function<FailureFact, ObservationFailure> projectFailure = fact -> failureProjection(pipelineId, fact);
+        if (!durableStopCompletion) {
+            return converger.convergeScoped(pass.intent(), state, actuator, rebuilds, beforeCompletion, currentIntent,
+                    stopOperation, projectFailure);
+        }
         return converger.convergeScoped(pass.intent(), state, actuator, rebuilds, beforeCompletion, currentIntent,
-                stopOperation, fact -> failureProjection(pipelineId, fact));
+                stopOperation, projectFailure, scoped.intents().guardedBy(pass.guardOriginal(pass.claim())));
     }
 
     private void expectingPublication(PipelineConvergencePass pass) {
@@ -730,6 +847,11 @@ final class ConvergenceDriver implements AutoCloseable {
         var actual = result.checkpoint().map(checkpoint -> StateJson.parse(checkpoint.stateJson())).orElse(null);
         if (scoped == null) return publisher.publish(pipelineId, failure)
                 .map(value -> new ObservationPublisher.Publication(value, true));
+        if (result.status() == ConvergeStatus.STOP_PENDING && failure != null) {
+            if (scoped.observations() != null) scoped.observations().forget(pipelineId);
+            return publisher.publishStopRefusalScoped(pass.scope(), result.checkpoint().orElseThrow(),
+                    pass.state(), pass.observationSample(), failure);
+        }
         boolean terminal = actual == PipelineState.STOPPED || actual == PipelineState.FAILED;
         if (scoped.observations() != null) {
             if (!terminal) return scoped.observations().publish(publisher, pass, result, config, failure);

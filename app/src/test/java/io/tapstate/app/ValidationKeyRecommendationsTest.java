@@ -40,6 +40,31 @@ class ValidationKeyRecommendationsTest {
     }
 
     @Test
+    void usesOrderedMatchFieldsEvenWhenBothPhysicalPrimaryKeysAgree() {
+        var names = List.of("id", "order_no", "tenant");
+        var domains = Map.of("id", NUMBER, "order_no", TEXT, "tenant", NUMBER);
+        var source = table("source", names, List.of("id"),
+                List.of(new SourceIndex("unique_order", List.of("order_no", "tenant"), true)));
+        var write = new TargetTable("target", List.of(new TargetField("id", "bigint", true),
+                new TargetField("order_no", "text", false), new TargetField("tenant", "bigint", false)),
+                List.of(), null, List.of("tenant", "order_no"));
+        var target = table("target", names, List.of("id"), List.of());
+        var proposal = recommend(source, domains, target, domains, Optional.of(write)).proposal().orElseThrow();
+        assertThat(proposal.target().origin()).isEqualTo(ValidationKeyRecommendations.Origin.PIPELINE_WRITE);
+        assertThat(proposal.target().fields()).containsExactly("tenant", "order_no");
+        assertThat(proposal.source().origin()).isEqualTo(ValidationKeyRecommendations.Origin.UNIQUE_INDEX);
+        assertThat(proposal.mapping()).containsExactly(new ValidationKeyRecommendations.FieldPair("order_no", "order_no"),
+                new ValidationKeyRecommendations.FieldPair("tenant", "tenant"));
+
+        var missing = table("target", List.of("id", "tenant"), List.of("id"), List.of());
+        var drift = recommend(source, domains, missing, Map.of("id", NUMBER, "tenant", NUMBER),
+                Optional.of(write)).proposal().orElseThrow();
+        assertThat(drift.target().fields()).containsExactly("tenant", "order_no");
+        assertThat(drift.target().issues()).contains(ValidationKeyRecommendations.Issue.MISSING_FIELD);
+        assertThat(drift.mapping()).isEmpty();
+    }
+
+    @Test
     void differentNamesRequireManualCorrespondenceAndNeverPairByPosition() {
         var result = recommend(table("source", List.of("id"), List.of("id"), List.of()), Map.of("id", NUMBER),
                 table("target", List.of("orderNo"), List.of("orderNo"), List.of()), Map.of("orderNo", NUMBER),

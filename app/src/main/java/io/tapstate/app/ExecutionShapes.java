@@ -11,6 +11,7 @@ import io.tapstate.core.model.FieldRule;
 import io.tapstate.core.model.FromClause;
 import io.tapstate.core.model.FromRef;
 import io.tapstate.core.model.PipelineResource;
+import io.tapstate.core.model.ServeBlock;
 import io.tapstate.core.model.Step;
 import io.tapstate.core.model.TransformBody;
 import io.tapstate.runtime.engine.ExecutionShape;
@@ -114,6 +115,7 @@ final class ExecutionShapes {
                     batchOf(execution).effectiveMaxRecords(), 0);
             nodes.put(vertex, planned(pipelineId, ParallelismPlanner.plan(request, members, budget)));
         }
+        Set<String> ordered = orderedMatchSteps(pipeline, graph, sinks);
         Map<String, Map<String, List<String>>> inputKeys = new LinkedHashMap<>();
         for (Step step : pipeline.transforms() == null ? List.<Step>of() : pipeline.transforms()) {
             if (!(step instanceof Step.Inline inline)) {
@@ -164,8 +166,10 @@ final class ExecutionShapes {
 
             ExecutionSpec execution = step.execution();
             boolean keyed = !input.isEmpty() && input.values().stream().noneMatch(List::isEmpty);
+            var singleton = keyed ? null : ParallelismRequest.Singleton.KEY_NOT_DERIVABLE;
+            if (keyed && ordered.contains(step.id())) singleton = ParallelismRequest.Singleton.MATCH_KEY_ORDER;
             ParallelismRequest request = new ParallelismRequest(step.id(), ParallelismRequest.Kind.TRANSFORM,
-                    writtenIn(execution), keyed ? null : ParallelismRequest.Singleton.KEY_NOT_DERIVABLE, false,
+                    writtenIn(execution), singleton, false,
                     batchOf(execution).effectiveMaxRecords(), 0);
             NodeParallelism parallelism = planned(pipelineId, ParallelismPlanner.plan(request, members, budget));
             nodes.put(step.id(), parallelism);
@@ -185,9 +189,37 @@ final class ExecutionShapes {
             nodes.put(sink.vertex(), parallelism);
             if (parallelism.scope() == NodeParallelism.Scope.NATIVE) {
                 sinkTargets.put(sink.vertex(), sink.targets());
+            } else {
+                Map<String, SinkTarget> selected = new LinkedHashMap<>();
+                sink.targets().forEach((stream, target) -> {
+                    if (target != null && target.explicitMatchFields()) selected.put(stream, target);
+                });
+                if (!selected.isEmpty()) sinkTargets.put(sink.vertex(), selected);
             }
         }
         return new ExecutionShape(members, nodes, inputKeys, sinkTargets);
+    }
+
+    // Preserve capture order until the sink router can see both output keys. The writers
+    // themselves can still run in parallel, as can steps outside the selected input path.
+    private static Set<String> orderedMatchSteps(PipelineResource pipeline, Graph graph, List<Sink> sinks) {
+        if (pipeline.transforms() == null || !(pipeline.serve() instanceof ServeBlock.Inline serve)
+                || sinks.stream().flatMap(sink -> sink.targets().values().stream())
+                        .noneMatch(target -> target != null && target.explicitMatchFields())) return Set.of();
+        if (pipeline.transforms().stream().map(step -> writtenIn(step.execution()))
+                .noneMatch(width -> width != null && width > 1)) return Set.of();
+        Set<String> ordered = new HashSet<>();
+        addProducers(serve.from(), graph, ordered);
+        for (Step step : pipeline.transforms().reversed()) {
+            if (ordered.contains(step.id())) addProducers(step.from(), graph, ordered);
+        }
+        return ordered;
+    }
+
+    private static void addProducers(FromClause from, Graph graph, Set<String> ordered) {
+        if (from instanceof FromClause.Flow flow) {
+            for (FromRef ref : flow.refs()) ordered.addAll(graph.upstreams().apply(ref));
+        }
     }
 
     /**

@@ -86,6 +86,27 @@ class WhichKindOfFailureIsRisingReachesTheReadFaceTest {
     }
 
     @Test
+    void repeatedStopRefusalsKeepTheirDiagnosisWithoutAddingExecutionFailures() {
+        var publisher = publisher();
+        state.create("orders", PipelineState.FAILED.name(), AT);
+        publisher.publish("orders", WRITE_FAILED);
+        state.compareAndSwap("orders", 0, PipelineState.RUNNING.name(), AT);
+        var checkpoint = state.read("orders").orElseThrow();
+        var scope = new io.tapstate.spi.store.PipelineIntentScope("cluster", 1, "cache", "orders", 1);
+
+        for (int retry = 0; retry < 2; retry++) {
+            var observation = publisher.publishStopRefusalScoped(scope, checkpoint, state, observations, JOB_FAILED)
+                    .orElseThrow().observation();
+            assertThat(observation.state()).isEqualTo(PipelineState.RUNNING);
+            assertThat(observation.failure()).isEqualTo(JOB_FAILED);
+            assertThat(factNamed(publisher, ERRORS).points()).singleElement().satisfies(point -> {
+                assertThat(point.attributes()).containsEntry("code", WRITE_FAILED.code());
+                assertThat(point.value()).isEqualTo(1L);
+            });
+        }
+    }
+
+    @Test
     @DisplayName("two kinds of failure are two series, not one total")
     void failuresOfDifferentKindsAccumulateApart() {
         ObservationPublisher publisher = publisher();

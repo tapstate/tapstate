@@ -239,6 +239,9 @@ final class MongoAlertMaintenance implements AlertMaintenance {
             filter.append("cleanupAt",definitions?null:new Document("$type","date").append("$lte",Date.from(clock.instant())));
             if(Set.of(SystemCollections.ALERT_RULES,SystemCollections.ALERT_RECEIVERS,SystemCollections.ALERT_SUBSCRIPTIONS).contains(c))
                 filter.append("retiredAt",new Document("$ne",null));
+            // Keep the original retirement for the default that startup fills when its row is absent.
+            if(c==SystemCollections.ALERT_RULES)
+                filter.append("_id.id",new Document("$ne",CacheRtt.DEFAULT_RULE_ID));
             if(after!=null&&after.id()!=null){Object id=Document.parse(after.id()).get("id");
                 filter=and(filter,definitions?new Document("_id",new Document("$gt",id)):
                         lex(List.of("cleanupAt","_id"),List.of(Date.from(after.candidateAt()),id)));}

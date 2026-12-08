@@ -60,7 +60,7 @@ final class RoutingKeys {
             throw new IllegalStateException("stream '" + stream + "' reached node '" + node
                     + "' with no key to route it by");
         }
-        return lane(stream, rowKey(node, stream, columns, event, true));
+        return lane(stream, rowKey(node, stream, columns, event, true, false));
     }
 
     /**
@@ -92,7 +92,8 @@ final class RoutingKeys {
             return lane(target.table(), "");
         }
         boolean byTable = orderChangesByTable && event.op() != Op.READ;
-        String key = rowKey(node, event.src(), target.keyColumns(), event, !byTable);
+        String key = rowKey(node, event.src(), target.keyColumns(), event, !byTable,
+                target.explicitMatchFields());
         return lane(target.table(), byTable ? "" : key);
     }
 
@@ -101,18 +102,22 @@ final class RoutingKeys {
      * removal, its earlier one. A missing key ends the run with a code, as does a key move on a row-partitioned edge.
      */
     private static String rowKey(String node, String stream, List<String> columns, Envelope event,
-            boolean rejectKeyChange) {
+            boolean rejectKeyChange, boolean requireCompleteBefore) {
         Map<String, Object> image = event.op() == Op.DELETE ? event.before() : event.after();
         JoinKey key = keyFrom(image, columns);
         if (key == null) {
             throw new TapstateException(EngineError.ROUTING_KEY_MISSING,
                     Map.of("node", node, "stream", stream, "columns", String.join(", ", columns)), null);
         }
-        if (rejectKeyChange && event.op() == Op.UPDATE) {
+        if (event.op() == Op.UPDATE && (rejectKeyChange || requireCompleteBefore)) {
             // Only where the earlier image carries the whole key can a move be told from no move at all: a
             // change whose earlier image is partial or absent says nothing about its old key.
             JoinKey earlier = keyFrom(event.before(), columns);
-            if (earlier != null && !earlier.name().equals(key.name())) {
+            if (earlier == null && requireCompleteBefore) {
+                throw new TapstateException(EngineError.ROUTING_KEY_MISSING,
+                        Map.of("node", node, "stream", stream, "columns", String.join(", ", columns)), null);
+            }
+            if (rejectKeyChange && earlier != null && !earlier.name().equals(key.name())) {
                 throw new TapstateException(EngineError.KEY_CHANGE_ON_PARALLEL_NODE,
                         Map.of("node", node, "stream", stream), null);
             }
@@ -131,6 +136,48 @@ final class RoutingKeys {
             return before != null && after != null && !before.equals(after);
         }
         return false;
+    }
+
+    /** A single writer needs complete match images even though it has no row-partitioned ingress. */
+    static boolean selectedKeyChanges(String node, SinkTarget target, Envelope row) {
+        if (target == null || !target.explicitMatchFields() || row.op() == Op.DDL) return false;
+        var last = row.op() == Op.DELETE ? row.before() : row.after();
+        boolean update = row.op() == Op.UPDATE;
+        boolean changed = false;
+        for (String column : target.keyColumns()) {
+            Object currentValue = last == null ? null : last.get(column);
+            Object previousValue = update && row.before() != null ? row.before().get(column) : null;
+            Object current = ConvertedValue.unwrap(currentValue);
+            Object previous = ConvertedValue.unwrap(previousValue);
+            if (hasUnprovenTargetEquality(currentValue, current) || hasUnprovenTargetEquality(previousValue, previous)) {
+                throw unknownTargetOrder(node, row.src());
+            }
+            if (current == null || update && previous == null) {
+                throw new TapstateException(EngineError.ROUTING_KEY_MISSING,
+                        Map.of("node", node, "stream", row.src(), "columns", String.join(", ", target.keyColumns())), null);
+            }
+            if (update && !java.util.Objects.deepEquals(previous, current)) changed = true;
+        }
+        // Use the same tuple encoding as the parallel router only when the raw values differ.
+        return changed && changesKey(row, target.keyColumns());
+    }
+
+    static boolean hasUnprovenTargetEquality(Object original, Object portable) {
+        // The connector can restore this carrier to a BSON ObjectId even though its portable value is text.
+        if (original instanceof ConvertedValue carried && "OBJECT_ID".equals(carried.originType())) return true;
+        if (!(portable instanceof String text)) return false;
+        // Encoding replaces unpaired UTF-16 surrogates, which can change the target key.
+        for (int offset = 0; offset < text.length();) {
+            int codePoint = text.codePointAt(offset);
+            if (codePoint >= Character.MIN_SURROGATE && codePoint <= Character.MAX_SURROGATE) return true;
+            offset += Character.charCount(codePoint);
+        }
+        return false;
+    }
+
+    static TapstateException unknownTargetOrder(String node, String stream) {
+        return new TapstateException(EngineError.TARGET_KEY_ORDER_UNKNOWN,
+                Map.of("node", node, "stream", stream), null);
     }
 
     /** The key {@code columns} spell on {@code image}, or null where a column is absent or holds nothing. */

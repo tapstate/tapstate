@@ -5,6 +5,7 @@ import io.tapstate.core.lifecycle.CheckpointDoc;
 import io.tapstate.core.lifecycle.Observation;
 import io.tapstate.spi.store.PipelineIntentScope;
 import io.tapstate.spi.store.PipelineRunAttempt;
+import io.tapstate.spi.store.SinkPreparationStore;
 import io.tapstate.spi.store.WorkloadClaimFence;
 import io.tapstate.spi.store.CacheAuthScope;
 import io.tapstate.spi.store.CacheBusinessScope;
@@ -79,6 +80,12 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
         var facts = facts(expected);
         facts.transaction(session -> { facts.requireReady(session); return null; });
         return expected;
+    }
+
+    /** A dedicated client is opened lazily from this binding's already verified options. */
+    public MongoCacheLatencyProbe latencyProbe() {
+        businessActive();
+        return new MongoCacheLatencyProbe(connection, database.getName());
     }
 
     /** Request-time validation keeps the original generation and bounds every dependency read. */
@@ -765,6 +772,49 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
             io.tapstate.spi.store.WorkloadClaimFence original, Runnable requireActive) {
         if (Objects.requireNonNull(original, ORIGINAL_ARGUMENT).executionGeneration() < 1) throw MongoCachePipelineAccess.claimFenced();
         return new MongoCacheNestShapeStore(pipelineAccess(scope, original, requireActive), database);
+    }
+
+    public java.util.List<io.tapstate.spi.store.SinkPreparationStore.Snapshot> stoppedNestTargets(
+            PipelineIntentScope scope, WorkloadClaimFence original,
+            io.tapstate.spi.store.PipelinePreparationInputs expected, Runnable requireActive) {
+        return stoppedTargetBatch(scope, original, expected, requireActive, null).receipts();
+    }
+
+    /** Without a candidate, capture the baseline. Otherwise check the complete proposed roster against that read. */
+    public SinkPreparationStore.StoppedBatch stoppedTargetBatch(PipelineIntentScope scope, WorkloadClaimFence original,
+            io.tapstate.spi.store.PipelinePreparationInputs expected, Runnable requireActive,
+            List<SinkPreparationStore.Input> candidate) {
+        return stoppedTargetBatch(scope, original, Objects.requireNonNull(expected), requireActive, candidate, List.of());
+    }
+
+    public SinkPreparationStore.StoppedBatch stoppedTargetBatch(PipelineIntentScope scope, WorkloadClaimFence original,
+            io.tapstate.spi.store.PipelinePreparationInputs expected, Runnable requireActive,
+            List<SinkPreparationStore.Input> candidate, List<SinkPreparationStore.MatchLayout> layout) {
+        var access = pipelineAccess(scope, Objects.requireNonNull(original, ORIGINAL_ARGUMENT), requireActive);
+        return new MongoSinkPreparationStore(access).stoppedTargets(expected, candidate, List.copyOf(layout));
+    }
+
+    @Override public Map<io.tapstate.spi.store.OperatorPlacement, Long> inspectStoppedNest(PipelineIntentScope scope,
+            WorkloadClaimFence original, long stoppedEpoch, Runnable requireActive, NestVisitor visitor) {
+        return readStoppedNest(scope, original, stoppedEpoch, requireActive, visitor).counts();
+    }
+
+    /** The boundary check is valid only while the caller still owns the original stopped claim. */
+    public record StoppedNestReading(Map<io.tapstate.spi.store.OperatorPlacement, Long> counts, Runnable requireCurrent) {}
+
+    public StoppedNestReading readStoppedNest(PipelineIntentScope scope, WorkloadClaimFence original,
+            long stoppedEpoch, Runnable requireActive, NestVisitor visitor) {
+        var access = pipelineAccess(scope, Objects.requireNonNull(original, ORIGINAL_ARGUMENT), requireActive);
+        return new MongoStoppedNest(access, stoppedEpoch).inspect(client, requireActive, Objects.requireNonNull(visitor));
+    }
+
+    public record StartingNestReading(StoppedNestReading reading, io.tapstate.spi.store.SinkPreparationStore.NestReplacement replacement) {}
+
+    public StartingNestReading readStartingNest(PipelineIntentScope scope, WorkloadClaimFence command,
+            long epoch, Runnable active, NestVisitor visitor, io.tapstate.spi.store.OperatorPlacement root,
+            java.util.function.Consumer<java.util.function.BiConsumer<String, byte[]>> replay) {
+        var access = pipelineAccess(scope, Objects.requireNonNull(command, ORIGINAL_ARGUMENT), active);
+        return new MongoStoppedNest(access, epoch).starting(client, active, visitor, root, replay);
     }
 
     @Override public io.tapstate.spi.store.KeyedStateStore operatorState(io.tapstate.spi.store.OperatorPlacement placement) {

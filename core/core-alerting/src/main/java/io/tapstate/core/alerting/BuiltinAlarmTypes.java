@@ -23,6 +23,11 @@ public final class BuiltinAlarmTypes {
                         "pipeline.observation-stale.condition", "pipeline.observation-stale.recovery", "pipeline.observation-stale.guidance"),
                 state("source.connection-failed", "source", "source-operational-health", "condition", AlarmSeverity.MAJOR),
                 state("cluster.storage-unavailable", "cluster-storage", "cluster-storage-health", "condition", AlarmSeverity.CRITICAL),
+                new AlarmTypeCatalog.Type(CacheRtt.TYPE, 1, AlarmTypeCatalog.Kind.STATEFUL, Set.of("cluster-storage"),
+                        "cluster-cache-rtt", "condition", List.of(milliseconds(CacheRtt.WARNING, 5),
+                        milliseconds(CacheRtt.MAJOR, 20), seconds("trigger-for", 0, 3600, 900),
+                        seconds("resolve-for", 0, 3600, 900)), AlarmSeverity.WARNING, true,
+                        CacheRtt.TYPE + ".condition", CacheRtt.TYPE + ".recovery", CacheRtt.TYPE + ".guidance"),
                 state("cluster.config-structure-drift", "cluster", "cluster-structure-inspection", "condition", AlarmSeverity.MAJOR),
                 state("cluster.cache-structure-drift", "cluster", "cluster-structure-inspection", "condition", AlarmSeverity.MAJOR)));
     }
@@ -34,5 +39,10 @@ public final class BuiltinAlarmTypes {
     private static AlarmTypeCatalog.Parameter seconds(String name, int min, int max, int defaultValue) {
         return new AlarmTypeCatalog.Parameter(name, AlarmTypeCatalog.ParameterKind.DURATION_SECONDS, "s",
                 BigDecimal.valueOf(min), BigDecimal.valueOf(max), BigDecimal.valueOf(defaultValue));
+    }
+
+    private static AlarmTypeCatalog.Parameter milliseconds(String name, int defaultValue) {
+        return new AlarmTypeCatalog.Parameter(name, AlarmTypeCatalog.ParameterKind.DECIMAL, "ms",
+                BigDecimal.ZERO, BigDecimal.valueOf(2000), BigDecimal.valueOf(defaultValue));
     }
 }

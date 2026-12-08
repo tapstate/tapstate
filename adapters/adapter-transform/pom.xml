@@ -74,9 +74,12 @@
       <groupId>org.graalvm.polyglot</groupId>
       <artifactId>polyglot</artifactId>
     </dependency>
-    <!-- The JavaScript language (community build) the Context runs: a pom that pulls the Truffle
-         language + runtime closure. Runtime-only — the adapter names no language type, only the
-         polyglot API — but the language must be on the classpath for a js Context to build. -->
+    <!-- Parse edited scripts using the exact parser shipped with the runtime. -->
+    <dependency>
+      <groupId>org.graalvm.js</groupId>
+      <artifactId>js-language</artifactId>
+    </dependency>
+    <!-- Keep the community execution distribution on the runtime classpath. -->
     <dependency>
       <groupId>org.graalvm.polyglot</groupId>
       <artifactId>js-community</artifactId>

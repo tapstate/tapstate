@@ -61,6 +61,23 @@ class MongoSchemaStoreIT {
     }
 
     @Test
+    void anOldDiscoveryWithoutRequiredKeyEvidenceCannotAcquireItWhenRead() {
+        var columns = List.of(new SourceField("ref", "bigint", io.tapstate.core.common.TapstateType.INT64));
+        var indexes = List.of(new SourceIndex("uq_ref", List.of("ref"), true));
+        var table = new SourceTable("orders", columns, List.of(), indexes, null, List.of(List.of("ref")));
+        withStore((store, collection) -> {
+            var discovery = new DiscoveredSourceModel("orders-db", "mysql", 1L, new SourceModel(List.of(table)));
+            store.save(discovery);
+            assertThat(store.get("orders-db")).contains(discovery);
+            var tableRow = new Document("name", "orders");
+            collection.updateOne(tableRow, new Document("$unset", new Document("requiredUniqueKeys", 1)));
+            var historical = store.get("orders-db").orElseThrow().model().tables().getFirst();
+            assertThat(historical.indexes()).isEqualTo(indexes);
+            assertThat(historical.requiredUniqueKeys()).isEmpty();
+        });
+    }
+
+    @Test
     void declaredStringAttributesSurviveActualBsonStorage() {
         var string = new io.tapstate.core.common.StringType(36L, false, true, 1L, 2);
         var bounded = new SourceField("id", "varchar(36)", io.tapstate.core.common.TapstateType.STRING, null, null, string);

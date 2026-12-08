@@ -4,6 +4,8 @@ import io.tapstate.core.common.TapstateException;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -13,6 +15,27 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class PipelineRepresentationMalformedInputTest {
 
     private final PipelineRepresentation representation = new PipelineRepresentation();
+
+    @Test
+    void refusesAmbiguousOrNullTargetKeysInsteadOfFallingBackToThePrimaryKey() {
+        for (var options : List.<Map<String, Object>>of(
+                Map.of("matchFields", List.of("tenant", "number"), "match_fields", List.of("number", "tenant")),
+                Map.of("matchFieldsByTable", Map.of("orders", List.of("number")),
+                        "match_fields_by_table", Map.of("orders", List.of("id"))),
+                Collections.singletonMap("match_fields", null),
+                Collections.singletonMap("matchFieldsByTable", null),
+                Map.of("matchFieldsByTable", Collections.singletonMap("orders", null)))) {
+            var target = new LinkedHashMap<>(options);
+            target.put("source", "warehouse");
+            var input = pipeline(null, Map.of("from", "src", "sync", List.of(target)));
+            assertThatThrownBy(() -> representation.toModel(input, null))
+                    .as("options %s", options.keySet())
+                    .isInstanceOfSatisfying(TapstateException.class, error -> {
+                        assertThat(error.code()).isEqualTo(ControlError.MALFORMED_REQUEST);
+                        assertThat(error.args().get("reason").toString()).contains("matchFields");
+                    });
+        }
+    }
 
     @Test
     void missingNestEmbedAsIsReportedAsCodedMalformedRequest() {

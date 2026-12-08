@@ -917,9 +917,16 @@ class ControlPlaneConfiguration {
             ObjectProvider<HazelcastInstance> member) {
         ExplanationCatalog messages = ExplanationCatalog.bundled();
         HazelcastInstance engine = member.getIfAvailable();
-        return new PipelineExplainService(
-                artifactQueryService, storePort.observations(), clock, messages::render,
-                executionPlans(engine), dataMembers(engine));
+        java.util.function.Predicate<String> stopPending = storePort instanceof ThreeLayerStorePort nativeStore
+                ? nativeStore::stopPendingForExplain
+                : pipeline -> storePort.desired().read(pipeline)
+                        .filter(intent -> intent.targetState() == io.tapstate.core.lifecycle.PipelineState.STOPPED)
+                        .flatMap(intent -> storePort.state().read(pipeline))
+                        .filter(checkpoint -> io.tapstate.core.lifecycle.StateJson.parse(checkpoint.stateJson())
+                                != io.tapstate.core.lifecycle.PipelineState.STOPPED)
+                        .isPresent();
+        return new PipelineExplainService(artifactQueryService, storePort.observations(), clock, messages::render,
+                executionPlans(engine), dataMembers(engine), stopPending);
     }
 
     /**
