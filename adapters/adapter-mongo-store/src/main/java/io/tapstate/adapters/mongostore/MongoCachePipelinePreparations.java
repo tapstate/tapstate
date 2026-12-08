@@ -337,7 +337,7 @@ final class MongoCachePipelinePreparations implements PipelineCachePreparations 
                 .append("claimGeneration",previous.claim().claimGeneration()+1)
                 .append("pipelineScope",MongoPipelinePreparationFacts.scope(scope)).append("pipelinePreparation",marker(preparation.preparationId(),Phase.RESERVED))
                 .append("pipelineSources",MongoPipelineSourcePreparations.encode(inputs)).append("sinkPreparations",MongoSinkPreparationStore.initial(preparation.preparationId()));
-        if (!raw(session).issuePipelineLease(expected, values, now, ttl)) throw claimFenced();
+        if (!raw(session).issuePipelineLease(expected, values, Set.of("pipelineRebuild"), now, ttl)) throw claimFenced();
         return new Reservation(scope,preparation.preparationId(),Phase.RESERVED,WorkloadClaimFence.from(raw(session).read(pipelineKey(scope)).orElseThrow().claim()));
     }
     private java.util.Optional<io.tapstate.spi.store.PipelineRetiredState> retiredBirth(Document row,PipelineIntentScope scope) {

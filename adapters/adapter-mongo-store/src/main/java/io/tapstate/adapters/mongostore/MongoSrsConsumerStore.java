@@ -2425,14 +2425,19 @@ public final class MongoSrsConsumerStore implements SrsConsumerStore {
                         new Document("_id", MongoWorkloadClaimStore.id(fence.key()))).first();
                 if (row != null && row.containsKey("pipelineRebuild")) {
                     var access = new MongoCachePipelineAccess(client, database, physical, fence, requireActive);
-                    MongoCachePipelineRebuilds.requirePriorMarker(row, physical,
-                            row.get("pipelinePreparation", Document.class).getString("preparationId"), access.state(session, runtimeStructure));
-                    // Only the original explicit rebuild/retirement paths may discard this full's fixed pin.
-                    throw fullUnproven(context.key().miningChainId());
+                    requireDetachWithoutActiveRebuild(row, physical, access.state(session, runtimeStructure), context.key().miningChainId());
                 }
             }
             return detachInTransaction(session, context, expectedRevision, fence);
         }));
+    }
+    static void requireDetachWithoutActiveRebuild(Document row, io.tapstate.spi.store.PipelineIntentScope physical,
+            Document state, String miningChainId) {
+        if (MongoCachePipelineRebuilds.requirePriorMarker(row, physical,
+                row.get("pipelinePreparation", Document.class).getString("preparationId"), state)) {
+            // Only the original explicit rebuild/retirement paths may discard this full's fixed pin.
+            throw fullUnproven(miningChainId);
+        }
     }
     @Override public Optional<SrsConsumerMembership> detachForRebuild(io.tapstate.spi.store.PipelineRebuildPreparation original,
             SrsConsumerMembership membership,WorkloadClaimFence currentNode) {
