@@ -306,14 +306,23 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
     @Override public void stopCapture(String pipeline,boolean purge) { throw refused(); }
 
     void retireScope(PipelineIntentScope scope, WorkloadClaimFence ceiling) {
-        List<Session> captured;
-        synchronized (this) {
-            active();
-            captured = sessions.values().stream().filter(session -> session.original.scope().equals(scope)).toList();
-            if (ceiling == null && !captured.isEmpty()) throw refused();
-            for (var session : captured) requireNotLater(session.original, ceiling);
+        for (var session : sessionsWithin(scope, ceiling)) stop(session);
+    }
+
+    boolean retireScopeForStop(PipelineIntentScope scope, WorkloadClaimFence ceiling) {
+        boolean closed = true;
+        for (var session : sessionsWithin(scope, ceiling)) {
+            if (!tryStop(session, null)) closed = false;
         }
-        for (var session : captured) stop(session);
+        return closed && !hasScope(scope);
+    }
+
+    private synchronized List<Session> sessionsWithin(PipelineIntentScope scope, WorkloadClaimFence ceiling) {
+        active();
+        var captured = sessions.values().stream().filter(session -> session.original.scope().equals(scope)).toList();
+        if (ceiling == null && !captured.isEmpty()) throw refused();
+        for (var session : captured) requireNotLater(session.original, ceiling);
+        return captured;
     }
 
     boolean retireExact(ExecutionFence original, WorkloadClaimFence ceiling) {

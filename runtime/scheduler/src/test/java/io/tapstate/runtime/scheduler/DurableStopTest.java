@@ -165,6 +165,28 @@ class DurableStopTest {
     }
 
     @Test
+    void aLatePermitIsReleasedAfterTheRebuiltRunCompletes() {
+        cache.checkpoint = checkpoint(PipelineState.PAUSED, 3);
+        var resume = new PipelineIntentSnapshot(SCOPE, 2,
+                new DesiredState(ID, PipelineState.RUNNING, "edited", false, null, true));
+
+        assertThat(converge(resume).status()).isEqualTo(ConvergeStatus.CONVERGED);
+        assertThat(cache.retained).isNull();
+        var completed = checkpoint(PipelineState.COMPLETED, 7);
+        cache.checkpoint = completed;
+        config.permit = config.acquired.getFirst();
+        calls.clear();
+
+        converge(resume);
+
+        assertThat(config.permit).isNull();
+        assertThat(calls).containsExactly("complete", "release");
+        assertThat(cache.checkpoint).isEqualTo(completed);
+        assertThat(converge(resume).checkpoint()).contains(completed);
+        assertThat(calls).endsWith("retryCompletion");
+    }
+
+    @Test
     void aStartStillOwedAtTheCurrentEpochReplacesTheRunningJob() {
         var start = new PipelineIntentSnapshot(SCOPE, 2,
                 new DesiredState(ID, PipelineState.RUNNING, "revision", false, null, true, 3L));
@@ -242,7 +264,7 @@ class DurableStopTest {
         @Override public CasOutcome completeStop(String id, StopPermit permit, Instant at) {
             calls.add("complete");
             assertThat(permit).isEqualTo(config.permit);
-            if (!retained.permit().equals(permit)) return new CasOutcome.Fenced(checkpoint.epoch());
+            if (retained == null || !retained.permit().equals(permit)) return new CasOutcome.Fenced(checkpoint.epoch());
             if (!retained.completed()) {
                 checkpoint = checkpoint(PipelineState.STOPPED, permit.checkpointEpoch() + 1);
                 retained = new StopReservation(permit, retained.subject(), retained.rebuildStamp(), true);

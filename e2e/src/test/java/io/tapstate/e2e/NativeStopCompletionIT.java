@@ -23,6 +23,8 @@ import io.tapstate.testsupport.RequiresDocker;
 import org.bson.Document;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -45,8 +47,10 @@ class NativeStopCompletionIT {
     private static final String PROCESSOR = "io.tapstate.runtime.srs.SrsSourceProcessor";
     private static final Duration READY = Duration.ofMinutes(2);
 
-    @Test void aTakeoverKeepsStopPendingWhileTheOriginalMemberClosesItsCapture(@TempDir Path directory)
-            throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void aTakeoverKeepsStopPendingWhileTheOriginalMemberClosesItsCapture(boolean expireJetResult,
+            @TempDir Path directory) throws Exception {
         try (var storage = PreparedNativeStore.create()) {
             String address = RoutableAddress.ofThisMachine();
             int firstPort = RealProcessServer.reservePort();
@@ -54,22 +58,22 @@ class NativeStopCompletionIT {
             String seeds = address + ":" + firstPort + "," + address + ":" + secondPort;
             RealProcessServer.releasePort(firstPort);
             try (var first = startMember(storage, TwoMemberCluster.NODE_A, firstPort, seeds, address)) {
-                RealProcessServer.releasePort(secondPort);
-                try (var second = RealProcessServer.startPrepared(storage.configurationUri(), "0.0.0.0",
-                        storage.connectorDirectory(), httpPort -> {
-                            var arguments = new java.util.ArrayList<>(TwoMemberCluster.arguments(
-                                    storage.clusterId(), TwoMemberCluster.NODE_B, secondPort, seeds, httpPort, address, null));
-                            arguments.add("--tapstate.converge.interval-ms=15000");
-                            return arguments;
-                        });
+                try (var launch = RealProcessServer.preparePrepared(storage.configurationUri(), "0.0.0.0",
+                            storage.connectorDirectory(), httpPort -> TwoMemberCluster.arguments(
+                                    storage.clusterId(), TwoMemberCluster.NODE_B, secondPort, seeds, httpPort, address, null),
+                            List.of("-agentlib:jdwp=transport=dt_socket,server=y,suspend=n,address=127.0.0.1:0"));
+                        var second = launch.launch();
                         var cache = MongoClients.create(storage.cacheUri())) {
+                    second.awaitReady();
                     var next = new ControlPlane(second.baseUrl());
                     storage.loginAndAwaitBusiness(next);
-                    var running = RunningPipeline.started(first, directory, storage);
+                    var running = startBeforeSuccessorScans(first, second, directory, storage);
                     String pipeline = running.pipelineId();
                     var control = running.control();
                     assertThat(control.pipelineControllerOf(pipeline)).contains(TwoMemberCluster.NODE_A);
+                    first.awaitConvergenceIdle();
                     assertThat(first.hasLocalCapture(pipeline)).isTrue();
+                    assertThat(first.advertisedControlUrl()).isEqualTo(first.baseUrl());
                     assertThat(first.stopPublishingObservationsAndAwaitWorkers()).isOne();
                     first.awaitObservationWorkersIdle();
                     var previousObservation = Await.answered("the original controller's observation",
@@ -79,7 +83,7 @@ class NativeStopCompletionIT {
                     var observations = SystemCollections.CACHE_PIPELINE_OBSERVATION.on(database);
                     var key = new Document("_id", pipeline);
 
-                    first.withOriginalCaptureClosing(pipeline, () -> next.stop(pipeline, false), () -> {
+                    first.withOriginalCaptureClosing(pipeline, expireJetResult, () -> next.stop(pipeline, false), () -> {
                         var result = Await.answered("the successor to publish its first Stop result", READY,
                                 () -> java.util.Optional.ofNullable(observations.find(new Document("pipelineId", pipeline)
                                         .append("observedAt", new Document("$gt", java.util.Date.from(previousObservation))))
@@ -107,10 +111,46 @@ class NativeStopCompletionIT {
         }
     }
 
+    private static RunningPipeline startBeforeSuccessorScans(InProcessServer original, RealProcessServer successor,
+            Path directory, PreparedNativeStore storage) throws Exception {
+        var vm = successor.attachDebugger();
+        try {
+            var driver = vm.classesByName("io.tapstate.app.ConvergenceDriver").getFirst();
+            var schedule = driver.methodsByName("schedule").getFirst();
+            var request = vm.eventRequestManager().createBreakpointRequest(schedule.location());
+            request.setSuspendPolicy(EventRequest.SUSPEND_EVENT_THREAD);
+            request.enable();
+            long deadline = System.nanoTime() + READY.toNanos();
+            while (System.nanoTime() < deadline) {
+                var events = vm.eventQueue().remove(1000);
+                if (events == null) continue;
+                try {
+                    if (events.stream().anyMatch(event -> request.equals(event.request()))) {
+                        request.disable();
+                        return RunningPipeline.started(original, directory, storage);
+                    }
+                } finally {
+                    events.resume();
+                }
+            }
+            throw new AssertionError("the successor did not reach its scheduled convergence");
+        } finally {
+            vm.dispose();
+        }
+    }
+
     private static InProcessServer startMember(PreparedNativeStore storage, String node, int port, String seeds, String address) {
-        var arguments = new java.util.ArrayList<>(TwoMemberCluster.arguments(storage.clusterId(), node, port, seeds, 0, address, null));
-        arguments.add("--server.address=" + address);
-        return InProcessServer.startPrepared(storage, arguments);
+        int httpPort = RealProcessServer.reservePort();
+        try {
+            var arguments = new java.util.ArrayList<>(TwoMemberCluster.arguments(
+                    storage.clusterId(), node, port, seeds, httpPort, address, null));
+            arguments.add("--server.address=" + address);
+            arguments.add("--server.port=" + httpPort);
+            RealProcessServer.releasePort(httpPort);
+            return InProcessServer.startPrepared(storage, arguments);
+        } finally {
+            RealProcessServer.releasePort(httpPort);
+        }
     }
 
     @Test void stopClosesTheDisplacedCaptureAfterTheJetResultExpires(@TempDir Path directory) throws Exception {

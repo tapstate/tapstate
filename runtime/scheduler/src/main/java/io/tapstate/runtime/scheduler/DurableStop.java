@@ -56,12 +56,11 @@ final class DurableStop {
                 || rebuild && (rebuildOwed
                         || (actual != PipelineState.RUNNING && actual != PipelineState.COMPLETED
                                 && actual != PipelineState.FAILED)));
-        if (retained == null && !replacing && !stopping) {
-            return null;
-        }
-
-        if (!currentIntent.getAsBoolean()) return ConvergeResult.superseded();
+        // A rebuilding RUNNING intent can still hold a late permit after its replacement settles.
+        if (retained == null && !stopping && target != PipelineState.RUNNING) return null;
         var permission = intents.stopCompletionPermit(intent);
+        if (permission.isEmpty() && retained == null && !replacing && !stopping) return null;
+        if (!currentIntent.getAsBoolean()) return ConvergeResult.superseded();
         if (permission.isPresent() && (retained == null || !permission.get().equals(retained.permit()))) {
             // The CACHE token no longer matches. Prove the old completion is fenced before releasing CONFIG.
             return finish(id, permission.orElseThrow());

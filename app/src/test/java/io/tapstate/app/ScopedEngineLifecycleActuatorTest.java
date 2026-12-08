@@ -625,12 +625,12 @@ class ScopedEngineLifecycleActuatorTest {
                 local.rebuild(), local.plans(), local.capturePreparationLease(), local.connectorExecutions(), remote));
         actor.bindStopSubject("p", new StopReservation.Subject(null, SCOPE, predecessor));
         var pending = new TapstateException(io.tapstate.runtime.srs.CaptureError.STILL_ENDING, Map.of("pipeline", "p"), null);
-        doThrow(pending).doNothing().when(remote).close(eq(original), eq(claim(1)), any());
+        doThrow(pending).doNothing().when(remote).close(eq(SCOPE), eq(original), eq(claim(1)), any());
 
         assertThat(actor.closeForStop("p", false)).isFalse();
         assertThat(forgottenPlans).isEmpty();
         assertThat(actor.closeForStop("p", false)).isTrue();
-        verify(remote, times(2)).close(eq(original), eq(claim(1)), any());
+        verify(remote, times(2)).close(eq(SCOPE), eq(original), eq(claim(1)), any());
         assertThat(forgottenPlans).containsExactly(original);
     }
 

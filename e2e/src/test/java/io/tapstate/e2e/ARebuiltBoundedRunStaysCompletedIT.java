@@ -73,6 +73,10 @@ class ARebuiltBoundedRunStaysCompletedIT {
                 return Optional.ofNullable(checkpoints.find(key).first())
                         .filter(row -> "COMPLETED".equals(row.getString("stateJson")));
             });
+            var replacement = jet.getJob(PIPELINE);
+            assertThat(replacement).as("the completed replacement Jet job").isNotNull();
+            assertThat(replacement.getId()).isNotEqualTo(job.getId());
+            assertThat(replacement.getStatus()).isEqualTo(JobStatus.COMPLETED);
             assertThat(files.count(EndpointAddress.uri(target.toString()), TABLE)).isOne();
 
             assertThat(server.publishObservationsOnce()).isOne();

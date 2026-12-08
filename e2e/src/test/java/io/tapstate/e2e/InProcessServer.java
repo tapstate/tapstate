@@ -232,10 +232,19 @@ final class InProcessServer implements ServerHandle {
         return (boolean) hasWork.invoke(captures, pipeline);
     }
 
-    void withOriginalCaptureClosing(String pipeline, Runnable requestStop, Runnable whileClosing) throws Exception {
+    URI advertisedControlUrl() throws ReflectiveOperationException {
+        var engine = field(nativeLifecycleActuator(), "engine");
+        var member = (com.hazelcast.core.HazelcastInstance) field(engine, "member");
+        return URI.create(member.getCluster().getLocalMember().getAttribute("tapstate.control-url"));
+    }
+
+    void withOriginalCaptureClosing(String pipeline, boolean expireJetResult, Runnable requestStop, Runnable whileClosing)
+            throws Exception {
         var actuator = nativeLifecycleActuator();
         var engine = (io.tapstate.runtime.engine.Engine) field(actuator, "engine");
-        var original = engine.captureRun(pipeline).orElseThrow().operatorManifest().executionIdentity();
+        var run = engine.captureRun(pipeline).orElseThrow();
+        var original = run.operatorManifest().executionIdentity();
+        if (expireJetResult) forgetJetResult(pipeline, engine, run);
         var scopeMethod = original.getClass().getDeclaredMethod("scope");
         scopeMethod.setAccessible(true);
         var scope = (PipelineIntentScope) scopeMethod.invoke(original);
@@ -288,12 +297,7 @@ final class InProcessServer implements ServerHandle {
         scopeAccessor.setAccessible(true);
         var scope = (io.tapstate.spi.store.PipelineIntentScope) scopeAccessor.invoke(execution);
 
-        run.cancel();
-        if (!run.awaitTerminal(java.time.Duration.ofSeconds(30))) throw new AssertionError("Jet job did not end");
-        var member = (com.hazelcast.core.HazelcastInstance) field(engine, "member");
-        // Simulate expiry of the terminal Jet result without letting convergence close the local capture.
-        member.getMap(com.hazelcast.jet.impl.JobRepository.JOB_RESULTS_MAP_NAME).delete(run.jobId());
-        if (engine.captureRun(pipeline).isPresent()) throw new AssertionError("Jet still has a handle for " + pipeline);
+        forgetJetResult(pipeline, engine, run);
 
         var ownership = field(actuator, "actuation");
         var control = ownership.getClass().getDeclaredMethod("control", io.tapstate.spi.store.PipelineIntentScope.class);
@@ -303,6 +307,16 @@ final class InProcessServer implements ServerHandle {
             endTenure.setAccessible(true);
             endTenure.invoke(held);
         }
+    }
+
+    private static void forgetJetResult(String pipeline, io.tapstate.runtime.engine.Engine engine,
+            io.tapstate.runtime.engine.Engine.Run run) throws Exception {
+        run.cancel();
+        if (!run.awaitTerminal(java.time.Duration.ofSeconds(30))) throw new AssertionError("Jet job did not end");
+        var member = (com.hazelcast.core.HazelcastInstance) field(engine, "member");
+        // Simulate expiry of the terminal Jet result without letting convergence close the local capture.
+        member.getMap(com.hazelcast.jet.impl.JobRepository.JOB_RESULTS_MAP_NAME).delete(run.jobId());
+        if (engine.captureRun(pipeline).isPresent()) throw new AssertionError("Jet still has a handle for " + pipeline);
     }
 
     /**

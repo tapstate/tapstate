@@ -35,7 +35,8 @@ final class ScopedEngineLifecycleActuator implements LifecycleActuator {
                 Collection<String> members, Runnable requireActive);
     }
     @FunctionalInterface interface OriginalCaptureStop {
-        void close(ExecutionFence original, WorkloadClaimFence command, Runnable requireActive);
+        void close(io.tapstate.spi.store.PipelineIntentScope scope, ExecutionFence original,
+                WorkloadClaimFence command, Runnable requireActive);
     }
     record Ports(Operators operators, Consumer<OperatorRunManifest> releaseHot,
             BiConsumer<PipelineConvergencePass,Optional<OperatorRunManifest>> rebuild,
@@ -535,10 +536,11 @@ final class ScopedEngineLifecycleActuator implements LifecycleActuator {
                         "Could not reconcile the key move interval before stopping {0}: {1}", id(), unavailable.code().code());
             }
         }
-        if (run == null && pass.displacedCaptureFenceUnknown(original)
-                && captures instanceof ScopedPipelineCaptureCoordinator scoped) {
-            // An absent Jet handle can leave Stop holding a successor's fence for the displaced execution.
-            // Retire local sessions in this scope only within the admitted command's fence.
+        boolean displacedCapture = run == null && pass.displacedCaptureFenceUnknown(original);
+        if (displacedCapture && reservedStop && ports.originalCaptureStop() != null) {
+            // With no exact owner, each member checks this scope within the admitted command's fence.
+            ports.originalCaptureStop().close(pass.scope(), null, command, this::require);
+        } else if (displacedCapture && captures instanceof ScopedPipelineCaptureCoordinator scoped) {
             stopStep(trackOnStopWorker, "ScopedPipelineCaptureCoordinator.retireScope",
                     () -> scoped.retireScope(pass.scope(), command));
             require();
@@ -548,10 +550,10 @@ final class ScopedEngineLifecycleActuator implements LifecycleActuator {
                 require();
             } else if (capture.stopCaptureIfPresent(id(), false) || !checkingStart) require();
         }
-        if (reservedStop && original != null && ports.originalCaptureStop() != null
+        if (reservedStop && !displacedCapture && original != null && ports.originalCaptureStop() != null
                 && (!command.owner().nodeId().equals(original.ownerNodeId())
                     || !command.owner().bootId().equals(original.ownerBootId()))) {
-            ports.originalCaptureStop().close(original, command, this::require);
+            ports.originalCaptureStop().close(original.scope(), original, command, this::require);
         }
         if (manifest != null && !engine.isLost()) {
             stopStep(trackOnStopWorker, "releaseHot", () -> ports.releaseHot().accept(manifest));
