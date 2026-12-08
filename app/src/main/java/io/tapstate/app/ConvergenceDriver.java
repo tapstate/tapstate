@@ -524,9 +524,12 @@ final class ConvergenceDriver implements AutoCloseable {
                 }
                 if (snapshot.isEmpty() && (stopOperation || pipelineConvergences == null)
                         && reconcileFirstClear(pipelineId)) return;
-                if (stopOperation && snapshot.filter(intent -> intent.desired() != null
-                        && intent.desired().targetState() == PipelineState.STOPPED).isEmpty()) return;
                 if (snapshot.isEmpty()) {
+                    if (stopOperation) {
+                        if (scoped.resumeRebuild() != null) scoped.resumeRebuild().accept(pipelineId);
+                        reconcileFailures.remove(pipelineId);
+                        return;
+                    }
                     var pendingStart = scoped.prepareStart() == null
                             ? Optional.<PipelineIntentStore.PendingStart>empty()
                             : runProgress.tracksTaskAttempts() ? scoped.intents().pendingStartForActuation(pipelineId)
@@ -557,9 +560,12 @@ final class ConvergenceDriver implements AutoCloseable {
                         if (snapshot.isEmpty()) return;
                     } else {
                         if (scoped.resumeRebuild() != null) scoped.resumeRebuild().accept(pipelineId);
+                        reconcileFailures.remove(pipelineId);
                         return;
                     }
                 }
+                if (stopOperation && (snapshot.get().desired() == null
+                        || snapshot.get().desired().targetState() != PipelineState.STOPPED)) return;
                 PipelineDiagnostics.intent(snapshot.orElseThrow());
                 if (snapshot.get().deleted()) return;
                 if (!pipelineId.equals(snapshot.get().scope().pipelineId())) {

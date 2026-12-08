@@ -402,13 +402,7 @@ final class ThreeLayerStorePort implements StorePort {
                 active();
                 return snapshot.map(value -> {
                     var current = value.intent();
-                    if (value.mapping().phase() == PipelineStateMapping.Phase.REBUILDING
-                            && current.filter(intent -> !intent.deleted()
-                                    && intent.desired().purgeState()
-                                    && intent.scope().equals(mappingScope(pipeline, value.mapping()))).isPresent()) {
-                        throw new TapstateException(IoError.CLEARING_PIPELINE_INPUT_CONFLICT,
-                                Map.of("pipeline", pipeline, "id", pipeline), null);
-                    }
+                    rejectClearingRebuild(pipeline, value.mapping(), current);
                     var original = activeScope(pipeline, value.mapping());
                     if (current.isPresent() && !current.orElseThrow().scope().equals(original)) throw refused();
                     var desired = current.filter(valueAtStart -> !valueAtStart.deleted()).map(PipelineIntentSnapshot::desired);
@@ -420,11 +414,30 @@ final class ThreeLayerStorePort implements StorePort {
                 });
             }
             @Override public StartIntent readForStart(String pipeline) {
-                var original = scope(pipeline);
+                PipelineIntentScope original;
+                if (pass != null || control != null) {
+                    original = scope(pipeline);
+                } else {
+                    var mapping = currentMapping(pipeline);
+                    if (mapping.phase() == PipelineStateMapping.Phase.REBUILDING) {
+                        rejectClearingRebuild(pipeline, mapping, configuration.intents().load(pipeline));
+                    }
+                    original = activeScope(pipeline, mapping);
+                }
                 var current = configuration.intents().load(pipeline);
                 if (current.isPresent() && !current.orElseThrow().scope().equals(original)) throw refused();
                 return new StartIntent(current.filter(value -> !value.deleted()).map(PipelineIntentSnapshot::desired),
                         Optional.of(original), current.map(PipelineIntentSnapshot::intentRevision).orElse(0L));
+            }
+            private void rejectClearingRebuild(String pipeline, PipelineStateMapping mapping,
+                    Optional<PipelineIntentSnapshot> current) {
+                if (mapping.phase() == PipelineStateMapping.Phase.REBUILDING
+                        && current.filter(intent -> !intent.deleted()
+                                && intent.desired().purgeState()
+                                && intent.scope().equals(mappingScope(pipeline, mapping))).isPresent()) {
+                    throw new TapstateException(IoError.CLEARING_PIPELINE_INPUT_CONFLICT,
+                            Map.of("pipeline", pipeline, "id", pipeline), null);
+                }
             }
             @Override public void saveStart(DesiredState desired, StartIntent original) {
                 saveStart(desired, original, Optional.empty());

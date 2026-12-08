@@ -1058,6 +1058,103 @@ class MongoCachePipelineRebuildsIT {
             assertCode(() -> f.configuration.requiredNotes().read(token,"late"),IoError.NOTE_SCOPE_UNAVAILABLE);
         });
     }
+
+    @Test void clearingRebuildAfterDeleteAndRecreateSucceedsWithoutStaleRebuildMarker() {
+        withFixture(f -> {
+            // Generation 1 -> 2: first rebuild writes pipelineRebuild onto workload_claims.
+            var firstRebuild = f.pending(0);
+            var firstReceipt = f.rebuilds().prepare(firstRebuild, f.node, TTL, AT);
+            f.configuration.rebuilds().complete(firstReceipt);
+            assertThat(f.claim().containsKey("pipelineRebuild")).isTrue();
+            var gen2Scope = firstRebuild.request().targetScope();
+            var gen2Acquired = f.domain.workloadClaims(f.business).acquirePipeline(gen2Scope, OWNER, 1, TTL).claim();
+            var gen2Claim = f.domain.workloadClaims(f.business).advanceExecution(
+                    gen2Acquired, 1, java.util.Set.of(OWNER.nodeId())).orElseThrow();
+
+            // Delete (retire) generation 2.
+            var pipeline = f.configuration.artifacts().get("flow").orElseThrow();
+            var deleteReq = new PipelineRetirementRequest("delete-after-rebuild", gen2Scope, CanonicalHash.of(pipeline),
+                    java.util.Optional.of(new PipelineRetirementRequest.CacheOriginal(
+                            WorkloadClaimFence.from(gen2Claim), f.state().getLong("epoch"))));
+            var pendingDelete = f.configuration.retirements().begin(deleteReq);
+            var retiredReceipt = f.domain.pipelineRetirements(f.business, ACTIVE).retire(pendingDelete, f.node);
+            f.configuration.retirements().complete(retiredReceipt);
+
+            // Recreate with the same pipeline ID (generation 3).
+            f.configuration.artifacts().create(pipeline);
+            var gen3Scope = new PipelineIntentScope(f.scope.clusterId(), 1, f.scope.cacheIncarnation(), "flow", 3);
+            var authority = ((FirstPipelineCreationResult.Issued)
+                    f.configuration.preparations().issueFirstCreate(gen3Scope, f.node)).creation();
+            var reservation = f.domain.pipelinePreparations(f.business, ACTIVE).reserveFirst(authority, TTL);
+            var prepared = f.domain.pipelinePreparations(f.business, ACTIVE).seed(reservation, f.configuration.preparations(), AT);
+            f.configuration.preparations().complete(prepared);
+
+            // Start and then perform a clearing stop rebuild (generation 3 -> 4).
+            var tombstone = f.configuration.intents().load("flow").orElseThrow();
+            assertThat(f.configuration.intents().compareAndSet(gen3Scope, tombstone.intentRevision(),
+                    new DesiredState("flow", PipelineState.STOPPED, CanonicalHash.of(pipeline), true))).isTrue();
+            var secondRebuild = f.pending(f.state().getLong("epoch"));
+            assertThat(f.claim().containsKey("pipelineRebuild")).isFalse();
+            var secondReceipt = f.rebuilds().prepare(secondRebuild, f.node, TTL, AT);
+            var completed = f.configuration.rebuilds().complete(secondReceipt);
+            assertThat(completed.scope().stateGeneration()).isEqualTo(4);
+            assertThat(f.claim().get("pipelineRebuild", Document.class).getString("preparationId"))
+                    .isEqualTo(secondRebuild.preparationId());
+        });
+    }
+
+    @Test void clearingRebuildRecoversLegacyPreRetirementRebuildMarkerAndRejectsCorruption() {
+        withFixture(f -> {
+            // Generation 1 -> 2: capture the valid gen-2 pipelineRebuild marker.
+            var firstRebuild = f.pending(0);
+            var firstReceipt = f.rebuilds().prepare(firstRebuild, f.node, TTL, AT);
+            f.configuration.rebuilds().complete(firstReceipt);
+            Document legacyMarker = f.claim().get("pipelineRebuild", Document.class);
+            var gen2Scope = firstRebuild.request().targetScope();
+            var gen2Acquired = f.domain.workloadClaims(f.business).acquirePipeline(gen2Scope, OWNER, 1, TTL).claim();
+            var gen2Claim = f.domain.workloadClaims(f.business).advanceExecution(
+                    gen2Acquired, 1, java.util.Set.of(OWNER.nodeId())).orElseThrow();
+
+            // Delete gen 2 and recreate as gen 3.
+            var pipeline = f.configuration.artifacts().get("flow").orElseThrow();
+            var deleteReq = new PipelineRetirementRequest("delete-legacy", gen2Scope, CanonicalHash.of(pipeline),
+                    java.util.Optional.of(new PipelineRetirementRequest.CacheOriginal(
+                            WorkloadClaimFence.from(gen2Claim), f.state().getLong("epoch"))));
+            var pendingDelete = f.configuration.retirements().begin(deleteReq);
+            var retiredReceipt = f.domain.pipelineRetirements(f.business, ACTIVE).retire(pendingDelete, f.node);
+            f.configuration.retirements().complete(retiredReceipt);
+
+            f.configuration.artifacts().create(pipeline);
+            var gen3Scope = new PipelineIntentScope(f.scope.clusterId(), 1, f.scope.cacheIncarnation(), "flow", 3);
+            var authority = ((FirstPipelineCreationResult.Issued)
+                    f.configuration.preparations().issueFirstCreate(gen3Scope, f.node)).creation();
+            var reservation = f.domain.pipelinePreparations(f.business, ACTIVE).reserveFirst(authority, TTL);
+            var prepared = f.domain.pipelinePreparations(f.business, ACTIVE).seed(reservation, f.configuration.preparations(), AT);
+            f.configuration.preparations().complete(prepared);
+
+            var tombstone = f.configuration.intents().load("flow").orElseThrow();
+            assertThat(f.configuration.intents().compareAndSet(gen3Scope, tombstone.intentRevision(),
+                    new DesiredState("flow", PipelineState.STOPPED, CanonicalHash.of(pipeline), true))).isTrue();
+            var secondRebuild = f.pending(f.state().getLong("epoch"));
+
+            // Corrupted pre-retirement markers must still be rejected with DOCUMENT_UNREADABLE.
+            Document badPrep = new Document(legacyMarker).append("preparationId", java.util.UUID.randomUUID().toString());
+            f.claims().updateOne(new Document("_id.resourceId", "flow"), new Document("$set", new Document("pipelineRebuild", badPrep)));
+            assertCode(() -> f.rebuilds().prepare(secondRebuild, f.node, TTL, AT), IoError.DOCUMENT_UNREADABLE);
+
+            Document badExtra = new Document(legacyMarker).append("unexpected", true);
+            f.claims().updateOne(new Document("_id.resourceId", "flow"), new Document("$set", new Document("pipelineRebuild", badExtra)));
+            assertCode(() -> f.rebuilds().prepare(secondRebuild, f.node, TTL, AT), IoError.DOCUMENT_UNREADABLE);
+
+            // Re-inject the exact genuine pre-retirement legacy marker written before deletion.
+            f.claims().updateOne(new Document("_id.resourceId", "flow"), new Document("$set", new Document("pipelineRebuild", legacyMarker)));
+            var secondReceipt = f.rebuilds().prepare(secondRebuild, f.node, TTL, AT);
+            var completed = f.configuration.rebuilds().complete(secondReceipt);
+            assertThat(completed.scope().stateGeneration()).isEqualTo(4);
+            assertThat(f.claim().get("pipelineRebuild", Document.class).getString("preparationId"))
+                    .isEqualTo(secondRebuild.preparationId());
+        });
+    }
     @Test void currentConnectorVersionsReuseOneFullBindingAuditInTheirReadSnapshot() {
         withFixture(f -> {
             var intents = f.configuration.intents();

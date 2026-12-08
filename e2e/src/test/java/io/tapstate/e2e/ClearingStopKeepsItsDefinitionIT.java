@@ -358,6 +358,62 @@ class ClearingStopKeepsItsDefinitionIT {
         }
     }
 
+    @Test void clearingStopCompletesAfterDeleteRecreateAndRejectsKeepingStopWhileRebuilding(@TempDir Path directory)
+            throws Exception {
+        var fixture = setup(directory);
+        try (var mongo = ClearStateCompletionInterleaving.startMongo("--setParameter", "enableTestCommands=1");
+                var storage = PreparedNativeStore.createOn(mongo);
+                var server = InProcessServer.startPrepared(storage);
+                var config = inspection(storage)) {
+            var control = startFixture(storage, server, fixture);
+            // Generation 1 -> 2: first clearing stop writes pipelineRebuild onto workload_claims.
+            var firstClear = requestClear(control, config);
+            awaitSuccessor(server, config, firstClear);
+            awaitState(server, control, PipelineState.STOPPED);
+
+            // Delete generation 2 and recreate with the same pipeline ID (generation 3).
+            control.deleteArtifact(PIPELINE, control.contentHash(PIPELINE));
+            control.apply(fixture.workspace());
+            control.startAnswering(PIPELINE, "target-not-empty", "keep");
+            awaitState(server, control, PipelineState.RUNNING);
+
+            // Request a clearing stop on generation 3 and pause CACHE prepare while CONFIG is REBUILDING.
+            var secondClear = requestClear(control, config);
+            try (var client = MongoClients.create(storage.cacheUri())) {
+                var admin = client.getDatabase("admin");
+                String failPoint = "hangDuringBatchUpdate";
+                String cleanup = storage.cacheDatabase() + "." + SystemCollections.CACHE_OPERATOR_CLEANUP.collectionName();
+                long entered = admin.runCommand(new Document("configureFailPoint", failPoint)
+                                .append("mode", "alwaysOn").append("data", new Document("nss", cleanup)))
+                        .get("count", Number.class).longValue();
+                CompletableFuture<Void> convergence = null;
+                try {
+                    convergence = CompletableFuture.runAsync(() -> assertThat(server.publishObservationsOnce()).isEqualTo(1));
+                    admin.runCommand(new Document("waitForFailPoint", failPoint)
+                            .append("timesEntered", entered + 1).append("maxTimeMS", BOUND.toMillis()));
+                    assertThat(mapping(config).phase()).isEqualTo(PipelineStateMapping.Phase.REBUILDING);
+
+                    var keepStop = control.sourceResponse("POST", STOP_PATH, Map.of("purgeState", false), null);
+                    var refusal = ControlPlane.interpretRefusal(keepStop.statusCode(), keepStop.body(), "keeping stop");
+                    assertThat(refusal.status()).isEqualTo(409);
+                    assertThat(refusal.code()).isEqualTo(IoError.CLEARING_PIPELINE_INPUT_CONFLICT.code());
+                    assertThat(refusal.params()).containsEntry("pipeline", PIPELINE).containsEntry("id", PIPELINE);
+
+                    var repeatClear = control.sourceResponse("POST", STOP_PATH, Map.of("purgeState", true), null);
+                    assertThat(repeatClear.statusCode()).isEqualTo(200);
+                } finally {
+                    admin.runCommand(new Document("configureFailPoint", failPoint).append("mode", "off"));
+                    if (convergence != null) convergence.get(BOUND.toSeconds(), TimeUnit.SECONDS);
+                }
+            }
+
+            var gen4 = awaitSuccessor(server, config, secondClear);
+            assertThat(gen4.stateGeneration()).isEqualTo(secondClear.scope().stateGeneration() + 1);
+            awaitState(server, control, PipelineState.STOPPED);
+            control.deleteArtifact(PIPELINE, control.contentHash(PIPELINE));
+        }
+    }
+
     private static MongoConfigurationDomain inspection(PreparedNativeStore storage) {
         return MongoConfigurationDomain.openExisting(new MongoConnectionSettings(storage.configurationUri(), null, BOUND));
     }

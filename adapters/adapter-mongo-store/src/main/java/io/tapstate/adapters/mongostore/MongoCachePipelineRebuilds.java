@@ -250,7 +250,7 @@ final class MongoCachePipelineRebuilds implements PipelineCacheRebuilds {
                 || !target.equals(MongoPipelinePreparationFacts.scope(state.get("scope", Document.class)))
                 || MongoCachePipelinePreparations.phase(row, target) != PipelineCachePreparations.Phase.PREPARED
                 || !original.preparationId().equals(row.get("pipelinePreparation", Document.class).get("preparationId"))) throw fenced();
-        requirePriorMarker(row, target, original.preparationId(), state);
+        if (!requirePriorMarker(row, target, original.preparationId(), state)) throw fenced();
         var marker = row.get("pipelineRebuild", Document.class);
         var claim = WorkloadClaimDocuments.readPipeline(marker.get("claim", Document.class));
         var current = new MongoWorkloadClaimStore(SystemCollections.CACHE_WORKLOAD_CLAIMS.on(database))
@@ -268,8 +268,9 @@ final class MongoCachePipelineRebuilds implements PipelineCacheRebuilds {
                         .equals(MongoPipelineStateRebuilds.originalFullInputs(full))) throw fenced();
     }
 
-    static void requirePriorMarker(Document row, PipelineIntentScope scope, String preparationId, Document state) {
-        if (!row.containsKey("pipelineRebuild")) return;
+    /** Validates a stored rebuild marker and returns true only when it belongs to the current scope. */
+    static boolean requirePriorMarker(Document row, PipelineIntentScope scope, String preparationId, Document state) {
+        if (!row.containsKey("pipelineRebuild")) return false;
         try {
             var marker = row.get("pipelineRebuild", Document.class);
             if (marker == null || !marker.keySet().equals(Set.of("formatVersion", "operationId", "confirmationHash", "originalScope", "targetScope",
@@ -278,15 +279,15 @@ final class MongoCachePipelineRebuilds implements PipelineCacheRebuilds {
                     || !(marker.get("operationId") instanceof String operation) || operation.isBlank()
                     || !(marker.get("confirmationHash") instanceof String hash) || !hash.matches("[0-9a-f]{64}")
                     || !(marker.get("checkpointEpoch") instanceof Long epoch) || epoch < 1 || epoch > state.getLong("epoch")
-                    || !(marker.get("runtimeWriteFence") instanceof Long writeFence) || writeFence < 2 || writeFence > state.getLong("runtimeWriteFence")
-                    || !preparationId.equals(marker.get("preparationId"))) throw unreadable(scope);
+                    || !(marker.get("runtimeWriteFence") instanceof Long writeFence) || writeFence < 2 || writeFence > state.getLong("runtimeWriteFence"))
+                throw unreadable(scope);
             for (String field : List.of("preparationId", "previousPreparationId")) {
                 String id = marker.getString(field);
                 if (!java.util.UUID.fromString(id).toString().equals(id)) throw unreadable(scope);
             }
             var prior = MongoPipelinePreparationFacts.scope(marker.get("originalScope", Document.class));
             var target = MongoPipelinePreparationFacts.scope(marker.get("targetScope", Document.class));
-            if (!target.equals(scope) || !prior.pipelineId().equals(target.pipelineId()) || prior.stateGeneration() + 1 != target.stateGeneration()
+            if (!prior.pipelineId().equals(target.pipelineId()) || prior.stateGeneration() + 1 != target.stateGeneration()
                     || !new CacheBusinessScope(prior.clusterId(), prior.bindingVersion(), prior.cacheIncarnation())
                             .equals(new CacheBusinessScope(target.clusterId(), target.bindingVersion(), target.cacheIncarnation()))) throw unreadable(scope);
             var issuer = WorkloadClaimDocuments.readNode(marker.get("issuerNode", Document.class));
@@ -294,7 +295,28 @@ final class MongoCachePipelineRebuilds implements PipelineCacheRebuilds {
             if (!issuer.key().clusterId().equals(scope.clusterId()) || !claim.key().clusterId().equals(scope.clusterId())
                     || !claim.key().resourceId().equals(scope.pipelineId()) || !claim.owner().equals(issuer.owner()) || claim.claimGeneration() < 2
                     || claim.claimGeneration() > row.getLong("claimGeneration") || claim.executionGeneration() > row.getLong("executionGeneration")) throw unreadable(scope);
+            if (target.equals(scope)) {
+                if (!preparationId.equals(marker.get("preparationId"))) throw unreadable(scope);
+                return true;
+            }
+            if (isPreRetirementRebuildMarker(row, scope, marker, target, epoch, writeFence, claim)) return false;
+            throw unreadable(scope);
         } catch (IllegalArgumentException | NullPointerException | ClassCastException invalid) { throw unreadable(scope); }
+    }
+    private static boolean isPreRetirementRebuildMarker(Document row, PipelineIntentScope scope, Document marker,
+            PipelineIntentScope target, long epoch, long writeFence, WorkloadClaimFence claim) {
+        if (!(row.get("pipelineRetirement") instanceof Document retiredDoc)) return false;
+        var retired = MongoPipelineRetirementFacts.cache(retiredDoc);
+        if (!MongoPipelineRetirementFacts.sameBusiness(scope, retired.scope())
+                || !scope.pipelineId().equals(retired.scope().pipelineId())
+                || scope.stateGeneration() != retired.scope().stateGeneration() + 1) return false;
+        if (!MongoPipelineRetirementFacts.sameBusiness(scope, target)
+                || !scope.pipelineId().equals(target.pipelineId())
+                || target.stateGeneration() > retired.scope().stateGeneration()) return false;
+        if (target.equals(retired.scope()) && !retired.preparationId().equals(marker.get("preparationId"))) return false;
+        return epoch < retired.epoch() && writeFence < retired.writeFence()
+                && claim.claimGeneration() < retired.claim().claimGeneration()
+                && claim.executionGeneration() <= retired.claim().executionGeneration();
     }
     private static TapstateException unreadable(PipelineIntentScope scope) {
         return new TapstateException(IoError.DOCUMENT_UNREADABLE, java.util.Map.of("id", scope.pipelineId(), "field", "pipeline-rebuild"), null);

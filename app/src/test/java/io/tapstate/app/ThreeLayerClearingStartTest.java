@@ -58,4 +58,35 @@ class ThreeLayerClearingStartTest {
         }
         verify(intents, times(2)).load("pipeline");
     }
+
+    @org.junit.jupiter.api.Test
+    void retainedTransitionDuringClearingStopRebuildReportsConflictInsteadOfFenced() {
+        var configuration = mock(MongoConfigurationDomain.class);
+        var bound = mock(StorageRuntime.Bound.class);
+        var mappings = mock(PipelineStateMappings.class);
+        var intents = mock(PipelineIntentStore.class);
+        var scope = new PipelineIntentScope("cluster", 1, "cache", "pipeline", 2);
+        when(bound.preparation()).thenReturn(new CachePreparation("setup",
+                new CacheAuthScope("cluster", 1, StorageBinding.Mode.OP, "cache", 1)));
+        when(configuration.pipelineStates()).thenReturn(mappings);
+        when(mappings.read("pipeline")).thenReturn(Optional.of(
+                new PipelineStateMapping("pipeline", 2, PipelineStateMapping.Phase.REBUILDING, "full-pending")));
+        when(configuration.intents()).thenReturn(intents);
+        String hash = "b".repeat(64);
+        when(intents.load("pipeline")).thenReturn(Optional.of(new PipelineIntentSnapshot(scope, 7,
+                new DesiredState("pipeline", PipelineState.STOPPED, hash, true))));
+        var port = new ThreeLayerStorePort(configuration, bound, original -> {});
+        var store = port.desired();
+
+        assertThatThrownBy(() -> store.readForRetainedTransition("pipeline"))
+                .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                    assertThat(failure.code()).isEqualTo(IoError.CLEARING_PIPELINE_INPUT_CONFLICT);
+                    assertThat(failure.args()).containsEntry("pipeline", "pipeline").containsEntry("id", "pipeline");
+                });
+        assertThatThrownBy(() -> store.readForStart("pipeline"))
+                .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                    assertThat(failure.code()).isEqualTo(IoError.CLEARING_PIPELINE_INPUT_CONFLICT);
+                    assertThat(failure.args()).containsEntry("pipeline", "pipeline").containsEntry("id", "pipeline");
+                });
+    }
 }
