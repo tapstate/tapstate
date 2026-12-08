@@ -725,6 +725,21 @@ class HostedMcpAuthoringTest {
         assertThat(switched.path("profileId").asString()).isEqualTo("replica-mysql");
         assertThat(switched.has("description")).isFalse();
         assertThat(switched.has("tables")).isFalse();
+
+        // Metadata-only update on a MongoDB alias Source preserves its stored credentialed URI without leaking it.
+        String mongoUri = "mongodb://pilot:" + SECRET_PASSWORD + "@" + SECRET_HOST + ":27017/orders";
+        artifacts.seed(new SourceResource("aliyun_mongo_orders", new Metadata(Map.of(), "Before"),
+                "aliyun-db-mongodb", Map.of("isUri", true, "uri", mongoUri),
+                SourceMode.SNAPSHOT, null, null, null));
+        String mongoHash = CanonicalHash.of(artifacts.get("aliyun_mongo_orders").orElseThrow());
+        var mongoUpdated = callTool("source_update", Map.of(
+                "id", "aliyun_mongo_orders", "expectedContentHash", mongoHash, "description", "After"),
+                scopes, CLUSTER_A);
+        assertThat(isToolError(mongoUpdated)).as(mongoUpdated.body()).isFalse();
+        assertThat(mongoUpdated.body()).doesNotContain(SECRET_HOST, SECRET_PASSWORD, "uri");
+        SourceResource updatedMongo = (SourceResource) artifacts.get("aliyun_mongo_orders").orElseThrow();
+        assertThat(updatedMongo.metadata().description()).isEqualTo("After");
+        assertThat(updatedMongo.config()).containsEntry("uri", mongoUri);
     }
 
     @Test
