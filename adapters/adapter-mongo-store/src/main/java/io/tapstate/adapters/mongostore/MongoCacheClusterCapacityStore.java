@@ -424,8 +424,11 @@ final class MongoCacheClusterCapacityStore implements ClusterCapacityStore {
     static View view(Document profile) {
         if (profile.getLong(PROFILE) == 0) return null;
         var used = new TreeMap<String, ClusterCapacity>();
-        if (profile.containsKey(USAGE)) for (var row : profile.getList(USAGE, Document.class))
-            if (used.put(row.getString("member"), amount(row.get(DEMAND, Document.class))) != null) throw unreadable();
+        if (profile.containsKey(USAGE)) {
+            for (var row : profile.getList(USAGE, Document.class)) {
+                if (used.put(row.getString("member"), amount(row.get(DEMAND, Document.class))) != null) throw unreadable();
+            }
+        }
         var refusal = profile.get(REFUSAL, Document.class);
         return new View(profile.getLong(PROFILE), profile.getString("profileHash"), inputs(profile),
                 ceiling(profile), used, refusal == null ? null

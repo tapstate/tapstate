@@ -145,7 +145,7 @@ public final class NestDag {
         if (!vertex.isAssembler()) {
             // Read, emitted and parking copies of pending rows; parked read, output, merge work and result.
             long fixed = Math.addExact(Math.multiplyExact(3, settings.pendingAllowedIn(map)), Math.multiplyExact(4, parked));
-            return new io.tapstate.runtime.engine.VertexBufferBound(Math.addExact(fixed, DrainFolding.MAX_KEYS_HELD + 2), 0, true);
+            return new io.tapstate.runtime.engine.VertexBufferBound(Math.addExact(fixed, DrainFolding.MAX_KEYS_HELD + 2L), 0, true);
         }
         long elements = settings.elementsAllowedIn(map);
         long references = Math.multiplyExact(DrainFolding.MAX_KEYS_HELD,
