@@ -762,6 +762,34 @@ class ObservationPublisherTest {
     }
 
     @Test
+    void unavailableCaptureMeasurementsDoNotHideAStopRefusal() {
+        var closed = new java.util.concurrent.atomic.AtomicBoolean();
+        var unavailable = new TapstateException(IoError.PIPELINE_INTENT_FENCED, Map.of(), null);
+        var refusal = new ObservationFailure(IoError.SRS_CHECKPOINT_UNPROVEN.code(), Map.of("chain", "orders"));
+        var wired = new ObservationPublisher(state, observations, id -> OptionalLong.of(17),
+                id -> { if (closed.get()) throw unavailable; return Map.of("orders", "original-position"); },
+                id -> new SnapshotReading(Map.of("orders", new TableSnapshot(1, 1L, 100, true)), T0));
+        state.seed("orders", PipelineState.RUNNING);
+        var previous = wired.publish("orders").orElseThrow();
+        closed.set(true);
+
+        var scope = new io.tapstate.spi.store.PipelineIntentScope("cluster", 1, "cache", "orders", 1);
+        var publication = wired.publishStopRefusalScoped(scope, state.read("orders").orElseThrow(),
+                state, observations, refusal).orElseThrow();
+
+        assertThat(publication.measured()).isFalse();
+        var published = publication.observation();
+        assertThat(observations.read("orders")).contains(published);
+        assertThat(published.state()).isEqualTo(PipelineState.RUNNING);
+        assertThat(published.failure()).isEqualTo(refusal);
+        assertThat(published.snapshot()).isEqualTo(previous.snapshot());
+        assertThat(published.positions()).isEqualTo(previous.positions());
+        assertThat(published.metrics()).isEqualTo(previous.metrics());
+        assertThat(published.facts()).isEqualTo(previous.facts());
+        assertThat(published.initialLoad()).isEqualTo(previous.initialLoad());
+    }
+
+    @Test
     void aFailedCheckpointWithoutAPreviousObservationNeedsNoInventedMeasurement() {
         var unavailable = new TapstateException(IoError.SRS_CONSUMER_UNAVAILABLE, Map.of("chain", "orders"), null);
         var cause = new ObservationFailure(unavailable.code().code(), Map.of("chain", "orders"));

@@ -127,6 +127,27 @@ class ThreeLayerObservationTest {
         }
     }
 
+    @ParameterizedTest @ValueSource(booleans = {false, true})
+    void explainDiscardsASuccessfulStopCheckpointReadAfterTheOriginalMappingChanges(boolean replaced) {
+        var f = new Fixture();
+        var states = f.stopCheckpoints();
+        var running = CheckpointDoc.initial("pipeline", StateJson.of(PipelineState.RUNNING), Instant.EPOCH);
+        when(states.read("pipeline")).thenReturn(Optional.of(running));
+        var before = f.explain();
+        assertThat(before.pending().reason()).isEqualTo(PipelineExplanation.PendingReason.STOP_PENDING);
+        when(states.read("pipeline")).thenAnswer(call -> {
+            f.mapping.set(replaced
+                    ? new PipelineStateMapping("pipeline", 2, PipelineStateMapping.Phase.ACTIVE, null)
+                    : new PipelineStateMapping("pipeline", 1, PipelineStateMapping.Phase.REBUILDING, "clear"));
+            return Optional.of(running);
+        });
+
+        var after = f.explain();
+        assertThat(after.state()).isEqualTo(before.state());
+        assertThat(after.kind()).isEqualTo(before.kind());
+        assertThat(after.pending()).isNull();
+    }
+
     @Test void explainPropagatesAnUnrelatedCheckpointReadFailureEvenDuringRebuild() {
         var f = new Fixture();
         var states = f.stopCheckpoints();

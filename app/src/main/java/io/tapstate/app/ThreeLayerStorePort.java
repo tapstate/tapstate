@@ -666,8 +666,9 @@ final class ThreeLayerStorePort implements StorePort {
         if (mapping == null || mapping.phase() != PipelineStateMapping.Phase.ACTIVE
                 || !intent.scope().equals(mappingScope(pipeline, mapping)))
             return false;
+        boolean pending;
         try {
-            return readCheckpoint(pipeline, intent.scope())
+            pending = readCheckpoint(pipeline, intent.scope())
                     .filter(checkpoint -> StateJson.parse(checkpoint.stateJson()) != PipelineState.STOPPED)
                     .isPresent();
         } catch (TapstateException failure) {
@@ -677,6 +678,7 @@ final class ThreeLayerStorePort implements StorePort {
                 throw failure;
             return false;
         }
+        return pending && configuration.pipelineStates().read(pipeline).filter(mapping::equals).isPresent();
     }
 
     private Optional<CheckpointDoc> readCheckpoint(String pipeline, PipelineIntentScope original) {

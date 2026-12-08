@@ -73,23 +73,39 @@ class NativeStopCompletionIT {
                     assertThat(first.advertisedControlUrl()).isEqualTo(first.baseUrl());
                     assertThat(first.stopPublishingObservationsAndAwaitWorkers()).isOne();
                     first.awaitObservationWorkersIdle();
-                    var previousObservation = Await.answered("the original controller's observation",
-                            () -> control.observedAt(pipeline));
+                    Await.answered("the original controller's observation", () -> control.observedAt(pipeline));
                     var database = cache.getDatabase(storage.cacheDatabase());
                     var checkpoints = SystemCollections.CACHE_PIPELINE_STATE.on(database);
                     var observations = SystemCollections.CACHE_PIPELINE_OBSERVATION.on(database);
+                    var claims = SystemCollections.CACHE_WORKLOAD_CLAIMS.on(database);
                     var key = new Document("_id", pipeline);
+                    var driver = new Document("resourceId", pipeline).append("resourceType", "PIPELINE_ACTUATION");
 
                     first.withOriginalCaptureClosing(pipeline, expireJetResult, () -> next.stop(pipeline, false), () -> {
-                        var result = Await.answered("the successor to publish its first Stop result", READY,
-                                () -> java.util.Optional.ofNullable(observations.find(new Document("pipelineId", pipeline)
-                                        .append("observedAt", new Document("$gt", java.util.Date.from(previousObservation))))
-                                        .sort(new Document("observedAt", -1)).first()));
+                        var checkpoint = Await.answered("the successor to reserve Stop", READY,
+                                () -> java.util.Optional.ofNullable(checkpoints.find(
+                                        new Document(key).append("stopReservation.completed", false)).first()));
+                        assertThat(checkpoint).as("the reserved checkpoint stays running").containsEntry("stateJson", "RUNNING");
+                        var reservation = checkpoint.get("stopReservation", Document.class);
+                        var claim = claims.find(driver).first();
+                        assertThat(claim).containsEntry("ownerNodeId", TwoMemberCluster.NODE_B);
+                        // Wait for a fresh publication while the exact reservation is held and the original close is blocked.
+                        var resultKey = new Document("_id.scope", checkpoint.get("scope"))
+                                .append("_id.epoch", reservation.get("stopCompletionPermit", Document.class).getLong("checkpointEpoch"))
+                                .append("_id.claimGeneration", claim.getLong("claimGeneration"))
+                                .append("_id.executionGeneration", claim.getLong("executionGeneration"))
+                                .append("_id.topologyRevision", claim.getLong("topologyRevision"))
+                                .append("_id.node", TwoMemberCluster.NODE_B)
+                                .append("_id.boot", claim.getString("ownerBootId"))
+                                .append("state", "RUNNING")
+                                .append("observedAt", new Document("$gt", java.util.Date.from(java.time.Instant.now())));
+                        var result = Await.answered("the successor to publish while processing the reserved Stop", READY,
+                                () -> java.util.Optional.ofNullable(observations.find(resultKey).first()));
 
                         assertThat(next.pipelineControllerOf(pipeline)).contains(TwoMemberCluster.NODE_B);
                         assertThat(checkpoints.find(key).first())
                                 .as("the successor retains the running checkpoint and exact Stop reservation")
-                                .containsEntry("stateJson", "RUNNING").containsKey("stopReservation");
+                                .containsEntry("stateJson", "RUNNING").containsEntry("stopReservation", reservation);
                         assertThat(result.get("metrics", Document.class))
                                 .as("a pending close publishes no reconciliation failure")
                                 .doesNotContainKey("reconcileFailuresInARow");

@@ -2006,11 +2006,12 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
             if(tail!=null)tail.close();runtime.stopOpenings(guard);ioExitConfirmed=true;
         }
         void close(){reportsLive.set(false);closeIo();}
+        boolean awaitingPhysicalExit() { return !live.get() && !ioExitConfirmed; }
     }
     private boolean needed(Owner owner) {
         // Report expiry does not prove that an interrupted or failed physical close has finished.
         var physical = owner.physical;
-        if(physical!=null && !physical.live.get() && !physical.ioExitConfirmed)return true;
+        if(physical!=null && physical.awaitingPhysicalExit())return true;
         if(closed.get())return false;
         if(owner.drainingReports())return owner.reportTimeRemaining()&&physical!=null&&physical.reports.hasPendingReports();
         if(owner.sessions.stream().anyMatch(original -> driving.get().test(original.pipelineId())
@@ -2680,7 +2681,15 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         }
         try {
             try {
-                if (!owner.ended.get() && needed(owner)) return;
+                if (!owner.ended.get()) {
+                    var physical = owner.physical;
+                    // Keep this session available to retry any unfinished close from its opening.
+                    if (physical != null && physical.awaitingPhysicalExit()) {
+                        physical.close();
+                        owner.physical = null;
+                    }
+                    if (needed(owner)) return;
+                }
             } catch (TapstateException fenced) {
                 // Handoff may end this exact shared owner while Stop holds its retirement reservation.
                 if (!owner.ended.get() || !duringHandoff(owner, fenced)) throw fenced;

@@ -1135,6 +1135,11 @@ public final class ObservationPublisher {
                     startupEvidence = nativeDelivery.startupEvidence();
                 }
             } catch (TapstateException unavailable) {
+                if (!countExecutionFailure && unavailable.code() == IoError.PIPELINE_INTENT_FENCED) {
+                    var retained = retainStopRefusal(pipelineId, actual, carried, observations, at);
+                    save(observations, retained, checkpoint.epoch(), scope);
+                    return Optional.of(new Publication(retained, false));
+                }
                 if (actual != PipelineState.FAILED) throw unavailable;
                 // A durable failure must remain visible when its own damaged recovery data cannot be
                 // measured. Retain only the previous positions/load and the locally witnessed failures;
@@ -1175,6 +1180,17 @@ public final class ObservationPublisher {
             // at the time it was published, rather than reading it back or measuring it again.
             return Optional.of(new Publication(published, true, startupEvidence));
         });
+    }
+
+    private static Observation retainStopRefusal(String pipelineId, PipelineState actual, ObservationFailure refusal,
+            ObservationStore observations, Instant at) {
+        var previous = observations.read(pipelineId).orElse(null);
+        if (previous == null) return new Observation(pipelineId, actual, Map.of(), Map.of(), Map.of(), refusal, at);
+        var metrics = new LinkedHashMap<>(previous.metrics());
+        metrics.remove(RECONCILE_STREAK_FLAT);
+        var facts = previous.facts().stream().filter(fact -> !fact.name().equals(RECONCILE_STREAK_METRIC)).toList();
+        return new Observation(pipelineId, actual, metrics, previous.snapshot(), previous.positions(),
+                refusal, at, facts, previous.initialLoad());
     }
 
     private record Movement(List<MetricFact> facts, DeliveryReading nativeDelivery, ResumeMetrics.Publication continuation) {}

@@ -326,31 +326,30 @@ final class InProcessServer implements ServerHandle {
             var endTenure = held.getClass().getDeclaredMethod("endTenure");
             endTenure.setAccessible(true);
             var started = new java.util.concurrent.CompletableFuture<Thread>();
-            java.util.concurrent.Future<?> close;
-            // Retirement marks the session as stopping before taking the receipt monitor to close its IO.
-            synchronized (receipts) {
-                close = worker.submit(() -> {
-                    started.complete(Thread.currentThread());
-                    retire.invoke(captures, original, fence);
-                    return null;
-                });
-                var thread = started.get(5, java.util.concurrent.TimeUnit.SECONDS);
-                var threads = java.lang.management.ManagementFactory.getThreadMXBean();
-                Await.until("the original capture to enter retirement before closing its IO",
-                        java.time.Duration.ofSeconds(10), () -> {
-                            var info = threads.getThreadInfo(thread.threadId());
-                            return info != null && info.getLockInfo() != null
-                                    && info.getLockInfo().getIdentityHashCode() == System.identityHashCode(receipts);
-                        }, () -> "original retirement thread=" + threads.getThreadInfo(thread.threadId()));
-                requestStop.run();
-                endTenure.invoke(held);
-                whileClosing.run();
-            }
+            var close = new java.util.concurrent.FutureTask<Void>(() -> {
+                started.complete(Thread.currentThread());
+                retire.invoke(captures, original, fence);
+                return null;
+            });
             try {
+                // Retirement marks the session as stopping before taking the receipt monitor to close its IO.
+                synchronized (receipts) {
+                    worker.execute(close);
+                    var thread = started.get(5, java.util.concurrent.TimeUnit.SECONDS);
+                    var threads = java.lang.management.ManagementFactory.getThreadMXBean();
+                    Await.until("the original capture to enter retirement before closing its IO",
+                            java.time.Duration.ofSeconds(10), () -> {
+                                var info = threads.getThreadInfo(thread.threadId());
+                                return info != null && info.getLockInfo() != null
+                                        && info.getLockInfo().getIdentityHashCode() == System.identityHashCode(receipts);
+                            }, () -> "original retirement thread=" + threads.getThreadInfo(thread.threadId()));
+                    requestStop.run();
+                    endTenure.invoke(held);
+                    whileClosing.run();
+                }
                 close.get(15, java.util.concurrent.TimeUnit.SECONDS);
-            } catch (java.util.concurrent.TimeoutException expired) {
+            } finally {
                 close.cancel(true);
-                throw expired;
             }
         }
     }

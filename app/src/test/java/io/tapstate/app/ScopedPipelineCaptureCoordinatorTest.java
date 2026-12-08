@@ -1841,6 +1841,37 @@ class ScopedPipelineCaptureCoordinatorTest {
         return new OwnedShared(run, capture, tail, physical,prepared);
     }
 
+    @ParameterizedTest @ValueSource(booleans = {false, true})
+    void stopRetainsAnOpeningSessionUntilItsFailedPhysicalCloseSucceeds(boolean byScope) {
+        try (var f = new Fixture(ReadMode.SNAPSHOT_AND_CDC)) {
+            var opening = new TapstateException(ConnectorError.CAPTURE_FAILED,
+                    Map.of("connector", "fixture", "detail", "opening failed"), null);
+            var cleanup = new TapstateException(IoError.STORE_UNAVAILABLE, Map.of(), null);
+            var closeBlocked = new java.util.concurrent.atomic.AtomicBoolean(true);
+            doAnswer(call -> {
+                if (call.getArgument(0) == f.tailGuard.get() && closeBlocked.get()) throw cleanup;
+                return null;
+            }).when(f.runtime).stopOpenings(any());
+            var held = ownedShared(f, true,
+                    run -> assertThatThrownBy(() -> run.startCapture("flow", f.snapshot(), f.models())).isSameAs(opening),
+                    () -> { throw opening; });
+            assertThat(opening.getSuppressed()).contains(cleanup);
+
+            var retire = (java.util.function.BooleanSupplier) () -> byScope
+                    ? f.coordinator.retireScopeForStop(SCOPE, PIPELINE) : f.coordinator.retireExact(ORIGINAL, PIPELINE);
+            try {
+                assertThatThrownBy(retire::getAsBoolean).isSameAs(cleanup);
+                assertThat(f.coordinator.hasScope(SCOPE)).isTrue();
+                verify(f.ownership, never()).release(held.claim());
+            } finally {
+                closeBlocked.set(false);
+            }
+            assertThat(retire.getAsBoolean()).isTrue();
+            assertThat(f.coordinator.hasScope(SCOPE)).isFalse();
+            verify(f.ownership).release(held.claim());
+        }
+    }
+
     @Test void aSharedTailOpeningFailureBelongsOnlyToTheRunThatOpenedIt() {
         try (var f = new Fixture(ReadMode.SNAPSHOT_AND_CDC)) {
             var failure = new TapstateException(ConnectorError.CAPTURE_FAILED,

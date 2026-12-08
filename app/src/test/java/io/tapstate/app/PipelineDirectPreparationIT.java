@@ -1179,7 +1179,12 @@ class PipelineDirectPreparationIT {
                         }
                     }
                     if (!attempt.equals("success")) {
-                        assertThatThrownBy(() -> start.get(10, java.util.concurrent.TimeUnit.SECONDS)).hasCauseInstanceOf(TapstateException.class);
+                        var failure = org.junit.jupiter.api.Assertions.assertThrows(java.util.concurrent.ExecutionException.class,
+                                () -> start.get(10, java.util.concurrent.TimeUnit.SECONDS));
+                        assertThat(failure.getCause()).isInstanceOfSatisfying(TapstateException.class, refused -> {
+                            if (attempt.equals("retire-quiet"))
+                                assertThat(refused.code()).isEqualTo(CaptureError.RECOVERY_PROGRESS_UNPROVEN);
+                        });
                         for (var callback : callbacks) {
                             assertThatThrownBy(() -> callback.get(5, java.util.concurrent.TimeUnit.SECONDS)).hasCauseInstanceOf(TapstateException.class);
                         }
