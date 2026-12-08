@@ -85,7 +85,7 @@ class StorageHttpAuthenticationTest {
                     new StorageConnectionProbe.Write(nanos[1], 1024), null));
             var response = request("tcs_fixture");
             assertThat(response.statusCode()).as(response.body()).isEqualTo(409);
-            assertThat(response.body()).contains("TS0210036").doesNotContain("testStamp", "expiresAt", "mongodb://");
+            assertThat(response.body()).contains("TS0210040").doesNotContain("testStamp", "expiresAt", "mongodb://");
         }
     }
 

@@ -499,7 +499,7 @@ public final class PipelineDraftCompiler {
             result.add(new Embed(related.id(), on,
                     shape,
                     relation.shape().hasPath() ? relation.path() : null,
-                    key, arrayKey, null, relation.tracksKeyChanges() ? Boolean.TRUE : null,
+                    key, arrayKey, null, relation.tracksKeyChanges() ? Boolean.TRUE : relation.trackKeyChanges(),
                     embedsFor(related.id(), children), rollup, relation.orOn()));
         }
         return result;
