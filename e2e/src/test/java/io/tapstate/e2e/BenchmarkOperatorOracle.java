@@ -1,8 +1,12 @@
 package io.tapstate.e2e;
 
+import com.mongodb.client.FindIterable;
 import com.mongodb.client.MongoDatabase;
+import com.mongodb.client.model.Sorts;
+import io.tapstate.e2e.benchmark.SourceInspector;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -25,25 +29,14 @@ final class BenchmarkOperatorOracle {
                             .append("payload", row.get("payload")).append("display_label", row.get("label"))
                             .append("marker", new BsonString("mapped")).append("adjusted_value",
                                     new BsonInt64(number(row, "value") + 1))));
-            case "filter-basic" -> source.get("records").stream().filter(BenchmarkOperatorOracle::even)
-                    .forEach(row -> put(result, key(row, "_id"), row));
-            case "js-basic" -> source.get("records").forEach(row ->
-                    put(result, key(row, "_id"), script(row, number(row, "value") + 7)));
-            case "mixed-double-map" -> source.get("records").stream().filter(BenchmarkOperatorOracle::even)
-                    .forEach(row -> put(result, key(row, "_id"), script(row, (number(row, "value") + 1) * 2)));
+            case "filter-basic", "js-basic", "mixed-double-map" -> source.get("records").forEach(row -> {
+                var projected = projectSingleInputRow(scenario, row);
+                if (projected != null) put(result, key(row, "_id"), projected);
+            });
             case "unwind-basic" -> source.get("parents").forEach(parent -> {
-                if (!parent.containsKey("items") || parent.get("items").isNull()) {
-                    return;
-                }
-                var items = parent.getArray("items");
+                var items = unwindItems(parent);
                 for (int index = 0; index < items.size(); index++) {
-                    var element = items.get(index).asDocument();
-                    var expanded = parent.clone();
-                    expanded.remove("_id");
-                    expanded.put("items", element);
-                    expanded.put("k", element.get("k"));
-                    expanded.put(BenchmarkOperators.PARENT, parent.get("_id"));
-                    expanded.put(BenchmarkOperators.ORDINAL, new BsonInt64(index));
+                    var expanded = unwindRow(parent, items.get(index).asDocument(), index);
                     put(result, unwindKey(expanded), expanded);
                 }
             });
@@ -95,12 +88,8 @@ final class BenchmarkOperatorOracle {
     }
 
     static String difference(BenchmarkOperators operators, MongoDatabase database, Map<String, BsonDocument> expected) {
-        for (String table : database.listCollectionNames()) {
-            if (!operators.targets().contains(table)
-                    && database.getCollection(table, BsonDocument.class).find().first() != null) {
-                return "Unexpected nonempty target collection " + table;
-            }
-        }
+        String unexpected = unexpectedTarget(operators, database);
+        if (unexpected != null) return unexpected;
         var seen = new java.util.HashSet<String>();
         for (String table : operators.targets()) {
             try (var cursor = database.getCollection(table, BsonDocument.class).find().cursor()) {
@@ -121,6 +110,110 @@ final class BenchmarkOperatorOracle {
         }
         return seen.size() == expected.size() ? null
                 : "Target row count " + seen.size() + " differs from " + expected.size() + " in " + operators.targets();
+    }
+
+    private static String unexpectedTarget(BenchmarkOperators operators, MongoDatabase database) {
+        for (String table : database.listCollectionNames()) {
+            if (!operators.targets().contains(table)
+                    && database.getCollection(table, BsonDocument.class).find().first() != null) {
+                return "Unexpected nonempty target collection " + table;
+            }
+        }
+        return null;
+    }
+
+    static boolean streamsSnapshot(String scenario) {
+        return switch (scenario) {
+            case "filter-basic", "js-basic", "mixed-double-map", "unwind-basic" -> true;
+            default -> false;
+        };
+    }
+
+    static long snapshotOutputCount(String scenario, SourceInspector.Table input) {
+        if (scenario.equals("unwind-basic")) {
+            return input.arrayLengths().entrySet().stream()
+                    .mapToLong(entry -> entry.getKey() * entry.getValue()).sum();
+        }
+        return snapshotOutputCount(scenario, input.firstKey(), input.rows());
+    }
+
+    static long snapshotOutputCount(String scenario, long firstKey, long inputRows) {
+        // Source inspection has already verified that these keys are consecutive.
+        if (scenario.equals("js-basic")) return inputRows;
+        return inputRows / 2 + (inputRows % 2 != 0 && evenKey(firstKey) ? 1 : 0);
+    }
+
+    static String difference(BenchmarkOperators operators, MongoDatabase source, MongoDatabase target) {
+        String unexpected = unexpectedTarget(operators, target);
+        if (unexpected != null) return unexpected;
+        String table = operators.sources().getFirst();
+        boolean unwind = operators.scenario.equals("unwind-basic");
+        FindIterable<BsonDocument> outputRows = target.getCollection(table, BsonDocument.class).find();
+        if (unwind) {
+            outputRows.sort(Sorts.ascending(BenchmarkOperators.PARENT, BenchmarkOperators.ORDINAL)).allowDiskUse(true);
+        } else {
+            outputRows.sort(Sorts.ascending("_id"));
+        }
+        try (var input = source.getCollection(table, BsonDocument.class).find().sort(Sorts.ascending("_id")).cursor();
+                var output = outputRows.cursor()) {
+            return unwind ? differenceUnwind(input, output) : difference(operators.scenario, input, output);
+        }
+    }
+
+    static String difference(String scenario, Iterator<BsonDocument> source, Iterator<BsonDocument> target) {
+        while (source.hasNext()) {
+            BsonDocument expected = projectSingleInputRow(scenario, source.next());
+            if (expected == null) continue;
+            BsonDocument actual = target.hasNext() ? target.next() : null;
+            if (!equivalent(expected, actual)) {
+                return "Target identity " + key(expected, "_id") + " differs"
+                        + System.lineSeparator() + "Expected " + expected
+                        + System.lineSeparator() + "Actual " + actual;
+            }
+        }
+        return target.hasNext() ? "Unexpected target identity " + key(target.next(), "_id") : null;
+    }
+
+    static String differenceUnwind(Iterator<BsonDocument> source, Iterator<BsonDocument> target) {
+        while (source.hasNext()) {
+            var parent = source.next();
+            var items = unwindItems(parent);
+            for (int index = 0; index < items.size(); index++) {
+                var expected = unwindRow(parent, items.get(index).asDocument(), index);
+                BsonDocument actual = target.hasNext() ? target.next() : null;
+                if (actual != null) actual.remove("_id");
+                if (!equivalent(expected, actual)) {
+                    return "Expanded target identity " + unwindKey(expected) + " differs"
+                            + System.lineSeparator() + "Expected " + expected
+                            + System.lineSeparator() + "Actual " + actual;
+                }
+            }
+        }
+        return target.hasNext() ? "Unexpected expanded target identity " + unwindKey(target.next()) : null;
+    }
+
+    private static List<BsonValue> unwindItems(BsonDocument parent) {
+        var items = parent.get("items");
+        return items == null || items.isNull() ? List.of() : items.asArray().getValues();
+    }
+
+    private static BsonDocument unwindRow(BsonDocument parent, BsonDocument element, int ordinal) {
+        var expanded = parent.clone();
+        expanded.remove("_id");
+        expanded.put("items", element);
+        expanded.put("k", element.get("k"));
+        expanded.put(BenchmarkOperators.PARENT, parent.get("_id"));
+        expanded.put(BenchmarkOperators.ORDINAL, new BsonInt64(ordinal));
+        return expanded;
+    }
+
+    private static BsonDocument projectSingleInputRow(String scenario, BsonDocument row) {
+        return switch (scenario) {
+            case "filter-basic" -> even(row) ? row : null;
+            case "js-basic" -> script(row, number(row, "value") + 7);
+            case "mixed-double-map" -> even(row) ? script(row, (number(row, "value") + 1) * 2) : null;
+            default -> throw new AssertionError(scenario);
+        };
     }
 
     static Map<String, BsonDocument> aggregate(List<BsonDocument> rows, int groupCount) {

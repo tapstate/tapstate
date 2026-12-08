@@ -2,6 +2,7 @@ package io.tapstate.e2e;
 
 import com.mongodb.client.MongoCollection;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.HashMap;
@@ -10,6 +11,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.Function;
+import org.bson.BsonArray;
 import org.bson.BsonDocument;
 import org.bson.BsonInt32;
 
@@ -70,21 +72,43 @@ final class BenchmarkSnapshotProbe implements AutoCloseable {
             throw new IllegalArgumentException("The witness did not start or the fixture clock changed during the snapshot");
         }
         var expected = new HashSet<Long>();
+        var expanded = new HashSet<String>();
+        var projection = new BsonDocument("_id", new BsonInt32(1));
+        if (mode == Mode.UNWIND) projection.put("items.k", new BsonInt32(1));
         for (var source : sources) {
-            try (var rows = source.find().projection(new BsonDocument("_id", new BsonInt32(1))).cursor()) {
+            try (var rows = source.find().projection(projection).cursor()) {
                 while (rows.hasNext()) {
-                    if (!expected.add(rows.next().getNumber("_id").longValue())) {
+                    var row = rows.next();
+                    long key = row.getNumber("_id").longValue();
+                    if (!expected.add(key)) {
                         throw new IllegalArgumentException("The snapshot sources have overlapping keys");
                     }
+                    if (mode == Mode.UNWIND) {
+                        var items = row.get("items");
+                        if (items instanceof BsonArray elements) {
+                            for (var member : elements) {
+                                long element = member.asDocument().getNumber("k").longValue();
+                                if (!expanded.add(key + "/" + element)) {
+                                    throw new IllegalArgumentException("The Unwind source has repeated element keys");
+                                }
+                            }
+                        }
+                    }
                 }
+            }
+        }
+        if (mode == Mode.UNWIND) {
+            try (var reads = Files.lines(sourceTrace); var writes = Files.lines(acknowledgements)) {
+                return verifyUnwind(expected, expanded, reads::iterator, writes::iterator, startEpochMillis, limit);
+            } catch (UncheckedIOException unreadable) {
+                throw unreadable.getCause();
             }
         }
         var writes = Files.readAllLines(acknowledgements);
         return switch (mode) {
             case DIRECT -> verify(expected, writes, startEpochMillis, limit);
             case FILTERED -> verifyFiltered(expected, Files.readAllLines(sourceTrace), writes, startEpochMillis, limit);
-            case UNWIND -> verifyUnwind(expected, expectedTarget.keySet(), Files.readAllLines(sourceTrace), writes,
-                    startEpochMillis, limit);
+            case UNWIND -> throw new AssertionError(mode);
             case AGGREGATE -> verifyAggregate(expected, expectedTarget, aggregateGroupCount,
                     Files.readAllLines(sourceTrace), writes, startEpochMillis, limit);
             case JOIN -> verifyJoin(expected, expectedTarget, Files.readAllLines(sourceTrace), writes,
@@ -120,7 +144,7 @@ final class BenchmarkSnapshotProbe implements AutoCloseable {
     }
 
     static Reading verifyUnwind(Set<Long> expectedParents, Set<String> expectedOutputs,
-            List<String> reads, List<String> writes, long startEpochMillis, long limitEpochMillis) {
+            Iterable<String> reads, Iterable<String> writes, long startEpochMillis, long limitEpochMillis) {
         var source = readTrace(expectedParents, reads, startEpochMillis, limitEpochMillis, "source read", Long::parseLong);
         var target = readTrace(expectedOutputs, writes, startEpochMillis, limitEpochMillis, "target write", Function.identity());
         target.forEach((key, time) -> {
@@ -274,7 +298,7 @@ final class BenchmarkSnapshotProbe implements AutoCloseable {
         }
     }
 
-    private static <K> Map<K, Long> readTrace(Set<K> expected, List<String> lines, long startEpochMillis,
+    private static <K> Map<K, Long> readTrace(Set<K> expected, Iterable<String> lines, long startEpochMillis,
             long limitEpochMillis, String boundary, Function<String, K> decode) {
         var timestamps = new HashMap<K, Long>();
         for (String line : lines) {

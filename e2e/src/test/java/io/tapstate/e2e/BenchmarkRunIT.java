@@ -1001,7 +1001,8 @@ class BenchmarkRunIT {
         String mode = lifecycle ? "live-latency" : text(entry.getDocument("case"), "mode");
         evidence.stage = "initial-state";
         evidence.window(mode.equals("snapshot") ? "snapshot" : "load");
-        var initial = operators.expected(source);
+        boolean streamingSnapshot = mode.equals("snapshot") && BenchmarkOperatorOracle.streamsSnapshot(operators.scenario);
+        var initial = streamingSnapshot ? Map.<String, BsonDocument>of() : operators.expected(source);
         if (snapshotProbe != null) snapshotProbe.start();
         var initialClockStart = BenchmarkClock.sample();
         long initialStart = initialClockStart.beforeNanos();
@@ -1009,7 +1010,11 @@ class BenchmarkRunIT {
         waitFor(entry, "operator snapshot input and landing", () -> operatorInitialLanded(control, operators, mode));
         if (mode.equals("snapshot")) {
             long input = operators.rows.values().stream().mapToLong(Integer::longValue).sum();
-            evidence.measure(initialStart, input, initial.size());
+            long output = streamingSnapshot
+                    ? BenchmarkOperatorOracle.snapshotOutputCount(operators.scenario,
+                            prepared.preparation().tables().get(operators.sources().getFirst()))
+                    : initial.size();
+            evidence.measure(initialStart, input, output);
             evidence.window("readback");
             if (snapshotProbe != null) {
                 var inputs = operators.sources().stream().map(table -> source.getCollection(table, BsonDocument.class)).toList();
@@ -1017,7 +1022,12 @@ class BenchmarkRunIT {
                 recordSnapshotCompletion(snapshotProbe, inputs, initial, aggregateGroupCount,
                         initialClockStart, evidence);
             }
-            verifyOperator(operators, target, initial, evidence);
+            if (streamingSnapshot) {
+                verifyOperator(operators, target, output,
+                        () -> BenchmarkOperatorOracle.difference(operators, source, target), evidence);
+            } else {
+                verifyOperator(operators, target, initial, evidence);
+            }
             return;
         }
 
@@ -1544,14 +1554,20 @@ class BenchmarkRunIT {
 
     private static void verifyOperator(BenchmarkOperators operators, MongoDatabase target, Map<String, BsonDocument> expected,
             Evidence evidence) {
+        verifyOperator(operators, target, expected.size(), () -> BenchmarkOperatorOracle.difference(operators, target, expected),
+                evidence);
+    }
+
+    private static void verifyOperator(BenchmarkOperators operators, MongoDatabase target, long expectedRows,
+            Supplier<String> check, Evidence evidence) {
         evidence.stage = "readback";
         long started = System.nanoTime();
-        String difference = BenchmarkOperatorOracle.difference(operators, target, expected);
+        String difference = check.get();
         if (difference != null) {
             throw new AssertionError(difference);
         }
         evidence.phase("readback", started);
-        evidence.result.put("target_readback_rows", expected.size());
+        evidence.result.put("target_readback_rows", expectedRows);
         evidence.result.put("target_collections_expected", operators.targets());
         evidence.result.put("target_collections", target.listCollectionNames().into(new ArrayList<>()));
     }
@@ -1568,6 +1584,7 @@ class BenchmarkRunIT {
         result.put("started_at", report.startedAt() == null ? null : report.startedAt().toString());
         result.put("writes_finished_at", report.writesFinishedAt() == null ? null : report.writesFinishedAt().toString());
         result.put("generator_process_cpu_nanos", report.generatorProcessCpuNanos());
+        result.put("source_request_latency", report.sourceRequestLatency());
         result.put("write_nanos", report.writeNanos());
         result.put("history_nanos", report.historyNanos());
         if (report.requestedEventsPerSecond() != null) {
