@@ -1136,7 +1136,8 @@ class PipelineDirectPreparationIT {
                 var execution = new ExecutionFence(f.scope, next);
                 var offsets = f.cacheDatabase.getCollection("direct_channel_offsets");
                 var second = new Document("_id.sourceId", "peer");
-                for (var attempt : List.of("stop-quiet", "failed-reader", "lost-after-attach", "changed-receipt", "changed-target", "success")) {
+                for (var attempt : List.of("stop-quiet", "retire-quiet", "failed-reader",
+                        "lost-after-attach", "changed-receipt", "changed-target", "success")) {
                     ports.clear();
                     var checks = new java.util.concurrent.atomic.AtomicInteger();
                     var run = coordinator.forRetainedRun(execution, change, new StoppedWriterCoverage(Map.copyOf(prior), Map.of()),
@@ -1167,6 +1168,8 @@ class PipelineDirectPreparationIT {
                         assertThat(channels.load(prior.get(id).context())).isEqualTo(prior.get(id));
                         if (id.equals("peer") && attempt.equals("stop-quiet")) {
                             workers.submit(() -> run.stopCapture("flow", false)).get(5, java.util.concurrent.TimeUnit.SECONDS);
+                        } else if (id.equals("peer") && attempt.equals("retire-quiet")) {
+                            assertThat(coordinator.retireExact(execution, next)).isFalse();
                         } else if (id.equals("peer") && attempt.equals("failed-reader")) {
                             port.listener.get().onError(new IllegalStateException("log expired"));
                         } else {
@@ -1176,7 +1179,12 @@ class PipelineDirectPreparationIT {
                         }
                     }
                     if (!attempt.equals("success")) {
-                        assertThatThrownBy(() -> start.get(10, java.util.concurrent.TimeUnit.SECONDS)).hasCauseInstanceOf(TapstateException.class);
+                        var failure = org.junit.jupiter.api.Assertions.assertThrows(java.util.concurrent.ExecutionException.class,
+                                () -> start.get(10, java.util.concurrent.TimeUnit.SECONDS));
+                        assertThat(failure.getCause()).isInstanceOfSatisfying(TapstateException.class, refused -> {
+                            if (attempt.equals("retire-quiet"))
+                                assertThat(refused.code()).isEqualTo(CaptureError.RECOVERY_PROGRESS_UNPROVEN);
+                        });
                         for (var callback : callbacks) {
                             assertThatThrownBy(() -> callback.get(5, java.util.concurrent.TimeUnit.SECONDS)).hasCauseInstanceOf(TapstateException.class);
                         }
@@ -1189,6 +1197,7 @@ class PipelineDirectPreparationIT {
                         assertThat(f.cache.stoppedTargetBatch(f.scope, next, inputs, ACTIVE, null)).isEqualTo(baseline);
                         for (var old : prior.values()) assertThat(channels.load(old.context())).isEqualTo(old);
                         assertThat(run.isCapturing("flow")).isFalse();
+                        if (attempt.equals("retire-quiet")) assertThat(coordinator.retireExact(execution, next)).isTrue();
                         continue;
                     }
                     start.get(10, java.util.concurrent.TimeUnit.SECONDS);

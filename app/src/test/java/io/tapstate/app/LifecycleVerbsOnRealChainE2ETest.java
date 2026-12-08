@@ -4,6 +4,9 @@ import static io.tapstate.core.lifecycle.PipelineState.PAUSED;
 import static io.tapstate.core.lifecycle.PipelineState.RUNNING;
 import static io.tapstate.core.lifecycle.PipelineState.STOPPED;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
 
 import com.hazelcast.config.Config;
 import com.hazelcast.config.InMemoryFormat;
@@ -109,6 +112,7 @@ class LifecycleVerbsOnRealChainE2ETest {
 
     private HazelcastInstance member;
     private InMemoryStorePort store;
+    private Engine engine;
     private ConvergenceDriver driver;
     private PipelineObservationQueryService readFaces;
 
@@ -186,10 +190,16 @@ class LifecycleVerbsOnRealChainE2ETest {
         assertActualState(RUNNING, 3);
         assertReadFaceReports(PIPELINE, RUNNING);
 
-        // stop: the job is cancelled (Jet reports a cancelled job as FAILED) and the read face reports STOPPED.
+        // Stop admits one checkpoint write before cancellation, then records completion after teardown.
+        long admissionEpoch = store.state().read(PIPELINE).orElseThrow().epoch() + 1;
+        doAnswer(cancel -> {
+            assertActualState(RUNNING, admissionEpoch);
+            return cancel.callRealMethod();
+        }).when(engine).cancel(PIPELINE);
         desire(STOPPED);
-        awaitStatus(job, JobStatus.FAILED);
-        assertActualState(STOPPED, 4);
+        verify(engine).cancel(PIPELINE);
+        awaitStatus(job, JobStatus.FAILED); // Jet reports a cancelled job as FAILED.
+        assertActualState(STOPPED, admissionEpoch + 1);
         assertReadFaceReports(PIPELINE, STOPPED);
     }
 
@@ -257,7 +267,7 @@ class LifecycleVerbsOnRealChainE2ETest {
         StoreBackedDagSource.SinkWriterBinder recordingSink =
                 (connectorId, settings, writeMode, ddl, target, node) -> (SupplierEx<SinkWriter>) () -> new RecordingSink(target);
         DagSource dagSource = new StoreBackedDagSource(store, recordingSink);
-        Engine engine = new Engine(member);
+        engine = spy(new Engine(member));
         EngineLifecycleActuator actuator = new EngineLifecycleActuator(
                 engine, dagSource, coordinator, new NestStateTeardown(member, store.keyedState(), store.nestDeadLetters()));
 
@@ -314,7 +324,7 @@ class LifecycleVerbsOnRealChainE2ETest {
     private void assertActualState(PipelineState expected, long epoch) {
         CheckpointDoc doc = store.state().read(PIPELINE).orElseThrow();
         assertThat(doc.stateJson()).isEqualTo(StateJson.of(expected));
-        assertThat(doc.epoch()).as("the fencing epoch advances once per converged transition").isEqualTo(epoch);
+        assertThat(doc.epoch()).as("the fencing epoch advances once per successful checkpoint CAS").isEqualTo(epoch);
     }
 
     private void awaitKeys(String... keys) {

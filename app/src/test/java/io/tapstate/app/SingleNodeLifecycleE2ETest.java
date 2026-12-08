@@ -47,7 +47,10 @@ import static io.tapstate.core.lifecycle.PipelineState.STOPPED;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.entry;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.awaitility.Awaitility.await;
 
@@ -62,7 +65,7 @@ import static org.awaitility.Awaitility.await;
  * snapshot face are honestly empty, their sources being the capture and transform planes, which merge
  * later. The artificial-failover fencing witness (epoch monotonic under a
  * competing writer, a stale write rejected) lives in the converger and core unit tests; this integration
- * witnesses the epoch advancing once per real actuated transition.
+ * witnesses the epoch advancing once per successful checkpoint CAS.
  */
 class SingleNodeLifecycleE2ETest {
 
@@ -72,6 +75,7 @@ class SingleNodeLifecycleE2ETest {
 
     private HazelcastInstance member;
     private InMemoryStorePort storePort;
+    private Engine engine;
     private ConvergenceDriver driver;
     private PipelineObservationQueryService readFaces;
     private InMemoryWorkloadClaimStore claims;
@@ -108,7 +112,7 @@ class SingleNodeLifecycleE2ETest {
 
         Clock clock = Clock.fixed(T0, ZoneOffset.UTC);
         storePort = new InMemoryStorePort();
-        Engine engine = new Engine(member);
+        engine = spy(new Engine(member));
         // The plans a start records and a stop lets go of are kept on the member, as the server keeps them, so a
         // verb that asks the member about them where it can no longer answer is caught here.
         EngineLifecycleActuator actuator =
@@ -167,9 +171,7 @@ class SingleNodeLifecycleE2ETest {
         assertActualState(RUNNING, 3);
         assertReadFaceReports(PIPE, RUNNING);
 
-        desire(STOPPED);
-        awaitStatus(job, JobStatus.FAILED); // Jet reports a cancelled job as FAILED
-        assertActualState(STOPPED, 4);
+        stopAndAssert(job);
         assertReadFaceReports(PIPE, STOPPED);
     }
 
@@ -177,15 +179,17 @@ class SingleNodeLifecycleE2ETest {
     @DisplayName("a re-dig — stop then start — cancels the job and submits a fresh running one")
     void aReDigCancelsThenSubmitsAFreshJob() {
         desire(RUNNING);
-        awaitStatus(member.getJet().getJob(PIPE), JobStatus.RUNNING);
-        desire(STOPPED);
-        awaitStatus(member.getJet().getJob(PIPE), JobStatus.FAILED);
+        Job original = member.getJet().getJob(PIPE);
+        awaitStatus(original, JobStatus.RUNNING);
+        assertActualState(RUNNING, 1);
+        stopAndAssert(original);
+        long stoppedEpoch = storePort.state().read(PIPE).orElseThrow().epoch();
 
         desire(RUNNING); // the re-dig: stop discarded the old job, start replays from the source
 
         Job fresh = member.getJet().getJob(PIPE);
         awaitStatus(fresh, JobStatus.RUNNING);
-        assertActualState(RUNNING, 3); // 1 = RUNNING, 2 = STOPPED, 3 = RUNNING again
+        assertActualState(RUNNING, stoppedEpoch + 1);
     }
 
     /**
@@ -261,7 +265,19 @@ class SingleNodeLifecycleE2ETest {
     private void assertActualState(PipelineState expected, long epoch) {
         CheckpointDoc doc = storePort.state().read(PIPE).orElseThrow();
         assertThat(doc.stateJson()).isEqualTo(StateJson.of(expected));
-        assertThat(doc.epoch()).as("the fencing epoch advances once per converged transition").isEqualTo(epoch);
+        assertThat(doc.epoch()).as("the fencing epoch advances once per successful checkpoint CAS").isEqualTo(epoch);
+    }
+
+    private void stopAndAssert(Job job) {
+        long admissionEpoch = storePort.state().read(PIPE).orElseThrow().epoch() + 1;
+        doAnswer(cancel -> {
+            assertActualState(RUNNING, admissionEpoch);
+            return cancel.callRealMethod();
+        }).when(engine).cancel(PIPE);
+        desire(STOPPED);
+        verify(engine).cancel(PIPE);
+        awaitStatus(job, JobStatus.FAILED); // Jet reports a cancelled job as FAILED.
+        assertActualState(STOPPED, admissionEpoch + 1);
     }
 
     private static void awaitStatus(Job job, JobStatus expected) {
