@@ -7,6 +7,7 @@ import io.tapstate.control.core.PipelineDraftError;
 import io.tapstate.control.core.SourceError;
 import io.tapstate.core.common.JsonReader;
 import io.tapstate.core.common.JsonWriter;
+import io.tapstate.testsupport.RequiresCloudReleaseInputs;
 import io.tapstate.testsupport.RequiresDocker;
 import java.io.IOException;
 import java.net.InetAddress;
