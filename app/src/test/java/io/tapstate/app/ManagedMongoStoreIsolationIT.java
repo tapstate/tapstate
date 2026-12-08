@@ -1406,6 +1406,7 @@ class ManagedMongoStoreIsolationIT {
         Path trace=work.resolve("disconnect-target-tests"),seeds=Files.createDirectory(work.resolve("disconnect-setup-seeds"));
         Path artifact=io.tapstate.adapters.pdk.SyntheticSinkJars.registeredStorageProbe(work.resolve("disconnect-probe"),trace,"mongodb-atlas","mongodb://");
         Files.copy(artifact,seeds.resolve("mongodb-atlas.jar"));
+        Files.copy(io.tapstate.adapters.pdk.SyntheticSinkJars.registeredStorageProbe(work.resolve("disconnect-probe-mongodb"),trace,"mongodb","mongodb://"),seeds.resolve("mongodb.jar"));
         var paused=new java.util.concurrent.CountDownLatch(1); var publish=new java.util.concurrent.CountDownLatch(1);
         var childRef=new AtomicReference<ConfigurableApplicationContext>(); var ownerRef=new AtomicReference<NativeBusinessContext>();
         var assemblies=new java.util.concurrent.atomic.AtomicInteger(); var response=new DisconnectedResponse();
@@ -1620,6 +1621,8 @@ class ManagedMongoStoreIsolationIT {
         Path trace = work.resolve("target-tests"), seeds = Files.createDirectory(work.resolve("setup-seeds"));
         Path artifact = io.tapstate.adapters.pdk.SyntheticSinkJars.registeredStorageProbe(work.resolve("probe-build"), trace, "mongodb-atlas", "mongodb://");
         Files.copy(artifact, seeds.resolve("mongodb-atlas.jar"));
+        Files.copy(io.tapstate.adapters.pdk.SyntheticSinkJars.registeredStorageProbe(work.resolve("probe-build-mongodb"), trace,
+                "mongodb", "mongodb://"), seeds.resolve("mongodb.jar"));
         try (MongoClient admin = MongoClients.create(uri("root", "admin"))) {
             createUser(admin, configUser, List.of(configDb)); createUser(admin, customerUser, List.of(cacheDb, masterDb));
             var settings = new io.tapstate.adapters.mongostore.MongoConnectionSettings(uri(configUser, configDb), null, Duration.ofSeconds(5));

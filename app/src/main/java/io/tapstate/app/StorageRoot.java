@@ -610,12 +610,9 @@ final class StorageRoot implements AutoCloseable {
             // Reload the saved encrypted definition and its trust material; a probe's live client is never adopted.
             var source = configuration.artifacts().get(committed.binding().defaultSourceId())
                     .filter(SourceResource.class::isInstance).map(SourceResource.class::cast).orElseThrow(StorageRuntime::unavailable);
-            if (!(source.config().get("uri") instanceof String uri)
-                    || !Set.of("mongodb", "mongodb-atlas").contains(source.connector()))
+            if (!Set.of("mongodb", "mongodb-atlas").contains(source.connector()))
                 throw StorageRuntime.unavailable();
-            var master = new StorageBinding.Connection(source.connector().equals("mongodb-atlas")
-                    ? StorageBinding.Connection.Kind.ATLAS : StorageBinding.Connection.Kind.MONGODB, uri, MongoDatabaseNames.fromUri(uri),
-                    source.config().get(StorageSetupService.CA_BUNDLE_FIELD) instanceof String ca ? ca : null);
+            var master = master(source);
             active.run();
             if (committed.firstCreation().isPresent() && attemptedCreation != committed.firstCreation().orElseThrow()) {
                 attemptedCreation = committed.firstCreation().orElseThrow();
@@ -1068,9 +1065,10 @@ final class StorageRoot implements AutoCloseable {
         completeRetainedInstallation();
     }
 
-    private static StorageBinding.Connection master(SourceResource source) {
+    static StorageBinding.Connection master(SourceResource source) {
         if (!(source.config().get("uri") instanceof String uri)) throw StorageRuntime.unavailable();
-        return new StorageBinding.Connection(StorageBinding.Connection.Kind.ATLAS, uri, MongoDatabaseNames.fromUri(uri),
+        return new StorageBinding.Connection(source.connector().equals("mongodb-atlas")
+                ? StorageBinding.Connection.Kind.ATLAS : StorageBinding.Connection.Kind.MONGODB, uri, MongoDatabaseNames.fromUri(uri),
                 source.config().get(StorageSetupService.CA_BUNDLE_FIELD) instanceof String ca ? ca : null);
     }
 
