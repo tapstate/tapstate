@@ -236,6 +236,28 @@ class StorageSetupServiceTest {
         assertThat(f.binding.inserts).isZero();
     }
 
+    @Test void failedRetestRevokesThePreviousProofForTheSameCandidate() {
+        var fixture = new Fixture();
+        var refusing = new java.util.concurrent.atomic.AtomicBoolean();
+        fixture.probe = new StorageConnectionProbe() {
+            @Override public StorageBinding.Connection normalize(StorageBinding.Connection input) { return input; }
+            @Override public void test(StorageBinding.Connection input) {}
+            @Override public CacheTestResult testCache(StorageBinding.Connection input) {
+                return refusing.get() ? CacheTestResult.occupied(null) : CacheTestResult.emptyDatabase();
+            }
+        };
+        var service = fixture.service();
+        var original = fixture.tested(service, CANDIDATE);
+        refusing.set(true);
+        assertThatThrownBy(() -> service.test(SCOPE, () -> {}, CANDIDATE, StorageSetupService.Layer.CACHE))
+                .isInstanceOfSatisfying(TapstateException.class,
+                        failure -> assertThat(failure.code()).isEqualTo(ControlError.STORAGE_CACHE_DATABASE_OCCUPIED));
+        refusing.set(false);
+        assertThatThrownBy(() -> service.commit("owner", SCOPE, () -> {}, CANDIDATE, original))
+                .isInstanceOfSatisfying(TapstateException.class,
+                        failure -> assertThat(failure.code()).isEqualTo(ControlError.STORAGE_TEST_REQUIRED));
+    }
+
     @Test void aCacheProofDoesNotDependOnTheUncontactedMasterCandidate() {
         var f = new Fixture(); var service = f.service();
         var stamp = service.test(SCOPE, () -> {}, CANDIDATE, StorageSetupService.Layer.CACHE).testStamp();

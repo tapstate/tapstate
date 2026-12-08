@@ -34,6 +34,7 @@ class StorageHttpAuthenticationTest {
     private static final AtomicLong GENERATION = new AtomicLong(1);
     private static final AtomicReference<Runnable> DURING_PROBE = new AtomicReference<>(() -> {});
     private static final AtomicReference<Runnable> DURING_NORMALIZATION = new AtomicReference<>(() -> {});
+    private static final AtomicReference<StorageConnectionProbe.CacheProfile> CACHE_PROFILE = new AtomicReference<>();
     private static final AtomicReference<Scope> SCOPE = new AtomicReference<>(Scope.WRITE);
     private static ConfigurableApplicationContext context;
     private static HttpClient client;
@@ -54,6 +55,7 @@ class StorageHttpAuthenticationTest {
         AUTHENTICATIONS.set(0); REAUTHENTICATIONS.set(0); LOCAL_CHECKS.set(0); PROBES.set(0); SETUP_CHECKS.set(0);
         DURING_PROBE.set(() -> {});
         DURING_NORMALIZATION.set(() -> {});
+        CACHE_PROFILE.set(null);
     }
 
     @Test void storageTestAuthenticatesOnceAcrossDispatcherAndTransactionGuards() throws Exception {
@@ -74,6 +76,17 @@ class StorageHttpAuthenticationTest {
         assertThat(AUTHENTICATIONS).hasValue(2);
         assertThat(REAUTHENTICATIONS).hasValue(0);
         assertThat(PROBES).hasValue(1);
+    }
+
+    @Test void legacySetupReceivesRefreshConflictInsteadOfAProofForEitherSlowMeasurement() throws Exception {
+        for (long[] nanos : new long[][] {{8_000_000, 1_000_000}, {1_000_000, 55_000_000}}) {
+            CACHE_PROFILE.set(new StorageConnectionProbe.CacheProfile(
+                    new StorageConnectionProbe.Ping(5, 5, 3, nanos[0]),
+                    new StorageConnectionProbe.Write(nanos[1], 1024), null));
+            var response = request("tcs_fixture");
+            assertThat(response.statusCode()).as(response.body()).isEqualTo(409);
+            assertThat(response.body()).contains("TS0210040").doesNotContain("testStamp", "expiresAt", "mongodb://");
+        }
     }
 
     @Test void installationGenerationIsStillCheckedAfterTheProbe() throws Exception {
@@ -186,6 +199,10 @@ class StorageHttpAuthenticationTest {
                 public void test(StorageBinding.Connection candidate) { throw new AssertionError("unexpected generic probe"); }
                 public CacheTestResult testCache(StorageBinding.Connection candidate) {
                     PROBES.incrementAndGet(); DURING_PROBE.get().run(); return CacheTestResult.emptyDatabase();
+                }
+                public CacheTestResult profileCache(StorageBinding.Connection candidate) {
+                    testCache(candidate);
+                    return new CacheTestResult(true, null, CACHE_PROFILE.get());
                 }
             };
             var target = new StorageSetupService.DefaultTarget() {
