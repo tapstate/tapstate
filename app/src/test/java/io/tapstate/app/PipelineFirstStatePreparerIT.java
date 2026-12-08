@@ -547,6 +547,7 @@ class PipelineFirstStatePreparerIT {
             var pending = rebuilds.begin(new PipelineRebuildRequest("clear-before-start", carried,
                     WorkloadClaimFence.from(execution), epoch, PipelinePreparationInputs.of(target, pipeline, Map.of(), Map.of())));
             assertCode(() -> desired.startEntry(id), IoError.CLEARING_PIPELINE_INPUT_CONFLICT);
+            assertCode(() -> desired.readForRetainedTransition(id), IoError.CLEARING_PIPELINE_INPUT_CONFLICT);
             assertCode(() -> port.state().readForArtifactChange(id, "source"), IoError.CLEARING_PIPELINE_INPUT_CONFLICT);
             assertCode(() -> desired.readForClearingStop(id), IoError.WORKLOAD_CLAIM_FENCED);
             assertCode(() -> artifacts.replace(id, originalHash, replacement), IoError.CLEARING_PIPELINE_INPUT_CONFLICT);

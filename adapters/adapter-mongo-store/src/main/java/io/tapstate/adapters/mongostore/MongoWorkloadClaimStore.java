@@ -283,8 +283,18 @@ public final class MongoWorkloadClaimStore implements WorkloadClaimStore {
     }
 
     boolean issuePipelineLease(Document expected, Document fields, Date now, Duration ttl) {
+        return issuePipelineLease(expected, fields, Set.of(), now, ttl);
+    }
+
+    boolean issuePipelineLease(Document expected, Document fields, Set<String> unsetFields, Date now, Duration ttl) {
         var updated = new Document(fields).append("leaseUntil", leaseUntil(now, ttl));
-        return collection.updateOne(session, expected, new Document("$set", updated)).getMatchedCount() == 1;
+        var update = new Document("$set", updated);
+        if (!unsetFields.isEmpty()) {
+            var removed = new Document();
+            unsetFields.forEach(field -> removed.append(field, ""));
+            update.append("$unset", removed);
+        }
+        return collection.updateOne(session, expected, update).getMatchedCount() == 1;
     }
 
     boolean retirePipelineLease(Document expected, Document fields) {
