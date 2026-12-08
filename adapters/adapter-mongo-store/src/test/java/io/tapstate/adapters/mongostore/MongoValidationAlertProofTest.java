@@ -30,7 +30,6 @@ import java.util.Map;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
@@ -47,10 +46,10 @@ class MongoValidationAlertProofTest {
         var evidence = failure();
         var before = head(evidence);
         var unchanged = new AlertStore.StateChange(1, before, head(evidence), List.of(), null);
-        assertThatCode(() -> MongoAlertCoordinator.requireValidationSignal(unchanged)).doesNotThrowAnyException();
+        assertThat(MongoAlertCoordinator.checkedValidationProof(unchanged)).isNull();
         var replaced = evidence.failed("b".repeat(64), "replacement", AT.plusSeconds(1), 2);
         var substitution = new AlertStore.StateChange(1, before, head(replaced), List.of(), null);
-        assertThatThrownBy(() -> MongoAlertCoordinator.requireValidationSignal(substitution))
+        assertThatThrownBy(() -> MongoAlertCoordinator.checkedValidationProof(substitution))
                 .isInstanceOfSatisfying(TapstateException.class, error ->
                         assertThat(error.args()).containsEntry("action", "validation-fault-substitution"));
     }
@@ -60,12 +59,12 @@ class MongoValidationAlertProofTest {
         var input = failedInput();
         var first = new AlertStore.StateChange(0, null, head(input.apply(null)), List.of(), signal(input, AlertSignal.Condition.BAD),
                 new AlertStore.EvaluationProof(null, () -> {}, new AlertStore.ValidationEvaluation(input, null, null)));
-        assertThatCode(() -> MongoAlertCoordinator.requireValidationSignal(first)).doesNotThrowAnyException();
+        assertThat(MongoAlertCoordinator.checkedValidationProof(first)).isSameAs(first.proof().validation());
         var success = completedInput(TASK, 1, "original", AT);
         var recovery = new AlertStore.StateChange(1, head(failure()), head(success.apply(failure())), List.of(),
                 signal(success, AlertSignal.Condition.GOOD),
                 new AlertStore.EvaluationProof(null, () -> {}, new AlertStore.ValidationEvaluation(success, ORIGINAL, AT)));
-        assertThatCode(() -> MongoAlertCoordinator.requireValidationSignal(recovery)).doesNotThrowAnyException();
+        assertThat(MongoAlertCoordinator.checkedValidationProof(recovery)).isSameAs(recovery.proof().validation());
     }
 
     @ParameterizedTest
@@ -85,7 +84,7 @@ class MongoValidationAlertProofTest {
             default -> throw new AssertionError(damage);
         }
         var change = new AlertStore.StateChange(0, null, head(value), List.of(), observed, proof);
-        assertThatThrownBy(() -> MongoAlertCoordinator.requireValidationSignal(change))
+        assertThatThrownBy(() -> MongoAlertCoordinator.checkedValidationProof(change))
                 .isInstanceOfSatisfying(TapstateException.class, error -> {
                     assertThat(error.code()).isEqualTo(AlertError.STALE_ACTION);
                     assertThat(error.args()).containsEntry("action", "validation-evidence-mismatch");

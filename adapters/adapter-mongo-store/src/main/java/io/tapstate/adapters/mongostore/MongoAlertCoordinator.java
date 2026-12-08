@@ -916,13 +916,11 @@ final class MongoAlertCoordinator implements AlertStore {
     }
     private void validateValidationChange(ClientSession session,StateChange change){
         var after=change.after().validationFault();
-        var proof=change.proof()==null?null:change.proof().validation();
         if(after==null)throw stale("missing-validation-fault");
         var handoffs=new MongoValidationSuccessHandoffStore(db,host.scope().clusterId());
         if(!handoffs.enabled(session))throw stale("validation-handoff-not-prepared");
-        requireValidationSignal(change);
-        var signal=change.diagnosticSignal();
-        if(signal==null || !proof.input().completed())return;
+        var proof=checkedValidationProof(change);
+        if(proof==null || !proof.input().completed())return;
         var original=proof.completion();
         if(proof.episode()!=null){
             var recovery=new ValidationRecovery(change.after().snapshot().rule().key(),proof.episode());
@@ -936,19 +934,20 @@ final class MongoAlertCoordinator implements AlertStore {
             throw stale("unproven-validation-completion");
     }
 
-    static void requireValidationSignal(StateChange change) {
+    static ValidationEvaluation checkedValidationProof(StateChange change) {
         var after = change.after().validationFault();
         var before = change.before() == null ? null : change.before().validationFault();
         var proof = change.proof() == null ? null : change.proof().validation();
         var signal = change.diagnosticSignal();
         if (signal == null) {
             if (!after.equals(before)) throw stale("validation-fault-substitution");
-            return;
+            return null;
         }
         if (proof == null || !after.equals(proof.input().apply(before))
                 || signal.condition() != (proof.input().completed() ? AlertSignal.Condition.GOOD : AlertSignal.Condition.BAD)
                 || !signal.observedAt().equals(proof.input().observedAt()))
             throw stale("validation-evidence-mismatch");
+        return proof;
     }
 
     static boolean sameValidationCompletion(AlarmKey.Scope scope, ValidationReportAdmission.Start original,
