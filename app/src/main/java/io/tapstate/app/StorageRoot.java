@@ -1194,13 +1194,23 @@ final class StorageRoot implements AutoCloseable {
         var business = statusBusinessPhase(storage.setup(), admitted, awaitingRebuild);
         var pending = storage.recovery();
         var actions = statusActions(caller, admitted, masterVerification);
-        if (!runtime.cleanupRequired())
-            addStorageActions(actions, storage, admitted, formalRecovery || admitted
-                    || caller.cacheScope().isPresent() && phase == Phase.AUTH_READY && status.phase() == StorageSetupStateStore.Phase.COMPLETE);
+        boolean cleanupRequired = runtime.cleanupRequired();
+        boolean recoveryAvailable = formalRecovery || admitted || caller.cacheScope().isPresent()
+                && phase == Phase.AUTH_READY && status.phase() == StorageSetupStateStore.Phase.COMPLETE;
+        boolean recoveryBlocksActivation = pending.filter(plan -> plan.manifest().historyReset() == null
+                || plan.phase() != StorageRecoveryCommands.Phase.PLANNED).isPresent();
+        boolean retryActivation = !cleanupRequired && !admitted && !formalRecovery && status.bindingVersion() > 0
+                && !initialActivationPending() && !recoveryBlocksActivation
+                && (!recoveryAvailable || mode() == StorageBinding.Mode.CLOUD);
+        if (!cleanupRequired) {
+            addStorageActions(actions, storage, retryActivation, recoveryAvailable);
+        }
+        // The activation request takes the original setup operation. Recovery takes its plan receipt.
+        String operationId = retryActivation ? status.scope().operationId() : pending.map(StorageRecoveryCommands.Plan::operationId)
+                .orElseGet(() -> awaitingRebuild ? preparation.orElseThrow().operationId() : status.scope().operationId());
         long revision = storage.configurationRevision();
         requireOpen();
-        return new StorageControlDispatcher.Snapshot(mode(), status.scope().clusterId(), pending.map(StorageRecoveryCommands.Plan::operationId)
-                .orElseGet(() -> awaitingRebuild ? preparation.orElseThrow().operationId() : status.scope().operationId()),
+        return new StorageControlDispatcher.Snapshot(mode(), status.scope().clusterId(), operationId,
                 status.scope().generation(), status.bindingVersion(), preparation.map(value -> value.authScope().authGeneration()).orElse(0L),
                 revision, status.phase().name(), business, health,
                 actions, false, masterVerification,
@@ -1272,7 +1282,7 @@ final class StorageRoot implements AutoCloseable {
     }
 
     private void addStorageActions(List<String> actions, MongoConfigurationDomain.StorageStatusRead storage,
-            boolean admitted, boolean recoveryAvailable) {
+            boolean retryActivation, boolean recoveryAvailable) {
         var status = storage.setup().status();
         var preparation = storage.setup().cachePreparation();
         var pending = storage.recovery();
@@ -1283,9 +1293,10 @@ final class StorageRoot implements AutoCloseable {
                 if (pending.filter(plan -> plan.originalScope().equals(preparation.orElseThrow().authScope())).isPresent())
                     actions.add("storage.recovery.confirm");
             }
-        } else if (!admitted && status.bindingVersion() > 0 && !initialActivationPending()) {
+        }
+        if (retryActivation) {
             actions.add("storage.setup.activate");
-        } else if (mode() == StorageBinding.Mode.CLOUD && status.bindingVersion() == 0) {
+        } else if (!recoveryAvailable && mode() == StorageBinding.Mode.CLOUD && status.bindingVersion() == 0) {
             actions.add("storage.test"); actions.add("storage.setup.commit");
         }
     }

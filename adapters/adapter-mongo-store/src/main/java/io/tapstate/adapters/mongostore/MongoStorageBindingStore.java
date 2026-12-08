@@ -534,7 +534,8 @@ public final class MongoStorageBindingStore implements StorageBindingStore {
         var current = load(session).orElseThrow(MongoStorageBindingStore::refused);
         if (!current.cachePreparation().equals(expected)) throw refused();
         var row = SystemCollections.STORAGE_RECOVERY.on(database).find(session, new Document("_id", SINGLETON_ID)).first();
-        if (row == null || MongoStorageRecoveryCommands.pending(row).isPresent()) throw refused();
+        if (row == null || MongoStorageRecoveryCommands.pending(row).isPresent()
+                || MongoClusterHistoryResetControl.activePlan(row).isPresent()) throw refused();
     }
 
     @Override public StorageBinding complete(StorageSetupScope expected) {

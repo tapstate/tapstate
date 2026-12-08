@@ -22,7 +22,9 @@ import io.tapstate.spi.store.PipelineLayoutStore;
 import io.tapstate.spi.store.PipelineDraftStore;
 import io.tapstate.spi.store.PipelineStateMappings;
 import io.tapstate.spi.store.RequiredNoteStore;
+import io.tapstate.spi.store.StorageBinding;
 import io.tapstate.spi.store.StorageBindingStore;
+import io.tapstate.spi.store.StorageSetupStateStore;
 import io.tapstate.spi.store.IoError;
 import org.bson.Document;
 
@@ -1381,9 +1383,15 @@ public final class MongoConfigurationDomain implements AutoCloseable {
                     var facts = status.facts();
                     var setup = storageSetupStateStore().view(facts);
                     var preparation = setup.cachePreparation();
+                    boolean completedCloudSetup = setup.status().phase() == StorageSetupStateStore.Phase.COMPLETE
+                            && preparation.filter(value -> value.authScope().mode() == StorageBinding.Mode.CLOUD).isPresent();
                     boolean recoveryAvailable = businessAdmitted
                             || preparation.map(value -> value.authScope().authGeneration() > 1).orElse(false)
-                            || facts.loaded().filter(loaded -> loaded.recovery().row().containsKey(MongoClusterHistoryResetControl.FIELD)).isPresent();
+                            || facts.loaded().filter(loaded -> {
+                                var recovery = loaded.recovery().row();
+                                return recovery.containsKey(MongoClusterHistoryResetControl.FIELD)
+                                        || completedCloudSetup && recovery.containsKey("pendingRecovery");
+                            }).isPresent();
                     var commands = new MongoStorageRecoveryCommands(connection.client(), connection.database(), bindings, artifacts, this::requireOpen);
                     var recovery = recoveryAvailable
                             ? commands.current(session, preparation.orElseThrow().authScope(), facts)
