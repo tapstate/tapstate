@@ -159,6 +159,79 @@ class PipelineStopConvergenceTest {
         }
     }
 
+    @org.junit.jupiter.api.Test
+    void aClearingStopInRebuildingPhaseResumesOnSubsequentStopTicks() {
+        Clock clock = Clock.systemUTC();
+        var originalScope = new PipelineIntentScope("cluster", 1, "cache", "pipeline", 1);
+        var successorScope = new PipelineIntentScope("cluster", 1, "cache", "pipeline", 2);
+        var actual = new InMemoryStateStore();
+        actual.create("pipeline", StateJson.of(PipelineState.RUNNING), clock.instant());
+        var claims = new InMemoryWorkloadClaimStore();
+        var owner = new WorkloadOwner("node", "boot");
+        var intents = mock(PipelineIntentStore.class);
+        var states = mock(PipelineStoreViews.class);
+        var ownership = mock(PipelineActuationOwnership.class);
+        var actuator = mock(LifecycleActuator.class);
+
+        var rebuilding = new java.util.concurrent.atomic.AtomicBoolean(false);
+        var completedRebuild = new java.util.concurrent.atomic.AtomicBoolean(false);
+        var resumeCalls = new AtomicInteger(0);
+
+        when(intents.scanCandidates()).thenAnswer(call -> List.of(
+                new PipelineIntentStore.ScanCandidate("pipeline", 0,
+                        completedRebuild.get() ? successorScope : originalScope,
+                        completedRebuild.get() ? 2 : 1, PipelineState.STOPPED)));
+        when(intents.loadForActuation("pipeline")).thenAnswer(call -> {
+            if (rebuilding.get()) return Optional.empty();
+            if (completedRebuild.get()) {
+                return Optional.of(new PipelineIntentSnapshot(successorScope, 2,
+                        new DesiredState("pipeline", PipelineState.STOPPED, "definition", false)));
+            }
+            return Optional.of(new PipelineIntentSnapshot(originalScope, 1,
+                    new DesiredState("pipeline", PipelineState.STOPPED, "definition", true)));
+        });
+        when(ownership.permit(any(PipelineIntentScope.class))).thenAnswer(call -> {
+            PipelineIntentScope scope = call.getArgument(0);
+            var key = new WorkloadClaimKey("cluster", WorkloadClaimType.PIPELINE_ACTUATION, scope.pipelineId());
+            return new PipelineActuationOwnership.Permit(true, claims.acquire(key, owner, 1, Duration.ofMinutes(1)).claim());
+        });
+        when(ownership.enterPass(any())).thenReturn(mock(PipelineActuationOwnership.Pass.class));
+        when(states.pipelineStates(any())).thenReturn(actual);
+        when(states.pipelineStates(any(), any(), any())).thenReturn(actual);
+        when(actuator.closeForStop("pipeline", false)).thenReturn(true);
+        doAnswer(call -> {
+            // Simulate begin() registering REBUILDING before a cache failure interrupts completion.
+            rebuilding.set(true);
+            throw new IllegalStateException("Pending pipeline rebuild full-test");
+        }).when(actuator).clearStopped("pipeline");
+
+        var scoped = new ConvergenceDriver.ScopedPorts(intents, states, () -> {},
+                ignored -> actuator, ignored -> RebuildAdmission.never(), ignored -> {},
+                PipelineAlertFeed.none(), null, id -> {
+                    assertThat(id).isEqualTo("pipeline");
+                    int attempt = resumeCalls.incrementAndGet();
+                    if (attempt == 1) throw new IllegalStateException("Transient rebuild failure");
+                    rebuilding.set(false);
+                    completedRebuild.set(true);
+                });
+        var converger = new PipelineConverger(mock(DesiredStore.class), mock(StateStore.class),
+                actuator, clock, RebuildAdmission.never());
+        try (var work = new PipelineConvergences()) {
+            var driver = ConvergenceDriver.scoped(converger, mock(ObservationPublisher.class), null,
+                    MetricsExport.none(), () -> true, ownership, scoped, null, work);
+            driver.reconcile();
+            await().atMost(Duration.ofSeconds(3)).until(() -> rebuilding.get() && !work.stopping("pipeline"));
+            // Subsequent stop ticks must invoke resumeRebuild and retry until the clearing rebuild finishes.
+            await().atMost(Duration.ofSeconds(3)).until(() -> {
+                driver.reconcile();
+                return completedRebuild.get();
+            });
+            await().atMost(Duration.ofSeconds(3)).until(() -> !work.stopping("pipeline"));
+            assertThat(resumeCalls.get()).isEqualTo(2);
+            verify(actuator, times(1)).clearStopped("pipeline");
+        }
+    }
+
     private static boolean stopped(StateStore state, List<String> ids) {
         return ids.stream().allMatch(id -> state.read(id).orElseThrow().stateJson().equals(StateJson.of(PipelineState.STOPPED)));
     }
