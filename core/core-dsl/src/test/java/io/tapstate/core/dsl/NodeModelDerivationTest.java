@@ -825,6 +825,55 @@ class NodeModelDerivationTest {
         assertThat(fanout.derivation().models().get("js").unchangedFields()).doesNotContain("id");
     }
 
+    @Test
+    void appendModeNestDropsRootIdentityWhileUnrecognizedModeSpellingDoesNot() {
+        var root = source("orders", "sales", "orders", Map.of("id", "INT64 NOT NULL", "status", "STRING NULL"));
+        var child = source("lines", "sales_child", "lines", Map.of("id", "INT64 NOT NULL", "order_id", "INT64 NOT NULL"));
+        var rootKey = new NodeModelEvidence.SourceIdentity(NodeModelEvidence.Kind.PRIMARY_KEY, List.of("id"), true);
+        var embed = new io.tapstate.core.model.Embed("child", Map.of("id", "order_id"), io.tapstate.core.model.EmbedAs.ARRAY,
+                "items", List.of("id"), null, null, null, List.of());
+        var from = FromClause.aliases(Map.of("parent", FromRef.literal("orders"), "child", FromRef.literal("lines")));
+        var appendMode = Step.inline("append_nest", from,
+                new TransformBody.Nest(null, null, new NestRoot("parent", null, "append", null, List.of(embed))), null);
+        var proseSpelling = Step.inline("prose_nest", from,
+                new TransformBody.Nest(null, null, new NestRoot("parent", null, "append-only", null, List.of(embed))), null);
+        var graph = pipeline(List.of(SourceRef.bare("orders"), SourceRef.bare("lines")), List.of(appendMode, proseSpelling));
+        var outputs = NodeModelDerivation.deriveWithEvidence(graph, List.of(root, child), Set.of("orders", "lines"),
+                Map.of(), false, Map.of("orders", List.of(rootKey))).outputs();
+
+        var appended = outputs.get("append_nest");
+        assertThat(appended.identities()).isEmpty();
+        assertThat(appended.uncertainty()).isEqualTo(NodeModelEvidence.Reason.OPERATOR_IDENTITY_UNPROVEN);
+
+        var prose = outputs.get("prose_nest");
+        assertThat(prose.uncertainty()).isNull();
+        assertThat(prose.identities()).singleElement().satisfies(key -> assertThat(key.matches(List.of("id"))).isTrue());
+    }
+
+    @Test
+    void unwindOverDroppedPathDoesNotConjurePhantomColumnInEvidence() {
+        var orders = source("db", "db", "orders", Map.of("id", "INT64 NOT NULL", "items", "ARRAY NULL"));
+        var primary = new NodeModelEvidence.SourceIdentity(NodeModelEvidence.Kind.PRIMARY_KEY, List.of("id"), true);
+        var graph = pipeline(List.of(SourceRef.bare("db")), List.of(
+                step("drop_items", new TransformBody.MapProjection(Map.of("items", FieldRule.drop())), "db"),
+                step("expand_with_index", new TransformBody.Unwind("items", "idx", false, null, null), "drop_items"),
+                step("expand_no_index", new TransformBody.Unwind("items", null, false, null, null), "drop_items")));
+        var result = NodeModelDerivation.deriveWithEvidence(graph, List.of(orders), Set.of("db"), Map.of(), false,
+                Map.of("db", List.of(primary)));
+
+        var withIndexColumns = result.derivation().models().get("expand_with_index").columns();
+        var withIndexEvidence = result.outputs().get("expand_with_index");
+        assertThat(withIndexColumns).containsOnlyKeys("id", "idx");
+        assertThat(withIndexEvidence.fields().keySet()).isEqualTo(withIndexColumns.keySet());
+        assertThat(withIndexEvidence.fields()).doesNotContainKey("items");
+
+        var noIndexColumns = result.derivation().models().get("expand_no_index").columns();
+        var noIndexEvidence = result.outputs().get("expand_no_index");
+        assertThat(noIndexColumns).containsOnlyKeys("id");
+        assertThat(noIndexEvidence.fields().keySet()).isEqualTo(noIndexColumns.keySet());
+        assertThat(noIndexEvidence.fields()).doesNotContainKey("items");
+    }
+
     private static NodeModelDerivation.Result derive(PipelineResource graph, List<NodeModelDerivation.SourceNode> sources) {
         return NodeModelDerivation.derive(graph, sources, Set.copyOf(graph.sourceIds()), Map.of(), false);
     }

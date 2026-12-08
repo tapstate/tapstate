@@ -20,7 +20,9 @@ import io.tapstate.spi.store.DiscoveredSourceModel;
 import io.tapstate.spi.store.SourceModel;
 import io.tapstate.spi.store.SourceTable;
 
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -140,6 +142,7 @@ final class DraftModelInputs implements ArtifactStore {
         model.put("table", table.name());
         // Nest describes embedded output properties which the physical root table does not declare.
         var fields = new LinkedHashMap<String, TargetField>();
+        var reconciled = new HashSet<String>();
         for (var field : table.fields()) {
             if (!evidence.scripts().isEmpty() && !evidence.fields().containsKey(field.name())) continue;
             var ev = evidence.fields().get(field.name());
@@ -153,15 +156,18 @@ final class DraftModelInputs implements ArtifactStore {
                                     && key.outputNames().stream().anyMatch(names -> names.contains(field.name())))));
             if (typeMismatch || lostPrimaryKey) {
                 fields.put(field.name(), new TargetField(field.name(), null, false, ev.type()));
+                reconciled.add(field.name());
             } else {
                 fields.put(field.name(), field);
             }
         }
         evidence.fields().forEach((name, field) -> fields.computeIfAbsent(name,
                 ignored -> new TargetField(name, null, false, field.type())));
+        var survivingIndexes = reconciled.isEmpty() ? table.indexes()
+                : table.indexes().stream().filter(index -> Collections.disjoint(index.fields(), reconciled)).toList();
         model.put("fields", fields.values());
-        var indexes = evidence.scripts().isEmpty() ? table.indexes()
-                : table.indexes().stream().filter(index -> fields.keySet().containsAll(index.fields())
+        var indexes = evidence.scripts().isEmpty() ? survivingIndexes
+                : survivingIndexes.stream().filter(index -> fields.keySet().containsAll(index.fields())
                         && (!index.unique() || evidence.identities().stream().anyMatch(key ->
                                 key.unavailable() == null && key.matches(index.fields())))).toList();
         model.put("indexes", indexes);
