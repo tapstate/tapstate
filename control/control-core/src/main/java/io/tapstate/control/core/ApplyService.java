@@ -344,11 +344,12 @@ public final class ApplyService {
             Optional<String> managedSource, Map<String, Optional<DiscoveredSourceModel>> models) {}
 
     private CandidateWorkspacePlan planResourcesAndWorkspace(
-            List<Resource> submitted, Map<String, String> preconditions, ValidationScope validationScope,
+            List<Resource> requested, Map<String, String> preconditions, ValidationScope validationScope,
             PublicationReads publication) {
-        Objects.requireNonNull(submitted, "submitted");
+        Objects.requireNonNull(requested, "submitted");
         Objects.requireNonNull(preconditions, "preconditions");
         Objects.requireNonNull(validationScope, "validationScope");
+        List<Resource> submitted = requested.stream().map(NestTrackingDefaults::apply).toList();
         for (Resource resource : submitted) {
             if (resource instanceof SourceResource source
                     && SourceReadProjection.containsDisplayMarker(source)) {

@@ -227,6 +227,12 @@
       <version>${revision}</version>
       <scope>test</scope>
     </dependency>
+    <dependency>
+      <groupId>io.tapstate</groupId>
+      <artifactId>hosted-mcp</artifactId>
+      <version>${revision}</version>
+      <scope>test</scope>
+    </dependency>
 
     <!-- assembly root: registered so the R7 rule scans the app classes and the error-code gates
          scan its role-domain codes -->
