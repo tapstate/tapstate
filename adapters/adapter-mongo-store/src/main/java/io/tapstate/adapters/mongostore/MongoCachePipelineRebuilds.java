@@ -261,7 +261,8 @@ final class MongoCachePipelineRebuilds implements PipelineCacheRebuilds {
                 .append(PIPELINE_SCOPE, MongoPipelinePreparationFacts.scope(target))
                 .append(PIPELINE_PREPARATION, MongoCachePipelinePreparations.marker(original.preparationId(), PipelineCachePreparations.Phase.PREPARED))
                 .append("pipelineSources", MongoPipelineSourcePreparations.encode(request.inputs()))
-                .append("sinkPreparations", MongoSinkPreparationStore.initial(original.preparationId()))
+                .append("sinkPreparations", new MongoSinkPreparationStore(stores.access())
+                        .resetInitial(session, snapshot.row(), original.preparationId()))
                 .append(PIPELINE_REBUILD, marker(receipt));
         if (!stores.claimWriter().issuePipelineLease(expected, values, now, ctx.ttl())) throw fenced();
         var checkpoint = new Document(SCOPE, MongoPipelinePreparationFacts.scope(target))
@@ -292,7 +293,7 @@ final class MongoCachePipelineRebuilds implements PipelineCacheRebuilds {
             if (MongoCachePipelinePreparations.phase(row, target) != PipelineCachePreparations.Phase.PREPARED
                     || !original.preparationId().equals(row.get(PIPELINE_PREPARATION, Document.class).getString(PREPARATION_ID))
                     || !original.request().inputs().equals(MongoPipelineSourcePreparations.retained(session, database, target))) throw rebuild(target);
-            MongoSinkPreparationStore.requireInitial(row,original.preparationId(),target);
+            MongoSinkPreparationStore.requireResetInitial(row, original.preparationId(), target);
             var state = new MongoCachePipelineAccess(client, database, target, null, () -> active(original), retention).state(session);
             if (state.getLong(EPOCH).longValue() != epoch.longValue() || state.getLong(RUNTIME_WRITE_FENCE).longValue() != writeFence.longValue()
                     || !StateJson.of(PipelineState.STOPPED).equals(state.get("stateJson"))) throw rebuild(target);

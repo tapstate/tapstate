@@ -428,7 +428,7 @@ No explanation rule reads it; it answers beside the diagnosis.
 | `nodes[].requested`, `nodes[].requestedOrigin` | The target total the node was given, and whether its author wrote it (`explicit`) or it is the default for the node's kind (`node-default`) |
 | `nodes[].scope` | `total-one`: one processor for the whole cluster. `native`: the same number of processors on every member |
 | `nodes[].memberCount`, `nodes[].computedLocal`, `nodes[].effective` | The member count and per-member count the width was worked out for, and the processors that makes in total. `computedLocal` is absent for `total-one` |
-| `nodes[].reasons` | Stable ids for why the width is what it is: `requested-one`, `source-reads-not-split`, `single-target-keyless`, `key-not-derivable`, `state-has-one-writer`, `rounded-up`, `rounded-down`, or `budget:<name>` |
+| `nodes[].reasons` | Stable ids for why the width is what it is: `requested-one`, `source-reads-not-split`, `single-target-keyless`, `key-not-derivable`, `match-key-order` (preserve input order until the sink coordinates output keys), `state-has-one-writer`, `rounded-up`, `rounded-down`, or `budget:<name>` |
 | `nodes[].batch` | `maxRecords` and `maxWaitMillis`: the batch the node takes its input in |
 | `nodes[].change` | How the node's width moved from the run before: `previousEffective`, and `causes` naming each input that moved it apart - `members-changed`, `target-changed`, `capability-changed`. Absent where the width did not move |
 | `nodes[].resources` | Sinks only: `writers`; `connectorMode` (`isolated`: a connector per writer, `shared`: one per member, used only for an artifact certified to be shared) and `connectorInstances`; `bufferedRecords`, two batches per writer; and `edgeQueueRecords`, a full queue from every processor sending into the sink to every processor it takes its input on. These are upper bounds worked out before anything opens. A connector's own connection pool is sized inside the connector and is not counted; see [Connections behind a connector instance](#connections-behind-a-connector-instance) |
@@ -483,6 +483,134 @@ For live displays, poll current reads and `pipeline.explain` as independent obse
 history by fetching a new first page instead of caching or extending a completed cursor walk. Respect
 `no-store`, keep gaps as gaps, and leave an absent value unknown. These rules prevent a stopped
 publisher, reset counter, expired sample, and measured zero from collapsing into the same graph.
+
+### Resume after editing the match fields
+
+If validation reports `target-namespace-not-proven-distinct`, check the final
+collection names after applying each sync node's rename rules. Two MongoDB
+connection strings can reach the same replica set through different hosts.
+Use distinct collection names or specify distinct databases for collections
+with the same name. This check also covers a peer using its inferred key.
+
+`TS0480050` identifies the sync node and final table whose match fields could
+not be verified. Adding, removing or reordering fields can change which
+document an update will find. On restart, Tapstate checks each retained
+table's effective selection before opening source capture. It also checks
+which physical tables use the selection. Renaming a table can trigger this
+check even when the node's default fields stay the same. If any table fails,
+the pipeline keeps its previous capture position and writer progress for all
+tables.
+
+When you change match fields and keep the saved position, each private reader
+must report a positioned heartbeat or change before the switch. A quiet source
+can reach the wait limit even while its log is intact. `TS0350014` names the
+source that timed out. All targets keep their previous match fields and capture
+positions, including those using shared capture in the same pipeline. Preserve
+the state, check connectivity and log coverage, and retry when the source is
+active. To resume under the old fields, restore the previous configuration.
+
+If startup rejected the edit before capture and you still have the original
+state, stop with `--keep-state`. Restore the previous selection, upstream
+field mappings and destination names. Check both `match_fields` and the
+override in `match_fields_by_table` for the final table. If the table used
+its inferred key, restore that default.
+
+For example, one Nest output can feed a collection matched on
+`[TENANT, NUMBER]` and another that infers `[ID]`. Adding an explicit
+`match_fields: [ID]` to the second destination changes its saved selection
+even when the columns happen to agree today. Removing that explicit setting
+also requires verification. Restore the original choice on that destination
+before resuming both writers.
+
+Before resuming, verify that the retained change log covers every source
+from its saved position, including any backlog in shared capture. A pipeline
+can report `RUNNING` before the reader discovers that a required log has
+expired. If coverage is uncertain, use the independent rebuild below.
+Otherwise, publish and start the pipeline. Check that each target applied
+the updates and deletes that occurred while it was stopped.
+
+An upstream edit can change the meaning of a key while keeping its name.
+For example, a Map can start copying `ALT_NO` into `NUMBER` where it used
+to copy `ORDER_NO`. A delete can then miss the old document, even if another
+target matching on `ID` deletes its copy. If the changed mapping ran and
+the saved position advanced past that delete, restoring the mapping alone
+will not replay it. Stop with `--keep-state`, preserve all targets and
+reconcile each one against the source at a common position. If you cannot
+verify that position, use the independent rebuild below.
+
+For a direct table copy, you can check which record owns each proposed key
+using a full **Unique key** validation run. First establish that both tables
+represent the same source position and keep them stable throughout the scan.
+Confirm that each key is independently unique and non-null. Select the stable
+identity followed by the proposed match fields, listing shared columns once.
+For example, with identity `(tenant, id)` and proposed key `(tenant, order_no)`,
+compare `(tenant, id, order_no)` on both sides. If two orders traded numbers,
+each key set alone still matches. The combined check reports two missing pairs
+and two unexpected pairs. Target-only fields stay outside the comparison.
+
+Check the report for table failures and incomplete scans before interpreting
+the differences. A clean result verifies the observed pairs only. You still
+need to verify the rest of the output, settled writes and source log coverage.
+For Map, Filter and Nest, compare the output at the saved position with the
+target, including which rows were visible. A direct source comparison cannot
+establish that correspondence. Validation leaves the retained selection in
+place and does not clear `TS0480050`.
+
+After resetting a pipeline that used explicit match fields, removing the fields
+and choosing **keep** could leave rows matched only by the old key. Tapstate
+reports `TS0360037` before starting capture if any sync target still needs a
+clearing snapshot. This requirement survives another reset during preparation.
+Restoring the old DSL alone cannot recover a discarded CDC position.
+
+If you need to preserve the original data and cannot reconcile source and
+target positions, use the independent rebuild below. Appending a snapshot to
+the original target can leave rows that only matched the previous key.
+
+If all earlier writes are settled and you intend to replace **every** sync
+target from a fresh snapshot, first confirm the source still contains all
+the data you need. This operation removes target-only rows and may assign
+new MongoDB `_id` values. Publish the new fields, run `stop <pipeline-id>`
+and confirm the state reset. Wait for the reset to finish. Start with a
+snapshot and select **clear** for every sync target (`on_full_load: clear`).
+CDC-only mode and mixed clear/append policies cannot establish a fresh copy.
+After the rebuild, use `stop <pipeline-id> --keep-state` for a normal restart.
+
+### Recover after a target key change loses its acknowledgement
+
+`TS0480043` means a target row may already have moved to its new key. A later
+row can reuse the old key. Replaying the update against that key could then
+change the later row. Keep the pipeline's state and target available for
+inspection. To stop it explicitly in the CLI, use `stop <pipeline-id> --keep-state`.
+If a reset of that stopped pipeline returns HTTP 409 with `TS0480043`, the
+original stop remains in effect. Tapstate retains the source cursor and pending
+batches so it can check the original write on restart.
+
+A planned stop can also leave this interval open. The new document may be
+visible in every target while the source position or a writer confirmation
+is still pending. On restart, Tapstate checks that interval before checking
+an edited match configuration. Resolve `TS0480043` first. If the next start
+reports `TS0480050`, restore the previous match settings as described above.
+
+Manual position changes also return HTTP 409 with `TS0480043` when a pending
+key move needs the selected capture's progress. For a shared capture, this
+includes pending moves in other pipelines that read it. You can still change
+positions on independent captures by submitting them separately.
+
+On restart, Tapstate checks the original execution's records. For every affected
+source stream, the saved resume position and the durable progress of every
+participating writer must cover the end of the recorded change interval in the
+same capture epoch. The successor also needs execution ownership. Checking
+which rows currently have the old and new keys cannot establish those facts.
+
+If the original evidence is incomplete, use a new pipeline ID and a separate,
+empty target table, collection, or database. The source must support a fresh
+snapshot and retain its change log through catch-up. Start the new pipeline with
+`read_mode: snapshot_and_cdc`. Wait for its initial load to land, then verify
+that it has applied changes through a known source position. Reconcile row
+counts, business keys and values at that position before moving downstream
+reads to the new target. Check consumers that store MongoDB document IDs
+because rebuilt documents can receive new IDs. Keep the original target and
+pipeline state until reconciliation and cutover are complete.
 
 ## Periodic observation pressure
 

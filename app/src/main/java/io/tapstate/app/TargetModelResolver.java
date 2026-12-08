@@ -1,9 +1,13 @@
 package io.tapstate.app;
 
 import io.tapstate.core.common.TapstateException;
+import io.tapstate.core.model.PipelineConnectorNodes;
+import io.tapstate.core.dsl.NodeModelDerivation;
+import io.tapstate.core.dsl.NodeModelEvidence;
 import io.tapstate.core.model.PipelineResource;
 import io.tapstate.core.model.RenameSpec;
 import io.tapstate.core.model.SourceResource;
+import io.tapstate.core.model.SyncElement;
 import io.tapstate.core.model.TableRename;
 import io.tapstate.spi.sink.TargetField;
 import io.tapstate.spi.sink.TargetIndex;
@@ -19,8 +23,10 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Deque;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.Objects;
 import java.util.Optional;
 
@@ -185,6 +191,34 @@ final class TargetModelResolver {
         return new TargetTable(source.name(), fields, indexes);
     }
 
+    /** Only facts in the captured physical table can establish source identity for an edited stream. */
+    static NodeModelDerivation.StreamOutput capturedSourceOutput(NodeModelDerivation.SourceNode source, SourceTable physical) {
+        if (!source.table().equals(physical.name())) throw new IllegalArgumentException("source model belongs to a different table");
+        return new NodeModelDerivation.StreamOutput(source.model(), NodeModelEvidence.source(source, sourceConstraints(physical)));
+    }
+
+    static List<NodeModelEvidence.SourceIdentity> sourceConstraints(SourceTable physical) {
+        var constraints = new ArrayList<NodeModelEvidence.SourceIdentity>();
+        var seen = new java.util.LinkedHashSet<List<String>>();
+        var primary = physical.primaryKey();
+        if (!primary.isEmpty() && new java.util.HashSet<>(primary).size() == primary.size()) {
+            constraints.add(new NodeModelEvidence.SourceIdentity(NodeModelEvidence.Kind.PRIMARY_KEY, primary, true));
+            seen.add(primary);
+        }
+        var required = Set.copyOf(physical.requiredUniqueKeys());
+        for (var index : physical.indexes()) {
+            if (!index.unique() || index.fields().isEmpty()
+                    || new java.util.HashSet<>(index.fields()).size() != index.fields().size()
+                    || !seen.add(index.fields())) continue;
+            // A database user can name an index like the Mongo connector's retained descriptor.
+            // Explicit matching needs observed coverage on this physical table.
+            boolean attested = required.contains(index.fields());
+            constraints.add(new NodeModelEvidence.SourceIdentity(NodeModelEvidence.Kind.UNIQUE_INDEX, index.fields(),
+                    attested, attested));
+        }
+        return List.copyOf(constraints);
+    }
+
     /**
      * One discovered index as the target model states it: what the source claimed about it, and
      * separately whether anything here established that the claim covers every row.
@@ -319,20 +353,7 @@ final class TargetModelResolver {
         if (key == null || key.isEmpty()) {
             return model;
         }
-        List<TargetField> fields = new ArrayList<>(model.fields().size());
-        for (String column : key) {
-            for (TargetField field : model.fields()) {
-                if (field.name().equals(column)) {
-                    fields.add(new TargetField(field.name(), field.type(), true, field.inferredType(), field.numericType(), field.stringType()));
-                    break;
-                }
-            }
-        }
-        for (TargetField field : model.fields()) {
-            if (!key.contains(field.name())) {
-                fields.add(new TargetField(field.name(), field.type(), false, field.inferredType(), field.numericType(), field.stringType()));
-            }
-        }
+        List<TargetField> fields = keyedFields(model, key);
         List<TargetIndex> indexes = new ArrayList<>(model.indexes());
         List<String> resolvedKey = fields.stream().filter(TargetField::primaryKey).map(TargetField::name).toList();
         // Left alone where the model already constrains those columns, so an index that carries a proof
@@ -348,6 +369,65 @@ final class TargetModelResolver {
         return new TargetTable(model.name(), fields, indexes, model.unwindIdentity());
     }
 
+    private static List<TargetField> keyedFields(TargetTable model, List<String> key) {
+        List<TargetField> fields = new ArrayList<>(model.fields().size());
+        for (String column : key) {
+            for (TargetField field : model.fields()) {
+                if (field.name().equals(column)) {
+                    fields.add(new TargetField(field.name(), field.type(), true, field.inferredType(), field.numericType(), field.stringType()));
+                    break;
+                }
+            }
+        }
+        for (TargetField field : model.fields()) {
+            if (!key.contains(field.name())) {
+                fields.add(new TargetField(field.name(), field.type(), false, field.inferredType(), field.numericType(), field.stringType()));
+            }
+        }
+        return fields;
+    }
+
+    /** Apply the selection to each stream after resolving its physical table name. */
+    static Map<String, TargetTable> syncTargets(
+            Map<String, TargetTable> targets, Iterable<String> streams, SyncElement sync,
+            Map<String, String> sourceIdByTable) {
+        var renamed = renameAll(targets, streams, sync.rename(), sourceIdByTable);
+        if (sync.matchFields() == null && sync.matchFieldsByTable() == null) return renamed;
+        var unmatched = new LinkedHashSet<String>();
+        if (sync.matchFieldsByTable() != null) unmatched.addAll(sync.matchFieldsByTable().keySet());
+        var resolved = new LinkedHashMap<String, TargetTable>();
+        String node = PipelineConnectorNodes.syncNodeId(sync);
+        renamed.forEach((stream, table) -> {
+            unmatched.remove(table.name());
+            var selected = sync.matchFieldsForTable(table.name());
+            resolved.put(stream, selected.map(fields -> selectedKey(node, table, fields)).orElse(table));
+        });
+        requireMatchedTables(node, unmatched);
+        return Collections.unmodifiableMap(resolved);
+    }
+
+    static void requireMatchedTables(String node, Set<String> unmatched) {
+        if (!unmatched.isEmpty()) {
+            throw new TapstateException(ActuationError.SYNC_MATCH_TABLE_UNKNOWN,
+                    Map.of("node", node, "table", unmatched.iterator().next()), null);
+        }
+    }
+
+    private static TargetTable selectedKey(String node, TargetTable table, List<String> fields) {
+        var missing = new LinkedHashSet<>(fields);
+        table.fields().forEach(field -> missing.remove(field.name()));
+        requireMatchedFields(node, table.name(), missing);
+        // Selection names the write key. It supplies no new constraint on the output or physical table.
+        return new TargetTable(table.name(), table.fields(), table.indexes(), table.unwindIdentity(), fields);
+    }
+
+    static void requireMatchedFields(String node, String table, Set<String> missing) {
+        if (!missing.isEmpty()) {
+            throw new TapstateException(ActuationError.SYNC_MATCH_FIELD_UNKNOWN,
+                    Map.of("node", node, "table", table, "field", missing.iterator().next()), null);
+        }
+    }
+
     /** Applies one sync element's rename rules to every source table that can reach that sink. */
     static Map<String, TargetTable> renameAll(
             Map<String, TargetTable> targets, Iterable<String> sourceTables, RenameSpec rename,
@@ -356,17 +436,20 @@ final class TargetModelResolver {
         for (String sourceTable : sourceTables) {
             TargetTable target = Objects.requireNonNull(
                     targets.get(sourceTable), "no discovered target model for served stream '" + sourceTable + "'");
-            // A qualified stream identifies its own source even when physical table names repeat.
-            // An assembled stream falls back to its model's root table name rather than its step id.
-            // Older Wizard artifacts stored the qualified source reference as their rename-map key.
-            String sourceId = sourceIdByTable.getOrDefault(sourceTable, sourceIdByTable.get(target.name()));
-            String qualified = sourceId == null ? null : sourceId + "." + target.name();
-            String legacyName = rename == null || rename.map() == null || qualified == null
-                    || rename.map().containsKey(target.name()) ? null : rename.map().get(qualified);
-            renamed.put(sourceTable, legacyName == null ? rename(target, rename)
-                    : new TargetTable(legacyName, target.fields(), target.indexes(), target.unwindIdentity()));
+            renamed.put(sourceTable, renameForStream(sourceTable, target, rename, sourceIdByTable));
         }
         return Collections.unmodifiableMap(renamed);
+    }
+
+    static TargetTable renameForStream(String stream, TargetTable target, RenameSpec rename,
+            Map<String, String> sourceIdByTable) {
+        // Older Wizard artifacts used a qualified source reference. Prefer the physical table's mapping.
+        String sourceId = sourceIdByTable.getOrDefault(stream, sourceIdByTable.get(target.name()));
+        String qualified = sourceId == null ? null : sourceId + "." + target.name();
+        String legacyName = rename == null || rename.map() == null || qualified == null
+                || rename.map().containsKey(target.name()) ? null : rename.map().get(qualified);
+        return legacyName == null ? rename(target, rename)
+                : new TargetTable(legacyName, target.fields(), target.indexes(), target.unwindIdentity());
     }
 
     /** The discovered field a key column names; a key naming no discovered field is a broken source model. */

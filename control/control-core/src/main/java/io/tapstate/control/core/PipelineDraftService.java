@@ -433,6 +433,10 @@ public final class PipelineDraftService {
         ApplyService.DraftPublicationPlan planned;
         try {
             candidate = compile(pipelineId, draft);
+            if (validation == null && SchemaDerivation.needsMatchFieldProof(candidate, Map.of())) {
+                throw new TapstateException(PipelineDraftError.INVALID,
+                        Map.of("id", pipelineId, "reason", "target match-field verification unavailable"), null);
+            }
             planned = validation == null ? null : validation.captureDraftPublication(updatedBy, candidate);
         } catch (TapstateException refusal) {
             if (attempt != null) attempt.failed(refusal.code(), FirstPublicationAttempt.Phase.REQUEST_VALIDATION, null);

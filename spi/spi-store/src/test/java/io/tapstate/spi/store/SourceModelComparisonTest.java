@@ -26,6 +26,17 @@ class SourceModelComparisonTest {
                 new SourceTable("another", changed.fields(), List.of(), List.of()))).isFalse();
     }
 
+    @Test void anAuthoringKeyObservationPreservesTheStructuralCaptureContract() {
+        var fields = List.of(new SourceField("order_no", "bigint", TapstateType.INT64));
+        var indexes = List.of(new SourceIndex("uq_order", List.of("order_no"), true));
+        var old = new SourceTable("orders", fields, List.of(), indexes);
+        var fresh = new SourceTable("orders", fields, List.of(), indexes, null, List.of(List.of("order_no")));
+        assertThat(SourceModelComparison.DECLARED_STRUCTURE.acceptsObservation(old, fresh)).isTrue();
+        assertThat(SourceModelComparison.DECLARED_STRUCTURE.acceptsObservation(fresh, old)).isTrue();
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> new SourceTable("orders", fields, List.of(),
+                List.of(), null, fresh.requiredUniqueKeys())).isInstanceOf(IllegalArgumentException.class);
+    }
+
     private static SourceTable text(String nativeType, long width) {
         return new SourceTable("orders", List.of(new SourceField("name", nativeType, TapstateType.STRING,
                 null, null, new StringType(width, null, null, null, null))), List.of(), List.of());

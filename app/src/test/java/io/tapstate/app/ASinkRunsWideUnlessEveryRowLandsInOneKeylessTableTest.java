@@ -45,6 +45,15 @@ class ASinkRunsWideUnlessEveryRowLandsInOneKeylessTableTest {
     }
 
     @Test
+    void aSingleWriterKeepsExplicitMatchFieldsForInputValidation() {
+        var selected = new SinkTarget("orders", List.of("order_no"), true);
+        var tables = Map.of("orders", selected, "audit", AUDIT);
+        var single = shape(2, sink(new ExecutionSpec(1, null), tables));
+        assertThat(single.isNative("serve.s")).isFalse();
+        assertThat(single.sinkTargets().get("serve.s")).containsEntry("orders", selected);
+    }
+
+    @Test
     void aWidthItsAuthorWroteReplacesTheDefault() {
         ExecutionShape eight = shape(3, sink(new ExecutionSpec(8, null), Map.of("orders", ORDERS)));
         ExecutionShape one = shape(3, sink(new ExecutionSpec(1, null), Map.of("orders", ORDERS)));

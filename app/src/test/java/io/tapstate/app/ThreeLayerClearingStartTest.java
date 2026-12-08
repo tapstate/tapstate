@@ -331,6 +331,7 @@ class ThreeLayerClearingStartTest {
         when(bound.preparation()).thenReturn(new CachePreparation("setup",
                 new CacheAuthScope("cluster", 1, StorageBinding.Mode.OP, "cache", 1)));
         when(configuration.intents()).thenReturn(intents);
+        when(configuration.keyMoveWindows()).thenReturn(mock(PipelineKeyMoveWindows.class));
         when(intents.guardedBy(any())).thenReturn(intents);
         String hash = "f".repeat(64);
         var running = new DesiredState("pipeline", PipelineState.RUNNING, hash, false);

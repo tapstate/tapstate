@@ -53,6 +53,30 @@ continuation on a 130-table source. The Mongo integration shard checks calculati
 lease takeover and retention of current and pending snapshots. Track longer
 running latency trends in Nightly. The PR assertions cover operation counts.
 
+The JS parser and output-model unit tests cover field presence, nullability and
+the output of each emit or return. The draft HTTP case verifies how those fields
+reach a target selector. PR and main run `a-script-emits-two-distinct-rows`
+with the built-in file connector in both execution modes. It checks the two
+row images captured by successive emits and the final count after returning
+null. Nightly runs the MySQL and MongoDB example
+`a-script-reshapes-the-assembled-document` with the published connectors to
+verify the document rewritten by a child insert after Nest.
+
+## Target match fields
+
+PR and main run the unit cases for stopped target selection, key pairing,
+source retention and writer coverage. `NativeStoppedTerminalRecheckTest`
+changes the configuration revision, desired state, execution plan or checkpoint during
+comparison and verifies that the original stop can no longer authorize it.
+
+The full connector suite runs `a-filtered-order-matches-its-renamed-key` and
+`renamed-tables-choose-their-own-match-fields` in both execution modes.
+`ExplicitTargetKeyIT` also interrupts the preparation write on a local replica
+set. It checks that private windows, shared subscriptions and target receipts
+survive the failure, then retries the same selection and checks the queued
+changes. These cases require the published MySQL and MongoDB connectors.
+Managed Atlas checks use the controlled fixture in `RealMySqlToAtlasPipelineIT`.
+
 ## Hundred-table verification
 
 `AHundredTablesShareTheSinksWritersIT` runs in the default verification inventory.
@@ -382,6 +406,16 @@ Record the test scope independently from placement. L0 is local logic or a
 static contract, L1 is one module, L2 is coordination, and L3 exercises the full
 product or a system recovery. Names and dependencies help locate the code.
 The assertion determines placement. Keep current `Test`, `IT`, and example names.
+
+PR and main run `NodeModelDerivationTest` for ordered key components, field
+origins and operator cardinality. `MapTransformTest` checks the runtime numeric
+values on direct rename and computation. The Nest tests compare inferred fields
+with the documents produced by flat embeds and rollups. The focused runs covered
+20 model cases, one numeric Map case, two flat rendering cases and 19 rollup
+cases, with zero skips. The packaged OP acceptance uses MySQL and MongoDB to
+compare Builder candidates, published columns, pinned start versions and rows
+after dropping or renaming part of a composite key. External connector and
+performance trend coverage stays in the Nightly lanes.
 
 For a review-only recommendation, put the inspected evidence in an array of
 objects in a JSON file and run:

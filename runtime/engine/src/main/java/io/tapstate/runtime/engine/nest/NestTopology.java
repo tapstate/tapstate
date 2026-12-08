@@ -6,7 +6,6 @@ import io.tapstate.core.dsl.RollupCompiler;
 import io.tapstate.core.dsl.aggregate.RollupError;
 import io.tapstate.core.dsl.aggregate.RollupScope;
 import io.tapstate.core.dsl.aggregate.RollupSpec;
-import io.tapstate.core.dsl.aggregate.ValueType;
 import io.tapstate.core.model.EmbedAs;
 import io.tapstate.core.model.RollupField;
 import io.tapstate.core.model.NestRoot;
@@ -789,28 +788,13 @@ public record NestTopology(List<NestVertex> vertices, List<NestStream> streams, 
     /** One element of {@code node} as its rollup fields read it: columns, merged flat fields, references. */
     private static RollupScope scopeOf(Node node, Function<String, NestTable> tables) {
         NestTable table = tables.apply(node.embed().from());
-        Map<String, ValueType> columns = new LinkedHashMap<>(table == null ? Map.of() : table.types());
-        boolean known = table != null && !table.types().isEmpty();
-        Map<String, RollupScope> objects = new LinkedHashMap<>();
-        Map<String, RollupScope> arrays = new LinkedHashMap<>();
-        Map<String, Boolean> gathered = new LinkedHashMap<>();
+        var element = new RollupScope.Element(table == null ? Map.of() : table.types());
         for (Node child : node.children()) {
-            Embed embed = child.embed();
-            NestTable childTable = tables.apply(embed.from());
-            Map<String, ValueType> childTypes = childTable == null ? Map.of() : childTable.types();
-            if (embed.as() == EmbedAs.FLAT) {
-                childTypes.forEach(columns::putIfAbsent);
-            } else if (child.referenced() && embed.path() != null) {
-                RollupScope referenced = RollupScope.ofColumns(childTypes, !childTypes.isEmpty());
-                (embed.as() == EmbedAs.OBJECT ? objects : arrays).put(embed.path(), referenced);
-            } else if (embed.path() != null) {
-                gathered.put(embed.path(), embed.as() == EmbedAs.ARRAY);
-            }
-            for (RollupSpec spec : child.rollups()) {
-                columns.put(spec.field(), spec.resultType());
-            }
+            var childTable = tables.apply(child.embed().from());
+            element.addChild(child.embed(), childTable == null ? Map.of() : childTable.types(), child.referenced());
+            for (RollupSpec spec : child.rollups()) element.addResult(spec.field(), spec.resultType());
         }
-        return new RollupScope(columns, known, objects, arrays, gathered);
+        return element.build();
     }
 
     /** Every candidate field that overlaps an occupied field, mapped to the existing owner. */
