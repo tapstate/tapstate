@@ -17,9 +17,12 @@ import io.tapstate.spi.store.StorageSetupStateStore;
 import java.time.Duration;
 import java.util.Map;
 import java.util.Optional;
+import java.util.stream.Stream;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.slf4j.LoggerFactory;
 
@@ -140,8 +143,9 @@ class CloudConfigurationInitializationDiagnosticsTest {
         }
     }
 
-    @Test
-    void aCreationThatFailedBeforeWritingRetriesTheSameAuthorization() {
+    @ParameterizedTest
+    @MethodSource("retryableCreationFailures")
+    void aRetryableCreationFailureRetriesTheSameAuthorization(TapstateException failure, String code) {
         var settings = new MongoConnectionSettings("mongodb://fixture/config", null, Duration.ofSeconds(1));
         var properties = new CloudProperties();
         properties.setBaseUrl("https://cloud.example"); properties.setToken("token-secret-sentinel");
@@ -152,8 +156,6 @@ class CloudConfigurationInitializationDiagnosticsTest {
         when(bridge.alertScope()).thenReturn(java.util.Optional.of(alertScope));
         when(bridge.claimConfiguration(anyString(), anyString())).thenAnswer(call ->
                 new CloudSdkBridge.ConfigurationInitialization("cluster", OPERATION, "CLAIMED", call.getArgument(1), true));
-        var unauthenticated = new TapstateException(IoError.STORE_UNAUTHORIZED,
-                Map.of("detail", "MongoSecurityException code=18"), null);
         var created = mock(MongoConfigurationDomain.class);
         var setup = mock(StorageSetupStateStore.class);
         when(created.setupStates()).thenReturn(setup);
@@ -167,15 +169,15 @@ class CloudConfigurationInitializationDiagnosticsTest {
                     .thenThrow(new TapstateException(StoreError.INITIALIZATION_REFUSED, Map.of(), null));
             bootstrap.when(() -> MongoConfigurationBootstrap.prepareWithAlerts(settings, "cluster", "cloud-cluster", OPERATION, 1,
                     alertScope, io.tapstate.core.alerting.AlertChannelPolicy.Deployment.CLOUD_MANAGED))
-                    .thenThrow(unauthenticated).thenReturn(created);
+                    .thenThrow(failure).thenReturn(created);
             bootstrap.when(() -> MongoConfigurationBootstrap.resume(settings, "cluster", "cloud-cluster", OPERATION, 1))
                     .thenAnswer(call -> { throw new AssertionError("an unused creation grant must not degrade to resume"); });
 
-            assertThat(catchThrowable(initialization::open)).isSameAs(unauthenticated);
+            assertThat(catchThrowable(initialization::open)).isSameAs(failure);
             assertThat(initialization.open()).isSameAs(created);
 
             assertThat(logs.events.list).singleElement().satisfies(event ->
-                    assertThat(event.getFormattedMessage()).contains("stage=prepare", "TS0480003",
+                    assertThat(event.getFormattedMessage()).contains("stage=prepare", code,
                             "creationGranted=true", "creationInvoked=true"));
             assertSafe(logs);
             verify(bridge, times(1)).claimConfiguration(anyString(), anyString());
@@ -184,6 +186,15 @@ class CloudConfigurationInitializationDiagnosticsTest {
                     alertScope, io.tapstate.core.alerting.AlertChannelPolicy.Deployment.CLOUD_MANAGED), times(2));
             bootstrap.verify(() -> MongoConfigurationBootstrap.resume(settings, "cluster", "cloud-cluster", OPERATION, 1), never());
         }
+    }
+
+    private static Stream<Arguments> retryableCreationFailures() {
+        return Stream.of(
+                Arguments.of(new TapstateException(IoError.STORE_UNAUTHORIZED, Map.of(), null), "TS0480003"),
+                Arguments.of(new TapstateException(IoError.STORE_UNAVAILABLE,
+                        Map.of("detail", "MongoSocketException code=91"), null), "TS0480001"),
+                Arguments.of(new TapstateException(StoreError.UNREACHABLE,
+                        Map.of("target", "cluster0.example.invalid:27017"), null), "TS0470001"));
     }
 
     @Test

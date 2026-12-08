@@ -3,6 +3,7 @@ package io.tapstate.app;
 import io.tapstate.adapters.mongostore.MongoConfigurationBootstrap;
 import io.tapstate.adapters.mongostore.MongoConfigurationDomain;
 import io.tapstate.adapters.mongostore.MongoConnectionSettings;
+import io.tapstate.adapters.mongostore.StoreError;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.model.canonical.CanonicalHash;
 import io.tapstate.spi.store.StorageSetupScope;
@@ -12,8 +13,9 @@ import java.util.Objects;
 
 /**
  * One process owns its original platform creation permission; a response or database failure cannot mint another.
- * A creation that failed before anything reached the store keeps that permission usable for the same
- * operation, because preparation is idempotent per operation and refuses any other installation's state.
+ * A creation attempt that failed on authentication, connectivity or a transient driver failure keeps that
+ * permission usable for the same operation, because preparation is idempotent per operation and refuses
+ * any other installation's state.
  */
 final class CloudConfigurationInitialization implements AutoCloseable {
     private static final org.slf4j.Logger LOG = org.slf4j.LoggerFactory.getLogger(CloudConfigurationInitialization.class);
@@ -69,19 +71,20 @@ final class CloudConfigurationInitialization implements AutoCloseable {
     }
 
     /**
-     * Prepare the configuration under the process's own authorization, recording whether a failure
-     * could have written anything: an attempt rejected before it reached the store keeps the grant
-     * usable for the same operation, while a refusal leaves the resume path in charge.
+     * Prepare the configuration under the process's own authorization, recording whether the failure
+     * leaves the grant usable: authentication, connectivity and transient driver failures retry the
+     * same operation, while a refusal leaves the resume path in charge.
      */
     private MongoConfigurationDomain createConfiguration(CloudSdkBridge.ConfigurationInitialization granted,
                                                           io.tapstate.core.alerting.AlarmKey.Scope alertScope) {
         try {
             return MongoConfigurationBootstrap.prepareWithAlerts(connection, cloud.clusterId(), installationId(cloud), granted.operationId(), 1,
                     alertScope, io.tapstate.core.alerting.AlertChannelPolicy.Deployment.CLOUD_MANAGED);
-        } catch (TapstateException failedBeforeWriting) {
-            creationUnattempted = failedBeforeWriting.code() == IoError.STORE_UNAUTHORIZED
-                    || failedBeforeWriting.code() == IoError.STORE_UNAVAILABLE;
-            throw failedBeforeWriting;
+        } catch (TapstateException failure) {
+            creationUnattempted = failure.code() == IoError.STORE_UNAUTHORIZED
+                    || failure.code() == IoError.STORE_UNAVAILABLE
+                    || failure.code() == StoreError.UNREACHABLE;
+            throw failure;
         }
     }
 
