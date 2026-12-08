@@ -60,6 +60,7 @@ final class AlertEvaluationHost {
         var definition = binding.definition().validated(catalog);
         if (!(input instanceof AlertInput.Discontinuity)
                 && ((definition.metric()!=null)!=(input instanceof AlertInput.Metric)
+                || CacheRtt.TYPE.equals(definition.typeId()) != (input instanceof AlertInput.CacheLatency)
                 || definition.typeId().equals("pipeline.observation-stale")!=(input instanceof AlertInput.Freshness))) {
             throw new TapstateException(AlertError.INVALID_CONFIGURATION,Map.of("field","alertInput","reason","provider-type-mismatch"),null);
         }
@@ -100,10 +101,12 @@ final class AlertEvaluationHost {
             AlarmDiagnostics.SafeTrace trace = null;
             OperationalEvidence operation = before == null ? null : before.operationalEvidence();
             ValidationFaultEvidence validation = before == null ? null : before.validationFault();
-            if (input instanceof AlertInput.Discontinuity) {
+            if (input instanceof AlertInput.Discontinuity
+                    || input instanceof AlertInput.CacheLatency sample && sample.medianNanos() == null) {
                 update = AlertLifecycle.discontinuity(original, now);
             } else {
                 AlertSignal.Condition condition;
+                AlarmSeverity severity = definition.effectiveSeverity(catalog);
                 Instant observed = input.observedAt();
                 if (input instanceof AlertInput.Validation fact) {
                     if (!BuiltinAlarmTypes.VALIDATION_FAILED.equals(rule.key().typeId())
@@ -115,6 +118,21 @@ final class AlertEvaluationHost {
                     condition=fact.completed()?AlertSignal.Condition.GOOD:AlertSignal.Condition.BAD;
                 } else if (input instanceof AlertInput.Conditions c) {
                     condition = AlertConditionGroup.evaluate(c.operator(), c.values()); trace = c.trace();
+                } else if (input instanceof AlertInput.CacheLatency sample) {
+                    if (sample.newPublisher() || before != null && !owner.equals(before.owner().ownerId())) {
+                        // The binding remains the same. Only its evidence continuity is reset on handoff.
+                        original = AlertLifecycle.discontinuity(original, now).snapshot();
+                    }
+                    var millis = CacheRttEvidence.milliseconds(sample.medianNanos());
+                    condition = millis.compareTo(definition.parameters().get(CacheRtt.WARNING)) > 0
+                            ? AlertSignal.Condition.BAD : AlertSignal.Condition.GOOD;
+                    boolean major = millis.compareTo(definition.parameters().get(CacheRtt.MAJOR)) > 0;
+                    var previous = original.status() == AlertSnapshot.Status.FIRING
+                            ? CacheRttEvidence.read(before.episode()) : Map.<String, Object>of();
+                    if (definition.severityOverride() == null) {
+                        severity = major ? AlarmSeverity.MAJOR : CacheRttEvidence.autoSeverity(previous);
+                    }
+                    trace = CacheRttEvidence.trace(sample, definition, previous, major);
                 } else if (input instanceof AlertInput.Operational op) {
                     trace = op.trace();
                     if (original.lastObservedAt() != null && !observed.isAfter(original.lastObservedAt())) return Result.IGNORED;
@@ -154,7 +172,7 @@ final class AlertEvaluationHost {
                     condition = reading.signal().condition(); observed = reading.signal().observedAt(); point = reading.point();
                 }
                 signal = new AlertSignal(rule.key(), rule.revision(), rule.generation(), rule.producerIncarnation(),
-                        sequence, observed, condition, definition.effectiveSeverity(catalog));
+                        sequence, observed, condition, severity);
                 update = AlertLifecycle.evaluate(original, signal, now);
                 if (input instanceof AlertInput.Validation && validation != null) {
                     update = timestampValidationFault(update, validation.firstOccurredAt());
@@ -241,10 +259,12 @@ final class AlertEvaluationHost {
                     && snapshot.lastObservedAt() != null && !snapshot.lastObservedAt().isAfter(now)
                     ? new AlertUpdate(snapshot, List.of(), false) : AlertLifecycle.tick(snapshot, now);
             var episode=timed.snapshot().episode();
+            var configuredSeverity = CacheRtt.TYPE.equals(binding.definition().typeId()) && binding.definition().severityOverride() == null
+                    ? CacheRttEvidence.autoSeverity(CacheRttEvidence.read(before.episode())) : binding.definition().effectiveSeverity(catalog);
             var severity=now.isBefore(binding.definition().header().updatedAt()) || episode!=null&&now.isBefore(episode.firedAt())
                     || timed.snapshot().lastObservedAt()!=null&&timed.snapshot().lastObservedAt().isAfter(now)
                     ?new AlertUpdate(timed.snapshot(),List.of(),false)
-                    :AlertLifecycle.severity(timed.snapshot(),binding.definition().effectiveSeverity(catalog),now);
+                    :AlertLifecycle.severity(timed.snapshot(),configuredSeverity,now);
             var changes=new ArrayList<>(timed.transitions());changes.addAll(severity.transitions());
             var update=new AlertUpdate(severity.snapshot(),changes,false);
             if (update.snapshot().equals(before.snapshot())) return Result.IGNORED;
@@ -298,8 +318,8 @@ final class AlertEvaluationHost {
                 || before.binding().sourceBindingRevision()!=b.sourceBindingRevision())) generation = Math.incrementExact(generation);
         return new AlertRule(b.key(), r.evaluationRevision(), generation, b.producer(),
                 seconds(r, "trigger-for", 0), seconds(r, "resolve-for", 0),
-                structureInspection(r.typeId()) ? Duration.ofMinutes(65) : Duration.ofSeconds(15),
-                structureInspection(r.typeId()) ? Duration.ofMinutes(65) : Duration.ofSeconds(5));
+                CacheRtt.TYPE.equals(r.typeId()) ? CacheRtt.MAX_AGE : structureInspection(r.typeId()) ? Duration.ofMinutes(65) : Duration.ofSeconds(15),
+                CacheRtt.TYPE.equals(r.typeId()) ? CacheRtt.MAX_GAP : structureInspection(r.typeId()) ? Duration.ofMinutes(65) : Duration.ofSeconds(5));
     }
     static boolean structureInspection(String typeId) {
         return typeId.equals("cluster.config-structure-drift") || typeId.equals("cluster.cache-structure-drift");
@@ -326,7 +346,8 @@ final class AlertEvaluationHost {
         if (value != null) {
             boolean same = before != null && before.episode() != null && before.episode().value().number() == value.number();
             var original = same ? before.episode().originalBinding() : update.snapshot().rule();
-            var diagnostics = same ? before.episode().diagnostics() : AlertStateRecord.Diagnostics.empty(operational||b.definition().typeId().equals("pipeline.failed"));
+            var diagnostics = same ? before.episode().diagnostics() : AlertStateRecord.Diagnostics.empty(operational
+                    || b.definition().typeId().equals("pipeline.failed") || CacheRtt.TYPE.equals(b.definition().typeId()));
             if (operational && diagnostics.status() == AlertStateRecord.DiagnosticStatus.NOT_APPLICABLE) {
                 diagnostics = AlertStateRecord.Diagnostics.empty(true);
             }

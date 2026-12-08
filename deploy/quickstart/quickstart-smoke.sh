@@ -446,7 +446,19 @@ case "$*" in
     exit 0 ;;
   *"/api/storage/test"*)
     cat > .storage-test
-    printf '%s\n200' '{"testStamp":"storage-test-proof"}'
+    case "${FAKE_CACHE_PROFILE:-PASSED}" in
+      OLD)
+        if jq -e '.acceptCacheProfile == true' .storage-test >/dev/null; then
+          touch .storage-profile-requested
+          printf '%s\n400' '{"code":"TS0210001"}'
+        else
+          printf '%s\n200' '{"testStamp":"storage-test-proof"}'
+        fi ;;
+      SLOW)
+        printf '%s\n200' '{"testStamp":"storage-test-proof","cacheProfile":{"status":"SLOW","ping":{"p50Ms":1,"samples":5,"target":5},"write":{"elapsedMs":55}}}' ;;
+      *)
+        printf '%s\n200' '{"testStamp":"storage-test-proof","cacheProfile":{"status":"PASSED"}}' ;;
+    esac
     exit 0 ;;
   *"/api/storage/setup/commit"*)
     cat > .storage-commit
@@ -480,12 +492,17 @@ done
 exit 0
 DOCK
   chmod +x "$shim/uname" "$shim/docker" "$shim/java"
+  local launcher=(sh)
+  if [ "${FAKE_CACHE_PROFILE:-}" = SLOW ]; then
+    launcher=(python3 -c 'import subprocess, sys; sys.exit(subprocess.run(sys.argv[1:], start_new_session=True).returncode)' sh)
+  fi
   RUN_OUT="$(cd "${RUN_CWD:-$RUN}" && PATH="$shim:$PATH" \
     TAPSTATE_VERSION="$VERSION" TAPSTATE_BASE_URL="file://$CLI_STUB" \
     TAPSTATE_QUICKSTART_BASE_URL="file://$QS_STUB" \
     FAKE_TARGET_ROWS="${1:-5}" FAKE_SHIPMENT_ROWS="${2:-6}" \
     TAPSTATE_ADMIN_USER=smoke-owner TAPSTATE_ADMIN_PASSWORD="$RUN_PW" \
     FAKE_INITIAL_ENTRY="${FAKE_INITIAL_ENTRY:-}" FAKE_ADMIN_FAILURE="${FAKE_ADMIN_FAILURE:-}" \
+    FAKE_CACHE_PROFILE="${FAKE_CACHE_PROFILE:-}" \
     FAKE_CLI_OUT="${FAKE_CLI_OUT:-}" \
     FAKE_CLI_STATUS="${FAKE_CLI_STATUS:-0}" \
     FAKE_BUSINESS_READINESS="${FAKE_BUSINESS_READINESS:-}" FAKE_CATALOG_UNAVAILABLE="${FAKE_CATALOG_UNAVAILABLE:-no}" \
@@ -493,7 +510,7 @@ DOCK
     FAKE_AGENT_TOKEN="${FAKE_AGENT_TOKEN-tsk_fake_agent_token}" FAKE_TOKEN_ACCEPTED="${FAKE_TOKEN_ACCEPTED:-no}" \
     FAKE_JAVA_MAJOR="${FAKE_JAVA_MAJOR:-17}" JAVA_HOME='' \
     TAPSTATE_QUICKSTART_POLL_SECONDS=0 \
-    sh "$RUN/quickstart.sh" 2>&1)"; RUN_RC=$?
+    "${launcher[@]}" "$RUN/quickstart.sh" 2>&1)"; RUN_RC=$?
   rm -rf "$shim"
 }
 
@@ -789,12 +806,30 @@ fi
 
 # The three-layer storage setup must finish before first-admin and login.
 run_phase_fakes
-if [ "$RUN_RC" -eq 0 ] && jq -e '.layer == "CACHE" and .candidate.configuration.database == "tapstate_config" and .candidate.cache.database == "tapstate_cache" and .candidate.master.database == "views"' "$RUN/.storage-test" >/dev/null \
-   && jq -e '.testStamps.CACHE == "storage-test-proof"' "$RUN/.storage-commit" >/dev/null \
+if [ "$RUN_RC" -eq 0 ] && jq -e '.layer == "CACHE" and .acceptCacheProfile == true and .candidate.configuration.database == "tapstate_config" and .candidate.cache.database == "tapstate_cache" and .candidate.master.database == "views"' "$RUN/.storage-test" >/dev/null \
+   && jq -e '.testStamps.CACHE == "storage-test-proof" and (has("confirmSlowCache") | not)' "$RUN/.storage-commit" >/dev/null \
    && jq -e --arg pw "$RUN_PW" '.username == "smoke-owner" and .password == $pw' "$RUN/.first-admin-request" >/dev/null; then
   ok "tests the bundled MongoDB, commits storage and creates the requested administrator"
 else
   bad "native setup did not complete as expected (rc=$RUN_RC): $RUN_OUT"
+fi
+
+FAKE_CACHE_PROFILE=OLD run_phase_fakes
+if [ "$RUN_RC" -eq 0 ] && [ -f "$RUN/.storage-profile-requested" ] \
+   && jq -e '(has("acceptCacheProfile") | not)' "$RUN/.storage-test" >/dev/null \
+   && jq -e '.testStamps.CACHE == "storage-test-proof" and (has("confirmSlowCache") | not)' "$RUN/.storage-commit" >/dev/null; then
+  ok "retries an older server's unsupported profile field with the original request"
+else
+  bad "legacy CACHE setup did not fall back correctly (rc=$RUN_RC): $RUN_OUT"
+fi
+
+FAKE_CACHE_PROFILE=SLOW run_phase_fakes
+if [ "$RUN_RC" -ne 0 ] && [ ! -e "$RUN/.storage-commit" ] \
+   && printf '%s' "$RUN_OUT" | grep -Fq 'CACHE test write: 55 ms' \
+   && printf '%s' "$RUN_OUT" | grep -Fq 'Rerun Quickstart in a terminal'; then
+  ok "reports slow CACHE measurements and requires consent before committing without a terminal"
+else
+  bad "headless slow CACHE setup omitted measurements or proceeded (rc=$RUN_RC): $RUN_OUT"
 fi
 
 FAKE_INITIAL_ENTRY=UNAVAILABLE run_phase_fakes

@@ -50,11 +50,11 @@ final class NativeStoppedTerminalRecheck implements StoppedTerminalRecheck {
         if (desired == null || desired.targetState() != PipelineState.STOPPED || desired.purgeState()
                 || desired.reassemble() || desired.rebuildOwedAt(checkpoint)) return false;
         active.run();
-        if (configuration.intents().loadForActuation(processed.scope().pipelineId()).filter(processed::equals).isEmpty()
+        if (configuration.loadForStoppedRecheck(processed.scope().pipelineId()).filter(processed::equals).isEmpty()
                 || !cache.stoppedCheckpointUnchanged(processed.scope(), checkpoint, original, tenure == Tenure.ENDED, active)) return false;
         if (!terminal(processed.scope(), original)) return false;
         return cache.stoppedCheckpointUnchanged(processed.scope(), checkpoint, original, tenure == Tenure.ENDED, active)
-                && configuration.intents().loadForActuation(processed.scope().pipelineId()).filter(processed::equals).isPresent()
+                && configuration.loadForStoppedRecheck(processed.scope().pipelineId()).filter(processed::equals).isPresent()
                 && !engine.isLost();
     }
 

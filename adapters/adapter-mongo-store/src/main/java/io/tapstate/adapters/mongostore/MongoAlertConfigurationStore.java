@@ -71,6 +71,7 @@ final class MongoAlertConfigurationStore {
                 "pipeline.observation-stale", "Pipeline observation stale",
                 "source.connection-failed", "Source connection failed",
                 "cluster.storage-unavailable", "Required storage unavailable",
+                io.tapstate.core.alerting.CacheRtt.TYPE, "CACHE RTT high",
                 "cluster.config-structure-drift", "CONFIG collection or index changed",
                 "cluster.cache-structure-drift", "CACHE collection or index changed",
                 "cluster.engine-unavailable", "Node execution engine unavailable",

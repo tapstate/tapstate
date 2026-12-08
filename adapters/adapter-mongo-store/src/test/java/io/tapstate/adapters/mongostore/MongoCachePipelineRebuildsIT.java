@@ -7,6 +7,7 @@ import com.mongodb.client.MongoClients;
 import com.mongodb.client.MongoDatabase;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.dsl.DslParser;
+import io.tapstate.core.lifecycle.CasOutcome;
 import io.tapstate.core.lifecycle.DesiredState;
 import io.tapstate.core.lifecycle.Observation;
 import io.tapstate.core.lifecycle.PipelineState;
@@ -1474,6 +1475,55 @@ class MongoCachePipelineRebuildsIT {
         });
     }
 
+    @Test void deletionWaitsForRecoveryOfACompletedStopWithARetainedPermit() {
+        withFixture(f -> {
+            var id = f.scope.pipelineId();
+            var pipeline = f.configuration.artifacts().get(id).orElseThrow();
+            var hash = CanonicalHash.of(pipeline);
+            var claim = f.advance(id);
+            var states = f.domain.pipelineStates(f.scope, claim, ACTIVE);
+            var stops = (StateStore.StopReservations) states;
+            assertThat(states.compareAndSwap(id, 0, "RUNNING", AT)).isInstanceOf(CasOutcome.Applied.class);
+
+            var intents = f.configuration.intents();
+            var running = intents.loadForActuation(id).orElseThrow();
+            assertThat(intents.compareAndSet(f.scope, running.intentRevision(),
+                    new DesiredState(id, PipelineState.STOPPED, hash, false))).isTrue();
+            var stopping = intents.loadForActuation(id).orElseThrow();
+            var beforeStop = stops.readStop(id);
+            var permit = new StopReservation.StopPermit(stopping.intentRevision(), beforeStop.checkpoint().epoch() + 1, UUID.randomUUID());
+            var reservation = new StopReservation(permit, new StopReservation.Subject(123L, f.scope, claim), null, false);
+            assertThat(stops.reserveStop(id, beforeStop, reservation)).isInstanceOf(CasOutcome.Applied.class);
+            assertThat(intents.acquireStopCompletion(stopping, permit)).isTrue();
+            var settled = stops.completeStop(id, permit, AT);
+            assertThat(settled).isInstanceOf(CasOutcome.Applied.class);
+            var committed = stops.readStop(id);
+            assertThat(committed.checkpoint().stateJson()).isEqualTo("STOPPED");
+            assertThat(committed.reservation().completed()).isTrue();
+
+            var request = new PipelineRetirementRequest("delete-after-stop-recovery", f.scope, hash,
+                    java.util.Optional.of(new PipelineRetirementRequest.CacheOriginal(claim, committed.checkpoint().epoch())));
+            var retirements = f.configuration.retirements();
+            assertCode(() -> retirements.begin(request), IoError.PIPELINE_INTENT_FENCED);
+            assertCode(() -> retirements.begin(request, stopping), IoError.PIPELINE_INTENT_FENCED);
+            assertThat(retirements.pending(f.scope, request.operationId())).isEmpty();
+            assertThat(stops.readStop(id)).isEqualTo(committed);
+
+            var recovered = intents.loadForActuation(id).orElseThrow();
+            assertThat(recovered).isEqualTo(stopping);
+            assertThat(intents.stopCompletionPermit(recovered)).contains(permit);
+            assertThat(stops.completeStop(id, permit, AT.plusSeconds(1))).isEqualTo(settled);
+            intents.releaseStopCompletion(recovered, permit);
+            assertThat(stops.retireStop(id, committed.reservation())).isTrue();
+
+            var pending = retirements.begin(request);
+            var receipt = f.domain.pipelineRetirements(f.business, ACTIVE).retire(pending, f.node);
+            assertThat(retirements.complete(receipt).cache()).isPresent();
+            assertThat(f.configuration.artifacts().get(id)).isEmpty();
+            assertThat(f.configuration.pipelineStates().read(id).orElseThrow().phase()).isEqualTo(PipelineStateMapping.Phase.RETIRED);
+        });
+    }
+
     @Test void deletionClearsOnlyTheRetiringGenerationOfConfigurationDeadLetters() {
         withFixture(f -> {
             var deadLetters = SystemCollections.CONFIG_NEST_DEAD_LETTERS.on(f.config);
@@ -2177,6 +2227,27 @@ class MongoCachePipelineRebuildsIT {
             assertThat(artifacts.get(view.id())).contains(editedView);
             assertThat(f.version()).isEqualTo(before + 2);
             assertThat(f.configuration.intents().load("flow")).contains(request.intent());
+        });
+    }
+
+    @Test void rebuildAdmissionWaitsForTheStopCompletionPermit() {
+        withFixture(f -> {
+            f.advance("flow");
+            var request = modelFullRequest(f);
+            var intents = f.configuration.intents();
+            var permit = new io.tapstate.spi.store.StopReservation.StopPermit(request.intent().intentRevision(),
+                    request.originalStateEpoch() + 1, UUID.randomUUID());
+            assertThat(intents.acquireStopCompletion(request.intent(), permit)).isTrue();
+            var mapping = f.mapping();
+            long version = f.version();
+            assertCode(() -> f.configuration.rebuilds().begin(request), IoError.PIPELINE_INTENT_FENCED);
+            assertThat(f.mapping()).isEqualTo(mapping);
+            assertThat(f.version()).isEqualTo(version);
+
+            intents.releaseStopCompletion(request.intent(), permit);
+            f.configuration.rebuilds().begin(request);
+            assertThat(f.mapping().getString("phase")).isEqualTo("REBUILDING");
+            assertCode(() -> intents.acquireStopCompletion(request.intent(), permit), IoError.PIPELINE_INTENT_FENCED);
         });
     }
 

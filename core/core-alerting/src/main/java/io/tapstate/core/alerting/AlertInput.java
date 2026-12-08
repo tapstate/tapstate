@@ -8,7 +8,7 @@ import java.util.Objects;
 
 /** Original typed evidence. None of these values authenticates a producer or grants a store write. */
 public sealed interface AlertInput permits AlertInput.Conditions, AlertInput.Metric, AlertInput.Freshness,
-        AlertInput.Discontinuity, AlertInput.Operational, AlertInput.Validation {
+        AlertInput.Discontinuity, AlertInput.Operational, AlertInput.Validation, AlertInput.CacheLatency {
     Instant observedAt();
 
     record Conditions(Instant observedAt, AlertConditionGroup.Operator operator,
@@ -54,5 +54,10 @@ public sealed interface AlertInput permits AlertInput.Conditions, AlertInput.Met
     }
     record Discontinuity(Instant observedAt) implements AlertInput {
         public Discontinuity { Objects.requireNonNull(observedAt); }
+    }
+
+    record CacheLatency(Instant observedAt, String nodeId, int samples, Long medianNanos,
+            boolean newPublisher) implements AlertInput {
+        public CacheLatency { Objects.requireNonNull(observedAt); Objects.requireNonNull(nodeId); }
     }
 }

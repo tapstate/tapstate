@@ -101,6 +101,12 @@ final class ConvergenceDriver implements AutoCloseable {
         failureRedactor = Objects.requireNonNull(redactor);
         return this;
     }
+    private boolean durableStopCompletion;
+
+    ConvergenceDriver withDurableStopCompletion(boolean enabled) {
+        durableStopCompletion = enabled;
+        return this;
+    }
     private final Map<String, PipelineIntentScope> unavailableObservations = new ConcurrentHashMap<>();
 
     /** The fixed store root and per-pass bindings; no current-scope or current-claim lookup is supplied. */
@@ -720,10 +726,16 @@ final class ConvergenceDriver implements AutoCloseable {
             return;
         }
         discardPeriodic(attempt.pipelineId);
-        // Only the winning transition logs and counts a new failure. Subsequent passes read
-        // the stored reason along with the observation and do not report another failure.
-        ObservationFailure failure = result.status() == ConvergeStatus.FAILED
-                ? failedObservation(attempt.pipelineId, result) : null;
+        ObservationFailure failure;
+        if (result.status() == ConvergeStatus.FAILED) {
+            // Only the winning transition logs and counts a new failure.
+            failure = failedObservation(attempt.pipelineId, result);
+        } else if (result.status() == ConvergeStatus.STOP_PENDING && result.failure().isPresent()) {
+            failure = failureProjection(attempt.pipelineId,
+                    new FailureFact(result.failure().orElseThrow(), result.diagnostic(), result.publicFailure()));
+        } else {
+            failure = null;
+        }
         PipelineConvergencePass sampledPass = attempt.pass;
         var config = attempt.observationOrigin;
         writeObservationNow(attempt.pipelineId, () -> publishObservation(attempt.pipelineId, sampledPass,
@@ -784,8 +796,13 @@ final class ConvergenceDriver implements AutoCloseable {
                     .ifPresent(observed -> runProgress.observation(pass.intent(), pass.claim(), observed)));
         };
         BooleanSupplier currentIntent = () -> currentIntent(pass);
+        Function<FailureFact, ObservationFailure> projectFailure = fact -> failureProjection(pipelineId, fact);
+        if (!durableStopCompletion) {
+            return converger.convergeScoped(pass.intent(), state, actuator, rebuilds, beforeCompletion, currentIntent,
+                    stopOperation, projectFailure);
+        }
         return converger.convergeScoped(pass.intent(), state, actuator, rebuilds, beforeCompletion, currentIntent,
-                stopOperation, fact -> failureProjection(pipelineId, fact));
+                stopOperation, projectFailure, scoped.intents().guardedBy(pass.guardOriginal(pass.claim())));
     }
 
     private void expectingPublication(PipelineConvergencePass pass) {
@@ -830,6 +847,11 @@ final class ConvergenceDriver implements AutoCloseable {
         var actual = result.checkpoint().map(checkpoint -> StateJson.parse(checkpoint.stateJson())).orElse(null);
         if (scoped == null) return publisher.publish(pipelineId, failure)
                 .map(value -> new ObservationPublisher.Publication(value, true));
+        if (result.status() == ConvergeStatus.STOP_PENDING && failure != null) {
+            if (scoped.observations() != null) scoped.observations().forget(pipelineId);
+            return publisher.publishStopRefusalScoped(pass.scope(), result.checkpoint().orElseThrow(),
+                    pass.state(), pass.observationSample(), failure);
+        }
         boolean terminal = actual == PipelineState.STOPPED || actual == PipelineState.FAILED;
         if (scoped.observations() != null) {
             if (!terminal) return scoped.observations().publish(publisher, pass, result, config, failure);

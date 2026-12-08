@@ -55,13 +55,20 @@ public final class StorageSetupService {
     public interface ConfigurationPreparation {
         void prepare(StorageSetupScope expected, Candidate tested, Runnable requireCurrent);
     }
-    public record TestResult(Layer layer, String testStamp, Instant expiresAt, List<String> checks) {
+    private static final long CACHE_PING_WARNING_MS = warningThreshold("tapstate.storage.cache-preflight.ping-warning-ms", 5L);
+    private static final long CACHE_WRITE_WARNING_MS = warningThreshold("tapstate.storage.cache-preflight.write-warning-ms", 50L);
+    public enum CacheProfileStatus { PASSED, SLOW, INSUFFICIENT_PING, ROLLBACK_UNCONFIRMED }
+    public record CacheAssessment(StorageConnectionProbe.CacheProfile measurement, CacheProfileStatus status, Instant sampledAt,
+            boolean pingSlow, boolean writeSlow, long pingWarningMs, long writeWarningMs) {}
+    public record TestResult(Layer layer, String testStamp, Instant expiresAt, List<String> checks, CacheAssessment profile) {
         public TestResult { checks = List.copyOf(checks); }
     }
     public record Status(StorageBinding.Mode mode, String clusterId, String operationId, long generation,
             StorageSetupStateStore.Phase setupPhase, long bindingVersion) {}
     private record Prepared(Candidate candidate, SourceResource target, ConnectorIdentity connector, String hash) {}
-    private record Tested(StorageSetupScope scope, String hash, String token, Instant checkedAt, Instant expiresAt) {}
+    private record Tested(StorageSetupScope scope, String hash, String token, Instant checkedAt, Instant expiresAt,
+            boolean slow) {}
+    private record Proofs(Map<Layer,String> stamps, boolean confirmSlowCache) {}
 
     private final StorageBinding.Mode mode;
     private final StorageBindingStore bindings;
@@ -126,37 +133,89 @@ public final class StorageSetupService {
     }
 
     /** The caller guard is established by the server's existing Cloud identity or OP management capability. */
-    public synchronized TestResult test(StorageSetupScope expected, Runnable active, Candidate candidate, Layer layer) {
+    public TestResult test(StorageSetupScope expected, Runnable active, Candidate candidate, Layer layer) {
+        return test(expected, active, candidate, layer, false);
+    }
+
+    public synchronized TestResult test(StorageSetupScope expected, Runnable active, Candidate candidate, Layer layer,
+            boolean supportsCacheProfile) {
         operationActive.run(); active.run();
         if (layer != Layer.CACHE) throw new TapstateException(ControlError.MALFORMED_REQUEST, Map.of(), null);
-        Candidate local = localCandidate(candidate);
-        var cache = probe.normalize(local.cache());
+        StorageBinding.Connection cache;
+        try {
+            cache = probe.normalize(localCandidate(candidate).cache());
+        } catch (TapstateException refused) {
+            requireSetup(expected, active);
+            revokeCacheProof(expected);
+            throw refused;
+        }
         var view = states.guardedBy(active).requireCurrentView(expected, StorageSetupStateStore.Purpose.SETUP);
+        revokeCacheProof(expected);
         var bound = view.status().phase() == StorageSetupStateStore.Phase.STORAGE_BOUND
                 ? view.binding() : Optional.<StorageBinding>empty();
         boolean existingCache = bound.isPresent() && sameOperation(bound.get().setup(), expected) && bound.get().cache().equals(cache);
+        CacheAssessment profile = null;
         if (existingCache) {
             try { probe.test(cache); } catch (TapstateException refused) { throw testFailed(expected, layer, refused); }
         } else {
-            testLayer(expected, cache, layer);
+            var measurement = testCache(expected, cache, true).profile();
+            if (measurement != null) profile = assess(measurement);
         }
         requireSetup(expected, active);
-        String hash = cacheHash(cache);
-        if (tests.values().stream().anyMatch(test -> !test.scope().equals(expected) || !test.hash().equals(hash))) tests.clear();
+        var checks = existingCache ? List.of("transactional-crud", "index-permissions")
+                : List.of("transactional-crud", "index-permissions", "cache-database-empty");
+        boolean slow = profile != null && profile.status() == CacheProfileStatus.SLOW;
+        if (profile != null && profile.status() != CacheProfileStatus.PASSED) {
+            if (!supportsCacheProfile) {
+                var error = switch (profile.status()) {
+                    case SLOW -> ControlError.STORAGE_CACHE_PROFILE_REFRESH_REQUIRED;
+                    case INSUFFICIENT_PING -> ControlError.STORAGE_CACHE_PING_INSUFFICIENT;
+                    case ROLLBACK_UNCONFIRMED -> ControlError.STORAGE_CACHE_ROLLBACK_UNCONFIRMED;
+                    case PASSED -> throw new IllegalStateException("A passed measurement has no refusal");
+                };
+                throw new TapstateException(error, Map.of(), null);
+            }
+            if (!slow) return new TestResult(layer, null, null, List.of(), profile);
+        }
         String stamp = UUID.randomUUID().toString();
         Instant checkedAt = clock.instant();
         Instant expires = checkedAt.plus(TEST_LIFETIME);
-        tests.put(layer, new Tested(expected, hash, stamp, checkedAt, expires));
-        return new TestResult(layer, stamp, expires, existingCache
-                ? List.of("transactional-crud", "index-permissions")
-                : List.of("transactional-crud", "index-permissions", "cache-database-empty"));
+        tests.put(layer, new Tested(expected, cacheHash(cache), stamp, checkedAt, expires, slow));
+        return new TestResult(layer, stamp, expires, checks, supportsCacheProfile ? profile : null);
+    }
+
+    private void revokeCacheProof(StorageSetupScope expected) {
+        var previousTest = tests.get(Layer.CACHE);
+        if (previousTest != null && previousTest.scope().equals(expected)) tests.remove(Layer.CACHE);
+    }
+
+    private CacheAssessment assess(StorageConnectionProbe.CacheProfile profile) {
+        var write = profile.write();
+        var ping = profile.ping();
+        boolean pingSlow = ping != null && ping.medianNanos() != null && ping.medianNanos() / 1_000_000.0 > CACHE_PING_WARNING_MS;
+        boolean writeSlow = write != null && write.elapsedNanos() / 1_000_000.0 > CACHE_WRITE_WARNING_MS;
+        var status = profile.rollback() != null ? CacheProfileStatus.ROLLBACK_UNCONFIRMED
+                : ping == null || ping.samples() < ping.minimum() ? CacheProfileStatus.INSUFFICIENT_PING
+                : pingSlow || writeSlow ? CacheProfileStatus.SLOW : CacheProfileStatus.PASSED;
+        return new CacheAssessment(profile, status, clock.instant(), pingSlow, writeSlow, CACHE_PING_WARNING_MS, CACHE_WRITE_WARNING_MS);
+    }
+
+    private static long warningThreshold(String property, long defaultValue) {
+        long millis = Long.getLong(property, defaultValue);
+        if (millis < 0) throw new IllegalArgumentException(property + " must be a non-negative number of milliseconds");
+        return millis;
     }
 
     /** Binding is durable before runtime activation. A lost HTTP response never discards its original first-cache invocation. */
-    public synchronized Status commit(String subject, StorageSetupScope expected, Runnable active,
+    public Status commit(String subject, StorageSetupScope expected, Runnable active,
             Candidate candidate, Map<Layer,String> stamps) {
+        return commit(subject, expected, active, candidate, stamps, false);
+    }
+
+    public synchronized Status commit(String subject, StorageSetupScope expected, Runnable active,
+            Candidate candidate, Map<Layer,String> stamps, boolean confirmSlowCache) {
         return commitOwner.apply(() -> {
-            try { return commitOwned(subject, expected, active, candidate, stamps); }
+            try { return commitOwned(subject, expected, active, candidate, new Proofs(stamps, confirmSlowCache)); }
             catch (RuntimeException | Error failure) {
                 if (progress != null) progress.failed(expected, failure);
                 throw failure;
@@ -164,16 +223,16 @@ public final class StorageSetupService {
         });
     }
 
-    private Status commitOwned(String subject, StorageSetupScope expected, Runnable active, Candidate candidate, Map<Layer,String> stamps) {
+    private Status commitOwned(String subject, StorageSetupScope expected, Runnable active, Candidate candidate, Proofs proofs) {
         active.run();
         Prepared prepared = prepare(candidate);
-        prepareLocalConfiguration(expected, active, prepared, stamps);
+        prepareLocalConfiguration(expected, active, prepared, proofs);
         requireInstalledConfiguration(prepared.candidate().configuration());
         var guarded = bindings.guardedBy(active);
         Optional<StorageBinding> previous = guarded.load();
         if (progress != null && previous.isPresent()) progress.begin(expected, 1, false);
-        if (previous.isEmpty()) verifyFirstBinding(expected, active, prepared, stamps);
-        Runnable writeGuard = bindingWriteGuard(previous, expected, active, prepared, stamps);
+        if (previous.isEmpty()) verifyFirstBinding(expected, active, prepared, proofs);
+        Runnable writeGuard = bindingWriteGuard(previous, expected, active, prepared, proofs);
         audit.dispatch(ControlOperations.STORAGE_SETUP_COMMIT, new AuditContext(subject, expected.operationId()),
                 () -> commitBinding(expected, prepared, writeGuard));
         if (progress != null) progress.completed(expected, StorageInitializationProgress.Stage.SAVE_SETTINGS);
@@ -187,10 +246,10 @@ public final class StorageSetupService {
     }
 
     private void prepareLocalConfiguration(StorageSetupScope expected, Runnable active, Prepared prepared,
-            Map<Layer,String> stamps) {
+            Proofs proofs) {
         if (mode != StorageBinding.Mode.OP || states.load().phase() != StorageSetupStateStore.Phase.LOCAL_SETUP) return;
         requireSetup(expected, active);
-        requireTests(expected, prepared, stamps);
+        requireTests(expected, prepared, proofs);
         beginSetupProgress(expected);
         for (Layer layer : List.of(Layer.CONFIG, Layer.CACHE))
             testLayer(expected, prepared.candidate().connection(layer), layer);
@@ -199,9 +258,9 @@ public final class StorageSetupService {
     }
 
     private void verifyFirstBinding(StorageSetupScope expected, Runnable active, Prepared prepared,
-            Map<Layer,String> stamps) {
+            Proofs proofs) {
         requireSetup(expected, active);
-        requireTests(expected, prepared, stamps);
+        requireTests(expected, prepared, proofs);
         beginSetupProgress(expected);
         for (Layer layer : List.of(Layer.CONFIG, Layer.CACHE)) {
             testLayer(expected, prepared.candidate().connection(layer), layer);
@@ -217,15 +276,15 @@ public final class StorageSetupService {
     }
 
     private Runnable bindingWriteGuard(Optional<StorageBinding> previous, StorageSetupScope expected,
-            Runnable active, Prepared prepared, Map<Layer,String> stamps) {
+            Runnable active, Prepared prepared, Proofs proofs) {
         if (previous.isPresent()) return active;
-        return () -> requireFreshBindingWrite(expected, active, prepared, stamps);
+        return () -> requireFreshBindingWrite(expected, active, prepared, proofs);
     }
 
     private void requireFreshBindingWrite(StorageSetupScope expected, Runnable active, Prepared prepared,
-            Map<Layer,String> stamps) {
+            Proofs proofs) {
         requireSetup(expected, active);
-        requireTests(expected, prepared, stamps);
+        requireTests(expected, prepared, proofs);
         if (!prepared.connector().equals(target.identity(prepared.candidate().master()))) throw testsRequired();
     }
 
@@ -243,21 +302,7 @@ public final class StorageSetupService {
 
     private void testLayer(StorageSetupScope expected, StorageBinding.Connection connection, Layer layer) {
         if (layer == Layer.CACHE) {
-            StorageConnectionProbe.CacheTestResult result;
-            try {
-                result = probe.testCache(connection);
-            } catch (TapstateException refused) {
-                throw testFailed(expected, layer, refused);
-            }
-            if (!result.empty()) {
-                String suggestion = result.suggestedDatabase();
-                if (suggestion == null) {
-                    throw new TapstateException(ControlError.STORAGE_CACHE_DATABASE_OCCUPIED,
-                            Map.of("database", connection.database()), null);
-                }
-                throw new TapstateException(ControlError.STORAGE_CACHE_DATABASE_OCCUPIED_SUGGESTED,
-                        Map.of("database", connection.database(), "suggestedDatabase", suggestion), null);
-            }
+            testCache(expected, connection, false);
             return;
         }
         try {
@@ -267,7 +312,33 @@ public final class StorageSetupService {
         }
     }
 
+    private StorageConnectionProbe.CacheTestResult testCache(StorageSetupScope expected,
+            StorageBinding.Connection connection, boolean measure) {
+        StorageConnectionProbe.CacheTestResult result;
+        try {
+            result = measure ? probe.profileCache(connection) : probe.testCache(connection);
+        } catch (TapstateException refused) {
+            throw testFailed(expected, Layer.CACHE, refused);
+        }
+        var profile = result.profile();
+        if (profile != null && profile.failure() != null) logTestFailure(expected, Layer.CACHE, profile.failure());
+        if (result.empty()) return result;
+        String suggestion = result.suggestedDatabase();
+        if (suggestion == null) {
+            throw new TapstateException(ControlError.STORAGE_CACHE_DATABASE_OCCUPIED,
+                    Map.of("database", connection.database()), null);
+        }
+        throw new TapstateException(ControlError.STORAGE_CACHE_DATABASE_OCCUPIED_SUGGESTED,
+                Map.of("database", connection.database(), "suggestedDatabase", suggestion), null);
+    }
+
     private static TapstateException testFailed(StorageSetupScope expected, Layer layer, TapstateException refused) {
+        logTestFailure(expected, layer, refused);
+        return new TapstateException(ControlError.STORAGE_TEST_FAILED,
+                Map.of("layer", layer.name(), "causeCode", refused.code().code()), null);
+    }
+
+    private static void logTestFailure(StorageSetupScope expected, Layer layer, TapstateException refused) {
         String evidence = refused instanceof io.tapstate.spi.store.StorageProbeFailure probe ? probe.evidence() : "step=UNAVAILABLE";
         String operationId = expected.operationId().matches("[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
                 ? expected.operationId() : "unavailable";
@@ -275,8 +346,6 @@ public final class StorageSetupService {
                 "Storage test failed [operationId=" + operationId + " generation=" + expected.generation()
                         + " layer=" + layer + " code=" + ControlError.STORAGE_TEST_FAILED.code()
                         + " causeCode=" + refused.code().code() + " " + evidence + "]");
-        return new TapstateException(ControlError.STORAGE_TEST_FAILED,
-                Map.of("layer", layer.name(), "causeCode", refused.code().code()), null);
     }
 
     /** Retries only the saved original activation; it accepts no replacement connection settings. */
@@ -351,11 +420,15 @@ public final class StorageSetupService {
     private static TapstateException unavailable() {
         return new TapstateException(ControlError.STORAGE_UNAVAILABLE, Map.of(), null);
     }
-    private void requireTests(StorageSetupScope expected, Prepared prepared, Map<Layer,String> stamps) {
+    private void requireTests(StorageSetupScope expected, Prepared prepared, Proofs proofs) {
+        var stamps = proofs.stamps();
         if (stamps == null || !stamps.keySet().equals(java.util.Set.of(Layer.CACHE))) throw testsRequired();
         Tested tested = tests.get(Layer.CACHE);
         if (tested == null || !tested.scope().equals(expected) || !tested.hash().equals(cacheHash(prepared.candidate().cache()))
                 || !tested.token().equals(stamps.get(Layer.CACHE)) || !tested.expiresAt().isAfter(clock.instant())) throw testsRequired();
+        if (tested.slow() && !proofs.confirmSlowCache()) {
+            throw new TapstateException(ControlError.STORAGE_CACHE_PROFILE_CONFIRM_REQUIRED, Map.of(), null);
+        }
     }
 
     private Candidate localCandidate(Candidate input) {

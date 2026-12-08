@@ -1,14 +1,27 @@
 package io.tapstate.app;
 
 import com.mongodb.client.MongoClients;
+import io.tapstate.adapters.mongostore.MongoConfigurationDomain;
+import io.tapstate.adapters.mongostore.MongoConnectionSettings;
+import io.tapstate.core.alerting.AlarmKey;
+import io.tapstate.core.alerting.AlertChannelPolicy;
+import io.tapstate.core.alerting.AlertConfiguration;
+import io.tapstate.core.alerting.AlertInput;
+import io.tapstate.core.alerting.AlertSnapshot;
+import io.tapstate.core.alerting.BuiltinAlarmTypes;
+import io.tapstate.core.alerting.CacheRtt;
+import io.tapstate.spi.store.AlertStore;
 import io.tapstate.core.common.JsonReader;
 import io.tapstate.core.common.JsonWriter;
 import io.tapstate.testsupport.RequiresDocker;
 import java.net.URI;
 import java.net.http.*;
 import java.nio.file.Path;
+import java.time.Clock;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.*;
+import java.util.concurrent.atomic.AtomicReference;
 import org.bson.Document;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -22,10 +35,84 @@ import static org.awaitility.Awaitility.await;
 class NativeAlertManagementIT {
     @org.testcontainers.junit.jupiter.Container static final org.testcontainers.containers.MongoDBContainer MONGO=AlertEvaluationHostIT.MONGO;
     @TempDir Path work;
+    @Test void disabledCacheSamplingStillAgesAnExistingEpisode() throws Exception {
+        var storage = NativeAppStorage.createOnPremWithAdmin(MONGO, "disabled_cache_rtt", "operator", "isolated-test-password");
+        var key = seedStaleCacheEpisode(storage);
+        try (var app = new SpringApplicationBuilder(Bootstrap.class).environment(CloudFixtureEnvironment.isolated()).run(
+                "--server.address=127.0.0.1", "--server.port=0", "--logging.level.root=ERROR",
+                "--tapstate.store.mongo.uri=" + storage.configurationUri(),
+                "--tapstate.hz.member-port=0", "--tapstate.hz.jet.cooperative-thread-count=2",
+                "--tapstate.connectors.seed-dir=" + work.resolve("no-seeds"),
+                "--tapstate.connectors.plugins-dir=" + work.resolve("plugins"),
+                "--tapstate.control.auth.jwt-secret=disabled-cache-rtt-signing-key",
+                "--tapstate.storage.cache-rtt.enabled=false")) {
+            NativeAppStorage.awaitBusiness(app);
+            var runtime = NativeAppStorage.business(app).getBean(PipelineAlertRuntime.class);
+            await().atMost(Duration.ofSeconds(15)).untilAsserted(() -> {
+                var state = runtime.managementServices().store().state(key,
+                        new AlertStore.ReadAccess(true, Set.of(), () -> {})).orElseThrow().value();
+                assertThat(state.snapshot().status()).isEqualTo(AlertSnapshot.Status.FIRING);
+                assertThat(state.snapshot().quality()).isEqualTo(AlertSnapshot.Quality.STALE);
+            });
+            int port = ((WebServerApplicationContext) app).getWebServer().getPort();
+            String base = "http://127.0.0.1:" + port;
+            try (var client = HttpClient.newHttpClient()) {
+                var login = post(client, base, "/auth/login", null, Map.of("username", "operator", "password", "isolated-test-password"));
+                assertThat(login.statusCode()).isEqualTo(200);
+                var token = (String) AlertHttpModel.object(JsonReader.parse(login.body())).get("token");
+                var health = post(client, base, "/api/alerts/health", token, Map.of());
+                assertThat(health.statusCode()).isEqualTo(200);
+                var diagnostics = AlertHttpModel.object(JsonReader.parse(health.body()));
+                assertThat(AlertHttpModel.object(diagnostics.get("cacheRtt"))).containsEntry("status", "DISABLED");
+            }
+        }
+    }
+
+    private static AlarmKey seedStaleCacheEpisode(NativeAppStorage storage) {
+        var settings = new MongoConnectionSettings(storage.configurationUri(), null, Duration.ofSeconds(5));
+        var catalog = BuiltinAlarmTypes.catalog();
+        var now = new AtomicReference<>(Instant.now().minus(Duration.ofMinutes(40)));
+        var clock = org.mockito.Mockito.mock(Clock.class);
+        org.mockito.Mockito.when(clock.instant()).thenAnswer(call -> now.get());
+        try (var configuration = MongoConfigurationDomain.open(settings, storage.clusterId())) {
+            var setup = configuration.bindings().load().orElseThrow().setup();
+            var scope = new AlarmKey.Scope(setup.installationId(), storage.clusterId());
+            var deployment = AlertChannelPolicy.Deployment.ON_PREM;
+            Runnable active = () -> {};
+            var auth = storage.preparation().authScope();
+            String incarnation = auth.cacheIncarnation() + ":" + auth.bindingVersion();
+            var resource = new AlarmKey.Resource("cluster-storage", "cache", incarnation);
+            var store = configuration.alertsForBoundRuntime(new AlertStore.Host(
+                    scope, setup, deployment, active, null, null,
+                    requested -> resource.equals(requested) ? Optional.of(new AlertStore.StorageEvidence(
+                            resource, AlertStore.StorageRole.CACHE, auth, null)) : Optional.empty(),
+                    Set.of()), catalog, clock);
+            var rule = (AlertConfiguration.Rule) store.evaluationRules(null, 100).rows().stream()
+                    .filter(definition -> definition.header().identity().id().equals(CacheRtt.DEFAULT_RULE_ID))
+                    .findFirst().orElseThrow();
+            var binding = new AlertEvaluationHost.Binding(rule, resource, incarnation, 0, active,
+                    () -> AlertStore.EvaluationProof.operation(active));
+            var evaluator = new AlertEvaluationHost(store, catalog, deployment, clock, "previous-owner", active);
+            for (int i = 0; i < 4; i++) {
+                assertThat(evaluator.accept(binding, i, new AlertInput.CacheLatency(
+                        now.get(), "previous-node", 5, 30_000_000L, i == 0)))
+                        .isEqualTo(AlertEvaluationHost.Result.ACCEPTED);
+                now.updateAndGet(time -> time.plus(CacheRtt.INTERVAL));
+            }
+            var snapshot = store.state(binding.key(), new AlertStore.ReadAccess(true, Set.of(), active))
+                    .orElseThrow().value().snapshot();
+            assertThat(snapshot.status()).isEqualTo(AlertSnapshot.Status.FIRING);
+            assertThat(snapshot.quality()).isEqualTo(AlertSnapshot.Quality.VALID);
+            return binding.key();
+        }
+    }
+
     @Test void originalNativeHumanSessionOwnsAlertAuthoringWithoutCallerSelectedScope() throws Exception {
         var storage=NativeAppStorage.createOnPremWithAdmin(MONGO,"native_alert","alert-operator","isolated-native-password");
         try(var observer=MongoClients.create(storage.configurationUri())){
             var configuration=observer.getDatabase(storage.configurationDatabase());
+            var rttRule = new Document("_id.id", "builtin-cluster.cache-rtt-high");
+            assertThat(configuration.getCollection("alert_rules").find(rttRule).first()).isNull();
             var setup=configuration.getCollection("storage_setup").find(new Document("_id","cluster")).first();
             var oldMinute=java.time.Instant.now().minusSeconds(7200).truncatedTo(java.time.temporal.ChronoUnit.MINUTES);
             var expiredQuotaId=new Document("authorityId",setup.getString("installationId")).append("clusterId",storage.clusterId()).append("minute",oldMinute.toString());
@@ -40,7 +127,14 @@ class NativeAlertManagementIT {
                 await().atMost(Duration.ofSeconds(20)).untilAsserted(()->{var catalog=post(client,root,"/api/alerts/catalog",token,Map.of());assertThat(catalog.statusCode()).isEqualTo(200);assertThat(AlertHttpModel.object(JsonReader.parse(catalog.body()))).containsEntry("clusterId",storage.clusterId()).containsEntry("deployment","ON_PREM");});
                 await().atMost(Duration.ofSeconds(30)).untilAsserted(()->{
                     var read=post(client,root,"/api/alerts/health",token,Map.of());assertThat(read.statusCode()).isEqualTo(200);
-                    assertThat(AlertHttpModel.object(AlertHttpModel.object(JsonReader.parse(read.body())).get("maintenance"))).containsEntry("capacitySampleStale",false);
+                    var diagnostics = AlertHttpModel.object(JsonReader.parse(read.body()));
+                    assertThat(AlertHttpModel.object(diagnostics.get("maintenance"))).containsEntry("capacitySampleStale",false);
+                    assertThat(AlertHttpModel.object(diagnostics.get("cacheRtt"))).containsEntry("status", "COMPLETE")
+                            .containsEntry("samples", 5L).containsKey("p50Millis");
+                    var stored = configuration.getCollection("alert_rules").find(rttRule).first();
+                    assertThat(stored).isNotNull();
+                    assertThat(stored.get("body", Document.class)).containsEntry("enabled", true);
+                    assertThat(read.body()).doesNotContain(storage.cacheUri(), "isolated-native-password");
                 });
                 var form=Map.of("name","Native UI rule","typeId","pipeline.failed","typeVersion",1,"resourceKinds",List.of("pipeline"),"allResources",true,"resources",List.of(),"parameters",Map.of(),"severity","DEFAULT","enabled",true);
                 var saved=post(client,root,"/api/alerts/configuration/save",token,Map.of("kind","RULE","id","native-rule","etag","0","form",form));assertThat(saved.statusCode()).isEqualTo(200);

@@ -49,6 +49,7 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
     private RetiredPipelinePayloadCleanup payloadCleanup;
     private ManagedStorageInspection storageInspection;
     private NodeEngineAlertSource nodeEngineAlerts;
+    private final java.util.concurrent.atomic.AtomicReference<CacheRttMonitor> cacheRttMonitor = new java.util.concurrent.atomic.AtomicReference<>();
     private final java.util.concurrent.atomic.AtomicReference<PipelineAlertRuntime> alertRuntime = new java.util.concurrent.atomic.AtomicReference<>();
     private final ShutdownAwait shutdown = new ShutdownAwait();
     private ShutdownOwners shutdownOwners;
@@ -141,6 +142,25 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
         nodeEngineAlerts = context.getBean(NodeEngineAlertSource.class);
         nodeEngineAlerts.start();
         startStorageInspection();
+        startCacheRttMonitor();
+    }
+
+    private void startCacheRttMonitor() {
+        var member = context.getBean(HazelcastInstance.class);
+        var membership = context.getBean(ClusterMembershipGate.class);
+        var node = context.getBean(NodeSessionLease.class);
+        var alerts = alertRuntime.get();
+        java.util.function.Supplier<WorkloadClaimFence> selected = () -> selectedStoragePublisher(member, membership, node);
+        alerts.cacheRttOwner(() -> selected.get() != null);
+        if (!Boolean.TRUE.equals(parent.getEnvironment().getProperty("tapstate.storage.cache-rtt.enabled", Boolean.class, true))) return;
+        var auth = original.preparation().authScope();
+        var binding = auth.cacheIncarnation() + ":" + auth.bindingVersion();
+        var resource = new io.tapstate.core.alerting.AlarmKey.Resource("cluster-storage", "cache", binding);
+        var probe = original.cache().latencyProbe();
+        var monitor = new CacheRttMonitor(context.getBean(Clock.class), selected, probe::measure, probe::close,
+                binding, context.getBean(MetricsExport.class), (sample, proof) -> alerts.cacheRttInput(resource, proof, sample));
+        cacheRttMonitor.set(monitor);
+        monitor.start();
     }
 
     private void startStorageInspection() {
@@ -162,17 +182,25 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
     }
 
     private boolean inspectionOwner(HazelcastInstance member, ClusterMembershipGate membership) {
+        return active.get() && selectedStoragePublisher(member, membership, context.getBean(NodeSessionLease.class)) != null;
+    }
+
+    private WorkloadClaimFence selectedStoragePublisher(HazelcastInstance member, ClusterMembershipGate membership, NodeSessionLease node) {
         try {
-            if (!active.get() || !member.getLifecycleService().isRunning() || !membership.businessEligible()) return false;
+            if (!active.get() || !member.getLifecycleService().isRunning() || !membership.businessEligible()) return null;
+            original.requireBusiness();
             var committed = membership.committed();
-            if (committed == null) return false;
-            var local = context.getBean(NodeSessionLease.class).currentFence();
+            if (committed == null) return null;
+            var local = node.currentFence();
             var members = ClusterMembershipGate.dataMembersIfReadable(member);
             return members.stream().filter(committed.activeNodeIds()::contains).findFirst()
-                    .filter(id -> local.filter(fence -> fence.owner().nodeId().equals(id)).isPresent()).isPresent();
+                    .flatMap(id -> local.filter(fence -> fence.owner().nodeId().equals(id))).orElse(null);
+        } catch (io.tapstate.core.common.TapstateException inactive) {
+            if (inactive.code() != ControlError.STORAGE_UNAVAILABLE) throw inactive;
+            return null;
         } catch (RuntimeException changing) {
             if (!HazelcastLivePipelineRuns.theClusterIsChanging(changing)) throw changing;
-            return false;
+            return null;
         }
     }
 
@@ -798,6 +826,11 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
             drain.add(storageInspection::close);
             drain.add(() -> storageInspection.awaitStopped(deadline));
         }
+        var rtt = cacheRttMonitor.get();
+        if (rtt != null) {
+            drain.add(rtt::close);
+            drain.add(() -> rtt.awaitStopped(deadline));
+        }
         if (alerts != null) {
             drain.add(alerts::close);
             drain.add(() -> alerts.awaitStopped(deadline));
@@ -1244,7 +1277,7 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
                 var target = cloud.cloud() ? new io.tapstate.core.alerting.AlertIntent.SdkTarget(managedBinding,scope.clusterId(),managedBinding) : null;
                 boolean outbound=AlertChannels.outboundEnabled(owner.parent.getEnvironment().getProperty("tapstate.alerting.outbound-enabled"));
                 var host = new io.tapstate.spi.store.AlertStore.Host(scope,setup,deployment,active,route,target,signals::resourceEvidence,AlertChannels.capabilities(deployment,cloud,outbound));
-                var store = owner.configuration.alerts(host, catalog, clock);
+                var store = owner.configuration.alertsForBoundRuntime(host, catalog, clock);
                 var environment=owner.parent.getEnvironment();
                 var links=cloud.cloud()?AlertMailLinks.none():new AlertMailLinks(environment.getProperty("tapstate.alerting.web-base-url"),
                         environment.getProperty("tapstate.browser-auth.public-origins"),Boolean.parseBoolean(environment.getProperty("tapstate.browser-auth.allow-insecure-loopback","false")));
@@ -1280,7 +1313,10 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
                         return CloudAlertAccess.bind(originalCaller, scope, owner.original.preparation().authScope(), () -> {
                             owner.original.requireBusiness(); if (!owner.active.get()) throw ThreeLayerStorePort.refused();
                         });
-                    }, runtime::health, scope, deployment, clock, audit).dispatch(operation, caller, input, locale);
+                    }, runtime::health, scope, deployment, clock, audit, () -> {
+                        var monitor = owner.cacheRttMonitor.get();
+                        return monitor == null ? Map.of("source", "BACKGROUND", "status", "DISABLED") : monitor.diagnostics();
+                    }).dispatch(operation, caller, input, locale);
                 }
             };
         }
@@ -1338,7 +1374,7 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
                     rebuilds::rebuild, (original, command) -> plans.forRun(original, () -> {
                         owner.memberStorage.requireNode(); if (!ownership.proveClaim(original.scope(), command)) throw ThreeLayerStorePort.refused();
                     }), original -> localCapturePreparationLease(cloud.cloud(), cluster.getProfile(), hz.getDiscovery().getMode(), owner.original.binding().mode(),
-                            member, membership, ownership, original), connectorExecutions);
+                            member, membership, ownership, original), connectorExecutions, operators::closeOriginalCapture);
             var observationSampling = new NativeObservationSampling(owner.configuration, owner.original.cache(), scopedCaptures,
                     pipeline -> engine.captureRun(pipeline).map(run -> {
                         if (!(run.operatorManifest().executionIdentity() instanceof ExecutionFence original)) throw ThreeLayerStorePort.refused();
@@ -1365,7 +1401,8 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
                                             rebuilds.resume(intent.scope(), engine.captureRun(pipelineId).map(Engine.Run::operatorManifest));
                                         }
                                     }), observationSampling, observationWrites, stopped), periodicObservations, pipelineConvergences)
-                    .withRunProgress(runProgress).withFailureRedactor(redactor);
+                    .withRunProgress(runProgress).withFailureRedactor(redactor)
+                    .withDurableStopCompletion(owner.configuration.durableStopCompletionEnabled());
         }
         @Bean(destroyMethod = "close") PipelineStatusDiagnostics nativePipelineStatusDiagnostics(NativeBusinessContext owner, Engine engine,
                 PipelineActuationOwnership ownership, HazelcastExecutionPlans plans, HazelcastInstance member) {

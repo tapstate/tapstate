@@ -15,6 +15,7 @@ import org.bson.Document;
 
 /** Composes the three alert fragments in the original CONFIG transaction and rechecks current authority. */
 final class MongoAlertCoordinator implements AlertStore {
+    private static final int MAX_DEFINITIONS = 1000;
     private static final String CLUSTER_NODE_KIND = "cluster-node";
     private final MongoConfigurationDomain domain;private final MongoDatabase db;private final SourceConfigCipherProvider keys;
     private final MongoConfigurationArtifactStore artifacts;private final MongoConfigurationSecurityStores security;
@@ -90,6 +91,28 @@ final class MongoAlertCoordinator implements AlertStore {
             return false;
         });
     }
+    /** New versions may add the missing default to a bound CONFIG with the current alert capability. */
+    void ensureCacheRttRule() {
+        var candidate = MongoAlertConfigurationStore.initialRules(host.scope(), host.deployment(), clock.instant()).stream()
+                .filter(rule -> io.tapstate.core.alerting.CacheRtt.TYPE.equals(rule.typeId())).findFirst().orElseThrow();
+        String id = candidate.header().identity().id();
+        domain.alertTransaction(new MongoReadBudget(Duration.ofSeconds(10)), session -> {
+            host.locallyActive().run();
+            if (definitions.load(session, Kind.RULE, id).isPresent()
+                    || !hasDefinitionCapacity(session, SystemCollections.ALERT_RULES)) return null;
+            var reading = currentHost(session, true);
+            domain.requireVerifiedAlertSchema(reading.marker());
+            if (reading.cache() == null) throw stale("cache-binding");
+            keyFence(session, reading);
+            ConfigurationVersion.advance(session, SystemCollections.CONFIGURATION_VERSION.on(db), db);
+            if (definitions.stage(session, null, candidate) != MongoAlertConfigurationStore.Stage.STAGED) {
+                throw new IllegalStateException("default rule creation changed within the transaction snapshot");
+            }
+            host.locallyActive().run();
+            return null;
+        });
+    }
+
     private <T>T tx(Access access,boolean write,boolean authoring,Function<ClientSession,T> action) {
         return tx(access,write,authoring,null,action);
     }
@@ -1122,9 +1145,13 @@ final class MongoAlertCoordinator implements AlertStore {
     private static TapstateException unreadable(String field){return new TapstateException(IoError.DOCUMENT_UNREADABLE,Map.of("id","alert-store","field",field),null);}
     private void definitionCapacity(ClientSession session,Definition value) {
         var collection=switch(value.header().identity().kind()){case RULE->SystemCollections.ALERT_RULES;case RECEIVER->SystemCollections.ALERT_RECEIVERS;case SUBSCRIPTION->SystemCollections.ALERT_SUBSCRIPTIONS;case SILENCE->SystemCollections.ALERT_SILENCES;};
-        long count=collection.on(db).countDocuments(session,new Document("_id.authorityId",host.scope().authorityId()).append("_id.clusterId",host.scope().clusterId()),new com.mongodb.client.model.CountOptions().limit(1001));
-        if(count>=1000)throw new TapstateException(AlertError.INVALID_CONFIGURATION,Map.of("field",collection.collectionName(),"reason","definition-capacity"),null);
+        if(!hasDefinitionCapacity(session,collection))throw new TapstateException(AlertError.INVALID_CONFIGURATION,Map.of("field",collection.collectionName(),"reason","definition-capacity"),null);
         admission(collection.collectionName(),1);
+    }
+    private boolean hasDefinitionCapacity(ClientSession session, SystemCollections collection) {
+        var scope = new Document("_id.authorityId", host.scope().authorityId()).append("_id.clusterId", host.scope().clusterId());
+        return collection.on(db).countDocuments(session, scope, new com.mongodb.client.model.CountOptions().limit(MAX_DEFINITIONS))
+                < MAX_DEFINITIONS;
     }
     private boolean maintenanceMutation(ClientSession session,SystemCollections c,Document original,Document replacement) {
         if(MongoAlertConfigurationStore.COLLECTIONS.contains(c))return replacement==null?definitions.removeForMaintenance(session,c,original):definitions.replaceForMaintenance(session,c,original,replacement);

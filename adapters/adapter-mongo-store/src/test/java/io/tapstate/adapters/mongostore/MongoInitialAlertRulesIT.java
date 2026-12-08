@@ -32,6 +32,7 @@ class MongoInitialAlertRulesIT {
                 "pipeline.observation-stale", "Pipeline observation stale",
                 "source.connection-failed", "Source connection failed",
                 "cluster.storage-unavailable", "Required storage unavailable",
+                CacheRtt.TYPE, "CACHE RTT high",
                 "cluster.config-structure-drift", "CONFIG collection or index changed",
                 "cluster.cache-structure-drift", "CACHE collection or index changed",
                 "cluster.engine-unavailable", "Node execution engine unavailable",
@@ -40,7 +41,7 @@ class MongoInitialAlertRulesIT {
             var raw = observer.getDatabase(database);
             try (var configuration = MongoConfigurationBootstrap.prepareWithAlerts(settings, "cluster", "installation", "setup", 1, scope, deployment)) {
                 var rows = SystemCollections.ALERT_RULES.on(raw).find().into(new ArrayList<>());
-                assertThat(rows).hasSize(8);
+                assertThat(rows).hasSize(9);
                 assertThat(rows.stream().mapToInt(MongoAlertConfigurationCodec::size).sum()).isLessThan(16 * 1024);
                 for (var row : rows) {
                     String id = row.get("_id", Document.class).getString("id");

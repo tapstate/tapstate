@@ -14,7 +14,7 @@ class AlarmTypeCatalogTest {
         AlarmTypeCatalog catalog = BuiltinAlarmTypes.catalog();
         assertThat(catalog.types()).extracting(Type::id).containsExactlyInAnyOrder(
                 "pipeline.failed", "pipeline.observation-stale", "source.connection-failed", "cluster.storage-unavailable",
-                "cluster.config-structure-drift", "cluster.cache-structure-drift",
+                "cluster.config-structure-drift", "cluster.cache-structure-drift", "cluster.cache-rtt-high",
                 "cluster.engine-unavailable", "validation.failed", "validation.succeeded");
         assertThat(catalog.availability("source.connection-failed", 1, 1, Set.of(), Set.of("condition"))).isEqualTo(Availability.INPUT_UNAVAILABLE);
         assertThat(catalog.availability("source.connection-failed", 1, 1, Set.of("source-operational-health"), Set.of())).isEqualTo(Availability.EVALUATOR_UNAVAILABLE);
