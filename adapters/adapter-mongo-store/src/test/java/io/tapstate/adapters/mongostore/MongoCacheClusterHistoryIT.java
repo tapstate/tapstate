@@ -390,6 +390,7 @@ class MongoCacheClusterHistoryIT {
                 var capacity = cache.clusterCapacity(business);
                 var leftFence = WorkloadClaimFence.from(claims.acquirePipeline(left.scope(), node, 1, Duration.ofMinutes(1)).claim());
                 var rightFence = WorkloadClaimFence.from(claims.acquirePipeline(right.scope(), node, 1, Duration.ofMinutes(1)).claim());
+                verifyAnInvalidProposalCannotConsumeCapacity(capacity, left.scope(), leftFence, demand);
                 try (var racers = Executors.newFixedThreadPool(2)) {
                     var begin = new CountDownLatch(1);
                     var a = racers.submit(() -> { begin.await(); return capacity.reserve(left.scope(), leftFence, 10, List.of("member"), demand); });
@@ -407,6 +408,14 @@ class MongoCacheClusterHistoryIT {
                     assertThat(commands).containsExactly("aggregate", "find", "find", "commitTransaction");
                     assertThat(view.used()).containsEntry("member", demand);
                     assertThat(view.lastRefusal().dimension()).isEqualTo("processors");
+                    var winner = aResult.isEmpty() ? left.scope() : right.scope();
+                    var winnerFence = aResult.isEmpty() ? leftFence : rightFence;
+                    assertThat(capacity.reserve(winner, winnerFence, 10, List.of("member"), demand)).isEmpty();
+                    assertThatThrownBy(() -> capacity.reserve(winner, winnerFence, 10, List.of("member"),
+                            new ClusterCapacity(5, 1, 1, 2, 3, 4)))
+                            .isInstanceOfSatisfying(TapstateException.class,
+                                    failure -> assertThat(failure.code()).isEqualTo(IoError.WORKLOAD_CLAIM_FENCED));
+                    assertThat(capacity.view().orElseThrow().used()).isEqualTo(view.used());
                     capacity.release(aResult.isEmpty() ? left.scope() : right.scope(), aResult.isEmpty() ? leftFence : rightFence, 10);
                     assertThat(capacity.reserve(aResult.isPresent() ? left.scope() : right.scope(),
                             aResult.isPresent() ? leftFence : rightFence, 10, List.of("member"), demand)).isEmpty();
@@ -419,6 +428,24 @@ class MongoCacheClusterHistoryIT {
                 assertThat(client.listDatabaseNames().into(new ArrayList<>())).doesNotContain(db.getName());
             }
         }
+    }
+
+    private static void verifyAnInvalidProposalCannotConsumeCapacity(ClusterCapacityStore capacity,
+            PipelineIntentScope scope, WorkloadClaimFence command, ClusterCapacity demand) {
+        var before = capacity.view().orElseThrow();
+        long successor = command.executionGeneration() + 1;
+        for (var members : List.of(List.<String>of(), List.of("member", "member"), List.of(" "))) {
+            assertThatThrownBy(() -> capacity.reserve(scope, command, successor, members, demand))
+                    .isInstanceOfSatisfying(TapstateException.class,
+                            failure -> assertThat(failure.code()).isEqualTo(IoError.WORKLOAD_CLAIM_FENCED));
+        }
+        assertThatThrownBy(() -> capacity.reserve(scope, command, command.executionGeneration(), List.of("member"), demand))
+                .isInstanceOfSatisfying(TapstateException.class,
+                        failure -> assertThat(failure.code()).isEqualTo(IoError.WORKLOAD_CLAIM_FENCED));
+        assertThatThrownBy(() -> capacity.reserve(scope, command, successor, List.of("member"), ClusterCapacity.ZERO))
+                .isInstanceOfSatisfying(TapstateException.class,
+                        failure -> assertThat(failure.code()).isEqualTo(IoError.WORKLOAD_CLAIM_FENCED));
+        assertThat(capacity.view().orElseThrow()).isEqualTo(before);
     }
 
     @Test void aNewRecoveryHolderKeepsFifoAndCannotReplayAnAllocatedColdStart() throws Exception {

@@ -217,6 +217,78 @@ class MongoStorageRecoveryCommandsIT {
             }
         });
     }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void aConfirmedHistoryResetContinuesAcrossRealConfigAndCacheClients(boolean retirementReplyWasLost) {
+        try (var admin = MongoClients.create(MONGO.getReplicaSetUrl())) {
+            var suffix = UUID.randomUUID().toString().replace("-", "");
+            var configDb = admin.getDatabase("history_control_" + suffix);
+            var cacheDb = admin.getDatabase("history_payload_" + suffix);
+            assertThat(configDb.listCollectionNames()).isEmpty();
+            assertThat(cacheDb.listCollectionNames()).isEmpty();
+            var settings = new MongoConnectionSettings(MONGO.getReplicaSetUrl(configDb.getName()), null, Duration.ofSeconds(5));
+            var cacheEndpoint = new StorageBinding.Connection(StorageBinding.Connection.Kind.MONGODB,
+                    MONGO.getReplicaSetUrl(cacheDb.getName()), cacheDb.getName(), null);
+            var target = new SourceResource("views", null, "mongodb", Map.of("uri", "mongodb://master.invalid/master"),
+                    null, null, null, null);
+            Runnable active = () -> {};
+            try (var config = MongoConfigurationBootstrap.prepare(settings, "cluster", "install", "setup", 1);
+                    var cache = MongoCacheDomain.connect(cacheEndpoint, Duration.ofSeconds(5), "history-control-it")) {
+                var committed = config.bindings().commitWithFirstCache(SETUP, StorageBinding.Mode.OP, cacheEndpoint, target);
+                var original = committed.preparation();
+                cache.prepareFirstAuth(committed.firstCreation().orElseThrow());
+                cache.prepareInitialBusiness(original, active);
+                config.bindings().complete(SETUP);
+                new Fixture(config, configDb, settings).prepareAdministrator();
+                config.artifacts().saveAll(List.of(SOURCE, pipeline("a")));
+                config.prepareClusterRecoveryStorage(original, cache, active);
+                var selection = new Selection(Extent.CLUSTER_HISTORY_RESET, Set.of());
+                assertThatThrownBy(() -> config.inspectClusterHistoryReset(original, cache, selection, active))
+                        .isInstanceOf(TapstateException.class);
+
+                SystemCollections.CACHE_CLUSTER_RECOVERY_QUEUE.on(cacheDb).drop();
+                var verified = config.inspectClusterHistoryReset(original, cache, selection, active);
+                assertThat(verified.affectedPipelineIds()).containsExactly("a");
+                assertThat(verified.definitionHashes()).containsOnlyKeys("a", "source", "views");
+                var commands = config.recoveryCommands();
+                var plan = commands.plan(original.authScope(), verified, null, null);
+                assertThat(config.pendingClusterHistoryReset()).isEmpty();
+                assertThatThrownBy(() -> config.continueClusterHistoryReset(plan, cache, active))
+                        .isInstanceOf(TapstateException.class);
+                var confirmed = commands.confirm(plan);
+                assertThat(config.pendingClusterHistoryReset()).contains(confirmed);
+                if (retirementReplyWasLost) {
+                    // CACHE committed retirement, but the original continuation never recorded its CONFIG receipt.
+                    var mapping = SystemCollections.OPERATOR_GENERATIONS.on(configDb).find(new Document("_id", "a")).first();
+                    var prepared = MongoPipelinePreparationFacts.decode("a", mapping, "cluster");
+                    assertThat(cache.retireClusterHistoryReset(original, plan.operationId(), verified.historyReset(),
+                            List.of(prepared), active)).isZero();
+                    assertThat(config.pendingClusterHistoryReset()).contains(confirmed);
+                    assertThatThrownBy(() -> cache.loadAuthScope(original.authScope())).isInstanceOf(TapstateException.class);
+                }
+
+                config.continueClusterHistoryReset(confirmed, cache, active);
+
+                var replacement = config.bindings().cachePreparation().orElseThrow();
+                assertThat(replacement.operationId()).isEqualTo(plan.operationId());
+                assertThat(replacement.authScope().authGeneration()).isEqualTo(original.authScope().authGeneration() + 1);
+                assertThat(replacement.authScope().cacheIncarnation()).isNotEqualTo(original.authScope().cacheIncarnation());
+                config.verifyStoppedRecoveryPreflight(replacement, cache, active);
+                assertThat(config.pendingClusterHistoryReset()).isEmpty();
+                assertThat(config.intents().load("a")).isEmpty();
+                assertThatThrownBy(() -> cache.loadAuthScope(original.authScope())).isInstanceOf(TapstateException.class);
+                config.continueClusterHistoryReset(confirmed, cache, active);
+                assertThat(config.bindings().cachePreparation()).contains(replacement);
+            } finally {
+                configDb.drop();
+                cacheDb.drop();
+                assertThat(admin.listDatabaseNames().into(new java.util.ArrayList<>()))
+                        .doesNotContain(configDb.getName(), cacheDb.getName());
+            }
+        }
+    }
+
     @Test void anAuthorizationFailureAfterProtectedWritesRollsBackThePlanAndRevision() {
         withConfiguration(f -> {
             long revision = f.domain.configurationRevision(); var calls = new AtomicInteger();

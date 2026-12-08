@@ -349,6 +349,48 @@ class ScopedEngineLifecycleActuatorTest {
         assertThat(admission.awaitingProof(successorPass)).isFalse();
     }
 
+    @ParameterizedTest
+    @CsvSource({"false, false", "true, false", "true, true"})
+    void aColdStartNeedsItsCurrentPermitAndKeepsAJobAfterAnUncertainReceipt(boolean permitReady, boolean receiptLost) {
+        var queue = mock(ClusterRecoveryStore.class);
+        var capacity = mock(ClusterCapacityStore.class);
+        var demand = new ClusterCapacity(3, 2, 1, 1, 32, 64);
+        var original = pass.claim();
+        pass.recovering(new ClusterRecoveryStore.Item(ClusterRecoveryStore.Cause.FULL_CLUSTER_RESTART,
+                ClusterRecoveryStore.State.PERMITTED, pass.intent().intentRevision(), original.executionGeneration(),
+                0, 1, 0, null));
+        when(engine.captureRun("p")).thenReturn(Optional.empty());
+        when(dags.prepareStart(pass, "cache")).thenReturn(withDemand(preparation, demand));
+        when(queue.ready(pass.intent(), original, List.of("node"), Optional.of(demand))).thenReturn(permitReady);
+        when(fixedCapture.recoveryStreams("p")).thenReturn(Set.of("source-a"));
+        when(submitted.jobId()).thenReturn(120L);
+        if (receiptLost) {
+            doThrow(new TapstateException(IoError.STORE_UNAVAILABLE, Map.of(), null))
+                    .when(capacity).recordSubmitted(pass.intent(), claim(2), 120);
+        }
+
+        actuatorWithRecovery(pass, queue, capacity, ignored -> true).start("p");
+
+        if (permitReady) {
+            var order = inOrder(queue, engine, capacity);
+            order.verify(queue).expectSources(pass.intent(), claim(2), Set.of("source-a"));
+            order.verify(engine).submitRun(eq("p"), any(DAG.class), anyMap(), any(), any());
+            order.verify(capacity).recordSubmitted(pass.intent(), claim(2), 120);
+            assertThat(held.get()).isEqualTo(claim(2));
+        } else {
+            verify(fixedCapture, never()).startCapture(anyString(), any(ArtifactStore.class), any(SourceModelSnapshot.class));
+            verify(engine, never()).submitRun(anyString(), any(DAG.class), anyMap(), any(), any());
+            assertThat(held.get()).isEqualTo(original);
+        }
+    }
+
+    private static DagSource.StartPreparation withDemand(DagSource.StartPreparation plan, ClusterCapacity demand) {
+        return new DagSource.StartPreparation(plan.capacity(), plan.stateLocations(), plan.artifactSnapshot(), () -> {
+            var topology = (DagSource.PlannedTopology) plan.planner().plan();
+            return new DagSource.PlannedTopology(topology.members(), topology.builder(), Optional.of(demand), topology.publishModels());
+        }, plan.sinkConnectors(), plan.sourceModels(), plan.operatorPlan(), plan.connectorHashes(), plan.connectorNodes());
+    }
+
     @Test void distributionReacquiresTheCoordinatorWhenCommittedTopologyChanges() {
         var queue = mock(ClusterRecoveryStore.class);
         var membership = mock(ClusterMembershipGate.class);

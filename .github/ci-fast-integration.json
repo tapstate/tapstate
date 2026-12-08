@@ -41,6 +41,7 @@
   {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoCacheRecoveryStoreIT", "method": "wholeCacheReplacementConsumesTheExactPreparedOldSharedScopeGate"},
   {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoStorageRecoveryCommandsIT", "method": "historyResetRechecksConfirmationAndFreezesOnlyItsAffectedConfiguration"},
   {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoStorageRecoveryCommandsIT", "method": "historyResetAllocatesOneIncarnationThenHandsOffToSeparateStoppedRecovery"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoStorageRecoveryCommandsIT", "method": "aConfirmedHistoryResetContinuesAcrossRealConfigAndCacheClients"},
   {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoStorageRecoveryCommandsIT", "method": "independentClientsPublishAndConfirmOnlyOneOriginalOperation"},
   {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoStorageRecoveryCommandsIT", "method": "anAuthorizationFailureAfterProtectedWritesRollsBackThePlanAndRevision"},
   {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoStorageRecoveryCommandsIT", "method": "completionPollDoesNotSkipMalformedPlansOrMissingRoots"},
