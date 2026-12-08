@@ -267,7 +267,7 @@ final class MongoCacheClusterRecoveryPreparation {
                     || !resetMarker(scope, operation, revision).equals(marker)) throw unreadable(MARKER);
         } else if (!MARKER_FIELDS.equals(marker.keySet())
                 || !(marker.get("sourceVersion") instanceof Integer source) || source < 1 || source > 2
-                || (PREPARING.equals(phase) ? !Integer.valueOf(source).equals(schema.get(VERSION_FIELD)) : !published(schema))) {
+                || (PREPARING.equals(phase) ? !source.equals(schema.get(VERSION_FIELD)) : !published(schema))) {
             throw unreadable(MARKER);
         }
         return marker;
