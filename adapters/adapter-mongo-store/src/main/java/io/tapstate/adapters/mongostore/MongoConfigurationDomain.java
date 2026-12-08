@@ -708,8 +708,9 @@ public final class MongoConfigurationDomain implements AutoCloseable {
             if (maximumPipelines < 1 || maximumPipelines > 20) throw new IllegalArgumentException("maintenance batch must contain 1 to 20 Pipelines");
             verifyOffline();
             MongoValidationSchema.verify(database, MongoValidationSchema.CONFIG);
-            ValidationSchemaStatus result = null;
-            for (int index = 0; index < maximumPipelines; index++) {
+            ValidationSchemaStatus result;
+            int remaining = maximumPipelines;
+            do {
                 var generation = java.util.UUID.randomUUID();
                 result = transaction(session -> {
                     requireOriginal(session); var schemas = SystemCollections.SCHEMA_MIGRATIONS.on(database);
@@ -745,8 +746,7 @@ public final class MongoConfigurationDomain implements AutoCloseable {
                             new Document("$set", new Document("validation", next))).getMatchedCount() != 1) throw MongoValidationSchema.refused();
                     return status(next);
                 });
-                if (result.ready()) return result;
-            }
+            } while (!result.ready() && --remaining > 0);
             return result;
         }
 

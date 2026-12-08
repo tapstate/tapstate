@@ -190,7 +190,7 @@ final class MongoCacheClusterRecoveryStore implements ClusterRecoveryStore {
                 .append(PROPOSAL + ".pipeline.topologyRevision", recovery.topologyRevision()))
                 .sort(new Document(SEQUENCE, 1)).first();
         if (row == null) return 0;
-        var item = decode(row);
+        var item = decodeItem(row);
         long sequence = item.sequence();
         if (item.cause() == Cause.FULL_CLUSTER_RESTART && !MongoCacheClusterHistory.bootstrapReady(profile)) return sequence;
         var proposal = row.get(PROPOSAL, Document.class);
@@ -325,7 +325,7 @@ final class MongoCacheClusterRecoveryStore implements ClusterRecoveryStore {
         var row = startupRow(session, scope, successor, new Document("cause", Cause.FULL_CLUSTER_RESTART.name())
                 .append(ORIGINAL, original.executionGeneration()));
         if (row == null) return false;
-        var item = decode(row);
+        var item = decodeItem(row);
         return item.attempts() == 1 && row.get("startupFailure") == null;
     }
 
@@ -511,6 +511,10 @@ final class MongoCacheClusterRecoveryStore implements ClusterRecoveryStore {
 
     static Item decode(Document row) {
         if ("IDLE".equals(row.get(STATE))) return null;
+        return decodeItem(row);
+    }
+
+    private static Item decodeItem(Document row) {
         try {
             return new Item(Cause.valueOf(row.getString("cause")), State.valueOf(row.getString(STATE)), row.getLong(INTENT),
                     row.getLong(ORIGINAL), row.get(SUCCESSOR, 0L), row.getLong(SEQUENCE), row.getInteger(ATTEMPTS), row.getString(REASON));

@@ -30,7 +30,7 @@ final class ClusterMembershipGate implements SplitBrainProtectionFunction {
 
     private final ClusterProperties.Profile profile;
     private final int bootstrapMinMembers;
-    private volatile ExecutionPool executionPool;
+    private final AtomicReference<ExecutionPool> executionPool = new AtomicReference<>();
     private record ExecutionPool(String hash, String generation) { }
     private final AtomicReference<ClusterMembership> committed = new AtomicReference<>();
     private final AtomicReference<VisibleSnapshot> visible =
@@ -93,11 +93,11 @@ final class ClusterMembershipGate implements SplitBrainProtectionFunction {
     }
 
     void bindProfile(String hash, long generation) {
-        executionPool = new ExecutionPool(Objects.requireNonNull(hash), Long.toString(generation));
+        executionPool.set(new ExecutionPool(Objects.requireNonNull(hash), Long.toString(generation)));
     }
 
     void requireCompatibleProfile(Collection<Member> members) {
-        var current = executionPool;
+        var current = executionPool.get();
         if (current != null) requireCompatibleProfile(current, members);
     }
 

@@ -1194,20 +1194,13 @@ final class StorageRoot implements AutoCloseable {
         var business = statusBusinessPhase(storage.setup(), admitted, awaitingRebuild);
         var pending = storage.recovery();
         var actions = statusActions(caller, admitted, masterVerification);
-        boolean cleanupRequired = runtime.cleanupRequired();
         boolean recoveryAvailable = formalRecovery || admitted || caller.cacheScope().isPresent()
                 && phase == Phase.AUTH_READY && status.phase() == StorageSetupStateStore.Phase.COMPLETE;
-        boolean recoveryBlocksActivation = pending.filter(plan -> plan.manifest().historyReset() == null
-                || plan.phase() != StorageRecoveryCommands.Phase.PLANNED).isPresent();
-        boolean retryActivation = !cleanupRequired && !admitted && !formalRecovery && status.bindingVersion() > 0
-                && !initialActivationPending() && !recoveryBlocksActivation
-                && (!recoveryAvailable || mode() == StorageBinding.Mode.CLOUD);
-        if (!cleanupRequired) {
-            addStorageActions(actions, storage, retryActivation, recoveryAvailable);
-        }
+        boolean retryActivation = addStorageActions(actions, storage, admitted, formalRecovery, recoveryAvailable);
         // The activation request takes the original setup operation. Recovery takes its plan receipt.
-        String operationId = retryActivation ? status.scope().operationId() : pending.map(StorageRecoveryCommands.Plan::operationId)
-                .orElseGet(() -> awaitingRebuild ? preparation.orElseThrow().operationId() : status.scope().operationId());
+        String setupId = status.scope().operationId();
+        String fallbackId = awaitingRebuild ? preparation.orElseThrow().operationId() : setupId;
+        String operationId = retryActivation ? setupId : pending.map(StorageRecoveryCommands.Plan::operationId).orElse(fallbackId);
         long revision = storage.configurationRevision();
         requireOpen();
         return new StorageControlDispatcher.Snapshot(mode(), status.scope().clusterId(), operationId,
@@ -1281,11 +1274,17 @@ final class StorageRoot implements AutoCloseable {
         return actions;
     }
 
-    private void addStorageActions(List<String> actions, MongoConfigurationDomain.StorageStatusRead storage,
-            boolean retryActivation, boolean recoveryAvailable) {
+    private boolean addStorageActions(List<String> actions, MongoConfigurationDomain.StorageStatusRead storage,
+            boolean admitted, boolean formalRecovery, boolean recoveryAvailable) {
+        if (runtime.cleanupRequired()) return false;
         var status = storage.setup().status();
         var preparation = storage.setup().cachePreparation();
         var pending = storage.recovery();
+        boolean recoveryBlocksActivation = pending.filter(plan -> plan.manifest().historyReset() == null
+                || plan.phase() != StorageRecoveryCommands.Phase.PLANNED).isPresent();
+        boolean retryActivation = !admitted && !formalRecovery && status.bindingVersion() > 0
+                && !initialActivationPending() && !recoveryBlocksActivation
+                && (!recoveryAvailable || mode() == StorageBinding.Mode.CLOUD);
         if (recoveryAvailable) {
             actions.add("storage.recovery.status");
             if (status.phase() == StorageSetupStateStore.Phase.COMPLETE || mode() == StorageBinding.Mode.CLOUD) {
@@ -1299,6 +1298,7 @@ final class StorageRoot implements AutoCloseable {
         } else if (!recoveryAvailable && mode() == StorageBinding.Mode.CLOUD && status.bindingVersion() == 0) {
             actions.add("storage.test"); actions.add("storage.setup.commit");
         }
+        return retryActivation;
     }
 
     private void requireOpen() { if (closeRequested || closed) throw StorageRuntime.unavailable(); installationActive.run(); }

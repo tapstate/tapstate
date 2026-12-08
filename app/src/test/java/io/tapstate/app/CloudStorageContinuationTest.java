@@ -231,7 +231,8 @@ class CloudStorageContinuationTest {
                 var snapshot = f.root.snapshot(f.caller(), () -> {});
                 assertThat(snapshot.businessPhase()).isEqualTo(StorageControlDispatcher.BusinessPhase.CLEANUP_REQUIRED);
                 assertThat(snapshot.allowedActions()).doesNotContain("storage.setup.activate");
-                assertThatThrownBy(() -> f.continueWith(f.business())).isInstanceOf(TapstateException.class);
+                var retry = f.business();
+                assertThatThrownBy(() -> f.continueWith(retry)).isInstanceOf(TapstateException.class);
             } finally {
                 doNothing().when(business).close();
             }

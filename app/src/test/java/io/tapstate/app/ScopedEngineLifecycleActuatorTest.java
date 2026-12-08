@@ -3,6 +3,7 @@ package io.tapstate.app;
 import com.hazelcast.jet.core.DAG;
 import com.hazelcast.jet.core.JobStatus;
 import io.tapstate.core.common.TapstateException;
+import io.tapstate.core.lifecycle.CheckpointDoc;
 import io.tapstate.core.lifecycle.DesiredState;
 import io.tapstate.core.lifecycle.PipelineRunProgress;
 import io.tapstate.core.lifecycle.PipelineRunStage;
@@ -14,6 +15,7 @@ import io.tapstate.runtime.engine.ExecutionShape;
 import io.tapstate.runtime.engine.OperatorRunManifest;
 import io.tapstate.runtime.engine.nest.NestSettings;
 import io.tapstate.runtime.scheduler.LifecycleActuator;
+import io.tapstate.runtime.scheduler.RebuildAdmission;
 import io.tapstate.spi.store.*;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -154,6 +156,62 @@ class ScopedEngineLifecycleActuatorTest {
         assertThat(held.get()).isEqualTo(claim(2));
         verify(queue).cancelObsolete(intent, original);
         verify(engine).submitRun(eq("p"), any(DAG.class), anyMap(), any(), any());
+    }
+
+    @Test void coldOrphanUsesTheOriginalQueueBeforeClassifyingMemberLoss() {
+        var queue = mock(ClusterRecoveryStore.class);
+        var item = new ClusterRecoveryStore.Item(ClusterRecoveryStore.Cause.FULL_CLUSTER_RESTART,
+                ClusterRecoveryStore.State.WAITING_PERMIT, pass.intent().intentRevision(), pass.claim().executionGeneration(),
+                0, 1, 0, null);
+        when(queue.discover(pass.intent(), pass.claim(), ClusterRecoveryStore.Cause.FULL_CLUSTER_RESTART))
+                .thenReturn(Optional.of(item));
+        var admission = new DurableClusterRebuildAdmission(queue, new ClusterProperties(), null, null, null,
+                ownership, engine, Duration.ZERO);
+
+        assertThat(admission.forPass(pass).orphan("p", new CheckpointDoc("p", "RUNNING", 1, Instant.EPOCH)))
+                .isEqualTo(RebuildAdmission.Orphan.REBUILD);
+        assertThat(pass.recovery()).isEqualTo(item);
+        verify(queue, never()).discover(pass.intent(), pass.claim(), ClusterRecoveryStore.Cause.MEMBER_LOSS);
+        verify(ownership, never()).recordFailure(any(), any(), anyLong(), anyLong());
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = ClusterRecoveryStore.State.class, names = {"STARTING", "OUTCOME_UNKNOWN", "REBUILD_FAILED"})
+    void aConsumedColdStartupDoesNotRequestASecondPermit(ClusterRecoveryStore.State state) {
+        var queue = mock(ClusterRecoveryStore.class);
+        var item = new ClusterRecoveryStore.Item(ClusterRecoveryStore.Cause.FULL_CLUSTER_RESTART, state,
+                pass.intent().intentRevision(), pass.claim().executionGeneration(), 2, 1, 1, null);
+        when(queue.read(SCOPE)).thenReturn(Optional.of(item));
+        var admission = new DurableClusterRebuildAdmission(queue, new ClusterProperties(), null, null, null,
+                ownership, engine, Duration.ZERO);
+
+        assertThat(admission.forPass(pass).orphan("p", new CheckpointDoc("p", "RUNNING", 1, Instant.EPOCH)))
+                .isEqualTo(RebuildAdmission.Orphan.WAIT);
+        assertThat(pass.recovery()).isNull();
+        verify(queue, never()).discover(any(), any(), any());
+    }
+
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
+    void aStartupFailureSettlesOnlyTheIssuedSuccessor(boolean issuedSuccessor) {
+        var queue = mock(ClusterRecoveryStore.class);
+        var execution = claim(2);
+        var successorPass = new PipelineConvergencePass(pass.intent(), execution, views, () -> {});
+        var item = new ClusterRecoveryStore.Item(ClusterRecoveryStore.Cause.FULL_CLUSTER_RESTART,
+                ClusterRecoveryStore.State.STARTING, pass.intent().intentRevision(), 1, issuedSuccessor ? 2 : 3,
+                1, 1, null);
+        when(queue.read(SCOPE)).thenReturn(Optional.of(item));
+        var settings = new ClusterProperties();
+        var admission = new DurableClusterRebuildAdmission(queue, settings, null, null, null,
+                ownership, engine, Duration.ZERO);
+        admission.awaitingStartup(successorPass);
+        var failure = new TapstateException(IoError.STORE_UNAVAILABLE, Map.of("internal", "fixture detail"), null);
+
+        admission.forPass(successorPass).recordFailure("p", failure);
+
+        verify(queue, times(issuedSuccessor ? 1 : 0)).result(pass.intent(), execution, false,
+                IoError.STORE_UNAVAILABLE.code(), Map.of(), settings.getWorkloadClaimTtl());
+        assertThat(admission.awaitingProof(successorPass)).isFalse();
     }
 
     private ScopedEngineLifecycleActuator actuatorWithRecovery(PipelineConvergencePass command, ClusterRecoveryStore queue) {

@@ -296,7 +296,7 @@ final class ScopedEngineLifecycleActuator implements LifecycleActuator {
             stopPreviousStart();
         }
         if (continuingAllocation && !ports.capacity().prepareResumeSuccessor(pass.scope(), command, activeResume,
-                capacityPlan.members())) return;
+                Objects.requireNonNull(capacityPlan, "resume capacity plan").members())) return;
         if (capacityPlan != null && item == null && !continuingAllocation) {
             reservedExecution = Math.incrementExact(command.executionGeneration());
             var demand = capacityPlan.capacityDemand().orElseThrow();
