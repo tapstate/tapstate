@@ -121,6 +121,30 @@ class ThreeLayerObservationTest {
         verify(f.cache).pipelineObservations(f.scope);
     }
 
+    @Test void aSnapshotReadChecksForClearingStartAdmissionAfterReadingCache() {
+        var f = new Fixture();
+        var intents = mock(PipelineIntentStore.class);
+        when(f.configuration.intents()).thenReturn(intents);
+        var stopped = new DesiredState("pipeline", PipelineState.STOPPED, "hash", true);
+        var clearing = new DesiredState("pipeline", PipelineState.RUNNING, "hash", true, "hash", true, 1L);
+        var latest = new AtomicReference<>(new PipelineIntentSnapshot(f.scope, 2, stopped));
+        when(intents.load("pipeline")).thenAnswer(call -> Optional.of(latest.get()));
+        var tables = Map.of("orders", new TableSnapshot(3, 3L, 100, true));
+        var previous = new Observation("pipeline", PipelineState.RUNNING, Map.of(), tables, Map.of(), null, Instant.EPOCH);
+        when(f.observations.read("pipeline")).thenReturn(Optional.of(previous));
+        var query = new PipelineObservationQueryService(new ArtifactQueryService(f.artifacts), f.port.observations(),
+                ExecutionPlans.NONE, List::of, PipelineStatusDiagnostics.NONE, java.time.Clock.systemUTC(), f.port::readSnapshot);
+
+        assertThat(query.snapshot("pipeline").snapshot()).isEqualTo(tables);
+        when(f.observations.read("pipeline")).thenAnswer(call -> {
+            latest.set(new PipelineIntentSnapshot(f.scope, 3, clearing));
+            return Optional.of(previous);
+        });
+
+        assertThat(query.snapshot("pipeline").snapshot()).isEmpty();
+        assertThat(query.publishedSnapshot("pipeline").snapshot()).isEqualTo(tables);
+    }
+
     @ParameterizedTest
     @EnumSource(value = IoError.class, names = {"DOCUMENT_UNREADABLE", "PIPELINE_STATE_REBUILD_REQUIRED"})
     void aRecordedStartFailureUsesOnlyItsKnownPipelineIdentity(IoError code) {

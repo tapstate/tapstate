@@ -131,7 +131,14 @@ rollup fields from the time spent writing state.
 
 The snapshot response can additionally carry `initialLoad`. Its `runKey` binds the reading to the
 execution that produced it, and `observedAt` records when those progress facts were observed.
-The existing `snapshot` map and its `rowsDone`, `rowsTotal`, `donePct`, and `landed` meanings stay unchanged.
+By default, `GET /api/pipelines/{id}/snapshot` returns the latest published `snapshot` map. The CLI
+requests `GET /api/pipelines/{id}/snapshot?view=current`. A supporting server confirms the selection
+with `"snapshotView": "current"`. In the window after a clearing Start has been accepted and the
+previous observation is still stored, this view returns an empty map and the CLI prints `no snapshot`.
+When the replacement has no published observation, the server returns `TS0400001` as usual.
+The guarantee requires support on both the client and server. A CLI receiving a response without
+`snapshotView` displays the server's latest published map. The optional `initialLoad` is omitted
+from either view when it belongs to the run being cleared.
 
 `initialLoad.tables` names the complete resolved set of tables requiring initial loading for that run.
 Each table reports `PENDING`, `READING`, `LANDING`, or `LANDED`, optional `rowsRead`, and optional
