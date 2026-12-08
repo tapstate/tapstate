@@ -12,7 +12,7 @@
 #   * A fresh runner is the clean machine. The job asserts that up front rather than assuming it, so a
 #     warmer runner cannot quietly turn "pulled from GHCR" into "already had it".
 #   * Nothing is built. The server arrives as a published multi-arch image, the CLI as a release tarball,
-#     the connector jars as release assets -- no mvn, no GraalVM. The image is checked to carry a repo
+#     the release assets -- no mvn, no GraalVM. The image is checked to carry a repo
 #     digest on published runs. Source runs verify the container uses the image built by that job.
 #   * The pipeline is proved by reading the target, not by trusting the script's own summary.
 #   * Change-data-capture is exercised the way the script's closing instructions tell a user to, with all
@@ -20,7 +20,7 @@
 #
 # Each leg is one world, and mixing them is what this lane kept doing. A user never runs a script from
 # one point in history against another point's assets: they pipe what install.tapstate.dev serves, which
-# is a release tag's script, and that script pins the release whose compose file, seed SQL, CLI and jars
+# is a release tag's script, and that script pins the release whose compose file, seed SQL and CLI
 # it then fetches. So the published leg takes all of it from the newest published release, and the
 # from-source leg takes all of it from this checkout. The checkout's script is therefore still exercised
 # before it merges -- on the leg that also brings the server it was written for.
@@ -36,6 +36,13 @@ name: Quickstart live
 
 on:
   workflow_dispatch:
+    inputs:
+      upgrade-from:
+        description: "Published starting tag for the upgrade (optional)."
+        type: string
+      upgrade-to:
+        description: "Published target tag for the upgrade (optional)."
+        type: string
   schedule:
     # Off the hour, and clear of the real-connector lane, so the two do not queue against each other.
     - cron: "40 20 * * *"
@@ -107,9 +114,6 @@ jobs:
           REPO: ${{ github.repository }}
         run: |
           set -eu
-          # Not in $RUNNER_TEMP itself, which is where the script is run from: a quickstart.sh sitting
-          # beside it means "a saved copy, work here", and the script would then never make the
-          # tapstate-demo directory this lane asserts it makes.
           mkdir -p "$RUNNER_TEMP/script"
           script="$RUNNER_TEMP/script/quickstart.sh"
           if [ "$LEG" = published ]; then
@@ -177,6 +181,29 @@ jobs:
           fi
           echo "clean: no quickstart volumes"
 
+      - name: Install the locked native CLI build JDK
+        if: matrix.server == 'from-source'
+        run: bash .github/scripts/install-liberica-nik.sh linux-x64
+      - name: Prepare the matching native CLI installer asset
+        if: matrix.server == 'from-source'
+        env:
+          REF: ${{ steps.leg.outputs.ref }}
+        run: |
+          set -euo pipefail
+          version="${REF##*:}"
+          mkdir -p ~/.m2
+          cat > ~/.m2/toolchains.xml <<EOF
+          <toolchains><toolchain><type>jdk</type><provides><version>21</version></provides>
+          <configuration><jdkHome>$JAVA_HOME</jdkHome></configuration></toolchain></toolchains>
+          EOF
+          mvn -B -T1 -Pnative -pl cli,control/mcp-server,distribution/cli-bundle -am -DskipTests package
+          bundle="$(find distribution/cli-bundle/target -type f -name '*-native.tar.gz' -print -quit)"
+          directory="$RUNNER_TEMP/cli-assets/download/v$version"
+          mkdir -p "$directory"
+          name="tapstate-$version-linux-x64.tar.gz"
+          cp "$bundle" "$directory/$name"
+          (cd "$directory" && sha256sum "$name" > "$name.sha256")
+
       - uses: actions/setup-java@v4
         if: matrix.server == 'from-source'
         with:
@@ -193,7 +220,10 @@ jobs:
         run: |
           set -eu
           mvn -q -pl app -am -DskipTests clean package
-          docker build -f deploy/docker/Dockerfile -t "${{ steps.leg.outputs.ref }}" .
+          python3 deploy/cloud/stage-published-connectors.py --boot-jar app/target/app-*-boot.jar \
+            --profile onprem --stage-dir "$RUNNER_TEMP/quickstart-seeds"
+          docker build -f deploy/docker/Dockerfile --target onprem-release \
+            --build-context "onprem_connectors=$RUNNER_TEMP/quickstart-seeds" -t "${{ steps.leg.outputs.ref }}" .
           docker image inspect "${{ steps.leg.outputs.ref }}" --format '{{.Id}}' > "$RUNNER_TEMP/quickstart-built-image"
 
       - name: Run the quickstart, piped, and let it make its own directory
@@ -214,7 +244,13 @@ jobs:
           # world": the released script pins its own release and needs nothing said to it, and the
           # checkout's is pointed at the checkout so the whole stack is the code under test.
           if [ "$LEG" = from-source ]; then
-            export TAPSTATE_QUICKSTART_BASE_URL="file://$GITHUB_WORKSPACE"
+            mkdir -p "$RUNNER_TEMP/assets/install" "$RUNNER_TEMP/assets/deploy"
+            cp "$GITHUB_WORKSPACE/install/install.sh" "$RUNNER_TEMP/assets/install/"
+            cp -R "$GITHUB_WORKSPACE/deploy/quickstart" "$RUNNER_TEMP/assets/deploy/"
+            sed -i '/^  server:$/a\    extra_hosts:\n      raw.githubusercontent.com: 127.0.0.1\n      nexus.tapdata.net: 127.0.0.1' \
+              "$RUNNER_TEMP/assets/deploy/quickstart/docker-compose.yml"
+            export TAPSTATE_QUICKSTART_BASE_URL="file://$RUNNER_TEMP/assets"
+            export TAPSTATE_BASE_URL="file://$RUNNER_TEMP/cli-assets"
           fi
           cd "$RUNNER_TEMP"
           if ! grep -q '^read_admin_credentials()' "$SCRIPT"; then
@@ -347,27 +383,29 @@ jobs:
             *) echo "the stack runs $PREPARED but the CLI beside it reports '$got'" >&2; exit 1 ;;
           esac
 
-      - name: The connector jars the quickstart fetched are readable jars
-        # These are fetched from a release, not built here, and a jar that arrives mangled or with its
-        # entries encrypted is still a file of the right name and roughly the right size. The failure it
-        # produces is a first read that throws from inside the server, with no filename in it -- from
-        # the outside that is a pipeline that will not start, and the fetch is the last place anyone
-        # looks. Opening each one here separates "fetched something" from "fetched a jar", where the
-        # answer is still cheap.
+      - name: Verify the demo's connector inputs
+        env:
+          LEG: ${{ matrix.server }}
         run: |
           set -eu
           cd "$RUNNER_TEMP/tapstate-demo"
-          python3 -c '
+          if [ "$LEG" = from-source ] || [ ! -f ./mongodb-connector.jar ]; then
+            test -z "$(find . -name '*-connector.jar' -print)"
+            docker compose exec -T server sh -ec '
+              cd /opt/tapstate/connectors
+              sha256sum -c /opt/tapstate/release/connectors.sha256
+              for id in mongodb mysql postgres; do test -s "$id-connector.jar"; done
+            '
+          else
+            # The published leg may still be paired with a prior, supported quickstart release.
+            python3 -c '
           import sys, zipfile
           for path in sys.argv[1:]:
-              z = zipfile.ZipFile(path)
-              bad = z.testzip()
-              if bad:
-                  raise SystemExit(path + ": opens, but entry " + bad + " does not read back")
-              if not any(n.endswith(".class") for n in z.namelist()):
-                  raise SystemExit(path + ": opens as a zip but carries no classes")
-              print(path + ": " + str(len(z.namelist())) + " entries")
+              with zipfile.ZipFile(path) as jar:
+                  assert jar.testzip() is None
+                  assert any(name.endswith(".class") for name in jar.namelist())
           ' ./*.jar
+          fi
 
       - name: The target really holds the seeded rows
         # Read the target directly. The script prints a count of its own, and a check that only re-reads
@@ -394,6 +432,32 @@ jobs:
           else
             echo "snapshot: $rows rows in the target"
           fi
+
+      - name: A second run in the same directory finishes on the running demo
+        # The README and the script's own failure messages send users back to the one-liner, and on a
+        # demo that is already up that re-run reaches START on a RUNNING pipeline. The script tolerates
+        # exactly that refusal, by its text -- and the text moved under it once (the CLI went from
+        # `lifecycle.illegal-transition` to TS0280001) while the smoke's fake CLI kept the old wording,
+        # so every real re-run of 0.9.0 exited 1 with nothing red. Only the real CLI speaks the current
+        # rendering, so the re-run is proved here, against it.
+        #
+        # This checkout's leg only: the published leg runs the last release's script, whose behaviour
+        # here this change cannot alter. Placed before change-data-capture, so the step after it also
+        # shows the pipeline the re-run left behind still carries changes.
+        if: matrix.server == 'from-source'
+        env:
+          SCRIPT: ${{ steps.leg.outputs.script }}
+        run: |
+          set -euo pipefail
+          export TAPSTATE_QUICKSTART_BASE_URL="file://$RUNNER_TEMP/assets"
+          export TAPSTATE_BASE_URL="file://$RUNNER_TEMP/cli-assets"
+          # From the parent, piped, exactly as the first run: a piped re-run lands back in tapstate-demo.
+          cd "$RUNNER_TEMP"
+          cat "$SCRIPT" | sh 2>&1 | tee rerun.log
+          grep -Fq 'quickstart: pipeline started. The stack is running.' rerun.log \
+            || { echo "the re-run did not reach the end of setup" >&2; exit 1; }
+          test ! -d tapstate-demo/tapstate-demo \
+            || { echo "the re-run nested a second demo directory instead of reusing the first" >&2; exit 1; }
 
       - name: Change-data-capture carries insert, update and delete
         # The operations the script's closing instructions hand the user, in the same order. Each wait is
@@ -486,8 +550,8 @@ jobs:
 
   quickstart-upgrade:
     # Publishing a release and being able to move onto it are two different claims, and only the lane
-    # above makes the first one. This lane makes the second: a machine already running the previous
-    # release moves to the newest one and keeps the data it had.
+    # above makes the first one. This lane makes the second: a machine moves between two published
+    # releases and keeps the data it had. Scheduled runs use the two highest published versions.
     #
     # That is the half where the two releases actually meet, and nothing else in this repository looks
     # at it. Resources the older server persisted have to be readable by the newer one; the store has to
@@ -516,29 +580,16 @@ jobs:
         id: leg
         env:
           GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
+          UPGRADE_FROM_TAG: ${{ inputs.upgrade-from }}
+          UPGRADE_TO_TAG: ${{ inputs.upgrade-to }}
         run: |
           set -eu
-          from="$(.github/scripts/latest-release-tag.sh --previous)"
-          to="$(.github/scripts/latest-release-tag.sh)"
-          [ "$from" != "$to" ] || {
-            echo "resolved the same release at both ends ($from); this would upgrade a version to itself" >&2
-            exit 1
-          }
-          # Both ends are ordered by publication date, which is not the same as version order: a patch
-          # shipped onto an older line publishes after the newer line it does not belong to, so the two
-          # can come back the wrong way round. Refuse rather than run, because the run would be a
-          # downgrade wearing an upgrade's name and every assertion below would still pass. Teaching
-          # this lane to pick the ancestor of a given release is the fix when that day comes; until
-          # there are two lines it would be untestable machinery.
-          [ "$(printf '%s\n%s\n' "${from#v}" "${to#v}" | sort -V | tail -1)" = "${to#v}" ] || {
-            echo "the newest published release ($to) is an older version than the one before it ($from)." >&2
-            echo "That is two release lines, and this lane would upgrade backwards across them." >&2
-            exit 1
-          }
+          range="$(.github/scripts/latest-release-tag.sh --upgrade-range)"
+          read -r from to <<< "$range"
           mkdir -p "$RUNNER_TEMP/script"
           script="$RUNNER_TEMP/script/quickstart.sh"
-          curl -fsSL "https://raw.githubusercontent.com/$REPO/$from/deploy/quickstart/quickstart.sh" -o "$script"
+          git fetch --quiet origin "refs/tags/$from:refs/tags/$from"
+          .github/scripts/site-from-tag.sh "$from" "$RUNNER_TEMP/script"
           db="$(sed -n 's|.*mongodb://mongo:27017/\([A-Za-z0-9_]*\)?directConnection.*|\1|p' "$script" | head -1)"
           [ -n "$db" ] || { echo "no target database found in the $from quickstart" >&2; exit 1; }
           pipeline="$(sed -n 's|.*start \([A-Za-z0-9_]*\)\\nexit.*|\1|p' "$script" | head -1)"

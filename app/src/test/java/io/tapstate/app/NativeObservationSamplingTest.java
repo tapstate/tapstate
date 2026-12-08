@@ -58,6 +58,21 @@ class NativeObservationSamplingTest {
         assertThat(f.sampling.hasPublishedRunning(f.pass, f.result)).isFalse();
     }
 
+    @Test void terminalPublicationRejectsLateRunningCallbacksButAllowsANewEpoch() {
+        var f = new Fixture();f.warm();
+        f.sampling.terminal(new TerminalPublication(SCOPE, 2, 5, CLAIM, Instant.EPOCH));
+        f.sampling.recordPublishedRunning(f.pass, CHECKPOINT);
+        assertThat(f.sampling.hasPublishedRunning(f.pass, f.result)).isFalse();
+        var called = new java.util.concurrent.atomic.AtomicBoolean();
+        assertThat(f.sampling.publishRunning(f.publisher, f.pass, CHECKPOINT, CONFIG, () -> true, () -> {},
+                () -> { called.set(true);return Optional.empty(); })).isEmpty();
+        assertThat(called).isFalse();
+        var newer = new CheckpointDoc(PIPELINE, "RUNNING", 6, Instant.EPOCH);
+        f.sampling.recordPublishedRunning(f.pass, newer);
+        when(f.result.checkpoint()).thenReturn(Optional.of(newer));
+        assertThat(f.sampling.hasPublishedRunning(f.pass, f.result)).isTrue();
+    }
+
     @Test void supersededConfigurationSuppressesBothPublishPaths() {
         var f = new Fixture();
         f.warm();
@@ -67,8 +82,8 @@ class NativeObservationSamplingTest {
 
         assertThat(f.publish(CONFIG)).isEmpty();
 
-        verify(f.publisher).publishScoped(SCOPE, f.state, f.observations, null);
-        verify(f.publisher, never()).publishRunning(any(), any(), any(), any(), any());
+        verify(f.publisher).publishScopedReading(SCOPE, f.state, f.observations, null, false);
+        verify(f.publisher, never()).publishRunning(any(), any(), any(), any(), any(), any());
     }
 
     @Test void aDifferentCacheCheckpointFallsBackWithoutReadingConfiguration() {
@@ -78,8 +93,29 @@ class NativeObservationSamplingTest {
 
         assertThat(f.publish(CONFIG)).contains(f.running);
 
-        verify(f.publisher, times(2)).publishScoped(SCOPE, f.state, f.observations, null);
+        verify(f.publisher, times(2)).publishScopedReading(SCOPE, f.state, f.observations, null, false);
         verifyNoInteractions(f.configuration);
+    }
+
+    @Test void anUnpairedConfigSnapshotResamplesOnlyForTheOriginalExecution() {
+        var f = new Fixture();
+        f.warm();
+        f.cacheHas(CHECKPOINT);
+        when(f.configuration.observationConfiguration(CONFIG, "views", Map.of())).thenReturn(
+                new MongoConfigurationDomain.ObservationCheck(false, Optional.empty()));
+
+        assertThat(f.publish(CONFIG)).contains(f.running);
+        verify(f.publisher, times(2)).publishScopedReading(SCOPE, f.state, f.observations, null, false);
+        verify(f.publisher, never()).publishRunning(any(), any(), any(), any(), any(), any());
+
+        when(f.configuration.observationConfiguration(CONFIG, "views", Map.of())).thenAnswer(call -> {
+            f.execution.set(new ExecutionFence(SCOPE, new WorkloadClaimFence(CLAIM.key(), CLAIM.owner(), 2, 4, 1)));
+            return new MongoConfigurationDomain.ObservationCheck(false, Optional.empty());
+        });
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> f.publish(CONFIG))
+                .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class,
+                        failure -> assertThat(failure.code()).isEqualTo(io.tapstate.spi.store.IoError.WORKLOAD_CLAIM_FENCED));
+        verify(f.publisher, times(2)).publishScopedReading(SCOPE, f.state, f.observations, null, false);
     }
 
     @Test void fallbackReestablishesTheMarkerAfterThePipelineLeavesObservation() {
@@ -89,7 +125,7 @@ class NativeObservationSamplingTest {
         assertThat(f.publish(CONFIG)).contains(f.running);
         assertThat(f.publish(new PipelineIntentStore.ActuationReading(null, OptionalLong.empty()))).contains(f.running);
 
-        verify(f.publisher, times(3)).publishScoped(SCOPE, f.state, f.observations, null);
+        verify(f.publisher, times(3)).publishScopedReading(SCOPE, f.state, f.observations, null, false);
         verifyNoInteractions(f.cache, f.captures, f.configuration);
     }
 
@@ -108,14 +144,15 @@ class NativeObservationSamplingTest {
         when(f.captures.observationSample(any(), any(), any(), any())).thenReturn(Optional.of(
                 new ObservationPublisher.CaptureSample(SnapshotReading.NONE, SnapshotReading.NONE, Map.of(), null)));
         var projected = new Observation(PIPELINE, PipelineState.RUNNING, Map.of(), Map.of(), Map.of(), null, Instant.EPOCH);
-        when(f.publisher.publishRunning(eq(SCOPE), eq(CHECKPOINT), any(), any(), any())).thenAnswer(call -> {
+        when(f.publisher.publishRunning(eq(SCOPE), eq(CHECKPOINT), any(), any(), any(), isNull())).thenAnswer(call -> {
             call.<ObservationStore>getArgument(2).save(projected, CHECKPOINT.epoch());
-            return Optional.of(projected);
+            return Optional.of(new ObservationPublisher.Publication(projected, true));
         });
         when(f.pass.guardOriginal(CLAIM)).thenReturn(() -> {});
         try (var writer = new ProcessObservationWriter(f.cache, false)) {
             var stage = writer.stage(f.pass);
-            assertThat(f.sampling.publish(f.publisher, f.pass, f.result, CONFIG, null, stage::wrap)).contains(projected);
+            assertThat(f.sampling.publish(f.publisher, f.pass, f.result, CONFIG, null, stage::wrap))
+                    .map(ObservationPublisher.Publication::observation).contains(projected);
             assertThat(writer.submit(stage, () -> {}, () -> {})).isTrue();
             boolean retained = retainsRead(stage.write().active(), reading, 3);
             System.out.println("OBSERVATION_SCHEMA_RETAINED " + retained + " columns=" + fields.size()
@@ -161,9 +198,9 @@ class NativeObservationSamplingTest {
             writeGuard.get().run();
             return null;
         }).when(writer).save(f.running, CHECKPOINT.epoch());
-        when(f.publisher.publishRunning(eq(SCOPE), eq(CHECKPOINT), any(), any(), any())).thenAnswer(call -> {
+        when(f.publisher.publishRunning(eq(SCOPE), eq(CHECKPOINT), any(), any(), any(), isNull())).thenAnswer(call -> {
             call.<ObservationStore>getArgument(2).save(f.running, CHECKPOINT.epoch());
-            return Optional.of(f.running);
+            return Optional.of(new ObservationPublisher.Publication(f.running, true));
         });
 
         org.assertj.core.api.Assertions.assertThatThrownBy(() -> f.sampling.publishRunning(f.publisher, f.pass, CHECKPOINT,
@@ -184,8 +221,9 @@ class NativeObservationSamplingTest {
         final ObservationStore observations = mock(ObservationStore.class);
         final Observation running = mock(Observation.class);
         final ConvergeResult result = mock(ConvergeResult.class);
+        final java.util.concurrent.atomic.AtomicReference<ExecutionFence> execution = new java.util.concurrent.atomic.AtomicReference<>(EXECUTION);
         final NativeObservationSampling sampling = new NativeObservationSampling(configuration, cache, captures,
-                id -> Optional.of(EXECUTION), id -> null, "views", Clock.systemUTC());
+                id -> Optional.of(execution.get()), id -> null, "views", Clock.systemUTC());
 
         Fixture() {
             when(pass.scope()).thenReturn(SCOPE);
@@ -194,7 +232,8 @@ class NativeObservationSamplingTest {
             when(pass.observationSample()).thenReturn(observations);
             when(result.checkpoint()).thenReturn(Optional.of(CHECKPOINT));
             when(running.state()).thenReturn(PipelineState.RUNNING);
-            when(publisher.publishScoped(SCOPE, state, observations, null)).thenReturn(Optional.of(running));
+            when(publisher.publishScopedReading(SCOPE, state, observations, null, false))
+                    .thenReturn(Optional.of(new ObservationPublisher.Publication(running, true)));
         }
 
         void warm() { assertThat(publish(CONFIG)).contains(running); }
@@ -209,7 +248,7 @@ class NativeObservationSamplingTest {
         }
 
         Optional<Observation> publish(PipelineIntentStore.ActuationReading config) {
-            return sampling.publish(publisher, pass, result, config, null);
+            return sampling.publish(publisher, pass, result, config, null).map(ObservationPublisher.Publication::observation);
         }
     }
 }

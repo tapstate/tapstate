@@ -12,9 +12,13 @@ import com.hazelcast.jet.core.metrics.Measurement;
 import com.hazelcast.jet.core.metrics.MetricNames;
 import com.hazelcast.jet.core.metrics.MetricTags;
 import io.tapstate.core.common.TapstateException;
+import io.tapstate.core.lifecycle.CdcDeliveryTotals;
 import io.tapstate.core.lifecycle.HistogramBounds;
 import io.tapstate.core.lifecycle.CaptureReading;
+import io.tapstate.core.lifecycle.DeliveryReading;
 import io.tapstate.core.lifecycle.HistogramValue;
+import io.tapstate.core.lifecycle.PendingCdcWrite;
+import io.tapstate.core.lifecycle.RateSample;
 import io.tapstate.core.lifecycle.Stage;
 import io.tapstate.core.lifecycle.StageReading;
 import io.tapstate.core.lifecycle.NestOrigin;
@@ -29,23 +33,28 @@ import io.tapstate.runtime.engine.nest.NestStateMetricNames;
 import io.tapstate.spi.store.KeyedStateStore;
 import io.tapstate.spi.store.OperatorPlacement;
 import io.tapstate.spi.store.OperatorStateStores;
+import io.tapstate.spi.store.ResumeMetrics;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 
 /**
@@ -73,6 +82,7 @@ public final class Engine {
     public static final String OPERATOR_MANIFEST_ARGUMENT = "tapstate.operator-manifest";
 
     private final HazelcastInstance member;
+    private final Map<String, OrdinaryMetrics> ordinaryMetrics = new ConcurrentHashMap<>();
 
     /**
      * The layer behind the nest state maps, asked how much a namespace holds altogether. Absent on a run
@@ -241,6 +251,70 @@ public final class Engine {
         }
     }
 
+    public record RunMetrics(long jobId, OperatorRunManifest manifest, CaptureReading captured,
+            DeliveryReading delivered, StageReading stages, long executionId) {}
+
+    private record PausedMetrics(long revision, long executionId, Map<ResumeMetrics.Producer, Long> starts) {}
+
+    private static final class OrdinaryMetrics {
+        final long jobId;
+        final AtomicReference<PausedMetrics> pause = new AtomicReference<>();
+        final AtomicReference<OrdinaryResume> resume = new AtomicReference<>();
+
+        OrdinaryMetrics(long jobId) { this.jobId = jobId; }
+    }
+
+    public boolean hasOrdinaryResume(String pipelineId) {
+        var state = ordinaryMetrics.get(pipelineId);
+        return state != null && state.resume.get() != null;
+    }
+
+    public enum MetricResumeMatch { AWAITING_ORDER, RAW, CARRY }
+
+    /** A baseline is pinned to one logical intent and the first proved successor of its paused execution. */
+    public static final class OrdinaryResume {
+        private final ResumeMetrics.Binding binding;
+        private final PausedMetrics pause;
+        private final UUID coordinator;
+        private long resumedExecution;
+        private boolean refused;
+        private boolean retriedLookup;
+
+        private OrdinaryResume(ResumeMetrics.Binding binding, PausedMetrics pause, UUID coordinator) {
+            this.binding = binding;
+            this.pause = pause;
+            this.coordinator = coordinator;
+        }
+
+        public ResumeMetrics.Binding binding() { return binding; }
+        public ResumeMetrics.Window window(long jobId, Map<ResumeMetrics.Producer, Long> starts) {
+            var slots = new java.util.EnumMap<ResumeMetrics.Producer, ResumeMetrics.Slot>(ResumeMetrics.Producer.class);
+            starts.forEach((producer, start) -> slots.put(producer, new ResumeMetrics.Slot(start,
+                    pause.starts().containsKey(producer) && !pause.starts().get(producer).equals(start))));
+            return new ResumeMetrics.Window(binding.revision(), jobId, slots);
+        }
+        public boolean isPausedExecution(long execution) { return pause.executionId() == execution; }
+
+        private synchronized MetricResumeMatch match(HazelcastInstance member, long job, long execution) {
+            if (refused || execution == pause.executionId()) return MetricResumeMatch.RAW;
+            if (resumedExecution == 0) {
+                var order = JetLiveExecution.orderedExecution(member, job);
+                if (order == null && !retriedLookup) {
+                    retriedLookup = true;
+                    return MetricResumeMatch.AWAITING_ORDER;
+                }
+                if (order == null || !coordinator.equals(order.coordinator()) || order.current() != execution
+                        || order.previous() != pause.executionId()) {
+                    refused = true;
+                    return MetricResumeMatch.RAW;
+                }
+                resumedExecution = execution;
+            }
+            if (resumedExecution != execution) refused = true;
+            return refused ? MetricResumeMatch.RAW : MetricResumeMatch.CARRY;
+        }
+    }
+
     /** A local, non-serializable handle for the one concrete job whose configuration was verified. */
     public final class Run {
         private final String pipelineId;
@@ -259,6 +333,62 @@ public final class Engine {
                     || !originalManifest.equals(requireOperatorManifest(job, job.getConfig()))) throw runRefused(pipelineId);
             return originalManifest;
         }
+        /** Read all producer windows from one collection on the captured Job. */
+        public Optional<RunMetrics> metrics() {
+            if (!isCarryingAJob()) return Optional.empty();
+            var manifest = operatorManifest();
+            var collected = job.getMetrics();
+            return Optional.of(new RunMetrics(jobId(), manifest, SourceArrivals.reading(collected),
+                    deliveryIn(collected), stageDurationsIn(collected), sampledExecution(collected)));
+        }
+
+        public void rememberMetricPause(long revision, long execution, Map<ResumeMetrics.Producer, Long> starts) {
+            if (execution == 0) return;
+            var created = new OrdinaryMetrics(jobId());
+            var state = ordinaryMetrics.compute(pipelineId,
+                    (id, before) -> before != null && before.jobId == jobId() ? before : created);
+            if (state == created) {
+                job.getFuture().whenComplete((ignored, failure) -> ordinaryMetrics.remove(pipelineId, created));
+            }
+            state.pause.set(new PausedMetrics(revision, execution, Map.copyOf(starts)));
+        }
+
+        public OrdinaryResume prepareMetricResume(ResumeMetrics.Binding binding) {
+            var state = ordinaryMetrics.get(pipelineId);
+            var pause = state == null || state.jobId != jobId() ? null : state.pause.get();
+            if (pause == null || pause.revision() != binding.baseline().pauseRevision()) return null;
+            var order = JetLiveExecution.orderedExecution(member, jobId());
+            if (order == null || order.status() != JobStatus.SUSPENDED || order.current() != pause.executionId()) return null;
+            return new OrdinaryResume(binding, pause, order.coordinator());
+        }
+
+        public void activateMetricResume(OrdinaryResume resume) {
+            var state = ordinaryMetrics.get(pipelineId);
+            if (state != null && state.jobId == jobId()) state.resume.set(resume);
+        }
+
+        public OrdinaryResume metricResume() {
+            var state = ordinaryMetrics.get(pipelineId);
+            return state == null || state.jobId != jobId() ? null : state.resume.get();
+        }
+
+        public MetricResumeMatch matchMetricResume(OrdinaryResume resume, long execution) {
+            return resume.match(member, jobId(), execution);
+        }
+
+        public ResumeMetrics.PauseProjection metricPauseProjection(long execution,
+                Map<ResumeMetrics.Producer, Long> starts) {
+            var resume = metricResume();
+            if (execution == 0 || resume == null || matchMetricResume(resume, execution) != MetricResumeMatch.CARRY) {
+                return null;
+            }
+            return new ResumeMetrics.PauseProjection(resume.binding().baseline(), resume.window(jobId(), starts));
+        }
+
+        public Optional<DeliveryReading> deliveryBeforeStop() {
+            return isCarryingAJob() ? Optional.of(deliveryReading(job, false)) : Optional.empty();
+        }
+
         public boolean isCarryingAJob() { return !isLost() && !job.getStatus().isTerminal(); }
         public boolean completed() {
             return !isLost() && job.getStatus() == JobStatus.COMPLETED
@@ -762,6 +892,61 @@ public final class Engine {
         return job == null ? Map.of() : settledDurationsIn(job.getMetrics());
     }
 
+    /** CDC-only measurements, summed over writers in the same job. */
+    public CdcDeliveryTotals cdcDelivery(String pipelineId) {
+        Job job = liveJob(pipelineId);
+        return job == null ? null : cdcDeliveryIn(job.getMetrics());
+    }
+
+    /** An empty sink supplies no evidence about source capture progress. */
+    static PendingCdcWrite pendingCdcWriteIn(JobMetrics metrics, Instant now) {
+        PendingCdcWrite oldest = null;
+        for (Measurement measurement : metrics.get(JetDeliveryGauge.OLDEST_PENDING_CDC)) {
+            long eventMillis = measurement.value();
+            long sampleMillis = measurement.timestamp();
+            Instant at = Instant.ofEpochMilli(sampleMillis);
+            if (eventMillis <= 0 || eventMillis > sampleMillis || !PendingCdcWrite.isCurrent(at, now)) continue;
+            long age = sampleMillis - eventMillis;
+            if (oldest == null || age > oldest.ageMillis()
+                    || (age == oldest.ageMillis() && at.isAfter(oldest.observedAt()))) {
+                oldest = new PendingCdcWrite(age, at);
+            }
+        }
+        return oldest;
+    }
+
+    static CdcDeliveryTotals cdcDeliveryIn(JobMetrics metrics) {
+        var counts = metrics.get(JetDeliveryGauge.CDC_COUNT);
+        var totals = metrics.get(JetDeliveryGauge.CDC_TOTAL_MILLIS);
+        if (counts.isEmpty() || counts.size() != totals.size()) {
+            return null;
+        }
+        Map<CdcWriterScrape, Long> millisByWriter = new HashMap<>();
+        for (Measurement total : totals) {
+            if (millisByWriter.put(CdcWriterScrape.of(total), total.value()) != null) {
+                return null;
+            }
+        }
+        long count = 0;
+        long millis = 0;
+        for (Measurement measurement : counts) {
+            Long total = millisByWriter.remove(CdcWriterScrape.of(measurement));
+            if (total == null) {
+                return null;
+            }
+            count += measurement.value();
+            millis += total;
+        }
+        return new CdcDeliveryTotals(count, millis);
+    }
+
+    private record CdcWriterScrape(String member, String execution, String vertex, String processor, long timestamp) {
+        static CdcWriterScrape of(Measurement measurement) {
+            return new CdcWriterScrape(measurement.tag(MetricTags.MEMBER), measurement.tag(MetricTags.EXECUTION),
+                    measurement.tag(MetricTags.VERTEX), measurement.tag(MetricTags.PROCESSOR), measurement.timestamp());
+        }
+    }
+
     /**
      * The delivery-duration distributions in {@code collected}, by table. A table is read back only when
      * all three of its parts are present and its buckets are as many as the registered bounds need: a
@@ -894,7 +1079,7 @@ public final class Engine {
 
     /**
      * The moment the pipeline's live job began counting what it has delivered, as epoch milliseconds;
-     * empty when it has no live job or nothing has counted yet.
+     * empty when no live writer reports its start.
      *
      * <p>The <strong>latest</strong> start among its sinks, not the earliest, and the choice is a trade
      * rather than a plain reading. A total summed over sinks that began at different moments is not exactly
@@ -909,17 +1094,95 @@ public final class Engine {
      */
     public OptionalLong countingSince(String pipelineId) {
         Job job = liveJob(pipelineId);
-        if (job == null) {
-            return OptionalLong.empty();
+        return job == null ? OptionalLong.empty() : deliveryStart(job.getMetrics());
+    }
+
+    private static long sampledExecution(JobMetrics metrics) {
+        var starts = metrics.get(MetricNames.EXECUTION_START_TIME);
+        if (starts.isEmpty()) return 0;
+        String execution = starts.getFirst().tag(MetricTags.EXECUTION);
+        if (execution == null) return 0;
+        for (var name : metrics.metrics()) {
+            for (var measurement : metrics.get(name)) {
+                var attempt = measurement.tag(MetricTags.EXECUTION);
+                if (attempt != null && !attempt.equals(execution)) return 0;
+            }
         }
-        JobMetrics collected = job.getMetrics();
-        OptionalLong latest = OptionalLong.empty();
-        for (Measurement measurement : collected.get(JetDeliveryGauge.SINCE_METRIC)) {
-            latest = latest.isPresent()
-                    ? OptionalLong.of(Math.max(latest.getAsLong(), measurement.value()))
-                    : OptionalLong.of(measurement.value());
+        return com.hazelcast.jet.Util.idFromString(execution);
+    }
+
+    private static OptionalLong deliveryStart(JobMetrics metrics) {
+        return metrics.get(JetDeliveryGauge.SINCE_METRIC).stream().mapToLong(Measurement::value).max();
+    }
+
+    /** Reads the outbound facts and their startup provenance from the same job metrics collection. */
+    public DeliveryReading deliveryReading(String pipelineId) {
+        Job job = liveJob(pipelineId);
+        return job == null ? DeliveryReading.NONE : deliveryReading(job, true);
+    }
+
+    private DeliveryReading deliveryReading(Job job, boolean includePending) {
+        long jobId = job.getId();
+        OptionalLong execution = JetLiveExecution.forHistory(member, jobId);
+        JobMetrics metrics = job.getMetrics();
+        var evidence = execution.isPresent() && execution.equals(JetLiveExecution.forHistory(member, jobId))
+                ? new RateSample.StartupEvidence(jobId, execution.getAsLong(),
+                        outboundZeroAt(metrics, com.hazelcast.jet.Util.idToString(execution.getAsLong()),
+                                JetLiveExecution.historyParticipantAddresses(member, jobId, execution.getAsLong())))
+                : null;
+        return deliveryIn(metrics, evidence, includePending);
+    }
+
+    private static DeliveryReading deliveryIn(JobMetrics metrics) {
+        return deliveryIn(metrics, null, true);
+    }
+
+    private static DeliveryReading deliveryIn(JobMetrics metrics, RateSample.StartupEvidence evidence, boolean includePending) {
+        OptionalLong since = deliveryStart(metrics);
+        if (since.isEmpty()) {
+            return evidence == null ? DeliveryReading.NONE
+                    : new DeliveryReading(Map.of(), Map.of(), Map.of(), null, Map.of(), null, null, evidence);
         }
-        return latest;
+        return new DeliveryReading(deliveredRowsIn(metrics), settledBytesIn(metrics),
+                highestIn(metrics, JetDeliveryGauge::reachedTableOf),
+                Instant.ofEpochMilli(since.getAsLong()), settledDurationsIn(metrics), cdcDeliveryIn(metrics),
+                includePending ? pendingCdcWriteIn(metrics, Instant.now()) : null, evidence);
+    }
+
+    static Instant outboundZeroAt(JobMetrics metrics, String execution, Set<String> participants) {
+        if (participants.isEmpty()) return null;
+        // Job metrics combine independently collected member snapshots. A member's entire snapshot can be absent.
+        Set<String> reported = new HashSet<>();
+        for (Measurement point : metrics.get(MetricNames.EXECUTION_START_TIME)) {
+            if (execution.equals(point.tag(MetricTags.EXECUTION))) reported.add(point.tag(MetricTags.ADDRESS));
+        }
+        if (!reported.equals(participants)) return null;
+
+        Map<CdcWriterScrape, Long> starts = new HashMap<>();
+        for (Measurement point : metrics.get(JetDeliveryGauge.SINCE_METRIC)) {
+            var writer = CdcWriterScrape.of(point);
+            if (!execution.equals(writer.execution()) || writer.member() == null
+                    || writer.vertex() == null || writer.processor() == null || point.value() <= 0
+                    || !reported.contains(point.tag(MetricTags.ADDRESS))
+                    || starts.putIfAbsent(writer, point.value()) != null) return null;
+        }
+        Set<CdcWriterScrape> writers = new HashSet<>();
+        for (Measurement point : metrics.get(MetricNames.RECEIVED_COUNT)) {
+            // Jet emits a received count for each sink tasklet input, even before the tasklet receives a row.
+            if (execution.equals(point.tag(MetricTags.EXECUTION))
+                    && SinkProcessor.class.getSimpleName().equals(point.tag(MetricTags.PROCESSOR_TYPE))) {
+                writers.add(CdcWriterScrape.of(point));
+            }
+        }
+        if (!writers.equals(starts.keySet())) return null;
+        for (String name : metrics.metrics()) {
+            if (JetDeliveryGauge.deliveredOf(name) == null && JetDeliveryGauge.carriedTableOf(name) == null) continue;
+            for (Measurement point : metrics.get(name)) {
+                if (!starts.containsKey(CdcWriterScrape.of(point))) return null;
+            }
+        }
+        // At the earliest initialization all writers that contribute to these totals were still at zero.
+        return starts.values().stream().min(Long::compareTo).map(Instant::ofEpochMilli).orElse(null);
     }
 
     /**

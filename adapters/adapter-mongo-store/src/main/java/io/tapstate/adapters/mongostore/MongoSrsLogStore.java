@@ -171,6 +171,7 @@ public final class MongoSrsLogStore implements SrsLogStore {
                     new UpdateOptions().upsert(true)));
         }
         if (split) {
+            boolean localAppend = lease.ownsAppend(fence);
             // The ring, bounds and model checks are the append's proof: run on the first fenced append after its
             // lease ran out, and on any append naming a model the standing lease has not proved; skipped
             // otherwise, where the claim compare-and-set alone fences the write and every event is still held
@@ -179,7 +180,7 @@ public final class MongoSrsLogStore implements SrsLogStore {
             for (SrsLogRecord record : original) named.add(new ProvenModel(ring, identity(record)));
             ProvenModels[] standing = {null};
             var proven = new java.util.HashMap<ProvenModel, MongoSrsModelStore.EventModelRange>();
-            transaction(fence, true, before -> {
+            transaction(fence, true, localAppend, before -> {
                 var known = provenModels.get();
                 if (known == null || known.lease() != before || !Objects.equals(known.fence(), fence)) return false;
                 standing[0] = known;
@@ -198,7 +199,9 @@ public final class MongoSrsLogStore implements SrsLogStore {
                     for (SrsLogRecord record : original) ranges.get(new ProvenModel(ring, identity(record))).requireAt(at++, ring, record);
                 }
                 collection.bulkWrite(session, writes, new BulkWriteOptions().ordered(true));
-                boundsCollection.bulkWrite(session, List.of(appendBounds(ring, lastSeq)));
+                var boundsWrite = localAppend ? appendLocalBounds(ring, lastSeq, fence) : appendBounds(ring, lastSeq);
+                var updated = boundsCollection.bulkWrite(session, List.of(boundsWrite));
+                if (localAppend && updated.getMatchedCount() != 1) throw MongoCacheWorkloadClaimStore.claimFenced();
                 return null;
             }, (before, published) -> {
                 if (published == null || models == null) return;
@@ -229,7 +232,7 @@ public final class MongoSrsLogStore implements SrsLogStore {
         Objects.requireNonNull(ring, "ring");
         if (split) return transaction(null, session -> {
             splitBounds(session, ring);
-            return Optional.ofNullable(collection.find(session, new Document("_id", key(ring, seq))).first()).map(row -> checkedRecord(session, ring, row));
+            return Optional.ofNullable(collection.find(session, new Document("_id", key(ring, seq))).first()).map(row -> checkedRecord(session, ring, row, null));
         });
         Document document = StoreIo.call(() -> collection.find(new Document("_id", key(ring, seq))).first());
         return document == null ? Optional.empty() : Optional.of(toRecord(document));
@@ -399,6 +402,7 @@ public final class MongoSrsLogStore implements SrsLogStore {
     }
 
     SrsLogBounds boundsInSession(ClientSession session, String ring) { return splitBounds(session, ring); }
+    SrsLogBounds boundsInSession(ClientSession session, String ring, MongoSrsReadFacts facts) { return splitBounds(session, ring, facts); }
 
     /** Strict retained bounds only; absence is hashed as absence and never converted into an old high-water mark. */
     record RetainedBounds(Map<String,SrsLogBounds> byRing,List<Document> rows) {
@@ -416,14 +420,20 @@ public final class MongoSrsLogStore implements SrsLogStore {
         return new RetainedBounds(known,rows);
     }
 
-    Optional<SrsLogRecord> loadInSession(ClientSession session, String ring, long sequence) {
-        return Optional.ofNullable(collection.find(session, new Document("_id", key(ring, sequence))).first())
-                .map(row -> checkedRecord(session, ring, row));
+    Optional<SrsLogRecord> loadInSession(ClientSession session, String ring, long sequence, MongoSrsReadFacts facts) {
+        var filter = new Document("_id", key(ring, sequence));
+        var event = facts == null ? Optional.<Document>empty() : facts.prefetchedEvent(session, collection, filter);
+        return event.or(() -> Optional.ofNullable(collection.find(session, filter).first()))
+                .map(row -> checkedRecord(session, ring, row, facts));
     }
 
     private SrsLogBounds splitBounds(ClientSession session, String ring) {
-        if (models != null) models.checkRing(session, ring);
-        Document stored = boundsCollection.find(session, new Document("_id", boundsId(ring))).first();
+        return splitBounds(session, ring, null);
+    }
+    private SrsLogBounds splitBounds(ClientSession session, String ring, MongoSrsReadFacts facts) {
+        if (models != null) models.checkRing(session, ring, facts);
+        Document stored = facts == null ? boundsCollection.find(session, new Document("_id", boundsId(ring))).first()
+                : facts.bounds(session, boundsCollection, new Document("_id", boundsId(ring)));
         if (stored == null) {
             if (collection.find(session, ringRange(ring, Long.MAX_VALUE)).limit(1).first() != null) throw unreadableSplit("bounds");
             return new SrsLogBounds(-1L, -1L);
@@ -432,7 +442,7 @@ public final class MongoSrsLogStore implements SrsLogStore {
     }
 
     /** The caller has proved each ring's exact retained model, sole context and current anchor in this session. */
-    Map<String, SrsLogBounds> boundsForProvenRings(ClientSession session, java.util.Set<String> rings) {
+    Map<String, SrsLogBounds> boundsForProvenRings(ClientSession session, java.util.Set<String> rings, MongoSrsReadFacts facts) {
         var result = new java.util.HashMap<String, SrsLogBounds>();
         var byId = rings.stream().collect(java.util.stream.Collectors.toMap(MongoSrsLogStore::boundsId, ring -> ring));
         try (var rows = boundsCollection.find(session, new Document("_id", new Document("$in", byId.keySet()))).batchSize(64).iterator()) {
@@ -440,18 +450,26 @@ public final class MongoSrsLogStore implements SrsLogStore {
                 if (models != null) models.checkActive();
                 var row = rows.next(); String ring = byId.get(row.get("_id"));
                 if (ring == null || result.put(ring, decodeSplitBounds(row)) != null) throw unreadableSplit("bounds");
+                if (facts != null) facts.seed(SystemCollections.SRS_LOG_BOUNDS, row);
             }
         }
         return Map.copyOf(result);
     }
 
     static SrsLogBounds decodeSplitBounds(Document stored) {
-        if (!stored.keySet().equals(java.util.Set.of("_id", LARGEST_SEQUENCE, TRIMMED_THROUGH))
+        if (!validSplitBoundsShape(stored)
                 || !(stored.get(LARGEST_SEQUENCE) instanceof Long largest) || !(stored.get(TRIMMED_THROUGH) instanceof Long trimmed)) {
             throw unreadableSplit("bounds");
         }
         try { return new SrsLogBounds(largest, trimmed); }
         catch (IllegalArgumentException invalid) { throw unreadableSplit("bounds"); }
+    }
+
+    static boolean validSplitBoundsShape(Document stored) {
+        var keys = stored.keySet();
+        return keys.equals(java.util.Set.of("_id", LARGEST_SEQUENCE, TRIMMED_THROUGH))
+                || (keys.equals(java.util.Set.of("_id", LARGEST_SEQUENCE, TRIMMED_THROUGH, MongoSrsAppendFences.FIELD))
+                        && MongoSrsAppendFences.validStamp(stored.get(MongoSrsAppendFences.FIELD)));
     }
 
     private record ModelIdentity(long epoch, long version, WorkloadClaimFence fence) {}
@@ -461,9 +479,9 @@ public final class MongoSrsLogStore implements SrsLogStore {
     /** The model ranges the append proofs established under one lease; trusted only while that exact lease stands. */
     private record ProvenModels(WorkloadClaimFence fence, MongoSrsLease.Lease lease, Map<ProvenModel, MongoSrsModelStore.EventModelRange> ranges) {}
 
-    private SrsLogRecord checkedRecord(ClientSession session, String ring, Document stored) {
+    private SrsLogRecord checkedRecord(ClientSession session, String ring, Document stored, MongoSrsReadFacts facts) {
         SrsLogRecord event = splitRecord(stored);
-        if (models != null) models.requireEvent(session, ring, event, false).requireAt(splitSequence(stored), ring, event);
+        if (models != null) models.requireEvent(session, ring, event, false, facts).requireAt(splitSequence(stored), ring, event);
         return event;
     }
 
@@ -488,7 +506,7 @@ public final class MongoSrsLogStore implements SrsLogStore {
     }
 
     private <T> T transaction(WorkloadClaimFence fence, java.util.function.Function<ClientSession, T> action) {
-        return transaction(fence, false, before -> false, (session, proving) -> action.apply(session), (before, published) -> {});
+        return transaction(fence, false, false, before -> false, (session, proving) -> action.apply(session), (before, published) -> {});
     }
 
     /**
@@ -497,50 +515,57 @@ public final class MongoSrsLogStore implements SrsLogStore {
      * compare-and-set and its payload alone. A proving leasable write publishes the lease once it has
      * committed; whatever a leasable write throws ends the lease, so the next one proves again.
      */
-    private <T> T transaction(WorkloadClaimFence fence, boolean leasable, java.util.function.Predicate<MongoSrsLease.Lease> covers,
+    private <T> T transaction(WorkloadClaimFence fence, boolean leasable, boolean localAppend,
+            java.util.function.Predicate<MongoSrsLease.Lease> covers,
             java.util.function.BiFunction<ClientSession, Boolean, T> action,
             java.util.function.BiConsumer<MongoSrsLease.Lease, MongoSrsLease.Lease> proved) {
-        boolean leased = leasable && fence != null && models != null && lease.enabled();
-        MongoSrsLease.Lease before = leased ? lease.observe() : null;
-        long startedNanos = System.nanoTime();
-        try {
-            return StoreIo.call(() -> {
-                try {
-                    if (models != null) models.beforeSession();
-                    try (var session = client.startSession()) {
-                        long[] claimRemaining = {0L};
-                        boolean[] validated = {false};
-                        T result = session.withTransaction(() -> {
-                            if (models != null) {
-                                if (leased) models.checkActive();
-                                else models.beforeAttempt(session);
-                            }
-                            if (fence != null) {
-                                if (workloadClaims.updateOne(session, WorkloadClaimDocuments.live(fence), PROVE_THE_CLAIM).getMatchedCount() != 1) {
-                                    throw new TapstateException(IoError.WORKLOAD_CLAIM_FENCED, Map.of(), null);
+        return MongoStructureFailureScope.inspectOnFailure(client, () -> {
+            boolean leased = leasable && fence != null && models != null && lease.enabled();
+            MongoSrsLease.Lease before = leased ? lease.observe() : null;
+            long startedNanos = System.nanoTime();
+            try {
+                return StoreIo.call(() -> {
+                    try {
+                        if (models != null) models.beforeSession();
+                        try (var session = client.startSession()) {
+                            long[] claimRemaining = {0L};
+                            boolean[] validated = {false};
+                            T result = session.withTransaction(() -> {
+                                MongoStructureFailureScope.beginCallback();
+                                if (models != null) {
+                                    if (leased) models.checkActive();
+                                    else models.beforeAttempt(session);
                                 }
-                            }
-                            // A retry or an intervening model publication must not use an invalidated proof.
-                            boolean proving = !leased || !lease.stands(before) || !covers.test(before);
-                            validated[0] = proving;
-                            if (leased && proving) models.beforeAttempt(session);
-                            if (leased && proving) claimRemaining[0] = MongoSrsLease.remainingMillis(workloadClaims, session, fence);
-                            T value = action.apply(session, proving);
-                            if (models != null) {
-                                if (proving) models.checkDomain(session);
-                                else models.checkActive();
-                            }
-                            return value;
-                        }, DURABLE_APPEND);
-                        if (leased && validated[0]) proved.accept(before, lease.proved(before, startedNanos, claimRemaining[0]));
-                        return result;
-                    }
-                } catch (RuntimeException failure) { if (models != null) models.checkActive(); throw failure; }
-            });
-        } catch (RuntimeException failure) {
-            if (leased) lease.drop();
-            throw failure;
-        }
+                                if (localAppend) {
+                                    if (!lease.ownsAppend(fence)) throw MongoCacheWorkloadClaimStore.claimFenced();
+                                } else if (fence != null) {
+                                    if (WorkloadClaimDocuments.proveCapture(session, workloadClaims, fence, PROVE_THE_CLAIM).getMatchedCount() != 1) {
+                                        throw new TapstateException(IoError.WORKLOAD_CLAIM_FENCED, Map.of(), null);
+                                    }
+                                }
+                                // A retry or an intervening model publication must not use an invalidated proof.
+                                boolean proving = !leased || !lease.stands(before) || !covers.test(before);
+                                validated[0] = proving;
+                                if (leased && proving) models.beforeAttempt(session);
+                                if (leased && proving) claimRemaining[0] = localAppend ? Long.MAX_VALUE
+                                        : MongoSrsLease.remainingMillis(workloadClaims, session, fence);
+                                T value = action.apply(session, proving);
+                                if (models != null) {
+                                    if (proving) models.checkDomain(session);
+                                    else models.checkActive();
+                                }
+                                return value;
+                            }, DURABLE_APPEND);
+                            if (leased && validated[0]) proved.accept(before, lease.proved(before, startedNanos, claimRemaining[0]));
+                            return result;
+                        }
+                    } catch (RuntimeException failure) { if (models != null) models.checkActive(); throw failure; }
+                });
+            } catch (RuntimeException failure) {
+                if (leased) lease.drop();
+                throw failure;
+            }
+        });
     }
     private static TapstateException unreadableSplit(String field) {
         return new TapstateException(IoError.DOCUMENT_UNREADABLE, Map.of("id", "srs-log", "field", field), null);
@@ -551,6 +576,14 @@ public final class MongoSrsLogStore implements SrsLogStore {
                 new Document("$max", new Document(LARGEST_SEQUENCE, lastSeq))
                         .append("$setOnInsert", new Document(TRIMMED_THROUGH, -1L)),
                 new UpdateOptions().upsert(true));
+    }
+
+    private static UpdateOneModel<Document> appendLocalBounds(String ring, long lastSeq, WorkloadClaimFence fence) {
+        var filter = new Document("_id", boundsId(ring)).append(MongoSrsAppendFences.FENCE, WorkloadClaimDocuments.stored(fence));
+        // Even an idempotent retry must write the fence document and conflict with revocation.
+        var update = new Document("$max", new Document(LARGEST_SEQUENCE, lastSeq))
+                .append("$inc", new Document(MongoSrsAppendFences.WRITES, 1L));
+        return new UpdateOneModel<>(filter, update);
     }
 
     static String boundsId(String ring) {
@@ -660,8 +693,7 @@ public final class MongoSrsLogStore implements SrsLogStore {
         StoreIo.run(() -> {
             try (ClientSession session = client.startSession()) {
                 session.withTransaction(() -> {
-                    UpdateResult proved = workloadClaims.updateOne(
-                            session, WorkloadClaimDocuments.live(fence), PROVE_THE_CLAIM);
+                    UpdateResult proved = WorkloadClaimDocuments.proveCapture(session, workloadClaims, fence, PROVE_THE_CLAIM);
                     if (proved.getMatchedCount() != 1) {
                         throw new TapstateException(IoError.WORKLOAD_CLAIM_FENCED, Map.of(), null);
                     }

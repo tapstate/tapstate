@@ -3,6 +3,7 @@ package io.tapstate.spi.store;
 import io.tapstate.core.model.Resource;
 
 import java.time.Instant;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -139,9 +140,16 @@ public record PipelineDraft(
      * kept as written and judged when the draft is compiled, because a draft may be saved half-finished.
      * {@code trackKeyChanges} says whether a related row may move to another parent or element; absent
      * means the default for the shape, which is on for array and rollup relations.
+     * {@code orOn} contains ordered fallback mappings. Each map relates child fields to parent fields.
      */
     public record Relation(List<FieldPair> on, Shape shape, String path, List<String> key,
-            List<String> arrayKey, Map<String, Object> rollup, Boolean trackKeyChanges) {
+            List<String> arrayKey, Map<String, Object> rollup, Boolean trackKeyChanges,
+            List<Map<String, String>> orOn) {
+        public Relation(List<FieldPair> on, Shape shape, String path, List<String> key,
+                List<String> arrayKey, Map<String, Object> rollup, Boolean trackKeyChanges) {
+            this(on, shape, path, key, arrayKey, rollup, trackKeyChanges, null);
+        }
+
         public Relation(List<FieldPair> on, Shape shape, String path, List<String> arrayKey) {
             this(on, shape, path, List.of(), arrayKey);
         }
@@ -178,6 +186,16 @@ public record PipelineDraft(
             key = key == null ? List.of() : List.copyOf(key);
             arrayKey = arrayKey == null ? List.of() : List.copyOf(arrayKey);
             rollup = rollup == null || rollup.isEmpty() ? null : copy(rollup);
+            orOn = orOn == null || orOn.isEmpty() ? null
+                    : orOn.stream().map(Relation::copyAlternative).toList();
+        }
+
+        private static Map<String, String> copyAlternative(Map<String, String> alternative) {
+            Map<String, String> result = new LinkedHashMap<>();
+            alternative.forEach((child, parent) -> result.put(
+                    Objects.requireNonNull(child, "alternative child field"),
+                    Objects.requireNonNull(parent, "alternative parent field")));
+            return Collections.unmodifiableMap(result);
         }
     }
 
@@ -206,10 +224,17 @@ public record PipelineDraft(
         }
     }
 
-    public record Transform(String id, String type, Map<String, Object> fields) {
+    public record Transform(String id, String type, Map<String, Object> fields, String softDelete) {
+        public Transform(String id, String type, Map<String, Object> fields) {
+            this(id, type, fields, null);
+        }
+
         public Transform {
             requireText(id, "transform id");
             requireText(type, "transform type");
+            if (softDelete != null && !"map".equals(type)) {
+                throw new IllegalArgumentException("softDelete is only supported on Map transforms");
+            }
             fields = copy(fields);
         }
     }

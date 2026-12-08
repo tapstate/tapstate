@@ -1,0 +1,691 @@
+package io.tapstate.app;
+
+import io.tapstate.adapters.pdk.ConnectorNoteOrigin;
+import io.tapstate.adapters.pdk.ConnectorRef;
+import io.tapstate.adapters.pdk.LocalConnectorArtifacts;
+import io.tapstate.core.common.TapstateException;
+import io.tapstate.core.lifecycle.DesiredState;
+import io.tapstate.core.lifecycle.PipelineState;
+import io.tapstate.core.model.PipelineNode;
+import io.tapstate.core.model.canonical.SourceCaptureIdentity;
+import io.tapstate.spi.store.CapturePreparation;
+import io.tapstate.spi.store.CaptureStatePreparations;
+import io.tapstate.spi.store.ConnectorBindingStore;
+import io.tapstate.spi.store.ConnectorRunBindings;
+import io.tapstate.spi.store.ConnectorRunBindings.Binding;
+import io.tapstate.spi.store.ConnectorRunBindings.Handoff;
+import io.tapstate.spi.store.ConnectorRunBindings.Phase;
+import io.tapstate.spi.store.IoError;
+import io.tapstate.spi.store.PipelineIntentScope;
+import io.tapstate.spi.store.PipelineIntentSnapshot;
+import io.tapstate.spi.store.PipelineIntentStore;
+import io.tapstate.spi.store.RequiredNoteOwner;
+import io.tapstate.spi.store.RequiredNoteScope;
+import io.tapstate.spi.store.RequiredNoteStore;
+import io.tapstate.spi.store.SrsConsumerContext;
+import io.tapstate.spi.store.SrsConsumerKey;
+import io.tapstate.spi.store.SrsConsumerMembership;
+import io.tapstate.spi.store.SrsConsumerStore;
+import io.tapstate.spi.store.SrsStoreViews;
+import io.tapstate.spi.store.SrsStores;
+import io.tapstate.spi.store.WorkloadClaimFence;
+import io.tapstate.spi.store.WorkloadClaimKey;
+import io.tapstate.spi.store.WorkloadClaimType;
+import io.tapstate.spi.store.WorkloadOwner;
+import org.junit.jupiter.api.Test;
+
+import java.time.Duration;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
+import java.util.UUID;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.inOrder;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.when;
+
+class PipelineConnectorExecutionsTest {
+    private static final PipelineIntentScope SCOPE = new PipelineIntentScope("cluster", 1, "cache", "flow", 7);
+    private static final PipelineIntentSnapshot START = intent(SCOPE, 2, PipelineState.RUNNING);
+    private static final PipelineIntentSnapshot STOPPED = intent(SCOPE, 3, PipelineState.STOPPED);
+    private static final String CONNECTOR = "mongodb";
+    private static final String OLD_HASH = "a".repeat(64);
+    private static final String NEW_HASH = "b".repeat(64);
+    private static final String CHAIN = "mck-orders";
+    private static final WorkloadClaimFence CLAIM = new WorkloadClaimFence(
+            new WorkloadClaimKey("cluster", WorkloadClaimType.PIPELINE_ACTUATION, "flow"),
+            new WorkloadOwner("node", "boot"), 3, 2, 1);
+    private static final Runnable ACTIVE = () -> {};
+    private static final PipelineConnectorExecutions.Node SOURCE = new PipelineConnectorExecutions.Node(
+            "input", PipelineNode.Purpose.CAPTURE, CONNECTOR, Map.of("database", "orders"), CHAIN);
+    private static final PipelineConnectorExecutions.Node TARGET = new PipelineConnectorExecutions.Node(
+            "target", PipelineNode.Purpose.SYNC, CONNECTOR, Map.of("database", "output"), null);
+
+    @Test
+    void stagesPrivateNotesThenPublishesBindingsBeforeDetachingTheOriginalSharedMember() {
+        var f = new Fixture();
+        var original = List.of(shared(SOURCE, CHAIN, OLD_HASH), privateBinding(TARGET, OLD_HASH));
+        var requested = new Handoff(2, Phase.REQUESTED, List.of(), List.of());
+        when(f.bindings.load(SCOPE)).thenReturn(Optional.of(state(1, original, requested)));
+        when(f.notes.origin(original.getFirst().notes())).thenReturn(origin(SOURCE, OLD_HASH));
+        var handoffChain = SourceCaptureIdentity.versionedSharedChain(CHAIN, NEW_HASH,
+                PipelineConnectorExecutions.discriminator(SCOPE, 2));
+        var newNotes = new RequiredNoteScope(RequiredNoteOwner.forArtifact(1, new PipelineNode("flow", TARGET.id()),
+                TARGET.purpose(), 7, NEW_HASH, 2), 1);
+        var candidate = List.of(shared(SOURCE, handoffChain, NEW_HASH),
+                new Binding(TARGET.id(), TARGET.purpose(), CONNECTOR, "2.0", NEW_HASH, newNotes, null, null));
+        var pending = new Handoff(2, Phase.PREPARED, candidate, List.of());
+        when(f.bindings.prepare(START, candidate)).thenReturn(state(1, original, pending));
+        when(f.notes.prepareArtifactBinding(newNotes.owner(), origin(TARGET, NEW_HASH), original.getLast().notes()))
+                .thenReturn(newNotes);
+
+        f.executions.prepare(START, List.of(SOURCE, TARGET), CLAIM, ACTIVE);
+        verify(f.connectors, times(2)).retain(ref(NEW_HASH));
+        verify(f.notes).prepareArtifactBinding(newNotes.owner(), origin(TARGET, NEW_HASH), original.getLast().notes());
+        verifyNoInteractions(f.consumers);
+
+        when(f.bindings.load(SCOPE)).thenReturn(Optional.of(state(1, original, pending)));
+        when(f.intents.load("flow")).thenReturn(Optional.of(START));
+        var chosen = f.executions.selection(SCOPE, ACTIVE);
+        assertThat(chosen.binding(SOURCE.id(), SOURCE.purpose())).isEqualTo(candidate.getFirst());
+        assertThat(chosen.previous(TARGET.id(), TARGET.purpose())).isEqualTo(original.getLast());
+        assertThat(f.executions.effective(SCOPE, ACTIVE).current()).containsExactlyElementsOf(original);
+
+        var detached = f.member(CHAIN);
+        var published = new Handoff(2, Phase.PUBLISHED, candidate, original);
+        when(f.bindings.publish(START)).thenReturn(state(2, candidate, published));
+        f.executions.publish(START, List.of(SOURCE, TARGET), CLAIM, ACTIVE);
+        var order = inOrder(f.bindings, f.consumers);
+        order.verify(f.bindings).publish(START);
+        order.verify(f.consumers).detach(detached.context(), detached.revision(), CLAIM);
+        order.verify(f.bindings).complete(SCOPE, 2);
+    }
+
+    @Test
+    void abandoningAPreparedHandoffDetachesOnlyItsCandidateAndKeepsTheEffectiveBinding() {
+        var f = new Fixture();
+        var effective = List.of(shared(SOURCE, CHAIN, OLD_HASH));
+        var staged = List.of(shared(SOURCE, "mcv-candidate", NEW_HASH));
+        var prepared = state(1, effective, new Handoff(2, Phase.PREPARED, staged, List.of()));
+        when(f.bindings.load(SCOPE)).thenReturn(Optional.of(prepared));
+        var candidate = f.member("mcv-candidate");
+
+        f.executions.abandon(START, CLAIM, ACTIVE);
+        verify(f.consumers).detach(candidate.context(), candidate.revision(), CLAIM);
+        verify(f.consumers, never()).find(key(CHAIN));
+        verify(f.bindings).abort(SCOPE, 2);
+        verify(f.bindings, never()).publish(any());
+    }
+
+    @Test
+    void aStaleStopCannotAbortTheSubsequentExplicitStart() {
+        var f = new Fixture();
+        var retained = List.of(privateBinding(TARGET, OLD_HASH));
+        long laterStart = STOPPED.intentRevision() + 1;
+        var requested = new Handoff(laterStart, Phase.REQUESTED, List.of(), List.of());
+        when(f.bindings.load(SCOPE)).thenReturn(Optional.of(state(1, retained, requested)));
+
+        f.executions.stopped(STOPPED, CLAIM, ACTIVE);
+
+        verify(f.bindings, never()).abort(SCOPE, laterStart);
+        verify(f.bindings, never()).complete(SCOPE, laterStart);
+        verifyNoInteractions(f.consumers);
+    }
+
+    @Test
+    void stoppingAfterPublicationFinishesTheOldHandoffUsingItsRevision() {
+        var f = new Fixture();
+        var old = List.of(shared(SOURCE, CHAIN, OLD_HASH));
+        var effective = List.of(shared(SOURCE, "mcv-candidate", NEW_HASH));
+        var published = state(2, effective, new Handoff(2, Phase.PUBLISHED, effective, old));
+        when(f.bindings.load(SCOPE)).thenReturn(Optional.of(published));
+        var retired = f.member(CHAIN);
+        f.executions.stopped(STOPPED, CLAIM, ACTIVE);
+        verify(f.consumers).detach(retired.context(), retired.revision(), CLAIM);
+        verify(f.bindings).complete(SCOPE, 2);
+        verify(f.bindings, never()).abort(any(), anyLong());
+    }
+
+    @Test
+    void stoppedInspectionUsesEachNodesRetainedArtifactAndRechecksItsOrigin() {
+        var f = new Fixture();
+        var input = shared(SOURCE, CHAIN, NEW_HASH);
+        var output = privateBinding(TARGET, OLD_HASH);
+        when(f.bindings.load(SCOPE)).thenReturn(Optional.of(state(1, List.of(input, output), null)));
+        when(f.notes.origin(input.notes())).thenReturn(origin(SOURCE, NEW_HASH));
+        when(f.notes.origin(output.notes())).thenReturn(origin(TARGET, OLD_HASH));
+        when(f.connectors.resolve(CONNECTOR, NEW_HASH)).thenReturn(ref(NEW_HASH));
+        when(f.connectors.resolve(CONNECTOR, OLD_HASH)).thenReturn(ref(OLD_HASH));
+        var fence = new ExecutionFence(SCOPE, CLAIM);
+        var nodes = List.of(SOURCE, TARGET);
+        var chains = Map.of(SOURCE.id(), CHAIN);
+        var pinned = f.executions.stopped(fence, nodes, chains, ACTIVE);
+        assertThat(pinned.source(SOURCE.id()).contentHash()).isEqualTo(NEW_HASH);
+        assertThat(pinned.target(TARGET.id()).contentHash()).isEqualTo(OLD_HASH);
+        pinned.requireCurrent().run();
+        verify(f.connectors, never()).resolve(CONNECTOR);
+        verify(f.connectors, never()).resolveRetained(any(), any(), any());
+        assertThatThrownBy(() -> f.executions.stopped(fence, nodes, Map.of(SOURCE.id(), "other"), ACTIVE))
+                .isInstanceOf(TapstateException.class);
+        when(f.notes.origin(output.notes())).thenReturn(origin(SOURCE, OLD_HASH));
+        assertThatThrownBy(pinned.requireCurrent()::run).isInstanceOf(TapstateException.class);
+        assertThatThrownBy(() -> f.executions.stopped(fence, nodes, chains, ACTIVE))
+                .isInstanceOfSatisfying(TapstateException.class,
+                        failure -> assertThat(failure.code()).isEqualTo(IoError.NOTE_ORIGIN_MISMATCH));
+    }
+
+    @Test
+    void retainedSinkReadinessUsesTheOriginalHashAndRejectsAChangedOrigin() {
+        var f = new Fixture();
+        var retained = privateBinding(TARGET, OLD_HASH);
+        when(f.bindings.load(SCOPE)).thenReturn(Optional.of(state(1, List.of(retained), null)));
+        var originalOrigin = origin(TARGET, OLD_HASH);
+        when(f.notes.originIfPresent(retained.notes())).thenReturn(Optional.of(originalOrigin));
+        when(f.connectors.resolveRetained(f.notes, retained.notes(), originalOrigin)).thenReturn(ref(OLD_HASH));
+        assertThat(f.executions.retainedSinkHashes(START, List.of(TARGET), ACTIVE)).containsEntry(CONNECTOR, OLD_HASH);
+        verify(f.connectors).resolveRetained(f.notes, retained.notes(), originalOrigin);
+        verify(f.connectors, never()).resolve(CONNECTOR);
+
+        when(f.notes.originIfPresent(retained.notes())).thenReturn(Optional.of(origin(TARGET, NEW_HASH)));
+        assertThatThrownBy(() -> f.executions.retainedSinkHashes(START, List.of(TARGET), ACTIVE))
+                .isInstanceOfSatisfying(TapstateException.class,
+                        refused -> assertThat(refused.code()).isEqualTo(IoError.NOTE_SCOPE_UNAVAILABLE));
+    }
+
+    @Test
+    void initiallyPublishedPrivateBindingKeepsTheObservedArtifactWithoutSelectingLatest() {
+        var f = new Fixture();
+        var original = privateBinding(TARGET, OLD_HASH);
+        when(f.bindings.load(SCOPE)).thenReturn(Optional.empty());
+        when(f.notes.originIfPresent(original.notes())).thenReturn(Optional.of(origin(TARGET, OLD_HASH)));
+
+        f.executions.publish(START, List.of(TARGET), CLAIM, ACTIVE);
+        verify(f.bindings).seed(START, List.of(original));
+        verify(f.connectors).resolveRetained(f.notes, original.notes(), origin(TARGET, OLD_HASH));
+        verify(f.connectors, never()).resolve(CONNECTOR);
+    }
+
+    @Test
+    void legacySharedBindingComesFromThisPipelinesOriginalAttachedMember() {
+        var f = new Fixture();
+        var original = shared(SOURCE, CHAIN, OLD_HASH);
+        var scope = PipelineConnectorExecutions.business(SCOPE);
+        var prepared = new CapturePreparation(scope, CapturePreparation.Mode.SHARED_SRS,
+                CHAIN, original.captureId(), SourceCaptureIdentity.physical(SOURCE.connectorId(), SOURCE.settings()), UUID.randomUUID().toString());
+        when(f.bindings.load(SCOPE)).thenReturn(Optional.empty());
+        when(f.capture.read(scope, original.captureId())).thenReturn(Optional.of(prepared));
+        when(f.notes.origin(original.notes())).thenReturn(origin(SOURCE, OLD_HASH));
+        var originalMember = f.member(CHAIN);
+
+        f.executions.publish(START, List.of(SOURCE), CLAIM, ACTIVE);
+        verify(f.bindings).seed(START, List.of(original));
+        verify(f.connectors).resolveRetained(f.notes, original.notes(), origin(SOURCE, OLD_HASH));
+        verify(f.connectors, never()).resolve(CONNECTOR);
+
+        var detached = new SrsConsumerMembership(originalMember.context(), originalMember.revision() + 1,
+                true, Set.of(), CLAIM);
+        when(f.consumers.findMembership(key(CHAIN))).thenReturn(Optional.of(detached));
+        f.executions.publish(START, List.of(SOURCE), CLAIM, ACTIVE);
+        verify(f.bindings, times(1)).seed(START, List.of(original));
+        verify(f.consumers, times(1)).find(key(CHAIN));
+    }
+
+    @Test
+    void recoveryUsesASeparateChainForTheRetainedPrivateHash() {
+        var f = new Fixture();
+        var scope = PipelineConnectorExecutions.business(SCOPE);
+        var privateNotes = new RequiredNoteScope(SOURCE.privateOwner(SCOPE), 1);
+        var retained = origin(SOURCE, OLD_HASH);
+        when(f.notes.origin(privateNotes)).thenReturn(retained);
+        when(f.capture.inspectSharedOrigin(scope, SOURCE.id(), "source-hash", SCOPE.pipelineId(), "pipeline-hash"))
+                .thenReturn(Optional.of(retained));
+        assertThat(f.executions.recoveryBinding(SCOPE, SOURCE, "source-hash", "pipeline-hash", ACTIVE)).isNull();
+        verify(f.connectors, never()).resolveRetained(any(), any(), any());
+
+        when(f.capture.inspectSharedOrigin(scope, SOURCE.id(), "source-hash", SCOPE.pipelineId(), "pipeline-hash"))
+                .thenReturn(Optional.of(origin(SOURCE, NEW_HASH)));
+        when(f.connectors.resolveRetained(f.notes, privateNotes, retained)).thenReturn(ref(OLD_HASH));
+        String retainedChain = SourceCaptureIdentity.versionedSharedChain(CHAIN, OLD_HASH, null);
+        var expected = shared(SOURCE, retainedChain, OLD_HASH);
+        assertThat(f.executions.recoveryBinding(SCOPE, SOURCE, "source-hash", "pipeline-hash", ACTIVE))
+                .isEqualTo(expected);
+        verify(f.connectors, never()).resolve(CONNECTOR);
+    }
+
+    @Test
+    void firstSharedStartJoinsOnlyAChainBoundToItsSelectedArtifact() {
+        var f = new Fixture();
+        var scope = PipelineConnectorExecutions.business(SCOPE);
+        var olderChain = shared(SOURCE, CHAIN, OLD_HASH);
+        var prep = new CapturePreparation(scope, CapturePreparation.Mode.SHARED_SRS,
+                CHAIN, olderChain.captureId(), "mc-" + OLD_HASH, UUID.randomUUID().toString());
+        when(f.capture.read(scope, olderChain.captureId())).thenReturn(Optional.of(prep));
+        var first = intent(SCOPE, 1, PipelineState.RUNNING);
+        var requested = state(0, List.of(), new Handoff(1, Phase.REQUESTED, List.of(), List.of()));
+        when(f.bindings.load(SCOPE)).thenReturn(Optional.of(requested));
+        when(f.bindings.prepare(eq(first), any())).thenAnswer(call -> state(0, List.of(),
+                new Handoff(1, Phase.PREPARED, call.getArgument(1), List.of())));
+
+        when(f.notes.originIfPresent(olderChain.notes())).thenReturn(Optional.of(origin(SOURCE, OLD_HASH)));
+        f.executions.prepare(first, List.of(SOURCE), CLAIM, ACTIVE);
+        var independent = shared(SOURCE, SourceCaptureIdentity.versionedSharedChain(CHAIN, NEW_HASH, null), NEW_HASH);
+        verify(f.bindings).prepare(first, List.of(independent));
+
+        when(f.notes.originIfPresent(olderChain.notes())).thenReturn(Optional.of(origin(SOURCE, NEW_HASH)));
+        f.executions.prepare(first, List.of(SOURCE), CLAIM, ACTIVE);
+        verify(f.bindings).prepare(first, List.of(shared(SOURCE, CHAIN, NEW_HASH)));
+    }
+
+    @Test
+    void restartingALegacySharedReaderKeepsItsOriginalConnectorArtifact() {
+        var f = new Fixture();
+        var source = isolatedSource();
+        var old = shared(source, CHAIN, OLD_HASH);
+        var requested = state(1, List.of(old), new Handoff(2, Phase.REQUESTED, List.of(), List.of()));
+        when(f.bindings.load(SCOPE)).thenReturn(Optional.of(requested));
+        when(f.bindings.prepare(START, List.of(old))).thenReturn(
+                state(1, List.of(old), new Handoff(2, Phase.PREPARED, List.of(old), List.of())));
+        when(f.notes.origin(old.notes())).thenReturn(origin(source, OLD_HASH));
+
+        f.executions.prepare(START, List.of(source), CLAIM, ACTIVE);
+
+        verify(f.bindings).prepare(START, List.of(old));
+        verify(f.connectors).resolveRetained(f.notes, old.notes(), origin(source, OLD_HASH));
+        verify(f.connectors, never()).resolve(CONNECTOR);
+    }
+
+    @Test
+    void aNewSharedReaderUsesTheIsolatedChainEvenWhenTheLegacyPreparationExists() {
+        var f = new Fixture();
+        var source = isolatedSource();
+        var scope = PipelineConnectorExecutions.business(SCOPE);
+        String legacyCapture = SourceCaptureIdentity.sharedCapture(CHAIN);
+        var legacy = new CapturePreparation(scope, CapturePreparation.Mode.SHARED_SRS, CHAIN, legacyCapture,
+                SourceCaptureIdentity.physical(CONNECTOR, source.settings()), UUID.randomUUID().toString());
+        when(f.capture.read(scope, legacyCapture)).thenReturn(Optional.of(legacy));
+        when(f.consumers.find(key(CHAIN))).thenThrow(
+                new TapstateException(IoError.SRS_CONSUMER_UNAVAILABLE, Map.of("chain", CHAIN), null));
+        var first = intent(SCOPE, 1, PipelineState.RUNNING);
+        when(f.bindings.load(SCOPE)).thenReturn(Optional.of(
+                state(0, List.of(), new Handoff(1, Phase.REQUESTED, List.of(), List.of()))));
+        var selected = shared(source, source.canonicalSharedChain(), NEW_HASH);
+        when(f.bindings.prepare(first, List.of(selected))).thenReturn(
+                state(0, List.of(), new Handoff(1, Phase.PREPARED, List.of(selected), List.of())));
+
+        f.executions.prepare(first, List.of(source), CLAIM, ACTIVE);
+
+        verify(f.consumers).findMembership(key(CHAIN));
+        verify(f.consumers, never()).find(key(CHAIN));
+        verify(f.bindings).prepare(first, List.of(selected));
+        verify(f.connectors, never()).resolveRetained(any(), any(), any());
+    }
+
+    @Test
+    void refusingAChangedSharedChainDoesNotReuseTheBindingOrPrepareAHandoff() {
+        var f = new Fixture();
+        var source = isolatedSource();
+        String versioned = SourceCaptureIdentity.versionedSharedChain(source.canonicalSharedChain(), NEW_HASH, null);
+        var old = shared(source, versioned, NEW_HASH);
+        var changed = new PipelineConnectorExecutions.Node(source.id(), source.purpose(), source.connectorId(),
+                source.settings(), "mcp-edited-key", source.nodeConfig(), "mck-edited-key");
+        when(f.notes.origin(old.notes())).thenReturn(ConnectorNoteOrigin.capturePipeline(
+                CONNECTOR, ref(NEW_HASH), source.settings(), source.nodeConfig()));
+        when(f.bindings.load(SCOPE)).thenReturn(Optional.of(
+                state(1, List.of(old), new Handoff(2, Phase.REQUESTED, List.of(), List.of()))));
+
+        assertThatThrownBy(() -> f.executions.prepare(START, List.of(changed), CLAIM, ACTIVE))
+                .isInstanceOfSatisfying(TapstateException.class,
+                        error -> assertThat(error.code()).isEqualTo(IoError.PIPELINE_STATE_REBUILD_REQUIRED));
+        verify(f.bindings, never()).prepare(any(), any());
+        verify(f.connectors, never()).resolve(CONNECTOR);
+    }
+
+    @Test
+    void restartingACompatibleVersionedCaptureKeepsItsBindingAcrossIntentRevisions() {
+        var f = new Fixture();
+        var source = isolatedSource();
+        String versioned = SourceCaptureIdentity.versionedSharedChain(source.canonicalSharedChain(), NEW_HASH,
+                PipelineConnectorExecutions.discriminator(SCOPE, 2));
+        var old = shared(source, versioned, NEW_HASH);
+        var restart = intent(SCOPE, 4, PipelineState.RUNNING);
+        when(f.notes.origin(old.notes())).thenReturn(ConnectorNoteOrigin.capturePipeline(
+                CONNECTOR, ref(NEW_HASH), source.settings(), source.nodeConfig()));
+        when(f.bindings.load(SCOPE)).thenReturn(Optional.of(
+                state(2, List.of(old), new Handoff(4, Phase.REQUESTED, List.of(), List.of()))));
+        when(f.bindings.prepare(restart, List.of(old))).thenReturn(
+                state(2, List.of(old), new Handoff(4, Phase.PREPARED, List.of(old), List.of())));
+
+        f.executions.prepare(restart, List.of(source), CLAIM, ACTIVE);
+
+        verify(f.bindings).prepare(restart, List.of(old));
+        verifyNoInteractions(f.consumers);
+    }
+
+    @Test
+    void oldVersionedBindingKeepsItsLegacyArtifactOnlyWhileNodeValuesMatch() {
+        var f = new Fixture();
+        var source = isolatedSource();
+        String versioned = SourceCaptureIdentity.versionedSharedChain(CHAIN, OLD_HASH, null);
+        var token = new RequiredNoteScope(PipelineConnectorExecutions.chainOwner(SCOPE, versioned), 1);
+        var old = new Binding(source.id(), source.purpose(), CONNECTOR, "1.0", OLD_HASH, token,
+                SourceCaptureIdentity.sharedCapture(versioned), versioned);
+        when(f.notes.origin(old.notes())).thenReturn(origin(source, OLD_HASH));
+        when(f.bindings.load(SCOPE)).thenReturn(Optional.of(
+                state(1, List.of(old), new Handoff(2, Phase.REQUESTED, List.of(), List.of()))));
+        when(f.bindings.prepare(START, List.of(old))).thenReturn(
+                state(1, List.of(old), new Handoff(2, Phase.PREPARED, List.of(old), List.of())));
+
+        f.executions.prepare(START, List.of(source), CLAIM, ACTIVE);
+        verify(f.bindings).prepare(START, List.of(old));
+        verify(f.connectors).resolveRetained(f.notes, old.notes(), origin(source, OLD_HASH));
+
+        var changed = new PipelineConnectorExecutions.Node(source.id(), source.purpose(), CONNECTOR,
+                source.settings(), source.canonicalSharedChain(), Map.of("database", "another"), source.legacySharedChain());
+        assertThatThrownBy(() -> f.executions.prepare(START, List.of(changed), CLAIM, ACTIVE))
+                .isInstanceOfSatisfying(TapstateException.class,
+                        error -> assertThat(error.code()).isEqualTo(IoError.PIPELINE_STATE_REBUILD_REQUIRED));
+        verify(f.bindings, times(1)).prepare(START, List.of(old));
+    }
+
+    private static PipelineConnectorExecutions.Node isolatedSource() {
+        return new PipelineConnectorExecutions.Node(SOURCE.id(), SOURCE.purpose(), CONNECTOR, SOURCE.settings(),
+                SourceCaptureIdentity.pipelineShared(CONNECTOR, SOURCE.settings(), "orders", Map.of()), Map.of(), CHAIN);
+    }
+
+    @Test
+    void newReadersCannotSilentlyJoinOrWorkAroundARetainedCaptureWithoutRequiredPreImages() {
+        for (Map<String, Object> nodeConfig : List.of(Map.<String, Object>of(), Map.<String, Object>of("preImage", true))) {
+            var f = new Fixture();
+            var authored = preImageSource(nodeConfig);
+            var source = new PipelineConnectorExecutions.Node("orders-alias", authored.purpose(), authored.connectorId(),
+                    authored.settings(), authored.canonicalSharedChain(), authored.nodeConfig(), authored.legacySharedChain(),
+                    authored.sourceSharedChain(), "orders-source");
+            var preparation = retainPreFixCapture(f, source);
+            var context = new SrsConsumerContext(new SrsConsumerKey(CHAIN, "existing-reader", source.id()), 1);
+            var existingClaim = new WorkloadClaimFence(
+                    new WorkloadClaimKey("cluster", WorkloadClaimType.PIPELINE_ACTUATION, "existing-reader"),
+                    CLAIM.owner(), CLAIM.claimGeneration(), 1, CLAIM.topologyRevision());
+            when(f.consumers.attached(CHAIN)).thenReturn(new io.tapstate.spi.store.SrsConsumerTopology(
+                    preparation.scope(), CHAIN, 1, List.of(new SrsConsumerMembership(context, 1, false, Set.of("orders"), existingClaim))));
+
+            assertThatThrownBy(() -> f.executions.prepare(START, List.of(source), CLAIM, ACTIVE))
+                    .isInstanceOfSatisfying(TapstateException.class, error -> {
+                        assertThat(error.code()).isEqualTo(IoError.SHARED_CAPTURE_SETTINGS_CONFLICT);
+                        assertThat(error.args()).containsEntry("source", "orders-source")
+                                .containsEntry("capture", preparation.captureId()).containsEntry("pipelines", "existing-reader");
+                    });
+            verify(f.bindings, never()).prepare(any(), any());
+            verify(f.connectors, never()).retain(any());
+            verify(f.connectors, never()).markBound(any(), any(), any());
+            verify(f.notes, never()).prepareOrigin(any(), any());
+        }
+    }
+
+    @Test
+    void explicitFalseAndCompatibleRetainedSettingsKeepTheirExistingSelectionRules() {
+        var f = new Fixture();
+        var disabled = preImageSource(Map.of("preImage", false));
+        retainPreFixCapture(f, disabled);
+        prepareEmptySelection(f);
+        f.executions.prepare(START, List.of(disabled), CLAIM, ACTIVE);
+        verify(f.bindings).prepare(eq(START), any());
+        verifyNoInteractions(f.consumers);
+
+        var enabled = new Fixture();
+        var source = preImageSource(Map.of());
+        retainPreFixCapture(enabled, source);
+        var token = new RequiredNoteScope(PipelineConnectorExecutions.chainOwner(SCOPE, CHAIN), 1);
+        when(enabled.notes.originIfPresent(token)).thenReturn(Optional.of(ConnectorNoteOrigin.capturePipeline(CONNECTOR,
+                preImageRef(), source.settings(), Map.of())));
+        prepareEmptySelection(enabled);
+        enabled.executions.prepare(START, List.of(source), CLAIM, ACTIVE);
+        verify(enabled.bindings).prepare(eq(START), any());
+        verifyNoInteractions(enabled.consumers);
+    }
+
+    @Test
+    void anEmptyRetiredNoteGenerationStillRefusesTheReader() {
+        var f = new Fixture();
+        var source = preImageSource(Map.of());
+        retainPreFixCapture(f, source);
+        var owner = PipelineConnectorExecutions.chainOwner(SCOPE, CHAIN);
+        when(f.notes.open(owner)).thenReturn(new RequiredNoteScope(owner, 2));
+
+        assertThatThrownBy(() -> f.executions.prepare(START, List.of(source), CLAIM, ACTIVE))
+                .isInstanceOfSatisfying(TapstateException.class,
+                        refused -> assertThat(refused.code()).isEqualTo(IoError.NOTE_SCOPE_UNAVAILABLE));
+        verify(f.bindings, never()).prepare(any(), any());
+    }
+
+    @Test
+    void anUnfinishedOriginDefersBindingSelectionUntilTheSameCaptureIsReadable() {
+        var f = new Fixture();
+        var source = new PipelineConnectorExecutions.Node(SOURCE.id(), SOURCE.purpose(), CONNECTOR,
+                SOURCE.settings(), CHAIN, Map.of(), null);
+        var nodes = List.of(source);
+        retainPreFixCapture(f, source);
+        var token = new RequiredNoteScope(PipelineConnectorExecutions.chainOwner(SCOPE, CHAIN), 1);
+        when(f.notes.originIfPresent(token)).thenReturn(Optional.empty());
+
+        for (int pass = 0; pass < 2; pass++) {
+            assertThatThrownBy(() -> f.executions.prepare(START, nodes, CLAIM, ACTIVE))
+                    .isInstanceOf(RingNotOpenYet.class);
+        }
+        verify(f.bindings, never()).prepare(any(), any());
+        verify(f.connectors, never()).retain(any());
+
+        when(f.notes.originIfPresent(token)).thenReturn(Optional.of(ConnectorNoteOrigin.capturePipeline(
+                CONNECTOR, preImageRef(), source.settings(), source.nodeConfig())));
+        prepareEmptySelection(f);
+        f.executions.prepare(START, nodes, CLAIM, ACTIVE);
+
+        verify(f.bindings).prepare(START, List.of(shared(source, CHAIN, NEW_HASH)));
+    }
+
+    @Test
+    void anOriginThatOutlastsTheCaptureWaitStillRefusesTheReader() {
+        var f = new Fixture(Duration.ZERO);
+        var source = preImageSource(Map.of());
+        retainPreFixCapture(f, source);
+        var token = new RequiredNoteScope(PipelineConnectorExecutions.chainOwner(SCOPE, CHAIN), 1);
+        when(f.notes.originIfPresent(token)).thenReturn(Optional.empty());
+
+        assertThatThrownBy(() -> f.executions.prepare(START, List.of(source), CLAIM, ACTIVE))
+                .isInstanceOfSatisfying(TapstateException.class,
+                        refused -> assertThat(refused.code()).isEqualTo(IoError.NOTE_SCOPE_UNAVAILABLE));
+        verify(f.bindings, never()).prepare(any(), any());
+    }
+
+    @Test
+    void planningOriginUsesTheExistingWaitAndFencesAReplacedOrStoppedStart() {
+        var f = new Fixture();
+        var token = new RequiredNoteScope(PipelineConnectorExecutions.chainOwner(SCOPE, CHAIN), 1);
+        var pending = new PipelineConnectorExecutions.OriginPending(retainPreFixCapture(f, SOURCE), token);
+        var next = intent(SCOPE, START.intentRevision() + 1, PipelineState.RUNNING);
+        var stopped = intent(SCOPE, next.intentRevision() + 1, PipelineState.STOPPED);
+        when(f.intents.loadForActuation(SCOPE.pipelineId()))
+                .thenReturn(Optional.of(START), Optional.of(next), Optional.of(next), Optional.of(stopped));
+
+        assertThat(f.executions.waitForPlanningOrigin(START, pending, ACTIVE)).isInstanceOf(RingNotOpenYet.class);
+        assertThat(f.executions.waitForPlanningOrigin(START, pending, ACTIVE)).isInstanceOfSatisfying(
+                TapstateException.class, failure -> assertThat(failure.code()).isEqualTo(IoError.PIPELINE_INTENT_FENCED));
+        assertThat(f.executions.waitForPlanningOrigin(next, pending, ACTIVE)).isInstanceOf(RingNotOpenYet.class);
+        assertThat(f.executions.waitForPlanningOrigin(next, pending, ACTIVE)).isInstanceOfSatisfying(
+                TapstateException.class, failure -> assertThat(failure.code()).isEqualTo(IoError.PIPELINE_INTENT_FENCED));
+
+        var expired = new Fixture(Duration.ZERO);
+        when(expired.intents.loadForActuation(SCOPE.pipelineId())).thenReturn(Optional.of(START));
+        assertThat(expired.executions.waitForPlanningOrigin(START, pending, ACTIVE)).isInstanceOfSatisfying(
+                TapstateException.class, failure -> assertThat(failure.code()).isEqualTo(IoError.NOTE_SCOPE_UNAVAILABLE));
+    }
+
+    private static PipelineConnectorExecutions.Node preImageSource(Map<String, Object> nodeConfig) {
+        return new PipelineConnectorExecutions.Node(SOURCE.id(), SOURCE.purpose(), CONNECTOR,
+                Map.of("database", "orders", "preImage", true), "mcn-requested", nodeConfig, null, CHAIN);
+    }
+
+    @Test
+    void anAlreadyCompatibleRequestedCaptureCanBeReusedWithoutCreatingAnotherCapture() {
+        var f = new Fixture();
+        var source = preImageSource(Map.of("preImage", true));
+        var old = retainPreFixCapture(f, source);
+        var requested = new CapturePreparation(old.scope(), old.mode(), source.canonicalSharedChain(),
+                SourceCaptureIdentity.sharedCapture(source.canonicalSharedChain()), old.sourceIdentityHash(), UUID.randomUUID().toString());
+        when(f.capture.read(old.scope(), requested.captureId())).thenReturn(Optional.of(requested));
+        var token = new RequiredNoteScope(PipelineConnectorExecutions.chainOwner(SCOPE, requested.canonicalChainId()), 1);
+        when(f.notes.originIfPresent(token)).thenReturn(Optional.of(ConnectorNoteOrigin.capturePipeline(
+                CONNECTOR, preImageRef(), source.settings(), source.nodeConfig())));
+        prepareEmptySelection(f);
+
+        f.executions.prepare(START, List.of(source), CLAIM, ACTIVE);
+
+        verify(f.bindings).prepare(START, List.of(shared(source, requested.chainId(), NEW_HASH)));
+        verify(f.consumers, never()).attached(any());
+        verify(f.consumers, never()).detach(any(), anyLong(), any());
+    }
+
+    @Test
+    void aFirstCaptureHasNoRetainedPreImageConflict() {
+        var f = new Fixture();
+        when(f.connectors.resolve(CONNECTOR)).thenReturn(preImageRef());
+        when(f.bindings.load(SCOPE)).thenReturn(Optional.of(
+                state(0, List.of(), new Handoff(START.intentRevision(), Phase.REQUESTED, List.of(), List.of()))));
+        prepareEmptySelection(f);
+        var source = preImageSource(Map.of());
+
+        f.executions.prepare(START, List.of(source), CLAIM, ACTIVE);
+
+        verify(f.bindings).prepare(START, List.of(shared(source, source.canonicalSharedChain(), NEW_HASH)));
+        verifyNoInteractions(f.consumers);
+    }
+
+    private static ConnectorRef preImageRef() {
+        return new ConnectorRef(List.of(), "unused", "2.0.11", null,
+                "{\"configOptions\":{\"node\":{\"properties\":{\"preImage\":{\"type\":\"boolean\"}}}}}", NEW_HASH, false);
+    }
+
+    private static CapturePreparation retainPreFixCapture(Fixture f, PipelineConnectorExecutions.Node source) {
+        var scope = PipelineConnectorExecutions.business(SCOPE);
+        var preparation = new CapturePreparation(scope, CapturePreparation.Mode.SHARED_SRS, CHAIN,
+                SourceCaptureIdentity.sharedCapture(CHAIN), SourceCaptureIdentity.physical(CONNECTOR, source.settings()),
+                UUID.randomUUID().toString());
+        when(f.capture.read(scope, preparation.captureId())).thenReturn(Optional.of(preparation));
+        when(f.connectors.resolve(CONNECTOR)).thenReturn(preImageRef());
+        var token = new RequiredNoteScope(PipelineConnectorExecutions.chainOwner(SCOPE, CHAIN), 1);
+        when(f.notes.originIfPresent(token)).thenReturn(Optional.of(new io.tapstate.spi.store.RequiredNoteOrigin(CONNECTOR, OLD_HASH, """
+                ["pipeline-source-settings-v2",["map",{"database":["string","orders"],"preImage":["boolean",true]}],\
+                ["map",{}],["map",{"database":["string","orders"]}],["map",{}]]
+                """.getBytes(java.nio.charset.StandardCharsets.UTF_8))));
+        when(f.bindings.load(SCOPE)).thenReturn(Optional.of(
+                state(0, List.of(), new Handoff(START.intentRevision(), Phase.REQUESTED, List.of(), List.of()))));
+        return preparation;
+    }
+
+    private static void prepareEmptySelection(Fixture f) {
+        when(f.bindings.prepare(eq(START), any())).thenAnswer(call -> state(0, List.of(),
+                new Handoff(START.intentRevision(), Phase.PREPARED, call.getArgument(1), List.of())));
+    }
+
+    @Test
+    void restartingWithTheSameHashKeepsItsExistingPrivateNoteOwner() {
+        var f = new Fixture();
+        var oldBinding = privateBinding(TARGET, NEW_HASH);
+        var current = List.of(oldBinding);
+        var origin = origin(TARGET, NEW_HASH);
+        when(f.bindings.load(SCOPE)).thenReturn(Optional.of(state(1, current,
+                new Handoff(2, Phase.REQUESTED, List.of(), List.of()))));
+        when(f.bindings.prepare(START, current)).thenReturn(state(1, current,
+                new Handoff(2, Phase.PREPARED, current, List.of())));
+        when(f.notes.prepareOrigin(oldBinding.notes(), origin)).thenReturn(origin);
+
+        f.executions.prepare(START, List.of(TARGET), CLAIM, ACTIVE);
+
+        verify(f.bindings).prepare(START, current);
+        verify(f.connectors).markBound(f.notes, oldBinding.notes(), origin);
+        verify(f.notes, never()).prepareArtifactBinding(any(), any(), any());
+    }
+
+    private static final class Fixture {
+        final PipelineIntentStore intents = mock(PipelineIntentStore.class);
+        final ConnectorBindingStore bindings = mock(ConnectorBindingStore.class);
+        final CaptureStatePreparations capture = mock(CaptureStatePreparations.class);
+        final RequiredNoteStore notes = mock(RequiredNoteStore.class);
+        final LocalConnectorArtifacts connectors = mock(LocalConnectorArtifacts.class);
+        final SrsConsumerStore consumers = mock(SrsConsumerStore.class);
+        final PipelineConnectorExecutions executions;
+
+        Fixture() {
+            this(Duration.ofSeconds(30));
+        }
+
+        Fixture(Duration captureWait) {
+            when(intents.guardedBy(ACTIVE)).thenReturn(intents);
+            when(intents.connectorBindings()).thenReturn(bindings);
+            when(intents.executionBindings(SCOPE)).thenCallRealMethod();
+            when(notes.guardedBy(ACTIVE)).thenReturn(notes);
+            when(notes.open(any())).thenAnswer(call -> new RequiredNoteScope(call.getArgument(0), 1));
+            when(connectors.withArtifactRetention(any())).thenCallRealMethod();
+            when(connectors.resolve(CONNECTOR)).thenReturn(ref(NEW_HASH));
+            when(connectors.artifactVersion(CONNECTOR, NEW_HASH)).thenReturn(Optional.of("2.0"));
+            when(connectors.artifactVersion(CONNECTOR, OLD_HASH)).thenReturn(Optional.of("1.0"));
+            when(capture.guardedBy(ACTIVE)).thenReturn(capture);
+            var srs = mock(SrsStoreViews.class);
+            var stores = mock(SrsStores.class);
+            when(stores.consumers()).thenReturn(consumers);
+            when(srs.srs(PipelineConnectorExecutions.business(SCOPE), ACTIVE)).thenReturn(stores);
+            executions = new PipelineConnectorExecutions(intents, capture, notes, srs, connectors, scope -> false,
+                    captureWait);
+        }
+
+        SrsConsumerMembership member(String chain) {
+            var context = new SrsConsumerContext(key(chain), SCOPE.stateGeneration());
+            var membership = new SrsConsumerMembership(context, 4, false, Set.of("orders"), CLAIM);
+            when(consumers.findMembership(context.key())).thenReturn(Optional.of(membership));
+            when(consumers.find(context.key())).thenReturn(Optional.of(membership));
+            when(consumers.detach(context, membership.revision(), CLAIM)).thenReturn(Optional.of(membership));
+            return membership;
+        }
+    }
+
+    private static ConnectorRunBindings state(long revision, List<Binding> effective, Handoff handoff) {
+        return new ConnectorRunBindings(SCOPE, revision, effective, handoff);
+    }
+
+    private static Binding shared(PipelineConnectorExecutions.Node node, String chain, String hash) {
+        return new Binding(node.id(), node.purpose(), CONNECTOR, OLD_HASH.equals(hash) ? "1.0" : "2.0", hash,
+                new RequiredNoteScope(PipelineConnectorExecutions.chainOwner(SCOPE, chain), 1),
+                SourceCaptureIdentity.sharedCapture(chain), chain,
+                chain.equals(node.legacySharedChain()) ? chain : node.canonicalSharedChain());
+    }
+
+    private static Binding privateBinding(PipelineConnectorExecutions.Node node, String hash) {
+        return new Binding(node.id(), node.purpose(), CONNECTOR, OLD_HASH.equals(hash) ? "1.0" : "2.0", hash,
+                new RequiredNoteScope(node.privateOwner(SCOPE), 1), null, null);
+    }
+
+    private static SrsConsumerKey key(String chain) {
+        return new SrsConsumerKey(chain, SCOPE.pipelineId(), SOURCE.id());
+    }
+
+    private static io.tapstate.spi.store.RequiredNoteOrigin origin(PipelineConnectorExecutions.Node node, String hash) {
+        return ConnectorNoteOrigin.capture(CONNECTOR, hash, node.settings());
+    }
+
+    private static ConnectorRef ref(String hash) {
+        return new ConnectorRef(List.of(), "unused", "2.0.11", null, null, hash, false);
+    }
+
+    private static PipelineIntentSnapshot intent(PipelineIntentScope scope, long revision, PipelineState targetState) {
+        return new PipelineIntentSnapshot(scope, revision, new DesiredState(scope.pipelineId(), targetState, "pinned"));
+    }
+}

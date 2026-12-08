@@ -12,6 +12,12 @@ on:
       release-version:
         required: true
         type: string
+      onprem-only:
+        type: boolean
+        default: false
+      skip-smoke:
+        type: boolean
+        default: false
     secrets:
       RELEASE_SATELLITE_TOKEN:
         required: true
@@ -40,10 +46,14 @@ jobs:
     # architectures share the one jar and differ only in the JRE base image and its apt layer, which is
     # what makes building arm64 under emulation cheap.
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: write
     outputs:
       web_revision: ${{ steps.web-provenance.outputs.revision }}
       web_files_sha256: ${{ steps.web-provenance.outputs.files-sha256 }}
       boot_jar_sha256: ${{ steps.web-provenance.outputs.boot-jar-sha256 }}
+      connector_cache_key: ${{ steps.onprem-connectors.outputs.cache-key }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -124,15 +134,30 @@ jobs:
           name: server-boot-jar
           path: app/target/app-*-boot.jar
           if-no-files-found: error
+      - name: Stage On-Prem connectors with the verified JAR cache
+        id: onprem-connectors
+        if: hashFiles('deploy/docker/connectors.lock.json') != '' && hashFiles('.github/actions/stage-release-connectors/action.yml') != ''
+        timeout-minutes: 120
+        uses: ./.github/actions/stage-release-connectors
+        with:
+          profile: onprem
       # Older release sources retain their own image format.
       - name: stage the exact on-prem connector and license bytes
-        if: hashFiles('deploy/docker/connectors.lock.json') != ''
-        id: onprem-seed
+        timeout-minutes: 120
+        if: hashFiles('deploy/docker/connectors.lock.json') != '' && hashFiles('.github/actions/stage-release-connectors/action.yml') == ''
         env:
           GH_TOKEN: ${{ github.token }}
+          TAPSTATE_OP_DOWNLOAD_TIMEOUT_SECONDS: "600"
+          TAPSTATE_OP_DOWNLOAD_DIAGNOSTICS: "1"
+          TAPSTATE_OP_DOWNLOAD_RETRY: "1"
         shell: bash
         run: |
           set -euo pipefail
+          if [[ -f deploy/cloud/stage-published-connectors.py ]]; then
+            PYTHONDONTWRITEBYTECODE=1 python3 deploy/cloud/stage-published-connectors.py \
+              --boot-jar app/target/app-*-boot.jar --profile onprem \
+              --stage-dir "$RUNNER_TEMP/onprem-stage"
+          else
           mkdir -p "$RUNNER_TEMP/onprem-jars"
           assets="$(jq -r '.connectors[].id + "-connector.jar", .licenseFiles[].name' deploy/docker/connectors.lock.json)"
           patterns=()
@@ -144,6 +169,13 @@ jobs:
           PYTHONDONTWRITEBYTECODE=1 python3 deploy/cloud/stage-connectors.py \
             --profile onprem --lock deploy/docker/connectors.lock.json \
             --jar-dir "$RUNNER_TEMP/onprem-jars" --stage-dir "$RUNNER_TEMP/onprem-stage"
+          fi
+      - name: Set the On-Prem connector build context
+        if: hashFiles('deploy/docker/connectors.lock.json') != ''
+        id: onprem-seed
+        shell: bash
+        run: |
+          test -d "$RUNNER_TEMP/onprem-stage"
           echo "build-context=onprem_connectors=$RUNNER_TEMP/onprem-stage" >> "$GITHUB_OUTPUT"
       - uses: docker/setup-qemu-action@v3
       - uses: docker/setup-buildx-action@v3
@@ -174,7 +206,7 @@ jobs:
           mkdir "$RUNNER_TEMP/onprem-built-layout"
           tar -xf "$RUNNER_TEMP/server-image.tar" -C "$RUNNER_TEMP/onprem-built-layout"
           PYTHONDONTWRITEBYTECODE=1 python3 deploy/cloud/verify-image.py \
-            --oci-layout "$RUNNER_TEMP/onprem-built-layout" --lock deploy/docker/connectors.lock.json \
+            --oci-layout "$RUNNER_TEMP/onprem-built-layout" --lock "$RUNNER_TEMP/onprem-stage/release/connectors.lock.json" \
             --boot-jar app/target/app-*-boot.jar --web-profile onprem
       - uses: actions/upload-artifact@v4
         with:
@@ -183,6 +215,7 @@ jobs:
           if-no-files-found: error
 
   cloud-server-jar:
+    if: ${{ !inputs.onprem-only }}
     # Cloud and on-prem share the same server revision but not the same Web bundle. The Cloud Web
     # profile consumes the Cluster cookie session and compiles its Console return URL into static
     # assets, so reusing the ordinary Boot JAR would silently ship on-prem login behavior.
@@ -300,6 +333,7 @@ jobs:
     environment: cloud-ghcr-release
     permissions:
       contents: read
+      actions: write
     outputs:
       digest: ${{ steps.verify.outputs.digest }}
       managed_bedrock: ${{ steps.verify.outputs.managed_bedrock }}
@@ -332,12 +366,33 @@ jobs:
             --input "$RUNNER_TEMP/cloud-boot-jar/cloud-server-boot-jar.enc" \
             --output "app/target/app-${{ inputs.release-version }}-boot.jar" \
             --context "$ARTIFACT_CONTEXT"
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21.0.13+9.0.LTS"
+      - name: Stage Cloud connectors with the verified JAR cache
+        if: hashFiles('.github/actions/stage-release-connectors/action.yml') != ''
+        timeout-minutes: 120
+        uses: ./.github/actions/stage-release-connectors
+        with:
+          profile: cloud
+          onprem-key: ${{ needs.server-image.outputs.connector_cache_key }}
       - name: stage the exact published connector and license bytes
+        if: hashFiles('.github/actions/stage-release-connectors/action.yml') == ''
+        timeout-minutes: 120
         env:
           GH_TOKEN: ${{ github.token }}
+          TAPSTATE_OP_DOWNLOAD_TIMEOUT_SECONDS: "600"
+          TAPSTATE_OP_DOWNLOAD_DIAGNOSTICS: "1"
+          TAPSTATE_OP_DOWNLOAD_RETRY: "1"
         shell: bash
         run: |
           set -euo pipefail
+          if [[ -f deploy/cloud/stage-published-connectors.py ]]; then
+            PYTHONDONTWRITEBYTECODE=1 python3 deploy/cloud/stage-published-connectors.py \
+              --boot-jar app/target/app-*-boot.jar --profile cloud \
+              --stage-dir "$RUNNER_TEMP/cloud-stage"
+          else
           mkdir -p "$RUNNER_TEMP/cloud-jars"
           assets="$(jq -r '.connectors[].id + "-connector.jar", .licenseFiles[].name' deploy/cloud/connectors.lock.json)"
           patterns=()
@@ -350,6 +405,7 @@ jobs:
             --lock deploy/cloud/connectors.lock.json \
             --jar-dir "$RUNNER_TEMP/cloud-jars" \
             --stage-dir "$RUNNER_TEMP/cloud-stage"
+          fi
       - uses: docker/setup-qemu-action@v3
       - uses: docker/setup-buildx-action@v3
       - name: build the Cloud OCI archive from the verified server Boot JAR
@@ -385,7 +441,7 @@ jobs:
           tar -xf "$RUNNER_TEMP/cloud-image.tar" -C "$RUNNER_TEMP/cloud-layout"
           PYTHONDONTWRITEBYTECODE=1 python3 deploy/cloud/verify-image.py \
             --oci-layout "$RUNNER_TEMP/cloud-layout" \
-            --lock deploy/cloud/connectors.lock.json \
+            --lock "$RUNNER_TEMP/cloud-stage/release/connectors.lock.json" \
             --boot-jar "${boot_jars[0]}" \
             --web-profile cloud --cloud-console-url "$CLOUD_CONSOLE_URL"
           PYTHONDONTWRITEBYTECODE=1 python3 .github/scripts/web-provenance.py create \
@@ -424,10 +480,12 @@ jobs:
             --web-revision '${{ inputs.web-sha }}' --web-profile onprem \
             --boot-jar-sha256 '${{ needs.server-image.outputs.boot_jar_sha256 }}'
       - name: install the local OCI archive importer
+        if: ${{ !inputs.skip-smoke }}
         run: |
           sudo apt-get update
           sudo apt-get install --yes --no-install-recommends skopeo
       - name: run both checked images with their real Boot entrypoints
+        if: ${{ !inputs.skip-smoke }}
         timeout-minutes: 30
         shell: bash
         run: |

@@ -31,7 +31,6 @@ import org.springframework.web.context.request.ServletRequestAttributes;
 
 import java.util.Map;
 import java.util.HashMap;
-import java.util.TreeMap;
 import java.util.Locale;
 
 /**
@@ -60,13 +59,24 @@ class ApiExceptionHandler {
         this.catalog = catalog;
     }
 
+    private static String diagnosticMessage(String message) {
+        var authentication = org.springframework.security.core.context.SecurityContextHolder.getContext().getAuthentication();
+        return authentication != null && authentication.isAuthenticated()
+                && !(authentication instanceof org.springframework.security.authentication.AnonymousAuthenticationToken)
+                ? io.tapstate.core.common.OperationErrorDiagnostics.appendTo(message) : message;
+    }
+
+    private static ApiError diagnosed(ApiError body) {
+        return new ApiError(body.code(), body.params(), diagnosticMessage(body.message()), body.solution(), body.diagnostic());
+    }
+
     @ExceptionHandler(TapstateException.class)
     ResponseEntity<ApiError> handle(TapstateException e) {
         if (StorageQuota.isQuotaCode(e.code()))
             e = new TapstateException(ControlError.STORAGE_QUOTA_EXCEEDED, Map.of(), null);
         markCloudError(e.code());
         // Sorted so the params render identically regardless of throw-site order (a stable machine contract).
-        ApiError body = ApiError.from(e, catalog, requestLocale());
+        ApiError body = diagnosed(ApiError.from(e, catalog, requestLocale()));
         HttpStatus status=statusFor(e.code());
         if(e.code()==io.tapstate.core.validation.ValidationError.VALUE_LIMIT_EXCEEDED
                 &&java.util.Set.of("validation.metadataFrames","validation.processEnvelope","validation.cooperativeHeadroom").contains(e.args().get("limit")))status=HttpStatus.TOO_MANY_REQUESTS;
@@ -76,7 +86,7 @@ class ApiExceptionHandler {
     @ExceptionHandler(io.tapstate.control.core.ValidationConfigurationService.StaleDefinition.class)
     ResponseEntity<ApiError> handleValidationConflict(io.tapstate.control.core.ValidationConfigurationService.StaleDefinition failure){
         return ResponseEntity.status(HttpStatus.CONFLICT).cacheControl(CacheControl.noStore())
-                .body(ApiError.render(failure.code(), failure.args(), Map.of(), catalog, requestLocale()));
+                .body(diagnosed(ApiError.render(failure.code(), failure.args(), Map.of(), catalog, requestLocale())));
     }
 
     @ExceptionHandler(UnavailableCodedException.class)
@@ -91,7 +101,7 @@ class ApiExceptionHandler {
      */
     @ExceptionHandler(StartRefusal.class)
     ResponseEntity<StartRefusalError> handle(StartRefusal e) {
-        StartRefusalError body = new StartRefusalError(ApiError.render(e.code(), e.args(), Map.of(), catalog, requestLocale()), e.report(), e.decisionsApplied().isEmpty() ? null : e.decisionsApplied());
+        StartRefusalError body = new StartRefusalError(diagnosed(ApiError.render(e.code(), e.args(), Map.of(), catalog, requestLocale())), e.report(), e.decisionsApplied().isEmpty() ? null : e.decisionsApplied());
         return ResponseEntity.status(statusFor(e.code())).cacheControl(CacheControl.noStore()).body(body);
     }
 
@@ -112,7 +122,7 @@ class ApiExceptionHandler {
     @ExceptionHandler(BadRequestCodedException.class)
     ResponseEntity<ApiError> handle(BadRequestCodedException e) {
         markCloudError(e.code());
-        ApiError body = ApiError.render(e.code(), e.args(), Map.of(), catalog, requestLocale());
+        ApiError body = diagnosed(ApiError.render(e.code(), e.args(), Map.of(), catalog, requestLocale()));
         return ResponseEntity.status(HttpStatus.BAD_REQUEST).cacheControl(CacheControl.noStore()).body(body);
     }
 
@@ -187,6 +197,7 @@ class ApiExceptionHandler {
             Map.entry(ControlError.STORAGE_TEST_FAILED.code(), HttpStatus.BAD_REQUEST),
             Map.entry(ControlError.STORAGE_TEST_REQUIRED.code(), HttpStatus.CONFLICT),
             Map.entry(ControlError.STORAGE_UNAVAILABLE.code(), HttpStatus.SERVICE_UNAVAILABLE),
+            Map.entry(ControlError.RETRY_SETTINGS_REVISION_CONFLICT.code(), HttpStatus.CONFLICT),
             Map.entry(ControlError.STORAGE_QUOTA_EXCEEDED.code(), HttpStatus.SERVICE_UNAVAILABLE),
             Map.entry("io.store-quota-exceeded", HttpStatus.SERVICE_UNAVAILABLE),
             Map.entry(io.tapstate.core.common.IoErrorDefinitions.STORE_QUOTA_EXCEEDED.code(), HttpStatus.SERVICE_UNAVAILABLE),
@@ -195,6 +206,9 @@ class ApiExceptionHandler {
             Map.entry(io.tapstate.core.common.IoErrorDefinitions.CONFIGURATION_IMPORT_REFUSED.code(), HttpStatus.CONFLICT),
             Map.entry("io.pipeline-state-rebuild-required", HttpStatus.CONFLICT),
             Map.entry(io.tapstate.core.common.IoErrorDefinitions.PIPELINE_STATE_REBUILD_REQUIRED.code(), HttpStatus.CONFLICT),
+            Map.entry(io.tapstate.core.common.IoErrorDefinitions.KEY_MOVE_RECOVERY_UNCERTAIN.code(), HttpStatus.CONFLICT),
+            Map.entry(io.tapstate.core.common.IoErrorDefinitions.PIPELINE_CLEAR_UNPROVEN.code(), HttpStatus.CONFLICT),
+            Map.entry(io.tapstate.core.common.IoErrorDefinitions.CLEARING_PIPELINE_INPUT_CONFLICT.code(), HttpStatus.CONFLICT),
             Map.entry("io.pipeline-table-selection-rebuild-required", HttpStatus.CONFLICT),
             Map.entry(io.tapstate.core.common.IoErrorDefinitions.PIPELINE_TABLE_SELECTION_REBUILD_REQUIRED.code(), HttpStatus.CONFLICT),
             Map.entry("store.initialization-refused", HttpStatus.CONFLICT),
@@ -222,6 +236,7 @@ class ApiExceptionHandler {
             Map.entry(ControlError.AUTH_FAILED.code(), HttpStatus.UNAUTHORIZED),
             Map.entry(ControlError.UNAUTHENTICATED.code(), HttpStatus.UNAUTHORIZED),
             Map.entry(ControlError.CLOUD_AUTH_UNAVAILABLE.code(), HttpStatus.SERVICE_UNAVAILABLE),
+            Map.entry(ControlError.CLOUD_SIGN_IN_LINK_INVALID.code(), HttpStatus.UNAUTHORIZED),
             Map.entry(ControlError.AUTH_MODE_UNAVAILABLE.code(), HttpStatus.FORBIDDEN),
             Map.entry(ControlError.FORBIDDEN.code(), HttpStatus.FORBIDDEN),
             Map.entry(ControlError.BOOTSTRAP_FORBIDDEN.code(), HttpStatus.FORBIDDEN),
@@ -240,6 +255,7 @@ class ApiExceptionHandler {
             Map.entry(ArtifactError.PIPELINE_NOT_STOPPED.code(), HttpStatus.CONFLICT),
             Map.entry(ArtifactError.RECLAIM_INCOMPLETE.code(), HttpStatus.INTERNAL_SERVER_ERROR),
             Map.entry(ConnectorCatalogError.NOT_FOUND.code(), HttpStatus.NOT_FOUND),
+            Map.entry(ConnectorCatalogError.DOWNLOAD_TARGET_CHANGED.code(), HttpStatus.PRECONDITION_FAILED),
             Map.entry("connector.test-timeout", HttpStatus.GATEWAY_TIMEOUT),
             Map.entry(io.tapstate.core.common.ConnectorErrorDefinitions.TEST_TIMEOUT.code(), HttpStatus.GATEWAY_TIMEOUT),
             Map.entry(PipelineError.NOT_FOUND.code(), HttpStatus.NOT_FOUND),

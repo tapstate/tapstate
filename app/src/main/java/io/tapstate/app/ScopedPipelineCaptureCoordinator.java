@@ -1,6 +1,8 @@
 package io.tapstate.app;
 
 import io.tapstate.adapters.pdk.ConnectorProvisioner;
+import io.tapstate.core.common.FailureFact;
+import io.tapstate.core.common.RetryPolicy;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.event.Envelope;
 import io.tapstate.core.event.Op;
@@ -16,6 +18,7 @@ import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.*;
 import java.util.function.*;
+import io.tapstate.adapters.mongostore.MongoHttpDiagnosticsScope.Phase;
 
 /** Native source owners retain the original Pipeline, capture and physical handoff identities. */
 final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinator,AutoCloseable {
@@ -65,23 +68,39 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
     private final java.util.function.LongSupplier reportClock;
     private static final long REPORT_DRAIN_NANOS=Duration.ofSeconds(15).toNanos();
     private Function<String,Optional<SourceBindingSnapshot>> sourceIdentities=id->Optional.empty();
+    private Function<String,Optional<SourceBindingSnapshot>> sharedStartupSourceIdentities = id -> sourceIdentities.apply(id);
     @FunctionalInterface interface Operations {SourceOperationObserver open(SourceBindingSnapshot identity,String domain,Runnable guard,Runnable local);}
     private Operations operations=(identity,domain,guard,local)->SourceOperationObserver.NONE;
     ScopedPipelineCaptureCoordinator withSourceOperations(Function<String,Optional<SourceBindingSnapshot>> identities,
             Operations observers){
         this.sourceIdentities=Objects.requireNonNull(identities);this.operations=Objects.requireNonNull(observers);return this;
     }
+    ScopedPipelineCaptureCoordinator withSharedStartupSourceIdentities(Function<String,Optional<SourceBindingSnapshot>> identities) {
+        sharedStartupSourceIdentities = Objects.requireNonNull(identities);
+        return this;
+    }
+
     private CapturePort observedPort(SourceBindingSnapshot identity,ConfiguredCaptureRun notes,CaptureConfig config,
             String domain,Runnable guard,Runnable local,io.tapstate.adapters.pdk.PdkCapturePort.SnapshotPreparer snapshot,
             io.tapstate.adapters.pdk.PdkCapturePort.StreamPreparer stream,
             java.util.function.Consumer<io.tapstate.core.common.FailureFact> openingFailure){
         CapturePort port=ports.open(notes,config,guard,snapshot,stream);
         if (port instanceof io.tapstate.adapters.pdk.PdkCapturePort pdk) {
-            pdk.withOpeningFailure(openingFailure);
+            pdk.withOpeningFailure(openingFailure).withReadRetries(retryPolicies);
             if (identity != null) pdk.withOperationObserver(operations.open(identity,domain,guard,local));
         }
         return port;
     }
+    private Function<String, RetryPolicy> retryPolicies = operation -> RetrySettingsStore.DEFAULT.disabled();
+    private record DirectRetryKey(PipelineIntentScope scope, String source) {}
+    private record DirectRetry(ExecutionFence execution, CaptureReadRetry retry) {}
+    private final Map<DirectRetryKey, DirectRetry> directRetries = new ConcurrentHashMap<>();
+
+    ScopedPipelineCaptureCoordinator withReadRetries(Function<String, RetryPolicy> policies) {
+        retryPolicies = Objects.requireNonNull(policies);
+        return this;
+    }
+
     private final Map<ExecutionFence,Session> sessions=new LinkedHashMap<>();
     // Retiring a run can check its capture while holding a CACHE transaction, without waiting on maintenance.
     private final Set<ExecutionFence> startingOrActiveCaptures = ConcurrentHashMap.newKeySet();
@@ -117,26 +136,26 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         this.reportClock=Objects.requireNonNull(reportClock);
         maintenance.scheduleWithFixedDelay(this::maintenanceTick,1,1,TimeUnit.SECONDS);
     }
+    private PipelineConnectorExecutions connectorExecutions;
+
+    ScopedPipelineCaptureCoordinator withConnectorExecutions(PipelineConnectorExecutions bindings) {
+        connectorExecutions = bindings;
+        return this;
+    }
+
     @Override public void runOnlyWhileDriving(Predicate<String> driving) { this.driving.set(Objects.requireNonNull(driving)); }
 
     @Override
     public synchronized SourceModelSnapshot retainedPlanningModels(
-            PipelineConvergencePass pass, ArtifactStore artifacts, SourceModelSnapshot discovered) {
+            PipelineConvergencePass pass, ArtifactStore artifacts, SourceModelSnapshot discovered, RetainedStartCheck check) {
         active();
         var scope = pass.scope();
         pass.requirePipeline(scope.pipelineId());
         if (!business(scope).equals(stores.scope())) throw refused();
-        if (stores.recoveryPinned().test(scope)) return discovered;
-        var preparations =
-                stores.pipelines()
-                        .sinkPreparations(
-                                scope,
-                                pass.claim(),
-                                () -> {
-                                    active();
-                                    pass.requirePipeline(scope.pipelineId());
-                                });
-        if (preparations.hasPreparedModels()) return discovered;
+        if (check.hasPreparedModels(() -> {
+            active();
+            pass.requirePipeline(scope.pipelineId());
+        })) return discovered;
         var pipeline =
                 PipelineInlining.inline(
                         StoredArtifacts.requirePipeline(artifacts, scope.pipelineId()), artifacts);
@@ -163,32 +182,48 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         var source = StoredArtifacts.requireSource(artifacts, reference.id());
         if (!source.connector().equals("mongodb")) return result;
         var selected =
-                SourceCaptureResolution.forPipeline(pipeline, reference, source, discovered.model(source));
+                SourceCaptureResolution.forPipeline(pipeline, reference, source, discovered.model(source))
+                        .map(resolution -> resolution.forNativeScope(pipeline));
         if (selected.isEmpty()) return result;
         var scope = pass.scope();
         var canonical = selected.orElseThrow().chainId().value();
-        var prepared =
-                stores.configuration()
-                        .read(stores.scope(), SourceCaptureIdentity.sharedCapture(canonical));
+        var held = connectorExecutions == null ? null : connectorExecutions.effective(scope,
+                () -> pass.requirePipeline(scope.pipelineId())).binding(reference.binding(), PipelineNode.Purpose.CAPTURE);
+        Runnable guard = () -> { active(); pass.requirePipeline(scope.pipelineId()); };
+        java.util.function.Supplier<SrsConsumerStore> consumers =
+                () -> stores.sources().srs(stores.scope(), guard).consumers();
+        var configured = stores.configuration();
+        var resolution = selected.orElseThrow();
+        var legacy = held == null
+                ? LegacySharedCapture.find(scope, resolution, id -> configured.read(stores.scope(), id), consumers)
+                : Optional.<LegacySharedCapture.Retained>empty();
+        var prepared = legacy.map(LegacySharedCapture.Retained::preparation).or(() -> configured.read(stores.scope(),
+                held == null ? SourceCaptureIdentity.sharedCapture(canonical) : held.captureId()));
         if (prepared.isEmpty()) return result;
         var original = prepared.orElseThrow();
-        requirePlanningPreparation(original, canonical, io.tapstate.core.model.PipelineSourceConfig.effective(reference, source));
-        var origin =
-                stores.configuration()
-                        .inspectSharedOrigin(
-                                stores.scope(),
-                                reference.binding(),
-                                io.tapstate.core.model.canonical.CanonicalHash.of(source),
-                                pipeline.id(), io.tapstate.core.model.canonical.CanonicalHash.of(StoredArtifacts.requirePipeline(artifacts, pipeline.id())))
-                        .orElseThrow(
-                                () ->
-                                        new TapstateException(
-                                                IoError.NOTE_SCOPE_UNAVAILABLE, Map.of(), null));
-        var artifact = connectors.resolve(source.connector(), origin.artifactHash());
+        boolean grandfathered = LegacySharedCapture.legacyCoordinate(resolution, original);
+        if (grandfathered && legacy.isEmpty() && LegacySharedCapture.find(scope, resolution, original, consumers).isEmpty())
+            throw refused();
+        requirePlanningPreparation(original, grandfathered ? original.canonicalChainId() : canonical,
+                io.tapstate.core.model.PipelineSourceConfig.effective(reference, source));
+        var notes = stores.notes().guardedBy(guard);
+        var token = notes.open(PipelineConnectorExecutions.chainOwner(scope, original.canonicalChainId()));
+        var origin = held == null && !grandfathered ? stores.configuration().inspectSharedOrigin(stores.scope(), reference.binding(),
+                io.tapstate.core.model.canonical.CanonicalHash.of(source), pipeline.id(),
+                io.tapstate.core.model.canonical.CanonicalHash.of(StoredArtifacts.requirePipeline(artifacts, pipeline.id())))
+                .orElseThrow(() -> {
+                    // An empty inspection can also mean no retained preparation. Recheck the exact reservation.
+                    if (original.canonicalChainId().equals(canonical)
+                            && PipelineConnectorExecutions.initialOriginCanBePending(token, original)
+                            && configured.guardedBy(guard).read(stores.scope(), original.captureId()).filter(original::equals).isPresent()
+                            && notes.open(token.owner()).equals(token)) return new PipelineConnectorExecutions.OriginPending(original, token);
+                    return PipelineConnectorExecutions.noteScopeUnavailable();
+                }) : notes.origin(token);
+        if (held != null && !held.sha256().equals(origin.artifactHash())) throw refused();
+        var artifact = connectors.resolveRetained(notes, token, origin);
         if (!origin.artifactHash().equals(artifact.contentHash())
-                || !origin.equals(
-                        io.tapstate.adapters.pdk.ConnectorNoteOrigin.capture(
-                                source.connector(), origin.artifactHash(), io.tapstate.core.model.PipelineSourceConfig.settings(reference, source))))
+                || !io.tapstate.adapters.pdk.ConnectorNoteOrigin.matches(origin, source.connector(), origin.artifactHash(),
+                        io.tapstate.core.model.PipelineSourceConfig.settings(reference, source), reference.nodeConfig()))
             throw refused();
         if (io.tapstate.adapters.pdk.PdkSourceModelComparison.forVerifiedArtifact(
                         source.connector(), artifact)
@@ -223,8 +258,8 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
             CapturePreparation original, String canonical, SourceResource source) {
         if (!original.scope().equals(stores.scope())
                 || original.mode() != CapturePreparation.Mode.SHARED_SRS
-                || !original.captureId().equals(SourceCaptureIdentity.sharedCapture(canonical))
-                || !original.canonicalChainId().equals(canonical)
+                || !original.captureId().equals(SourceCaptureIdentity.sharedCapture(original.canonicalChainId()))
+                || !original.canonicalChainId().startsWith("mcv-") && !original.canonicalChainId().equals(canonical)
                 || !original.sourceIdentityHash()
                         .equals(
                                 SourceCaptureIdentity.physical(
@@ -255,7 +290,30 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
 
     @Override public PipelineCaptureCoordinator forRun(PipelineIntentScope commandScope,WorkloadClaimFence command,ExecutionFence original) {
         requireRun(commandScope,command,original);
-        return new Run(commandScope,command,original);
+        return new Run(commandScope,command,original,null);
+    }
+
+    /** A verified match-field change uses the same execution, owners and buffers as a normal start. */
+    PipelineCaptureCoordinator forRetainedRun(ExecutionFence original, SinkPreparationStore.MatchFieldChange change,
+            StoppedWriterCoverage stopped, Runnable requireCurrent, KeyMoveRecovery.VerifiedLogs verifyTargets, Duration timeout) {
+        var command = claim(original);
+        requireRun(original.scope(), command, original);
+        return new Run(original.scope(), command, original, new RetainedStart(change, stopped, requireCurrent, verifyTargets, timeout));
+    }
+
+    private record RetainedStart(SinkPreparationStore.MatchFieldChange change, StoppedWriterCoverage stopped,
+            Runnable requireCurrent, KeyMoveRecovery.VerifiedLogs verifyTargets, Duration timeout) {
+        RetainedStart {
+            Objects.requireNonNull(change);
+            var bindings = new HashSet<>(stopped.direct().keySet());
+            bindings.addAll(stopped.shared().keySet());
+            if (bindings.isEmpty() || bindings.size() != stopped.direct().size() + stopped.shared().size()
+                    || !bindings.equals(change.original().sourceHashes().keySet())
+                    || stopped.direct().size() != change.original().directChannels().size()) throw refused();
+            Objects.requireNonNull(requireCurrent);
+            Objects.requireNonNull(verifyTargets);
+            if (timeout.isNegative() || timeout.isZero()) throw refused();
+        }
     }
     boolean hasCaptureForRetirement(PipelineIntentScope commandScope, WorkloadClaimFence command, ExecutionFence original) {
         requireRun(commandScope,command,original);
@@ -279,6 +337,15 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
             for (var session : captured) requireNotLater(session.original, ceiling);
         }
         for (var session : captured) stop(session);
+    }
+    boolean hasPipelineWork(String pipeline) {
+        return hasOtherPipelineWork(pipeline, null);
+    }
+
+    boolean hasOtherPipelineWork(String pipeline, ExecutionFence opening) {
+        active();
+        return startingOrActiveCaptures.stream().anyMatch(original ->
+                original.pipelineId().equals(pipeline) && !original.equals(opening));
     }
     synchronized boolean hasScope(PipelineIntentScope scope) {
         active(); return sessions.keySet().stream().anyMatch(original -> original.scope().equals(scope));
@@ -356,26 +423,38 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         private final WorkloadClaimFence command;
         private final ExecutionFence original;
         private final AtomicReference<io.tapstate.core.common.FailureFact> openingFailure = new AtomicReference<>();
-        Run(PipelineIntentScope commandScope,WorkloadClaimFence command,ExecutionFence original) {
+        private final RetainedStart retained;
+        Run(PipelineIntentScope commandScope,WorkloadClaimFence command,ExecutionFence original,RetainedStart retained) {
             this.commandScope=commandScope; this.command=command; this.original=original;
+            this.retained=retained;
         }
         @Override public void startCapture(String pipeline) { throw refused(); }
-        @Override public void startCapture(String pipeline,ArtifactStore captured,SourceModelSnapshot models) {
+        @Override public void startCapture(String pipeline, ArtifactStore captured, SourceModelSnapshot models) {
+            prepareCaptureStart(pipeline, captured, models).run();
+        }
+        @Override public Runnable prepareCaptureStart(String pipeline, ArtifactStore captured, SourceModelSnapshot models) {
             requireId(pipeline);
             if (!original.scope().equals(commandScope) || !claim(original).equals(command)) throw refused();
-            start(this,captured,models);
+            var inputs = captureInputs(original, captured, models);
+            if (retained != null && !retained.change().candidate().equals(inputs.preparation())) throw refused();
+            return () -> start(this, inputs);
         }
         @Override public io.tapstate.core.common.FailureFact openingFailureFact(String pipeline, Throwable failure) {
             requireId(pipeline);
             var fact = openingFailure.getAndSet(null);
             return fact != null && fact.cause() == failure ? fact : new io.tapstate.core.common.FailureFact(failure);
         }
-        @Override public void stopCapture(String pipeline,boolean purge) {
+        @Override public void stopCapture(String pipeline, boolean purge) {
+            stopCaptureIfPresent(pipeline, purge);
+        }
+        @Override public boolean stopCaptureIfPresent(String pipeline, boolean purge) {
             requireId(pipeline);
             if (purge) throw refused();
             Session session;
             synchronized (ScopedPipelineCaptureCoordinator.this) { session = sessions.get(original); }
-            if (session != null) stop(session);
+            if (session == null) return false;
+            stop(session);
+            return true;
         }
         @Override public PipelineCaptureBindings captureBindings() { return session().bindings; }
         @Override public ValidationCaptureRoute validationRoute(String alias,String table) {
@@ -398,16 +477,35 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
                 return held.sources.values().stream().filter(source -> source.run!=null).map(source -> source.run.health().failureFact()).flatMap(Optional::stream).findFirst();
             }
         }
-        @Override public boolean loadDelivered(String pipeline) { requireId(pipeline); var held=current(); if(held==null || !held.snapshot || held.sources.isEmpty())return true;
-            requireSession(held);if(held.bounded)return stores.boundedLoads().complete(original);
-            return held.sources.values().stream().allMatch(source ->
-                    streamingCursor(held,source).snapshotCompletedTables().containsAll(source.selected.tables())); }
+        @Override public boolean loadDelivered(String pipeline) {
+            requireId(pipeline); var held=current();
+            if(held==null || !held.snapshot || held.sources.isEmpty())return true;
+            return PipelineDiagnostics.measure(pipeline, Phase.PIPELINE_TARGET_CONFIRM, () -> {
+                requireSession(held);
+                boolean delivered = held.bounded ? stores.boundedLoads().complete(original)
+                        : held.sources.values().stream().allMatch(source ->
+                                streamingCursor(held,source).snapshotCompletedTables().containsAll(source.selected.tables()));
+                if (delivered) PipelineDiagnostics.event("initial_snapshot_delivery_observed");
+                return delivered;
+            });
+        }
         @Override public SnapshotReading snapshotProgress(String pipeline) { requireId(pipeline); var held=current(); return held==null?SnapshotReading.NONE:snapshotReading(held); }
+        @Override public io.tapstate.runtime.scheduler.CaptureMeasurements measurements(String pipeline,
+                ExecutionPlan plan, Instant at) {
+            requireId(pipeline);
+            var held = current();
+            return held == null ? io.tapstate.runtime.scheduler.CaptureMeasurements.NONE : captureMeasurements(held, plan, at, true, true);
+        }
         @Override public SnapshotReading runSnapshotProgress(String pipeline) { requireId(pipeline); var held=current(); return held==null?SnapshotReading.NONE:runSnapshotReading(held); }
         @Override public InitialLoad initialLoad(String pipeline, ExecutionPlan plan, Instant at) {
             requireId(pipeline); var held=current(); return held==null?null:initialLoadReading(held,plan,at);
         }
-        private Session current() { synchronized(ScopedPipelineCaptureCoordinator.this) { return sessions.get(original); } }
+        private Session current() {
+            synchronized (ScopedPipelineCaptureCoordinator.this) {
+                var held = sessions.get(original);
+                return held == null || held.starting ? null : held;
+            }
+        }
         private Session session() {
             synchronized (ScopedPipelineCaptureCoordinator.this) {
                 var session = sessions.get(original);
@@ -444,15 +542,18 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         requireSession(held);execution.authorization().requireCapture(stores.scope(),expected);
         return new ValidationCaptureRoute(held.original,alias,table,state.preparation(),expected,channel,epoch,membership);
     }
-    private void start(Run run, ArtifactStore artifacts, SourceModelSnapshot models) {
+    private void start(Run run, CaptureInputs inputs) {
         Session failed = null;
         Throwable failure = null;
+        Runnable pending = null;
+        CompletableFuture<Void> finished = null;
         synchronized (this) {
             if (hostClosing) throw refused();
             boolean alreadyPresent = sessions.containsKey(run.original);
             startingOrActiveCaptures.add(run.original);
             try {
-                startOwned(run, artifacts, models);
+                pending = startOwned(run, inputs);
+                if (pending != null) finished = sessions.get(run.original).handoffFinished;
             } catch (RuntimeException | Error refused) {
                 failure = refused;
                 if (!alreadyPresent) {
@@ -462,58 +563,126 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
             } finally {
                 var original = sessions.get(run.original);
                 if (original == null) startingOrActiveCaptures.remove(run.original);
-                else if (!alreadyPresent) original.starting = false;
+                else if (!alreadyPresent && pending == null) original.starting = false;
+            }
+        }
+        // A quiet MySQL reader can take the entire proof timeout. Do not block unrelated pipelines,
+        // claim renewal or shutdown on the coordinator monitor while waiting for its first delivery.
+        if (pending != null) {
+            try {
+                pending.run();
+            } catch (RuntimeException | Error refused) {
+                failure = refused;
+            } finally {
+                synchronized (this) {
+                    var original = sessions.get(run.original);
+                    original.starting = false;
+                    if (failure != null) {
+                        failed = original;
+                        failed.ended.set(true);
+                    }
+                }
             }
         }
         if (failed != null) {
             Session original = failed;
             failure = cleanup(failure, () -> stop(original));
         }
+        if (finished != null) finished.complete(null);
         rethrow(failure);
     }
     private void forgetSession(Session session) {
         if (sessions.remove(session.original, session)) startingOrActiveCaptures.remove(session.original);
     }
-    private void startOwned(Run run, ArtifactStore artifacts, SourceModelSnapshot models) {
+    private record CaptureInputs(ArtifactStore artifacts, SourceModelSnapshot models, PipelineResource authored,
+            PipelineResource pipeline, Map<String, SourceResource> sources, PipelinePreparationInputs preparation) {}
+
+    private CaptureInputs captureInputs(ExecutionFence original, ArtifactStore artifacts, SourceModelSnapshot models) {
+        active();
+        Objects.requireNonNull(artifacts);
+        Objects.requireNonNull(models).requirePipeline(original.pipelineId());
+        var authored = StoredArtifacts.requirePipeline(artifacts, original.pipelineId());
+        var pipeline = PipelineInlining.inline(authored, artifacts);
+        var sources = new LinkedHashMap<String, SourceResource>();
+        for (String id : pipeline.sourceIds()) sources.put(id, StoredArtifacts.requireSource(artifacts, id));
+        var prepared = models.preparationInputs(original.scope(), authored, pipeline, sources);
+        return new CaptureInputs(artifacts, models, authored, pipeline, Collections.unmodifiableMap(sources), prepared);
+    }
+
+    private Runnable startOwned(Run run, CaptureInputs inputs) {
         active();
         requirePipeline(run.original);
-        Objects.requireNonNull(artifacts);
-        Objects.requireNonNull(models).requirePipeline(run.original.pipelineId());
-        var authored = StoredArtifacts.requirePipeline(artifacts, run.original.pipelineId());
-        var pipeline = PipelineInlining.inline(authored, artifacts);
-        var sourceDefinitions = new LinkedHashMap<String, SourceResource>();
-        for (String id : pipeline.sourceIds())
-            sourceDefinitions.put(id, StoredArtifacts.requireSource(artifacts, id));
-        var inputs =
-                models.preparationInputs(
-                        run.original.scope(), authored, pipeline, sourceDefinitions);
         var existing = sessions.get(run.original);
         if (existing != null) {
-            if (existing.starting || existing.stopping || existing.ended.get() || !existing.inputs.equals(inputs)) throw refused();
-            return;
+            if (existing.starting || existing.stopping || existing.ended.get() || !existing.inputs.equals(inputs.preparation())) throw refused();
+            if (run.retained != null) throw refused();
+            return null;
         }
         run.openingFailure.set(null);
+        var pipeline = inputs.pipeline();
         var mode =
                 pipeline.settings() == null || pipeline.settings().readMode() == null
                         ? ReadMode.SNAPSHOT_AND_CDC
                         : pipeline.settings().readMode();
-        var session = new Session(run.original, inputs, execution.clock().instant(), mode, run.openingFailure);
+        var session = new Session(run.original, inputs.preparation(), execution.clock().instant(), mode, run.openingFailure);
+        session.replaysKeyedCopies = replayableKeyedCopy(pipeline);
+        if (connectorExecutions != null)
+            session.selection = connectorExecutions.selection(run.original.scope(), () -> requirePipeline(run.original));
         sessions.put(run.original, session);
         var node = execution.node().get().orElseThrow(ScopedPipelineCaptureCoordinator::refused);
         if (!node.owner().equals(claim(run.original).owner())) throw refused();
-        prepareSources(session, pipeline, sourceDefinitions, models, node);
-        startSources(session, pipeline, node, artifacts, authored);
+        if (run.retained == null) {
+            prepareSources(session, inputs, node, null);
+            startSources(session, pipeline, node, inputs.artifacts(), inputs.authored());
+            return null;
+        }
+        if (session.bounded) throw refused();
+        var retained = run.retained;
+        var direct = retained.stopped().direct();
+        if (!direct.isEmpty()) {
+            prepareSources(session, inputs, node, direct.keySet());
+            session.readers = new RetainedDirectCaptures(direct);
+        }
+        session.handoffFinished = new CompletableFuture<>();
+        return () -> {
+            if (session.readers != null) {
+                prepareRetainedReaders(session, retained);
+                synchronized (this) {
+                    requireOpening(session);
+                    startSources(session, pipeline, node, inputs.artifacts(), inputs.authored());
+                }
+            }
+            var checked = retained.verifyTargets().verify();
+            retained.requireCurrent().run();
+            Runnable publish = () -> {
+                publishRetainedReaders(session, retained, checked);
+                // Attaching a shared source changes its durable membership. Only open it after the
+                // transaction, while any private callbacks are still held at their proven positions.
+                if (!retained.stopped().shared().isEmpty()) {
+                    synchronized (this) {
+                        requireOpening(session);
+                        prepareSources(session, inputs, node, retained.stopped().shared().keySet());
+                        startSources(session, pipeline, node, inputs.artifacts(), inputs.authored());
+                    }
+                }
+            };
+            if (session.readers == null) publish.run();
+            else session.readers.release(publish);
+        };
     }
 
-    private void prepareSources(
-            Session session,
-            PipelineResource pipeline,
-            Map<String, SourceResource> sourceDefinitions,
-            SourceModelSnapshot models,
-            WorkloadClaimFence node) {
+    private void requireOpening(Session session) {
+        if (hostClosing || sessions.get(session.original) != session) throw refused();
+        requireSession(session);
+    }
+
+    private void prepareSources(Session session, CaptureInputs inputs, WorkloadClaimFence node,
+            Set<String> bindings) {
+        var pipeline = inputs.pipeline();
         for (String binding : pipeline.sourceBindings()) {
+            if (bindings != null && !bindings.contains(binding)) continue;
             var reference = pipeline.sourceReference(binding);
-            prepareSource(session, pipeline, reference, sourceDefinitions.get(reference.id()), models, node);
+            prepareSource(session, pipeline, reference, inputs.sources().get(reference.id()), inputs.models(), node);
         }
     }
 
@@ -525,17 +694,57 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
             SourceModelSnapshot models,
             WorkloadClaimFence node) {
         var frozenModel = models.modelForBinding(reference.binding(), definition);
-        var selected = SourceCaptureResolution.forPipeline(pipeline, reference, definition, frozenModel);
+        var selected = SourceCaptureResolution.forPipeline(pipeline, reference, definition, frozenModel)
+                .map(resolution -> resolution.forNativeScope(pipeline));
         if (selected.isEmpty()) return;
         boolean shared = !session.bounded && reference instanceof SourceRef.Spec spec && Boolean.TRUE.equals(spec.srs());
-        var request =
-                new CapturePreparationRequest(
-                        session.original.scope(),
-                        claim(session.original),
-                        node,
-                        reference.binding(),
-                        session.inputs);
-        var issued = stores.configuration().issueFirstCreate(request);
+        var binding = session.selection.binding(reference.binding(), PipelineNode.Purpose.CAPTURE);
+        if (binding == null && shared && connectorExecutions != null && stores.recoveryPinned().test(session.original.scope())) {
+            var selectedSource = selected.orElseThrow();
+            binding = connectorExecutions.recoveryBinding(session.original.scope(),
+                    new PipelineConnectorExecutions.Node(reference.binding(), PipelineNode.Purpose.CAPTURE,
+                            definition.connector(), io.tapstate.core.model.PipelineSourceConfig.settings(reference, definition),
+                            selectedSource.chainId().value(), reference.nodeConfig(), selectedSource.config().directCoordinate()),
+                    session.inputs.sourceHashes().get(reference.binding()), session.inputs.pipelineHash(), () -> requireSession(session));
+        }
+        var previous = session.selection.previous(reference.binding(), PipelineNode.Purpose.CAPTURE);
+        if (shared && previous != null && binding == null) throw refused();
+        var opportunity = binding == null || binding.captureId() == null ? null
+                : stores.configuration().read(stores.scope(), binding.captureId()).orElse(null);
+        boolean switching = previous != null && shared && !binding.chainId().equals(previous.chainId());
+        var resolutionBeforePreparation = selected.orElseThrow();
+        java.util.function.Supplier<SrsConsumerStore> consumers =
+                () -> stores.sources().srs(stores.scope(), () -> requireSession(session)).consumers();
+        LegacySharedCapture.Retained legacy = null;
+        if (shared && !switching) {
+            if (binding == null) {
+                legacy = LegacySharedCapture.find(session.original.scope(), resolutionBeforePreparation,
+                        id -> stores.configuration().read(stores.scope(), id), consumers).orElse(null);
+                if (legacy != null) opportunity = legacy.preparation();
+            } else if (SourceCaptureIdentity.sharedCapture(resolutionBeforePreparation.config().directCoordinate())
+                            .equals(binding.captureId())
+                    || legacyArtifactBinding(session, resolutionBeforePreparation, binding)) {
+                if (opportunity == null) throw refused();
+                legacy = LegacySharedCapture.attached(session.original.scope(), resolutionBeforePreparation,
+                        opportunity, consumers).orElseThrow(ScopedPipelineCaptureCoordinator::refused);
+            }
+        }
+        var artifact = binding == null || !shared || !binding.notes().owner().ownerId().startsWith("mcv-")
+                || opportunity != null && !switching ? null
+                : new CapturePreparationRequest.SharedArtifact(binding.sha256(),
+                        switching ? session.selection.intentRevision() : null);
+        var request = new CapturePreparationRequest(session.original.scope(), claim(session.original),
+                node, reference.binding(), session.inputs, artifact);
+        CaptureCreationResult issued;
+        if (opportunity != null && !switching) issued = new CaptureCreationResult.AlreadyIssued(opportunity);
+        else if (shared && binding == null && stores.sources().supportsAdmittedCaptureStartup())
+            issued = stores.configuration().issueForStartup(request, selected.orElseThrow().chainId().value());
+        else issued = stores.configuration().issueFirstCreate(request);
+        var fixed = issued instanceof CaptureCreationResult.Issued first
+                ? first.creation().preparation() : ((CaptureCreationResult.AlreadyIssued) issued).preparation();
+        if (shared && binding == null && legacy == null
+                && !resolutionBeforePreparation.chainId().value().equals(fixed.canonicalChainId()))
+            throw refused();
         var prepared =
                 issued instanceof CaptureCreationResult.Issued first
                         ? stores.preparations().createFirst(first.creation())
@@ -551,19 +760,46 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
                 shared
                         ? selected.orElseThrow()
                                 .onPhysicalChain(
-                                        prepared.preparation().canonicalChainId(),
+                                        selected.orElseThrow().chainId().value(),
                                         prepared.preparation().chainId())
                         : selected.orElseThrow();
         var source = new Source(reference.binding(), resolution, shared, frozenModel, reference.id());
+        source.canonicalChain = selected.orElseThrow().chainId().value();
+        source.artifact = binding;
+        source.previousArtifact = previous;
+        source.legacyMember = legacy == null ? null : legacy.member();
+        if (shared && binding != null && (!binding.captureId().equals(prepared.preparation().captureId())
+                || !binding.chainId().equals(prepared.preparation().chainId())))
+            throw refused();
         session.sources.put(source.id, source);
-        source.identity=sourceIdentities.apply(definition.id()).filter(identity->identity.contentHash().equals(session.inputs.sourceHashes().get(source.id))).orElse(null);
+        boolean retained = issued instanceof CaptureCreationResult.AlreadyIssued;
+        var identities = shared ? sharedStartupSourceIdentities : sourceIdentities;
+        source.identity = identities.apply(definition.id())
+                .filter(identity -> identity.contentHash().equals(session.inputs.sourceHashes().get(source.id))).orElse(null);
         source.prepared = prepared.preparation();
-        source.owner = owner(session, source, prepared);
-        if (shared) attachSharedSource(session, source, issued instanceof CaptureCreationResult.Issued first
-                && first.creation().newSharedHistory());
+        source.owner = owner(session, source, prepared,true);
+        if (shared) {
+            if (source.owner != null && binding != null && source.owner.artifact == null) {
+                source.owner.artifact = binding;
+                source.owner.previousArtifact = previous;
+            }
+            attachSharedSource(session, source, issued instanceof CaptureCreationResult.Issued first
+                    && first.creation().newSharedHistory(), retained);
+        }
     }
 
-    private void attachSharedSource(Session session, Source source, boolean newHistory) {
+    private boolean legacyArtifactBinding(Session session, SourceCaptureResolution source,
+            ConnectorRunBindings.Binding binding) {
+        // A binding of the current base chain can precede reservation of its versioned note scope.
+        if (!binding.notes().owner().ownerId().startsWith("mcv-")
+                || source.chainId().value().equals(binding.baseSharedChain())) return false;
+        var notes = stores.notes().guardedBy(() -> requireSession(session));
+        var config = source.config();
+        return notes.originIfPresent(binding.notes()).filter(origin -> io.tapstate.adapters.pdk.ConnectorNoteOrigin.matchesLegacy(
+                origin, config.connectorId(), binding.sha256(), config.settings(), config.nodeConfig())).isPresent();
+    }
+
+    private void attachSharedSource(Session session, Source source, boolean newHistory, boolean retained) {
         if (!newHistory) {
             var history = stores.configuration().inspectSharedHistory(
                     source.prepared, source.id, session.inputs.sourceHashes().get(source.id),
@@ -578,37 +814,54 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
                 new SrsConsumerKey(
                         source.prepared.chainId(), session.original.pipelineId(), source.id);
         var context = new SrsConsumerContext(key, session.original.scope().stateGeneration());
-        if (newHistory) {
-            var first = source.srs.consumers().attach(context, 0, Set.copyOf(source.selected.tables()), claim(session.original));
+        if (source.previousArtifact != null && !source.previousArtifact.chainId().equals(context.key().miningChainId())) {
+            var oldKey = new SrsConsumerKey(source.previousArtifact.chainId(), session.original.pipelineId(), source.id);
+            var oldContext = new SrsConsumerContext(oldKey, session.original.scope().stateGeneration());
+            source.handoff = source.srs.consumers().progress(oldContext)
+                    .orElseThrow(ScopedPipelineCaptureCoordinator::refused);
+            if (source.owner == null) throw refused();
+            var replacement = source.srs.consumers().prepareConnectorHandoff(source.handoff, context,
+                    source.owner.fence, claim(session.original), session.began)
+                    .orElseThrow(ScopedPipelineCaptureCoordinator::refused);
+            source.consumer = SrsConsumerRun.of(session.original.scope(), replacement);
+            source.owner.handoff = new PendingCaptureHandoff(source.handoff, context, claim(session.original));
+            return;
+        }
+        var tables = Set.copyOf(source.selected.tables());
+        var fence = claim(session.original);
+        var consumers = source.srs.consumers();
+        Optional<SrsConsumerMembership> attached;
+        if (source.legacyMember != null) {
+            var member = source.legacyMember;
+            if (!member.context().equals(context) || !member.tables().equals(tables)) throw refused();
+            var resumed = member.commandFence().equals(fence) ? consumers.find(key).filter(member::equals)
+                    : consumers.attach(context, member.revision(), tables, fence);
+            source.consumer = SrsConsumerRun.of(session.original.scope(),
+                    resumed.orElseThrow(ScopedPipelineCaptureCoordinator::refused));
+            return;
+        }
+        source.admittedStartup = (retained || newHistory) && source.owner != null && !source.positionEditsRestricted
+                && stores.sources().supportsAdmittedCaptureStartup();
+        if (newHistory && !source.admittedStartup) {
+            var first = consumers.attach(context, 0, tables, fence);
             if (first.isPresent()) {
                 source.consumer = SrsConsumerRun.of(session.original.scope(), first.orElseThrow());
                 return;
             }
         }
-        var held = source.srs.consumers().find(key);
-        var relation =
-                held.filter(
-                                member ->
-                                        !member.detached()
-                                                && member.context().equals(context)
-                                                && member.tables()
-                                                        .equals(
-                                                                Set.copyOf(
-                                                                        source.selected.tables()))
-                                                && member.commandFence()
-                                                        .equals(claim(session.original)))
-                        .orElseGet(
-                                () ->
-                                        source.srs
-                                                .consumers()
-                                                .attach(
-                                                        context,
-                                                        held.map(SrsConsumerMembership::revision)
-                                                                .orElse(0L),
-                                                        Set.copyOf(source.selected.tables()),
-                                                        claim(session.original))
-                                                .orElseThrow(
-                                                        ScopedPipelineCaptureCoordinator::refused));
+        if (source.admittedStartup && source.owner.physical == null && session.inputs.sourceHashes().size() == 1) {
+            var prepared = consumers.attachAndPrepareForStartup(context, tables, fence);
+            source.startupPreparation = prepared.flatMap(SrsConsumerStore.StartupAttachment::preparation).orElse(null);
+            attached = prepared.map(SrsConsumerStore.StartupAttachment::member);
+        } else if (source.admittedStartup) {
+            attached = consumers.attachForStartup(context, tables, fence);
+        } else {
+            var held = consumers.find(key);
+            attached = held.filter(member -> !member.detached() && member.context().equals(context)
+                    && member.tables().equals(tables) && member.commandFence().equals(fence))
+                    .or(() -> consumers.attach(context, held.map(SrsConsumerMembership::revision).orElse(0L), tables, fence));
+        }
+        var relation = attached.orElseThrow(ScopedPipelineCaptureCoordinator::refused);
         source.consumer = SrsConsumerRun.of(session.original.scope(), relation);
     }
 
@@ -617,7 +870,8 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
 
     private SnapshotBindings snapshotBindings(Session session, SnapshotStateStore state) {
         var snapshots = new LinkedHashMap<String, PipelineCaptureBindings.SnapshotOnlySource>();
-        long prior = state == null ? 0 : state.order();
+        boolean retained = !session.sources.isEmpty() && session.sources.values().stream().allMatch(source -> source.admittedStartup);
+        long prior = state == null ? 0 : retained ? state.startupOrder() : state.order();
         long epoch = 0;
         if (session.bounded && !session.sources.isEmpty()) {
             var captures = new LinkedHashMap<String, CaptureCacheState>();
@@ -643,12 +897,74 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         return new SnapshotBindings(epoch, snapshots);
     }
 
+    private void prepareRetainedReaders(Session session, RetainedStart change) {
+        var stopped = change.stopped().direct();
+        if (session.bounded || !session.sources.keySet().equals(stopped.keySet())) throw refused();
+        change.requireCurrent().run();
+        for (var source : session.sources.values()) {
+            var previous = stopped.get(source.id);
+            if (source.shared || !previous.context().scope().equals(session.original.scope())
+                    || !source.prepared.captureId().equals(previous.context().captureId())
+                    || !previous.tables().equals(Set.copyOf(source.selected.tables()))
+                    || source.expectedModels == null || !previous.tables().equals(source.expectedModels.keySet())
+                    || session.snapshot && (previous.cursor().snapshotEpoch() == 0
+                            || !previous.cursor().snapshotCompletedTables().containsAll(previous.tables()))
+                    || source.artifact != null && source.previousArtifact != null
+                            && !source.artifact.sha256().equals(source.previousArtifact.sha256())) throw refused();
+            if (previous.epoch() >= Long.MAX_VALUE - 1 || previous.revision() >= Long.MAX_VALUE - 1) throw refused();
+            var owner = source.owner;
+            source.guard = () -> {
+                requireSession(session);
+                owner.require();
+            };
+            source.channels = stores.sources().directChannels(stores.scope(), source.guard);
+            if (!previous.equals(source.channels.load(previous.context()))) throw refused();
+            var window = new DirectCaptureWindow(previous.epoch() + 1, owner.fence, claim(session.original),
+                    null, 0, 0, null, null);
+            source.direct = new DirectChannelProgress(previous.context(), previous.tables(), previous.revision() + 1,
+                    window, null, previous.cursor(), null);
+            source.start = CaptureStart.resume(new SourcePosition(previous.resumeToken()));
+            var config = source.selected.config().at(new PipelineNode(session.original.pipelineId(), source.id));
+            var notes = captureNotes(session, source, config, source.guard);
+            var comparison = notes.preparedModelComparison(config, stores.notes(), connectors, source.guard);
+            source.sampled = comparison == SourceModelComparison.SAMPLED_DOCUMENT;
+            source.retainedPort = directPort(session, source, observedPort(source.identity, notes, config,
+                    source.prepared.captureId()+":direct:"+session.original.pipelineId()+":"+session.original.scope().stateGeneration(),
+                    source.guard, () -> requireSessionLocal(session), null, actual -> {
+                        if (!actual.keySet().equals(previous.tables())) throw modelUnproven(source);
+                        requireSnapshotModels(source, actual, comparison);
+                    }, session.openingFailure::set));
+            session.readers.open(config, source.retainedPort);
+        }
+        session.readers.awaitReady(change.timeout());
+    }
+
+    private void publishRetainedReaders(Session session, RetainedStart retained, Map<String, SrsCaptureCheckpoint> checked) {
+        var owners = new LinkedHashMap<String, WorkloadClaimFence>();
+        for (var source : session.sources.values()) {
+            source.guard.run();
+            owners.put(source.id, source.owner.fence);
+        }
+        if (retained.stopped().shared().isEmpty()) {
+            var channels = stores.sources().directChannels(stores.scope(), () -> requireSession(session));
+            channels.beginRetainedCaptures(retained.stopped().direct(), owners, claim(session.original), retained.change());
+        } else {
+            var consumers = stores.sources().srs(stores.scope(), () -> requireSession(session)).consumers();
+            consumers.attachRetained(session.original.scope(), claim(session.original), retained.stopped().shared(),
+                    checked, retained.stopped().direct(), owners, retained.change());
+        }
+    }
+
     private Map<String, DirectSourceRun> prepareDirectSources(
             Session session, PipelineResource pipeline) {
         var direct = new LinkedHashMap<String, DirectSourceRun>();
         if (session.bounded) return direct;
         for (var source : session.sources.values()) {
             if (source.shared) continue;
+            if (source.retainedPort != null) {
+                direct.put(source.id, DirectSourceRun.of(session.original, source.direct));
+                continue;
+            }
             Runnable guard =
                     () -> {
                         requireSession(session);
@@ -702,9 +1018,14 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         var snapshots = snapshotBindings(session, state);
         var direct = prepareDirectSources(session, pipeline);
         var logged = new LinkedHashMap<String, PipelineCaptureBindings.LoggedSource>();
+        var verifiedChains = new HashSet<String>();
         for (var source : session.sources.values()) {
             if (source.shared)
-                prepareLoggedSource(session, source, pipeline, node, artifacts, authored)
+                PipelineDiagnostics.measure(session.original.pipelineId(), Phase.CAPTURE_SOURCE_PREPARE, () -> {
+                    PipelineDiagnostics.source(source.id);
+                    return prepareLoggedSource(session, source, pipeline, node, artifacts, authored,
+                            session.snapshot && verifiedChains.add(source.prepared.chainId()));
+                })
                         .ifPresent(binding -> logged.put(source.id, binding));
         }
         // The preparation mode belongs to the state generation; its READY receipt suppresses
@@ -717,10 +1038,12 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
                         snapshots.sources(),
                         session.snapshot && !session.sources.isEmpty());
         for (var source : session.sources.values()) {
+            if (source.retainedPort != null && source.run != null) continue;
             source.snapshotEpoch = snapshots.epoch();
             source.readTables = Set.copyOf(source.selected.tables());
         }
         for (var source : session.sources.values()) {
+            if (source.retainedPort != null && source.run != null) continue;
             startSource(session, source, state, snapshots.epoch(), logged, direct);
         }
         var sampled =
@@ -746,36 +1069,68 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
             PipelineResource pipeline,
             WorkloadClaimFence node,
             ArtifactStore artifacts,
-            PipelineResource authored) {
-        var before =
-                source.srs
-                        .chains()
-                        .load(source.prepared.chainId())
+            PipelineResource authored,
+            boolean verifyControlClosure) {
+        var consumers = source.srs.consumers();
+        var context = source.consumer.context();
+        boolean admitted = stores.sources().supportsAdmittedCaptureStartup();
+        SrsChainState before;
+        SrsConsumerProgress retained;
+        SrsConsumerStore.AttachedChain startupTail = null;
+        if (admitted && source.admittedStartup && source.owner != null && source.owner.physical == null) {
+            var preparation = source.startupPreparation;
+            source.startupPreparation = null;
+            if (preparation == null)
+                preparation = consumers.startupPreparation(context, verifyControlClosure)
                         .orElseThrow(ScopedPipelineCaptureCoordinator::refused);
-        var retained =
-                source.srs
-                        .consumers()
-                        .progress(source.consumer.context())
-                        .orElseThrow(ScopedPipelineCaptureCoordinator::refused);
+            var sampled = preparation.snapshot();
+            before = sampled.chain();
+            retained = sampled.progress();
+            startupTail = new SrsConsumerStore.AttachedChain(preparation.topology(), before);
+        } else if (admitted) {
+            var sampled = consumers.startupSnapshot(context, Map.of(), verifyControlClosure)
+                    .orElseThrow(ScopedPipelineCaptureCoordinator::refused);
+            before = sampled.chain();
+            retained = sampled.progress();
+        } else {
+            before = source.srs.chains().load(source.prepared.chainId()).orElseThrow(ScopedPipelineCaptureCoordinator::refused);
+            retained = consumers.progress(context).orElseThrow(ScopedPipelineCaptureCoordinator::refused);
+        }
         requireStartWindow(session, source, pipeline, before, retained);
-        ensureSharedTail(session, source, before, retained, node, artifacts, authored);
-        var chain =
-                source.srs
-                        .chains()
-                        .load(source.prepared.chainId())
-                        .orElseThrow(ScopedPipelineCaptureCoordinator::refused);
+        ensureSharedTail(session, source, before, retained, node, artifacts, authored, startupTail);
+        if (source.handoff != null) finishArtifactHandoff(session, source,
+                source.srs.chains().load(source.prepared.chainId()).orElseThrow(ScopedPipelineCaptureCoordinator::refused));
         if (source.freshFull != null) {
-            waiting.remove(source.consumer.context().key());
+            if (source.srs.chains().load(source.prepared.chainId()).isEmpty()) throw refused();
+            waiting.remove(context.key());
             return Optional.empty();
         }
-        requirePublishedTables(source, chain);
-        // Metadata preflight precedes the asynchronous source-start baseline. Keep this original
-        // live tail.
-        // A later owner still requires the existing checkpoint before it can open another capture
-        // epoch.
-        var progress = stores.sources().supportsAdmittedCaptureStartup()
-                ? stores.sources().withCaptureStartup(stores.scope(), () -> prepareInitialArrivals(session, source, pipeline, chain, true))
-                : prepareInitialArrivals(session, source, pipeline, chain, false);
+
+        var rings = new TreeMap<String, String>();
+        source.selected.tables().forEach(table -> rings.put(table, source.selected.ringName(table)));
+        SrsChainState chain;
+        SrsConsumerProgress progress;
+        if (admitted) {
+            // Tail startup can change the epoch or publish new heads. Sample again after it returns.
+            var sampled = consumers.startupSnapshot(context, rings).orElseThrow(ScopedPipelineCaptureCoordinator::refused);
+            chain = sampled.chain();
+            requirePublishedTables(source, chain, sampled.published());
+            var start = session.snapshot ? StartFrom.latest() : readStart(pipeline);
+            var bounds = chain.pendingFreshFull() == null && !(start instanceof StartFrom.At)
+                    ? Optional.of(sampled.bounds()) : Optional.<Map<String, SrsLogBounds>>empty();
+            progress = stores.sources().withCaptureStartup(stores.scope(),
+                    () -> prepareInitialArrivals(session, source, chain, start, sampled.progress(), bounds, true));
+        } else {
+            chain = source.srs.chains().load(source.prepared.chainId()).orElseThrow(ScopedPipelineCaptureCoordinator::refused);
+            if (chain.epoch() == 0 || !chain.servingTables().containsAll(rings.keySet())) throw awaiting(source);
+            requirePublishedTables(source, chain, source.srs.models().publishedForNewSnapshot(source.prepared.chainId(), rings));
+            var start = session.snapshot ? StartFrom.latest() : readStart(pipeline);
+            progress = prepareInitialArrivals(session, source, chain, start,
+                    consumers.progress(context).orElseThrow(ScopedPipelineCaptureCoordinator::refused), Optional.empty(), false);
+        }
+        if (source.freshFull == null && session.snapshot
+                && !progress.cursor().snapshotCompletedTables().containsAll(source.selected.tables()))
+            source.retainedSnapshot = progress;
         waiting.remove(source.consumer.context().key());
         long originalEpoch =
                 progress.snapshot() != null
@@ -788,27 +1143,51 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
                         source.consumer,
                         originalEpoch,
                         progress.ringDoneThrough(),
-                        source.prepared.canonicalChainId()));
+                        source.canonicalChain));
     }
 
-    private SrsConsumerProgress prepareInitialArrivals(Session session, Source source, PipelineResource pipeline,
-            SrsChainState chain, boolean admitted) {
+    private void finishArtifactHandoff(Session session, Source source, SrsChainState prepared) {
+        var context = source.consumer.context();
+        var observed = source.srs.consumers().progress(context).orElseThrow(ScopedPipelineCaptureCoordinator::refused);
+        if (observed.cursor().sinkAcked() != null) return;
+        // A decoded starting token alone does not prove the connector could open and read its stream.
+        var deadline = System.nanoTime() + Duration.ofSeconds(15).toNanos();
+        SrsChainState ready = prepared;
+        while (ready.checkpoint() == null
+                || ready.checkpoint().position().order().seq() == io.tapstate.core.event.SourceOrder.SNAPSHOT_SEQ) {
+            requireSession(session);
+            var failure = source.owner.physical.tail.health().failure();
+            failure.ifPresent(ScopedPipelineCaptureCoordinator::throwFailure);
+            if (System.nanoTime() - deadline >= 0)
+                throw new TapstateException(IoError.SRS_CHECKPOINT_UNPROVEN, Map.of("chain", prepared.miningChainId()), null);
+            pauseForArtifactProof();
+            ready = source.srs.chains().load(prepared.miningChainId()).orElseThrow(ScopedPipelineCaptureCoordinator::refused);
+        }
+        var rings = new LinkedHashMap<String, String>();
+        source.selected.tables().forEach(table -> rings.put(table, source.selected.ringName(table)));
+        var models = source.srs.models().publishedForNewSnapshot(ready.miningChainId(), rings)
+                .orElseThrow(ScopedPipelineCaptureCoordinator::refused);
+        var keys = new LinkedHashMap<String, SrsModelKey>();
+        models.forEach((table, model) -> keys.put(table, model.key()));
+        var pin = new SrsSnapshotPin(ready.epoch(), source.handoff.cursor().sinkAcked().token(), keys);
+        if (!source.srs.consumers().completeConnectorHandoff(source.handoff, context,
+                observed.membershipRevision(), observed.revision(), pin, claim(session.original))) throw refused();
+    }
+
+    private static void pauseForArtifactProof() {
+        try {
+            Thread.sleep(100);
+        } catch (InterruptedException stop) {
+            Thread.currentThread().interrupt();
+            throw refused();
+        }
+    }
+
+    private SrsConsumerProgress prepareInitialArrivals(Session session, Source source, SrsChainState chain,
+            StartFrom start, SrsConsumerProgress progress, Optional<Map<String, SrsLogBounds>> bounds, boolean admitted) {
         var consumers = source.srs.consumers();
         var context = source.consumer.context();
-        var start = session.snapshot ? StartFrom.latest() : readStart(pipeline);
-        SrsConsumerProgress progress;
-        Optional<Map<String, SrsLogBounds>> bounds = Optional.empty();
-        if (admitted && source.selected.tables().size() > 1 && chain.pendingFreshFull() == null && !(start instanceof StartFrom.At)) {
-            var rings = new LinkedHashMap<String, String>();
-            source.selected.tables().forEach(table -> rings.put(table, source.selected.ringName(table)));
-            requireSession(session);
-            var sampled = consumers.startupArrivals(context, rings).orElseThrow(ScopedPipelineCaptureCoordinator::refused);
-            requireSession(session);
-            progress = sampled.progress();
-            bounds = sampled.bounds();
-        } else {
-            progress = consumers.progress(context).orElseThrow(ScopedPipelineCaptureCoordinator::refused);
-        }
+        requireSession(session);
         var arrivals = initialArrivals(session, source, chain, progress, start, bounds);
         if (arrivals.isEmpty()) return progress;
         long memberRevision = source.consumer.membershipRevision();
@@ -821,15 +1200,9 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         return consumers.progress(context).orElseThrow(ScopedPipelineCaptureCoordinator::refused);
     }
 
-    private void requirePublishedTables(Source source, SrsChainState chain) {
-        if (chain.epoch() == 0 || !chain.servingTables().containsAll(source.selected.tables()))
-            throw awaiting(source);
-        var rings = new TreeMap<String, String>();
-        source.selected
-                .tables()
-                .forEach(table -> rings.put(table, source.selected.ringName(table)));
-        var published =
-                source.srs.models().publishedForNewSnapshot(source.prepared.chainId(), rings);
+    private void requirePublishedTables(Source source, SrsChainState chain,
+            Optional<Map<String, SrsModel>> published) {
+        if (chain.epoch() == 0 || !chain.servingTables().containsAll(source.selected.tables())) throw awaiting(source);
         if (published.isEmpty()
                 || published.orElseThrow().values().stream()
                         .anyMatch(model -> model.key().captureEpoch() != chain.epoch()))
@@ -868,21 +1241,13 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
             SrsConsumerProgress retained,
             WorkloadClaimFence node,
             ArtifactStore artifacts,
-            PipelineResource authored) {
+            PipelineResource authored, SrsConsumerStore.AttachedChain startupTail) {
         Owner originalOwner = source.owner;
         if (originalOwner == null) return;
-        if (source.owner.config == null) {
-            source.owner.origin = session.original;
-            source.owner.config =
-                    source.selected
-                            .config()
-                            .at(new PipelineNode(session.original.pipelineId(), source.id))
-                            .sharing(
-                                    new SharedNotes(source.prepared.canonicalChainId(), List.of()));
-        }
+        bindOpener(originalOwner, session, source);
         try {
             if (stores.sources().supportsAdmittedCaptureStartup()) {
-                var opened = stores.sources().withCaptureStartup(stores.scope(), () -> ensureTail(source.owner, true, session.openingFailure::set));
+                var opened = stores.sources().withCaptureStartup(stores.scope(), () -> ensureTail(source.owner, true, startupTail, session.openingFailure::set));
                 if (opened != null && session.snapshot && session.original.equals(opened.original()))
                     source.tailOpening = opened;
             } else ensureTail(source.owner, false, session.openingFailure::set);
@@ -962,6 +1327,16 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
     }
 
     private void startSource(
+            Session session, Source source, SnapshotStateStore state, long epoch,
+            Map<String, PipelineCaptureBindings.LoggedSource> logged, Map<String, DirectSourceRun> direct) {
+        PipelineDiagnostics.measure(session.original.pipelineId(), Phase.CAPTURE_SOURCE_START, () -> {
+            PipelineDiagnostics.source(source.id);
+            startSourceOwned(session, source, state, epoch, logged, direct);
+            return null;
+        });
+    }
+
+    private void startSourceOwned(
             Session session,
             Source source,
             SnapshotStateStore state,
@@ -969,6 +1344,18 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
             Map<String, PipelineCaptureBindings.LoggedSource> logged,
             Map<String, DirectSourceRun> direct) {
         var originalHandoffs = sourceHandoffs(session, source);
+        if (source.retainedPort != null) {
+            var output = snapshotOutput(session, source, state, originalHandoffs, source.guard);
+            if (session.snapshot) {
+                source.snapshotEpoch = source.direct.cursor().snapshotEpoch();
+                source.readTables = Set.of();
+                source.selected.tables().forEach(output::loaded);
+            }
+            var config = source.selected.config().at(new PipelineNode(session.original.pipelineId(), source.id));
+            source.run = runtime.startDirect(config, source.direct, source.channels, source.start, source.retainedPort,
+                    output, buffer.capacity(), source.guard, session.readers);
+            return;
+        }
         Owner originalOwner = source.owner;
         Runnable guard =
                 source.shared
@@ -987,25 +1374,118 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
                         .at(new PipelineNode(session.original.pipelineId(), source.id));
         if (source.shared)
             config = config.sharing(new SharedNotes(source.prepared.canonicalChainId(), List.of()));
-        var fixedConfig = config;
-        var notes = source.tailOpening;
-        source.tailOpening = null;
-        if (notes == null || !config.equals(source.owner.config)) {
-            boolean recovery = stores.recoveryPinned().test(session.original.scope());
-            notes = source.shared && session.snapshot && stores.sources().supportsAdmittedCaptureStartup() && !recovery
-                    ? ConfiguredCaptureRun.prepareStartup(session.original, config, stores.notes(), connectors, guard)
-                    : ConfiguredCaptureRun.prepare(session.original, config, stores.notes(), connectors, guard, recovery);
-        }
+        var notes = captureNotes(session, source, config, guard);
         var comparison = notes.preparedModelComparison(config, stores.notes(), connectors, guard);
         source.sampled = comparison == SourceModelComparison.SAMPLED_DOCUMENT;
         if (source.shared && !session.snapshot) return;
         CaptureHandoff output = snapshotOutput(session, source, state, originalHandoffs, guard);
         if (source.shared) {
-            startSharedSnapshot(session, source, logged, notes, fixedConfig, output, guard, comparison);
+            startSharedSnapshot(session, source, logged, notes, config, output, guard, comparison);
         } else {
             startPrivateSource(session, source, config, notes, output, direct, epoch);
+            if (!session.bounded && source.artifact != null && source.previousArtifact != null
+                    && !source.artifact.sha256().equals(source.previousArtifact.sha256()))
+                requirePrivateHandoff(session, source);
         }
         guard.run();
+    }
+
+    private ConfiguredCaptureRun captureNotes(Session session, Source source, CaptureConfig config, Runnable guard) {
+        var notes = source.tailOpening;
+        source.tailOpening = null;
+        if (notes == null || source.owner.opener == null || !config.equals(source.owner.opener.config())) {
+            boolean recovery = stores.recoveryPinned().test(session.original.scope());
+            notes = source.artifact != null
+                    ? ConfiguredCaptureRun.prepareBound(session.original, config, stores.notes(), connectors,
+                            guard, source.artifact, source.previousArtifact,
+                            source.shared && session.snapshot && stores.sources().supportsAdmittedCaptureStartup() && !recovery)
+                    : source.shared && session.snapshot && stores.sources().supportsAdmittedCaptureStartup() && !recovery
+                        ? ConfiguredCaptureRun.prepareStartup(session.original, config, stores.notes(), connectors, guard)
+                        : ConfiguredCaptureRun.prepare(session.original, config, stores.notes(), connectors, guard, recovery);
+        }
+        return notes;
+    }
+
+    private void requirePrivateHandoff(Session session, Source source) {
+        var health = source.run.health();
+        var deadline = System.nanoTime() + Duration.ofSeconds(15).toNanos();
+        while (!health.receivedSourcePosition()) {
+            requireSession(session);
+            health.failure().ifPresent(ScopedPipelineCaptureCoordinator::throwFailure);
+            if (System.nanoTime() - deadline >= 0)
+                throw new TapstateException(IoError.DIRECT_CHANNEL_UNAVAILABLE,
+                        Map.of("channel", source.direct.context().channelId()), null);
+            pauseForArtifactProof();
+        }
+        health.failure().ifPresent(ScopedPipelineCaptureCoordinator::throwFailure);
+    }
+
+    private static boolean replayableKeyedCopy(PipelineResource pipeline) {
+        return (pipeline.transforms() == null || pipeline.transforms().isEmpty())
+                && pipeline.view() == null
+                && pipeline.serve() instanceof ServeBlock.Inline serve
+                && (serve.push() == null || serve.push().isEmpty())
+                && serve.sync() != null && !serve.sync().isEmpty()
+                && serve.sync().stream().allMatch(sink -> sink.rename() == null
+                        && sink.writeMode() != io.tapstate.core.model.WriteMode.APPEND);
+    }
+
+    private static CapturePort snapshotReplay(Session session, Source source, CapturePort port) {
+        if (session.replaysKeyedCopies && source.expectedModels != null
+                && port instanceof io.tapstate.adapters.pdk.PdkCapturePort pdk) {
+            pdk.withReplayableSnapshotTables(table -> {
+                var model = source.expectedModels.get(table);
+                return model != null && !model.primaryKey().isEmpty();
+            });
+        }
+        return port;
+    }
+
+    private CapturePort directPort(Session session, Source source, CapturePort port) {
+        snapshotReplay(session, source, port);
+        if (session.bounded || !(port instanceof io.tapstate.adapters.pdk.PdkCapturePort pdk)) return port;
+        var key = new DirectRetryKey(session.original.scope(), source.id);
+        pdk.withStreamRecovery(failure -> {
+            if (!session.ended.get()) directRetries.compute(key, (ignored, existing) -> {
+                if (session.ended.get() || existing != null
+                        && existing.execution().executionGeneration() > session.original.executionGeneration()) return existing;
+                var episode = existing != null && existing.execution().equals(session.original)
+                        ? existing : new DirectRetry(session.original, new CaptureReadRetry());
+                episode.retry().interrupted(failure);
+                return episode;
+            });
+        }, () -> directRetries.computeIfPresent(key, (ignored, episode) ->
+                    episode.execution().equals(session.original) ? null : episode),
+                () -> {
+                    var episode = directRetries.get(key);
+                    return episode != null && episode.execution().equals(session.original) && episode.retry().inProgress();
+                });
+        return pdk;
+    }
+
+    Optional<CaptureReadRetry> directRetry(ExecutionFence original) {
+        return directRetries.entrySet().stream()
+                .filter(entry -> entry.getValue().execution().equals(original) && entry.getValue().retry().waiting())
+                .sorted(Map.Entry.comparingByKey(java.util.Comparator.comparing(DirectRetryKey::source)))
+                .map(entry -> entry.getValue().retry()).findFirst();
+    }
+
+    boolean hasDirectRetryFor(ExecutionFence original, Throwable failure) {
+        return directRetries.values().stream().anyMatch(episode ->
+                episode.execution().equals(original) && episode.retry().waitingFor(failure));
+    }
+
+    RetryPolicy streamRetryPolicy() {
+        return retryPolicies.apply(RetrySettingsStore.STREAM_READ);
+    }
+
+    void carryDirectRetries(ExecutionFence previous, ExecutionFence replacement) {
+        directRetries.replaceAll((key, value) -> value.execution().equals(previous)
+                ? new DirectRetry(replacement, value.retry()) : value);
+    }
+
+    void clearDirectRetries(PipelineIntentScope scope) {
+        directRetries.keySet().removeIf(key -> key.scope().equals(scope));
     }
 
     private void startPrivateSource(
@@ -1027,7 +1507,9 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
                             preparation -> {
                                 source.snapshotEpoch = preparation.request().snapshotEpoch();
                                 source.readTables = Set.copyOf(preparation.stillOwed());
-                                return observedPort(source.identity,notes,fixedConfig,source.prepared.captureId()+":snapshot:"+session.original.pipelineId()+":"+session.original.scope().stateGeneration(),guard,()->requireSessionLocal(session),preparation::prepare,null,session.openingFailure::set);
+                                return directPort(session, source, observedPort(source.identity,notes,fixedConfig,
+                                        source.prepared.captureId()+":snapshot:"+session.original.pipelineId()+":"+session.original.scope().stateGeneration(),
+                                        guard,()->requireSessionLocal(session),preparation::prepare,null,session.openingFailure::set));
                             },
                             output,
                             buffer.capacity(),
@@ -1035,7 +1517,9 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
             source.direct = source.channels.load(source.direct.context());
             direct.put(source.id, DirectSourceRun.of(session.original, source.direct));
         } else {
-            var port = observedPort(source.identity,notes,config,source.prepared.captureId()+":direct:"+session.original.pipelineId()+":"+session.original.scope().stateGeneration(),guard,()->requireSessionLocal(session),null,null,session.openingFailure::set);
+            var port = directPort(session, source, observedPort(source.identity,notes,config,
+                    source.prepared.captureId()+":direct:"+session.original.pipelineId()+":"+session.original.scope().stateGeneration(),
+                    guard,()->requireSessionLocal(session),null,null,session.openingFailure::set));
             source.run =
                     session.bounded
                             ? runtime.beginSnapshotOnly(config, epoch, port, output, guard)
@@ -1072,6 +1556,11 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
             Map<String, CaptureHandoff> originalHandoffs,
             Runnable guard) {
         return new CaptureHandoff() {
+            @Override
+            public void changesReady() {
+                originalHandoffs.values().forEach(CaptureHandoff::changesReady);
+            }
+
             @Override
             public void accept(Envelope row) {
                 guard.run();
@@ -1115,7 +1604,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
                 preparation -> {
                     source.snapshotEpoch = preparation.request().snapshotEpoch();
                     source.readTables = Set.copyOf(preparation.stillOwed());
-                    return observedPort(
+                    return snapshotReplay(session, source, observedPort(
                             source.identity,notes,
                             fixedConfig,
                             source.prepared.captureId()+":snapshot:"+session.original.pipelineId()+":"+session.original.scope().stateGeneration(),
@@ -1127,9 +1616,13 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
                                 requireSnapshotModels(source, actual, comparison);
                                 preparation.prepare(request, seam, actual, comparison);
                             },
-                            null, session.openingFailure::set);
+                            null, session.openingFailure::set));
                 };
-        if (source.freshFull == null)
+        var retained = source.retainedSnapshot;
+        source.retainedSnapshot = null;
+        if (retained != null)
+            source.run = runtime.resumeSnapshot(source.consumer, fixedConfig, firstEpoch, prepareSnapshot, output, guard, retained);
+        else if (source.freshFull == null)
             source.run =
                     runtime.beginSnapshot(
                             source.consumer,
@@ -1159,11 +1652,12 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
                                                 source.consumer,
                                                 receipt.progress().snapshot().snapshotEpoch(),
                                                 receipt.progress().ringDoneThrough(),
-                                                source.prepared.canonicalChainId()));
+                                                source.canonicalChain));
                             });
     }
 
-    private Owner owner(Session session,Source source,CaptureCacheState prepared) {
+    private Owner owner(Session session,Source source,CaptureCacheState prepared) { return owner(session,source,prepared,false); }
+    private Owner owner(Session session,Source source,CaptureCacheState prepared,boolean initial) {
         var id=prepared.preparation().captureId(); var existing=owners.get(id);
         if(existing!=null) {
             if (existing.stopping || existing.drainingReports()) throw new RingNotOpenYet(new CaptureId(id));
@@ -1176,7 +1670,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
             })) throw refused();
             return existing;
         }
-        var permit=execution.ownership().acquire(new CaptureId(id));
+        var permit=initial?execution.ownership().acquireInitial(new CaptureId(id)):execution.ownership().acquire(new CaptureId(id));
         if(!permit.acquired()) {
             if(!source.shared)throw new RingNotOpenYet(new CaptureId(id));
             source.foreign=stores.preparations().load(prepared.preparation()).claim();return null;
@@ -1184,17 +1678,39 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         if(permit.fence()==null)throw refused();
         var owner=new Owner(prepared.preparation(),permit.claim()); owners.put(id,owner); owner.sessions.add(session.original); source.owner=owner;
         owner.identity=source.identity;
-        owner.lease=new CaptureClaimLease(execution.ownership(),permit.claim(),execution.renewal(),() -> lost(owner));
+        var parent = execution.ownership().parentNode();
+        owner.lease = parent == null ? new CaptureClaimLease(execution.ownership(), permit.claim(), execution.renewal())
+                : CaptureClaimLease.followingParent(execution.ownership(), permit.claim(), execution.renewal(), parent,
+                        execution.node(), () -> execution.authorization().requireCapture(stores.scope(), owner.fence));
+        owner.lease.onLost(() -> lost(owner));
         owner.lease.whileNeeded(owner.demand::get);
         owner.require(); return owner;
     }
+    /** The physical capture keeps one opener identity for its entire ownership tenure. */
+    private record CaptureOpener(ExecutionFence original, CaptureConfig config) {}
+
+    private void bindOpener(Owner owner, Session session, Source source) {
+        if (owner.opener != null) return;
+        var config = source.selected.config().at(new PipelineNode(session.original.pipelineId(), source.id))
+                .sharing(new SharedNotes(source.prepared.canonicalChainId(), List.of()));
+        owner.opener = new CaptureOpener(session.original, config);
+        owner.origin = owner.opener.original();
+        owner.config = owner.opener.config();
+    }
+
+    private record PendingCaptureHandoff(SrsConsumerProgress original, SrsConsumerContext candidate,
+            WorkloadClaimFence pipeline) {}
+
     private final class Owner {
         final CapturePreparation prepared; final WorkloadClaimFence fence; final WorkloadClaim initial;
+        final CaptureReadRetry retry = new CaptureReadRetry();
         final Set<ExecutionFence> sessions=ConcurrentHashMap.newKeySet(); final AtomicBoolean ended=new AtomicBoolean();
-        SourceBindingSnapshot identity;CaptureClaimLease lease;ExecutionFence origin;CaptureConfig config;ConfiguredCaptureRun configured;boolean positionEditsRestricted;
+        SourceBindingSnapshot identity;CaptureOpener opener;CaptureClaimLease lease;ExecutionFence origin;CaptureConfig config;ConfiguredCaptureRun configured;boolean positionEditsRestricted;
         // The owner operation alone replaces the physical handle; observers may read it during maintenance.
         @SuppressWarnings("java:S3077")
         volatile Physical physical;
+        ConnectorRunBindings.Binding artifact, previousArtifact;
+        PendingCaptureHandoff handoff;
         SrsStores controlStores;
         final AtomicBoolean demand = new AtomicBoolean(true);
         // Guarded by the coordinator monitor; an attachment invalidates an outstanding demand read.
@@ -1205,6 +1721,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         // Guarded by the coordinator monitor while physical retirement runs without it.
         boolean stopping;
         CompletableFuture<Void> operationAttempt;
+        CompletableFuture<Void> retentionRead;
         boolean maintenanceRetirementPending;
         Owner(CapturePreparation prepared,WorkloadClaim initial) { this.prepared=prepared;this.initial=initial;this.fence=WorkloadClaimFence.from(initial); }
         void finishCheckpointingForRetirement() {
@@ -1231,6 +1748,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         boolean reportTimeRemaining(){long elapsed=reportClock.getAsLong()-reportDrainStarted;return elapsed>=0&&elapsed<REPORT_DRAIN_NANOS;}
     }
     private static final class Source {
+        boolean admittedStartup;
         Runnable guard;boolean sampled;SourceBindingSnapshot identity;
         final String id;
         final String sourceId;
@@ -1240,6 +1758,14 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         final Map<String,Long> estimates = new LinkedHashMap<>();
         Owner owner;CapturePreparation prepared;WorkloadClaimFence foreign;SrsStores srs;SrsConsumerRun consumer;SrsFreshFullPreparation freshFull; CaptureRun run; DirectChannelStore channels; DirectChannelProgress direct; CaptureStart start; long snapshotEpoch; Set<String> readTables=Set.of();
         ConfiguredCaptureRun tailOpening;
+        CapturePort retainedPort;
+        SrsConsumerStore.StartupPreparation startupPreparation;
+        SrsConsumerProgress retainedSnapshot;
+        SrsConsumerMembership legacyMember;
+
+        String canonicalChain;
+        ConnectorRunBindings.Binding artifact, previousArtifact;
+        SrsConsumerProgress handoff;
         Source(String id,SourceCaptureResolution selected,boolean shared,SourceModel frozen,String sourceId) {
             this.id=id;this.sourceId=sourceId;this.selected=selected;this.shared=shared;
             if(frozen==null)expectedModels=null;
@@ -1270,8 +1796,12 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         final ExecutionFence original; final PipelinePreparationInputs inputs; final Instant began; final ReadMode mode; final boolean bounded,snapshot;
         final Map<String,Source> sources=new LinkedHashMap<>(); final AtomicBoolean ended=new AtomicBoolean(); final AtomicReference<io.tapstate.core.common.FailureFact> failure=new AtomicReference<>();
         PipelineCaptureBindings bindings;
+        RetainedDirectCaptures readers;
+        CompletableFuture<Void> handoffFinished;
         boolean starting = true;
         boolean stopping;
+        PipelineConnectorExecutions.Selection selection = PipelineConnectorExecutions.Selection.EMPTY;
+        boolean replaysKeyedCopies;
         final AtomicReference<io.tapstate.core.common.FailureFact> openingFailure;
         Session(ExecutionFence original,PipelinePreparationInputs inputs,Instant began,ReadMode mode,AtomicReference<io.tapstate.core.common.FailureFact> openingFailure) { this.openingFailure=openingFailure; this.original=original;this.inputs=inputs;this.began=began;this.mode=mode;this.bounded=mode==ReadMode.SNAPSHOT_ONLY;this.snapshot=mode!=ReadMode.CDC_ONLY; }
         String label(String source,String table) {
@@ -1345,22 +1875,63 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         }
     }
 
-    private SnapshotReading snapshotReading(Session session) {
-        requireSession(session); if(!session.snapshot)return SnapshotReading.NONE;
-        var state=stores.pipelines().snapshotStates(session.original.scope(),claim(session.original),() -> requireSession(session));
-        var result=new LinkedHashMap<String,TableSnapshot>();
-        boolean boundedLanded=session.bounded && stores.boundedLoads().complete(session.original);
-        for(var source:session.sources.values()) {
-            var confirmed=session.bounded?List.<String>of():streamingCursor(session,source).snapshotCompletedTables();
-            for(String table:source.completed) {
-                boolean landed=boundedLanded || confirmed.contains(table);
-                var count=state.count(source.id,table,source.snapshotEpoch);
-                if(count.isPresent())result.put(session.label(source.id,table),new TableSnapshot(count.getAsLong(),
-                        landed?count.getAsLong():null,landed?100:null,landed));
+    private io.tapstate.runtime.scheduler.CaptureMeasurements captureMeasurements(Session session, ExecutionPlan plan, Instant at,
+            boolean snapshotCounts, boolean includePositions) {
+        requireSession(session);
+        var original = session.original;
+        boolean matchesPlan = plan != null && original.pipelineId().equals(plan.pipelineId())
+                && Objects.equals(plan.claimGeneration(), original.claimGeneration())
+                && Objects.equals(plan.executionGeneration(), original.executionGeneration())
+                && Objects.equals(plan.topologyRevision(), original.topologyRevision());
+        var state = session.snapshot && snapshotCounts ? stores.pipelines().snapshotStates(original.scope(), claim(original),
+                () -> requireSession(session)) : null;
+        boolean boundedLanded = session.snapshot && session.bounded && stores.boundedLoads().complete(original);
+        var loaded = new LinkedHashMap<String, TableSnapshot>();
+        var readThisRun = new LinkedHashMap<String, TableSnapshot>();
+        var load = new LinkedHashMap<String, InitialLoad.Table>();
+        var positions = new LinkedHashMap<String, String>();
+        for (var source : session.sources.values()) {
+            // The transaction validates this exact consumer, membership and epoch once. Every projection
+            // uses the resulting immutable offset; no proof is retained for a subsequent publication.
+            var cursor = session.bounded || !session.snapshot && !includePositions ? null : streamingCursor(session, source);
+            if (includePositions && cursor != null) {
+                var confirmedPositions = new LinkedHashMap<String, String>();
+                StoreBackedSinkPositions.addConfirmedPositions(confirmedPositions, source.selected.tables(), cursor);
+                confirmedPositions.forEach((table, position) -> positions.put(session.label(source.id, table), position));
+            }
+            if (!session.snapshot) continue;
+            var confirmed = cursor == null ? List.<String>of() : cursor.snapshotCompletedTables();
+            var rows = Map.copyOf(source.rows);
+            var completed = Set.copyOf(source.completed);
+            for (String table : source.selected.tables()) {
+                String label = session.label(source.id, table);
+                boolean landed = boundedLanded || confirmed.contains(table);
+                if (snapshotCounts && completed.contains(table)) {
+                    var count = state.count(source.id, table, source.snapshotEpoch);
+                    if (count.isPresent()) loaded.put(label, new TableSnapshot(count.getAsLong(),
+                            landed ? count.getAsLong() : null, landed ? 100 : null, landed));
+                }
+                long read = rows.getOrDefault(table, 0L);
+                readThisRun.put(label, new TableSnapshot(read, landed ? read : null, landed ? 100 : null, landed));
+                Long readRows = rows.get(table);
+                if (readRows == null && completed.contains(table) && source.readTables.contains(table)) readRows = 0L;
+                var stage = landed ? InitialLoad.Stage.LANDED : completed.contains(table) ? InitialLoad.Stage.LANDING
+                        : readRows != null ? InitialLoad.Stage.READING : InitialLoad.Stage.PENDING;
+                load.put(label, new InitialLoad.Table(stage, readRows, source.estimates.get(table)));
             }
         }
-        requireSession(session); return new SnapshotReading(result,session.began);
+        requireSession(session);
+        return new io.tapstate.runtime.scheduler.CaptureMeasurements(
+                session.snapshot ? new SnapshotReading(loaded, session.began) : SnapshotReading.NONE,
+                session.snapshot ? new SnapshotReading(readThisRun, session.began) : SnapshotReading.NONE,
+                matchesPlan ? new InitialLoad(InitialLoad.executionKey(plan), at, session.mode.name().toLowerCase(Locale.ROOT), load) : null,
+                session.bounded ? Optional.empty() : Optional.of(positions));
     }
+
+    private SnapshotReading snapshotReading(Session session) {
+        return captureMeasurements(session, null, execution.clock().instant(), true, false).snapshot();
+    }
+
     private InitialLoad initialLoadReading(Session session, ExecutionPlan plan, Instant at) {
         requireSession(session);
         var original = session.original;
@@ -1368,38 +1939,11 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
                 || !Objects.equals(plan.claimGeneration(), original.claimGeneration())
                 || !Objects.equals(plan.executionGeneration(), original.executionGeneration())
                 || !Objects.equals(plan.topologyRevision(), original.topologyRevision())) return null;
-        var tables = new LinkedHashMap<String, InitialLoad.Table>();
-        if (session.snapshot) {
-            boolean boundedLanded = session.bounded && stores.boundedLoads().complete(original);
-            for (var source : session.sources.values()) {
-                var confirmed = session.bounded ? List.<String>of() : streamingCursor(session, source).snapshotCompletedTables();
-                for (String table : source.selected.tables()) {
-                    Long rows = source.rows.get(table);
-                    if (rows == null && source.completed.contains(table) && source.readTables.contains(table)) rows = 0L;
-                    var stage = boundedLanded || confirmed.contains(table) ? InitialLoad.Stage.LANDED
-                            : source.completed.contains(table) ? InitialLoad.Stage.LANDING
-                            : rows != null ? InitialLoad.Stage.READING : InitialLoad.Stage.PENDING;
-                    tables.put(session.label(source.id, table), new InitialLoad.Table(stage, rows, source.estimates.get(table)));
-                }
-            }
-        }
-        requireSession(session);
-        return new InitialLoad(InitialLoad.executionKey(plan), at, session.mode.name().toLowerCase(Locale.ROOT), tables);
+        return captureMeasurements(session, plan, at, false, false).initialLoad();
     }
 
     private SnapshotReading runSnapshotReading(Session session) {
-        requireSession(session); if(!session.snapshot)return SnapshotReading.NONE;
-        var result=new LinkedHashMap<String,TableSnapshot>();
-        boolean boundedLanded=session.bounded && stores.boundedLoads().complete(session.original);
-        for(var source:session.sources.values()) {
-            var confirmed=session.bounded?List.<String>of():streamingCursor(session,source).snapshotCompletedTables();
-            for(String table:source.selected.tables()) {
-                boolean landed=boundedLanded || confirmed.contains(table);
-                long rows=source.rows.getOrDefault(table,0L);
-                result.put(session.label(source.id,table),new TableSnapshot(rows,landed?rows:null,landed?100:null,landed));
-            }
-        }
-        requireSession(session); return new SnapshotReading(result,session.began);
+        return captureMeasurements(session, null, execution.clock().instant(), false, false).runSnapshot();
     }
 
     private ConsumerOffset streamingCursor(Session session,Source source) {
@@ -1479,7 +2023,13 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
     }
     private ConfiguredCaptureRun ensureTail(Owner owner, boolean admitted,
             java.util.function.Consumer<io.tapstate.core.common.FailureFact> openingFailure) {
-        return ensureTail(owner, tailStores(owner), admitted, null, openingFailure, true);
+        return ensureTail(owner, admitted, null, openingFailure);
+    }
+
+    private ConfiguredCaptureRun ensureTail(Owner owner, boolean admitted, SrsConsumerStore.AttachedChain startupTail,
+            java.util.function.Consumer<io.tapstate.core.common.FailureFact> openingFailure) {
+        if (owner.retry.waiting()) throw new RingNotOpenYet(new CaptureId(owner.prepared.captureId()));
+        return ensureTail(owner, tailStores(owner), admitted, null, openingFailure, true, startupTail);
     }
 
     private SrsStores tailStores(Owner owner) {
@@ -1492,6 +2042,13 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
     private ConfiguredCaptureRun ensureTail(Owner owner, SrsStores current, boolean admitted,
             SrsConsumerStore.RetentionSnapshot snapshot,
             java.util.function.Consumer<io.tapstate.core.common.FailureFact> openingFailure, boolean recoverMismatch) {
+        return ensureTail(owner, current, admitted, snapshot, openingFailure, recoverMismatch, null);
+    }
+
+    private ConfiguredCaptureRun ensureTail(Owner owner, SrsStores current, boolean admitted,
+            SrsConsumerStore.RetentionSnapshot snapshot,
+            java.util.function.Consumer<io.tapstate.core.common.FailureFact> openingFailure, boolean recoverMismatch,
+            SrsConsumerStore.AttachedChain startupTail) {
         String chainId = owner.prepared.chainId();
         var consumers = current.consumers();
         var requested = new TreeSet<String>();
@@ -1501,9 +2058,9 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
             if (requested.isEmpty()) return null;
             before = snapshot.chain();
         } else {
-            var attached = admitted ? consumers.attachedWithChain(chainId) : consumers.supportsControlSnapshot()
+            var attached = startupTail != null ? startupTail : admitted ? consumers.attachedWithChain(chainId) : consumers.supportsControlSnapshot()
                     ? consumers.controlSnapshot(chainId).map(value->new SrsConsumerStore.AttachedChain(value.topology(),value.chain()))
-                            .orElseThrow(ScopedPipelineCaptureCoordinator::refused) : null;
+                            .orElseThrow(ScopedPipelineCaptureCoordinator::refused) : consumers.attachedWithChain(chainId, current.chains());
             var topology = attached == null ? consumers.attached(chainId) : attached.topology();
             topology.consumers().forEach(member -> requested.addAll(member.tables()));
             if (requested.isEmpty()) return null;
@@ -1514,13 +2071,16 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         if(owner.physical!=null && before.servingTables().containsAll(requested))return null;
         var configured=owner.configured;
         if (configured == null) {
-            boolean recoveryPinned = stores.recoveryPinned().test(owner.origin.scope());
-            configured = admitted && !recoveryPinned
-                    ? ConfiguredCaptureRun.prepareStartup(owner.origin, owner.config, stores.notes(), connectors, owner::require)
-                    : ConfiguredCaptureRun.prepare(owner.origin, owner.config, stores.notes(), connectors, owner::require, recoveryPinned);
+            boolean recoveryPinned = stores.recoveryPinned().test(owner.opener.original().scope());
+            configured = owner.artifact != null
+                    ? ConfiguredCaptureRun.prepareBound(owner.opener.original(), owner.opener.config(), stores.notes(), connectors, owner::require,
+                            owner.artifact, owner.previousArtifact, admitted && !recoveryPinned)
+                    : admitted && !recoveryPinned
+                        ? ConfiguredCaptureRun.prepareStartup(owner.opener.original(), owner.opener.config(), stores.notes(), connectors, owner::require)
+                        : ConfiguredCaptureRun.prepare(owner.opener.original(), owner.opener.config(), stores.notes(), connectors, owner::require, recoveryPinned);
         } else {
-            stores.notes().guardedBy(owner::require).origin(configured.primary());
-            connectors.resolve(configured.connectorId(), configured.artifactHash());
+            var notes = stores.notes().guardedBy(owner::require);
+            connectors.resolveRetained(notes, configured.primary(), notes.origin(configured.primary()));
             owner.require();
         }
         if(owner.physical!=null){
@@ -1528,9 +2088,35 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
             owner.physical.close();owner.physical=null;
             before=current.chains().load(owner.prepared.chainId()).orElseThrow(ScopedPipelineCaptureCoordinator::refused);
         }
-        if(before.epoch()>0 && before.checkpoint()==null)throw new TapstateException(IoError.SRS_CHECKPOINT_UNPROVEN,Map.of("chain",owner.prepared.chainId()),null);
+        if (before.epoch() > 0 && before.checkpoint() == null && before.resumeOverride() == null)
+            throw new TapstateException(IoError.SHARED_CDC_START_CHECKPOINT_UNPROVEN, Map.of("chain", chainId), null);
+        if (firstSharedEpoch(owner, before)) {
+            var unopened = before;
+            var streams = servingSelection(unopened, requested);
+            var first = new NativeSrsCaptureRunUnit.FirstEpoch(unopened,
+                    () -> publishFirstEpoch(current, owner, unopened, streams));
+            owner.configured = configured.retained();
+            startPreparedTail(owner, unopened, configured, openingFailure, recoverMismatch, streams, first);
+            return configured.startupArtifact() == null ? null : configured;
+        }
         SrsChainState opened;
-        if (admitted) {
+        if (owner.handoff != null && before.checkpoint() == null) {
+            var handoff = owner.handoff;
+            opened = current.consumers().reopenConnectorHandoffEpoch(handoff.original(), handoff.candidate(),
+                    handoff.pipeline(), owner.fence, before.epoch(), requested).orElseThrow(ScopedPipelineCaptureCoordinator::refused);
+        } else if (startupTail != null) {
+            var published = current.chains().openServingEpochForStartup(chainId, before.epoch(),
+                    before.consumerRevision(), requested, owner.fence);
+            if (published.isEmpty()) {
+                var refreshed = current.consumers().attachedWithChain(chainId);
+                if (refreshed.chain().epoch() != before.epoch()) throw refused();
+                var refreshedTables = requestedTables(refreshed.topology());
+                if (refreshedTables.isEmpty()) return null;
+                published = current.chains().openServingEpochForStartup(chainId, refreshed.chain().epoch(),
+                        refreshed.chain().consumerRevision(), refreshedTables, owner.fence);
+            }
+            opened = published.orElseThrow(ScopedPipelineCaptureCoordinator::refused);
+        } else if (admitted) {
             opened = current.chains().openServingEpoch(chainId, before.epoch(), requested, owner.fence)
                     .orElseThrow(ScopedPipelineCaptureCoordinator::refused);
         } else {
@@ -1545,18 +2131,61 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         return configured.startupArtifact() == null ? null : configured;
     }
 
+    private static Set<String> requestedTables(SrsConsumerTopology topology) {
+        var requested = new TreeSet<String>();
+        topology.consumers().forEach(member -> requested.addAll(member.tables()));
+        return requested;
+    }
+
+    private boolean firstSharedEpoch(Owner owner, SrsChainState state) {
+        return stores.sources().supportsAdmittedCaptureStartup() && !owner.positionEditsRestricted
+                && owner.handoff == null && state.epoch() == 0 && state.resumeToken() == null;
+    }
+
+    private static Set<String> servingSelection(SrsChainState state, Set<String> requested) {
+        var tables = new TreeSet<>(state.requestedTables());
+        tables.addAll(requested);
+        return tables;
+    }
+
+    private SrsChainState publishFirstEpoch(SrsStores current, Owner owner, SrsChainState unopened,
+            Set<String> streams) {
+        var chain = unopened.miningChainId();
+        var published = current.chains().openServingEpochForStartup(chain, 0, unopened.consumerRevision(), streams, owner.fence);
+        if (published.isPresent()) return published.orElseThrow();
+
+        var refreshed = current.consumers().attachedWithChain(chain);
+        if (!firstSharedEpoch(owner, refreshed.chain())) throw refused();
+        var demand = requestedTables(refreshed.topology());
+        if (demand.isEmpty() || !servingSelection(refreshed.chain(), demand).equals(streams))
+            throw new RingNotOpenYet(new CaptureId(owner.prepared.captureId()));
+        return current.chains().openServingEpochForStartup(chain, 0, refreshed.chain().consumerRevision(), streams, owner.fence)
+                .orElseThrow(() -> new RingNotOpenYet(new CaptureId(owner.prepared.captureId())));
+    }
+
     private void startPreparedTail(Owner owner, SrsChainState opened, ConfiguredCaptureRun opening,
             java.util.function.Consumer<io.tapstate.core.common.FailureFact> openingFailure, boolean recoverMismatch) {
+        startPreparedTail(owner, opened, opening, openingFailure, recoverMismatch, opened.servingTables(), null);
+    }
+
+    private void startPreparedTail(Owner owner, SrsChainState opened, ConfiguredCaptureRun opening,
+            java.util.function.Consumer<io.tapstate.core.common.FailureFact> openingFailure, boolean recoverMismatch,
+            Set<String> streams, NativeSrsCaptureRunUnit.FirstEpoch first) {
         owner.require();if(owner.physical!=null || owner.configured==null || !opened.miningChainId().equals(owner.prepared.chainId()))throw refused();
-        var config=new CaptureConfig(owner.config.connectorId(),owner.config.settings(),opened.servingTables().stream().sorted().toList(),owner.config.node(),owner.config.sharedNotes(),owner.config.nodeConfig());
+        var config=owner.config.forStreams(streams.stream().sorted().toList());
         var start=opened.resumeToken()==null?CaptureStart.present():CaptureStart.resume(new SourcePosition(opened.resumeToken()));
-        var physical=new Physical(owner);owner.physical=physical;var notes=owner.configured;
+        var physical=new Physical(owner);owner.physical=physical;
         var captured = new AtomicReference<io.tapstate.core.common.FailureFact>();
         boolean lockedStartup = Thread.holdsLock(this);
         java.util.function.Function<io.tapstate.runtime.srs.SrsCaptureWriter, CapturePort> open = writer -> {
-            CapturePort port=ports.open(opening,config,physical.guard,null,actual -> writer.prepare(actual,notes.modelComparison(config,stores.notes(),connectors,physical.guard)));
+            CapturePort port=ports.open(opening,config,physical.guard,null,actual -> writer.prepare(actual,opening.preparedModelComparison(config,stores.notes(),connectors,physical.guard)));
             if(port instanceof io.tapstate.adapters.pdk.PdkCapturePort pdk){
-                pdk.withOpeningFailure(captured::set);
+                pdk.withOpeningFailure(captured::set).withReadRetries(retryPolicies)
+                        .withStreamRecovery(failure -> {
+                            if (owner.physical == physical && physical.live.get()) owner.retry.interrupted(failure);
+                        }, () -> {
+                            if (owner.physical == physical && physical.live.get()) owner.retry.recovered();
+                        }, owner.retry::inProgress);
                 if (lockedStartup) pdk.withDeferredPreflightClose(SrsBaselineModelMismatch.class::isInstance);
                 if (owner.identity != null) {
                     physical.reports=operations.open(owner.identity,owner.prepared.captureId()+":stream",physical::requireReport,physical::requireReportLocal);
@@ -1566,7 +2195,9 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
             return port;
         };
         try {
-            physical.tail = opening.startupArtifact() == null
+            physical.tail = first != null
+                    ? runtime.startFirstTail(stores.scope(), first, owner.fence, config, open, physical.guard, opening.startupArtifact() != null)
+                    : opening.startupArtifact() == null
                     ? runtime.startTail(stores.scope(), opened, owner.fence, config, start, open, physical.guard, owner.positionEditsRestricted)
                     : runtime.startTail(stores.scope(), opened, owner.fence, config, start, open, physical.guard, owner.positionEditsRestricted, true);
         } catch(RuntimeException|Error failure) {
@@ -1649,19 +2280,52 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         }
     }
 
-    private synchronized void maintain() {
+    private record ForeignCheck(Session session, Source source, WorkloadClaimFence fence, boolean live, Throwable failure) {}
+
+    private Map<Source, ForeignCheck> checkForeignCaptures() {
+        var selected = new ArrayList<ForeignCheck>();
+        synchronized (this) {
+            if (closed.get()) return Map.of();
+            for (var session : sessions.values()) if (!session.starting && session.failure.get() == null && !session.ended.get())
+                for (var source : session.sources.values()) if (source.shared
+                        && (source.owner == null || source.owner.ended.get() && !source.owner.handingOff))
+                    selected.add(new ForeignCheck(session, source, source.foreign, false, null));
+        }
+        var checked = new HashMap<Source, ForeignCheck>();
+        for (var original : selected) {
+            boolean live = false;
+            Throwable failure = null;
+            try {
+                requireSession(original.session());
+                if (original.fence() != null) {
+                    try { execution.authorization().requireCapture(stores.scope(), original.fence()); live = true; }
+                    catch (TapstateException expired) { /* Re-read the same prepared capture before takeover. */ }
+                }
+            } catch (RuntimeException | Error failed) { failure = failed; }
+            checked.put(original.source(), new ForeignCheck(original.session(), original.source(), original.fence(), live, failure));
+        }
+        return checked;
+    }
+
+    private void maintain() {
+        applyMaintenance(checkForeignCaptures());
+    }
+
+    private synchronized void applyMaintenance(Map<Source, ForeignCheck> foreign) {
         if(closed.get())return;
         for(var session:List.copyOf(sessions.values()))if(!session.starting && session.failure.get()==null && !session.ended.get())for(var source:session.sources.values())if(source.shared && (source.owner==null || source.owner.ended.get() && !source.owner.handingOff)) {
             var openingFailure = new AtomicReference<io.tapstate.core.common.FailureFact>();
             try {
-                requireSession(session);
-                if(source.foreign!=null)try {execution.authorization().requireCapture(stores.scope(),source.foreign);continue;}catch(TapstateException expired) { /* Re-read this same prepared capture before any takeover. */ }
+                var check = foreign.get(source);
+                if (check == null || check.session() != session || sessions.get(session.original) != session
+                        || !Objects.equals(check.fence(), source.foreign)) continue;
+                if (check.failure() != null) throwFailure(check.failure());
+                if (check.live()) continue;
+                requireSessionLocal(session);
                 var prepared=stores.preparations().load(source.prepared);source.owner=owner(session,source,prepared);
                 if (source.owner != null) {
                     source.owner.positionEditsRestricted |= source.positionEditsRestricted;
-                    source.owner.origin = session.original;
-                    source.owner.config = source.selected.config().at(new PipelineNode(session.original.pipelineId(), source.id))
-                            .sharing(new SharedNotes(source.prepared.canonicalChainId(), List.of()));
+                    bindOpener(source.owner, session, source);
                 }
             } catch (RingNotOpenYet pending) {
                 // The original owner is still opening or closing its physical tail.
@@ -1674,7 +2338,48 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         for (var owner : List.copyOf(owners.values())) {
             if (owner.prepared.mode() == CapturePreparation.Mode.SHARED_SRS
                     && (!owner.ended.get() || owner.handingOff || owner.maintenanceRetirementPending))
-                scheduleOwnerOperation(owner, () -> maintainOwner(owner));
+                scheduleMaintenance(owner);
+        }
+    }
+
+    private void scheduleMaintenance(Owner owner) {
+        if (ownerOperations.isShutdown() || owner.stopping) return;
+        var physical = owner.physical;
+        var current = owner.controlStores;
+        if (owner.ended.get() || owner.drainingReports() || owner.retry.waiting() || current == null
+                || physical == null || !physical.live.get() || physical.tail == null || physical.failureFact().isPresent()) {
+            scheduleOwnerOperation(owner, () -> maintainOwner(owner));
+            return;
+        }
+        if (owner.retentionRead != null) return;
+        long revision = owner.demandRevision;
+        owner.retentionRead = CompletableFuture.runAsync(() -> {
+            try {
+                var sample = readMaintenanceSample(owner, current);
+                CompletableFuture<Void> reservation;
+                synchronized (this) {
+                    // A new attachment, physical replacement or retirement invalidates the sample, including its failure.
+                    if (hostClosing || owners.get(owner.prepared.captureId()) != owner || owner.stopping
+                            || owner.ended.get() || owner.drainingReports() || owner.demandRevision != revision
+                            || owner.physical != physical || !physical.live.get()) return;
+                    reservation = reserveOwnerOperation(owner);
+                }
+                try { maintainOwner(owner, sample); }
+                finally { finishOwnerOperation(owner, reservation); }
+            } finally {
+                synchronized (this) { owner.retentionRead = null; }
+            }
+        }, ownerOperations);
+    }
+
+    private record MaintenanceSample(SrsStores stores, SrsConsumerStore.RetentionSnapshot snapshot, Throwable failure) {}
+
+    private MaintenanceSample readMaintenanceSample(Owner owner, SrsStores current) {
+        try {
+            owner.require();
+            return new MaintenanceSample(current, retentionSnapshot(owner, current), null);
+        } catch (RuntimeException | Error failure) {
+            return new MaintenanceSample(current, null, failure);
         }
     }
 
@@ -1702,7 +2407,9 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         attempt.complete(null);
     }
 
-    private void maintainOwner(Owner owner) {
+    private void maintainOwner(Owner owner) { maintainOwner(owner, null); }
+
+    private void maintainOwner(Owner owner, MaintenanceSample sample) {
         if (owner.ended.get()) {
             try {
                 if (owner.handingOff) finishLost(owner);
@@ -1725,7 +2432,8 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
             var physical = owner.physical;
             var failure = physical == null ? Optional.<io.tapstate.core.common.FailureFact>empty() : physical.failureFact();
             if (failure.isEmpty()) {
-                maintainTail(owner, openingFailure::set);
+                if (owner.retry.waiting()) recoverSharedRead(owner, physical, openingFailure);
+                else maintainTail(owner, sample, openingFailure::set);
                 return;
             }
             var fact = failure.orElseThrow();
@@ -1748,6 +2456,33 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         }
     }
 
+    private void recoverSharedRead(Owner owner, Physical physical, AtomicReference<FailureFact> openingFailure) {
+        if (physical != null) {
+            owner.finishCheckpointingForRetirement();
+            physical.close();
+            owner.physical = null;
+        }
+        if (!owner.demand.get() && !needed(owner)) {
+            retireMaintainedOwner(owner);
+            return;
+        }
+        var pending = owner.retry.decision(streamRetryPolicy());
+        if (pending == null) return;
+        if (pending.delay() == null) {
+            markOwnerFailure(owner, pending.failure());
+            retireMaintainedOwner(owner);
+            return;
+        }
+        if (!pending.delay().isZero()) return;
+        owner.retry.attempting();
+        LOG.info("Reopening shared capture {} from its durable checkpoint", owner.prepared.captureId());
+        try {
+            maintainTail(owner, null, openingFailure::set);
+        } catch (RuntimeException opening) {
+            if (!owner.retry.waiting() || owner.physical != null) throw opening;
+        }
+    }
+
     private void markOwnerFailure(Owner owner, io.tapstate.core.common.FailureFact failure) {
         synchronized (this) {
             for (var session : sessions.values()) {
@@ -1766,19 +2501,28 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         synchronized (this) { owners.remove(owner.prepared.captureId(), owner); }
     }
 
-    private void maintainTail(Owner owner,
-            java.util.function.Consumer<io.tapstate.core.common.FailureFact> openingFailure) {
-        var current = tailStores(owner);
-        String chainId = owner.prepared.chainId();
-        SrsConsumerStore.RetentionSnapshot snapshot = null;
+    private SrsConsumerStore.RetentionSnapshot retentionSnapshot(Owner owner, SrsStores current) {
         try {
-            snapshot = current.consumers().retentionSnapshot(chainId).orElse(null);
+            return current.consumers().retentionSnapshot(owner.prepared.chainId()).orElse(null);
         } catch (TapstateException unavailable) {
             if (unavailable.code() != IoError.STORE_UNAVAILABLE) throw unavailable;
             owner.require();
+            return null;
         }
+    }
+
+    private void maintainTail(Owner owner, MaintenanceSample sample,
+            java.util.function.Consumer<io.tapstate.core.common.FailureFact> openingFailure) {
+        if (sample != null && sample.failure() != null) throwFailure(sample.failure());
+        var current = sample == null ? tailStores(owner) : sample.stores();
+        var snapshot = sample == null ? retentionSnapshot(owner, current) : sample.snapshot();
+        String chainId = owner.prepared.chainId();
         var original = owner.physical;
-        ensureTail(owner, current, false, snapshot, openingFailure, false);
+        try {
+            ensureTail(owner, current, false, snapshot, openingFailure, false);
+        } catch (RingNotOpenYet changedSelection) {
+            return;
+        }
         try {
             // An epoch change replaces the physical tail. Read retention floors again for the new epoch.
             if (snapshot != null && owner.physical == original)
@@ -1845,6 +2589,15 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
     }
 
     private void stop(Session session, Long shutdownDeadline) {
+        CompletableFuture<Void> opening = null;
+        synchronized (this) {
+            if (session.starting && session.handoffFinished != null) {
+                session.ended.set(true);
+                if (session.readers != null) session.readers.cancel();
+                opening = session.handoffFinished;
+            }
+        }
+        if (opening != null) ShutdownAwait.future(opening, shutdownDeadline == null ? ShutdownAwait.deadline() : shutdownDeadline);
         synchronized (this) {
             if (sessions.get(session.original) != session) return;
             if (session.starting || session.stopping) throw refused();
@@ -1868,9 +2621,15 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
     private void stopSessionIo(Session session) {
         Throwable first = null;
         stores.boundedLoads().forget(session.original);
+        if (session.readers != null) first = cleanup(first, session.readers::close);
         for (var source : session.sources.values()) {
             if (source.run != null) first = cleanup(first, () -> runtime.stopSnapshot(source.run));
             if (source.guard != null) first = cleanup(first, () -> runtime.stopOpenings(source.guard));
+            if (source.retainedPort instanceof AutoCloseable port) first = cleanup(first, () -> {
+                try { port.close(); }
+                catch (RuntimeException failure) { throw failure; }
+                catch (Exception failure) { throw StorageRuntime.unavailable(); }
+            });
             if (session.bindings != null)
                 first = cleanup(first, () -> buffer.release(PipelineCaptureBindings.bufferKey(session.original,source.id)));
         }
@@ -1895,7 +2654,12 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
             else ShutdownAwait.future(preceding, shutdownDeadline);
         }
         try {
-            if (!owner.ended.get() && needed(owner)) return;
+            try {
+                if (!owner.ended.get() && needed(owner)) return;
+            } catch (TapstateException fenced) {
+                // Handoff may end this exact shared owner while Stop holds its retirement reservation.
+                if (!owner.ended.get() || !duringHandoff(owner, fenced)) throw fenced;
+            }
             owner.finishCheckpointingForRetirement();
             owner.ended.set(true);
             owner.release();

@@ -1,5 +1,8 @@
-"""Cloud dev publication must follow the actual distribution-completeness check."""
+"""Verify release prerequisites and the behavior of optional jobs."""
 
+import ast
+from graphlib import TopologicalSorter
+from itertools import product
 from pathlib import Path
 import re
 import unittest
@@ -21,16 +24,51 @@ def jobs_of(workflow):
     }
 
 
+def prerequisites(body):
+    match = re.search(r"^    needs: ([^\n]+)$", body, re.MULTILINE)
+    return [name.strip() for name in match[1].strip("[] ").split(",")] if match else []
+
+
+def job_condition(body):
+    found = re.search(r"^    if: (.*(?:\n {6}[^\n]+)*)", body, re.MULTILINE)
+    return " ".join(found[1].removeprefix(">-").split()) if found else ""
+
+
 def ancestors(jobs, name, visiting=()):
     assert name not in visiting, f"cyclic release dependencies: {visiting + (name,)}"
-    match = re.search(r"^    needs: ([^\n]+)$", jobs[name], re.MULTILINE)
-    parents = match.group(1).strip("[] ").split(",") if match else []
     result = set()
-    for parent in (value.strip() for value in parents):
+    for parent in prerequisites(jobs[name]):
         assert parent in jobs, f"unknown prerequisite: {parent}"
         result.add(parent)
         result.update(ancestors(jobs, parent, visiting + (name,)))
     return result
+
+
+def simulate_release(workflow, inputs, forced_results=None):
+    """Evaluate the release jobs without running their steps or accessing GitHub."""
+    jobs = jobs_of(workflow)
+    results = {}
+    outputs = {"version": "test-version", "is_latest": "true", "release_sonar": "true"}
+    for name in TopologicalSorter({name: prerequisites(body) for name, body in jobs.items()}).static_order():
+        condition = job_condition(jobs[name])
+        cancelled = "cancelled" in results.values()
+        # GitHub's implicit success() observes skipped indirect prerequisites too.
+        if not re.search(r"\b(?:always|cancelled)\(\)", condition):
+            if cancelled or any(results[parent] != "success" for parent in ancestors(jobs, name)):
+                results[name] = "skipped"
+                continue
+        expression = condition.replace("always()", "True").replace("cancelled()", str(cancelled))
+        expression = re.sub(r"needs\.([\w-]+)\.result", lambda match: repr(results[match[1]]), expression)
+        expression = re.sub(r"needs\.version\.outputs\.([\w-]+)", lambda match: repr(outputs[match[1]]), expression)
+        expression = re.sub(r"inputs\.([\w-]+)", lambda match: repr(inputs.get(match[1], "")), expression)
+        expression = re.sub(r"!(?!=)", " not ", expression.replace("&&", " and ").replace("||", " or "))
+        parsed = ast.parse(expression.strip() or "True", mode="eval")
+        allowed = (ast.Expression, ast.BoolOp, ast.UnaryOp, ast.Compare, ast.Eq, ast.NotEq,
+                   ast.And, ast.Or, ast.Not, ast.Constant)
+        assert all(isinstance(node, allowed) for node in ast.walk(parsed)), f"unsupported release guard: {condition}"
+        admitted = eval(compile(parsed, "<release guard>", "eval"), {"__builtins__": {}})
+        results[name] = (forced_results or {}).get(name, "success") if admitted else "skipped"
+    return results
 
 
 def completeness_check(jobs):
@@ -55,9 +93,25 @@ def require_completeness_before_dev(workflow, distribution):
     assert holder in ancestors(jobs, "cloud-dev"), (
         f"distribution-completeness gate ({holder}) must succeed before Cloud dev publication"
     )
+    night = "needs.nightly.result == 'success' || (!inputs.check-nightly && inputs.maintenance-tag == '' && needs.nightly.result == 'skipped')"
+    pinned = "!cancelled() && needs.version.result == 'success'"
+    published = f"{pinned} && needs.publish.result == 'success'"
+    allowed = {
+        "nightly": "inputs.check-nightly || inputs.maintenance-tag != ''",
+        "cloud-dev": "!cancelled() && inputs.build-cloud-dev && needs.version.result == 'success' && needs.draft.result == 'success'",
+        "cli-native": f"{pinned} && ({night})",
+        "release-images": f"{pinned} && ({night})",
+        "gates": f"{pinned} && ({night}) && needs.cli-native.result == 'success' && needs.release-images.result == 'success'",
+        "draft": f"{pinned} && needs.cli-native.result == 'success' && needs.release-images.result == 'success' && needs.gates.result == 'success'",
+        "approve": (f"{pinned} && needs.draft.result == 'success' && "
+                    "(needs.cloud-dev.result == 'success' || (!inputs.build-cloud-dev && needs.cloud-dev.result == 'skipped'))"),
+        "publish": f"{pinned} && needs.draft.result == 'success' && needs.approve.result == 'success'",
+        "satellites": published,
+        "cloud-ghcr": f"{pinned} && needs.release-images.result == 'success' && needs.satellites.result == 'success'",
+    }
     for name in ancestors(jobs, "cloud-ghcr") | {"cloud-ghcr"}:
-        assert not re.search(r"^    (?:if|continue-on-error):", jobs[name], re.MULTILINE), (
-            f"{name} must not override failed-prerequisite blocking"
+        assert job_condition(jobs[name]) == allowed.get(name, "") and not re.search(r"^    continue-on-error:", jobs[name], re.M), (
+            f"{name} must block all failed prerequisites and only allow its disabled optional job to skip"
         )
     assert {"release-images", "gates"} <= ancestors(jobs, "draft")
     assert "cloud-dev" in ancestors(jobs, "approve")
@@ -71,6 +125,41 @@ class CloudDevReleaseGatesTest(unittest.TestCase):
 
     def test_a_failed_distribution_check_blocks_dev_and_approval(self):
         require_completeness_before_dev(self.workflow, self.distribution)
+
+    def test_disabling_options_only_skips_the_selected_jobs(self):
+        for main_ci, nightly, cloud_dev in product((False, True), repeat=3):
+            inputs = {"check-main-ci": main_ci, "check-nightly": nightly, "build-cloud-dev": cloud_dev}
+            with self.subTest(inputs=inputs):
+                results = simulate_release(self.workflow, inputs)
+                expected_skips = {
+                    name for name, enabled in (("nightly", nightly), ("cloud-dev", cloud_dev)) if not enabled
+                }
+                self.assertEqual(expected_skips, {name for name, result in results.items() if result == "skipped"})
+
+    def test_rejection_and_cancellation_block_publication_even_if_optional_jobs_were_skipped(self):
+        for nightly, cloud_dev in product((False, True), repeat=2):
+            inputs = {"check-main-ci": False, "check-nightly": nightly, "build-cloud-dev": cloud_dev}
+            for verdict in ("failure", "cancelled"):
+                with self.subTest(inputs=inputs, verdict=verdict):
+                    results = simulate_release(self.workflow, inputs, {"approve": verdict})
+                    self.assertEqual(verdict, results["approve"])
+                    for name in ("publish", "satellites", "cloud-ghcr", "write-back", "release-sonar"):
+                        self.assertEqual("skipped", results[name], name)
+                    self.assertEqual("success", results["cleanup"])
+
+    def test_maintenance_cannot_skip_full_nightly(self):
+        inputs = {"maintenance-tag": "v0.9.0", "check-nightly": False, "build-cloud-dev": False}
+        results = simulate_release(self.workflow, inputs, {"nightly": "failure"})
+        self.assertEqual("failure", results["nightly"])
+        self.assertEqual("skipped", results["publish"])
+
+    def test_failed_required_jobs_block_approval(self):
+        inputs = {"check-main-ci": True, "check-nightly": True, "build-cloud-dev": True}
+        for job in ("version", "nightly", "cli-native", "release-images", "gates", "draft", "cloud-dev"):
+            with self.subTest(job=job):
+                results = simulate_release(self.workflow, inputs, {job: "failure"})
+                self.assertEqual("skipped", results["approve"])
+                self.assertEqual("skipped", results["publish"])
 
     def test_release_checks_have_no_temporary_exception(self):
         cli = CLI_WORKFLOW.read_text()
@@ -97,7 +186,9 @@ class CloudDevReleaseGatesTest(unittest.TestCase):
             require_completeness_before_dev(self.workflow, mutated)
 
     def test_bypassing_failed_prerequisites_is_detected(self):
-        mutated = self.workflow.replace("  cloud-dev:\n", "  cloud-dev:\n    if: always()\n", 1)
+        mutated = self.workflow.replace("      && needs.draft.result == 'success'\n    permissions:",
+                                        "    permissions:", 1)
+        self.assertNotEqual(self.workflow, mutated)
         with self.assertRaises(AssertionError):
             require_completeness_before_dev(mutated, self.distribution)
 

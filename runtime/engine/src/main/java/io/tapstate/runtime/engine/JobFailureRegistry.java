@@ -167,7 +167,7 @@ public final class JobFailureRegistry {
         }
     }
 
-    /** Reads only a slot attached while the concrete job was proved; never resolves or reattaches it. */
+    /** Reads the cause for loss reporting only from a slot attached while the concrete job was proved. */
     Optional<RetainedFailure> retainedRunFailure(String pipelineId, Serializable identity) {
         Slots slots = failures.get(pipelineId);
         return slots == null ? Optional.empty() : slots.retained(identity);
@@ -262,14 +262,13 @@ public final class JobFailureRegistry {
             this.registry = registry; this.pipelineId = pipelineId; this.slot = slot;
         }
         public void record(Throwable failure) {
-            if (slot != null) slot.capture(failure);
-            else if (registry != null) registry.record(pipelineId, failure);
+            if (registry != null) record(new FailureFact(failure));
         }
         public void record(Throwable failure, Map<String, Object> diagnostic) {
             record(new FailureFact(failure, diagnostic));
         }
         public void record(FailureFact fact) {
-            if (slot != null) slot.capture(fact);
+            if (slot != null) slot.captureScoped(fact, registry.member);
             else if (registry != null) registry.record(pipelineId, fact);
         }
         Optional<FailureFact> fact() {
@@ -311,6 +310,7 @@ public final class JobFailureRegistry {
         final long jobId;
         final Serializable identity;
         private FailureFact failure;
+        private FailureFact failureBeforeLoss;
         private boolean retired;
         Slot(String pipelineId, long jobId, Serializable identity) {
             this.pipelineId = pipelineId; this.jobId = jobId; this.identity = identity;
@@ -319,13 +319,26 @@ public final class JobFailureRegistry {
             return !retired && jobId == expectedJob && Objects.equals(identity, expectedIdentity);
         }
         synchronized Optional<RetainedFailure> retained(Serializable expectedIdentity) {
-            return !retired && jobId != 0 && identity != null && identity.equals(expectedIdentity)
-                    ? Optional.of(new RetainedFailure(failure == null ? null : failure.cause(), failure == null ? Map.of() : failure.diagnostic())) : Optional.empty();
+            if (retired || jobId == 0 || identity == null || !identity.equals(expectedIdentity)) {
+                return Optional.empty();
+            }
+            if (failureBeforeLoss == null) {
+                return Optional.of(new RetainedFailure(null, Map.of()));
+            }
+            return Optional.of(new RetainedFailure(failureBeforeLoss.cause(), failureBeforeLoss.diagnostic()));
         }
-        synchronized void capture(Throwable cause) { capture(new FailureFact(cause)); }
+        synchronized void captureScoped(FailureFact next, HazelcastInstance member) {
+            if (retired) return;
+            failure = Objects.requireNonNull(next, "failure");
+            // Loss reporting keeps the last cause recorded before this member was lost to OOM.
+            // Ordinary readers can still inspect failures recorded while the member is stopping.
+            if (MemberOutOfMemory.of(member).isEmpty()) {
+                failureBeforeLoss = next;
+            }
+        }
         synchronized void capture(FailureFact next) { if (!retired) failure = Objects.requireNonNull(next, "failure"); }
         synchronized Optional<FailureFact> fact() { return retired ? Optional.empty() : Optional.ofNullable(failure); }
         synchronized Optional<Throwable> get() { return fact().map(FailureFact::cause); }
-        synchronized void retire() { retired = true; failure = null; }
+        synchronized void retire() { retired = true; failure = null; failureBeforeLoss = null; }
     }
 }

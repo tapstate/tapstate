@@ -19,7 +19,7 @@ def script(body):
     return '\n'.join(line[10:] for line in command.splitlines())
 build=job('build'); reporter=job('sonarqube')
 assert not (root/'sonarqube.yml').exists(), 'duplicate Sonar workflow still exists'
-assert re.search(r'^    tags:\n      - [\'"]v\*[\'"]',text,re.M)
+assert not re.search(r'^    tags:', text, re.M)
 assert re.search(r'^  workflow_dispatch:',text,re.M)
 assert 'pull_request:' in text and '- main' in text
 assert 'matrix:' not in build and 'matrix:' not in reporter
@@ -29,7 +29,7 @@ def analysis_locks(ci_text, manual):
     assert not re.search(r'^concurrency:', ci_text, re.M), 'Sonar lock must not serialize the entire CI workflow'
     ci_build=block(ci_text,r'^  build:\n',r'^  [\w-]+:')
     lock=block(ci_build,r'^    concurrency:\n',r'^    \S')
-    assert "      group: ${{ format('sonarqube-{0}', github.event.pull_request.number || github.ref) }}" in lock
+    assert "      group: ${{ format('sonarqube-{0}', inputs.release-sonar && 'refs/heads/main' || github.event.pull_request.number || github.ref) }}" in lock
     assert re.search(r'^      cancel-in-progress: false$', lock, re.M), 'in-flight server analysis must finish'
     assert re.search(r'^      queue: max$', lock, re.M), 'multiple pending analyses must not replace each other'
     assert not re.search(r'^concurrency:', manual, re.M), 'manual analysis must lock its analysis job'
@@ -38,6 +38,11 @@ def analysis_locks(ci_text, manual):
     assert re.search(r'^      group: sonarqube-\$\{\{ inputs.pr \}\}$', manual_lock, re.M)
     assert re.search(r'^      cancel-in-progress: false$', manual_lock, re.M)
     assert re.search(r'^      queue: max$', manual_lock, re.M), 'manual analysis must retain the same queue policy'
+    fork_scanner = block(manual, r'^  analyze-fork:\n', r'^  [\w-]+:')
+    fork_lock = block(fork_scanner, r'^    concurrency:\n', r'^    \S')
+    assert fork_lock == manual_lock, 'fork and same-repository analysis must share the same queue'
+    fork_build = block(manual, r'^  build-fork:\n', r'^  [\w-]+:')
+    assert 'concurrency:' not in fork_build, 'fork builds must not lock the server analysis queue'
     for name in ('shard-plan', 'test-shards', 'sonarqube'):
         body=block(ci_text,r'^  '+name+r':\n',r'^  [\w-]+:')
         assert 'sonarqube-' not in body, 'tests and outcome reporting must not acquire the analysis lock'
@@ -45,7 +50,7 @@ manual=(root/'sonar-pr.yml').read_text()
 analysis_locks(text,manual)
 lock_mutations=0
 for target, original, replacement in [
-    ('ci', "      group: ${{ format('sonarqube-{0}', github.event.pull_request.number || github.ref) }}", '      group: unrelated-analysis'),
+    ('ci', "      group: ${{ format('sonarqube-{0}', inputs.release-sonar && 'refs/heads/main' || github.event.pull_request.number || github.ref) }}", '      group: unrelated-analysis'),
     ('ci', '      cancel-in-progress: false', '      cancel-in-progress: true'),
     ('ci', '      queue: max', '      queue: single'),
     ('ci', 'permissions:', 'concurrency: sonarqube-global\npermissions:'),
@@ -77,15 +82,18 @@ def subscribed(event, ref):
     if event=='workflow_dispatch':
         return True
     kind='tags' if ref.startswith('refs/tags/') else 'branches'
+    if not re.search(r'^    '+kind+r':', event_body, re.M):
+        return False
     patterns=block(event_body,r'^    '+kind+r':\n',r'^    \S')
     names=re.findall(r'^      - [\'"]?([^\'"\n]+?)[\'"]?$',patterns,re.M)
     return any(fnmatch.fnmatchcase(ref.split('/',2)[2], name) for name in names)
 for event,ref,expected in [('push','refs/heads/main',True),('pull_request','refs/heads/main',True),
-                           ('push','refs/tags/v1.2.3',True),('workflow_dispatch','refs/heads/main',True),
+                           ('push','refs/tags/v1.2.3',False),('workflow_dispatch','refs/heads/main',True),
                            ('workflow_dispatch','refs/heads/ws/example',True),
                            ('push','refs/heads/ws/example',False),('push','refs/tags/other',False)]:
     assert subscribed(event,ref)==expected, (event,ref,'workflow trigger changed')
-assert '        if:' not in step(build,'Check secret availability'), 'every subscribed event evaluates secret availability'
+docs_guard = "        if: needs.shard-plan.outputs.docs-only != 'true'"
+assert docs_guard in step(build,'Check secret availability').splitlines(), 'every full-CI event evaluates secret availability'
 for output, source in [('sonar-enabled','steps.guard.outputs.run'),('sonar-outcome','steps.analyze.outcome')]:
     assert '      '+output+': ${{ '+source+' }}' in build.splitlines(), 'analysis output binding changed: '+output
 for variable, output in [('SONAR_ENABLED','sonar-enabled'),('SONAR_OUTCOME','sonar-outcome')]:
@@ -94,21 +102,21 @@ assert 'needs: build' in reporter and 'always()' in reporter
 assert 'sonarqube-' in text and 'cancel-in-progress: true' not in text
 admit=step(build,'Admit the complete report and coverage set'); analyze=step(build,'Analyze admitted coverage')
 assert 'ci-aggregate.sh verify' in admit and '--artifacts' in admit and '--restore .' in admit
-assert '        if:' not in admit and 'continue-on-error:' not in admit, 'admission must always gate coverage and analysis'
+assert docs_guard in admit.splitlines() and 'continue-on-error:' not in admit, 'admission must gate every full-CI analysis'
 assert len(re.findall(r'ci-aggregate\.sh verify|sonar-inputs\.sh', build))==1, 'artifact admission must execute exactly once'
 assert build.index('Admit the complete report and coverage set') < build.index('Merge coverage from every declared shard') < build.index('Analyze admitted coverage')
 assert 'mvn -B -Dmaven.repo.local="$RUNNER_TEMP/m2" sonar:sonar' in analyze
 assert not re.search(r'\bmvn\b[^\n]*\bverify\b',analyze)
-assert 'continue-on-error: true' in analyze
+assert 'continue-on-error: ${{ !inputs.release-sonar }}' in analyze
 assert "steps.guard.outputs.run == 'true'" in analyze
-assert '-Dsonar.projectVersion=${GITHUB_REF_NAME#v}' in analyze
+assert 'sonar-version.sh release "${GITHUB_REF_NAME#v}" "$GITHUB_SHA"' in analyze
 assert 'steps.analyze.outcome' in build and 'steps.guard.outputs.run' in build
 comment=step(build,'Comment quality gate on PR')
 assert "steps.analyze.outcome != 'skipped'" in comment and 'always()' in comment
 assert 'types=BUG' not in comment, 'PR comment must not hide non-BUG findings'
 assert 'resolved=false&ps=100' in comment
 upload=step(build,'Upload SonarQube PR findings report')
-assert "if: always() && steps.sonar-comment.outputs.findings_path != ''" in upload
+assert "if: ${{ needs.shard-plan.outputs.docs-only != 'true' && (always() && steps.sonar-comment.outputs.findings_path != '') }}" in upload
 assert 'continue-on-error: true' in upload and 'uses: actions/upload-artifact@v4' in upload
 assert 'name: ${{ steps.sonar-comment.outputs.findings_name }}' in upload
 assert 'path: ${{ steps.sonar-comment.outputs.findings_path }}' in upload
@@ -299,11 +307,18 @@ with tempfile.TemporaryDirectory() as tmp:
         ('success','false','skipped',0),
     ]:
         summary=Path(tmp)/'summary'; summary.write_text('')
-        env=dict(os.environ,BUILD_RESULT=build_result,SONAR_ENABLED=enabled,SONAR_OUTCOME=outcome,GITHUB_STEP_SUMMARY=str(summary))
+        env=dict(os.environ,DOCS_ONLY='false',BUILD_RESULT=build_result,SONAR_ENABLED=enabled,SONAR_OUTCOME=outcome,GITHUB_STEP_SUMMARY=str(summary))
         run=subprocess.run(['bash','-e','-c',command],env=env,capture_output=True,text=True)
         assert (run.returncode==0)==(expect==0),run.stdout+run.stderr
         if enabled=='false' and build_result=='success':
             assert 'not evaluated' in summary.read_text(), 'missing-secret success must remain explicit'
+    for build_result in ('success', 'failure', 'cancelled', 'skipped'):
+        summary=Path(tmp)/'summary'; summary.write_text('')
+        env=dict(os.environ,DOCS_ONLY='true',BUILD_RESULT=build_result,SONAR_ENABLED='',SONAR_OUTCOME='',GITHUB_STEP_SUMMARY=str(summary))
+        run=subprocess.run(['bash','-e','-c',command],env=env,capture_output=True,text=True)
+        assert (run.returncode==0)==(build_result=='success'), 'docs route must not mask a failed build gate'
+        if build_result=='success':
+            assert 'not evaluated for documentation-only changes' in summary.read_text()
 guard=script(step(build,'Check secret availability'))
 with tempfile.TemporaryDirectory() as tmp:
     for token, host, fork, expected in [('', '', 'true', 'false'), ('', '', 'false', 'false'), ('token', '', 'false', 'false'), ('token', 'https://example.invalid', 'false', 'true')]:
@@ -319,12 +334,26 @@ with tempfile.TemporaryDirectory() as tmp:
             assert ('comes from a fork' if fork=='true' else 'not configured') in summary.read_text()
         else:
             assert not summary.read_text()
+    output=Path(tmp)/'output'; output.write_text('')
+    env=dict(os.environ,SONAR_TOKEN='token',SONAR_HOST_URL='https://example.invalid',
+             GITHUB_REF='refs/heads/maintenance/0.9',GITHUB_OUTPUT=str(output))
+    run=subprocess.run(['bash','-e','-c',guard],env=env,capture_output=True,text=True)
+    assert run.returncode==0 and output.read_text().strip()=='run=false', run.stdout+run.stderr
+    for build_result in ('success', 'failure'):
+        summary=Path(tmp)/'summary'; summary.write_text('')
+        env=dict(os.environ,GITHUB_REF='refs/heads/maintenance/0.9',DOCS_ONLY='false',
+                 BUILD_RESULT=build_result,SONAR_ENABLED='false',SONAR_OUTCOME='skipped',
+                 GITHUB_STEP_SUMMARY=str(summary))
+        run=subprocess.run(['bash','-e','-c',command],env=env,capture_output=True,text=True)
+        assert (run.returncode==0)==(build_result=='success'), run.stdout+run.stderr
+        if build_result=='success':
+            assert 'not evaluated for maintenance branch pushes' in summary.read_text()
     # Run the real scanner command against a Maven recorder: no test lifecycle is
-    # hidden in the command and the release version still reaches the server.
+    # hidden in the command. The release profile is covered by the release fixture.
     recorder=Path(tmp)/'mvn'
     recorder.write_text('#!/usr/bin/env bash\nprintf \"%s\\n\" \"$@\" > \"$RECORDED_ARGS\"\n')
     recorder.chmod(0o755)
-    for ref_type, ref_name in [('tag','v1.2.3'),('branch','main')]:
+    for ref_type, ref_name in [('branch','main')]:
         args=Path(tmp)/'args'
         env=dict(os.environ,PATH=tmp+os.pathsep+os.environ['PATH'],SONAR_TOKEN='token',SONAR_HOST_URL='https://example.invalid',RUNNER_TEMP=tmp,GITHUB_REF_TYPE=ref_type,GITHUB_REF_NAME=ref_name,GITHUB_EVENT_NAME='pull_request' if ref_type=='branch' else 'push',GITHUB_REF='refs/pull/1/merge' if ref_type=='branch' else 'refs/tags/'+ref_name,RECORDED_ARGS=str(args))
         run=subprocess.run(['bash','-e','-c',script(analyze)],env=env,capture_output=True,text=True)
@@ -334,7 +363,7 @@ with tempfile.TemporaryDirectory() as tmp:
         assert '-Dmaven.repo.local='+tmp+'/m2' in values
         assert '-Dsonar.projectKey=tapstate' in values
         assert '-Dsonar.qualitygate.wait=true' in values, 'scanner must wait for the measured quality gate'
-        assert ('-Dsonar.projectVersion=1.2.3' in values)==(ref_type=='tag')
+        assert not any(arg.startswith('-Dsonar.projectVersion=') for arg in values)
     recorder.write_text('#!/usr/bin/env bash\nexit 23\n')
     run=subprocess.run(['bash','-e','-c',script(analyze)],env=env,capture_output=True,text=True)
     assert run.returncode!=0, 'scanner failure was suppressed before the required check could see it'
@@ -351,6 +380,8 @@ with tempfile.TemporaryDirectory(prefix='sonar-revision-') as temporary:
     git('config','user.email','fixture@example.invalid');git('config','user.name','Fixture')
     (repo/'source').write_text('old');git('add','source');git('commit','-m','Old revision');old=git('rev-parse','HEAD')
     (repo/'source').write_text('new');git('commit','-am','New revision');new=git('rev-parse','HEAD')
+    scripts = repo / '.github/scripts'; scripts.mkdir(parents=True)
+    (scripts / 'sonar-version.sh').write_text('printf "%s\\n" 1.2.3')
     gh=commands/'gh'
     gh.write_text('''#!/usr/bin/env python3
 import json,os,sys
@@ -397,5 +428,5 @@ printf '%s' "${GH_TOKEN+present}${GITHUB_TOKEN+present}" > "$SCANNER_AUTH"
     revision_controls+=1
     calls=[json.loads(line) for line in api_log.read_text().splitlines()]
     assert calls and all(row==['api','--method','GET','repos/tapstate/tapstate/git/ref/heads/main','--jq','.object.sha'] for row in calls)
-print(f'sonar-workflow smoke: 7 event/ref cases, 26 runtime cases, {revision_controls} revision-order controls and {lock_mutations} lock mutations passed, including bounded comments and reports for complete and interrupted pagination')
+print(f'sonar-workflow smoke: 7 event/ref cases, 29 runtime cases, {revision_controls} revision-order controls and {lock_mutations} lock mutations passed, including bounded comments and reports for complete and interrupted pagination')
 PY

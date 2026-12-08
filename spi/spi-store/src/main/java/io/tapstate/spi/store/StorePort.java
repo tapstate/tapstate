@@ -21,17 +21,30 @@ public interface StorePort {
     record PipelineCatalogState(java.util.Optional<io.tapstate.core.lifecycle.Observation> observation,
             java.util.Optional<io.tapstate.core.lifecycle.DesiredState> desired,
             java.util.Optional<io.tapstate.core.common.TapstateException> intentFailure, boolean runningObservationUnavailable,
-            io.tapstate.core.lifecycle.PipelineState checkpoint, PipelineIntentScope scope) {
+            io.tapstate.core.lifecycle.PipelineState checkpoint, PipelineIntentScope scope, boolean completedStopClear,
+            io.tapstate.core.lifecycle.ObservationFailure stopClearFailure) {
+        public PipelineCatalogState(java.util.Optional<io.tapstate.core.lifecycle.Observation> observation,
+                java.util.Optional<io.tapstate.core.lifecycle.DesiredState> desired,
+                java.util.Optional<io.tapstate.core.common.TapstateException> intentFailure, boolean runningObservationUnavailable,
+                io.tapstate.core.lifecycle.PipelineState checkpoint, PipelineIntentScope scope, boolean completedStopClear) {
+            this(observation, desired, intentFailure, runningObservationUnavailable, checkpoint, scope, completedStopClear, null);
+        }
+        public PipelineCatalogState(java.util.Optional<io.tapstate.core.lifecycle.Observation> observation,
+                java.util.Optional<io.tapstate.core.lifecycle.DesiredState> desired,
+                java.util.Optional<io.tapstate.core.common.TapstateException> intentFailure, boolean runningObservationUnavailable,
+                io.tapstate.core.lifecycle.PipelineState checkpoint, PipelineIntentScope scope) {
+            this(observation, desired, intentFailure, runningObservationUnavailable, checkpoint, scope, false);
+        }
         public PipelineCatalogState(java.util.Optional<io.tapstate.core.lifecycle.Observation> observation,
                 java.util.Optional<io.tapstate.core.lifecycle.DesiredState> desired,
                 java.util.Optional<io.tapstate.core.common.TapstateException> intentFailure, boolean runningObservationUnavailable,
                 io.tapstate.core.lifecycle.PipelineState checkpoint) {
-            this(observation, desired, intentFailure, runningObservationUnavailable, checkpoint, null);
+            this(observation, desired, intentFailure, runningObservationUnavailable, checkpoint, null, false);
         }
         public PipelineCatalogState(java.util.Optional<io.tapstate.core.lifecycle.Observation> observation,
                 java.util.Optional<io.tapstate.core.lifecycle.DesiredState> desired,
                 java.util.Optional<io.tapstate.core.common.TapstateException> intentFailure, boolean runningObservationUnavailable) {
-            this(observation, desired, intentFailure, runningObservationUnavailable, null, null);
+            this(observation, desired, intentFailure, runningObservationUnavailable, null, null, false);
         }
     }
 
@@ -111,6 +124,10 @@ public interface StorePort {
      * make a pipeline nobody edited read as edited the moment the derivation changed.
      */
     DerivedSchemaStore derivedSchemas();
+
+    default DraftModelStore draftModels() {
+        throw new UnsupportedOperationException("draft model snapshots unavailable");
+    }
 
     /** The editor-only canvas layout store; it never changes a Pipeline artifact's content hash. */
     PipelineLayoutStore layouts();

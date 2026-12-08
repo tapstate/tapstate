@@ -16,8 +16,8 @@ final class PipelineRebuildCoordinator {
         void require(PipelineRebuildRequest original,Optional<OperatorRunManifest> manifest);
     }
     record Stores(ArtifactStore artifacts,SchemaStore schemas,PipelineStoreViews pipelines,SrsConsumerStore consumers,
-                  PipelineStateRebuilds configuration,PipelineCacheRebuilds cache) {
-        Stores {Objects.requireNonNull(artifacts);Objects.requireNonNull(schemas);Objects.requireNonNull(pipelines);Objects.requireNonNull(consumers);Objects.requireNonNull(configuration);Objects.requireNonNull(cache);}
+                  PipelineStateRebuilds configuration,PipelineCacheRebuilds cache,PipelineKeyMoveWindows windows) {
+        Stores {Objects.requireNonNull(artifacts);Objects.requireNonNull(schemas);Objects.requireNonNull(pipelines);Objects.requireNonNull(consumers);Objects.requireNonNull(configuration);Objects.requireNonNull(cache);Objects.requireNonNull(windows);}
     }
     private final Stores stores;
     private final PipelinePrivateNoteRetirement notes;
@@ -39,6 +39,9 @@ final class PipelineRebuildCoordinator {
         String operation=operationId(pass.intent());
         var request=new PipelineRebuildRequest(operation,pass.intent(),pass.claim(),state.epoch(),closure.inputs(),closure.dependencies());
         retired.require(request,manifest);requireActiveNode.run();
+        // Once begin freezes the old generation, cleanup can reclaim the only source
+        // cursor and batches that could prove whether an unacknowledged move settled.
+        stores.windows().requireClear(pass.scope().pipelineId());
         var original=stores.configuration().begin(request);
         try {
             return execute(original,manifest);
@@ -57,6 +60,8 @@ final class PipelineRebuildCoordinator {
         var pending=stores.configuration().pending(originalScope.pipelineId(),closure.inputs(),closure.dependencies());
         if(pending.isEmpty())return Optional.empty();
         if(!pending.orElseThrow().request().originalScope().equals(originalScope))throw fenced();
+        // An older server may have registered the operation before checking the interval.
+        stores.windows().requireClear(originalScope.pipelineId());
         return Optional.of(execute(pending.orElseThrow(),manifest));
     }
     private PipelinePreparation execute(PipelineRebuildPreparation original,Optional<OperatorRunManifest> manifest) {
@@ -71,11 +76,16 @@ final class PipelineRebuildCoordinator {
         var authored=StoredArtifacts.requirePipeline(snapshot,request.originalScope().pipelineId());
         var pipeline=PipelineInlining.inline(authored,snapshot);
         var desired=new HashMap<String,SourceResource>();
-        for(var ref:pipeline.sources())desired.put(RequiredNoteOwner.namespace(new PipelineNode(pipeline.id(),ref.binding()),PipelineNode.Purpose.CAPTURE),PipelineSourceConfig.effective(ref,StoredArtifacts.requireSource(snapshot,ref.id())));
+        var nodeConfigs=new HashMap<String,Map<String,Object>>();
+        for(var ref:pipeline.sources()) {
+            var namespace = RequiredNoteOwner.namespace(new PipelineNode(pipeline.id(),ref.binding()),PipelineNode.Purpose.CAPTURE);
+            desired.put(namespace,PipelineSourceConfig.effective(ref,StoredArtifacts.requireSource(snapshot,ref.id())));
+            nodeConfigs.put(namespace,ref.nodeConfig());
+        }
         if(pipeline.serve() instanceof ServeBlock.Inline serve && serve.sync()!=null)for(var sync:serve.sync())desired.put(
                 RequiredNoteOwner.namespace(new PipelineNode(pipeline.id(),PipelineConnectorNodes.syncNodeId(sync)),PipelineNode.Purpose.SYNC),StoredArtifacts.requireSource(snapshot,sync.source()));
         // View identity is retained here; its deployment-owned target is reconciled by the binding operation.
-        notes.reconcile(original,Map.copyOf(desired),guard);guard.run();stores.configuration().requirePending(original);
+        notes.reconcile(original,Map.copyOf(desired),nodeConfigs,guard);guard.run();stores.configuration().requirePending(original);
         var direct=clearingDirectPostgres(request,snapshot,authored,pipeline);
         if(!direct.isEmpty()) {
             var originalSources=stores.cache().originalDirectSources(original,currentNode);guard.run();
@@ -84,7 +94,7 @@ final class PipelineRebuildCoordinator {
                 String namespace = RequiredNoteOwner.namespace(new PipelineNode(pipeline.id(),ref.binding()),PipelineNode.Purpose.CAPTURE);
                 if (originalSources.contains(ref.binding()) && direct.containsKey(namespace)) retained.put(namespace,direct.get(namespace));
             }
-            if(!retained.isEmpty())notes.retireDirectPostgres(original,Map.copyOf(retained),guard);
+            if(!retained.isEmpty())notes.retireDirectPostgres(original,Map.copyOf(retained),nodeConfigs,guard);
         }
         var receipt=stores.cache().prepare(original,currentNode,ttl,clock.instant());guard.run();
         guard.run();return stores.configuration().complete(receipt);

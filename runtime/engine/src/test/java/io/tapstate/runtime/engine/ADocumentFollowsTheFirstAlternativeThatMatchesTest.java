@@ -16,6 +16,7 @@ import com.hazelcast.jet.core.ProcessorMetaSupplier;
 import com.hazelcast.jet.core.ProcessorSupplier;
 import com.hazelcast.jet.core.Vertex;
 import com.hazelcast.jet.core.Watermark;
+import io.tapstate.core.event.Bytes;
 import io.tapstate.core.event.Envelope;
 import io.tapstate.core.event.SourceOrder;
 import io.tapstate.core.model.Embed;
@@ -156,6 +157,53 @@ class ADocumentFollowsTheFirstAlternativeThatMatchesTest {
                 .containsEntry(5, "-");
     }
 
+    @Test
+    void anIncompleteCompositeAlternativeSkipsStateAndStillUsesTheFallback() {
+        var binary = new Bytes((byte) 4, new byte[]{1});
+        var incompleteLocation = row("loc_id", 1, "locn_code", "A",
+                "hub_code", null, "hub_uuid", binary, "name", "Fallback");
+        var matchingLocation = row("loc_id", 2, "locn_code", "B",
+                "hub_code", "H2", "hub_uuid", "2", "name", "Primary");
+        var incompleteWallet = row("wallet_id", 1, "loc_code", "A", "hub_code", null, "hub_uuid", binary);
+        var matchingWallet = row("wallet_id", 1, "loc_code", "A", "hub_code", "H2", "hub_uuid", "2");
+        var location = new Embed("l", Map.of("hub_code", "hub_code", "hub_uuid", "hub_uuid"),
+                EmbedAs.OBJECT, "location", null, null, null, null, null, List.of(Map.of("locn_code", "loc_code")));
+
+        run(location, List.of(Envelope.read(1, LOCATIONS, incompleteLocation, null),
+                        Envelope.read(2, LOCATIONS, matchingLocation, null)),
+                List.of(Envelope.read(1, WALLETS, incompleteWallet, null)));
+        await(() -> locationOf(1).equals("Fallback"));
+
+        feed(WALLETS, Envelope.update(2, WALLETS, incompleteWallet, matchingWallet, null));
+        await(() -> locationOf(1).equals("Primary"));
+
+        var moved = row("loc_id", 2, "locn_code", "B", "hub_code", null, "hub_uuid", binary, "name", "Primary");
+        feed(LOCATIONS, Envelope.update(3, LOCATIONS, matchingLocation, moved, null));
+        await(() -> locationOf(1).equals("Fallback"));
+    }
+
+    @Test
+    void aReferencedPrimaryKeyMoveWakesExistingWalletsAndPreservesImmediateKeyReuse() {
+        var ada = row("loc_id", 100, "name", "Ada");
+        var moved = row("loc_id", 200, "name", "Ada");
+        var movedAgain = row("loc_id", 300, "name", "Ada");
+        var location = new Embed("l", Map.of("loc_id", "location_id"), EmbedAs.OBJECT, "location",
+                null, null, null, null);
+        run(location, List.of(Envelope.insert(1, LOCATIONS, ada, null)), List.of(
+                Envelope.insert(1, WALLETS, row("wallet_id", 1, "location_id", 100), null),
+                Envelope.insert(2, WALLETS, row("wallet_id", 2, "location_id", 200), null),
+                Envelope.insert(3, WALLETS, row("wallet_id", 3, "location_id", 300), null)));
+        await(() -> locationOf(1).equals("Ada"));
+
+        feed(LOCATIONS, Envelope.update(2, LOCATIONS, ada, moved, null));
+        await(() -> locationOf(1).equals("-") && locationOf(2).equals("Ada"));
+
+        feed(LOCATIONS, Envelope.update(3, LOCATIONS, moved, movedAgain, null));
+        feed(LOCATIONS, Envelope.insert(4, LOCATIONS, row("loc_id", 200, "name", "Grace"), null));
+        await(() -> locationOf(2).equals("Grace") && locationOf(3).equals("Ada"));
+        assertThat(latestByWallet()).containsEntry(1, "-").containsEntry(2, "Grace").containsEntry(3, "Ada");
+    }
+
     // ---- the job under test ------------------------------------------------------------
 
     /** Rows each source is due to send next, fed while the job runs. Static: the sources run on the member. */
@@ -166,12 +214,16 @@ class ADocumentFollowsTheFirstAlternativeThatMatchesTest {
     }
 
     private void run(List<Envelope> locations, List<Envelope> wallets) {
+        Embed location = new Embed("l", Map.of("locn_code", "loc_code"), EmbedAs.OBJECT, "location", null,
+                null, null, null, null, List.of(Map.of("hub_locn_id", "hub_id")));
+        run(location, locations, wallets);
+    }
+
+    private void run(Embed location, List<Envelope> locations, List<Envelope> wallets) {
         QUEUED.clear();
         locations.forEach(event -> feed(LOCATIONS, event));
         wallets.forEach(event -> feed(WALLETS, event));
 
-        Embed location = new Embed("l", Map.of("locn_code", "loc_code"), EmbedAs.OBJECT, "location", null,
-                null, null, null, null, List.of(Map.of("hub_locn_id", "hub_id")));
         TransformBody.Nest body = new TransformBody.Nest(null, null,
                 new NestRoot("w", List.of("wallet_id"), null, null, List.of(location)));
 
@@ -295,9 +347,10 @@ class ADocumentFollowsTheFirstAlternativeThatMatchesTest {
         return row;
     }
 
-    private static void await(BooleanSupplier reached) {
+    private void await(BooleanSupplier reached) {
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
         while (System.nanoTime() < deadline) {
+            if (job.getFuture().isCompletedExceptionally()) job.getFuture().join();
             if (reached.getAsBoolean()) {
                 return;
             }

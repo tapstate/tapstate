@@ -7,21 +7,26 @@ import java.math.BigDecimal;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.regex.Pattern;
 
 /** Maps the lower-case wire contract to the driver-free PipelineDraft model. */
 final class PipelineDraftJson {
 
+    private static final String SOFT_DELETE = "softDelete";
+    // The Web form treats ECMAScript trim whitespace as empty and keeps nonblank names verbatim.
+    private static final Pattern EMPTY_MARKER = Pattern.compile("[\\p{Zs}\\u0009-\\u000D\\u2028\\u2029\\uFEFF]*");
+
     private PipelineDraftJson() {
     }
 
-    static PipelineDraft read(ObjectMapper json, Map<String, Object> body, String pathId, long defaultRevision,
+    static PipelineDraft read(ObjectMapper json, Map<?, ?> body, String pathId, long defaultRevision,
             String updatedBy) {
         String id = text(body.get("pipelineId"), "pipelineId");
         if (pathId != null && !pathId.equals(id)) {
             throw new IllegalArgumentException("pipelineId does not match the path");
         }
         int schemaVersion = schemaVersion(
-                body.getOrDefault("schemaVersion", PipelineDraft.CURRENT_SCHEMA_VERSION));
+                body.containsKey("schemaVersion") ? body.get("schemaVersion") : PipelineDraft.CURRENT_SCHEMA_VERSION);
         long revision = defaultRevision;
         String mode = text(body.get("mode"), "mode").toUpperCase(java.util.Locale.ROOT);
         Map<String, Object> graph = object(body.get("graph"));
@@ -71,9 +76,15 @@ final class PipelineDraftJson {
         return result;
     }
 
-    /** The Wizard API uses lower-case shape names while the storage model uses enum constants. */
     private static Map<String, Object> normalizeWizardForModel(Map<String, Object> wizard) {
         Map<String, Object> normalized = new LinkedHashMap<>(wizard);
+        normalizeTransformMarkers(normalized, "transforms");
+        Map<String, Object> root = object(wizard.get("root"));
+        if (root != null) {
+            var nextRoot = new LinkedHashMap<>(root);
+            normalizeTransformMarkers(nextRoot, "preTransforms");
+            normalized.put("root", nextRoot);
+        }
         Object relatedValue = normalized.get("related");
         if (!(relatedValue instanceof List<?> related)) {
             return normalized;
@@ -85,6 +96,7 @@ final class PipelineDraftJson {
             }
             Map<String, Object> nextEntry = new LinkedHashMap<>();
             relationEntry.forEach((key, value) -> nextEntry.put(String.valueOf(key), value));
+            normalizeTransformMarkers(nextEntry, "preTransforms");
             Object relationValue = nextEntry.get("relation");
             if (relationValue instanceof Map<?, ?> relation) {
                 Map<String, Object> nextRelation = new LinkedHashMap<>();
@@ -93,11 +105,55 @@ final class PipelineDraftJson {
                 if (shape instanceof String value) {
                     nextRelation.put("shape", value.toUpperCase(java.util.Locale.ROOT));
                 }
+                requireAlternativeMappings(nextRelation.get("orOn"));
                 nextEntry.put("relation", nextRelation);
             }
             return nextEntry;
         }).toList());
         return normalized;
+    }
+
+    private static void requireAlternativeMappings(Object value) {
+        if (value == null) return;
+        if (!(value instanceof List<?> alternatives)) {
+            throw new IllegalArgumentException("relation orOn must be a list of field mappings");
+        }
+        for (Object alternative : alternatives) {
+            if (!(alternative instanceof Map<?, ?> mapping) || mapping.values().stream()
+                    .anyMatch(field -> !(field instanceof String))) {
+                throw new IllegalArgumentException("relation orOn mappings must name parent fields as strings");
+            }
+        }
+    }
+
+    private static void normalizeTransformMarkers(Map<String, Object> owner, String key) {
+        if (owner.get(key) instanceof List<?> transforms) {
+            owner.put(key, transforms.stream().map(PipelineDraftJson::normalizeTransformMarker).toList());
+        }
+    }
+
+    private static Object normalizeTransformMarker(Object value) {
+        Map<String, Object> transform = object(value);
+        if (transform == null || transform.get(SOFT_DELETE) == null) return value;
+        if (!"map".equals(transform.get("type"))) {
+            throw new IllegalArgumentException("softDelete is only supported on Map transforms");
+        }
+        String marker = mapSoftDeleteColumn(transform.get(SOFT_DELETE));
+        if (marker == null) {
+            var cleared = new LinkedHashMap<>(transform);
+            cleared.remove(SOFT_DELETE);
+            return cleared;
+        }
+        if (transform.get("fields") instanceof Map<?, ?> fields && fields.containsKey(marker)) {
+            throw new IllegalArgumentException("softDelete names a column also declared under fields");
+        }
+        return value;
+    }
+
+    static String mapSoftDeleteColumn(Object raw) {
+        if (raw == null) return null;
+        if (!(raw instanceof String marker)) throw new IllegalArgumentException("softDelete must be a string");
+        return marker.isBlank() || EMPTY_MARKER.matcher(marker).matches() ? null : marker;
     }
 
     /** The Wizard wire contract lowercases only the relation shape enum, never arbitrary user config. */
@@ -121,6 +177,9 @@ final class PipelineDraftJson {
                 Object shape = nextRelation.get("shape");
                 if (shape instanceof String value) {
                     nextRelation.put("shape", value.toLowerCase(java.util.Locale.ROOT));
+                }
+                if (nextRelation.get("orOn") == null) {
+                    nextRelation.remove("orOn");
                 }
                 nextEntry.put("relation", nextRelation);
             }

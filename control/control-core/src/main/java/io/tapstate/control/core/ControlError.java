@@ -29,6 +29,7 @@ public enum ControlError implements TapstateErrorCode {
     AI_OVERLOADED(RequestErrorDefinitions.AI_OVERLOADED),
     /** Structurally invalid client input; programmer invariant violations remain bare failures. */
     MALFORMED_REQUEST(RequestErrorDefinitions.MALFORMED_REQUEST),
+    RETRY_SETTINGS_REVISION_CONFLICT(RequestErrorDefinitions.RETRY_SETTINGS_REVISION_CONFLICT),
 
     /** A valid preview request could not enter the bounded candidate-compilation pool. */
     PREVIEW_OVERLOADED(RequestErrorDefinitions.PREVIEW_OVERLOADED),
@@ -71,8 +72,11 @@ public enum ControlError implements TapstateErrorCode {
     /** The configured browser authentication public-origin allow-list is invalid. */
     BROWSER_AUTH_CONFIG_INVALID(RequestErrorDefinitions.BROWSER_AUTH_CONFIG_INVALID),
 
-    /** Managed authentication was reached before its real SDK/validated deployment binding was installed. */
+    /** Managed authentication could not reach or use its configured provider. */
     CLOUD_AUTH_UNAVAILABLE(RequestErrorDefinitions.CLOUD_AUTH_UNAVAILABLE),
+
+    /** The Cloud provider rejected an expired or unusable one-time sign-in link. */
+    CLOUD_SIGN_IN_LINK_INVALID(RequestErrorDefinitions.CLOUD_SIGN_IN_LINK_INVALID),
 
     /** A Cloud author attempted to select the deployment-owned Nest state database. */
     STATE_DATABASE_UNAVAILABLE(RequestErrorDefinitions.STATE_DATABASE_UNAVAILABLE),
@@ -110,6 +114,7 @@ public enum ControlError implements TapstateErrorCode {
     STORAGE_CACHE_DATABASE_OCCUPIED_SUGGESTED(RequestErrorDefinitions.STORAGE_CACHE_DATABASE_OCCUPIED_SUGGESTED),
     STORAGE_SCOPE_CONFLICT(RequestErrorDefinitions.STORAGE_SCOPE_CONFLICT),
     STORAGE_UNAVAILABLE(RequestErrorDefinitions.STORAGE_UNAVAILABLE),
+    STORAGE_SETUP_REQUIRED(RequestErrorDefinitions.STORAGE_SETUP_REQUIRED),
     STORAGE_QUOTA_EXCEEDED(RequestErrorDefinitions.STORAGE_QUOTA_EXCEEDED);
 
     private final String code;

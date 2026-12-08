@@ -231,6 +231,9 @@ boot.control-advertise-url-invalid:
 boot.discovery-config-invalid:
   message: "The cluster discovery configuration is invalid: {detail}."
   solution: "Choose one explicit discovery mode and provide all inputs required by that mode."
+boot.migration-mode-conflict:
+  message: "Choose either CONFIG component preparation or one migration inspection mode."
+  solution: "Run CONFIG component preparation and migration inspection separately."
 boot.hazelcast-unavailable:
   message: "The embedded Hazelcast member could not start."
   solution: "Another process may already be using the member port; free it, or set tapstate.hz.member-port to one that is free, then restart."
@@ -373,8 +376,8 @@ cli.verb-not-implemented:
   message: "The `{verb}` command is reserved but not implemented yet."
   solution: "Use the commands it will be built from in the meantime; `help` lists what this build can do."
 cli.repl-builtin-only:
-  message: "`{verb}` works inside the Tapstate session, not as a one-shot command."
-  solution: "Start `tapstate` with no arguments and type `{verb}` at the prompt; `help` lists the session commands."
+  message: "The `{verb}` action runs inside the Tapstate session."
+  solution: "Run `tapstate` in an interactive terminal, press F6 to open Shell, then enter `{verb}` at the `tapstate>` prompt."
 cli.mcp-unavailable:
   message: "The MCP sidecar is unavailable: {reason}."
   solution: "Install the complete Tapstate CLI bundle, including libexec/tapstate-mcp, and retry."
@@ -631,6 +634,12 @@ store.source-config-keyring-not-ready:
 store.source-config-keyring-rotation-blocked:
   message: "The prepared Source config key cannot become active because a live node has not loaded it."
   solution: "Wait for every current node session to renew, or remove the failed node and wait for its lease to expire, then retry rotation."
+store.config-component-identity-required:
+  message: "The existing CONFIG schema needs its component identity recorded."
+  solution: "Stop the CONFIG writers and run the server binary with migrate --prepare-config-component-identity on the original CONFIG endpoint."
+store.config-component-identity-unverified:
+  message: "The original CONFIG component identity could not be verified."
+  solution: "Contact support to confirm the original CONFIG components before proceeding."
 store.initialization-refused:
   message: "Configuration initialization cannot proceed for this installation operation."
   solution: "Verify the original installation identity, operation and generation. Inspect the existing configuration; do not reset its identity or encryption key."
@@ -702,7 +711,7 @@ io.document-too-large:
   solution: "The store is healthy and retrying will not help. Reduce what is held under this one id."
 connector.not-official:
   message: "Runtime registration supports these connectors today: {official}. '{connector}' is not among them yet."
-  solution: "Register one of the connectors listed above. The supported set grows as connectors complete certification, so an artifact refused here is not necessarily faulty."
+  solution: "Register one of the listed connectors, refresh the support catalog, or update Tapstate before retrying offline."
 connector.not-registered:
   message: "No connector '{connector}' is registered."
   solution: "Register the connector's artifact — or place it in the connector seed directory — before using it."
@@ -721,6 +730,12 @@ connector.load-failed:
 connector.class-not-found:
   message: "Connector '{connector}' entry class '{class}' was not found or is not a connector."
   solution: "Check the connector id resolves to a connector jar that declares this entry class."
+connector.local-artifact-unavailable:
+  message: "Connector '{connector}' requires local artifact {hash}, which is missing or unreadable."
+  solution: "Restore the original connector JAR under that hash, then retry from the retained position."
+connector.download-target-changed:
+  message: "The download target for connector '{connector}' has changed."
+  solution: "Review the current version and confirm the new target."
 connector.artifact-unreadable:
   message: "Connector artifact '{artifact}' could not be read."
   solution: "Check the artifact is a complete, readable connector jar (ZIP archive); download it again if it is truncated or corrupt."
@@ -738,7 +753,7 @@ connector.no-connector-class:
   solution: "Check the jar is a PDK connector: it must contain a class annotated with @TapConnectorClass."
 connector.not-found:
   message: "Connector '{connector}' is not present in the online catalog."
-  solution: "Choose a connector returned by `connector.list`, or register it before requesting its form metadata."
+  solution: "To choose a connector or request its form metadata, run `tapstate connectors` to list registered connectors. Register the connector first if needed. For Connector Center downloads or installation status, check the connector ID or installation operation ID in the request."
 connector.ambiguous-connector-class:
   message: "Artifact '{artifact}' declares more than one connector class: {classes}."
   solution: "Register one connector per artifact; split unrelated connectors into separate jars."

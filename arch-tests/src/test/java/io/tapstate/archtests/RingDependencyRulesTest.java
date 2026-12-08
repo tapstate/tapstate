@@ -136,9 +136,10 @@ class RingDependencyRulesTest {
                         "io.tapstate.control.client..",
                         // the shared error-code message catalog + renderer (presentation layer)
                         "io.tapstate.messages..",
-                        // the CLI's own facade libraries
+                        // The CLI's facade libraries, also pinned by cli/pom.xml.
                         "picocli..",
-                        "org.jline..")
+                        "org.jline..",
+                        "dev.tamboui..")
                 .allowEmptyShould(true)
                 .because("the CLI talks to services through the framework-free HTTP client only; it "
                         + "must have no dependency on control services or runtime modules; the message catalog is "
@@ -172,6 +173,31 @@ class RingDependencyRulesTest {
                         "io.modelcontextprotocol..",
                         "org.springframework..")
                 .because("the local MCP presentation sidecar delegates only through the HTTP control contract")
+                .check(tapstateClasses);
+    }
+
+    @Test
+    @DisplayName("R5: hosted MCP is a presentation adapter over control-core")
+    void r5_hostedMcpLayering() {
+        DescribedPredicate<JavaClass> allowedHostedMcpDependencies =
+                resideInAPackage("java..")
+                        .or(resideInAPackage("io.tapstate.hostedmcp.."))
+                        .or(resideInAPackage("io.tapstate.control.core.."))
+                        .or(resideInAPackage("io.tapstate.core.."))
+                        .or(resideInAPackage("io.modelcontextprotocol.."))
+                        .or(resideInAPackage("org.springframework.."))
+                        .or(resideInAPackage("jakarta.servlet.."))
+                        .or(resideInAPackage("tools.jackson.."))
+                        // Same framework-free SPI value types admitted for the HTTP draft adapter;
+                        // hosted MCP never calls a storage interface directly.
+                        .or(equivalentTo(PipelineDraft.class))
+                        .or(equivalentTo(PipelineDraftSummary.class))
+                        .or(DescribedPredicate.describe("PipelineDraft wire-model members",
+                                type -> type.getName().startsWith(PipelineDraft.class.getName() + "$")))
+                        .or(equivalentTo(PipelineDraftMutation.class));
+        classes().that().resideInAPackage("io.tapstate.hostedmcp..")
+                .should().onlyDependOnClassesThat(allowedHostedMcpDependencies)
+                .because("hosted MCP verifies its gateway credential and uses the existing control services")
                 .check(tapstateClasses);
     }
 

@@ -7,9 +7,11 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import com.hazelcast.jet.core.test.TestInbox;
 import com.hazelcast.jet.core.test.TestOutbox;
 import com.hazelcast.jet.core.test.TestProcessorContext;
+import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.event.ChainPosition;
 import io.tapstate.core.event.Envelope;
 import io.tapstate.core.event.SourceOrder;
+import io.tapstate.core.lifecycle.CdcDeliveryTotals;
 import io.tapstate.core.lifecycle.HistogramBounds;
 import io.tapstate.core.lifecycle.HistogramValue;
 import io.tapstate.spi.sink.SinkWriter;
@@ -22,6 +24,8 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.function.LongSupplier;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 /**
  * Where rows delivered to a target are counted, and where they are not. The boundary is the whole of what
@@ -63,6 +67,121 @@ class WhatReachedTheTargetIsCountedWhereItLandedTest {
         assertThat(delivery.latestRows()).isEqualTo(Map.of("orders", Map.of("i", 2L)));
         // Two rows of {id: <number>} at ten bytes each: two for the field's name, eight for the number.
         assertThat(delivery.latestBytes()).isEqualTo(Map.of("orders", 20L));
+    }
+
+    @ParameterizedTest(name = "written={0}, acknowledgedRows={1}")
+    @CsvSource({"0, 0", "1, 1", "2, 2", "0, 2"})
+    void insert_delivery_count_respects_the_writer_receipt(long written, long acknowledgedRows) throws Exception {
+        RecordingDelivery delivery = new RecordingDelivery();
+        ManualWriter writer = new ManualWriter();
+        SinkProcessor processor = init(writer, delivery);
+        TestInbox inbox = new TestInbox();
+        inbox.addAll(List.of(row("orders", 1L), row("orders", 2L)));
+        processor.process(0, inbox);
+        assertThat(writer.pending.values()).containsExactly(2);
+
+        writer.completeNext(new WriteResult(written, acknowledgedRows));
+        try {
+            drain(processor);
+        } catch (TapstateException rejection) {
+            assertThat(acknowledgedRows).as("rejected receipt for a two-row batch").isLessThan(2);
+            assertThat(delivery.rows).isEmpty();
+            return;
+        }
+
+        Map<String, Map<String, Long>> reported = delivery.rows.isEmpty() ? Map.of() : delivery.latestRows();
+        long insertCount = reported.getOrDefault("orders", Map.of()).getOrDefault("i", 0L);
+        assertThat(insertCount).as("delivered INSERTs for %s acknowledged rows", acknowledgedRows)
+                .isEqualTo(acknowledgedRows);
+    }
+
+    @Test
+    void measures_cdc_output_at_confirmation_without_counting_snapshot_or_synthetic_rows() throws Exception {
+        RecordingDelivery delivery = new RecordingDelivery();
+        ManualWriter writer = new ManualWriter();
+        long now = 1_700_000_000_000L;
+        SinkProcessor processor = init(writer, delivery, () -> now);
+        ChainPosition change = new ChainPosition(new SourceOrder(1, 13), "change");
+        ChainPosition snapshot = new ChainPosition(SourceOrder.snapshotRow(1), null);
+        TestInbox inbox = new TestInbox();
+        inbox.addAll(List.of(
+                row("orders", now - 300).withPosition(change),
+                update("orders", now - 600).withPosition(change),
+                row("orders", now - 800).withPosition(snapshot),
+                row("orders", now - 1_200).withPositions(Map.of("orders", change, "customers", snapshot)),
+                row("orders", now - 1_600),
+                row("orders", now - 1_700).withPositions(Map.of("orders", change,
+                        "customers", new ChainPosition(new SourceOrder(1, 22), "other-change"))),
+                delete("orders", now + 10).withPosition(change)));
+        processor.process(0, inbox);
+        assertThat(delivery.cdc).isEmpty();
+
+        writer.completeAll();
+        drain(processor);
+
+        assertThat(delivery.cdc.getLast()).isEqualTo(new CdcDeliveryTotals(2, 900));
+        assertThat(delivery.latestDurations().get("orders").count()).isEqualTo(7);
+    }
+
+    @Test
+    void cdc_duration_stops_when_the_writer_acknowledges_the_batch() throws Exception {
+        RecordingDelivery delivery = new RecordingDelivery();
+        ManualWriter writer = new ManualWriter();
+        long[] now = {1_700_000_000_000L};
+        SinkProcessor processor = init(writer, delivery, () -> now[0]);
+        ChainPosition change = new ChainPosition(new SourceOrder(1, 13), "change");
+        TestInbox inbox = new TestInbox();
+        inbox.add(row("orders", now[0] - 100).withPosition(change));
+        processor.process(0, inbox);
+
+        now[0] += 2_000;
+        writer.completeAll();
+        now[0] += 5_000;
+        drain(processor);
+
+        assertThat(delivery.cdc).containsExactly(new CdcDeliveryTotals(1, 2_100));
+    }
+
+    @Test
+    void measures_acknowledged_no_op_rows_in_a_batch_with_ignored_ddl() throws Exception {
+        RecordingDelivery delivery = new RecordingDelivery();
+        ManualWriter writer = new ManualWriter();
+        long now = 1_700_000_000_000L;
+        SinkProcessor processor = init(writer, delivery, () -> now);
+        ChainPosition change = new ChainPosition(new SourceOrder(1, 13), "change");
+        TestInbox inbox = new TestInbox();
+        inbox.addAll(List.of(
+                update("orders", now - 300).withPosition(change),
+                Envelope.ddl(now - 500, "orders", Map.of()).withPosition(change),
+                delete("orders", now - 600).withPosition(change)));
+        processor.process(0, inbox);
+        writer.completeNext(new WriteResult(0, 2));
+        drain(processor);
+
+        assertThat(delivery.cdc).containsExactly(new CdcDeliveryTotals(2, 900));
+    }
+
+    @Test
+    void a_partial_receipt_fails_before_publishing_any_delivery_sample() throws Exception {
+        RecordingDelivery delivery = new RecordingDelivery();
+        ManualWriter writer = new ManualWriter();
+        long now = 1_700_000_000_000L;
+        SinkProcessor processor = init(writer, delivery, () -> now);
+        ChainPosition change = new ChainPosition(new SourceOrder(1, 13), "change");
+        TestInbox inbox = new TestInbox();
+        inbox.addAll(List.of(row("orders", now - 300).withPosition(change),
+                update("orders", now - 600).withPosition(change)));
+        processor.process(0, inbox);
+        writer.completeNext(new WriteResult(2, 1));
+        assertThatThrownBy(processor::tryProcess).isInstanceOfSatisfying(TapstateException.class, failure -> {
+            assertThat(failure.code()).isEqualTo(EngineError.SINK_WRITE_UNCONFIRMED);
+            assertThat(failure.args()).containsEntry("expected", 2).containsEntry("accepted", 1L);
+        });
+        assertThat(delivery.rows).isEmpty();
+        assertThat(delivery.bytes).isEmpty();
+        assertThat(delivery.eventTimes).isEmpty();
+        assertThat(delivery.durations).isEmpty();
+        assertThat(delivery.cdc).isEmpty();
     }
 
     /**
@@ -411,6 +530,13 @@ class WhatReachedTheTargetIsCountedWhereItLandedTest {
         private final List<Map<String, Long>> bytes = new ArrayList<>();
         private final List<Map<String, Long>> eventTimes = new ArrayList<>();
         private final List<Map<String, HistogramValue>> durations = new ArrayList<>();
+        private final List<CdcDeliveryTotals> cdc = new ArrayList<>();
+
+        @Override
+        public void cdcDelivered(CdcDeliveryTotals totals) {
+            cdc.add(totals);
+        }
+
         private final List<Long> starts = new ArrayList<>();
         private final List<Map<String, Long>> queued = new ArrayList<>();
         private final List<Map<String, Long>> inFlight = new ArrayList<>();
@@ -495,21 +621,22 @@ class WhatReachedTheTargetIsCountedWhereItLandedTest {
 
     /** Hands out futures the test settles by hand. */
     private static final class ManualWriter implements SinkWriter {
-        private final List<CompletableFuture<WriteResult>> pending = new ArrayList<>();
+        private final Map<CompletableFuture<WriteResult>, Integer> pending = new LinkedHashMap<>();
 
         @Override
         public CompletionStage<WriteResult> write(List<Envelope> records) {
             CompletableFuture<WriteResult> future = new CompletableFuture<>();
-            pending.add(future);
+            pending.put(future, records.size());
             return future;
         }
 
+        void completeNext(WriteResult result) {
+            pending.keySet().stream().filter(future -> !future.isDone()).findFirst().orElseThrow()
+                    .complete(result);
+        }
+
         void completeAll() {
-            for (CompletableFuture<WriteResult> future : pending) {
-                if (!future.isDone()) {
-                    future.complete(new WriteResult(1));
-                }
-            }
+            pending.forEach((future, size) -> future.complete(new WriteResult(size)));
         }
 
         @Override

@@ -23,9 +23,8 @@ import java.util.Set;
  *
  * <p>The duration does the judging and the distance rides along, because they answer different halves of
  * one question: how long says the position is pinned at all — which the distance cannot, reading zero both
- * for a chain held back by pending changes and for one keeping up — and the distance says which of the two
- * pins it is, and therefore which end to work on. A chain reporting no distance keeps that absence rather
- * than being given a zero; it has never advanced, which is the worse case, not the resting one.
+ * for a chain held back by pending changes and for one keeping up — and a measured distance identifies
+ * which end to work on. The watch preserves an unmeasured distance as absent.
  *
  * <p>A chain that stops being reported is dropped rather than called recovered. It has either caught up
  * or its job has stopped, and those are indistinguishable from here while meaning opposite things — a
@@ -61,7 +60,7 @@ public final class FrontierStallWatch {
      * chain that is pinned may report no distance, and a chain that reports one may not be pinned. Only
      * the pinned ones are judged here, each carrying whatever distance it has.
      */
-    public void saw(String pipelineId, Map<String, Long> stalls, Map<String, Long> gaps) {
+    public synchronized void saw(String pipelineId, Map<String, Long> stalls, Map<String, Long> gaps) {
         Objects.requireNonNull(pipelineId, "pipelineId");
         Objects.requireNonNull(stalls, "stalls");
         Objects.requireNonNull(gaps, "gaps");
@@ -94,7 +93,7 @@ public final class FrontierStallWatch {
     }
 
     /** Which chains are currently held, as pipeline and chain together — what a caller asserts on. */
-    Set<String> watching() {
+    synchronized Set<String> watching() {
         Set<String> held = new HashSet<>();
         synchronized (byPipeline) {
             byPipeline.forEach((pipelineId, chains) ->

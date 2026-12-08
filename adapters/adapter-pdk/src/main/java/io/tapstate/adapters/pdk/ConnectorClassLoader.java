@@ -5,16 +5,19 @@ import io.tapdata.pdk.apis.TapConnector;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.UncheckedIOException;
+import java.lang.management.ManagementFactory;
 import java.net.MalformedURLException;
 import java.net.URL;
 import java.net.URLClassLoader;
 import java.net.URLConnection;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.Set;
+import java.util.function.Supplier;
 
 /**
  * A live, isolated class loader for one connector.
@@ -29,12 +32,8 @@ import java.util.concurrent.ConcurrentHashMap;
  * bundle its own API; a bundled Log4j stays entirely isolated. Everything else on the host —
  * the tapstate application classes and the service framework libraries — is hidden from the connector.
  *
- * <p>Two lifetimes. {@link #open} gives a loader of its own, which its caller closes. {@link #shared} gives
- * the one loader every open of the same connector artifact uses for the life of the process, the way the
- * connectors were built to be hosted: a connector that loads a JNI library binds it to the first class loader
- * that loads it, and the JVM refuses the same library to every other loader for as long as that one is
- * reachable - which, once a bundled JDBC driver has registered itself with {@code DriverManager}, is forever.
- * Opened afresh per use, such a connector could load its library once per process and never again.
+ * <p>Introspection opens a private loader. Connector handles lease a shared loader. Loaders for
+ * connectors with process-wide native state stay available for the life of the process.
  */
 public final class ConnectorClassLoader implements AutoCloseable {
 
@@ -51,15 +50,20 @@ public final class ConnectorClassLoader implements AutoCloseable {
     private static final List<String> SHARED_HOST_PREFIXES =
             List.of("io.tapdata.", "net.sf.cglib.", "org.slf4j.");
 
-    /** The process-wide loaders, one per connector artifact; never closed, as nothing could reopen them. */
-    private static final Map<ArtifactKey, ConnectorClassLoader> SHARED = new ConcurrentHashMap<>();
+    /** Shared loaders and their use counts are guarded by this map. */
+    private static final Map<ArtifactKey, ConnectorClassLoader> SHARED = new HashMap<>();
+    // Platform types keep parent-first precedence, including packages a connector might also bundle.
+    private static final Set<String> BOOT_MODULE_PACKAGES = ModuleLayer.boot().modules().stream()
+            .flatMap(module -> module.getPackages().stream()).collect(java.util.stream.Collectors.toUnmodifiableSet());
 
     private final URLClassLoader loader;
-    private final boolean shared;
+    private final boolean sharedLoader;
+    private int users;
+    private boolean pinned;
 
-    private ConnectorClassLoader(URLClassLoader loader, boolean shared) {
+    private ConnectorClassLoader(URLClassLoader loader, boolean sharedLoader) {
         this.loader = loader;
-        this.shared = shared;
+        this.sharedLoader = sharedLoader;
     }
 
     /** Opens an isolated loader over {@code classpath} (the connector jar plus any bundled deps). */
@@ -67,20 +71,91 @@ public final class ConnectorClassLoader implements AutoCloseable {
         return new ConnectorClassLoader(newLoader(classpath), false);
     }
 
-    /**
-     * The isolated loader every caller over this {@code classpath} shares for the life of the process. Its
-     * {@link #close()} does nothing: other opens of the same artifact are using it, and a library a
-     * connector loaded through it could not be loaded through a replacement anyway.
-     *
-     * <p>Keyed by each file's path, size and modification time, so a jar replaced in place gets a loader of
-     * its own instead of the classes of the jar that used to be there. That cuts both ways: a file replaced
-     * by identical bytes is another key too, and its callers would split across two loaders. Registered
-     * artifacts are staged under their content hash and never replaced once staged, which is what keeps
-     * every open of one of them on one loader.
-     */
+    /** A shared loader borrowed without a release handle stays pinned for this JVM. */
     public static ConnectorClassLoader shared(List<Path> classpath) {
+        synchronized (SHARED) {
+            var loader = sharedLoader(classpath);
+            loader.pinned = true;
+            return loader;
+        }
+    }
+
+    static SharedUse acquire(List<Path> classpath) {
+        synchronized (SHARED) {
+            var loader = sharedLoader(classpath);
+            loader.users++;
+            return new SharedUse(loader);
+        }
+    }
+
+    private static ConnectorClassLoader sharedLoader(List<Path> classpath) {
         return SHARED.computeIfAbsent(ArtifactKey.of(classpath),
                 key -> new ConnectorClassLoader(newLoader(classpath), true));
+    }
+
+    /** Retires idle matching loaders before the owner makes a local artifact reclaimable. */
+    static boolean retireUnused(Path jar) {
+        return retireUnused(jar, () -> Thread.getAllStackTraces().keySet());
+    }
+
+    static boolean retireUnused(Path jar, Supplier<Set<Thread>> threadSnapshot) {
+        var path = jar.toAbsolutePath().normalize();
+        synchronized (SHARED) {
+            var keys = SHARED.keySet().stream()
+                    .filter(key -> key.entries().stream().anyMatch(entry -> entry.path().equals(path)))
+                    .toList();
+            if (keys.isEmpty()) return true;
+            if (keys.stream().map(SHARED::get).anyMatch(loader -> loader.pinned || loader.users != 0)) return false;
+            var threadBean = ManagementFactory.getThreadMXBean();
+            long startedBeforeInspection = threadBean.getTotalStartedThreadCount();
+            var threads = threadSnapshot.get();
+            if (keys.stream().map(SHARED::get).anyMatch(loader -> usedBy(threads, loader.loader))) return false;
+            // A worker can hand off its context loader to a child while it exits the snapshot.
+            if (threadBean.getTotalStartedThreadCount() != startedBeforeInspection) return false;
+            for (var key : keys) {
+                var loader = SHARED.get(key);
+                try {
+                    loader.closeLoader();
+                } catch (RuntimeException | Error failure) {
+                    loader.pinned = true;
+                    throw failure;
+                }
+                SHARED.remove(key);
+            }
+            return true;
+        }
+    }
+
+    /** Platform workers inherit the connector context loader and may finish after a handle closes. */
+    private static boolean usedBy(Iterable<Thread> threads, ClassLoader loader) {
+        for (var thread : threads) {
+            if (thread == null || !thread.isAlive()) continue;
+            for (var context = thread.getContextClassLoader(); context != null; context = context.getParent()) {
+                if (context == loader) return true;
+            }
+        }
+        return false;
+    }
+
+    static final class SharedUse implements AutoCloseable {
+        private final ConnectorClassLoader loader;
+        private boolean closed;
+
+        private SharedUse(ConnectorClassLoader loader) { this.loader = loader; }
+
+        ConnectorClassLoader loader() { return loader; }
+
+        void keep() {
+            synchronized (SHARED) { loader.pinned = true; }
+        }
+
+        @Override public void close() {
+            synchronized (SHARED) {
+                if (closed) return;
+                closed = true;
+                loader.users--;
+            }
+        }
     }
 
     private static URLClassLoader newLoader(List<Path> classpath) {
@@ -111,9 +186,10 @@ public final class ConnectorClassLoader implements AutoCloseable {
 
     @Override
     public void close() {
-        if (shared) {
-            return;
-        }
+        if (!sharedLoader) closeLoader();
+    }
+
+    private void closeLoader() {
         try {
             loader.close();
         } catch (IOException e) {
@@ -185,6 +261,21 @@ public final class ConnectorClassLoader implements AutoCloseable {
             if (!bundledLog4j && name.startsWith("org.apache.logging.log4j.")) {
                 // Thin connectors use the host facade as a whole; never mix in connector fallbacks.
                 return host.loadClass(name);
+            }
+            int separator = name.lastIndexOf('.');
+            String packageName = separator < 0 ? "" : name.substring(0, separator);
+            // The contract parent deliberately hides private dependencies; avoid its throwing miss for local classes.
+            if (!BOOT_MODULE_PACKAGES.contains(packageName)
+                    && SHARED_HOST_PREFIXES.stream().noneMatch(name::startsWith)) {
+                synchronized (getClassLoadingLock(name)) {
+                    Class<?> local = findLoadedClass(name);
+                    if (local == null) {
+                        try { local = findClass(name); }
+                        catch (ClassNotFoundException absent) { return super.loadClass(name, resolve); }
+                    }
+                    if (resolve) resolveClass(local);
+                    return local;
+                }
             }
             return super.loadClass(name, resolve);
         }

@@ -220,6 +220,7 @@ public enum SystemCollections {
             new IndexSpec(List.of("secretHash", "issuer"), false)),
     CLOUD_REVOCATIONS("cloud_revocations", Database.CACHE, MongoCacheDomain.class, Strategy.MIGRATED, 1),
     PIPELINE_INTENTS("pipeline_intents", Database.CONFIG, MongoPipelineIntentStore.class, Strategy.MIGRATED, 1),
+    PIPELINE_KEY_MOVE_WINDOWS("pipeline_key_move_windows", Database.CONFIG, MongoKeyMoveWindowStore.class, Strategy.MIGRATED, 1),
     SRS_EVENTS("srs_events", Database.CACHE, MongoSrsLogStore.class, Strategy.MIGRATED, 1),
     SRS_LOG_BOUNDS("srs_log_bounds", Database.CACHE, MongoSrsLogStore.class, Strategy.MIGRATED, 1),
     CACHE_WORKLOAD_CLAIMS("workload_claims", Database.CACHE, MongoWorkloadClaimStore.class, Strategy.OWNED_ELSEWHERE, 1),
@@ -240,9 +241,12 @@ public enum SystemCollections {
             new IndexSpec(List.of("_id.channel", "_id.epoch", "_id.ordinal"), false, "direct_batches_channel_order")),
     CACHE_PIPELINE_STATE("pipeline_state", Database.CACHE, MongoCachePipelineStateStore.class, Strategy.MIGRATED, 1),
     CACHE_PIPELINE_OBSERVATION("pipeline_observation", Database.CACHE, MongoCachePipelineObservationStore.class, Strategy.MIGRATED, 1),
+    CACHE_PIPELINE_RUN_PROGRESS("pipeline_run_progress", Database.CACHE, MongoCachePipelineRunProgressStore.class, Strategy.MIGRATED, 1),
     CACHE_SOURCE_SCHEMAS("source_schemas", Database.CACHE, MongoCacheSchemaStore.class, Strategy.MIGRATED, 1),
     CACHE_CONNECTOR_CATALOG("connector_catalog", Database.CACHE, MongoCacheConnectorCatalogStore.class, Strategy.MIGRATED, 1),
     CACHE_CONNECTOR_SPECS("connector_specs", Database.CACHE, MongoCacheConnectorSpecStore.class, Strategy.MIGRATED, 1),
+    CACHE_CONNECTOR_ARTIFACT_HOLDINGS("connector_artifact_holdings", Database.CACHE,
+            MongoCacheConnectorArtifactHoldings.class, Strategy.OWNED_ELSEWHERE, 0),
     CACHE_CONNECTION_TEST_RESULTS("connection_test_results", Database.CACHE, MongoCacheConnectionTestResultStore.class, Strategy.MIGRATED, 1),
     CACHE_CONNECTOR_ARTIFACTS("connector_artifacts", Database.CACHE, MongoCacheConnectorRegistry.class, Strategy.IMMUTABLE, 1, Kind.GRIDFS_BUCKET,
             new IndexSpec(List.of("metadata.connectorId"), false)),
@@ -276,6 +280,9 @@ public enum SystemCollections {
     CACHE_SNAPSHOT_ORDERS("snapshot_orders",Database.CACHE,MongoSnapshotStateStore.class,Strategy.MIGRATED,1),
     CACHE_SNAPSHOT_COUNTS("snapshot_counts",Database.CACHE,MongoSnapshotStateStore.class,Strategy.MIGRATED,1,
             new IndexSpec(List.of("_id.scope"),false,"snapshot_scope")),
+    CACHE_NEST_WRITE_FENCES("nest_write_fences", Database.CACHE, MongoLocalNestWrites.class, Strategy.MIGRATED, 1,
+            new IndexSpec(List.of("_id.scope.clusterId", "_id.scope.bindingVersion", "_id.scope.cacheIncarnation",
+                    "_id.scope.pipelineId", "_id.scope.stateGeneration"), false, "nest_fence_scope")),
     ALERT_RULES("alert_rules", Database.CONFIG, MongoAlertConfigurationStore.class, Strategy.MIGRATED, 2,
             new IndexSpec(List.of("_id.authorityId", "_id.clusterId", "cleanupAt", "_id"), false, "alert_cleanup")),
     ALERT_RECEIVERS("alert_receivers", Database.CONFIG, MongoAlertConfigurationStore.class, Strategy.MIGRATED, 2,
@@ -307,7 +314,8 @@ public enum SystemCollections {
             new IndexSpec(List.of("_id.authorityId", "_id.clusterId", "cleanupAt", "_id"), false, "alert_cleanup")),
     ALERT_NODE_LIFECYCLES("alert_node_lifecycles", Database.CONFIG, MongoAlertNodeLifecycleStore.class, Strategy.MIGRATED, 1,
             new IndexSpec(List.of("authorityId","clusterId","phase","nodeId","bootId"), false, "alert_query_node_lifecycle")),
-    CONFIG_AI_PROVIDER_SETTINGS("ai_provider_settings", Database.CONFIG, MongoConfigurationAiProviderSettingsStore.class, Strategy.MIGRATED, 2);
+    CONFIG_AI_PROVIDER_SETTINGS("ai_provider_settings", Database.CONFIG, MongoConfigurationAiProviderSettingsStore.class, Strategy.MIGRATED, 2),
+    CONFIG_RETRY_SETTINGS("retry_settings", Database.CONFIG, MongoRetrySettingsStore.class, Strategy.MIGRATED, 1);
 
     /** What happens to a collection's documents as the product's shape moves on. */
     public enum Strategy {

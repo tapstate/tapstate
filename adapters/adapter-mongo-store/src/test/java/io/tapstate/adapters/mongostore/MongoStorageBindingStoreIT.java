@@ -21,6 +21,8 @@ import io.tapstate.spi.store.StorageSetupScope;
 import io.tapstate.testsupport.RequiresDocker;
 import org.bson.Document;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.testcontainers.containers.MongoDBContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.utility.DockerImageName;
@@ -52,6 +54,249 @@ class MongoStorageBindingStoreIT {
             StorageBinding.Connection.Kind.MONGODB, "mongodb://cache-user:cache-secret@cache.invalid/cache?tls=true",
             "cache", "CA-material-sentinel");
 
+    @Test
+    void statusProjectsOnlyTheCommittedBindingAndValidatesItsManagedSource() {
+        withPrepared(f -> {
+            var initial = f.domain.storageStatusRead(false);
+            assertThat(initial.setup().binding()).isEmpty();
+            assertThat(initial.defaultSource()).isEmpty();
+            assertThat(initial.recovery()).isEmpty();
+            assertThat(initial.configurationRevision()).isZero();
+            assertThat(f.domain.artifacts().get("views")).isEmpty();
+
+            var committed = f.domain.bindings().commitWithFirstCache(SCOPE, StorageBinding.Mode.OP, CACHE,
+                    source("views", "master"));
+            f.domain.bindings().complete(SCOPE);
+            var ready = f.domain.storageStatusRead(true);
+            assertThat(ready.setup().binding()).contains(committed.binding());
+            assertThat(ready.setup().cachePreparation()).contains(committed.preparation());
+            assertThat(ready.defaultSource()).map(SourceResource::id).contains("views");
+            assertThat(ready.recovery()).isEmpty();
+            assertThat(ready.configurationRevision()).isEqualTo(f.revision());
+            assertThat(f.domain.artifacts().get("views")).contains(ready.defaultSource().orElseThrow());
+
+            SystemCollections.SOURCES.on(f.database).deleteOne(new Document("_id", "views"));
+            assertThat(f.domain.artifacts().get("views")).isEmpty();
+            assertThatThrownBy(() -> f.domain.storageStatusRead(true)).satisfies(MongoStorageBindingStoreIT::unreadable);
+        });
+    }
+
+    @Test
+    void setupNavigationReusesTheFullAuditInItsOriginalSnapshot() {
+        withPrepared(f -> {
+            f.domain.bindings().commitWithFirstCache(SCOPE, StorageBinding.Mode.CLOUD, CACHE, source("atlas-store", "master"));
+            f.domain.bindings().complete(SCOPE);
+            SystemCollections.PIPELINES.on(f.database).insertOne(new Document("_id", "unrelated-pipeline"));
+            SystemCollections.PDK_NOTE_SCOPES.on(f.database).insertOne(new Document("_id",
+                    new Document("bindingVersion", 1L).append("namespace", "unrelated")));
+            try (var diagnostics = MongoHttpDiagnosticsScope.open()) {
+                var status = f.domain.setupStates().load();
+                assertThat(status.scope()).isEqualTo(SCOPE);
+                assertThat(status.phase()).isEqualTo(io.tapstate.spi.store.StorageSetupStateStore.Phase.COMPLETE);
+                var receipt = diagnostics.snapshot();
+                assertThat(receipt).containsEntry("complete", true);
+                assertThat(((Number)((Map<?, ?>)receipt.get("mongo")).get("started")).intValue())
+                        .as("fresh index, full authority snapshot, native collision query and commit")
+                        .isEqualTo(4);
+            }
+            SystemCollections.SOURCES.on(f.database).dropIndex("system_default_target");
+            assertThatThrownBy(() -> f.domain.setupStates().load()).satisfies(MongoStorageBindingStoreIT::unreadable);
+        });
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"large-source", "source-body", "pipeline-collation", "pipeline-view", "global-scope", "extra-recovery"})
+    void setupNavigationRetainsTheFullAuditAndHistoricalCollation(String damage) {
+        withPrepared(f -> {
+            f.domain.bindings().commitWithFirstCache(SCOPE, StorageBinding.Mode.CLOUD, CACHE, source("atlas-store", "master"));
+            f.domain.bindings().complete(SCOPE);
+            switch (damage) {
+                case "large-source" -> SystemCollections.SOURCES.on(f.database).updateOne(new Document("_id", "atlas-store"),
+                        new Document("$set", new Document("extra", "x".repeat(70 * 1024))));
+                case "source-body" -> SystemCollections.SOURCES.on(f.database).updateOne(new Document("_id", "atlas-store"),
+                        new Document("$set", new Document("body", "broken-definition")));
+                case "pipeline-collation" -> {
+                    SystemCollections.PIPELINES.on(f.database).drop();
+                    f.database.createCollection(SystemCollections.PIPELINES.collectionName(),
+                            new com.mongodb.client.model.CreateCollectionOptions().collation(com.mongodb.client.model.Collation.builder()
+                                    .locale("en").collationStrength(com.mongodb.client.model.CollationStrength.SECONDARY).build()));
+                    SystemCollections.PIPELINES.on(f.database).insertOne(new Document("_id", "ATLAS-STORE"));
+                }
+                case "pipeline-view" -> {
+                    SystemCollections.PIPELINES.on(f.database).drop();
+                    f.database.createCollection("navigation_view_backing");
+                    f.database.createView(SystemCollections.PIPELINES.collectionName(), "navigation_view_backing", List.of(),
+                            new com.mongodb.client.model.CreateViewOptions().collation(com.mongodb.client.model.Collation.builder()
+                                    .locale("en").collationStrength(com.mongodb.client.model.CollationStrength.SECONDARY).build()));
+                }
+                case "global-scope" -> SystemCollections.PDK_NOTE_SCOPES.on(f.database).updateOne(
+                        new Document("_id", new Document("bindingVersion", 1L).append("namespace", "pdk.global-state")),
+                        new Document("$set", new Document("ownerId", "foreign")));
+                case "extra-recovery" -> SystemCollections.STORAGE_RECOVERY.on(f.database).insertOne(new Document("_id", "extra"));
+                default -> throw new AssertionError(damage);
+            }
+            if (damage.equals("large-source")) {
+                assertThat(f.domain.setupStates().load().scope()).isEqualTo(SCOPE);
+            } else {
+                var original = org.assertj.core.api.Assertions.catchThrowableOfType(TapstateException.class,
+                        () -> f.domain.setupStates().loadView());
+                assertThat(original).isNotNull();
+                assertThatThrownBy(() -> f.domain.setupStates().load()).isInstanceOfSatisfying(TapstateException.class,
+                        failure -> assertThat(failure.code()).isEqualTo(original.code()));
+            }
+        });
+    }
+
+    @Test
+    void setupNavigationRetainsOneSnapshotAndRevalidatesTheNextRead() {
+        withPrepared(f -> {
+            f.domain.bindings().commitWithFirstCache(SCOPE, StorageBinding.Mode.CLOUD, CACHE, source("atlas-store", "master"));
+            f.domain.bindings().complete(SCOPE);
+            SystemCollections.PIPELINES.on(f.database).insertOne(new Document("_id", "unrelated"));
+            var changed = new java.util.concurrent.atomic.AtomicBoolean();
+            MongoCommandObservation.COLLECTIONS.set((command, collection) -> {
+                if (command.equals("find") && collection.equals("pipelines") && changed.compareAndSet(false, true)) {
+                    SystemCollections.STORAGE_SETUP.on(f.database).updateOne(new Document("_id", "cluster"),
+                            new Document("$inc", new Document("generation", 1L)));
+                    SystemCollections.SOURCES.on(f.database).updateOne(new Document("_id", "atlas-store"),
+                            new Document("$set", new Document("body", "broken-definition")));
+                }
+            });
+            try { assertThat(f.domain.setupStates().load().scope()).isEqualTo(SCOPE); }
+            finally { MongoCommandObservation.COLLECTIONS.remove(); }
+            assertThat(changed).isTrue();
+            assertThatThrownBy(() -> f.domain.setupStates().load()).satisfies(MongoStorageBindingStoreIT::unreadable);
+        });
+    }
+
+    @Test
+    void setupNavigationKeepsTheLegacyCapabilityFallback() {
+        withPrepared(f -> {
+            f.domain.bindings().commitWithFirstCache(SCOPE, StorageBinding.Mode.CLOUD, CACHE, source("atlas-store", "master"));
+            f.domain.bindings().complete(SCOPE);
+            var legacy = new MongoStorageSetupStateStore(f.admin, f.database, individualStore(f), () -> {});
+            assertThat(legacy.load()).isEqualTo(f.domain.setupStates().load());
+        });
+    }
+
+    @Test
+    void statusReadCombinesAuthorityAndRevisionInItsOriginalTransaction() {
+        withPrepared(f -> {
+            var committed = f.domain.bindings().commitWithFirstCache(SCOPE, StorageBinding.Mode.OP, CACHE,
+                    source("views", "master"));
+            f.domain.bindings().complete(SCOPE);
+            SystemCollections.PDK_NOTE_SCOPES.on(f.database).insertOne(new Document("_id",
+                    new Document("bindingVersion", 1L).append("namespace", "unrelated")));
+            SystemCollections.PIPELINES.on(f.database).insertOne(new Document("_id", "unrelated")
+                    .append("kind", "pipeline").append("body", "unreadable"));
+            long revision = f.revision();
+            try (var diagnostics = MongoHttpDiagnosticsScope.open()) {
+                var read = f.domain.storageStatusRead(true);
+                assertThat(read.setup().binding()).contains(committed.binding());
+                assertThat(read.setup().cachePreparation()).contains(committed.preparation());
+                assertThat(read.defaultSource()).map(SourceResource::id).contains("views");
+                assertThat(read.configurationRevision()).isEqualTo(revision);
+                var receipt = diagnostics.snapshot();
+                assertThat(receipt).containsEntry("complete", true);
+                assertThat(((Number) ((Map<?, ?>) receipt.get("mongo")).get("started")).intValue())
+                        .as("fresh index check, complete authority snapshot, local-collation collision check and commit")
+                        .isEqualTo(4);
+            }
+            SystemCollections.SOURCES.on(f.database).dropIndex("system_default_target");
+            assertThatThrownBy(() -> f.domain.storageStatusRead(true)).satisfies(MongoStorageBindingStoreIT::unreadable);
+        });
+    }
+
+    @Test
+    void statusReadRetainsLargeRowsAndHistoricalCollisionRefusal() {
+        withPrepared(f -> {
+            var committed = f.domain.bindings().commitWithFirstCache(SCOPE, StorageBinding.Mode.OP, CACHE,
+                    source("views", "master"));
+            f.domain.bindings().complete(SCOPE);
+            var sourceFilter = new Document("_id", "views");
+            SystemCollections.SOURCES.on(f.database).updateOne(sourceFilter,
+                    new Document("$set", new Document("extra", "x".repeat(70 * 1024))));
+            var large = f.domain.storageStatusRead(true);
+            assertThat(large.setup().binding()).contains(committed.binding());
+            assertThat(large.defaultSource()).map(SourceResource::id).contains("views");
+            SystemCollections.SOURCES.on(f.database).updateOne(sourceFilter, new Document("$unset", new Document("extra", "")));
+            f.database.createCollection(SystemCollections.PIPELINES.collectionName(),
+                    new com.mongodb.client.model.CreateCollectionOptions().collation(com.mongodb.client.model.Collation.builder()
+                            .locale("en").collationStrength(com.mongodb.client.model.CollationStrength.SECONDARY).build()));
+            SystemCollections.PIPELINES.on(f.database).insertOne(
+                    new Document("_id", "VIEWS").append("kind", "pipeline").append("body", "unreadable"));
+            assertThatThrownBy(() -> f.domain.storageStatusRead(true)).satisfies(MongoStorageBindingStoreIT::unreadable);
+        });
+    }
+
+    @Test
+    void statusSnapshotRetriesItsIndexAndAuthorityAfterATransientReadFailure() {
+        withPrepared(f -> {
+            var committed = f.domain.bindings().commitWithFirstCache(SCOPE, StorageBinding.Mode.OP, CACHE,
+                    source("views", "master"));
+            f.domain.bindings().complete(SCOPE);
+            var processId = UUID.randomUUID().toString();
+            var settings = new MongoConnectionSettings(f.settings.uri(), null, Duration.ofSeconds(5), processId);
+            try (var observer = MongoConfigurationDomain.open(settings, SCOPE.clusterId())) {
+                var admin = f.admin.getDatabase("admin");
+                admin.runCommand(new Document("configureFailPoint", "failCommand").append("mode", new Document("times", 1))
+                        .append("data", new Document("failCommands", List.of("aggregate")).append("errorCode", 112)
+                                .append("errorLabels", List.of("TransientTransactionError"))
+                                .append("appName", MongoConnection.processTag(processId))));
+                try (var diagnostics = MongoHttpDiagnosticsScope.open()) {
+                    assertThat(observer.storageStatusRead(true).setup().binding()).contains(committed.binding());
+                    var receipt = diagnostics.snapshot();
+                    assertThat(receipt).containsEntry("complete", true);
+                    var counts = new java.util.HashMap<String, Long>();
+                    long failedAggregates = 0;
+                    for (var item : (List<?>) receipt.get("mongo_groups")) {
+                        var group = (Map<?, ?>) item;
+                        String command = (String) group.get("command");
+                        counts.merge(command, ((Number) group.get("started")).longValue(), Long::sum);
+                        if (command.equals("aggregate")) failedAggregates += ((Number) group.get("failures")).longValue();
+                    }
+                    assertThat(failedAggregates).as("the injected transient aggregate failure reached the real server").isEqualTo(1);
+                    assertThat(counts).containsEntry("listIndexes", 2L).containsEntry("aggregate", 2L)
+                            .containsEntry("abortTransaction", 1L).containsEntry("commitTransaction", 1L);
+                } finally {
+                    admin.runCommand(new Document("configureFailPoint", "failCommand").append("mode", "off"));
+                }
+            }
+        });
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"listIndexes", "find"})
+    void setupObservationBoundsTheIndexReadAndSnapshot(String delayedCommand) {
+        withPrepared(f -> {
+            var initial = f.domain.bindings().commitWithFirstCache(
+                    SCOPE, StorageBinding.Mode.OP, CACHE, source("views", "master"));
+            f.domain.bindings().complete(SCOPE);
+            var processId = UUID.randomUUID().toString();
+            var settings = new MongoConnectionSettings(f.settings.uri(), null, Duration.ofSeconds(5), processId);
+            try (var observer = MongoConfigurationDomain.open(settings, SCOPE.clusterId())) {
+                var admin = f.admin.getDatabase("admin");
+                admin.runCommand(new Document("configureFailPoint", "failCommand").append("mode", new Document("times", 1))
+                        .append("data", new Document("failCommands", List.of(delayedCommand))
+                                .append("appName", MongoConnection.processTag(processId))
+                                .append("blockConnection", true).append("blockTimeMS", 4000)));
+                try {
+                    long started = System.nanoTime();
+                    assertThatThrownBy(() -> observer.storageSetupView(new MongoReadBudget(Duration.ofMillis(500))))
+                            .isInstanceOfSatisfying(TapstateException.class,
+                                    failure -> assertThat(failure.code()).isEqualTo(IoError.STORE_UNAVAILABLE));
+                    assertThat(Duration.ofNanos(System.nanoTime() - started)).isLessThan(Duration.ofSeconds(3));
+                } finally {
+                    admin.runCommand(new Document("configureFailPoint", "failCommand").append("mode", "off"));
+                }
+                var view = observer.storageSetupView(new MongoReadBudget(Duration.ofSeconds(2)));
+                assertThat(view.binding()).contains(initial.binding());
+                assertThat(view.cachePreparation()).contains(initial.preparation());
+                assertThat(view.status().phase()).isEqualTo(io.tapstate.spi.store.StorageSetupStateStore.Phase.COMPLETE);
+            }
+        });
+    }
+
     @Test void requestPublicationReadsOneSnapshotAndDoesNotAuditBusinessBodies() {
         withPrepared(f -> {
             var initial = f.domain.bindings().commitWithFirstCache(SCOPE, StorageBinding.Mode.CLOUD, CACHE, source("atlas-store", "master"));
@@ -59,7 +304,15 @@ class MongoStorageBindingStoreIT {
             try (var diagnostics = MongoHttpDiagnosticsScope.open()) {
                 f.domain.requireRequestAuthenticationPublished(initial.preparation(), new MongoReadBudget(Duration.ofSeconds(5)));
                 assertThat(((Number)((Map<?,?>)diagnostics.snapshot().get("mongo")).get("started")).intValue()).isEqualTo(1);
-                assertThat(diagnostics.snapshot().get("complete")).isEqualTo(true);
+                assertThat(diagnostics.snapshot()).containsEntry("complete", true);
+            }
+            SystemCollections.STORAGE_SETUP.on(f.database).updateOne(new Document("_id", "cluster"),
+                    new Document("$inc", new Document("generation", 1L)));
+            try (var diagnostics = MongoHttpDiagnosticsScope.open()) {
+                assertThat(f.domain.requestAuthenticationSetup(initial.preparation(), new MongoReadBudget(Duration.ofSeconds(5))))
+                        .contains(new StorageSetupScope(SCOPE.clusterId(), SCOPE.installationId(), SCOPE.operationId(), 2));
+                assertThat(((Number)((Map<?,?>)diagnostics.snapshot().get("mongo")).get("started")).intValue()).isEqualTo(1);
+                assertThat(diagnostics.snapshot()).containsEntry("complete", true);
             }
             SystemCollections.SOURCES.on(f.database).updateOne(new Document("_id", "atlas-store"),
                     new Document("$set", new Document("body", "broken-business-definition")));
@@ -315,6 +568,7 @@ class MongoStorageBindingStoreIT {
             try (var client = MongoClients.create(settings)) {
                 var database = client.getDatabase(f.database.getName());
                 var store = new MongoStorageBindingStore(client, database, (SourceConfigCipherProvider) key.get(f.domain));
+                database.runCommand(new Document("ping", 1));
                 assertThat(store.load()).contains(original);
                 assertThat(captured).hasSize(7);
                 assertThat(aggregates).hasSize(1);
@@ -860,7 +1114,7 @@ class MongoStorageBindingStoreIT {
 
     @Test
     void aNormalRestartRefusesMissingOrTamperedBindingFactsWithoutRepair() {
-        for (String field : List.of("binding", "source", "setup", "global", "global-fence", "index", "cache", "key")) {
+        for (String field : List.of("binding", "source", "setup", "global", "global-fence", "cache", "key")) {
             withPrepared(f -> {
                 f.domain.bindings().commit(SCOPE, StorageBinding.Mode.OP, CACHE, source("views", "master"));
                 switch (field) {
@@ -870,7 +1124,6 @@ class MongoStorageBindingStoreIT {
                     case "global" -> SystemCollections.PDK_NOTE_SCOPES.on(f.database).deleteMany(new Document());
                     case "global-fence" -> SystemCollections.PDK_NOTE_SCOPES.on(f.database).updateOne(new Document(),
                             new Document("$unset", new Document("writeFence", "")));
-                    case "index" -> SystemCollections.SOURCES.on(f.database).dropIndex("system_default_target");
                     case "cache" -> SystemCollections.STORAGE_BINDING.on(f.database).updateOne(new Document(),
                             new Document("$set", new Document("cache", "broken-envelope")));
                     case "key" -> SystemCollections.CLUSTER_KEYS.on(f.database).deleteMany(new Document());
@@ -950,11 +1203,13 @@ class MongoStorageBindingStoreIT {
     }
 
     @Test
-    void aPreparedIndexCrashGapRequiresTheOriginalControlledSetupToResume() {
+    void ordinaryReadsLeaveTheMissingIndexForControlledSetup() {
         withPrepared(f -> {
             SystemCollections.SOURCES.on(f.database).dropIndex("system_default_target");
-            assertThatThrownBy(() -> f.domain.bindings().load()).isInstanceOf(TapstateException.class);
-            assertThatThrownBy(() -> MongoConfigurationDomain.open(f.settings, "cluster-a")).isInstanceOf(TapstateException.class);
+            assertThat(f.domain.bindings().load()).isEmpty();
+            try (var reopened = MongoConfigurationDomain.open(f.settings, "cluster-a")) {
+                assertThat(reopened.bindings().load()).isEmpty();
+            }
             assertThat(IndexEnsure.existing(SystemCollections.SOURCES.on(f.database), SystemCollections.SOURCES.indexes().getFirst())).isNull();
             try (var resumed = MongoConfigurationBootstrap.prepare(f.settings, "cluster-a", "installation-a", "setup-a", 1)) {
                 assertThat(resumed.bindings().load()).isEmpty();
@@ -1018,6 +1273,41 @@ class MongoStorageBindingStoreIT {
             assertThat(SystemCollections.SOURCES.on(f.database).countDocuments()).isZero();
             assertThat(SystemCollections.STORAGE_BINDING.on(f.database).countDocuments()).isZero();
             assertThat(f.revision()).isEqualTo(1);
+        });
+    }
+
+    @Test
+    void admittedPreparationReadsOnlyTheOriginalBindingSetupAndRecovery() {
+        withPrepared(f -> {
+            var initial = f.domain.bindings().commitWithFirstCache(SCOPE, StorageBinding.Mode.OP, CACHE, source("views", "master"));
+            var commands = new java.util.ArrayList<String>();
+            var listener = new CommandListener() {
+                @Override public void commandStarted(CommandStartedEvent event) { commands.add(event.getCommandName()); }
+            };
+            try (var observed = MongoClients.create(MongoClientSettings.builder()
+                    .applyConnectionString(new ConnectionString(f.settings.uri())).addCommandListener(listener).build());
+                 var session = observed.startSession()) {
+                observed.getDatabase("admin").runCommand(new Document("ping", 1));
+                var selected = observed.getDatabase(f.database.getName());
+                var store = new MongoStorageBindingStore(observed, selected,
+                        SourceConfigCipherProvider.fixed(new SourceConfigCipher(new byte[32])));
+                commands.clear();
+                var held = session.withTransaction(() -> store.admittedCachePreparation(session));
+                assertThat(held).contains(initial.preparation());
+                System.out.println("ADMITTED_BINDING " + commands);
+                assertThat(commands).containsExactly("aggregate", "commitTransaction");
+                var setup = SystemCollections.STORAGE_SETUP.on(f.database);
+                setup.updateOne(new Document("_id", "cluster"), new Document("$set", new Document("padding", "x".repeat(80 * 1024))));
+                commands.clear();
+                assertThat(session.withTransaction(() -> store.admittedCachePreparation(session))).contains(initial.preparation());
+                assertThat(commands).contains("find", "commitTransaction");
+                setup.updateOne(new Document("_id", "cluster"), new Document("$unset", new Document("padding", "")));
+                SystemCollections.STORAGE_BINDING.on(f.database).updateOne(new Document("_id", "cluster"),
+                        new Document("$set", new Document("candidateHash", "stale")));
+                assertThatThrownBy(() -> session.withTransaction(() -> store.admittedCachePreparation(session)))
+                        .isInstanceOfSatisfying(TapstateException.class, failure ->
+                                assertThat(failure.code()).isEqualTo(io.tapstate.spi.store.IoError.DOCUMENT_UNREADABLE));
+            }
         });
     }
 
@@ -1166,7 +1456,8 @@ class MongoStorageBindingStoreIT {
             domain.bindings().commit(SCOPE, StorageBinding.Mode.OP, CACHE, source("views", secret));
             return "committed";
         } catch (TapstateException failure) {
-            refused(failure);
+            // Preserve the original sanitized diagnostic and stack for an unexpected race outcome.
+            if (failure.code() != StoreError.INITIALIZATION_REFUSED) throw failure;
             return "refused";
         }
     }

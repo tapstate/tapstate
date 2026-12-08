@@ -4,6 +4,7 @@ import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.event.ChainPosition;
 import io.tapstate.core.model.PipelineResource;
 import io.tapstate.core.model.SourceResource;
+import io.tapstate.spi.store.CapturePreparation;
 import io.tapstate.spi.store.ConsumerOffset;
 import io.tapstate.spi.store.ConsumerProgressKind;
 import io.tapstate.spi.store.SrsConsumerId;
@@ -37,56 +38,95 @@ final class StoreBackedSinkPositions implements Function<String, Map<String, Str
     @Override
     public Map<String, String> apply(String pipelineId) {
         Objects.requireNonNull(pipelineId, "pipelineId");
-        Optional<PipelineResource> pipeline = pipeline(pipelineId);
-        if (pipeline.isEmpty()) {
+        var nativeStore = storePort instanceof ThreeLayerStorePort scoped ? scoped : null;
+        long revision = nativeStore == null ? 0 : nativeStore.observationRevision();
+        var pipeline = pipeline(pipelineId).orElse(null);
+        if (pipeline == null) {
             return Map.of();
         }
-        Runnable current=storePort instanceof ThreeLayerStorePort nativeStore?nativeStore.readingGuard(pipelineId):() -> {};
+        var scope = nativeStore == null ? null : nativeStore.scope(pipelineId);
+        Map<String, SourceResource> sources = new LinkedHashMap<>();
         Map<String, SourceCaptureResolution> resolutions = new LinkedHashMap<>();
-        for (String binding : pipeline.get().sourceBindings()) {
-            var ref = pipeline.get().sourceReference(binding);
+        for (String binding : pipeline.sourceBindings()) {
+            var ref = pipeline.sourceReference(binding);
             SourceResource source = StoredArtifacts.requireSource(storePort.artifacts(), ref.id());
-            SourceCaptureResolution resolution;
-            try {
-                resolution = SourceCaptureResolution.forStoredPipeline(
-                        storePort,pipeline.get(),ref,source,SourceDiscovery.model(storePort, source),true).orElse(null);
-            } catch (TapstateException unresolved) {
-                if (unresolved.code() == ActuationError.SOURCE_SCHEMA_NOT_DISCOVERED) {
-                    // The read face treats a not-yet-resolvable selection as absent while discovery catches up.
-                    continue;
-                }
-                throw unresolved;
-            }
-            if (resolution != null) {
-                resolutions.put(binding, resolution);
-            }
+            sources.put(binding, source);
+            resolve(pipeline, binding, source, nativeStore != null).ifPresent(value -> resolutions.put(binding, value));
         }
+        Map<String, Optional<CapturePreparation>> captures = new LinkedHashMap<>();
         Map<String, String> positions = new LinkedHashMap<>();
-        resolutions.forEach((sourceId, resolution) -> {
+        resolutions.forEach((binding, resolution) -> {
+            var ref = pipeline.sourceReference(binding);
+            boolean direct = ref instanceof io.tapstate.core.model.SourceRef.Spec spec && !spec.srs();
+            if (nativeStore != null && !direct && (pipeline.settings() == null
+                    || pipeline.settings().readMode() != io.tapstate.core.model.ReadMode.SNAPSHOT_ONLY)) {
+                var prepared = nativeStore.sinkObservationCapture(scope, sources.get(binding), resolution);
+                captures.put(binding, prepared);
+                prepared.flatMap(value -> nativeStore.sharedSinkOffset(scope, value, binding))
+                        .ifPresent(offset -> addLabeledPositions(positions, binding, resolution, resolutions.values(), offset));
+                return;
+            }
             boolean singleNode = resolutions.values().stream()
                     .filter(candidate -> candidate.chainId().equals(resolution.chainId())).count() == 1;
-            storePort.meta().read(resolution.chainId().value()).ifPresent(meta -> {
-                ConsumerOffset offset = meta.consumerOffset(SrsConsumerId.of(pipelineId, sourceId).value())
-                        .orElseGet(() -> singleNode ? meta.consumerOffset(pipelineId).orElse(null) : null);
-                if (offset == null) {
-                    return;
-                }
-                for (String table : resolution.tables()) {
-                    ChainPosition confirmed = offset.sinkAckedByTable().get(table);
-                    if (confirmed == null && (offset.progressKind() == ConsumerProgressKind.DIRECT_SOURCE
-                            || (offset.progressKind() == ConsumerProgressKind.LEGACY
-                                    && resolution.tables().size() == 1 && offset.perTableSeq().size() <= 1))) {
-                        confirmed = offset.sinkAcked();
-                    }
-                    if (confirmed != null && confirmed.token() != null) {
-                        String label = PipelineTableSelection.label(sourceId, table,
-                                resolutions.values().stream().map(SourceCaptureResolution::tables));
-                        positions.put(label, confirmed.token());
-                    }
-                }
+            ConsumerOffset offset = storePort.meta().read(resolution.chainId().value())
+                    .flatMap(meta -> meta.consumerOffset(SrsConsumerId.of(pipelineId, binding).value())
+                            .or(() -> singleNode ? meta.consumerOffset(pipelineId) : Optional.empty()))
+                    .orElse(null);
+            if (offset != null) {
+                addLabeledPositions(positions, binding, resolution, resolutions.values(), offset);
+            }
+        });
+        if (nativeStore != null) nativeStore.verifySinkObservation(scope, revision, () -> {
+            if (!pipeline(pipelineId).filter(pipeline::equals).isPresent()) throw ThreeLayerStorePort.refused();
+            sources.forEach((binding, source) -> {
+                if (storePort.artifacts().get(source.id()).filter(source::equals).isEmpty()
+                        || !resolve(pipeline, binding, source, true).equals(Optional.ofNullable(resolutions.get(binding))))
+                    throw ThreeLayerStorePort.refused();
+            });
+            captures.forEach((binding, prepared) -> {
+                if (!prepared.equals(nativeStore.sinkObservationCapture(scope, sources.get(binding), resolutions.get(binding))))
+                    throw ThreeLayerStorePort.refused();
             });
         });
-        current.run();return positions;
+        return positions;
+    }
+
+    private Optional<SourceCaptureResolution> resolve(PipelineResource pipeline, String binding,
+            SourceResource source, boolean nativeScope) {
+        try {
+            var resolution = SourceCaptureResolution.forPipeline(pipeline, pipeline.sourceReference(binding), source,
+                    SourceDiscovery.model(storePort, source));
+            return nativeScope ? resolution.map(value -> value.forNativeScope(pipeline)) : resolution;
+        } catch (TapstateException unresolved) {
+            // A selection awaiting discovery has no position to sample.
+            if (unresolved.code() == ActuationError.SOURCE_SCHEMA_NOT_DISCOVERED) return Optional.empty();
+            throw unresolved;
+        }
+    }
+
+    private static void addLabeledPositions(Map<String, String> positions, String binding,
+            SourceCaptureResolution resolution, java.util.Collection<SourceCaptureResolution> resolutions,
+            ConsumerOffset offset) {
+        var confirmed = new LinkedHashMap<String, String>();
+        addConfirmedPositions(confirmed, resolution.tables(), offset);
+        confirmed.forEach((table, position) -> positions.put(PipelineTableSelection.label(binding, table,
+                resolutions.stream().map(SourceCaptureResolution::tables)), position));
+    }
+
+    /** The same durable acknowledgement projection serves live samples and stored-position fallbacks. */
+    static void addConfirmedPositions(Map<String, String> positions, java.util.Collection<String> tables,
+            ConsumerOffset offset) {
+        for (String table : tables) {
+            ChainPosition confirmed = offset.sinkAckedByTable().get(table);
+            if (confirmed == null && (offset.progressKind() == ConsumerProgressKind.DIRECT_SOURCE
+                    || (offset.progressKind() == ConsumerProgressKind.LEGACY
+                            && tables.size() == 1 && offset.perTableSeq().size() <= 1))) {
+                confirmed = offset.sinkAcked();
+            }
+            if (confirmed != null && confirmed.token() != null) {
+                positions.put(table, confirmed.token());
+            }
+        }
     }
 
     /** The stored pipeline for the id, or empty when its artifact is absent or names another kind. */

@@ -2,6 +2,9 @@ package io.tapstate.adapters.mongostore;
 
 import com.mongodb.ErrorCategory;
 import com.mongodb.MongoException;
+import com.mongodb.ReadConcern;
+import com.mongodb.ReadPreference;
+import com.mongodb.TransactionOptions;
 import com.mongodb.client.ClientSession;
 import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoCollection;
@@ -17,6 +20,7 @@ import io.tapstate.spi.store.PipelineDraftMutation;
 import io.tapstate.spi.store.PipelineDraftStore;
 import io.tapstate.spi.store.PipelineDraftSummary;
 import org.bson.Document;
+import org.bson.types.Decimal128;
 
 import java.time.Instant;
 import java.util.ArrayList;
@@ -33,14 +37,28 @@ import java.util.logging.Logger;
 /** Mongo persistence for Pipeline drafts and the cross-collection publish transaction. */
 public final class MongoPipelineDraftStore implements PipelineDraftStore {
 
+    private static final String DELETED = "deleted";
+    private static final String PIPELINE_ID = "pipelineId";
+    private static final String FIELD = "field";
     private static final String REVISION = "revision";
+    private static final TransactionOptions OCCUPANCY_SNAPSHOT = TransactionOptions.builder()
+            .readConcern(ReadConcern.SNAPSHOT).readPreference(ReadPreference.primary()).build();
+    private static final int MAX_COMMIT_ATTEMPTS = 3;
     private static final Logger LOG = Logger.getLogger(MongoPipelineDraftStore.class.getName());
     private final MongoClient client;
     private final MongoCollection<Document> drafts;
     private final MongoCollection<Document> artifacts;
 
+    private final ModelWatchTiming watchTiming;
+
     public MongoPipelineDraftStore(MongoClient client, MongoCollection<Document> drafts,
             MongoCollection<Document> artifacts) {
+        this(client, drafts, artifacts, ModelWatchTiming.DEFAULT);
+    }
+
+    MongoPipelineDraftStore(MongoClient client, MongoCollection<Document> drafts,
+            MongoCollection<Document> artifacts, ModelWatchTiming watchTiming) {
+        this.watchTiming = watchTiming;
         this.client = Objects.requireNonNull(client, "client");
         this.drafts = Objects.requireNonNull(drafts, "drafts");
         this.artifacts = Objects.requireNonNull(artifacts, "artifacts");
@@ -48,11 +66,74 @@ public final class MongoPipelineDraftStore implements PipelineDraftStore {
         drafts.createIndex(Indexes.ascending("updatedAt"), new IndexOptions().name("pipeline_drafts_updated_at"));
     }
 
+    @Override public Optional<Long> deletedRevision(String id) {
+        return StoreIo.call(() -> Optional.ofNullable(drafts.find(new Document("_id", id).append(DELETED, true)).first())
+                .map(row -> tombstoneRevision(row, id)));
+    }
+
+    @Override public io.tapstate.spi.store.SchemaStore.PublicationFeed watchSourceDefinitions() {
+        return MongoSchemaPublicationFeed.definitions(artifacts, watchTiming);
+    }
+
+    @Override public RevisionFeed watchRevisions() {
+        return new MongoDraftRevisionFeed(client, drafts, watchTiming);
+    }
+
     @Override
     public Optional<PipelineDraft> get(String pipelineId) {
         Objects.requireNonNull(pipelineId, "pipelineId");
         Document document = StoreIo.call(() -> drafts.find(activeDraft(pipelineId)).first());
         return document == null ? Optional.empty() : Optional.of(readDraft(document));
+    }
+
+    @Override
+    public Optional<Boolean> idOccupied(String pipelineId) {
+        Objects.requireNonNull(pipelineId, PIPELINE_ID);
+        return Optional.of(StoreIo.call(() -> {
+            try (ClientSession session = client.startSession()) {
+                // Publication can overlap deletion, so both headers must be read in one snapshot.
+                session.startTransaction(OCCUPANCY_SNAPSHOT);
+                boolean occupied;
+                try {
+                    occupied = occupiedInSnapshot(session, pipelineId);
+                } catch (RuntimeException error) {
+                    abortAfterFailure(session, error);
+                    throw error;
+                }
+                session.abortTransaction(); // The observation writes nothing.
+                return occupied;
+            }
+        }));
+    }
+
+    private boolean occupiedInSnapshot(ClientSession session, String pipelineId) {
+        var key = new Document("_id", pipelineId);
+        if (artifacts.withReadPreference(ReadPreference.primary()).find(session, key)
+                .projection(new Document("_id", 1)).first() != null) return true;
+        var row = drafts.withReadPreference(ReadPreference.primary()).find(session, key)
+                .projection(new Document("_id", 1).append(DELETED, 1).append(REVISION, 1)).first();
+        if (row == null) return false;
+        if (!Boolean.TRUE.equals(row.getBoolean(DELETED))) return true;
+        tombstoneRevision(row, pipelineId);
+        return false;
+    }
+
+    private static long tombstoneRevision(Document row, String id) {
+        Object value = row.get(REVISION);
+        try {
+            long revision = switch (value) {
+                case Integer integer -> integer.longValue();
+                case Long integral -> integral;
+                case Double decimal when decimal > 0 && decimal < 0x1.0p63
+                        && Math.rint(decimal) == decimal -> decimal.longValue();
+                case Decimal128 decimal -> decimal.bigDecimalValue().longValueExact();
+                case null, default -> throw new ArithmeticException();
+            };
+            if (revision > 0 && revision < Long.MAX_VALUE) return revision;
+        } catch (ArithmeticException ignored) {
+            // A non-integral, non-finite or overflowing revision cannot be revived.
+        }
+        throw new TapstateException(IoError.DOCUMENT_UNREADABLE, Map.of("id", id, FIELD, REVISION), null);
     }
 
     @Override
@@ -135,6 +216,11 @@ public final class MongoPipelineDraftStore implements PipelineDraftStore {
 
     @Override
     public PipelineDraftMutation create(PipelineDraft draft) {
+        return createWithDraft(draft).mutation();
+    }
+
+    @Override
+    public Created createWithDraft(PipelineDraft draft) {
         Objects.requireNonNull(draft, "draft");
         return StoreIo.call(() -> {
             while (true) {
@@ -142,7 +228,7 @@ public final class MongoPipelineDraftStore implements PipelineDraftStore {
                 if (current == null) {
                     try {
                         drafts.insertOne(toDocument(draft));
-                        return PipelineDraftMutation.CREATED;
+                        return new Created(PipelineDraftMutation.CREATED, draft);
                     } catch (MongoException error) {
                         if (ErrorCategory.fromErrorCode(error.getCode()) != ErrorCategory.DUPLICATE_KEY) {
                             throw error;
@@ -151,14 +237,14 @@ public final class MongoPipelineDraftStore implements PipelineDraftStore {
                     }
                 }
                 if (!Boolean.TRUE.equals(current.getBoolean("deleted"))) {
-                    return PipelineDraftMutation.ALREADY_EXISTS;
+                    return new Created(PipelineDraftMutation.ALREADY_EXISTS, null);
                 }
-                long previousRevision = ((Number) current.get(REVISION)).longValue();
+                long previousRevision = tombstoneRevision(current, draft.pipelineId());
                 PipelineDraft revived = withRevision(draft, previousRevision + 1);
                 Document filter = new Document("_id", draft.pipelineId())
                         .append(REVISION, previousRevision).append("deleted", true);
                 if (drafts.replaceOne(filter, toDocument(revived)).getMatchedCount() == 1) {
-                    return PipelineDraftMutation.CREATED;
+                    return new Created(PipelineDraftMutation.CREATED, revived);
                 }
             }
         });
@@ -281,23 +367,10 @@ public final class MongoPipelineDraftStore implements PipelineDraftStore {
                     return drafts.find(activeDraft(publication.pipelineId())).first() == null
                             ? PipelineDraftMutation.NOT_FOUND : PipelineDraftMutation.REVISION_CONFLICT;
                 }
-                while (true) {
-                    try {
-                        session.commitTransaction();
-                        break;
-                    } catch (MongoException commitError) {
-                        if (!commitError.hasErrorLabel(MongoException.UNKNOWN_TRANSACTION_COMMIT_RESULT_LABEL)) {
-                            throw commitError;
-                        }
-                    }
-                }
+                commit(session, publication.pipelineId());
                 return PipelineDraftMutation.PUBLISHED;
             } catch (MongoException error) {
-                try {
-                    session.abortTransaction();
-                } catch (RuntimeException abortFailure) {
-                    error.addSuppressed(abortFailure);
-                }
+                abortAfterFailure(session, error);
                 if (ErrorCategory.fromErrorCode(error.getCode()) == ErrorCategory.DUPLICATE_KEY) {
                     return PipelineDraftMutation.ARTIFACT_CONFLICT;
                 }
@@ -310,11 +383,7 @@ public final class MongoPipelineDraftStore implements PipelineDraftStore {
                 }
                 throw error;
             } catch (RuntimeException error) {
-                try {
-                    session.abortTransaction();
-                } catch (RuntimeException abortFailure) {
-                    error.addSuppressed(abortFailure);
-                }
+                abortAfterFailure(session, error);
                 throw error;
             }
         }
@@ -360,29 +429,42 @@ public final class MongoPipelineDraftStore implements PipelineDraftStore {
                         return PipelineDraftMutation.ARTIFACT_CONFLICT;
                     }
                 }
-                while (true) {
-                    try {
-                        session.commitTransaction();
-                        break;
-                    } catch (MongoException commitError) {
-                        if (!commitError.hasErrorLabel(MongoException.UNKNOWN_TRANSACTION_COMMIT_RESULT_LABEL)) {
-                            throw commitError;
-                        }
-                    }
-                }
+                commit(session, change.pipelineId());
                 return PipelineDraftMutation.REPLACED;
             } catch (RuntimeException error) {
-                try {
-                    session.abortTransaction();
-                } catch (RuntimeException abortFailure) {
-                    error.addSuppressed(abortFailure);
-                }
+                abortAfterFailure(session, error);
                 if (error instanceof MongoException mongo
                         && mongo.hasErrorLabel(MongoException.TRANSIENT_TRANSACTION_ERROR_LABEL)) {
                     return PipelineDraftMutation.ARTIFACT_CONFLICT;
                 }
                 throw error;
             }
+        }
+    }
+
+    private static void commit(ClientSession session, String pipelineId) {
+        for (int attempt = 0; attempt < MAX_COMMIT_ATTEMPTS; attempt++) {
+            try {
+                session.commitTransaction();
+                return;
+            } catch (MongoException error) {
+                if (!error.hasErrorLabel(MongoException.UNKNOWN_TRANSACTION_COMMIT_RESULT_LABEL)) {
+                    throw error;
+                }
+            }
+        }
+        throw StoreIo.pipelineCommitOutcomeUnknown(pipelineId);
+    }
+
+    private static void abortAfterFailure(ClientSession session, RuntimeException error) {
+        // The commit may have taken effect. An abort cannot determine or undo its outcome.
+        if (error instanceof TapstateException diagnostic && diagnostic.code() == IoError.PIPELINE_COMMIT_OUTCOME_UNKNOWN) {
+            return;
+        }
+        try {
+            session.abortTransaction();
+        } catch (RuntimeException abortFailure) {
+            error.addSuppressed(abortFailure);
         }
     }
 
@@ -512,6 +594,11 @@ public final class MongoPipelineDraftStore implements PipelineDraftStore {
         if (relation.trackKeyChanges() != null) {
             relationDocument.append("trackKeyChanges", relation.trackKeyChanges());
         }
+        if (relation.orOn() != null) {
+            relationDocument.append("orOn", relation.orOn().stream().map(alternative -> alternative.entrySet().stream()
+                    .map(pair -> new Document("childField", pair.getKey()).append("parentField", pair.getValue()))
+                    .toList()).toList());
+        }
         return new Document("id", related.id()).append("parentId", related.parentId())
                 .append("sourceId", related.sourceId()).append("table", related.table())
                 .append("relation", relationDocument)
@@ -519,8 +606,12 @@ public final class MongoPipelineDraftStore implements PipelineDraftStore {
     }
 
     private static Document transformDocument(PipelineDraft.Transform transform) {
-        return new Document("id", transform.id()).append("type", transform.type())
+        Document document = new Document("id", transform.id()).append("type", transform.type())
                 .append("fields", new Document(transform.fields()));
+        if (transform.softDelete() != null) {
+            document.append("softDelete", transform.softDelete());
+        }
+        return document;
     }
 
     private static PipelineDraft.Graph graph(Document document) {
@@ -591,8 +682,26 @@ public final class MongoPipelineDraftStore implements PipelineDraftStore {
                         strings(relation.get("arrayKey")),
                         relation.get("rollup") instanceof Document rollup
                                 ? MongoCatalogStore.normalizeMap(rollup) : null,
-                        relation.get("trackKeyChanges") instanceof Boolean track ? track : null),
+                        relation.get("trackKeyChanges") instanceof Boolean track ? track : null,
+                        alternatives(relation.get("orOn"))),
                 transforms(document.get("preTransforms")));
+    }
+
+    private static List<Map<String, String>> alternatives(Object value) {
+        if (value == null) return null;
+        List<?> alternatives = (List<?>) value;
+        return alternatives.stream().map(alternative -> {
+            Map<String, String> mapping = new LinkedHashMap<>();
+            for (Object item : (List<?>) alternative) {
+                Document pair = asDocument(item);
+                String child = Objects.requireNonNull(pair.getString("childField"), "child field");
+                String parent = Objects.requireNonNull(pair.getString("parentField"), "parent field");
+                if (mapping.putIfAbsent(child, parent) != null) {
+                    throw new IllegalArgumentException("duplicate alternative child field");
+                }
+            }
+            return Collections.unmodifiableMap(mapping);
+        }).toList();
     }
 
     private static List<PipelineDraft.Transform> transforms(Object value) {
@@ -601,7 +710,8 @@ public final class MongoPipelineDraftStore implements PipelineDraftStore {
         }
         return values.stream().map(item -> {
             Document document = asDocument(item);
-            return new PipelineDraft.Transform(document.getString("id"), document.getString("type"), map(document.get("fields")));
+            return new PipelineDraft.Transform(document.getString("id"), document.getString("type"),
+                    map(document.get("fields")), document.getString("softDelete"));
         }).toList();
     }
 

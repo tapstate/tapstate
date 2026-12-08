@@ -89,6 +89,15 @@ public final class NestErrorDefinitions {
     public static final ProductErrorDefinition ROLLUP_EVALUATION_FAILED =
             DEFINITIONS.define(36, Severity.ERROR, Set.of("field", "root", "expression", "reason"));
 
+    public static final ProductErrorDefinition ROOT_HANDOVER_UNCONFIRMED =
+            DEFINITIONS.define(37, Severity.ERROR, Set.of("node"));
+
+    public static final ProductErrorDefinition UNSUPPORTED_KEY_TYPE =
+            DEFINITIONS.define(38, Severity.ERROR, Set.of("source", "field", "purpose", "actual", "supported"));
+
+    public static final ProductErrorDefinition STATE_VALUE_NOT_SERIALIZABLE =
+            DEFINITIONS.define(39, Severity.ERROR, Set.of("type"));
+
     private NestErrorDefinitions() {}
 
     public static List<ProductErrorDefinition> registered() {

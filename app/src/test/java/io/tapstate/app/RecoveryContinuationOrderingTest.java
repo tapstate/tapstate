@@ -1,5 +1,6 @@
 package io.tapstate.app;
 
+import io.tapstate.adapters.mongostore.MongoCacheDomain;
 import io.tapstate.adapters.mongostore.MongoConfigurationDomain;
 import io.tapstate.adapters.pdk.ConnectorProvisioner;
 import io.tapstate.control.core.*;
@@ -16,6 +17,13 @@ import static org.assertj.core.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
 class RecoveryContinuationOrderingTest {
+    private static StorageRoot root() {
+        var mongo = new MongoProperties();
+        mongo.setUri(null);
+        return new StorageRoot(mongo, CloudRuntimeSettings.resolve(new CloudProperties()), null, BootId.fresh(),
+                new MetricsHistoryProperties(), new RandomTokenSecrets(), java.time.Clock.systemUTC(), new byte[32]);
+    }
+
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.CsvSource({"CONFIRMED,false,false","RUNNING,false,false","CONFIRMED,true,false","RUNNING,true,false","CONFIRMED,false,true","RUNNING,false,true"})
     void aFreshSharedRecoveryStartsItsNativeOwnerBeforeQueuingTheOriginalOperation(StorageRecoveryCommands.Phase phase,boolean startupFails,boolean availabilityFails) {
@@ -32,7 +40,8 @@ class RecoveryContinuationOrderingTest {
         var originalBinding = new StorageBinding(setup.load().scope(), StorageBinding.Mode.OP, 1, "views",
                 new StorageBinding.Connection(StorageBinding.Connection.Kind.MONGODB, "mongodb://fixture/cache", "cache", null));
         when(bound.binding()).thenReturn(originalBinding);
-        when(business.applicationDataVerification()).thenReturn(new DefaultSourceVerification.Verification(
+        when(bound.cache()).thenReturn(mock(MongoCacheDomain.class));
+        when(business.applicationDataVerification(any())).thenReturn(new DefaultSourceVerification.Verification(
                 DefaultSourceVerification.Status.UNKNOWN, null, null));
         var current=new AtomicReference<StorageRuntime.Business>();
         when(runtime.configuration()).thenReturn(Optional.of(configuration));when(runtime.requireConfiguration()).thenReturn(configuration);
@@ -43,11 +52,9 @@ class RecoveryContinuationOrderingTest {
         when(business.sharedRecovery()).thenAnswer(call -> {if(!ready.get())throw StorageRuntime.unavailable();return shared;});
         Function<StorageRuntime.Bound,StorageRuntime.Business> assembly=ignored -> business;
         doAnswer(call -> {if(startupFails)throw StorageRuntime.unavailable();current.set(business);return null;}).when(runtime).startBusiness(bound,assembly);
-        var executor=new ManualExecutor();var root=mock(StorageRoot.class,CALLS_REAL_METHODS);
-        ReflectionTestUtils.setField(root,"replacements",new AdmissionDrain());
-        ReflectionTestUtils.setField(root,"initializationProgress",new StorageInitializationProgress(java.time.Clock.systemUTC()));
-        ReflectionTestUtils.setField(root,"runtime",runtime);ReflectionTestUtils.setField(root,"installationActive",(Runnable)() -> {});
-        ReflectionTestUtils.setField(root,"authentication",mock(StorageAuthentication.class));ReflectionTestUtils.setField(root,"cloud",CloudRuntimeSettings.resolve(new CloudProperties()));
+        var executor=new ManualExecutor();var root=root();
+        ReflectionTestUtils.setField(root,"runtime",runtime);
+        ReflectionTestUtils.setField(root,"authentication",mock(StorageAuthentication.class));
         ReflectionTestUtils.setField(root,"recoveryWorker",executor);
         root.loadExisting(assembly,() -> mock(StorageSetupService.DefaultTarget.class));
         if(startupFails) {
@@ -58,6 +65,10 @@ class RecoveryContinuationOrderingTest {
         var bindings=mock(StorageBindingStore.class);when(configuration.bindings()).thenReturn(bindings);when(bindings.guardedBy(any())).thenReturn(bindings);
         when(bindings.cachePreparation()).thenReturn(Optional.of(new CachePreparation("auth",auth)));when(setup.guardedBy(any())).thenReturn(setup);
         when(commands.guardedBy(any())).thenReturn(commands);when(runtime.businessStarted()).thenReturn(true);
+        when(configuration.storageStatusRead(anyBoolean())).thenAnswer(ignored ->
+                new MongoConfigurationDomain.StorageStatusRead(new StorageSetupStateStore.View(setup.load(),
+                        Optional.of(originalBinding), Optional.of(new CachePreparation("auth", auth))),
+                        Optional.of(plan), 0, Optional.empty()));
         var caller=StorageControlAccess.ordinary(StorageBinding.Mode.OP,setup.load().scope(),auth,
                 TapstatePrincipal.humanJwt(new VerifiedToken("admin",Scope.ADMIN)),null,() -> {});
         assertThat(root.snapshot(caller,() -> {}).allowedActions()).contains("storage.recovery.plan","storage.recovery.confirm","storage.recovery.status");
@@ -94,9 +105,8 @@ class RecoveryContinuationOrderingTest {
         var recovery=new NativePipelineRecovery(configuration,new CachePreparation("operation",auth),mock(StorePort.class),preparer,mock(ConnectorProvisioner.class),mock(Engine.class),
                 mock(PipelineCaptureCoordinator.class),mock(ExecutionAuthorization.class),() -> {},() -> true,mock(PipelineStoreViews.class));
         ReflectionTestUtils.setField(recovery,"inspector",inspector);
-        var root=mock(StorageRoot.class,CALLS_REAL_METHODS);
-        ReflectionTestUtils.setField(root,"replacements",new AdmissionDrain());
-        ReflectionTestUtils.setField(root,"runtime",runtime);ReflectionTestUtils.setField(root,"installationActive",(Runnable)() -> {});
+        var root=root();
+        ReflectionTestUtils.setField(root,"runtime",runtime);
         ReflectionTestUtils.setField(root,"retainedAssembly",(Function<StorageRuntime.Bound,StorageRuntime.Business>)ignored -> business);
         ReflectionTestUtils.setField(root,"retainedTarget",(java.util.function.Supplier<StorageSetupService.DefaultTarget>)() -> mock(StorageSetupService.DefaultTarget.class));
         ReflectionTestUtils.setField(root,"recoveryWorker",executor);

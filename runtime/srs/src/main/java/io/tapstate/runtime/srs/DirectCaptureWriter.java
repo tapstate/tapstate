@@ -4,6 +4,7 @@ import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.event.*;
 import io.tapstate.spi.capture.*;
 import io.tapstate.spi.store.*;
+import java.time.Instant;
 import java.util.*;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.atomic.*;
@@ -20,12 +21,14 @@ public final class DirectCaptureWriter implements CaptureStartedListener, AutoCl
     private final WorkloadClaimFence capture,pipeline;
     private final Consumer<Envelope> downstream;
     private final Runnable active;
+    private final Runnable changesReady;
     private final int capacity;
     private final AtomicBoolean started=new AtomicBoolean(),closed=new AtomicBoolean();
     private final AtomicReference<Throwable> failure=new AtomicReference<>();
     private final Deque<Pending> pending=new ArrayDeque<>();
     private final Map<String,Long> targets=new HashMap<>();
     private volatile String expectedResume;
+    private volatile Instant initialStartAt;
     // Publishes CaptureHealth before callbacks; that object uses atomic fields and concurrent maps.
     @SuppressWarnings("java:S3077")
     private volatile CaptureHealth health;
@@ -35,10 +38,17 @@ public final class DirectCaptureWriter implements CaptureStartedListener, AutoCl
     public DirectCaptureWriter(DirectChannelProgress opened, WorkloadClaimFence originalCapture,
             WorkloadClaimFence originalPipeline, DirectChannelStore channels, Consumer<Envelope> downstream,
             int capacity, Runnable requireActive) {
+        this(opened, originalCapture, originalPipeline, channels, downstream, capacity, requireActive, () -> {});
+    }
+
+    DirectCaptureWriter(DirectChannelProgress opened, WorkloadClaimFence originalCapture,
+            WorkloadClaimFence originalPipeline, DirectChannelStore channels, Consumer<Envelope> downstream,
+            int capacity, Runnable requireActive, Runnable changesReady) {
         this.opened=Objects.requireNonNull(opened,"opened"); this.context=opened.context();
         this.capture=Objects.requireNonNull(originalCapture,"originalCapture"); this.pipeline=Objects.requireNonNull(originalPipeline,"originalPipeline");
         this.active=Objects.requireNonNull(requireActive,"requireActive"); this.channels=Objects.requireNonNull(channels,"channels").guardedBy(this::requireUsable);
         this.downstream=Objects.requireNonNull(downstream,"downstream"); this.capacity=capacity;
+        this.changesReady = Objects.requireNonNull(changesReady, "changesReady");
         if (capacity<1) throw new IllegalArgumentException("a private producer requires bounded headroom");
         requireCurrent(opened);
         if (opened.current().recordedThrough()!=0) throw unavailable();
@@ -52,6 +62,11 @@ public final class DirectCaptureWriter implements CaptureStartedListener, AutoCl
     /** Optional observation wraps the physical source callback, never the durable writer or its ACK. */
     public Subscription start(CapturePort port, CaptureConfig config, CaptureStart start, CaptureHealth health,
             CaptureObservation observation) {
+        return start(port, config, start, health, observation, null);
+    }
+
+    Subscription start(CapturePort port, CaptureConfig config, CaptureStart start, CaptureHealth health,
+            CaptureObservation observation, RetainedDirectCaptures retained) {
         Objects.requireNonNull(observation, "observation");
         Objects.requireNonNull(port,"port"); Objects.requireNonNull(start,"start"); Objects.requireNonNull(health,"health"); requireUsable();
         if (config.node()==null || !context.scope().pipelineId().equals(config.node().pipelineId())
@@ -62,10 +77,17 @@ public final class DirectCaptureWriter implements CaptureStartedListener, AutoCl
                 || known==null && start instanceof CaptureStart.Resume) throw unavailable();
         expectedResume=known;
         if (!started.compareAndSet(false,true)) throw unavailable();
+        initialStartAt=start instanceof CaptureStart.At at ? at.instant() : null;
+        CaptureStart sourceStart=start instanceof CaptureStart.Resume resume
+                ? new CaptureStart.Resume(resume.position(),opened.pendingStartAt()) : start;
         this.health=health;
         Subscription source=null;
         try {
-            source=Objects.requireNonNull(observation.start(health.recording(this), listener -> port.cdc(config,start,listener)),"source subscription"); sourceHandles.add(source); requireUsable();
+            source = Objects.requireNonNull(observation.start(health.recording(this), listener -> retained == null
+                    ? port.cdc(config, sourceStart, listener)
+                    : retained.attach(opened, port, config, sourceStart, listener)), "source subscription");
+            sourceHandles.add(source);
+            requireUsable();
             var original=source; var ended=new AtomicBoolean();
             return new Subscription() {
                 @Override public void acknowledge(SourcePosition position) { requireUsable(); original.acknowledge(position); }
@@ -92,8 +114,9 @@ public final class DirectCaptureWriter implements CaptureStartedListener, AutoCl
         try {
             requireStarted(); Objects.requireNonNull(position,"position");
             if (expectedResume!=null && !expectedResume.equals(position.token()) || anchor!=null && !anchor.equals(position.token())) throw unavailable();
-            if (!channels.confirmAnchor(context,opened.epoch(),position.token(),capture,pipeline)) throw unavailable();
+            if (!channels.confirmAnchor(context,opened.epoch(),position.token(),initialStartAt,capture,pipeline)) throw unavailable();
             requireUsable(); anchor=position.token();
+            changesReady.run();
         } catch(RuntimeException|Error failed) { fail(failed); throw failed; }
     }
     @Override public synchronized void onBatch(List<Envelope> events, Optional<SourcePosition> position) {

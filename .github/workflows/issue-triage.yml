@@ -1,0 +1,35 @@
+name: Issue triage
+on:
+  issues:
+    types: [opened]
+  issue_comment:
+    types: [created]
+
+permissions:
+  contents: read
+
+jobs:
+  triage:
+    if: >-
+      github.repository == 'tapstate/tapstate' && !github.event.issue.pull_request &&
+      (github.event_name == 'issues' ||
+       (github.event.comment.user.type == 'User' &&
+        (github.event.comment.author_association == 'MEMBER' || github.event.comment.author_association == 'OWNER') &&
+        contains(github.event.comment.body, '@tapstate-triage')))
+    concurrency:
+      group: issue-triage-${{ github.event.issue.number }}
+      queue: max
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: /.github/actions/issue-triage/
+      - uses: ./.github/actions/issue-triage
+        with:
+          app-client-id: ${{ vars.TRIAGE_APP_CLIENT_ID }}
+          app-private-key: ${{ secrets.TRIAGE_APP_PRIVATE_KEY }}
+          bedrock-key: ${{ secrets.TRIAGE_BEDROCK_KEY }}
+          milestone-config: ${{ vars.TRIAGE_MILESTONE_CONFIG }}

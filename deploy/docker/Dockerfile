@@ -46,7 +46,12 @@ LABEL org.opencontainers.image.title="Tapstate server" \
       org.opencontainers.image.vendor="Tapstate"
 
 # curl serves the container healthcheck and leaves a way to inspect the running server from inside.
-RUN apt-get update \
+# Use the Azure Ubuntu mirror for the standard archive and keep Ubuntu Ports for arm64.
+RUN sed -E -i \
+      -e '/^URIs:/ s|http://|https://|g' \
+      -e '/^URIs:/ s@https://(archive|security)\.ubuntu\.com/ubuntu@https://azure.archive.ubuntu.com/ubuntu@g' \
+      /etc/apt/sources.list.d/ubuntu.sources \
+ && apt-get update --error-on=any \
  && apt-get install -y --no-install-recommends curl \
  && rm -rf /var/lib/apt/lists/*
 
@@ -105,7 +110,7 @@ FROM runtime-base AS cloud
 # Override the standard user: the bundled Db2 runtime registers its installation and client instance
 # on first use. Keep libstdc++6 explicit as a native requirement, even when the base already supplies it.
 USER root
-RUN apt-get update \
+RUN apt-get update --error-on=any \
  && apt-get install -y --no-install-recommends libxml2 libstdc++6 \
  && rm -rf /var/lib/apt/lists/*
 # The Db2 bridge embeds an older static C++ runtime. Load the shared runtime first so IBM
@@ -124,7 +129,7 @@ ENV LOGGING_LEVEL_IO_TAPSTATE_DIAGNOSTICS_HTTP=DEBUG
 RUN set -eu; \
     cd /opt/tapstate/connectors; \
     sha256sum -c /opt/tapstate/release/connectors.sha256; \
-    test "$(find . -maxdepth 1 -type f -name '*-connector.jar' | wc -l | tr -d ' ')" = 9
+    test "$(find . -maxdepth 1 -type f -name '*-connector.jar' | wc -l | tr -d ' ')" = 4
 
 FROM runtime-base AS onprem-base
 LABEL org.opencontainers.image.source="https://github.com/tapstate/tapstate" \

@@ -30,15 +30,26 @@ class SingleWritePathRulesTest {
 
     private static JavaClasses tapstateClasses;
 
-    /** A call that writes actual pipeline state: {@code StateStore.compareAndSwap} or {@code create}. */
+    /** External entry points for a checkpoint write, including an atomic terminal failure. */
     private static final DescribedPredicate<JavaMethodCall> WRITES_ACTUAL_STATE =
             new DescribedPredicate<>("a call that writes actual pipeline state") {
                 @Override
                 public boolean test(JavaMethodCall call) {
                     return call.getTargetOwner().isAssignableTo(StateStore.class)
-                            && (call.getName().equals("compareAndSwap") || call.getName().equals("create"));
+                            && switch (call.getName()) {
+                                case "create", "fail" -> true;
+                                case "compareAndSwap" -> !isStateStoreFailureDelegation(call);
+                                default -> false;
+                            };
                 }
             };
+
+    private static boolean isStateStoreFailureDelegation(JavaMethodCall call) {
+        var owner = call.getOriginOwner();
+        return owner.isEquivalentTo(StateStore.class) && owner.equals(call.getTargetOwner())
+                && call.getOrigin().getName().equals("fail")
+                && call.getTarget().getRawParameterTypes().size() == 4;
+    }
 
     /** A call that runs a system-data changeset: {@code ChangeSet.up}. */
     private static final DescribedPredicate<JavaMethodCall> RUNS_A_CHANGESET =
@@ -63,18 +74,26 @@ class SingleWritePathRulesTest {
                 @Override
                 public boolean test(JavaMethodCall call) {
                     return call.getTargetOwner().isAssignableTo(DesiredStore.class)
-                            && (call.getName().equals("save") || call.getName().equals("saveStart"))
+                            && (call.getName().equals("save") || call.getName().equals("saveStart")
+                                || call.getName().equals("saveExplicitStart"))
                             && !isDesiredStoreOverloadDelegation(call);
                 }
             };
 
     private static boolean isDesiredStoreOverloadDelegation(JavaMethodCall call) {
         var owner = call.getOriginOwner();
-        if (!owner.equals(call.getTargetOwner()) || !call.getOrigin().getName().equals("saveStart")) {
+        if (!owner.equals(call.getTargetOwner())) {
             return false;
         }
         int originArguments = call.getOrigin().getRawParameterTypes().size();
         int targetArguments = call.getTarget().getRawParameterTypes().size();
+        String origin = call.getOrigin().getName();
+        if (owner.isEquivalentTo(DesiredStore.class) && origin.equals("saveExplicitStart")) {
+            return originArguments == 1 && call.getName().equals("save") && targetArguments == 1;
+        }
+        if (!origin.equals("saveStart")) {
+            return false;
+        }
         if (owner.isEquivalentTo(DesiredStore.class)) {
             return originArguments == 2 && call.getName().equals("save") && targetArguments == 1
                     || originArguments == 3 && call.getName().equals("saveStart") && targetArguments == 2;

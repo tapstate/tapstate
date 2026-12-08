@@ -20,8 +20,9 @@ public final class PdkSinkPreparations {
     private final OnFullLoad policy;
     private final boolean fullLoad;
     public static final class OpeningFacts {
-        private final java.util.Set<SinkPreparationStore.Input> ready = new java.util.HashSet<>();
-        private SharedSinkConnectors.NoteIdentity notes;
+        private final java.util.Set<SinkPreparationStore.Input> ready = java.util.concurrent.ConcurrentHashMap.newKeySet();
+        private final java.util.concurrent.atomic.AtomicReference<SharedSinkConnectors.NoteIdentity> notes =
+                new java.util.concurrent.atomic.AtomicReference<>();
     }
     private final OpeningFacts opening;
     private final WorkloadClaimFence execution;
@@ -73,6 +74,14 @@ public final class PdkSinkPreparations {
     SinkPreparationStore.Attempt begin(TargetTable target){return store.begin(input(target));}
     void complete(SinkPreparationStore.Attempt original,boolean created){store.complete(original,new SinkPreparationStore.Result(created));}
     void requireReady(TargetTable target){if(load(target).phase()!=SinkPreparationStore.Phase.READY)throw new TapstateException(IoError.PIPELINE_STATE_REBUILD_REQUIRED,Map.of("pipeline",scope.pipelineId()),null);}
+    java.util.Set<String> readyTables(java.util.Collection<TargetTable> targets) {
+        var inputs = targets.stream().map(this::input).distinct().toList();
+        var ready = new java.util.HashSet<String>();
+        for (var receipt : store.loadMany(inputs)) {
+            if (receipt.phase() == SinkPreparationStore.Phase.READY) ready.add(receipt.input().key().target());
+        }
+        return ready;
+    }
     void requireReady(java.util.Collection<TargetTable> targets) {
         var inputs = targets.stream().map(this::input).distinct().filter(input -> !opening.ready.contains(input)).toList();
         if (inputs.isEmpty()) return;
@@ -81,14 +90,15 @@ public final class PdkSinkPreparations {
             throw new TapstateException(IoError.PIPELINE_STATE_REBUILD_REQUIRED,Map.of("pipeline",scope.pipelineId()),null);
         opening.ready.addAll(inputs);
     }
-    SharedSinkConnectors.NoteIdentity openedNotes() { return opening.notes; }
-    void rememberOpenedNotes(SharedSinkConnectors.NoteIdentity notes) { opening.notes = notes; }
+    SharedSinkConnectors.NoteIdentity openedNotes() { return opening.notes.get(); }
+    void rememberOpenedNotes(SharedSinkConnectors.NoteIdentity notes) { opening.notes.set(notes); }
     private SinkPreparationStore.Input input(TargetTable target){return input(scope,node,purpose,policy,fullLoad,target);}
     public static SinkPreparationStore.Input input(PipelineIntentScope scope,PipelineNode node,PipelineNode.Purpose purpose,
             OnFullLoad policy,boolean fullLoad,TargetTable target) {
         if(!scope.pipelineId().equals(node.pipelineId()))throw new IllegalArgumentException("sink node belongs to another Pipeline");
         return new SinkPreparationStore.Input(new SinkPreparationStore.Key(scope,purpose,node.nodeId(),target.name()),modelHash(target),
-                io.tapstate.core.model.OnFullLoad.valueOf(policy.name()),fullLoad);
+                io.tapstate.core.model.OnFullLoad.valueOf(policy.name()), fullLoad,
+                target.matchFields() == null ? java.util.List.of() : target.matchFields(), target.matchOriginHash());
     }
     /** The original encoding and hash are shared with storage without an adapter dependency. */
     public static io.tapstate.core.common.PreparedTargetModel model(TargetTable target) {

@@ -22,9 +22,9 @@ import com.mongodb.client.cursor.TimeoutMode;
 final class MongoCacheMetadataStructure {
     private static final List<SystemCollections> TABLES = List.of(SystemCollections.CACHE_SOURCE_SCHEMAS,
             SystemCollections.CACHE_CONNECTOR_CATALOG, SystemCollections.CACHE_CONNECTOR_SPECS,
-            SystemCollections.CACHE_CONNECTION_TEST_RESULTS, SystemCollections.CACHE_CONNECTOR_ARTIFACTS,
+            SystemCollections.CACHE_CONNECTION_TEST_RESULTS,
             SystemCollections.CACHE_DERIVED_SCHEMAS, SystemCollections.CACHE_PIPELINE_RATE_HISTORY);
-    private static final List<SystemCollections> BUSINESS_TABLES = java.util.stream.Stream.concat(TABLES.stream(), java.util.stream.Stream.of(
+    static final List<SystemCollections> BUSINESS_TABLES = java.util.stream.Stream.concat(TABLES.stream(), java.util.stream.Stream.of(
             SystemCollections.CACHE_WORKLOAD_CLAIMS, SystemCollections.CACHE_PIPELINE_STATE, SystemCollections.CACHE_PIPELINE_OBSERVATION,
             SystemCollections.SRS_EVENTS, SystemCollections.SRS_LOG_BOUNDS, SystemCollections.SRS_CHAINS, SystemCollections.SRS_MODELS,
             SystemCollections.SRS_MODEL_CONTEXTS, SystemCollections.SRS_CONSUMERS, SystemCollections.CACHE_SRS_CONSUMER_OFFSETS,
@@ -32,7 +32,10 @@ final class MongoCacheMetadataStructure {
             SystemCollections.CACHE_CLUSTER_MEMBERSHIP, SystemCollections.CACHE_NEST_STATE, SystemCollections.CACHE_JOIN_FACTS,
             SystemCollections.CACHE_JOIN_DIMENSIONS, SystemCollections.CACHE_JOIN_INDEXES, SystemCollections.CACHE_JOIN_WRITERS,
             SystemCollections.CACHE_AGGREGATE_STATE, SystemCollections.CACHE_NEST_SHAPES, SystemCollections.CACHE_OPERATOR_CLEANUP,SystemCollections.CACHE_SINK_PREPARATIONS,
-            SystemCollections.CACHE_SNAPSHOT_ORDERS,SystemCollections.CACHE_SNAPSHOT_COUNTS)).toList();
+            SystemCollections.CACHE_SNAPSHOT_ORDERS,SystemCollections.CACHE_SNAPSHOT_COUNTS,
+            SystemCollections.CACHE_NEST_WRITE_FENCES)).toList();
+    private static final List<SystemCollections> RETAINED_OPERATOR_TABLES = List.of(
+            SystemCollections.CACHE_AGGREGATE_STATE, SystemCollections.CACHE_NEST_WRITE_FENCES);
     private static final SystemCollections.IndexSpec FILE_NAMES = new SystemCollections.IndexSpec(
             List.of("filename", "uploadDate"), false, "filename_1_uploadDate_1");
     private static final SystemCollections.IndexSpec CHUNK_ORDER = new SystemCollections.IndexSpec(
@@ -56,11 +59,22 @@ final class MongoCacheMetadataStructure {
      * structures are only verified; a partial set is unknown and is never repaired by this helper.
      */
     void prepareInTransaction(ClientSession session, Runnable requireActive) {
-        prepareInTransaction(session, requireActive, TABLES);
+        prepareInTransaction(session, requireActive, java.util.stream.Stream.concat(TABLES.stream(),
+                java.util.stream.Stream.of(SystemCollections.CACHE_CONNECTOR_ARTIFACTS)).toList());
     }
 
     void prepareBusinessInTransaction(ClientSession session, Runnable requireActive) {
-        prepareInTransaction(session, requireActive, BUSINESS_TABLES);
+        var tables = new java.util.ArrayList<>(BUSINESS_TABLES);
+        tables.add(SystemCollections.CACHE_PIPELINE_RUN_PROGRESS);
+        prepareInTransaction(session, requireActive, tables);
+    }
+
+    boolean hasPipelineRunProgress() {
+        return !collections(Set.of(SystemCollections.CACHE_PIPELINE_RUN_PROGRESS.collectionName())).isEmpty();
+    }
+
+    void preparePipelineRunProgressInTransaction(ClientSession session, Runnable requireActive) {
+        prepareInTransaction(session, requireActive, List.of(SystemCollections.CACHE_PIPELINE_RUN_PROGRESS));
     }
 
     private void prepareInTransaction(ClientSession session, Runnable requireActive, List<SystemCollections> tables) {
@@ -79,6 +93,32 @@ final class MongoCacheMetadataStructure {
             for (var index : indexes(table)) IndexEnsure.createInTransaction(session, table.indexTargetOn(database), index);
         }
         requireActive.run();
+    }
+
+    boolean hasRetainedOperatorStructures() {
+        var names = names(RETAINED_OPERATOR_TABLES);
+        return collections(names).keySet().equals(names);
+    }
+
+    void prepareRetainedOperatorStructuresInTransaction(ClientSession session,
+            io.tapstate.spi.store.CacheBusinessScope scope, Runnable requireActive) {
+        var existing = collections(names(RETAINED_OPERATOR_TABLES));
+        var missing = RETAINED_OPERATOR_TABLES.stream()
+                .filter(table -> !existing.containsKey(table.collectionName())).toList();
+        if (missing.isEmpty()) return;
+        verify(BUSINESS_TABLES.stream().filter(table -> !missing.contains(table)).toList());
+        if (missing.contains(SystemCollections.CACHE_AGGREGATE_STATE)) {
+            var referenced = new Document("_id.clusterId", scope.clusterId()).append("_id.bindingVersion", scope.bindingVersion())
+                    .append("_id.cacheIncarnation", scope.cacheIncarnation())
+                    .append("placements.resource", io.tapstate.spi.store.OperatorPlacement.Resource.AGGREGATE_STATE.name());
+            if (SystemCollections.CACHE_OPERATOR_CLEANUP.on(database).find(session, referenced)
+                    .projection(new Document("_id", 1)).first() != null) throw unreadable("collections");
+        }
+        prepareInTransaction(session, requireActive, missing);
+    }
+
+    void prepareLegacyConnectorArtifactsInTransaction(ClientSession session, Runnable requireActive) {
+        prepareInTransaction(session, requireActive, List.of(SystemCollections.CACHE_CONNECTOR_ARTIFACTS));
     }
 
     /** Load-only validation: neither missing collections nor missing or changed indexes cause DDL. */
@@ -100,10 +140,14 @@ final class MongoCacheMetadataStructure {
 
     void verifySrs() { verify(SRS_TABLES); }
 
-    void verifySrsRuntime() {
-        var tables = new java.util.ArrayList<>(SRS_TABLES);
-        tables.add(SystemCollections.CACHE_PIPELINE_STATE);
-        verify(tables);
+    private static void requireNamespaces(Set<String> required, Map<String, Document> existing) {
+        if (!existing.keySet().equals(required)) throw unreadable("collections");
+        for (var description : existing.values()) {
+            if (!"collection".equals(description.get("type"))) throw unreadable("collection-type");
+            Document options = description.get("options", Document.class);
+            if (options != null && (Boolean.TRUE.equals(options.get("capped")) || options.containsKey("timeseries")))
+                throw unreadable("collection-options");
+        }
     }
 
     static boolean simpleCollations(MongoDatabase database, List<SystemCollections> tables) {
@@ -131,14 +175,8 @@ final class MongoCacheMetadataStructure {
         StoreIo.run(() -> {
             var required = names(tables);
             var existing = collections(required, remainingMillis);
-            if (!existing.keySet().equals(required)) throw unreadable("collections");
+            requireNamespaces(required, existing);
             for (var table : tables) {
-                for (String name : table.physicalNames()) {
-                    Document description = existing.get(name);
-                    if (!"collection".equals(description.get("type"))) throw unreadable("collection-type");
-                    Document options = description.get("options", Document.class);
-                    if (options != null && (Boolean.TRUE.equals(options.get("capped")) || options.containsKey("timeseries"))) throw unreadable("collection-options");
-                }
                 var rows = readIndexes(table.indexTargetOn(metadataDatabase(remainingMillis)), remainingMillis != null);
                 verifyId(rows);
                 if (table != SystemCollections.CACHE_PIPELINE_RATE_HISTORY && rows.stream().anyMatch(row -> row.containsKey("expireAfterSeconds"))) throw unreadable("ttl-index");

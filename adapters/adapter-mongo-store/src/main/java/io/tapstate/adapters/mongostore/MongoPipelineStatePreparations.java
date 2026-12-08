@@ -75,31 +75,36 @@ final class MongoPipelineStatePreparations implements PipelineStatePreparations 
     }
 
     @Override public FirstPipelineCreationResult issueFirstCreate(PipelineIntentScope scope, WorkloadClaimFence originalNode) {
-        return issue(scope,originalNode,null,null,() -> {},null);
+        return issue(scope,originalNode,null,null,() -> {},null,null);
     }
     @Override public FirstPipelineCreationResult issueFirstCreate(PipelineIntentScope scope, WorkloadClaimFence originalNode,PipelinePreparationInputs inputs) {
-        return issue(scope,originalNode,Objects.requireNonNull(inputs,"inputs"),null,() -> {},null);
+        return issue(scope,originalNode,Objects.requireNonNull(inputs,"inputs"),null,() -> {},null,null);
+    }
+
+    @Override public FirstPipelineCreationResult issueFirstCreate(PipelineIntentScope scope, WorkloadClaimFence originalNode,
+            PipelinePreparationInputs inputs, long expectedIntentRevision) {
+        if (expectedIntentRevision < 0) throw new IllegalArgumentException("invalid intent revision");
+        return issue(scope, originalNode, inputs, null, () -> {}, null, expectedIntentRevision);
     }
     @Override public FirstPipelineCreationResult issueRecoveredFirstCreate(PipelineIntentScope scope,WorkloadClaimFence originalNode,
             PipelinePreparationInputs inputs,io.tapstate.spi.store.CacheRecoveryStore.FullPreparation confirmation,Runnable verifyPredecessor) {
         if (!(confirmation instanceof MongoCacheRecoveryStore.Permission permission) || !scope.equals(permission.recovery().targetScope())) throw fenced();
-        return issue(scope, originalNode, Objects.requireNonNull(inputs,"inputs"), permission, Objects.requireNonNull(verifyPredecessor,"verifyPredecessor"), null);
+        return issue(scope, originalNode, Objects.requireNonNull(inputs,"inputs"), permission, Objects.requireNonNull(verifyPredecessor,"verifyPredecessor"), null, null);
     }
     @Override public FirstPipelineCreationResult issueDeferred(io.tapstate.spi.store.PipelineIntentStore.PendingStart pending,
             WorkloadClaimFence node) {
-        return issue(pending.intent().scope(), node, pending.inputs(), null, () -> {}, pending);
+        return issue(pending.intent().scope(), node, pending.inputs(), null, () -> {}, pending, null);
     }
 
     private FirstPipelineCreationResult issue(PipelineIntentScope scope,WorkloadClaimFence originalNode,PipelinePreparationInputs requested,
             MongoCacheRecoveryStore.Permission recovery,Runnable verifyPredecessor,
-            io.tapstate.spi.store.PipelineIntentStore.PendingStart pending) {
+            io.tapstate.spi.store.PipelineIntentStore.PendingStart pending, Long expectedIntentRevision) {
         Objects.requireNonNull(scope, "scope"); Objects.requireNonNull(originalNode, "originalNode");
         if (originalNode.key().type() != WorkloadClaimType.NODE_SESSION || !clusterId.equals(originalNode.key().clusterId())
                 || !originalNode.key().resourceId().equals(originalNode.owner().nodeId())) throw fenced();
         String preparationId = UUID.randomUUID().toString();
         Issuance result = transaction(session -> {
-            if (pending != null) MongoPipelineIntentStore.requirePending(session, database, pending);
-            Document row = requireCurrent(session, scope, pending != null, pending == null);
+            Document row = requireCurrent(session, scope, pending != null, pending == null, pending);
             if (recovery != null) recovery.require(session,client,database);
             PipelinePreparation previous = MongoPipelinePreparationFacts.decode(scope.pipelineId(), row, clusterId);
             if (previous.phase() != PipelinePreparation.Phase.UNASSIGNED) {
@@ -110,6 +115,14 @@ final class MongoPipelineStatePreparations implements PipelineStatePreparations 
                 }
                 if (pending != null) verifyInputs(session, scope, requested);
                 return new Issuance(previous, false, null,Optional.empty(),Optional.empty());
+            }
+            if (pending == null && recovery == null) {
+                var current = new MongoPipelineIntentStore(client, database, clusterId, bindings)
+                        .loadInTransaction(session, scope.pipelineId()).orElse(null);
+                if (expectedIntentRevision != null && (current == null ? expectedIntentRevision != 0
+                        : current.intentRevision() != expectedIntentRevision || !scope.equals(current.scope()))) throw fenced();
+                if (MongoPipelineIntentStore.clearingStop(current) && scope.stateGeneration() == 1
+                        && MongoFirstClearingStopSchema.enabled(session, database, clusterId)) throw fenced();
             }
             var summary = MongoCacheRecoveryFacts.read(row);
             if (summary.isPresent() && recovery == null) throw new TapstateException(IoError.PIPELINE_STATE_REBUILD_REQUIRED,Map.of("pipeline",scope.pipelineId()),null);
@@ -224,15 +237,26 @@ final class MongoPipelineStatePreparations implements PipelineStatePreparations 
     record VerifiedInputs(PipelinePreparationInputs inputs, PipelineResource pipeline, Map<String, SourceResource> sources) {}
 
     VerifiedInputs verifiedInputs(ClientSession session,PipelineIntentScope scope,PipelinePreparationInputs requested) {
-        var root = artifacts.getInTransaction(session, scope.pipelineId()).orElseThrow(MongoPipelineStatePreparations::fenced);
-        if (!(root instanceof PipelineResource pipeline)) throw fenced();
+        var ids = new java.util.LinkedHashSet<String>();
+        ids.add(scope.pipelineId());
+        if (requested != null) ids.addAll(requested.sourceHashes().keySet());
+        var captured = artifacts.startupDefinitions(session, scope.pipelineId());
+        if (captured.isEmpty()) captured = artifacts.preparationInputsInTransaction(session, ids);
+        return verifiedInputs(scope, requested, captured,
+                id -> artifacts.getInTransaction(session, id).orElseThrow(MongoPipelineStatePreparations::fenced));
+    }
+
+    static VerifiedInputs verifiedInputs(PipelineIntentScope scope, PipelinePreparationInputs requested,
+            Map<String, io.tapstate.core.model.Resource> captured,
+            Function<String, io.tapstate.core.model.Resource> uncapturedSource) {
+        if (!(captured.get(scope.pipelineId()) instanceof PipelineResource pipeline)) throw fenced();
         if (requested != null && !new java.util.HashSet<>(pipeline.sourceBindings()).equals(requested.sourceHashes().keySet()))
             throw fenced();
-        var ids = new java.util.LinkedHashSet<>(pipeline.sourceIds());
-        var captured = artifacts.preparationInputsInTransaction(session, ids);
         var sources = new java.util.HashMap<String,SourceResource>();
-        for (var id : ids) {
-            if (!(captured.get(id) instanceof SourceResource actual)) throw fenced();
+        for (var id : new java.util.LinkedHashSet<>(pipeline.sourceIds())) {
+            var source = captured.get(id);
+            if (source == null) source = uncapturedSource.apply(id);
+            if (!(source instanceof SourceResource actual)) throw fenced();
             sources.put(id, actual);
         }
         var selected = new java.util.HashMap<String,java.util.Set<String>>();
@@ -274,14 +298,16 @@ final class MongoPipelineStatePreparations implements PipelineStatePreparations 
     private void requireIssued(PipelineIntentScope scope, String preparationId,
             io.tapstate.spi.store.PipelineIntentStore.PendingStart pending) {
         Objects.requireNonNull(scope, "scope"); Objects.requireNonNull(preparationId, "preparationId");
-        transaction(session -> {
-            if (pending != null) MongoPipelineIntentStore.requirePending(session, database, pending);
+        Function<ClientSession, Void> check = session -> {
             var current = MongoPipelinePreparationFacts.decode(scope.pipelineId(),
-                    requireCurrent(session, scope, pending != null, true), clusterId);
+                    requireCurrent(session, scope, pending != null, true, pending), clusterId);
             if (current.phase() != PipelinePreparation.Phase.ISSUED || !scope.equals(current.scope())
                     || !preparationId.equals(current.preparationId())) throw fenced();
             return null;
-        });
+        };
+        if (pending != null && MongoReadBudget.supportsSnapshotReads(client))
+            MongoCaptureStartupRows.readSnapshot(client, requireActive, check);
+        else transaction(check);
     }
 
     @Override public PipelinePreparation complete(PipelinePreparationReceipt receipt) {
@@ -300,8 +326,7 @@ final class MongoPipelineStatePreparations implements PipelineStatePreparations 
         PipelineIntentScope scope = Objects.requireNonNull(receipt.scope(), "scope");
         String preparationId = Objects.requireNonNull(receipt.preparationId(), "preparationId");
         return transaction(session -> {
-            if (pending != null) MongoPipelineIntentStore.requirePending(session, database, pending);
-            Document row = requireCurrent(session, scope, pending != null, true);
+            Document row = requireCurrent(session, scope, pending != null, true, pending);
             var current = MongoPipelinePreparationFacts.decode(scope.pipelineId(), row, clusterId);
             if (current.phase() == PipelinePreparation.Phase.UNASSIGNED || !scope.equals(current.scope())
                     || !preparationId.equals(current.preparationId())) throw fenced();
@@ -318,14 +343,50 @@ final class MongoPipelineStatePreparations implements PipelineStatePreparations 
     }
 
     private Document requireCurrent(ClientSession session, PipelineIntentScope scope, boolean admitted, boolean requirePipeline) {
-        var cache = (admitted ? bindings.admittedCachePreparation(session) : bindings.cachePreparationForTransaction(session)).orElseThrow(MongoPipelineStatePreparations::fenced).businessScope();
+        return requireCurrent(session, scope, admitted, requirePipeline, null);
+    }
+
+    private Document requireCurrent(ClientSession session, PipelineIntentScope scope, boolean admitted, boolean requirePipeline,
+            io.tapstate.spi.store.PipelineIntentStore.PendingStart pending) {
+        Document captured = pending == null ? null : deferredCurrent(session, pending);
+        if (pending != null && captured == null) MongoPipelineIntentStore.requirePending(session, database, pending);
+        var cache = (captured != null ? bindings.admittedObservationFacts(
+                MongoStartConfigRead.boundedRow(captured, "identity", "cluster"),
+                MongoStartConfigRead.boundedRow(captured, "setup", "cluster"),
+                MongoStartConfigRead.boundedRow(captured, "binding", "cluster"), null,
+                MongoStartConfigRead.boundedRow(captured, "recovery", "cluster")).preparation()
+                : admitted ? bindings.admittedCachePreparation(session) : bindings.cachePreparationForTransaction(session))
+                .orElseThrow(MongoPipelineStatePreparations::fenced).businessScope();
         if (!clusterId.equals(scope.clusterId()) || !cache.clusterId().equals(scope.clusterId())
                 || cache.bindingVersion() != scope.bindingVersion() || !cache.cacheIncarnation().equals(scope.cacheIncarnation())) throw fenced();
-        Document row = mappings.find(session, new Document("_id", scope.pipelineId())).first();
+        Document row = captured == null ? mappings.find(session, new Document("_id", scope.pipelineId())).first()
+                : MongoStartConfigRead.boundedRow(captured, "mapping", scope.pipelineId());
         PipelineStateMapping mapping = MongoPipelineStateMappings.decode(scope.pipelineId(), row);
         if (mapping.phase() != PipelineStateMapping.Phase.ACTIVE || mapping.stateGeneration() != scope.stateGeneration()
-                || requirePipeline && pipelines.find(session, new Document("_id", scope.pipelineId())).first() == null) throw fenced();
+                || requirePipeline && (captured == null ? pipelines.find(session, new Document("_id", scope.pipelineId())).first()
+                        : MongoStartConfigRead.boundedRow(captured, "pipeline", scope.pipelineId())) == null) throw fenced();
         return row;
+    }
+
+    /** Only positive exact rows replace point proofs in this transaction callback. */
+    private Document deferredCurrent(ClientSession session, io.tapstate.spi.store.PipelineIntentStore.PendingStart pending) {
+        if (!MongoBindingReadFacts.supported(client)) return null;
+        String pipelineId = pending.intent().scope().pipelineId();
+        var stages = new java.util.ArrayList<Document>();
+        stages.add(new Document("$match", MongoPipelineIntentStore.pendingFilter(pending)));
+        stages.add(new Document("$limit", 1));
+        stages.add(new Document("$project", new Document("_id", 1)));
+        stages.add(MongoStartConfigRead.boundedLookup(SystemCollections.CONFIG_CLUSTER_IDENTITY, "identity", "cluster"));
+        MongoStorageBindingStore.appendAdmittedPreparation(stages);
+        stages.add(MongoStartConfigRead.boundedLookup(SystemCollections.OPERATOR_GENERATIONS, "mapping", pipelineId));
+        stages.add(MongoStartConfigRead.boundedLookup(SystemCollections.PIPELINES, "pipeline", pipelineId));
+        var captured = SystemCollections.PIPELINE_INTENTS.on(database).aggregate(session, stages).first();
+        if (captured == null || !pipelineId.equals(captured.get("_id"))) return null;
+        for (String slot : java.util.List.of("identity", "binding", "setup", "recovery", "mapping", "pipeline")) {
+            Object id = slot.equals("mapping") || slot.equals("pipeline") ? pipelineId : "cluster";
+            if (MongoStartConfigRead.boundedRow(captured, slot, id) == null) return null;
+        }
+        return captured;
     }
 
     private void replaceAnnex(ClientSession session, PipelineIntentScope scope, Document original, PipelinePreparation next) {
@@ -339,6 +400,12 @@ final class MongoPipelineStatePreparations implements PipelineStatePreparations 
         var values = new Document("cachePreparation", MongoPipelinePreparationFacts.encode(next));
         if (replayable != null) values.append("deferredPreparationInputs", MongoPipelineSourcePreparations.encode(replayable));
         var update = new Document("$set", values);
+        if (next.phase() == PipelinePreparation.Phase.ISSUED) {
+            long fence = original.getLong("noteWriteFence");
+            if (fence >= Long.MAX_VALUE - 1) throw fenced();
+            filter.append("noteWriteFence", fence);
+            update.append("$inc", new Document("noteWriteFence", 1L));
+        }
         if (next.phase() == PipelinePreparation.Phase.COMPLETE && original.containsKey("deferredPreparationInputs"))
             update.append("$unset", new Document("deferredPreparationInputs", ""));
         if (mappings.updateOne(session, filter, update)

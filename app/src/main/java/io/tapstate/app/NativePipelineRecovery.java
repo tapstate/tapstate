@@ -68,32 +68,93 @@ final class NativePipelineRecovery {
         return views.pipelineObservations(summary.targetScope()).read(id).map(io.tapstate.core.lifecycle.Observation::failure)
                 .map(io.tapstate.core.lifecycle.ObservationFailure::code).orElse(io.tapstate.control.core.ControlError.STORAGE_UNAVAILABLE.code());
     }
-    StoreBackedDagSource.CapturedStartGuard capturedStartGuard() {
+    interface MatchChangeInspector {
+        List<SinkPreparationStore.Input> inspect(PipelineConvergencePass pass, ReadOnlyArtifactSnapshot snapshot,
+                SourceModelSnapshot models, PipelinePreparationInputs inputs, List<SinkPreparationStore.Input> targets,
+                SinkPreparationStore.Key changed);
+    }
+
+    StoreBackedDagSource.CapturedStartGuard capturedStartGuard(MatchChangeInspector changes) {
         return new StoreBackedDagSource.CapturedStartGuard() {
-            @Override public Map<String,String> inspect(PipelineConvergencePass pass,ReadOnlyArtifactSnapshot snapshot,SourceModelSnapshot models) {
-                return inspectCaptured(pass,snapshot,models);
+            @Override public Inspection inspect(PipelineConvergencePass pass,ReadOnlyArtifactSnapshot snapshot,SourceModelSnapshot models) {
+                return inspectCaptured(pass,snapshot,models,changes);
             }
-            @Override public SourceModelSnapshot planningModels(PipelineConvergencePass pass,ReadOnlyArtifactSnapshot snapshot,SourceModelSnapshot models) {
-                requireAvailable();pass.requirePipeline(pass.scope().pipelineId());
-                var retained=captures.retainedPlanningModels(pass,snapshot,models);
-                requireAvailable();return retained;
+            @Override public void retireCoveredKeyMoves(PipelineConvergencePass pass) {
+                requireAvailable();
+                retireCovered(pass);
             }
         };
     }
 
-    Map<String,String> inspectCaptured(PipelineConvergencePass pass,ReadOnlyArtifactSnapshot snapshot,SourceModelSnapshot models) {
+    private boolean retireCovered(PipelineConvergencePass pass) {
+        var id = pass.scope().pipelineId();
+        var windows = configuration.keyMoveWindows();
+        var retained = windows.read(id);
+        if (retained.isEmpty()) return true;
+        var window = retained.get();
+        return window.scope().equals(pass.scope()) && views instanceof SrsStoreViews sources
+                && KeyMoveRecovery.retire(windows, window, sources, () -> pass.requirePipeline(id));
+    }
+
+    StoreBackedDagSource.CapturedStartGuard.Inspection inspectCaptured(
+            PipelineConvergencePass pass, ReadOnlyArtifactSnapshot snapshot, SourceModelSnapshot models) {
+        return inspectCaptured(pass, snapshot, models, null);
+    }
+
+    private StoreBackedDagSource.CapturedStartGuard.Inspection inspectCaptured(
+            PipelineConvergencePass pass, ReadOnlyArtifactSnapshot snapshot, SourceModelSnapshot models,
+            MatchChangeInspector changes) {
         requireAvailable();String id=pass.scope().pipelineId();pass.requirePipeline(id);
         var authored=StoredArtifacts.requirePipeline(snapshot,id);
         var pipeline=PipelineInlining.inline(authored,snapshot);
         var sources=new LinkedHashMap<String,SourceResource>();
         for(String source:pipeline.sourceIds())sources.put(source,StoredArtifacts.requireSource(snapshot,source));
-        preparer.verifyRetainedSources(pass.scope(),models.preparationInputs(pass.scope(),authored,pipeline,sources));
-        var summary=configuration.cacheRecoveries().read(id);
-        if(summary.isEmpty())return Map.of();
-        if(!summary.orElseThrow().targetScope().equals(pass.scope()))throw fenced();
+        var scope = pass.scope();
+        var inputs = models.preparationInputs(scope, authored, pipeline, sources);
+        Optional<PipelineCacheRecovery> summary;
+        try {
+            summary = configuration.cacheRecoveries().readForCaptureStartup(id);
+        } catch (RuntimeException failure) {
+            // Report the source refusal first, even when CONFIG cannot choose the startup branch.
+            preparer.verifyRetainedSources(scope, inputs);
+            throw failure;
+        }
+        if (summary.isEmpty()) {
+            requireAvailable();
+            pass.requirePipeline(id);
+            var original = pass.claim();
+            var targets = new ArrayList<SinkPreparationStore.Input>();
+            var layout = new ArrayList<SinkPreparationStore.MatchLayout>();
+            var retained = captures.retainedPlanningModels(pass, snapshot, models, guard -> {
+                var sinks = preparer.verifyRetainedSourcesAndInspectSinks(scope, inputs, original, guard);
+                targets.addAll(sinks.targets());
+                layout.addAll(sinks.layout());
+                return sinks.hasPreparedModels();
+            });
+            requireAvailable();
+            if (!retireCovered(pass)) throw PipelineKeyMoveWindows.unresolved(id);
+            var changed = changedTarget(pipeline, targets, layout);
+            if (changed == null) return new StoreBackedDagSource.CapturedStartGuard.Inspection(Map.of(), retained, targets);
+            if (changes == null || !canSwitchGeneration(pass, scope, targets)
+                    || pass.metricState().stoppedStart().isEmpty()) {
+                throw StoreBackedDagSource.unverifiedSelection(id, changed.nodeId(), changed.target());
+            }
+            var candidate = changes.inspect(pass, snapshot, retained, inputs, targets, changed);
+            return new StoreBackedDagSource.CapturedStartGuard.Inspection(Map.of(), retained, candidate);
+        }
+        // A completed cache recovery keeps its pinned connectors across later ordinary restarts.
+        var recovered = preparer.verifyRetainedSourcesAndInspectSinks(scope, inputs, pass.claim(),
+                () -> pass.requirePipeline(id));
+        if (!retireCovered(pass)) throw PipelineKeyMoveWindows.unresolved(id);
+        if(!summary.orElseThrow().targetScope().equals(scope))throw fenced();
+        requireOriginalMatchFields(pipeline, recovered.targets());
         var contexts=new LinkedHashMap<String,SourceResource>();
-        for(var ref:pipeline.sources())contexts.put(RequiredNoteOwner.namespace(new PipelineNode(id,ref.binding()),PipelineNode.Purpose.CAPTURE),
-                io.tapstate.core.model.PipelineSourceConfig.effective(ref,sources.get(ref.id())));
+        var nodeConfigs=new LinkedHashMap<String,Map<String,Object>>();
+        for(var ref:pipeline.sources()) {
+            var namespace = RequiredNoteOwner.namespace(new PipelineNode(id,ref.binding()),PipelineNode.Purpose.CAPTURE);
+            contexts.put(namespace, io.tapstate.core.model.PipelineSourceConfig.effective(ref,sources.get(ref.id())));
+            nodeConfigs.put(namespace, ref.nodeConfig());
+        }
         if(pipeline.serve() instanceof ServeBlock.Inline serve && serve.sync()!=null)for(var sync:serve.sync())
             contexts.put(RequiredNoteOwner.namespace(new PipelineNode(id,PipelineConnectorNodes.syncNodeId(sync)),PipelineNode.Purpose.SYNC),StoredArtifacts.requireSource(snapshot,sync.source()));
         if(pipeline.view() instanceof ViewBlock.Inline view) {
@@ -104,7 +165,8 @@ final class NativePipelineRecovery {
         for(var entry:contexts.entrySet()) {
             var token=notes.open(new RequiredNoteOwner(auth.bindingVersion(),entry.getKey(),RequiredNoteOwner.Kind.PIPELINE,id,pass.scope().stateGeneration()));
             var origin=notes.origin(token);var source=entry.getValue();
-            if(!origin.equals(ConnectorNoteOrigin.capture(source.connector(),origin.artifactHash(),source.config())))throw fenced();
+            if(!ConnectorNoteOrigin.matches(origin,source.connector(),origin.artifactHash(),source.config(),nodeConfigs.get(entry.getKey())))throw fenced();
+            connectors.resolveRetained(notes, token, origin);
             String prior=hashes.putIfAbsent(source.connector(),origin.artifactHash());if(prior!=null && !prior.equals(origin.artifactHash()))throw fenced();
         }
         ConnectorProvisioner pinned=fixed(hashes);
@@ -116,8 +178,50 @@ final class NativePipelineRecovery {
             var inspected=new PipelineRecoveryInspector(configuration,store,pinned,this::requireAvailable).inspectCaptured(auth,plan.manifest().selection(),snapshot,models);
             requireSame(plan,inspected);configuration.cacheRecoveries().authorizeFull(plan,id).requireActive();
         }
-        pass.requirePipeline(id);return Map.copyOf(hashes);
+        pass.requirePipeline(id);
+        return new StoreBackedDagSource.CapturedStartGuard.Inspection(Map.copyOf(hashes), models, recovered.targets());
     }
+
+    // Opening a capture replaces its writer evidence. Check the frozen roster before that happens,
+    // then let the normal preparation transaction verify the complete physical plan again.
+    static boolean canSwitchGeneration(PipelineConvergencePass pass, PipelineIntentScope scope,
+            List<SinkPreparationStore.Input> targets) {
+        if (scope.stateGeneration() == 1) return true;
+        if (pass.sinkPreparations(pass.claim()).requiresFullReplacement()) return false;
+        var syncs = targets.stream().filter(target -> target.key().purpose() == PipelineNode.Purpose.SYNC).toList();
+        return !syncs.isEmpty()
+                && syncs.stream().allMatch(target -> target.fullLoad() && target.policy() == OnFullLoad.CLEAR);
+    }
+
+    static void requireOriginalMatchFields(PipelineResource pipeline, List<SinkPreparationStore.Input> targets) {
+        var changed = changedTarget(pipeline, targets, List.of());
+        if (changed != null) throw StoreBackedDagSource.unverifiedSelection(pipeline.id(), changed.nodeId(), changed.target());
+    }
+
+    private static SinkPreparationStore.Key changedTarget(PipelineResource pipeline, List<SinkPreparationStore.Input> targets,
+            List<SinkPreparationStore.MatchLayout> layout) {
+        if (targets.isEmpty()) return null;
+        var writers = new HashMap<String, SyncElement>();
+        if (pipeline.serve() instanceof ServeBlock.Inline serve && serve.sync() != null) {
+            for (var sync : serve.sync()) writers.put(PipelineConnectorNodes.syncNodeId(sync), sync);
+        }
+        boolean sharedNestHistory = StoreBackedDagSource.startsWithNest(pipeline)
+                && writers.values().stream().anyMatch(SyncElement::hasMatchFields);
+        for (var original : targets) {
+            var key = original.key();
+            if (key.purpose() != PipelineNode.Purpose.SYNC) continue;
+            var sync = writers.get(key.nodeId());
+            if (sharedNestHistory && sync != null && !layout.isEmpty()
+                    && sync.hasMatchFields() != layout.stream().anyMatch(entry -> entry.node().equals(key.nodeId()))) return key;
+            // An inferred Nest peer's effective key comes from the captured output model. The
+            // pre-capture match planner checks its exact fields and inferred-origin digest.
+            if (sharedNestHistory && sync != null && !sync.hasMatchFields()) continue;
+            var fields = sync == null ? List.<String>of() : sync.matchFieldsForTable(key.target()).orElse(List.of());
+            if (!original.matchFields().equals(fields)) return key;
+        }
+        return null;
+    }
+
     private ConnectorProvisioner fixed(Map<String,String> hashes) {
         var captured=Map.copyOf(hashes);
         return new ConnectorProvisioner() {
@@ -153,10 +257,11 @@ final class NativePipelineRecovery {
         var permission=configuration.cacheRecoveries().guardedBy(this::requireAvailable).authorizeFull(running,id);
         ConnectorProvisioner fixed=fixed(inspected.connectorHashes());
         var notes=new PipelinePrivateNoteRetirement(configuration.requiredNotes(),configuration.rebuilds(),fixed);
+        var predecessor = configuration.intents().connectorBindings().previousForRecovery(permission.recovery().targetScope()).orElse(null);
         preparer.prepareRecovered(permission,inspected.inputs(),() -> {
             requireAvailable();
             if(engine.captureRun(id).filter(Engine.Run::isCarryingAJob).isPresent())throw fenced();
-            notes.reconcileRecovered(permission,inspected.privateContexts(),this::requireAvailable);
+            notes.reconcileRecovered(permission,inspected.privateContexts(),inspected.nodeConfigs(),predecessor,this::requireAvailable);
         });
         requireAvailable();permission.requireActive();
         if(!inspected.operatorDatabases().isEmpty()) {
@@ -166,11 +271,28 @@ final class NativePipelineRecovery {
         }
         var target=permission.recovery().targetScope();
         var configuredNotes=configuration.requiredNotes().guardedBy(() -> {requireAvailable();permission.requireActive();});
-        for(var entry:inspected.privateContexts().entrySet()) {
-            var token=configuredNotes.open(new RequiredNoteOwner(target.bindingVersion(),entry.getKey(),RequiredNoteOwner.Kind.PIPELINE,id,target.stateGeneration()));
-            var source=entry.getValue();var expected=ConnectorNoteOrigin.capture(source.connector(),fixed.resolve(source.connector()).contentHash(),source.config());
-            configuredNotes.prepareOrigin(token,expected);
-        }
+        connectors.withArtifactRetention(() -> {
+            for(var entry:inspected.privateContexts().entrySet()) {
+                var token=configuredNotes.open(new RequiredNoteOwner(target.bindingVersion(),entry.getKey(),RequiredNoteOwner.Kind.PIPELINE,id,target.stateGeneration()));
+                var source=entry.getValue();
+                var ref = fixed.resolve(source.connector());
+                var nodeConfig = inspected.nodeConfigs().get(entry.getKey());
+                var retained = configuredNotes.originIfPresent(token);
+                RequiredNoteOrigin expected;
+                if (retained.isPresent()) {
+                    expected = retained.orElseThrow();
+                    if (!ConnectorNoteOrigin.matches(expected, source.connector(), ref.contentHash(), source.config(), nodeConfig)) throw fenced();
+                } else {
+                    expected = nodeConfig == null
+                            ? ConnectorNoteOrigin.capture(source.connector(),ref.contentHash(),source.config())
+                            : ConnectorNoteOrigin.capturePipeline(source.connector(),ref,source.config(),nodeConfig);
+                }
+                connectors.retain(ref);
+                if (!expected.equals(configuredNotes.prepareOrigin(token,expected))) throw fenced();
+                connectors.markBound(configuredNotes, token, expected);
+            }
+            return null;
+        });
         var intent=configuration.intents().load(id).orElseThrow(NativePipelineRecovery::fenced);
         if(intent.deleted() || intent.intentRevision()!=inspected.intentRevision() || !intent.scope().equals(permission.recovery().targetScope()))throw fenced();
         if(intent.desired().targetState()!=PipelineState.RUNNING && !configuration.intents().guardedBy(this::requireAvailable)

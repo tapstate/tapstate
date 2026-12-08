@@ -3,10 +3,18 @@ name: Full reactor regression
 on:
   workflow_call:
     inputs:
+      artifact-lane:
+        description: Namespace for artifacts when multiple suites share one run
+        type: string
+        default: ''
       source-sha:
         description: Exact application commit to test
         required: true
         type: string
+      nightly-lane:
+        description: Optional independent nightly partition
+        type: string
+        default: ''
       full-ci-already-verified:
         description: Release has verified the required full main CI on this pre-fast commit
         type: boolean
@@ -14,6 +22,11 @@ on:
 
 permissions:
   contents: read
+  actions: read
+
+env:
+  MAVEN_ARTIFACT_PREFIX: ${{ inputs.artifact-lane && format('{0}-', inputs.artifact-lane) || '' }}
+  NIGHTLY_ARTIFACT_PREFIX: ${{ inputs.artifact-lane && format('{0}-{1}-', inputs.artifact-lane, github.run_attempt) || '' }}
 
 jobs:
   plan:
@@ -21,6 +34,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       matrix: ${{ steps.plan.outputs.matrix }}
+      artifact-prefix: ${{ steps.plan.outputs.artifact-prefix }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -30,14 +44,18 @@ jobs:
         id: plan
         env:
           SOURCE_SHA: ${{ inputs.source-sha }}
+          NIGHTLY_LANE: ${{ inputs.nightly-lane }}
         run: |
           [[ "$SOURCE_SHA" =~ ^[a-f0-9]{40}$ && "$(git rev-parse HEAD)" == "$SOURCE_SHA" ]]
-          .github/scripts/ci-shard.sh plan --durations .github/ci-test-durations.json --output "$RUNNER_TEMP/shards.json"
+          selection=()
+          if [[ -n "$NIGHTLY_LANE" ]]; then selection+=(--nightly "$NIGHTLY_LANE"); fi
+          .github/scripts/ci-shard.sh plan "${selection[@]}" --durations .github/ci-test-durations.json --output "$RUNNER_TEMP/shards.json"
           matrix="$(.github/scripts/ci-shard.sh matrix --plan "$RUNNER_TEMP/shards.json")"
           echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+          echo "artifact-prefix=$NIGHTLY_ARTIFACT_PREFIX" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v4
         with:
-          name: reactor-regression-plan
+          name: ${{ env.NIGHTLY_ARTIFACT_PREFIX }}reactor-regression-plan
           path: ${{ runner.temp }}/shards.json
           overwrite: true
           if-no-files-found: error
@@ -46,38 +64,8 @@ jobs:
         run: python3 deploy/cloud/prepare-test-inputs.py --mongodb-only --with-dummy --output "$RUNNER_TEMP/managed-mongo"
       - uses: actions/upload-artifact@v4
         with:
-          name: reactor-regression-mongo-dummy
+          name: ${{ env.NIGHTLY_ARTIFACT_PREFIX }}reactor-regression-mongo-dummy
           path: ${{ runner.temp }}/managed-mongo/
-          overwrite: true
-          if-no-files-found: error
-          retention-days: 7
-
-  snapshot-lock:
-    if: ${{ !inputs.full-ci-already-verified }}
-    runs-on: ubuntu-22.04
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.source-sha }}
-          persist-credentials: false
-      - uses: actions/setup-python@v6
-        with:
-          python-version: '3.12'
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '21.0.13+9.0.LTS'
-          cache: maven
-      - name: Resolve the reactor's snapshot inputs
-        run: |
-          java -XshowSettings:properties -version 2>&1 | grep -Fx '    java.runtime.version = 21.0.13+9-LTS'
-          .github/scripts/ci-maven-cache.sh seed-stable "$HOME/.m2/repository" "$RUNNER_TEMP/snapshot-m2"
-          mvn -B -T 2 -Dmaven.repo.local="$RUNNER_TEMP/snapshot-m2" -DskipTests install
-          python3 .github/scripts/ci-snapshot-lock.py capture "$RUNNER_TEMP/snapshot-m2" "$RUNNER_TEMP/ci-snapshot-lock"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: reactor-regression-snapshot-lock
-          path: ${{ runner.temp }}/ci-snapshot-lock/
           overwrite: true
           if-no-files-found: error
           retention-days: 7
@@ -85,7 +73,7 @@ jobs:
   test-shards:
     if: ${{ !inputs.full-ci-already-verified }}
     name: test-shards (${{ matrix.shard }})
-    needs: [plan, snapshot-lock]
+    needs: plan
     runs-on: ubuntu-22.04
     strategy:
       fail-fast: false
@@ -102,36 +90,61 @@ jobs:
         with:
           distribution: temurin
           java-version: '21.0.13+9.0.LTS'
-          cache: maven
+      - name: Set up the pinned reactor Maven
+        run: bash .github/scripts/setup-ci-maven.sh
+      - name: Use the Maven input reader from the active workflow
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .nightly-maven-tools
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /.github/scripts/connector-maven-inputs.sh
+            /.github/scripts/connector-maven-inputs.py
+            /.github/scripts/nightly-test-entry.py
       - uses: actions/download-artifact@v4
         with:
-          name: reactor-regression-plan
+          name: ${{ needs.plan.outputs.artifact-prefix }}reactor-regression-plan
           path: ${{ runner.temp }}
       - uses: actions/download-artifact@v4
         with:
-          name: reactor-regression-snapshot-lock
-          path: ${{ runner.temp }}/ci-snapshot-lock
+          name: ${{ env.MAVEN_ARTIFACT_PREFIX }}connector-maven-inputs
+          github-token: ${{ github.token }}
+          run-id: ${{ github.run_id }}
+          path: ${{ runner.temp }}/connector-maven/run
       - uses: actions/download-artifact@v4
         if: startsWith(matrix.shard, 'e2e-')
         with:
-          name: reactor-regression-mongo-dummy
+          name: ${{ needs.plan.outputs.artifact-prefix }}reactor-regression-mongo-dummy
           path: ${{ runner.temp }}/managed-mongo
       - name: Prepare pinned Cloud startup fixtures
         if: matrix.prepare_cloud_inputs
         run: |
           python3 deploy/cloud/prepare-test-inputs.py --output "$RUNNER_TEMP/cloud-test-release"
           echo "TAPSTATE_TEST_CLOUD_RELEASE_DIR=$RUNNER_TEMP/cloud-test-release" >> "$GITHUB_ENV"
-      - name: Build using frozen snapshot dependencies
+      - name: Build using frozen Maven inputs
+        env:
+          SOURCE_SHA: ${{ inputs.source-sha }}
+          NIGHTLY_MAVEN_USE_PROXY: 'true'
         run: |
           java -XshowSettings:properties -version 2>&1 | grep -Fx '    java.runtime.version = 21.0.13+9-LTS'
-          .github/scripts/ci-maven-cache.sh seed "$HOME/.m2/repository" "$RUNNER_TEMP/m2"
-          python3 .github/scripts/ci-snapshot-lock.py restore "$RUNNER_TEMP/ci-snapshot-lock" "$RUNNER_TEMP/m2"
-          mvn -B -T 2 -nsu -Dmaven.repo.local="$RUNNER_TEMP/m2" -DskipTests install
-      - name: Execute this full reactor shard
+          bash .nightly-maven-tools/.github/scripts/connector-maven-inputs.sh restore
+          rm "$RUNNER_TEMP/connector-maven/run/connector-maven-inputs.tar.gz"
+          mvn -B -T 2 -o --settings "$RUNNER_TEMP/connector-maven/mirror-settings.xml" -Dmaven.repo.local="$RUNNER_TEMP/m2" -DskipTests install
+      - name: Prepare the selected test-entry witness
+        id: test-entry-before
         env:
           SHARD: ${{ matrix.shard }}
         run: |
-          export MAVEN_ARGS="-nsu -Dapi.version=1.44"
+          python3 -B .nightly-maven-tools/.github/scripts/nightly-test-entry.py prepare \
+            --plan "$RUNNER_TEMP/shards.json" --shard "$SHARD" --checkpoint "$RUNNER_TEMP/test-entry.json"
+      - name: Execute this full reactor shard
+        id: selected-tests
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          export MAVEN_ARGS="-o --settings $RUNNER_TEMP/connector-maven/mirror-settings.xml -Dapi.version=1.44"
           case "$SHARD" in
             app-1|app-2|rest)
               export MAVEN_ARGS="$MAVEN_ARGS -DforkCount=2"
@@ -146,19 +159,33 @@ jobs:
           fi
           if [[ "$SHARD" == app-* ]]; then
             connectors="$TAPSTATE_TEST_CLOUD_RELEASE_DIR/connectors"
-            for connector in mongodb mysql postgres; do
+            for connector in mongodb mongodb-atlas mysql postgres; do
               test -f "$connectors/$connector-connector.jar"
               export MAVEN_ARGS="$MAVEN_ARGS -Dtapstate.pdk.it.$connector-jar=$connectors/$connector-connector.jar"
             done
           fi
           .github/scripts/ci-shard.sh run --plan "$RUNNER_TEMP/shards.json" --shard "$SHARD" --repo-local "$RUNNER_TEMP/m2"
+      - name: Inspect fresh selected test-entry evidence
+        if: ${{ always() && steps.test-entry-before.outcome == 'success' && steps.selected-tests.outcome != 'skipped' }}
+        id: test-entry
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          python3 -B .nightly-maven-tools/.github/scripts/nightly-test-entry.py observe \
+            --plan "$RUNNER_TEMP/shards.json" --shard "$SHARD" --checkpoint "$RUNNER_TEMP/test-entry.json"
+      - name: Confirm test entry from fresh reports
+        if: ${{ always() && steps.test-entry.outputs.state == 'entered' }}
+        run: echo 'At least one selected testcase entered on this run and attempt.'
+      - name: Confirm test entry did not start
+        if: ${{ always() && steps.test-entry.outputs.state == 'not-entered' }}
+        run: echo 'The selected test runner stopped before creating its invocation receipt.'
       - name: Package the reports and coverage
         env:
           SHARD: ${{ matrix.shard }}
         run: .github/scripts/ci-aggregate.sh pack --plan "$RUNNER_TEMP/shards.json" --shard "$SHARD" --output "$RUNNER_TEMP/regression-results/$SHARD"
       - uses: actions/upload-artifact@v4
         with:
-          name: reactor-regression-results-${{ matrix.shard }}
+          name: ${{ env.NIGHTLY_ARTIFACT_PREFIX }}reactor-regression-results-${{ matrix.shard }}
           path: ${{ runner.temp }}/regression-results/
           overwrite: true
           if-no-files-found: error
@@ -167,7 +194,8 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: reactor-regression-failure-${{ matrix.shard }}
+          name: ${{ env.NIGHTLY_ARTIFACT_PREFIX }}reactor-regression-failure-${{ matrix.shard }}
+          overwrite: true
           path: |
             **/target/surefire-reports/
             **/target/failsafe-reports/
@@ -185,16 +213,34 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
-          name: reactor-regression-plan
+          name: ${{ needs.plan.outputs.artifact-prefix }}reactor-regression-plan
           path: ${{ runner.temp }}
       - uses: actions/download-artifact@v4
         with:
-          pattern: reactor-regression-results-*
-          path: ${{ runner.temp }}/regression-results
-          merge-multiple: true
-      - name: Admit all source-selected reports
+          pattern: ${{ inputs.artifact-lane && format('{0}-*-', inputs.artifact-lane) || '' }}reactor-regression-results-*
+          path: ${{ runner.temp }}/retained-regression-results
+      - name: Read the retained artifact selector from the active workflow
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .nightly-artifact-tools
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: /.github/scripts/nightly-artifact-results.py
+      - name: Select each shard's actual producing attempt
+        env:
+          ARTIFACT_LANE: ${{ inputs.artifact-lane }}
         run: |
-          jq -e '.selection == "default-reactor"' "$RUNNER_TEMP/shards.json"
+          python3 -B .nightly-artifact-tools/.github/scripts/nightly-artifact-results.py \
+            --artifacts "$RUNNER_TEMP/retained-regression-results" --output "$RUNNER_TEMP/regression-results" \
+            --plan "$RUNNER_TEMP/shards.json" --lane "$ARTIFACT_LANE" --family reactor-regression --attempt "$GITHUB_RUN_ATTEMPT"
+      - name: Admit all source-selected reports
+        env:
+          NIGHTLY_LANE: ${{ inputs.nightly-lane }}
+        run: |
+          expected=default-reactor
+          if [[ -n "$NIGHTLY_LANE" ]]; then expected="nightly-$NIGHTLY_LANE"; fi
+          jq -e --arg expected "$expected" '.selection == $expected' "$RUNNER_TEMP/shards.json"
           .github/scripts/ci-aggregate.sh verify --plan "$RUNNER_TEMP/shards.json" --artifacts "$RUNNER_TEMP/regression-results" --restore "$RUNNER_TEMP/admitted"
 
   existing-full-ci:

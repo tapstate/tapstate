@@ -20,6 +20,69 @@ final class ObservedMongoConnectorJar {
     private ObservedMongoConnectorJar() {}
 
     static byte[] build(byte[] original, Path witness) throws IOException, URISyntaxException {
+        return build(original, witness, null);
+    }
+
+    static byte[] build(byte[] original, Path witness, String wrapperVersion) throws IOException, URISyntaxException {
+        Path delegate = witness.resolveSibling(witness.getFileName() + ".mongodb.jar");
+        return build(original, witness, delegate, "mongo-write-witness-path.txt", wrapperVersion);
+    }
+
+    static byte[] buildWriteGate(byte[] original, Path permit) throws IOException, URISyntaxException {
+        Path delegate = permit.getParent().resolveSibling("gated-mongodb.jar");
+        return build(original, permit, delegate, "mongo-write-permit-path.txt", null);
+    }
+
+    static byte[] buildLatencyProbe(byte[] original, Path witness, Path delegate, boolean multipleInputs, boolean unwind,
+            boolean aggregateLatency, boolean nestLatency, boolean joinDimensionLatency) throws IOException, URISyntaxException {
+        if (joinDimensionLatency) {
+            return build(original, witness, delegate, "mongo-join-dimension-live-witness-path.txt", null);
+        }
+        if (nestLatency) {
+            return build(original, witness, delegate, "mongo-nest-live-witness-path.txt", null);
+        }
+        if (aggregateLatency) {
+            return build(original, witness, delegate, "mongo-aggregate-live-witness-path.txt", null);
+        }
+        String resource;
+        if (unwind) {
+            resource = "mongo-unwind-latency-witness-path.txt";
+        } else {
+            resource = multipleInputs ? "mongo-union-latency-witness-path.txt" : "mongo-latency-witness-path.txt";
+        }
+        return build(original, witness, delegate, resource, null);
+    }
+
+    static byte[] buildBacklogProbe(byte[] original, Path witness, Path delegate, BenchmarkBacklogProbe.Mode mode)
+            throws IOException, URISyntaxException {
+        String resource = switch (mode) {
+            case UNWIND -> "mongo-unwind-backlog-witness-path.txt";
+            case AGGREGATE -> "mongo-aggregate-backlog-witness-path.txt";
+            case NEST -> "mongo-nest-backlog-witness-path.txt";
+            default -> "mongo-backlog-witness-path.txt";
+        };
+        return build(original, witness, delegate, resource, null);
+    }
+
+    static byte[] buildSnapshotProbe(byte[] original, Path witness, Path delegate, BenchmarkSnapshotProbe.Mode mode)
+            throws IOException, URISyntaxException {
+        String resource = switch (mode) {
+            case DIRECT -> "mongo-snapshot-witness-path.txt";
+            case FILTERED, JOIN -> "mongo-filter-snapshot-witness-path.txt";
+            case UNWIND -> "mongo-unwind-snapshot-witness-path.txt";
+            case AGGREGATE -> "mongo-aggregate-snapshot-witness-path.txt";
+            case NEST -> "mongo-nest-snapshot-witness-path.txt";
+        };
+        return build(original, witness, delegate, resource, null);
+    }
+
+    static byte[] buildRelationalSnapshotProbe(byte[] original, Path witness, Path delegate)
+            throws IOException, URISyntaxException {
+        return build(original, witness, delegate, "mongo-relational-snapshot-witness-path.txt", null);
+    }
+
+    private static byte[] build(byte[] original, Path witness, Path delegate, String resourceName, String wrapperVersion)
+            throws IOException, URISyntaxException {
         Manifest manifest;
         byte[] spec = null;
         try (JarInputStream in = new JarInputStream(new ByteArrayInputStream(original))) {
@@ -31,9 +94,11 @@ final class ObservedMongoConnectorJar {
         if (manifest == null || spec == null) throw new AssertionError("real Mongo jar must carry its manifest and spec");
         // The product owns this loader and closes its manifest class path too, even for a capability
         // probe that never initializes or stops the connector. The test directory owns the bytes.
-        Path delegate = witness.resolveSibling(witness.getFileName() + ".mongodb.jar").toAbsolutePath();
         Files.write(delegate, original);
-        manifest.getMainAttributes().put(Attributes.Name.CLASS_PATH, delegate.toUri().toString());
+        manifest.getMainAttributes().put(Attributes.Name.CLASS_PATH, delegate.toAbsolutePath().toUri().toString());
+        if (wrapperVersion != null) {
+            manifest.getMainAttributes().put(Attributes.Name.IMPLEMENTATION_VERSION, wrapperVersion);
+        }
         var resource = ObservedMongoConnectorJar.class.getClassLoader().getResource(PACKAGE);
         if (resource == null) throw new AssertionError("observer package was not compiled");
         ByteArrayOutputStream bytes = new ByteArrayOutputStream();
@@ -43,7 +108,7 @@ final class ObservedMongoConnectorJar {
                 put(out, PACKAGE + file.getFileName(), Files.readAllBytes(file));
             }
             put(out, "observed-mongo-spec.json", spec);
-            put(out, "mongo-write-witness-path.txt", witness.toAbsolutePath().toString().getBytes(StandardCharsets.UTF_8));
+            put(out, resourceName, witness.toAbsolutePath().toString().getBytes(StandardCharsets.UTF_8));
         }
         return bytes.toByteArray();
     }

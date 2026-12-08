@@ -86,4 +86,13 @@ class PdkIdentityIndexesTest {
             }
         }
     }
+
+    @org.junit.jupiter.api.Test
+    void isMysqlCoversAllSupportedMysqlVariants() {
+        for (String mysqlVariant : List.of("mysql", "aws-rds-mysql", "aliyun-rds-mysql", "aliyun-rds-mariadb")) {
+            assertThat(PdkIdentityIndexes.isMysql(mysqlVariant)).as(mysqlVariant).isTrue();
+        }
+        assertThat(PdkIdentityIndexes.isMysql("postgres")).isFalse();
+        assertThat(PdkIdentityIndexes.isMysql("mongodb")).isFalse();
+    }
 }

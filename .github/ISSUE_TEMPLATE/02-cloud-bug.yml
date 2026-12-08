@@ -1,0 +1,52 @@
+name: "🐛 Report a Tapstate Cloud bug"
+description: Report a problem in the Cloud console or with a managed cluster.
+title: "🐛 [Cloud] "
+labels: ["needs-triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Search existing issues before opening a report. You can write in any language.
+        This issue is public. Remove credentials, connection strings, and customer data from anything you share.
+  - type: dropdown
+    id: surface
+    attributes:
+      label: Where did you see the problem?
+      options:
+        - Cloud console
+        - Managed cluster
+        - CLI connected to Tapstate Cloud
+        - Cloud API
+        - Other or unsure
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: Describe what you expected and what actually happened. Include the exact error message if you saw one.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: Include the page or operation you started from and the shortest steps you tried. For an intermittent problem, include a recent time and time zone.
+    validations:
+      required: true
+  - type: input
+    id: cluster-version
+    attributes:
+      label: Cluster server version
+      description: >-
+        In the affected cluster, open the help menu (?) and choose About.
+        Enter the number shown under Server version.
+        Leave this blank if you cannot open the cluster or the issue does not involve one.
+  - type: textarea
+    id: details
+    attributes:
+      label: Logs and other details
+      description: >-
+        Paste relevant logs as text. For console issues, add your browser and version.
+        If you share the output of Copy environment info from About, remove the cluster name and ID.
+        If you used the CLI, include the command and the output of `tapstate version`.

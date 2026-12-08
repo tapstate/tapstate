@@ -17,11 +17,16 @@ MODULE.loader.exec_module(catalog_tool)
 PROFILES = {"small", "standard", "wide", "large"}
 BASE_GROUPS = {"copy", "map", "filter", "js", "unwind", "union", "join", "nest", "aggregate"}
 SPECIAL_CASES = {
+    "join.backlog.rekey.standard",
+    "join.backlog.composite-key.standard",
+    "join.live.late-dimension.standard",
     "copy.snapshot.dummy-baseline.standard",
     "copy.live.handoff.standard",
     "mixed.snapshot.double-map.standard",
     "join.live.hot-update.standard",
     "nest.live.child-update.standard",
+    "nest.live.customer360.sustained",
+    "nest.snapshot.banking.deep",
     "nest.snapshot.fanout.wide",
     "join.live.hot-update.wide",
     "copy.live.slow-target.large",
@@ -35,6 +40,26 @@ class PerfCatalogTest(unittest.TestCase):
     def setUpClass(cls):
         cls.catalog = catalog_tool.build_catalog()
         cls.cases = {case["id"]: case for case in cls.catalog["cases"]}
+
+    def test_scheduled_primary_coverage_partitions_the_formal_catalog(self):
+        code = """
+import actions_run, catalog, report, runner, workloads
+cases = catalog.build_catalog()["cases"]
+paused = catalog.read_json(actions_run.SCHEDULED_PAUSES)
+selected = [case for case in cases if f"{case['id']}@{case['case_version']}" not in paused]
+entries, unavailable = workloads.resolve(selected, catalog.read_json(catalog.BENCHMARKS / "cases/formal-workloads.json"),
+                            runner.LOAD_DEFAULTS.keys())
+assert not unavailable, unavailable
+manifest = {"batches": [{"index": 0, "entries": entries}], "unallocated": [],
+            "selected_ids": [case["id"] for case in selected], "identity": {},
+            "environment": "ubuntu-24.04-x64-op"}
+manifest["manifest_sha256"] = catalog.digest(manifest)
+result = report.reconcile(manifest, [])
+snapshots, cdc = result["snapshot_coverage"], result["cdc_coverage"]
+assert (len(snapshots), len(cdc), len(snapshots.keys() & cdc.keys())) == (38, 29, 0)
+assert "join.lifecycle.release.standard" in cdc
+"""
+        subprocess.run([sys.executable, "-B", "-c", code], cwd=BENCHMARKS, check=True)
 
     def test_inventory_matches_supported_operator_matrix(self):
         model = BENCHMARKS.parent / "core/core-model/src/main/java/io/tapstate/core/model/TransformBody.java"
@@ -127,7 +152,7 @@ class PerfCatalogTest(unittest.TestCase):
         self.assertIn("Group children independently", description)
         self.assertIn("Both all inputs are consumed", description)
         self.assertIn(self.cases[case_id]["definition_sha256"], description)
-        self.assertIn("64 registered cases", catalog_tool.render_markdown(self.catalog))
+        self.assertIn("69 registered cases", catalog_tool.render_markdown(self.catalog))
         invalid = subprocess.run(
             [sys.executable, str(CATALOG), "--case", "missing-case"],
             text=True, capture_output=True, check=False,

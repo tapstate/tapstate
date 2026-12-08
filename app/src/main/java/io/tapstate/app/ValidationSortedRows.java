@@ -75,6 +75,30 @@ final class ValidationSortedRows implements ValidationRowCursor {
         this.chunkLimit = chunkLimit;
     }
 
+    /** A stopped state scan delivers rows to a visitor. The first read seals this buffer. */
+    ValidationSortedRows(Function<ValidationValues.Row, ValidationKey> key, ValidationValues.Limits limits,
+            Runnable guard, long chunkLimit) {
+        this(null, key, limits, guard, chunkLimit);
+    }
+
+    void append(ValidationValues.Row values) {
+        if (input != null || initialized) throw new IllegalStateException("sort buffer is not collecting");
+        active();
+        try {
+            add(values);
+        } catch (IOException failure) {
+            throw ioFailure(failure);
+        }
+    }
+
+    private void add(ValidationValues.Row values) throws IOException {
+        var entry = new Entry(key.apply(values), values);
+        long charge = values.accountedBytes() + entry.key().retainedBytes() + 64;
+        if (!chunk.isEmpty() && bytes + charge > chunkLimit) spill();
+        chunk.add(entry);
+        bytes += charge;
+    }
+
     @Override public Optional<Row> next() {
         try {
             active();
@@ -101,7 +125,7 @@ final class ValidationSortedRows implements ValidationRowCursor {
         }
     }
 
-    private void load() throws IOException {
+    private void readInput() throws IOException {
         long expectedOrdinal = 0;
         for (;;) {
             active();
@@ -111,14 +135,13 @@ final class ValidationSortedRows implements ValidationRowCursor {
                 if (expectedOrdinal == Long.MAX_VALUE || row.ordinal() != expectedOrdinal++) {
                     throw new TapstateException(ValidationError.READ_PROTOCOL_VIOLATION, Map.of("table", "validation-sort"), null);
                 }
-                var values = row.values();
-                var entry = new Entry(key.apply(values), values);
-                long charge = values.accountedBytes() + entry.key().retainedBytes() + 64;
-                if (!chunk.isEmpty() && bytes + charge > chunkLimit) spill();
-                chunk.add(entry);
-                bytes += charge;
+                add(row.values());
             }
         }
+    }
+
+    private void load() throws IOException {
+        if (input != null) readInput();
         if (levels.isEmpty()) {
             chunk.sort(ORDER);
         } else {
@@ -221,7 +244,7 @@ final class ValidationSortedRows implements ValidationRowCursor {
                 catch (IOException failed) { failures.record(ioFailure(failed)); }
             }
         }
-        try { input.close(); }
+        try { if (input != null) input.close(); }
         catch (RuntimeException | Error failed) { failures.record(failed); }
         if (failures.get() instanceof Error failed) throw failed;
         if (failures.get() instanceof RuntimeException failed) throw failed;

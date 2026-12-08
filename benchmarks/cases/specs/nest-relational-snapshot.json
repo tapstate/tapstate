@@ -1,0 +1,142 @@
+{
+  "version": 2,
+  "graph": [
+    {
+      "id": "nest_customers",
+      "operator": "nest"
+    }
+  ],
+  "inputs": {
+    "connectors": {
+      "cbs": "postgres",
+      "cards": "postgres",
+      "payments": "postgres",
+      "crm": "postgres"
+    },
+    "tables": [
+      {
+        "name": "customers",
+        "source": "cbs",
+        "rows": 11328,
+        "payload_bytes": 224
+      },
+      {
+        "name": "accounts",
+        "source": "cbs",
+        "rows": 15672,
+        "payload_bytes": 128,
+        "parent": "customers",
+        "as": "array",
+        "path": "accounts"
+      },
+      {
+        "name": "account_holders",
+        "source": "cbs",
+        "rows": 24204,
+        "payload_bytes": 96,
+        "parent": "accounts",
+        "as": "array",
+        "path": "holders"
+      },
+      {
+        "name": "transactions",
+        "source": "cbs",
+        "rows": 92940,
+        "payload_bytes": 112,
+        "parent": "accounts",
+        "as": "array",
+        "path": "transactions"
+      },
+      {
+        "name": "cheques",
+        "source": "cbs",
+        "rows": 14508,
+        "payload_bytes": 96,
+        "parent": "accounts",
+        "as": "array",
+        "path": "cheques"
+      },
+      {
+        "name": "deposits",
+        "source": "cbs",
+        "rows": 16248,
+        "payload_bytes": 160,
+        "parent": "accounts",
+        "as": "array",
+        "path": "deposits"
+      },
+      {
+        "name": "cards",
+        "source": "cards",
+        "rows": 16692,
+        "payload_bytes": 160,
+        "parent": "accounts",
+        "as": "array",
+        "path": "cards"
+      },
+      {
+        "name": "card_controls",
+        "source": "cards",
+        "rows": 100152,
+        "payload_bytes": 64,
+        "parent": "cards",
+        "as": "array",
+        "path": "controls"
+      },
+      {
+        "name": "mandates",
+        "source": "payments",
+        "rows": 18540,
+        "payload_bytes": 96,
+        "parent": "accounts",
+        "as": "array",
+        "path": "mandates"
+      },
+      {
+        "name": "crm_customers",
+        "source": "crm",
+        "rows": 11328,
+        "payload_bytes": 224,
+        "parent": "customers",
+        "as": "object",
+        "path": "crm"
+      },
+      {
+        "name": "service_requests",
+        "source": "crm",
+        "rows": 11484,
+        "payload_bytes": 144,
+        "parent": "accounts",
+        "as": "array",
+        "path": "requests"
+      },
+      {
+        "name": "offers",
+        "source": "crm",
+        "rows": 19608,
+        "payload_bytes": 144,
+        "parent": "customers",
+        "as": "array",
+        "path": "offers"
+      }
+    ]
+  },
+  "additional_source_connectors": [],
+  "parameters": {
+    "generator": "deterministic-relational-v1",
+    "allow_manual_mix_override": false,
+    "snapshot_rows": 352704,
+    "root_rows": 11328,
+    "ordering": "default parallel snapshot"
+  },
+  "expected": {
+    "readback": [
+      "Compare every root field and each embedded member against independent source row reads.",
+      "Check member uniqueness, complete membership and foreign key ownership for every path."
+    ]
+  },
+  "completion": {
+    "target_unit": "majority-visible MongoDB document write",
+    "evidence": "Landed snapshots, persisted CDC acknowledgements where applicable, and majority target readback."
+  }
+}

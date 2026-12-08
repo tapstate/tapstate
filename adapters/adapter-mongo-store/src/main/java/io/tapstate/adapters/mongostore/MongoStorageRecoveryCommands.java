@@ -419,7 +419,12 @@ final class MongoStorageRecoveryCommands implements StorageRecoveryCommands,io.t
         });
     }
     private Document root(ClientSession session, CacheAuthScope expected) {
-        var facts = bindings.readForTransaction(session);
+        return root(session, expected, bindings.readForStorageLifecycle(session));
+    }
+    Optional<Plan> current(ClientSession session, CacheAuthScope expected, MongoStorageBindingStore.TransactionFacts facts) {
+        return pending(root(session, expected, facts));
+    }
+    private Document root(ClientSession session, CacheAuthScope expected, MongoStorageBindingStore.TransactionFacts facts) {
         var loaded = facts.loaded().orElseThrow(MongoStorageRecoveryCommands::refused);
         var preparation = loaded.cachePreparation();
         if (!preparation.authScope().equals(expected)) throw refused();

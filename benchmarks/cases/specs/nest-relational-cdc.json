@@ -1,0 +1,100 @@
+{
+  "version": 2,
+  "graph": [
+    {
+      "id": "nest_customers",
+      "operator": "nest"
+    }
+  ],
+  "inputs": {
+    "connectors": {
+      "bank": "postgres",
+      "card": "mysql"
+    },
+    "tables": [
+      {
+        "name": "cust_mst",
+        "source": "bank",
+        "rows": 10000,
+        "payload_bytes": 192
+      },
+      {
+        "name": "cust_addr",
+        "source": "bank",
+        "rows": 12463,
+        "payload_bytes": 128,
+        "parent": "cust_mst",
+        "as": "array",
+        "path": "addresses"
+      },
+      {
+        "name": "acct_mst",
+        "source": "bank",
+        "rows": 18188,
+        "payload_bytes": 96,
+        "parent": "cust_mst",
+        "as": "array",
+        "path": "accounts"
+      },
+      {
+        "name": "ln_acct",
+        "source": "bank",
+        "rows": 2998,
+        "payload_bytes": 96,
+        "parent": "cust_mst",
+        "as": "array",
+        "path": "loans"
+      },
+      {
+        "name": "ref_segment_cd",
+        "source": "bank",
+        "rows": 3,
+        "payload_bytes": 32,
+        "parent": "cust_mst",
+        "as": "reference",
+        "path": "segment"
+      },
+      {
+        "name": "CARD_MST",
+        "source": "card",
+        "rows": 7549,
+        "payload_bytes": 128,
+        "parent": "cust_mst",
+        "as": "array",
+        "path": "cards"
+      }
+    ]
+  },
+  "additional_source_connectors": [
+    "mysql"
+  ],
+  "parameters": {
+    "generator": "deterministic-relational-v1",
+    "allow_manual_mix_override": false,
+    "business_arrival_rate": 400,
+    "scoring_seconds": 900,
+    "seed": 1206,
+    "postgres_weights": {
+      "acct_mst_update": 52,
+      "ln_acct_update": 6,
+      "cust_addr_update": 4,
+      "cust_mst_update": 4,
+      "acct_mst_insert": 2
+    },
+    "mysql_weights": {
+      "CARD_MST_update": 30
+    },
+    "markers": "One source-side marker per second per source, outside the business arrival count.",
+    "drain": "Every committed mutation must reach its per-table persisted frontier and both final markers must be observed."
+  },
+  "expected": {
+    "readback": [
+      "Compare every root field and each embedded member against independent source row reads.",
+      "Check member uniqueness, complete membership and foreign key ownership for every path."
+    ]
+  },
+  "completion": {
+    "target_unit": "majority-visible MongoDB document write",
+    "evidence": "Landed snapshots, persisted CDC acknowledgements where applicable, and majority target readback."
+  }
+}

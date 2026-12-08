@@ -6,8 +6,13 @@ import com.mongodb.client.MongoDatabase;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.lifecycle.CasOutcome;
 import io.tapstate.core.lifecycle.CheckpointDoc;
+import io.tapstate.core.lifecycle.ObservationFailure;
+import io.tapstate.core.lifecycle.PipelineState;
+import io.tapstate.core.lifecycle.StateJson;
 import io.tapstate.spi.store.IoError;
+import io.tapstate.spi.store.PipelineRunAttempt;
 import io.tapstate.spi.store.StateStore;
+import io.tapstate.spi.store.ResumeMetrics;
 import org.bson.Document;
 
 import java.time.Instant;
@@ -25,7 +30,7 @@ import java.util.function.Supplier;
 import java.util.Optional;
 
 /** Writes the native checkpoint within each caller's original CACHE transaction. */
-final class MongoCachePipelineStateStore implements StateStore {
+final class MongoCachePipelineStateStore implements StateStore, StateStore.MetricReader {
     private static final int MAX_CALLERS = 1024;
     private static final class Lane {
         private final String pipeline;
@@ -66,15 +71,21 @@ final class MongoCachePipelineStateStore implements StateStore {
 
     /** Admit a Pipeline write before its transaction while preserving independent Pipeline progress. */
     static <T> T writeTransaction(MongoClient client, String pipeline, Supplier<T> operation) {
-        return writeOrderedTransaction(client, List.of(pipeline), operation);
+        return writeOrderedTransaction(client, List.of(pipeline), null, operation);
+    }
+
+    /** The original pin budget includes waiting for the checkpoint writer. */
+    static <T> T writeTransaction(MongoClient client, String pipeline, MongoReadBudget budget, Supplier<T> operation) {
+        return writeOrderedTransaction(client, List.of(pipeline), Objects.requireNonNull(budget, "budget"), operation);
     }
 
     /** A transaction touching several Pipelines acquires their lanes in one stable order. */
     static <T> T writeTransaction(MongoClient client, Collection<String> pipelines, Supplier<T> operation) {
-        return writeOrderedTransaction(client, List.copyOf(new TreeSet<>(pipelines)), operation);
+        return writeOrderedTransaction(client, List.copyOf(new TreeSet<>(pipelines)), null, operation);
     }
 
-    private static <T> T writeOrderedTransaction(MongoClient client, List<String> selected, Supplier<T> operation) {
+    private static <T> T writeOrderedTransaction(MongoClient client, List<String> selected, MongoReadBudget budget, Supplier<T> operation) {
+        if (budget != null) budget.requireRemaining();
         if (selected.isEmpty()) return operation.get();
         Writer writer;
         synchronized (WRITERS) {
@@ -87,9 +98,12 @@ final class MongoCachePipelineStateStore implements StateStore {
             int acquired = 0;
             try {
                 for (Lane lane : retained) {
-                    lane.transaction.lockInterruptibly();
+                    if (budget == null) lane.transaction.lockInterruptibly();
+                    else if (!lane.transaction.tryLock(budget.remainingMillis(), java.util.concurrent.TimeUnit.MILLISECONDS))
+                        throw unavailable("checkpoint writer deadline exceeded");
                     acquired++;
                 }
+                if (budget != null) budget.requireRemaining();
                 return operation.get();
             } catch (InterruptedException interrupted) {
                 Thread.currentThread().interrupt();
@@ -109,10 +123,16 @@ final class MongoCachePipelineStateStore implements StateStore {
 
     private final MongoCachePipelineAccess access;
     private final MongoStructureProof structures;
+    private final PipelineRunAttempt runAttempt;
 
     MongoCachePipelineStateStore(MongoCachePipelineAccess access, MongoStructureProof structures) {
+        this(access, structures, null);
+    }
+
+    MongoCachePipelineStateStore(MongoCachePipelineAccess access, MongoStructureProof structures, PipelineRunAttempt runAttempt) {
         this.access = access;
         this.structures = structures;
+        this.runAttempt = runAttempt;
     }
 
     static void advanceFence(MongoDatabase database, ClientSession session, Document current,
@@ -153,23 +173,54 @@ final class MongoCachePipelineStateStore implements StateStore {
         return Optional.of(access.readCheckpoint(structures));
     }
 
+    @Override public Optional<ResumeMetrics.Checkpoint> readForMetrics(String pipelineId) {
+        access.requirePipeline(pipelineId);
+        return Optional.of(access.readCheckpoint(structures, true, row -> MongoResumeWindow.checkpoint(access, row)));
+    }
+
     @Override public void create(String pipelineId, String stateJson, Instant touchTime) {
         access.requirePipeline(pipelineId);
         throw MongoCachePipelineAccess.fenced();
     }
 
     @Override public CasOutcome compareAndSwap(String pipelineId, long expectedEpoch, String nextStateJson, Instant touchTime) {
+        return transitionMetrics(pipelineId, expectedEpoch, nextStateJson, touchTime, null);
+    }
+
+    @Override public CasOutcome transitionMetrics(String pipelineId, long expectedEpoch, String nextStateJson,
+            Instant touchTime, ResumeMetrics.Transition transition) {
+        return transition(pipelineId, expectedEpoch, nextStateJson, touchTime, transition, null);
+    }
+
+    @Override public CasOutcome fail(String pipelineId, long expectedEpoch, Instant touchTime, ObservationFailure failure) {
+        return transition(pipelineId, expectedEpoch, StateJson.of(PipelineState.FAILED), touchTime, null, failure);
+    }
+
+    private CasOutcome transition(String pipelineId, long expectedEpoch, String nextStateJson,
+            Instant touchTime, ResumeMetrics.Transition transition, ObservationFailure failure) {
         access.requirePipeline(pipelineId); Objects.requireNonNull(nextStateJson, "stateJson"); Objects.requireNonNull(touchTime, "touchTime");
         if (expectedEpoch < 0) throw new IllegalArgumentException("expected epoch must be nonnegative");
-        return access.checkpointTransaction(session -> {
-            Document current = access.state(session);
-            access.proveClaim(session);
+        return access.checkpointWithPreparedState((session, current) -> {
+            access.proveClaim(session, true);
             long epoch = current.getLong("epoch");
             if (epoch != expectedEpoch) return new CasOutcome.Fenced(epoch);
             var values = new Document("stateJson", nextStateJson).append("touchMillis", touchTime.toEpochMilli());
+            if (failure != null) {
+                values.append(MongoTerminalFailure.FIELD, MongoTerminalFailure.encode(epoch + 1, access.originalClaim(), failure));
+            } else if (current.get(MongoTerminalFailure.FIELD) != null) {
+                values.append(MongoTerminalFailure.FIELD, null);
+            }
             var previous = MongoStateStore.leaseRecovery(current);
-            boolean failed = io.tapstate.core.lifecycle.StateJson.of(io.tapstate.core.lifecycle.PipelineState.FAILED).equals(nextStateJson);
+            boolean failed = StateJson.of(PipelineState.FAILED).equals(nextStateJson);
+            boolean completed = StateJson.of(PipelineState.COMPLETED).equals(nextStateJson);
+            if ((failed || completed) && runAttempt != null && !runAttempt.stoppedAfterFailure()) {
+                values.append(MongoPipelineRunAttempt.TERMINAL_FIELD,
+                        MongoPipelineRunAttempt.terminal(runAttempt, epoch + 1, access.originalClaim()));
+            } else if (current.get(MongoPipelineRunAttempt.TERMINAL_FIELD) != null) {
+                values.append(MongoPipelineRunAttempt.TERMINAL_FIELD, null);
+            }
             if (previous != null && !failed) values.append("leaseRecovery", null);
+            MongoResumeMetrics.transition(access, session, current, values, transition);
             access.updateState(session, current, values, true);
             return new CasOutcome.Applied(new CheckpointDoc(pipelineId, nextStateJson, epoch + 1,
                     Instant.ofEpochMilli(touchTime.toEpochMilli()), failed ? previous : null));
@@ -180,12 +231,12 @@ final class MongoCachePipelineStateStore implements StateStore {
             CheckpointDoc.LeaseRecovery recovery, Instant at) {
         access.requirePipeline(pipelineId);
         return access.checkpointTransaction(session -> {
-            Document current = access.state(session);
+            Document current = access.state(session, true);
             var checkpoint = MongoStateStore.toCheckpoint(current);
             if (checkpoint.epoch() != expected.epoch()
                     || !Objects.equals(checkpoint.leaseRecovery(), expected.leaseRecovery()))
                 return new CasOutcome.Fenced(checkpoint.epoch());
-            access.proveClaim(session);
+            access.proveClaim(session, true);
             var value = new Document("intentRevision", recovery.intentRevision())
                     .append("failedExecution", recovery.failedExecution()).append("attempts", recovery.attempts())
                     .append("retryAfter", recovery.retryAfter().toEpochMilli());

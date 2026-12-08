@@ -78,22 +78,39 @@ final class NativeSourcePositionEdits implements PipelinePositionService.WriteBa
                     for (var candidateRef:candidate.sources()) {
                         if (!(candidateRef instanceof SourceRef.Spec spec) || !Boolean.TRUE.equals(spec.srs())) continue;
                         var declared=StoredArtifacts.requireSource(configuration.artifacts(),candidateRef.id());
-                        if (move.getKey().equals(PipelineSourceConfig.chain(candidateRef,declared))) readers.add(candidate.id());
+                        if (move.getKey().equals(PipelineSourceConfig.chain(candidateRef, declared)))
+                            readers.add(candidate.id());
                     }
                 }
             }
         }
+        var names=new TreeSet<String>();
+        logged.forEach(item -> names.add(item.state().captureId()));
+        direct.forEach(item -> names.add(item.state().context().captureId()));
         var originals=new ArrayList<Reader>();
         for (String id:readers) {
             var scope=port.scope(id); var preparation=configuration.preparations().read(id).orElseThrow(NativeSourcePositionEdits::fenced);
             if (preparation.phase()==PipelinePreparation.Phase.ISSUED) throw fenced();
-            requireRest(id); originals.add(new Reader(scope,preparation,engine.captureRun(id)));
+            requireRest(id);
+            requireRecoverablePositions(id, names);
+            originals.add(new Reader(scope,preparation,engine.captureRun(id)));
         }
         if (revision!=configuration.configurationRevision()) throw fenced();
-        return () -> apply(revision,List.copyOf(originals),List.copyOf(logged),List.copyOf(direct));
+        return () -> apply(revision,List.copyOf(originals),List.copyOf(logged),List.copyOf(direct),names);
     }
 
-    private void apply(long revision,List<Reader> readers,List<Logged> logged,List<Direct> direct) {
+    // Rewriting a capture replaces the cursor and writer records needed to verify its outstanding moves.
+    private void requireRecoverablePositions(String pipeline, Set<String> captures) {
+        var window = configuration.keyMoveWindows().read(pipeline);
+        if (window.isEmpty()) return;
+        for (var stream : window.get().ranges().keySet()) {
+            String capture = stream.privateCapture() == null
+                    ? SourceCaptureIdentity.sharedCapture(stream.chain()) : stream.privateCapture();
+            if (captures.contains(capture)) throw PipelineKeyMoveWindows.unresolved(pipeline);
+        }
+    }
+
+    private void apply(long revision,List<Reader> readers,List<Logged> logged,List<Direct> direct,SortedSet<String> names) {
         var controls=new LinkedHashMap<Reader,PipelineActuationOwnership.Control>();
         var captures=new LinkedHashMap<String,CaptureOwnership.Permit>();
         Runnable fixed=() -> {
@@ -112,6 +129,7 @@ final class NativeSourcePositionEdits implements PipelinePositionService.WriteBa
             for (var original:readers) controls.put(original,ownership.controlAfterPass(original.scope(),
                     original.preparation().phase()==PipelinePreparation.Phase.UNASSIGNED,Duration.ofSeconds(30)));
             fixed.run(); controls.values().forEach(PipelineActuationOwnership.Control::requireActive);
+            for (var original:readers) requireRecoverablePositions(original.scope().pipelineId(), names);
             for (var original:readers) {
                 var claim=controls.get(original).claim(); var run=original.run();
                 Optional<Engine.Run> current=run.filter(item -> item.operatorManifest().executionIdentity() instanceof ExecutionFence identity
@@ -132,13 +150,14 @@ final class NativeSourcePositionEdits implements PipelinePositionService.WriteBa
                 }
                 operators.requireRetired(original.scope(),claim,fixed);
             }
-            var names=new TreeSet<String>(); logged.forEach(item -> names.add(item.state().captureId())); direct.forEach(item -> names.add(item.state().context().captureId()));
             for (String name:names) {
                 var permit=captureOwnership.acquire(new CaptureId(name));
                 if (!permit.acquired() || permit.claim()==null) throw fenced();
                 captures.put(name,permit);
             }
             fixed.run(); controls.values().forEach(PipelineActuationOwnership.Control::requireActive);
+            // Only after isolation and capture acquisition can no prior operator arm another interval.
+            for (var original:readers) requireRecoverablePositions(original.scope().pipelineId(), names);
             var changes=new ArrayList<SourcePositionEdits.Move>();
             logged.forEach(item -> changes.add(new SourcePositionEdits.Logged(item.state(),item.consumers(),item.token(),captures.get(item.state().captureId()).fence())));
             direct.forEach(item -> changes.add(new SourcePositionEdits.Direct(item.state(),item.token(),captures.get(item.state().context().captureId()).fence())));

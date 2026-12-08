@@ -84,12 +84,22 @@ public final class PdkSchemaDiscoverer implements SchemaDiscoverer {
     /** Explicit recovery preflight reads structure without starting potentially expensive row counts. */
     public SourceModel discoverStructure(ConnectionConfig config) { return discover(config,false); }
 
-    private SourceModel discover(ConnectionConfig config,boolean countRows) {
-        PdkConnector connector = PdkConnector.open(
-                config.connectorId(), provisioner.resolve(config.connectorId()), config.settings());
+    public SourceModel discoverPipelineStructure(ConnectionConfig config) {
+        return discover(PdkConnector.openPipelineSource(config.connectorId(),
+                provisioner.resolve(config.connectorId()), config.settings(), config.nodeConfig(),
+                null, null, null, null), false);
+    }
+
+    private SourceModel discover(ConnectionConfig config, boolean countRows) {
+        return discover(PdkConnector.open(config.connectorId(), provisioner.resolve(config.connectorId()),
+                config.settings()), countRows);
+    }
+
+    private SourceModel discover(PdkConnector connector, boolean countRows) {
         try {
             List<TapTable> tables = drive(connector);
-            return toSourceModel(tables, countRows?counts(connector,tables):Map.of());
+            return toSourceModel(tables, countRows ? counts(connector, tables) : Map.of(), null,
+                    PdkIdentityIndexes.isMysql(connector.connectorId(), connector.connector().getClass().getName()));
         } finally {
             connector.stopQuietly();
             connector.close();
@@ -201,13 +211,24 @@ public final class PdkSchemaDiscoverer implements SchemaDiscoverer {
     }
 
     /** Normalizes the actual open session's metadata without launching a separate discovery or count. */
-    static SourceModel structuralModel(List<TapTable> tables) { return toSourceModel(tables, Map.of()); }
+    static SourceModel structuralModel(List<TapTable> tables) {
+        return toSourceModel(tables, Map.of(), null, false);
+    }
 
-    private static SourceModel toSourceModel(List<TapTable> tables, Map<TapTable, Long> counts) {
+    /** Validation interprets native types without changing the model retained by capture. */
+    static SourceModel validationModel(List<TapTable> tables, String connectorClass) {
+        return toSourceModel(tables, Map.of(), connectorClass, false);
+    }
+
+    private static SourceModel toSourceModel(List<TapTable> tables, Map<TapTable, Long> counts, String connectorClass,
+            boolean mysqlIndexCoverage) {
         List<SourceTable> mapped = new ArrayList<>(tables.size());
         for (TapTable table : tables) {
-            mapped.add(new SourceTable(
-                    table.getId(), fields(table), primaryKey(table), indexes(table), counts.get(table)));
+            var primary = primaryKey(table);
+            var indexes = indexes(table);
+            var required = mysqlIndexCoverage ? requiredUniqueKeys(table, primary, indexes) : List.<List<String>>of();
+            mapped.add(new SourceTable(table.getId(), fields(table, connectorClass), primary, indexes,
+                    counts.get(table), required));
         }
         return new SourceModel(mapped);
     }
@@ -217,16 +238,16 @@ public final class PdkSchemaDiscoverer implements SchemaDiscoverer {
      * nothing did - the mapping's own attribution rather than a restatement of it. This is the point at
      * which the connector is still open, and afterwards nobody can tell the several unknowns apart.
      */
-    private static SourceField field(String name, String dataType, TapType declared) {
-        PdkTypeMapping.Resolved resolved = PdkTypeMapping.resolve(declared);
+    private static SourceField field(String name, String dataType, TapType declared, String connectorClass) {
+        PdkTypeMapping.Resolved resolved = PdkTypeMapping.resolve(declared, dataType, connectorClass);
         return new SourceField(name, dataType, resolved.type(), resolved.unknownBecause(), PdkTypeMapping.numericType(declared), PdkTypeMapping.stringType(declared));
     }
 
-    private static List<SourceField> fields(TapTable table) {
+    private static List<SourceField> fields(TapTable table, String connectorClass) {
         List<SourceField> fields = new ArrayList<>();
         if (table.getNameFieldMap() != null) {
             table.getNameFieldMap().forEach((name, field) ->
-                    fields.add(field(name, field.getDataType(), field.getTapType())));
+                    fields.add(field(name, field.getDataType(), field.getTapType(), connectorClass)));
         }
         return fields;
     }
@@ -234,6 +255,17 @@ public final class PdkSchemaDiscoverer implements SchemaDiscoverer {
     /** The primary-key column names in key order, as the table derives them from its fields. */
     private static List<String> primaryKey(TapTable table) {
         return new ArrayList<>(table.primaryKeys());
+    }
+
+    /** MySQL unique indexes cover the table; their nullable components can still repeat. */
+    private static List<List<String>> requiredUniqueKeys(TapTable table, List<String> primary, List<SourceIndex> indexes) {
+        if (table.getNameFieldMap() == null) return List.of();
+        return indexes.stream().filter(SourceIndex::unique).map(SourceIndex::fields)
+                .filter(key -> !key.isEmpty() && !key.equals(primary) && new java.util.HashSet<>(key).size() == key.size())
+                .filter(key -> key.stream().allMatch(name -> {
+                    var field = table.getNameFieldMap().get(name);
+                    return !name.isBlank() && field != null && Boolean.FALSE.equals(field.getNullable());
+                })).distinct().toList();
     }
 
     private static List<SourceIndex> indexes(TapTable table) {

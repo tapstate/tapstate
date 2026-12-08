@@ -10,6 +10,7 @@ import io.tapstate.core.lifecycle.TableSnapshot;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.net.ProxySelector;
 import java.net.URI;
 import java.net.URLEncoder;
 import java.net.http.HttpClient;
@@ -84,13 +85,23 @@ final class ControlPlane {
     private static final String ERRORS_PREFIX = "errors.";
 
     private final URI baseUrl;
-    private final HttpClient http = HttpClient.newBuilder().connectTimeout(TIMEOUT).build();
+    private final HttpClient http;
 
     private String credential;
     private boolean cloudCookie;
 
     ControlPlane(URI baseUrl) {
+        this(baseUrl, HttpClient.newBuilder().connectTimeout(TIMEOUT).build());
+    }
+
+    static ControlPlane direct(URI baseUrl) {
+        return new ControlPlane(baseUrl,
+                HttpClient.newBuilder().connectTimeout(TIMEOUT).proxy(ProxySelector.of(null)).build());
+    }
+
+    private ControlPlane(URI baseUrl, HttpClient http) {
         this.baseUrl = baseUrl;
+        this.http = http;
     }
 
     /** Actual View projection, read with this scenario's original authenticated session. */
@@ -413,12 +424,15 @@ final class ControlPlane {
     }
 
     /** A fault witness can wait through the driver's transaction retry window, preserving coded refusals. */
-    Optional<List<String>> artifactIdsIfConfigurationAvailable(Duration timeout) {
+    Optional<List<String>> artifactIdsIfConfigurationAvailable(Duration timeout, String... publishedUnavailableCodes) {
         HttpResponse<String> response = send(authedGet("/api/artifacts", timeout));
-        if (response.statusCode() == 503
-                && Set.of(io.tapstate.spi.store.IoError.STORE_UNAVAILABLE.code(),
-                        io.tapstate.control.core.ControlError.STORAGE_UNAVAILABLE.code()).contains(codeOf(response.body()))) {
-            return Optional.empty();
+        if (response.statusCode() == 503) {
+            String code = codeOf(response.body());
+            if (io.tapstate.spi.store.IoError.STORE_UNAVAILABLE.code().equals(code)
+                    || io.tapstate.control.core.ControlError.STORAGE_UNAVAILABLE.code().equals(code)
+                    || java.util.Arrays.asList(publishedUnavailableCodes).contains(code)) {
+                return Optional.empty();
+            }
         }
         return Optional.of(artifactIds(response));
     }
@@ -900,18 +914,37 @@ final class ControlPlane {
 
     /** The merged catalog that backs the Web list. */
     List<String> pipelineCatalogIds() {
-        HttpResponse<String> response = send(authedGet("/api/pipelines?limit=200&offset=0"));
+        return pipelineCatalogIds(0);
+    }
+
+    List<String> pipelineCatalogIds(int offset) {
+        return pipelineCatalogItems(offset).stream().map(item -> (String) item.get("id")).toList();
+    }
+
+    List<Map<String, Object>> pipelineCatalogItems(int offset) {
+        return readPipelineCatalogItems(offset).stream().map(item -> {
+            if (!(item instanceof Map<?, ?> entry) || !(entry.get("id") instanceof String)) {
+                throw new AssertionError("the pipeline catalog contained an invalid entry: " + item);
+            }
+            return asObject(entry);
+        }).toList();
+    }
+
+    Map<String, Object> pipelineCatalogItem(String id) {
+        for (Object item : readPipelineCatalogItems(0)) {
+            if (item instanceof Map<?, ?> entry && id.equals(entry.get("id"))) return asObject(entry);
+        }
+        throw new AssertionError("Pipeline missing from the catalog: " + id);
+    }
+
+    private List<?> readPipelineCatalogItems(int offset) {
+        HttpResponse<String> response = send(authedGet("/api/pipelines?limit=200&offset=" + offset));
         expect(response, 200, "read the Pipeline catalog");
         if (!(JsonReader.parse(response.body()) instanceof Map<?, ?> map)
                 || !(map.get("items") instanceof List<?> items)) {
             throw new AssertionError("the pipeline catalog was not a list: " + response.body());
         }
-        return items.stream().map(item -> {
-            if (!(item instanceof Map<?, ?> entry) || !(entry.get("id") instanceof String id)) {
-                throw new AssertionError("the pipeline catalog contained an invalid entry: " + item);
-            }
-            return id;
-        }).toList();
+        return items;
     }
 
     /** Removes the applied Pipeline and the exact authoring revision the caller read. */
@@ -1078,6 +1111,16 @@ final class ControlPlane {
                 .map(each -> each instanceof Map<?, ?> row ? row.get("id") : null)
                 .map(String::valueOf)
                 .toList();
+    }
+
+    /** Reads the published model comparison through the authenticated product boundary. */
+    List<?> derivedSchemas(String pipelineId) {
+        HttpResponse<String> response = send(authedGet("/api/pipelines/" + urlSegment(pipelineId) + "/derived-schema"));
+        expect(response, 200, "read derived schemas of " + pipelineId);
+        if (!(JsonReader.parse(response.body()) instanceof List<?> reports)) {
+            throw new AssertionError("derived-schema response is not a list: " + response.body());
+        }
+        return reports;
     }
 
     /** Discovers a source's model, which is what a target table is later derived from. */
@@ -2451,6 +2494,22 @@ final class ControlPlane {
     }
 
     /** The same request as a replacement rather than a submission, for the one face that takes a PUT. */
+    HttpResponse<String> retrySettings() {
+        var response = send(authedGet("/api/retry-settings"));
+        expect(response, 200, "read the cluster retry settings");
+        return response;
+    }
+
+    HttpResponse<String> replaceRetrySettings(long revision, Map<String, Object> defaults) {
+        return replaceRetrySettings(revision, defaults, Map.of());
+    }
+
+    HttpResponse<String> replaceRetrySettings(long revision, Map<String, Object> defaults,
+            Map<String, Map<String, Object>> operations) {
+        return send(authedPut("/api/retry-settings", JsonWriter.write(
+                Map.of("revision", revision, "defaults", defaults, "operations", operations))));
+    }
+
     private HttpRequest authedPut(String path, String body) {
         return authenticate(HttpRequest.newBuilder(baseUrl.resolve(path))
                 .timeout(TIMEOUT)

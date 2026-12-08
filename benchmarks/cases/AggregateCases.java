@@ -4,7 +4,7 @@ import io.tapstate.benchmarks.PerfCase;
 
 @PerfCase(
         id = "aggregate.snapshot.basic.small",
-        version = 1,
+        version = 2,
         description = "Aggregate input rows into fixed groups and verify their counts and sums.",
         group = "aggregate",
         operators = {"aggregate"},
@@ -22,7 +22,7 @@ import io.tapstate.benchmarks.PerfCase;
 )
 @PerfCase(
         id = "aggregate.snapshot.basic.standard",
-        version = 1,
+        version = 2,
         description = "Aggregate input rows into fixed groups and verify their counts and sums.",
         group = "aggregate",
         operators = {"aggregate"},
@@ -40,7 +40,7 @@ import io.tapstate.benchmarks.PerfCase;
 )
 @PerfCase(
         id = "aggregate.snapshot.basic.wide",
-        version = 1,
+        version = 2,
         description = "Aggregate input rows into fixed groups and verify their counts and sums.",
         group = "aggregate",
         operators = {"aggregate"},
@@ -58,7 +58,7 @@ import io.tapstate.benchmarks.PerfCase;
 )
 @PerfCase(
         id = "aggregate.snapshot.basic.large",
-        version = 1,
+        version = 2,
         description = "Aggregate input rows into fixed groups and verify their counts and sums.",
         group = "aggregate",
         operators = {"aggregate"},
@@ -76,7 +76,7 @@ import io.tapstate.benchmarks.PerfCase;
 )
 @PerfCase(
         id = "aggregate.live.basic.standard",
-        version = 1,
+        version = 2,
         description = "Observe grouped Aggregate during live inserts, updates and deletes.",
         group = "aggregate",
         operators = {"aggregate"},
@@ -94,7 +94,7 @@ import io.tapstate.benchmarks.PerfCase;
 )
 @PerfCase(
         id = "aggregate.backlog.basic.standard",
-        version = 1,
+        version = 2,
         description = "Observe grouped Aggregate catch-up from a finite change backlog.",
         group = "aggregate",
         operators = {"aggregate"},

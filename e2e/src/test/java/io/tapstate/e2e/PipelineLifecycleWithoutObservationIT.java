@@ -59,6 +59,7 @@ class PipelineLifecycleWithoutObservationIT {
                             && data.getDatabase(storage.masterDatabase()).getCollection("order_views").countDocuments() == 1,
                     () -> String.valueOf(control.pipelineStatus(ID)));
             assertThat(server.stopPublishingObservations()).isPositive();
+            server.awaitObservationWorkersIdle();
             var observations = SystemCollections.CACHE_PIPELINE_OBSERVATION.on(cache.getDatabase(storage.cacheDatabase()));
             assertThat(observations.deleteMany(new Document("pipelineId", ID)).getDeletedCount()).isPositive();
 

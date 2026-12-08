@@ -3,6 +3,8 @@ package io.tapstate.adapters.pdk;
 import io.tapdata.pdk.apis.TapConnector;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.InputStream;
 import java.net.URLConnection;
@@ -10,8 +12,12 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.time.Duration;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -34,6 +40,31 @@ class ConnectorClassLoaderTest {
             // The class comes from the connector loader, not leaked in from the host.
             assertThat(widget.getClassLoader()).isNotSameAs(getClass().getClassLoader());
         }
+    }
+
+    @Test
+    void privateClassesLoadWithoutExpectedParentMissesWhileMissingClassesStillFail(@TempDir Path dir) throws Exception {
+        Path jar = widgetJar(dir, "local");
+        Path events = dir.resolve("class-loading.jfr");
+        long threadId = Thread.currentThread().threadId();
+        try (var recording = new jdk.jfr.Recording();
+             ConnectorClassLoader loader = ConnectorClassLoader.open(List.of(jar))) {
+            recording.enable("jdk.JavaExceptionThrow");
+            recording.start();
+            assertThat(loader.load("synthetic.Widget").getName()).isEqualTo("synthetic.Widget");
+            assertThat(loader.load("java.lang.String")).isSameAs(String.class);
+            assertThat(loader.load("javax.xml.namespace.QName")).isSameAs(javax.xml.namespace.QName.class);
+            assertThatThrownBy(() -> loader.load("synthetic.Missing")).isInstanceOf(ClassNotFoundException.class);
+            recording.stop();
+            recording.dump(events);
+        }
+        var misses = jdk.jfr.consumer.RecordingFile.readAllEvents(events).stream()
+                .filter(event -> event.getThread().getJavaThreadId() == threadId)
+                .filter(event -> ClassNotFoundException.class.getName().equals(event.getClass("thrownClass").getName()))
+                .map(event -> event.getString("message")).toList();
+        assertThat(misses).as("a genuine missing class exercises exception recording").contains("synthetic.Missing");
+        assertThat(misses).as("a private class already present in the artifact needs no rejected parent lookup")
+                .doesNotContain("synthetic.Widget");
     }
 
     @Test
@@ -188,6 +219,139 @@ class ConnectorClassLoaderTest {
         assertThat(after).isNotSameAs(before);
         assertThat(after.getMethod("tag").invoke(after.getDeclaredConstructor().newInstance()))
                 .isEqualTo("a longer marker");
+    }
+
+    @Test
+    void retiresOnlyAfterEveryUseFinishesAndReopensTheSameJar(@TempDir Path dir) throws Exception {
+        Path jar = messagesJar(dir);
+        ConnectorClassLoader original;
+        try (var first = ConnectorClassLoader.acquire(List.of(jar));
+                var second = ConnectorClassLoader.acquire(List.of(jar))) {
+            original = first.loader();
+            assertThat(second.loader()).isSameAs(original);
+            first.close();
+            first.close();
+            assertThat(ConnectorClassLoader.retireUnused(jar)).isFalse();
+            var entry = second.loader().load("synthetic.Widget");
+            try (var read = entry.getClassLoader().getResourceAsStream(MESSAGES_ENTRY)) {
+                assertThat(read.readAllBytes()).isEqualTo(MESSAGES);
+            }
+        }
+
+        assertThat(ConnectorClassLoader.retireUnused(jar)).isTrue();
+        try (var replacement = ConnectorClassLoader.acquire(List.of(jar))) {
+            assertThat(replacement.loader()).isNotSameAs(original);
+            assertThat(replacement.loader().load("synthetic.Widget").getClassLoader())
+                    .isNotSameAs(original.load("synthetic.Widget").getClassLoader());
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void retirementWaitsForAConnectorThreadThatStillNeedsItsClasses(boolean childContext, @TempDir Path dir) throws Exception {
+        Path jar = messagesJar(dir);
+        var entered = new CountDownLatch(1);
+        var finish = new CountDownLatch(1);
+        var failure = new AtomicReference<Throwable>();
+        ConnectorClassLoader original;
+        Thread worker;
+        try (var use = ConnectorClassLoader.acquire(List.of(jar))) {
+            original = use.loader();
+            ClassLoader isolated = original.load("synthetic.Widget").getClassLoader();
+            worker = new Thread(() -> {
+                entered.countDown();
+                try {
+                    if (!finish.await(5, TimeUnit.SECONDS)) throw new AssertionError("worker was not released");
+                    try (var stream = isolated.getResourceAsStream(MESSAGES_ENTRY)) {
+                        assertThat(stream.readAllBytes()).isEqualTo(MESSAGES);
+                    }
+                } catch (Throwable caught) {
+                    failure.set(caught);
+                }
+            }, "connector-cleanup-witness");
+            worker.setContextClassLoader(childContext ? new ClassLoader(isolated) {} : isolated);
+            worker.start();
+            assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+        }
+        try {
+            assertThat(ConnectorClassLoader.retireUnused(jar)).isFalse();
+        } finally {
+            finish.countDown();
+            worker.join(5000);
+        }
+        assertThat(worker.isAlive()).isFalse();
+        assertThat(failure.get()).isNull();
+        assertThat(ConnectorClassLoader.retireUnused(jar)).isTrue();
+    }
+
+    @Test
+    void retirementWaitsWhenAConnectorWorkerStartsAChildDuringInspection(@TempDir Path dir) throws Exception {
+        Path jar = messagesJar(dir);
+        var handoff = new CountDownLatch(1);
+        var finish = new CountDownLatch(1);
+        var child = new AtomicReference<Thread>();
+        var failure = new AtomicReference<Throwable>();
+        Thread parent;
+        try (var use = ConnectorClassLoader.acquire(List.of(jar))) {
+            var isolated = use.loader().load("synthetic.Widget").getClassLoader();
+            parent = new Thread(() -> {
+                try {
+                    assertThat(handoff.await(5, TimeUnit.SECONDS)).isTrue();
+                    var worker = new Thread(() -> {
+                        try {
+                            assertThat(finish.await(5, TimeUnit.SECONDS)).isTrue();
+                            var inherited = Thread.currentThread().getContextClassLoader();
+                            try (var stream = inherited.getResourceAsStream(MESSAGES_ENTRY)) {
+                                assertThat(stream).isNotNull();
+                                assertThat(stream.readAllBytes()).isEqualTo(MESSAGES);
+                            }
+                        } catch (Throwable caught) {
+                            failure.set(caught);
+                        }
+                    }, "connector-handoff-child");
+                    child.set(worker);
+                    worker.start();
+                } catch (Throwable caught) {
+                    failure.set(caught);
+                }
+            }, "connector-handoff-parent");
+            parent.setContextClassLoader(isolated);
+            parent.start();
+        }
+
+        try {
+            assertThat(ConnectorClassLoader.retireUnused(jar, () -> {
+                var snapshot = Thread.getAllStackTraces().keySet();
+                assertThat(snapshot).contains(parent);
+                handoff.countDown();
+                try {
+                    assertThat(parent.join(Duration.ofSeconds(5))).isTrue();
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new AssertionError(interrupted);
+                }
+                assertThat(child.get()).isNotNull();
+                assertThat(child.get().isAlive()).isTrue();
+                assertThat(snapshot).doesNotContain(child.get());
+                return snapshot;
+            })).isFalse();
+        } finally {
+            handoff.countDown();
+            finish.countDown();
+            assertThat(parent.join(Duration.ofSeconds(5))).isTrue();
+            if (child.get() != null) assertThat(child.get().join(Duration.ofSeconds(5))).isTrue();
+        }
+        assertThat(failure.get()).isNull();
+        assertThat(ConnectorClassLoader.retireUnused(jar)).isTrue();
+    }
+
+    @Test
+    void retainsAUseThatCouldNotProveItsStop(@TempDir Path dir) throws Exception {
+        Path jar = messagesJar(dir);
+        try (var use = ConnectorClassLoader.acquire(List.of(jar))) {
+            use.keep();
+        }
+        assertThat(ConnectorClassLoader.retireUnused(jar)).isFalse();
     }
 
     @Test

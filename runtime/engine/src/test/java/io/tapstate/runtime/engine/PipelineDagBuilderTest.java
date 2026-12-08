@@ -440,10 +440,16 @@ class PipelineDagBuilderTest {
                 FromRef.literal("j"), List.of("j"))).withJoin(joinBinding()), null, null, wide);
 
         assertThat(vertexNames(dag))
-                .containsExactlyInAnyOrder("orders_src", "customers_src", "j", "j:project", "serve.sync_1");
+                .containsExactlyInAnyOrder("orders_src", "customers_src", "j:fact-owners:0",
+                        "j:dimension-owners:1", "j", "j:project", "serve.sync_1");
+        for (String owners : List.of("j:fact-owners:0", "j:dimension-owners:1")) {
+            assertThat(dag.getInboundEdges(owners).getFirst().getRoutingPolicy()).isEqualTo(Edge.RoutingPolicy.ISOLATED);
+        }
         assertThat(edges(dag)).contains(
-                edge("orders_src", "j", 0, 0),
-                edge("customers_src", "j", 0, 1),
+                edge("orders_src", "j:fact-owners:0", 0, 0),
+                edge("j:fact-owners:0", "j", 0, 0),
+                edge("customers_src", "j:dimension-owners:1", 0, 0),
+                edge("j:dimension-owners:1", "j", 0, 1),
                 edge("j", "j:project", 0, 0),
                 edge("j:project", "serve.sync_1", 0, 0));
         Edge projection = dag.getInboundEdges("j:project").getFirst();
@@ -587,6 +593,58 @@ class PipelineDagBuilderTest {
         assertThatThrownBy(() -> PipelineDagBuilder.build(pipeline, bindings))
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("orders_src");
+    }
+
+    @Test
+    void nestPostTransformStagesAreStillDrawnAndTracedWhenTraceIsActive() {
+        var child = new io.tapstate.core.model.Embed("item", Map.of("order_id", "order_id"),
+                io.tapstate.core.model.EmbedAs.ARRAY, "items", List.of("line_no"), null, null, null);
+        var nestBody = new TransformBody.Nest(null, null,
+                new io.tapstate.core.model.NestRoot("order", List.of("order_id"), null, null, List.of(child)));
+        var aliases = new java.util.LinkedHashMap<String, FromRef>();
+        aliases.put("order", FromRef.literal("orders"));
+        aliases.put("item", FromRef.literal("items"));
+        Step nestStep = Step.inline("order_doc", FromClause.aliases(aliases), nestBody, null);
+        Step postMap = map("shaped", FromRef.literal("order_doc"));
+        PipelineResource pipeline = new PipelineResource("p", null,
+                List.of(SourceRef.bare("orders"), SourceRef.bare("items")),
+                List.of(nestStep, postMap), null,
+                serve(FromRef.literal("shaped"), sync("sync_1", "dest")), null, null);
+
+        Map<String, io.tapstate.runtime.engine.nest.NestTable> tables = Map.of(
+                "order", new io.tapstate.runtime.engine.nest.NestTable("orders", List.of("order_id")),
+                "item", new io.tapstate.runtime.engine.nest.NestTable("items", List.of("line_no")));
+        var topology = io.tapstate.runtime.engine.nest.NestTopology.compile("p", "order_doc", nestBody, tables::get);
+        var compiledStep = new io.tapstate.runtime.engine.nest.NestBinding.CompiledStep(
+                topology, io.tapstate.runtime.engine.nest.NestSettings.defaults(), List.of(),
+                List.of(new io.tapstate.runtime.engine.nest.NestBinding.OutputStage(
+                        "shaped", (SupplierEx<TransformPort>) () -> ev -> List.of(ev))));
+        var plan = new io.tapstate.runtime.engine.nest.NestBinding.CompiledPlan("p", Map.of("order_doc", compiledStep));
+        var nestBinding = new io.tapstate.runtime.engine.nest.NestBinding(
+                tables::get,
+                io.tapstate.runtime.engine.nest.HeapNestStores.onHeap(),
+                (from, released) -> {},
+                ReplayFloorFactory.NONE,
+                io.tapstate.runtime.engine.nest.NestStateLedger.NONE,
+                io.tapstate.runtime.engine.nest.NestSettings.defaults(),
+                io.tapstate.runtime.engine.nest.NestClock.SYSTEM,
+                false,
+                java.util.Optional.of(plan));
+        DagBindings bindings = new DagBindings(
+                srcId -> stubMeta(),
+                step -> (SupplierEx<TransformPort>) () -> ev -> List.of(ev),
+                syncElement -> stubWriter(),
+                ref -> List.of(((FromRef.Literal) ref).ref()),
+                nestBinding);
+
+        DAG normal = PipelineDagBuilder.build(pipeline, bindings);
+        assertThat(normal.getVertex("shaped")).isNull();
+
+        DagTraceBinding trace = new DagTraceBinding(node -> stubMeta(), (node, alias) -> stubMeta());
+        DAG traced = PipelineDagBuilder.build(pipeline, bindings, null, null, trace);
+        assertThat(traced.getVertex("shaped")).isNotNull();
+        assertThat(traced.getVertex(trace.vertexName("shaped"))).isNotNull();
+        assertThat(traced.getVertex(trace.inputVertexName("shaped", "input-0"))).isNotNull();
     }
 
     // ---- fixtures ----------------------------------------------------------------------

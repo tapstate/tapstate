@@ -11,8 +11,11 @@ import unittest
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from actions_run import (BUDGET_SECONDS, BUILD_RESERVE_SECONDS, DEFAULT_BATCH_SECONDS, DEFAULT_SLOTS,
+                         MEASUREMENT_RESERVE_SECONDS, RUNNER_PROFILE, selection)
 import catalog
 import runner
+import workloads
 
 
 class PerfRunnerTest(unittest.TestCase):
@@ -20,6 +23,17 @@ class PerfRunnerTest(unittest.TestCase):
     def setUpClass(cls):
         cls.catalog = catalog.build_catalog()
         cls.cases = cls.catalog["cases"]
+
+    def test_expiry_marker_precedes_measurement_entry(self):
+        with tempfile.TemporaryDirectory() as directory:
+            destination = Path(directory) / 'workflow-output'
+            with patch.dict(os.environ, {'PERFORMANCE_ENTRY_OUTPUT': str(destination)}), \
+                    patch.object(runner.time, 'time', return_value=100):
+                runner.require_measurement_window(101)
+                self.assertFalse(destination.exists())
+                with self.assertRaisesRegex(ValueError, 'already expired'):
+                    runner.require_measurement_window(100)
+                self.assertEqual('entry=expired\n', destination.read_text())
 
     def test_selection_filters_and_invalid_inputs(self):
         select = lambda filters: runner.select(self.cases, [], filters, "all")
@@ -35,14 +49,29 @@ class PerfRunnerTest(unittest.TestCase):
         self.assertEqual([], runner.select(self.cases, [], ["group=nest", "source=dummy"], "all", allow_empty=True))
         case_id = "copy.snapshot.basic.standard"
         for ids, filters, reason in [
-            ([case_id, case_id + "@1"], [], "Duplicate"),
-            ([case_id + "@2"], [], "Version mismatch"),
+            ([case_id, case_id + "@2"], [], "Duplicate"),
+            ([case_id + "@99"], [], "Version mismatch"),
             (["no-such-case"], [], "Unknown case"),
             ([], ["labels=nest"], "Unknown case filter"),
             ([], ["group=nest", "source=dummy"], "zero cases"),
         ]:
             with self.assertRaisesRegex(ValueError, reason):
                 runner.select(self.cases, ids, filters, "all")
+
+    def test_relational_nest_is_selected_by_explicit_id_only(self):
+        ids = ["nest.snapshot.banking.deep", "nest.live.customer360.sustained"]
+        for filters in ([], ["group=nest"], ["operators=nest"]):
+            self.assertFalse(set(ids) & {case["id"] for case in runner.select(self.cases, [], filters, "all")})
+        selected = runner.select(self.cases, ids, [], "all")
+        self.assertEqual(set(ids), {case["id"] for case in selected})
+        self.assertTrue(all(runner.implemented(case) for case in selected))
+
+    def test_late_dimension_fixture_reserves_fact_groups_for_both_windows(self):
+        cases = runner.select(self.cases, ["join.live.late-dimension.standard"], [], "all")
+        default, = runner.checked_entries(runner.make_entries(cases, Namespace()))
+        self.assertGreater(default["rows"], runner.LOAD_DEFAULTS["rows"])
+        with self.assertRaisesRegex(ValueError, "warm-up and measurement dimension inserts"):
+            runner.checked_entries(runner.make_entries(cases, Namespace(rows=32)))
 
     def test_batch_capacity_repeat_integrity_and_replay(self):
         cases = runner.select(self.cases, [], [], "basic")
@@ -123,6 +152,111 @@ class PerfRunnerTest(unittest.TestCase):
                 self.assertIn("--mix", self.invoke(replay + ["--mix", "80/15/5"], clean)[1])
                 execute.assert_not_called()
 
+    def test_formal_allocation_requires_matching_whole_case_estimates(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            allocate, replay = self.manifest_commands(root)
+            clean = dict(self.catalog, source_dirty=False)
+            case = runner.select(self.cases, ["copy.snapshot.basic.standard"], [], "all")[0]
+            reference = workloads.case_reference(case)
+            registry = root / "workloads.json"
+            estimates = root / "estimates.json"
+            manifest = root / "manifest.json"
+            allocate += ["--formal-workloads", str(registry)]
+            recipe = {"definition_sha256": case["definition_sha256"], "version": 1,
+                      "load": dict(runner.LOAD_DEFAULTS, rows=10000)}
+            registry_data = {"schema_version": 1, "cases": {}}
+            runner.write_json(registry, registry_data)
+            estimates_data = {"schema_version": 1, "environment": "fixture", "cases": {}}
+            runner.write_json(estimates, estimates_data)
+            self.assertEqual(1, self.invoke(allocate, clean)[0])
+            self.assertEqual([{"id": case["id"], "reason": f"missing formal workload for {reference}"}],
+                             catalog.read_json(manifest)["unallocated"])
+
+            registry_data["cases"][reference] = recipe
+            runner.write_json(registry, registry_data)
+            self.assertEqual(1, self.invoke(allocate, clean)[0])
+            self.assertEqual("missing whole-case estimate", catalog.read_json(manifest)["unallocated"][0]["reason"])
+            entries, _ = workloads.resolve([case], registry_data, runner.LOAD_DEFAULTS.keys())
+            estimates_data["cases"][reference] = {"workload_sha256": entries[0]["workload_sha256"], "seconds": 1,
+                                                  "evidence": "fixture-calibration"}
+            runner.write_json(estimates, estimates_data)
+            self.assertEqual(0, self.invoke(allocate, clean)[0])
+            self.assertEqual("formal", catalog.read_json(manifest)["scale"])
+            with patch.object(runner, "run_entries", return_value=0) as execute:
+                self.assertEqual(0, self.invoke(replay, clean)[0])
+                self.assertEqual(entries, execute.call_args.args[0])
+            self.assertIn("load overrides", self.invoke(allocate + ["--rows", "96"], clean)[1])
+
+            recipe["op_heap_limit_mib"] = 1536
+            runner.write_json(registry, registry_data)
+            self.assertEqual(0, self.invoke(allocate, clean)[0])
+            with patch.object(runner, "run_entries", return_value=0) as execute:
+                self.assertEqual(0, self.invoke(replay, clean)[0])
+                self.assertEqual([dict(entries[0], op_heap_limit_mib=1536)], execute.call_args.args[0])
+
+            recipe["load"]["rows"] = 20000
+            runner.write_json(registry, registry_data)
+            self.assertEqual(1, self.invoke(allocate, clean)[0])
+            self.assertEqual("missing whole-case estimate", catalog.read_json(manifest)["unallocated"][0]["reason"])
+
+    def test_hosted_manifest_covers_the_versioned_catalog_and_manual_selections(self):
+        directory = catalog.CASE_ROOT
+        registry = directory / "formal-workloads.json"
+        estimates = directory / "hosted-runner-estimates.json"
+        references = {workloads.case_reference(case) for case in self.cases}
+        self.assertEqual(references, set(catalog.read_json(registry)["cases"]))
+        self.assertEqual(references, set(catalog.read_json(estimates)["cases"]))
+        budget = BUDGET_SECONDS - MEASUREMENT_RESERVE_SECONDS
+        with tempfile.TemporaryDirectory() as output:
+            manifest_path = Path(output) / "manifest.json"
+            allocate = [
+                "allocate", "--formal-workloads", str(registry), "--estimates", str(estimates),
+                "--environment", RUNNER_PROFILE, "--slots", str(DEFAULT_SLOTS), "--deadline-seconds", str(budget),
+                "--batch-seconds", str(DEFAULT_BATCH_SECONDS), "--reserve-seconds", str(BUILD_RESERVE_SECONDS),
+                "--output", str(manifest_path),
+            ]
+            checkout = dict(self.catalog, source_dirty=False)
+            cases = [
+                (selection("all"), [], []),
+                (selection("group", group="nest"), [], ["group=nest"]),
+                (selection("filter", filters="operators=nest, profile=wide"), [], ["operators=nest", "profile=wide"]),
+                (selection("ids", case_ids="copy.snapshot.basic.standard@2"), ["copy.snapshot.basic.standard@2"], []),
+                (selection("ids", case_ids="copy.snapshot.basic.standard@2, nest.snapshot.fanout.wide@3"),
+                 ["copy.snapshot.basic.standard@2", "nest.snapshot.fanout.wide@3"], []),
+            ]
+            for flags, ids, filters in cases:
+                with self.subTest(selection=flags):
+                    self.assertEqual((0, ""), self.invoke(allocate + flags, checkout))
+                    manifest = catalog.read_json(manifest_path)
+                    expected = runner.select(self.cases, ids, filters, "all")
+                    self.assertEqual([case["id"] for case in expected], manifest["selected_ids"])
+                    self.assertEqual([], manifest["unallocated"])
+                    entries = [entry for batch in manifest["batches"]
+                               for entry in runner.replay(checkout, manifest, batch["index"])]
+                    self.assertEqual(len(expected), len(entries))
+                    self.assertTrue(all(entry["scale"] == "formal" and entry["repeats"] == 3 for entry in entries))
+                    costs = manifest["whole_case_estimates_seconds"]
+                    self.assertEqual(set(manifest["selected_ids"]), set(costs))
+                    for batch in manifest["batches"]:
+                        self.assertEqual(batch["estimated_seconds"], sum(
+                            costs[entry["case"]["id"]] for entry in batch["entries"]
+                        ))
+                    for entry in entries:
+                        case = entry["case"]
+                        cycles = case["workload_spec"]["scenario"]["parameters"].get("same_jvm_cycles_per_repeat", 1)
+                        if case["mode"] == "live-latency" or cycles > 1:
+                            arms = 2 if "paired-control" in case["tags"] else 1
+                            window = entry["warmup_seconds"] + entry["measurement_seconds"]
+                            self.assertGreaterEqual(costs[case["id"]], entry["repeats"] * arms * cycles * window)
+                    if not flags:
+                        self.assertEqual({"small", "standard", "wide", "large"},
+                                         {case["profile"] for case in manifest["selected_cases"]})
+                        self.assertEqual({"snapshot", "live-latency", "backlog-throughput"},
+                                         {case["mode"] for case in manifest["selected_cases"]})
+                        self.assertTrue(any(case["paired_control"] for case in manifest["selected_cases"]))
+                        self.assertLessEqual(manifest["longest_seconds"], DEFAULT_BATCH_SECONDS)
+
     def manifest_commands(self, root):
         estimates = root / "estimates.json"
         estimates.write_text('{"environment":"fixture","durations_seconds":{"copy.snapshot.basic.standard":1}}')
@@ -193,10 +327,30 @@ class PerfRunnerTest(unittest.TestCase):
                     runner.wait_for_fixture(process, Path("unused"), 1, manifest, 10, 0)
                 process.wait.assert_called_once_with(timeout=1)
 
+    def test_wall_deadline_bounds_a_late_fixture_after_its_build(self):
+        launch = 10
+        wall = 1_700_000_000
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            marker = output / "fixture-started"
+            marker.touch()
+            os.utime(marker, ns=((wall + 1) * 10**9,) * 2)
+            process = Mock(args=["mvn"])
+            with patch.object(runner.time, "monotonic", return_value=11.25):
+                runner.wait_for_fixture(process, output, 300, {"reserve_seconds": 30}, launch, wall * 10**9,
+                                        stop_at_epoch_seconds=wall + 2)
+                process.wait.assert_called_once_with(timeout=0.75)
+            process.reset_mock()
+            with patch.object(runner.time, "monotonic", return_value=12.01):
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    runner.wait_for_fixture(process, output, 300, {"reserve_seconds": 30}, launch, wall * 10**9,
+                                            stop_at_epoch_seconds=wall + 2)
+            process.wait.assert_not_called()
+
     def test_operator_suite_lists_executable_definitions_and_preserves_scope(self):
         cases = runner.select(self.cases, [], [], "operators")
         ids = {case["id"] for case in cases}
-        self.assertEqual(55, len(ids))
+        self.assertEqual(58, len(ids))
         self.assertTrue({f"aggregate.snapshot.basic.{profile}" for profile in ("small", "standard", "wide", "large")}
                         | {"aggregate.live.basic.standard", "aggregate.backlog.basic.standard"} <= ids)
         self.assertNotIn("join.live.hot-update.wide", ids)

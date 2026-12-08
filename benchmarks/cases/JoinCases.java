@@ -4,7 +4,7 @@ import io.tapstate.benchmarks.PerfCase;
 
 @PerfCase(
         id = "join.snapshot.basic.small",
-        version = 1,
+        version = 2,
         description = "Join facts to unique dimensions at a fixed match rate.",
         group = "join",
         operators = {"join"},
@@ -22,7 +22,7 @@ import io.tapstate.benchmarks.PerfCase;
 )
 @PerfCase(
         id = "join.snapshot.basic.standard",
-        version = 1,
+        version = 2,
         description = "Join facts to unique dimensions at a fixed match rate.",
         group = "join",
         operators = {"join"},
@@ -40,7 +40,7 @@ import io.tapstate.benchmarks.PerfCase;
 )
 @PerfCase(
         id = "join.snapshot.basic.wide",
-        version = 1,
+        version = 2,
         description = "Join facts to unique dimensions at a fixed match rate.",
         group = "join",
         operators = {"join"},
@@ -58,7 +58,7 @@ import io.tapstate.benchmarks.PerfCase;
 )
 @PerfCase(
         id = "join.snapshot.basic.large",
-        version = 1,
+        version = 2,
         description = "Join facts to unique dimensions at a fixed match rate.",
         group = "join",
         operators = {"join"},
@@ -76,7 +76,7 @@ import io.tapstate.benchmarks.PerfCase;
 )
 @PerfCase(
         id = "join.live.basic.standard",
-        version = 1,
+        version = 2,
         description = "Measure event-to-acknowledgement latency for join with live insert, update and delete.",
         group = "join",
         operators = {"join"},
@@ -94,7 +94,7 @@ import io.tapstate.benchmarks.PerfCase;
 )
 @PerfCase(
         id = "join.backlog.basic.standard",
-        version = 1,
+        version = 2,
         description = "Measure catch-up for join against a fixed insert, update and delete backlog.",
         group = "join",
         operators = {"join"},
@@ -112,7 +112,7 @@ import io.tapstate.benchmarks.PerfCase;
 )
 @PerfCase(
         id = "join.live.hot-update.standard",
-        version = 1,
+        version = 2,
         description = "Compare uniform and hot dimension changes at the same load.",
         group = "join",
         operators = {"join"},
@@ -131,7 +131,7 @@ import io.tapstate.benchmarks.PerfCase;
 )
 @PerfCase(
         id = "join.live.hot-update.wide",
-        version = 2,
+        version = 3,
         description = "Measure memory amplification from hot dimension updates with wide rows.",
         group = "join",
         operators = {"join"},
@@ -150,7 +150,7 @@ import io.tapstate.benchmarks.PerfCase;
 )
 @PerfCase(
         id = "join.live.steady-state.standard",
-        version = 2,
+        version = 3,
         description = "Measure resource growth under a fixed key set of active Join records.",
         group = "join",
         operators = {"join"},
@@ -169,7 +169,7 @@ import io.tapstate.benchmarks.PerfCase;
 )
 @PerfCase(
         id = "join.lifecycle.release.standard",
-        version = 2,
+        version = 3,
         description = "Measure release of Join resources over three start-stop cycles in one JVM.",
         group = "join",
         operators = {"join"},
@@ -186,6 +186,60 @@ import io.tapstate.benchmarks.PerfCase;
         tags = {"memory-regression", "repeated-lifecycle"},
         execution = "repeated-lifecycle",
         spec = "specs/join-lifecycle-release.json"
+)
+@PerfCase(
+        id = "join.backlog.rekey.standard",
+        version = 2,
+        description = "Measure fixed-backlog catch-up when fact join keys move between matched dimensions.",
+        group = "join",
+        operators = {"join"},
+        phase = "cdc",
+        mode = "backlog-throughput",
+        profile = "standard",
+        profileVersion = 1,
+        source = "mongodb",
+        target = "mongodb",
+        environments = {"single-node-op"},
+        purposes = {"throughput"},
+        workload = "finite-batch",
+        dataFeatures = {"multi-input", "stateful", "join-key-updates"},
+        spec = "specs/join-rekey.json"
+)
+@PerfCase(
+        id = "join.backlog.composite-key.standard",
+        version = 2,
+        description = "Measure insert backlog catch-up for a tenant-scoped two-column Join key.",
+        group = "join",
+        operators = {"join"},
+        phase = "cdc",
+        mode = "backlog-throughput",
+        profile = "standard",
+        profileVersion = 1,
+        source = "mongodb",
+        target = "mongodb",
+        environments = {"single-node-op"},
+        purposes = {"throughput"},
+        workload = "finite-batch",
+        dataFeatures = {"multi-input", "stateful", "composite-keys"},
+        spec = "specs/join-composite-key.json"
+)
+@PerfCase(
+        id = "join.live.late-dimension.standard",
+        version = 2,
+        description = "Measure completion of fact groups when their missing dimensions arrive.",
+        group = "join",
+        operators = {"join"},
+        phase = "cdc",
+        mode = "live-latency",
+        profile = "standard",
+        profileVersion = 1,
+        source = "mongodb",
+        target = "mongodb",
+        environments = {"single-node-op"},
+        purposes = {"latency"},
+        workload = "fixed-arrival-rate",
+        dataFeatures = {"multi-input", "stateful", "late-dimensions"},
+        spec = "specs/join-late-dimension.json"
 )
 final class JoinCases {
     private JoinCases() {

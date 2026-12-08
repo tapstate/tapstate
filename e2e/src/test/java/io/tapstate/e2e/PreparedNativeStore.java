@@ -7,6 +7,7 @@ import io.tapstate.adapters.mongostore.SystemCollections;
 import io.tapstate.core.model.SourceResource;
 import io.tapstate.spi.store.RequiredNoteOwner;
 import io.tapstate.spi.store.StorageBinding;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.util.List;
 import java.util.Optional;
@@ -24,9 +25,12 @@ final class PreparedNativeStore implements AutoCloseable {
     private final String password;
     private final SourceResource borrowedMaster;
     private final Function<String, String> uriForDatabase;
+    private final boolean separateConfiguration;
+    private boolean retainConnectors;
+    private Path connectorDirectory;
 
     private PreparedNativeStore(String cluster, String username, String password, SourceResource borrowedMaster,
-            Function<String, String> uriForDatabase) {
+            Function<String, String> uriForDatabase, boolean separateConfiguration) {
         String identity = "e2e_" + UUID.randomUUID().toString().replace("-", "");
         configurationDatabase = identity + "_config";
         cacheDatabase = identity + "_cache";
@@ -34,10 +38,36 @@ final class PreparedNativeStore implements AutoCloseable {
         this.cluster = cluster; this.username = username; this.password = password;
         this.borrowedMaster = borrowedMaster;
         this.uriForDatabase = uriForDatabase;
+        this.separateConfiguration = separateConfiguration;
+    }
+
+    PreparedNativeStore retainingConnectorDirectory() {
+        retainConnectors = true;
+        return this;
+    }
+
+    synchronized Path connectorDirectory() {
+        if (retainConnectors && connectorDirectory == null) connectorDirectory = ServerHandle.privateStagingDirectory();
+        return connectorDirectory;
+    }
+
+    private void discardConnectorDirectory() {
+        if (connectorDirectory != null) ServerHandle.discardStagingDirectory(connectorDirectory);
     }
 
     static PreparedNativeStore createCloud() {
-        var result = new PreparedNativeStore("e2e-" + UUID.randomUUID(), null, null, null, SharedMongo::replicaSetUrl);
+        return createCloud(SharedMongo::replicaSetUrl, false);
+    }
+
+    /** CONFIG faults can be isolated from the local CACHE and application data domains. */
+    static PreparedNativeStore createCloud(Function<String, String> configurationUris) {
+        return createCloud(configurationUris, true);
+    }
+
+    private static PreparedNativeStore createCloud(Function<String, String> configurationUris, boolean separateConfiguration) {
+        var result = new PreparedNativeStore("e2e-" + UUID.randomUUID(), null, null, null,
+                database -> database.endsWith("_config") ? configurationUris.apply(database) : SharedMongo.replicaSetUrl(database),
+                separateConfiguration);
         try {
             var cache = new StorageBinding.Connection(StorageBinding.Connection.Kind.MONGODB, result.cacheUri(), result.cacheDatabase, null);
             NativeMongoStorageFixture.prepareCloud(result.configurationUri(), cache, result.masterUri(), result.cluster);
@@ -80,7 +110,7 @@ final class PreparedNativeStore implements AutoCloseable {
 
     private static PreparedNativeStore install(String cluster, String username, String password, SourceResource target,
             Function<String, String> uriForDatabase) {
-        var result = new PreparedNativeStore(cluster, username, password, target, uriForDatabase);
+        var result = new PreparedNativeStore(cluster, username, password, target, uriForDatabase, false);
         try {
             var cache = new StorageBinding.Connection(StorageBinding.Connection.Kind.MONGODB, result.cacheUri(), result.cacheDatabase, null);
             if (target == null) NativeMongoStorageFixture.prepare(result.configurationUri(), cache, result.masterUri(), cluster, username, password);
@@ -144,23 +174,33 @@ final class PreparedNativeStore implements AutoCloseable {
 
     /** The surrounding try-with-resources must close every server before closing this owner. */
     @Override public void close() {
-        try (var client = MongoClients.create(configurationUri())) {
+        try (var config = MongoClients.create(configurationUri());
+             var local = separateConfiguration ? MongoClients.create(cacheUri()) : null) {
             var owned = borrowedMaster == null ? List.of(configurationDatabase, cacheDatabase, masterDatabase)
                     : List.of(configurationDatabase, cacheDatabase);
-            for (String database : owned) client.getDatabase(database).drop();
+            for (String database : owned) {
+                var client = separateConfiguration && !configurationDatabase.equals(database) ? local : config;
+                client.getDatabase(database).drop();
+            }
+        } finally {
+            discardConnectorDirectory();
         }
     }
 
     /** A disposal attempt shares its remaining allowance across the original databases. */
     void close(long deadline) {
-        try(var client=MongoClients.create(configurationUri())){
+        try (var config = MongoClients.create(configurationUri());
+             var local = separateConfiguration ? MongoClients.create(cacheUri()) : null) {
             var owned=borrowedMaster==null?List.of(configurationDatabase,cacheDatabase,masterDatabase)
                     :List.of(configurationDatabase,cacheDatabase);
             for(String database:owned){
                 long remaining=deadline-System.nanoTime();
                 if(remaining<=0)throw new AssertionError("the owned database disposal deadline expired");
+                var client = separateConfiguration && !configurationDatabase.equals(database) ? local : config;
                 client.getDatabase(database).withTimeout(remaining,java.util.concurrent.TimeUnit.NANOSECONDS).drop();
             }
+        } finally {
+            discardConnectorDirectory();
         }
     }
 }

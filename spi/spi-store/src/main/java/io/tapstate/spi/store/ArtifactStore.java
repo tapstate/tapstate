@@ -54,6 +54,11 @@ public interface ArtifactStore {
         return new ReadableInventory(listReadable(), Optional.empty());
     }
 
+    /** One background start's authored Pipeline, dependencies and managed binding in the same snapshot. */
+    default Optional<ReadableInventory> runtimeStartInventory(String pipelineId) {
+        return Optional.empty();
+    }
+
     /** A complete draft dependency slice, including the original target if it exists. */
     default Optional<ReadableInventory> draftPublicationInventory(io.tapstate.core.model.PipelineResource candidate) {
         return Optional.empty();
@@ -216,6 +221,13 @@ public interface ArtifactStore {
     /** Returns the stored resource for the id, or empty if none is stored. */
     Optional<Resource> get(String id);
 
+    /** Resolve only named dependencies. Keys are the requested lookup IDs, including supported aliases. */
+    default Map<String, Resource> getAll(Set<String> ids) {
+        var found = new java.util.LinkedHashMap<String, Resource>();
+        for (String id : ids) get(id).ifPresent(resource -> found.put(id, resource));
+        return Map.copyOf(found);
+    }
+
     /**
      * Captures the Source and its original lifetime/binding atomically. Empty means no Source exists;
      * missing identity capability must refuse rather than substitute a hash or a new random identity.
@@ -224,6 +236,11 @@ public interface ArtifactStore {
         Objects.requireNonNull(id, "id");
         throw new io.tapstate.core.common.TapstateException(IoError.SOURCE_IDENTITY_UNAVAILABLE,
                 Map.of("id", id), null);
+    }
+
+    /** Captures the current target Source for sink startup, retaining the ordinary read contract. */
+    default Optional<SourceBindingSnapshot> sourceBindingForSinkStartup(String id) {
+        return sourceBinding(id);
     }
 
     /** Verified deployment-owned target identity; absent only for a store without a storage binding. */

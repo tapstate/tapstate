@@ -56,6 +56,8 @@ public enum NestError implements TapstateErrorCode {
      */
     ROOT_KEY_REQUIRED(NestErrorDefinitions.ROOT_KEY_REQUIRED),
 
+    ROOT_HANDOVER_UNCONFIRMED(NestErrorDefinitions.ROOT_HANDOVER_UNCONFIRMED),
+
     /**
      * Checking the tree: a level declares no key and its stream offers neither a primary key nor a unique
      * index to take one from, leaving its rows with no identity — updates would pile up as duplicates.
@@ -242,7 +244,10 @@ public enum NestError implements TapstateErrorCode {
      * a row nothing points at any more kept for the life of the job, or an edit refused on a per-row
      * reference count that was never real.
      */
-    REFERENCE_TRACKING_REQUIRES_BEFORE_IMAGE(NestErrorDefinitions.REFERENCE_TRACKING_REQUIRES_BEFORE_IMAGE);
+    REFERENCE_TRACKING_REQUIRES_BEFORE_IMAGE(NestErrorDefinitions.REFERENCE_TRACKING_REQUIRES_BEFORE_IMAGE),
+
+    UNSUPPORTED_KEY_TYPE(NestErrorDefinitions.UNSUPPORTED_KEY_TYPE),
+    STATE_VALUE_NOT_SERIALIZABLE(NestErrorDefinitions.STATE_VALUE_NOT_SERIALIZABLE);
 
     private final ProductErrorDefinition definition;
 

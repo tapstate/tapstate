@@ -36,7 +36,7 @@ set -eu
 # prerelease that lookup finds nothing and a bare run would die on a clean machine. Pinning also makes
 # the promise reproducible -- the same script installs the same build. TAPSTATE_VERSION overrides for
 # a one-off; releases update this line, and the smoke fails the build if it drifts from pom.xml.
-PINNED_VERSION="0.8.0"
+PINNED_VERSION="0.9.0"
 
 # Kept in the installation directory, so removing that directory forgets the installation.
 ID_FILE=".installation-id"
@@ -548,11 +548,17 @@ main() {
     # authoring loop below is offline and complete as installed; running a real pipeline needs the
     # server, which is the quickstart's business, so the pointer goes there instead of overpromising.
     if [ "$on_path" = yes ]; then run_as=tapstate; else run_as="$install_dir/tapstate"; fi
+    # The add command was introduced in 0.5.0.
+    if is_dotted_number "$version" && ! version_ge "$version" 0.5.0; then
+        scaffold='new --kind source'
+    else
+        scaffold='add source'
+    fi
     printf '\nnext:\n'
     printf '  %s --version\n' "$run_as"
-    printf '  %s new --kind source --id my_db --connector mysql   # scaffold, then validate:\n' "$run_as"
+    printf '  %s %s --id my_db --connector mysql   # scaffold, then validate:\n' "$run_as" "$scaffold"
     printf '  %s validate\n' "$run_as"
-    printf 'to run a real pipeline (server + databases): see docs/quickstart-online.md in the repository\n'
+    printf 'to run a real pipeline (server + databases): https://github.com/tapstate/tapstate/blob/main/docs/quickstart-online.md\n'
     printf 'to uninstall: rm -rf ~/.tapstate  (and drop the PATH line if you added one)\n'
 
     # Last, and only here: the event means "an install completed", so it cannot be sent from anywhere

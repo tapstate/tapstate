@@ -20,6 +20,49 @@ class MongoValidationAiSchemaCompositionIT {
     private static final String OWNER=JsonWriter.write(List.of("cloud","organization","cluster"));
     private static final AiProviderSettingsStore.Settings SETTING=new AiProviderSettingsStore.Settings("openai-compatible","https://api.example/v1","model","private-fixture-key");
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void firstValidationPreparationPreservesTheActivatedVersionFence(boolean offline) {
+        try (var f = new MongoValidationSchemaIT.Fixture(offline ? 1 : 0, StorageBinding.Mode.CLOUD, true)) {
+            assertThat(f.configSchema().getInteger("installedVersion")).isEqualTo(2);
+            f.configuration.aiProviderSettings().put(OWNER, SETTING);
+            var aiRow = SystemCollections.CONFIG_AI_PROVIDER_SETTINGS.on(f.configDb).find().first();
+            assertThat(MongoConfigurationDomain.enableFirstClearingStop(f.settings, "cluster")).isTrue();
+            assertThat(MongoConfigurationDomain.enableFirstClearingStop(f.settings, "cluster")).isFalse();
+            var enablement = f.configSchema().get("firstClearingStop");
+            assertThat(enablement).isNotNull();
+            assertThat(f.configSchema()).containsEntry("installedVersion", 4).containsEntry("componentVersion", 2);
+
+            if (offline) {
+                var operation = UUID.randomUUID();
+                try (var preparing = f.prepare(operation)) {
+                    assertThat(f.configSchema()).containsEntry("installedVersion", 4)
+                            .containsEntry("firstClearingStop", enablement).containsEntry("componentVersion", 3);
+                    assertThat(preparing.advance(1).ready()).isFalse();
+                    preparing.prepareCache(f.cache);
+                }
+                try (var resumed = f.resume(operation)) {
+                    assertThat(resumed.advance(20).ready()).isTrue();
+                }
+            } else {
+                try (var reopened = MongoConfigurationDomain.open(f.settings, "cluster")) {
+                    var original = reopened.bindings().cachePreparation().orElseThrow();
+                    var result = reopened.prepareInitialValidationSchema(original, f.cache, () -> {});
+                    assertThat(result.ready()).isTrue();
+                    assertThat(reopened.prepareInitialValidationSchema(original, f.cache, () -> {})).isEqualTo(result);
+                }
+            }
+            assertThat(f.configSchema()).containsEntry("installedVersion", 4)
+                    .containsEntry("firstClearingStop", enablement).containsEntry("componentVersion", 3);
+            assertThat(SystemCollections.CONFIG_AI_PROVIDER_SETTINGS.on(f.configDb).find().first()).isEqualTo(aiRow);
+            try (var reopened = MongoConfigurationDomain.open(f.settings, "cluster")) {
+                assertThat(reopened.schemaVersion()).isEqualTo(4);
+                assertThat(reopened.aiProviderSettings().get(OWNER)).contains(SETTING);
+                assertThat(reopened.validationPreparations()).isNotNull();
+            }
+        }
+    }
+
     @Test void originalAiInstallationAndControlledValidationPreparationComposeWithoutChangingTheEncryptedRow(){
         try(var f=new MongoValidationSchemaIT.Fixture(0,StorageBinding.Mode.CLOUD,true)){
             assertThat(f.configSchema().getInteger("installedVersion")).isEqualTo(2);
@@ -28,6 +71,7 @@ class MongoValidationAiSchemaCompositionIT {
             f.configuration.aiProviderSettings().put(OWNER,SETTING);var row=SystemCollections.CONFIG_AI_PROVIDER_SETTINGS.on(f.configDb).find().first();
             var original=f.configuration.bindings().cachePreparation().orElseThrow();
             var receipt=f.configuration.prepareInitialValidationSchema(original,f.cache,()->{});assertThat(receipt.ready()).isTrue();
+            assertThat(f.configSchema()).doesNotContainKey("aiOnly");
             assertThat(f.configuration.pollingValidationTasks(() -> {})).isNotNull();
             assertThat(f.configSchema().getInteger("installedVersion")).isEqualTo(3);assertThat(f.cacheSchema().getInteger("installedVersion")).isEqualTo(2);
             assertThat(SystemCollections.CONFIG_AI_PROVIDER_SETTINGS.on(f.configDb).find().first()).isEqualTo(row);
@@ -37,8 +81,10 @@ class MongoValidationAiSchemaCompositionIT {
                 assertThat(reopened.prepareInitialValidationSchema(original,f.cache,()->{})).isEqualTo(receipt);
             }
             var before=f.configSchema();SystemCollections.CONFIG_AI_PROVIDER_SETTINGS.on(f.configDb).drop();
-            assertThatThrownBy(()->MongoConfigurationDomain.open(f.settings,"cluster")).isInstanceOf(TapstateException.class);
-            assertThatThrownBy(()->f.configuration.aiProviderSettings().get(OWNER)).isInstanceOf(TapstateException.class);
+            try (var reopened = MongoConfigurationDomain.open(f.settings, "cluster")) {
+                assertThat(reopened.aiProviderSettings().get(OWNER)).isEmpty();
+            }
+            assertThat(f.configuration.aiProviderSettings().get(OWNER)).isEmpty();
             assertThat(f.configSchema()).isEqualTo(before);assertThat(f.configDb.listCollectionNames()).doesNotContain("ai_provider_settings");
         }
     }
@@ -47,7 +93,13 @@ class MongoValidationAiSchemaCompositionIT {
         try(var f=new MongoValidationSchemaIT.Fixture(1)){
             f.upgrade();assertThat(f.configSchema().getInteger("installedVersion")).isEqualTo(2);
             assertThatThrownBy(()->f.configuration.aiProviderSettings().get(OWNER)).isInstanceOfSatisfying(TapstateException.class,error->assertThat(error.code()).isEqualTo(StoreError.AI_PROVIDER_SCHEMA_UNSUPPORTED));
-            SystemCollections.SCHEMA_MIGRATIONS.on(f.configDb).updateOne(new Document("_id","config"),new Document("$unset",new Document("validation","")));
+            try (var active = MongoConfigurationDomain.open(f.settings, "cluster")) {
+                SystemCollections.SCHEMA_MIGRATIONS.on(f.configDb).updateOne(new Document("_id", "config"),
+                        new Document("$unset", new Document("validation", "")));
+                assertThatThrownBy(() -> active.aiProviderSettings().put(OWNER, SETTING))
+                        .isInstanceOfSatisfying(TapstateException.class, error ->
+                                assertThat(error.code()).isEqualTo(StoreError.AI_PROVIDER_SCHEMA_UNSUPPORTED));
+            }
             var version=SystemCollections.CONFIGURATION_VERSION.on(f.configDb).find().first();
             assertThatThrownBy(()->MongoConfigurationDomain.open(f.settings,"cluster")).isInstanceOf(TapstateException.class);
             assertThat(SystemCollections.CONFIGURATION_VERSION.on(f.configDb).find().first()).isEqualTo(version);
@@ -58,19 +110,30 @@ class MongoValidationAiSchemaCompositionIT {
     @Test void residualValidationStructuresInAiVersionTwoPreventOpeningAndPreparation(){
         try(var f=new MongoValidationSchemaIT.Fixture(0,StorageBinding.Mode.CLOUD,true)){
             var before=f.configSchema();var version=SystemCollections.CONFIGURATION_VERSION.on(f.configDb).find().first();
+            SystemCollections.SCHEMA_MIGRATIONS.on(f.configDb).updateOne(new Document("_id", "config"),
+                    new Document("$unset", new Document("aiOnly", "")));
+            before = f.configSchema();
             f.configDb.createCollection("validation_tasks");
             assertThatThrownBy(()->MongoConfigurationDomain.open(f.settings,"cluster")).isInstanceOf(TapstateException.class);
+            assertThatThrownBy(() -> MongoConfigurationDomain.prepareConfigComponentIdentity(f.settings, "cluster"))
+                    .isInstanceOfSatisfying(TapstateException.class, error ->
+                        assertThat(error.code()).isEqualTo(StoreError.CONFIG_COMPONENT_IDENTITY_UNVERIFIED));
             assertThatThrownBy(()->f.configuration.prepareInitialValidationSchema(f.configuration.bindings().cachePreparation().orElseThrow(),f.cache,()->{})).isInstanceOf(TapstateException.class);
             assertThat(f.configSchema()).isEqualTo(before);assertThat(SystemCollections.CONFIGURATION_VERSION.on(f.configDb).find().first()).isEqualTo(version);
             assertThat(f.configDb.listCollectionNames()).doesNotContain("validation_reports","validation_differences");
         }
     }
 
-    @Test void historicalValidationTwoRefusesReopeningAfterStructureLoss(){
+    @Test void historicalValidationMarkerStillDeterminesFeatureIdentityAfterStructureLoss(){
         try(var f=new MongoValidationSchemaIT.Fixture(1)){
             f.upgrade();assertThat(f.configuration.artifacts().create(new SourceResource("healthy",null,"mongodb",Map.of("uri","mongodb://business.invalid/healthy"),null,null,null,null))).isEqualTo(ArtifactMutation.CREATED);
             SystemCollections.VALIDATION_REPORTS.on(f.configDb).drop();var before=SystemCollections.CONFIGURATION_VERSION.on(f.configDb).find().first();
-            assertThatThrownBy(()->MongoConfigurationDomain.open(f.settings,"cluster")).isInstanceOf(TapstateException.class);
+            try (var reopened = MongoConfigurationDomain.open(f.settings, "cluster")) {
+                assertThat(reopened.artifacts().get("healthy")).isPresent();
+                assertThatThrownBy(() -> reopened.aiProviderSettings().put(OWNER, SETTING))
+                        .isInstanceOfSatisfying(TapstateException.class, error ->
+                                assertThat(error.code()).isEqualTo(StoreError.AI_PROVIDER_SCHEMA_UNSUPPORTED));
+            }
             assertThat(SystemCollections.CONFIGURATION_VERSION.on(f.configDb).find().first()).isEqualTo(before);
             assertThat(f.configDb.listCollectionNames()).doesNotContain("validation_reports");
         }
@@ -92,8 +155,10 @@ class MongoValidationAiSchemaCompositionIT {
             try(var reopened=MongoConfigurationDomain.open(f.settings,"cluster")){assertThat(reopened.aiProviderSettings().get(OWNER)).contains(SETTING);}
             assertThat(SystemCollections.CONFIG_AI_PROVIDER_SETTINGS.on(f.configDb).find().first()).isEqualTo(row);
             SystemCollections.VALIDATION_REPORTS.on(f.configDb).drop();var version=SystemCollections.CONFIGURATION_VERSION.on(f.configDb).find().first();
-            assertThatThrownBy(()->MongoConfigurationDomain.open(f.settings,"cluster")).isInstanceOf(TapstateException.class);
-            assertThatThrownBy(()->f.configuration.aiProviderSettings().get(OWNER)).isInstanceOf(TapstateException.class);
+            try (var reopened = MongoConfigurationDomain.open(f.settings, "cluster")) {
+                assertThat(reopened.aiProviderSettings().get(OWNER)).contains(SETTING);
+            }
+            assertThat(f.configuration.aiProviderSettings().get(OWNER)).contains(SETTING);
             assertThat(SystemCollections.CONFIGURATION_VERSION.on(f.configDb).find().first()).isEqualTo(version);
             assertThat(f.configDb.listCollectionNames()).doesNotContain("validation_reports");
         }

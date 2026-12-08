@@ -2,12 +2,16 @@ package io.tapstate.app;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.tuple;
 
 import com.hazelcast.function.SupplierEx;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.common.TapstateType;
 import io.tapstate.core.dsl.DslParser;
 import io.tapstate.core.dsl.Workspace;
+import io.tapstate.control.core.PipelineDraftCompiler.ModelBranch;
+import io.tapstate.core.model.FromRef;
+import io.tapstate.core.model.PipelineResource;
 import io.tapstate.core.model.PipelineNode;
 import io.tapstate.core.model.Resource;
 import io.tapstate.spi.sink.DdlPolicy;
@@ -25,6 +29,9 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
+import org.mockito.Mockito;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 /**
  * What key a join's output is written under.
@@ -43,6 +50,49 @@ import org.junit.jupiter.api.Test;
 class JoinOutputTargetTest {
 
     @Test
+    void temporaryDiscoveryReadFailuresReachTheWorkerRetryLoop() {
+        var store = new InMemoryStorePort();
+        var parser = new DslParser();
+        store.artifacts().save(parser.parse(ORDERS_SRC));
+        var definition = (PipelineResource) parser.parse(JOIN_PIPELINE);
+        var schemas = Mockito.mock(io.tapstate.spi.store.SchemaStore.class);
+        var unavailable = new TapstateException(io.tapstate.spi.store.IoError.STORE_UNAVAILABLE,
+                Map.of("detail", "transient read"), null);
+        Mockito.when(schemas.get("orders_src")).thenThrow(unavailable);
+        var inputs = new DraftModelInputs(store.artifacts(), schemas);
+        var draft = new StoreBackedDagSource(store, capturing(new LinkedHashMap<>())).forDraftModels(inputs);
+        var branch = new ModelBranch(definition, List.of(FromRef.literal("widen")), null);
+        assertThatThrownBy(() -> draft.draftModelOutputs("target", branch, inputs, null)).isSameAs(unavailable);
+    }
+
+    @Test
+    void editingAJoinIndexesTheDiscoveredCatalogOnceForBothAliases() {
+        var pipeline = JOIN_PIPELINE.replace("[ orders_src, customers_src ]", "orders_src");
+        var store = new InMemoryStorePort();
+        var parser = new DslParser();
+        var definition = (PipelineResource) parser.parse(pipeline);
+        store.artifacts().save(parser.parse(ORDERS_SRC.replace("[ orders ]", "[ orders, customers ]")));
+        var tables = new ArrayList<SourceTable>();
+        for (int i = 0; i < 100; i++) {
+            tables.add(new SourceTable("unrelated_" + i, List.of(field("id", "bigint")), List.of("id"), List.of()));
+        }
+        tables.add(new SourceTable("orders", List.of(field("id", "bigint"), field("customer_ref", "bigint")),
+                List.of("id"), List.of()));
+        tables.add(new SourceTable("customers", List.of(field("id", "bigint"), field("cust_ref", "bigint"),
+                field("name", "varchar")), List.of("id"), List.of()));
+        var discovery = Mockito.spy(new SourceModel(tables));
+        store.schemas().save(new DiscoveredSourceModel("orders_src", "mysql", 1L, discovery));
+        var inputs = new DraftModelInputs(store.artifacts(), store.schemas());
+        var draft = new StoreBackedDagSource(store, capturing(new LinkedHashMap<>())).forDraftModels(inputs);
+        var branch = new ModelBranch(definition, List.of(FromRef.literal("widen")), null);
+
+        var model = draft.draftModelOutputs("target", branch, inputs, null).getFirst();
+        assertThat(model.diagnostic()).isNull();
+        assertThat(model.deriveJson().get()).contains("order_id", "customer_name");
+        Mockito.verify(discovery).tables();
+    }
+
+    @Test
     void theJoinsOutputReachesTheSinkKeyedOnTheFactTablesPublishedKey() {
         Map<String, TargetTable> targets = bind(JOIN_PIPELINE);
 
@@ -51,6 +101,121 @@ class JoinOutputTargetTest {
         assertThat(targets).containsOnlyKeys("widen");
         assertThat(keyOf(targets.get("widen"))).containsExactly("order_id");
         assertThat(namesOf(targets.get("widen"))).containsExactly("order_id", "customer_name");
+    }
+
+    @Test
+    void aMapAfterJoinPublishesItsProjectedFieldsAndKeyToTheSyncTarget() {
+        String pipeline = JOIN_PIPELINE.replace("serve:\n  from: widen\n", """
+                  - id: project
+                    type: map
+                    from: widen
+                    fields: { order_key: $order_id, customer_name: false, tag: x }
+                serve:
+                  from: project
+                """);
+
+        Map<String, TargetTable> targets = bind(pipeline);
+
+        assertThat(targets).containsOnlyKeys("widen");
+        assertThat(targets.get("widen").fields()).extracting(TargetField::name, TargetField::primaryKey)
+                .containsExactlyInAnyOrder(tuple("order_key", true), tuple("tag", false));
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+            "amount, =after.amount",
+            "total, =after.amount",
+            "total, =before.amount",
+            "total, $amount"
+    })
+    void aMapCopyOfAJoinedDecimalKeepsItsLegacyDeclaration(String output, String rule) {
+        String join = pipeline("SELECT o.id AS order_id, o.price AS amount, c.name AS customer_name");
+        String projected = join.replace("serve:\n  from: widen\n", """
+                  - id: project
+                    type: map
+                    from: widen
+                    fields: { %s: '%s' }
+                serve:
+                  from: project
+                """.formatted(output, rule));
+        for (String pipeline : List.of(join, projected)) {
+            String column = pipeline.equals(join) ? "amount" : output;
+            assertThat(bindJoinedDecimal(pipeline).fields())
+                    .contains(new TargetField(column, "decimal(10,2)", false, TapstateType.DECIMAL));
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {
+            "[widen, project] | false | decimal(10,2)",
+            "[project, widen] | false | decimal(10,2)",
+            "[widen, project] | $amount | decimal(10,2)",
+            "[widen, project] | $other_amount |",
+            "[widen, project] | $undeclared_amount |"
+    })
+    void aServedJoinedDecimalKeepsItsDeclarationWhenAllCarryingBranchesAgree(
+            String branches, String rule, String declaration) {
+        String pipeline = pipeline("SELECT o.id AS order_id, o.price AS amount, "
+                + "o.other_price AS other_amount, o.undeclared_price AS undeclared_amount")
+                .replace("serve:\n  from: widen\n", """
+                          - id: project
+                            type: map
+                            from: widen
+                            fields: { amount: %s }
+                        serve:
+                          from: %s
+                        """.formatted(rule, branches));
+
+        assertThat(bindJoinedDecimal(pipeline).fields())
+                .contains(new TargetField("amount", declaration, false, TapstateType.DECIMAL));
+    }
+
+    @Test
+    void aComputedFieldAfterJoinReplacesTheJoinedColumnsType() {
+        String pipeline = JOIN_PIPELINE.replace("serve:\n  from: widen\n", """
+                  - id: project
+                    type: map
+                    from: widen
+                    fields: { customer_name: "=size(after.customer_name)" }
+                serve:
+                  from: project
+                """);
+        InMemoryStorePort store = validated(ORDERS_SRC, CUSTOMERS_SRC, TARGET, pipeline);
+        discovered(store, "orders_src", "orders", List.of("id"),
+                new SourceField("id", "bigint", TapstateType.INT64), field("customer_ref", "bigint"));
+        discovered(store, "customers_src", "customers", List.of("id"),
+                field("id", "bigint"), field("cust_ref", "bigint"),
+                new SourceField("name", "varchar", TapstateType.STRING));
+        Map<String, Map<String, TargetTable>> captured = new LinkedHashMap<>();
+
+        new StoreBackedDagSource(store, capturing(captured)).dagFor("wide");
+
+        assertThat(captured.get("mongodb").get("widen").fields()).containsExactly(
+                new TargetField("order_id", "bigint", true, TapstateType.INT64),
+                new TargetField("customer_name", null, false, TapstateType.INT64));
+    }
+
+    @Test
+    void aMapAfterJoinCannotPublishAnIncompleteOrReplacedFactKey() {
+        for (String rule : List.of("false", "'=after.region + \"-copy\"'")) {
+            String pipeline = COMPOSITE_KEY_PIPELINE.replace("serve:\n  from: widen\n", """
+                      - id: project
+                        type: map
+                        from: widen
+                        fields: { order_key: $order_id, region: %s }
+                    serve:
+                      from: project
+                    """.formatted(rule));
+            assertThatThrownBy(() -> bind(pipeline, List.of("id", "region")))
+                    .isInstanceOfSatisfying(TapstateException.class, failure ->
+                            assertThat(failure.code()).isEqualTo(ActuationError.SYNC_OUTPUT_IDENTITY_UNRESOLVED));
+
+            TargetTable appended = bind(pipeline.replace("source: orders_dest }", "source: orders_dest, write_mode: append }"),
+                    List.of("id", "region")).get("widen");
+            assertThat(namesOf(appended)).contains("order_key");
+            assertThat(appended.fields()).noneMatch(TargetField::primaryKey);
+            assertThat(appended.indexes()).noneMatch(TargetIndex::unique);
+        }
     }
 
     @Test
@@ -333,6 +498,22 @@ class JoinOutputTargetTest {
         Map<String, Map<String, TargetTable>> captured = new LinkedHashMap<>();
         new StoreBackedDagSource(store, capturing(captured)).dagFor("wide");
         return captured.getOrDefault("mongodb", Map.of());
+    }
+
+    private static TargetTable bindJoinedDecimal(String pipeline) {
+        InMemoryStorePort store = validated(ORDERS_SRC, CUSTOMERS_SRC, TARGET, pipeline);
+        discovered(store, "orders_src", "orders", List.of("id"),
+                new SourceField("id", "bigint", TapstateType.INT64), field("customer_ref", "bigint"),
+                new SourceField("price", "decimal(10,2)", TapstateType.DECIMAL),
+                new SourceField("other_price", "decimal(12,3)", TapstateType.DECIMAL),
+                new SourceField("undeclared_price", null, TapstateType.DECIMAL));
+        discovered(store, "customers_src", "customers", List.of("id"),
+                field("id", "bigint"), field("cust_ref", "bigint"), field("name", "varchar"));
+        Map<String, Map<String, TargetTable>> captured = new LinkedHashMap<>();
+
+        new StoreBackedDagSource(store, capturing(captured)).dagFor("wide");
+
+        return captured.get("mongodb").get("widen");
     }
 
     private static StoreBackedDagSource.SinkWriterBinder capturing(

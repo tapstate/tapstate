@@ -7,6 +7,7 @@ import io.tapstate.adapters.pdk.ConnectorArtifactRegistrar;
 import io.tapstate.adapters.pdk.ConnectorError;
 import io.tapstate.adapters.pdk.ConnectorIntrospector;
 import io.tapstate.adapters.pdk.ConnectorProvisioner;
+import io.tapstate.adapters.pdk.LocalConnectorArtifacts;
 import io.tapstate.adapters.pdk.PdkCapabilityDeriver;
 import io.tapstate.adapters.pdk.PdkConnectionTester;
 import io.tapstate.adapters.pdk.PdkDataBrowser;
@@ -174,6 +175,9 @@ import java.util.function.Supplier;
 // still be able to stand up; the gate and the properties come from one place for everybody.
 @Import({ClusterMembershipConfiguration.class, ControlHttpFace.class})
 class ControlPlaneConfiguration {
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private CloudProductOutcomes cloudProductOutcomes;
+
 
     private static final Logger LOG = LoggerFactory.getLogger(ControlPlaneConfiguration.class);
 
@@ -403,7 +407,8 @@ class ControlPlaneConfiguration {
             ArtifactStore artifactStore, ConnectorCatalogView connectorCatalogView, AuditGate auditGate,
             SchemaStore schemaStore, @Nullable NestSettings nestSettings,
             SchemaDerivation derivation, LivePipelines livePipelines,
-            ResourceAttributionPolicy attribution, StateDatabasePolicy stateDatabasePolicy) {
+            ResourceAttributionPolicy attribution, StateDatabasePolicy stateDatabasePolicy,
+            @Nullable ConnectionProbe connectionProbe) {
         // The online apply validates against the live catalog view (the bundled snapshot union the
         // connectors registered so far), so a connector registered at runtime is honoured without a restart.
         // It also reads the schema store, which is what lets it judge a row expression against the columns
@@ -426,7 +431,7 @@ class ControlPlaneConfiguration {
         // and the discovered model already holds the name, so this is the one moment it can be said.
         // Last, how the batch asks its nodes to run where that will not happen as written: a
         // pipeline-level parallelism or batch size nothing reads, and a source asking for parallel reads.
-        return new ApplyService(connectorCatalogView::merged, artifactStore, auditGate, schemaStore,
+        var service = new ApplyService(connectorCatalogView::merged, artifactStore, auditGate, schemaStore,
                 PlanAdvisories.all(
                         new NestSizingAdvisories(settings.entriesHeldInMemory()),
                         new DocumentKeyAdvisories(),
@@ -437,7 +442,9 @@ class ControlPlaneConfiguration {
                         new AggregateSizingAdvisories()),
                 derivation, livePipelines, attribution, stateDatabasePolicy,
                 stateDatabasePolicy == StateDatabasePolicy.CLOUD ? DeploymentProfile.CLOUD : DeploymentProfile.ON_PREM,
-                connectorCatalogView::detail);
+                connectorCatalogView::detail, connectionProbe);
+        return cloudProductOutcomes == null ? service : service.onPipelineCreatedWithDefinition(cloudProductOutcomes::created)
+                .onPipelineCreationAttempt(cloudProductOutcomes::beginPipelineCreation);
     }
 
     /** Preserves the direct assembly seam used by focused on-prem wiring tests. */
@@ -446,7 +453,7 @@ class ControlPlaneConfiguration {
             SchemaStore schemaStore, @Nullable NestSettings nestSettings,
             SchemaDerivation derivation, LivePipelines livePipelines) {
         return applyService(artifactStore, connectorCatalogView, auditGate, schemaStore, nestSettings,
-                derivation, livePipelines, ResourceAttributionPolicy.onPrem(), StateDatabasePolicy.ON_PREM);
+                derivation, livePipelines, ResourceAttributionPolicy.onPrem(), StateDatabasePolicy.ON_PREM, null);
     }
 
     @Bean
@@ -523,9 +530,30 @@ class ControlPlaneConfiguration {
     // control-core service -> runtime probe -> adapter-pdk tester -> provisioner -> connector registry.
     // The PDK types stay inside the adapter-pdk beans; the runtime and control rings see only ports.
 
+    @Bean(destroyMethod = "close")
+    LocalConnectorRuntime localConnectorRuntime(StorePort storePort, ConnectorIntrospector introspector,
+            ConnectorPluginProperties properties, ClusterProperties cluster, ConnectorCatalogStore catalog,
+            ConnectorSpecStore specs, ConnectorCatalogBackground support, CloudRuntimeSettings cloud) throws java.io.IOException {
+        if (!(storePort instanceof ThreeLayerStorePort backed) || cluster.getProfile() != ClusterProperties.Profile.SINGLE)
+            return null;
+        if (cloud.cloud() && !java.nio.file.Files.isRegularFile(
+                properties.getSeedDir().toAbsolutePath().normalize().resolveSibling("release").resolve("connectors.lock.json")))
+            return null;
+        var local = new LocalConnectorArtifacts(properties.getPluginsDir(), introspector, catalog, specs,
+                backed.connectorHoldings(), cluster.getNodeId() == null ? "single-member" : cluster.getNodeId().trim(),
+                backed::copyLegacyConnectorArtifact, () -> java.util.stream.Stream.concat(
+                        support.admittedIds().stream(), properties.getAlsoAcceptIds().stream()).distinct().toList(),
+                ConnectorCatalogBackground.hostApiVersion());
+        return new LocalConnectorRuntime(local, properties.getSeedDir(), cloud.cloud() ? null : properties.getDropDir(),
+                () -> local.reclaim(support.loaderRetirementEligibleIds(), backed::retainedConnectorArtifacts));
+    }
+
     @Bean
     ConnectorRegistry connectorRegistry(StorePort storePort, ConnectorCatalogStore catalog,
-                                        ConnectorPluginProperties properties, CloudRuntimeSettings cloud) {
+                                        ConnectorPluginProperties properties, CloudRuntimeSettings cloud,
+                                        org.springframework.beans.factory.ObjectProvider<LocalConnectorRuntime> local) {
+        var runtime = local.getIfAvailable();
+        if (runtime != null) return runtime.artifacts().registryView();
         return cloud.cloud() ? new BundledConnectorRegistry(catalog, properties.getSeedDir()) : storePort.connectors();
     }
 
@@ -547,11 +575,14 @@ class ControlPlaneConfiguration {
     @Bean
     ConnectorCatalogView connectorCatalogView(
             ConnectorCatalogStore connectorCatalogStore, ConnectorSpecStore connectorSpecStore,
-            ConnectorRegistry connectorRegistry, CloudRuntimeSettings cloud) {
+            ConnectorRegistry connectorRegistry, CloudRuntimeSettings cloud, ConnectorCatalogBackground support,
+            org.springframework.beans.factory.ObjectProvider<LocalConnectorRuntime> local) {
         // The online catalog view = the bundled snapshot overlaid with the rows derived for registered
         // connectors, read live; the offline native CLI keeps reading only the bundled snapshot.
-        return new ConnectorCatalogView(
-                TapstateCatalog.load(), connectorCatalogStore, connectorSpecStore, connectorRegistry, cloud.cloud());
+        var runtime = local.getIfAvailable();
+        return new ConnectorCatalogView(TapstateCatalog.load(),
+                runtime == null ? connectorCatalogStore : runtime.view(connectorCatalogStore, support),
+                connectorSpecStore, connectorRegistry, cloud.cloud() || runtime != null);
     }
 
     @Bean
@@ -567,7 +598,9 @@ class ControlPlaneConfiguration {
     @Bean
     ConnectorProvisioner connectorProvisioner(
             ConnectorRegistry registry, ConnectorIntrospector introspector, ConnectorPluginProperties properties,
-            CloudRuntimeSettings cloud) {
+            CloudRuntimeSettings cloud, org.springframework.beans.factory.ObjectProvider<LocalConnectorRuntime> local) {
+        var runtime = local.getIfAvailable();
+        if (runtime != null) return runtime.artifacts();
         return new RegistryConnectorProvisioner(registry, introspector, properties.getPluginsDir(),
                 properties.getSeedDir(), cloud.cloud());
     }
@@ -575,14 +608,33 @@ class ControlPlaneConfiguration {
     // The startup seed sweep: the release's connectors/ directory goes through the same
     // register-if-absent path an explicit register uses, so restarts and concurrent nodes are harmless.
 
+    @Bean(initMethod = "start", destroyMethod = "close")
+    ConnectorCatalogBackground connectorCatalogBackground(ConnectorPluginProperties properties, Clock clock) {
+        return new ConnectorCatalogBackground(properties.getPluginsDir().toAbsolutePath().normalize().getParent(), clock);
+    }
+
+    @Bean(destroyMethod = "close")
+    ConnectorCenterRuntime connectorCenterRuntime(ConnectorCatalogBackground remote, CloudRuntimeSettings cloud,
+            org.springframework.beans.factory.ObjectProvider<LocalConnectorRuntime> local) {
+        var runtime = local.getIfAvailable();
+        return runtime == null ? null : new ConnectorCenterRuntime(remote, runtime.artifacts(), cloud.cloud());
+    }
+
+    @Bean
+    io.tapstate.control.core.ConnectorCenterService connectorCenterService(AuditGate audit,
+            org.springframework.beans.factory.ObjectProvider<ConnectorCenterRuntime> center) {
+        var runtime = center.getIfAvailable();
+        return runtime == null ? null : new io.tapstate.control.core.ConnectorCenterService(runtime, audit);
+    }
+
     @Bean
     ConnectorArtifactRegistrar connectorArtifactRegistrar(
             ConnectorRegistry registry, ConnectorIntrospector introspector,
             CapabilityDeriver capabilityDeriver, ConnectorCatalogStore connectorCatalogStore,
-            ConnectorSpecStore connectorSpecStore, ConnectorPluginProperties properties) {
+            ConnectorSpecStore connectorSpecStore, ConnectorPluginProperties properties, ConnectorCatalogBackground catalog) {
         return new ConnectorArtifactRegistrar(
                 registry, introspector, capabilityDeriver, connectorCatalogStore, connectorSpecStore,
-                properties.getAlsoAcceptIds());
+                catalog::admittedIds, properties.getAlsoAcceptIds());
     }
 
     @Bean
@@ -597,13 +649,15 @@ class ControlPlaneConfiguration {
     SeedSweepRunner seedSweepRunner(
             SeedConnectorSweep sweep, ConnectorPluginProperties properties, CloudRuntimeSettings cloud,
             ConnectorRegistry registry, ConnectorCatalogStore catalog, ConnectorSpecStore specs, CapabilityDeriver deriver,
-            org.springframework.core.env.Environment environment) {
+            ConnectorCatalogBackground support, org.springframework.core.env.Environment environment,
+            org.springframework.beans.factory.ObjectProvider<LocalConnectorRuntime> local) {
+        var runtime = local.getIfAvailable();
         var readiness = cloud.cloud()
                 ? CloudConnectorSeedReadiness.checkedRelease(
-                        properties.getSeedDir(), registry, catalog, specs, deriver,
+                        properties.getSeedDir(), registry, runtime == null ? catalog : runtime.view(catalog, support), specs, deriver,
                         "true".equals(environment.getProperty(WebDistribution.DEVELOPMENT_CONFIRMATION_PROPERTY)))
                 : null;
-        return new SeedSweepRunner(sweep, properties.getSeedDir(), readiness);
+        return new SeedSweepRunner(sweep, properties.getSeedDir(), readiness, runtime);
     }
 
     @Bean
@@ -622,10 +676,12 @@ class ControlPlaneConfiguration {
 
     @Bean
     ConnectorRegisterService connectorRegisterService(ConnectorArtifactRegistrar registrar, AuditGate auditGate,
-                                                       CloudRuntimeSettings cloud) {
+                                                       CloudRuntimeSettings cloud,
+                                                       org.springframework.beans.factory.ObjectProvider<LocalConnectorRuntime> local) {
+        var runtime = local.getIfAvailable();
         return new ConnectorRegisterService(cloud.cloud() ? (artifact, source) -> {
             throw new io.tapstate.core.common.TapstateException(ConnectorError.CLOUD_UPLOAD_DISABLED, java.util.Map.of(), null);
-        } : registrar, auditGate);
+        } : runtime == null ? registrar : runtime.artifacts(), auditGate);
     }
 
     @Bean
@@ -675,10 +731,12 @@ class ControlPlaneConfiguration {
         java.util.function.UnaryOperator<String> testText = candidate
                 ? text -> catalog.renderConnectorTestText(text, org.springframework.context.i18n.LocaleContextHolder.getLocale())
                 : catalog::renderConnectorTestText;
-        return new ConnectionTestService(probe, resultStore, auditGate, configValidator, sourceConnections,
+        var service = new ConnectionTestService(probe, resultStore, auditGate, configValidator, sourceConnections,
                 guarded, testText, !candidate ? ignored -> java.util.Map.of()
                         : failure -> ConnectionDiagnosticCatalog.bundled().snapshot(failure,
                                 org.springframework.context.i18n.LocaleContextHolder.getLocale()));
+        return cloudProductOutcomes == null ? service : service.onPublishedResult(cloudProductOutcomes::connection)
+                .onRequestedTest(cloudProductOutcomes::beginConnectionTest);
     }
 
     @Bean
@@ -781,9 +839,26 @@ class ControlPlaneConfiguration {
     }
 
     @Bean
+    DraftModelPlanner draftModelPlanner(StorePort store) {
+        return new DraftModelPlanner(store);
+    }
+
+    @Bean
+    io.tapstate.control.core.DraftNodeModels draftNodeModels(StorePort store, DraftModelPlanner planner) {
+        return new io.tapstate.control.core.DraftNodeModels(store::draftModels, planner::plan);
+    }
+
+    @Bean(initMethod = "start", destroyMethod = "close")
+    DraftModelWorker draftModelWorker(StorePort store, DraftModelPlanner planner, Clock clock) {
+        return new DraftModelWorker(store, draft -> planner.plan(draft, null), clock);
+    }
+
+    @Bean
     PipelineDraftService pipelineDraftService(
             StorePort storePort, ArtifactQueryService artifacts, AuditGate auditGate, ApplyService applyService) {
-        return new PipelineDraftService(storePort.drafts(), artifacts, auditGate, applyService);
+        var service = new PipelineDraftService(storePort.drafts(), artifacts, auditGate, applyService);
+        return cloudProductOutcomes == null ? service
+                : service.onFirstPublicationAttempt(cloudProductOutcomes::beginPipelineCreation);
     }
 
     @Bean

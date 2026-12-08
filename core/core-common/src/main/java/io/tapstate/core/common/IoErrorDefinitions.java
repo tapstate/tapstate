@@ -6,6 +6,8 @@ import java.util.Set;
 /** Shared diagnostic identities retain their owners' existing behavioral contracts. */
 public final class IoErrorDefinitions {
     private static final ProductErrorDefinitionSet DEFINITIONS = new ProductErrorDefinitionSet(ProductErrorModule.IO);
+    private static final String PIPELINE = "pipeline";
+    private static final String BYTES = "bytes";
 
     public static final ProductErrorDefinition STORE_UNAVAILABLE =
             DEFINITIONS.define(1, Severity.ERROR, Set.of("detail"));
@@ -26,7 +28,7 @@ public final class IoErrorDefinitions {
     public static final ProductErrorDefinition WORKLOAD_CLAIM_FENCED =
             DEFINITIONS.define(9, Severity.ERROR, Set.of());
     public static final ProductErrorDefinition SINK_WRITER_PROGRESS_AMBIGUOUS =
-            DEFINITIONS.define(10, Severity.ERROR, Set.of("pipeline"));
+            DEFINITIONS.define(10, Severity.ERROR, Set.of(PIPELINE));
     public static final ProductErrorDefinition NOTE_WRITE_CONFLICT =
             DEFINITIONS.define(11, Severity.ERROR, Set.of());
     public static final ProductErrorDefinition REQUIRED_DEAD_LETTER_FENCED =
@@ -38,7 +40,7 @@ public final class IoErrorDefinitions {
     public static final ProductErrorDefinition PIPELINE_INTENT_FENCED =
             DEFINITIONS.define(15, Severity.ERROR, Set.of());
     public static final ProductErrorDefinition PIPELINE_STATE_REBUILD_REQUIRED =
-            DEFINITIONS.define(16, Severity.ERROR, Set.of("pipeline"));
+            DEFINITIONS.define(16, Severity.ERROR, Set.of(PIPELINE));
     public static final ProductErrorDefinition CAPTURE_STATE_REBUILD_REQUIRED =
             DEFINITIONS.define(17, Severity.ERROR, Set.of("capture"));
     public static final ProductErrorDefinition CACHE_BUSINESS_FENCED =
@@ -52,9 +54,9 @@ public final class IoErrorDefinitions {
     public static final ProductErrorDefinition SRS_MODEL_UNAVAILABLE =
             DEFINITIONS.define(22, Severity.ERROR, Set.of("chain", "table", "version"));
     public static final ProductErrorDefinition SRS_MODEL_CAPACITY =
-            DEFINITIONS.define(23, Severity.ERROR, Set.of("chain", "bytes"));
+            DEFINITIONS.define(23, Severity.ERROR, Set.of("chain", BYTES));
     public static final ProductErrorDefinition SRS_FULL_PREPARATION_CAPACITY =
-            DEFINITIONS.define(24, Severity.ERROR, Set.of("chain", "bytes"));
+            DEFINITIONS.define(24, Severity.ERROR, Set.of("chain", BYTES));
     public static final ProductErrorDefinition SRS_FULL_PREPARATION_UNPROVEN =
             DEFINITIONS.define(25, Severity.ERROR, Set.of("chain"));
     public static final ProductErrorDefinition SRS_POSITION_MODEL_UNPROVEN =
@@ -68,13 +70,13 @@ public final class IoErrorDefinitions {
     public static final ProductErrorDefinition NOTE_SCOPE_UNAVAILABLE =
             DEFINITIONS.define(30, Severity.ERROR, Set.of());
     public static final ProductErrorDefinition SRS_PROGRESS_UNPROVEN =
-            DEFINITIONS.define(31, Severity.ERROR, Set.of("pipeline"));
+            DEFINITIONS.define(31, Severity.ERROR, Set.of(PIPELINE));
     public static final ProductErrorDefinition DIRECT_CHANNEL_UNAVAILABLE =
             DEFINITIONS.define(32, Severity.ERROR, Set.of("channel"));
     public static final ProductErrorDefinition PIPELINE_CAPTURE_IDENTITY_UNPROVEN =
-            DEFINITIONS.define(33, Severity.ERROR, Set.of("pipeline"));
+            DEFINITIONS.define(33, Severity.ERROR, Set.of(PIPELINE));
     public static final ProductErrorDefinition PIPELINE_TABLE_SELECTION_REBUILD_REQUIRED =
-            DEFINITIONS.define(34, Severity.ERROR, Set.of("pipeline", "tables"));
+            DEFINITIONS.define(34, Severity.ERROR, Set.of(PIPELINE, "tables"));
     public static final ProductErrorDefinition CONFIGURATION_IMPORT_REFUSED =
             DEFINITIONS.define(35, Severity.ERROR, Set.of("reason"));
     public static final ProductErrorDefinition CONFIGURATION_IMPORT_LIMIT =
@@ -82,13 +84,42 @@ public final class IoErrorDefinitions {
     public static final ProductErrorDefinition DOCUMENT_TOO_LARGE =
             DEFINITIONS.define(37, Severity.ERROR, Set.of("id"));
     public static final ProductErrorDefinition SINK_MODEL_CAPACITY =
-            DEFINITIONS.define(38, Severity.ERROR, Set.of("pipeline", "target", "bytes", "limit"));
+            DEFINITIONS.define(38, Severity.ERROR, Set.of(PIPELINE, "target", BYTES, "limit"));
     public static final ProductErrorDefinition CONNECTOR_UPLOAD_UNSETTLED =
             DEFINITIONS.define(39, Severity.ERROR, Set.of("hash", "attempt"));
     public static final ProductErrorDefinition SOURCE_IDENTITY_UNAVAILABLE =
             DEFINITIONS.define(40, Severity.ERROR, Set.of("id"));
     public static final ProductErrorDefinition SOURCE_IDENTITY_EXHAUSTED =
             DEFINITIONS.define(41, Severity.ERROR, Set.of("id"));
+    public static final ProductErrorDefinition PIPELINE_COMMIT_OUTCOME_UNKNOWN =
+            DEFINITIONS.define(42, Severity.ERROR, Set.of(PIPELINE));
+
+    public static final ProductErrorDefinition KEY_MOVE_RECOVERY_UNCERTAIN =
+            DEFINITIONS.define(43, Severity.ERROR, Set.of(PIPELINE));
+
+    public static final ProductErrorDefinition KEY_MOVE_NOT_INSTALLED =
+            DEFINITIONS.define(44, Severity.ERROR, Set.of(PIPELINE));
+
+    public static final ProductErrorDefinition PIPELINE_CLEAR_UNPROVEN =
+            DEFINITIONS.define(45, Severity.ERROR, Set.of(PIPELINE));
+
+    public static final ProductErrorDefinition SHARED_CAPTURE_SETTINGS_CONFLICT =
+            DEFINITIONS.define(46, Severity.ERROR, Set.of("source", "capture", "pipelines"));
+
+    public static final ProductErrorDefinition CLEARED_PIPELINE_START_VERSION_CONFLICT =
+            DEFINITIONS.define(47, Severity.ERROR, Set.of(PIPELINE, "requested", "latest"));
+
+    public static final ProductErrorDefinition CLEARING_PIPELINE_INPUT_CONFLICT =
+            DEFINITIONS.define(48, Severity.ERROR, Set.of(PIPELINE, "id"));
+
+    public static final ProductErrorDefinition SHARED_CDC_START_CHECKPOINT_UNPROVEN =
+            DEFINITIONS.define(49, Severity.ERROR, Set.of("chain"));
+
+    public static final ProductErrorDefinition SYNC_MATCH_CHANGE_UNVERIFIED =
+            DEFINITIONS.define(50, Severity.ERROR, Set.of(PIPELINE, "node", "table"));
+
+    public static final ProductErrorDefinition NEST_REPLACEMENT_CAPACITY =
+            DEFINITIONS.define(51, Severity.ERROR, Set.of(PIPELINE, "target", "roots", "maxRoots", BYTES, "maxBytes"));
 
     private IoErrorDefinitions() {}
 

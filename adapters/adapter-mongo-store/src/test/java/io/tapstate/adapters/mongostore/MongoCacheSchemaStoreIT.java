@@ -78,11 +78,80 @@ class MongoCacheSchemaStoreIT {
         });
     }
 
+    @Test void oldNativeReadersSeeCanonicalTablesAndNewReadersJoinOnlyTheirPublishedEvidence() {
+        withFixture(f -> {
+            var key = List.of("tenant", "number");
+            var table = new SourceTable("orders",
+                    key.stream().map(name -> new SourceField(name, "bigint", TapstateType.INT64)).toList(),
+                    List.of(), List.of(new SourceIndex("uq_order", key, true)), 3L, List.of(key));
+            var peer = new SourceTable("returns", table.fields(), List.of(), table.indexes());
+            var source = new DiscoveredSourceModel("src", "mysql", 1L, new SourceModel(List.of(table, peer)));
+            var store = f.store();
+            store.save(source);
+            assertThat(store.get("src")).contains(source);
+            assertThat(f.domain().admittedStartSchemas(SCOPE, ACTIVE).get("src")).contains(source);
+            var header = f.envelope("src");
+            var generation = header.getString(MongoSchemaStore.GENERATION);
+            var oldRows = f.rows().find(new Document("_id", MongoCacheSchemaStore.ownedKeys("src"))
+                    .append(MongoSchemaStore.GENERATION, generation)).sort(new Document("order", 1)).into(new ArrayList<>());
+            assertThat(oldRows).hasSize(2).allSatisfy(row -> assertThat(row).doesNotContainKey("requiredUniqueKeys"));
+            var legacyTable = new SourceTable("orders", table.fields(), List.of(), table.indexes(), 3L);
+            var legacy = new SourceModel(List.of(legacyTable, peer));
+            assertThat(MongoSchemaStore.toDiscovered(header, oldRows).model()).isEqualTo(legacy);
+            var evidence = new Document("_id", "." + oldRows.getFirst().getString("_id"));
+            f.rows().updateOne(evidence, new Document("$set", new Document("name", "returns")));
+            assertUnreadable(() -> store.get("src"));
+            store.save(new DiscoveredSourceModel("src", "mysql", 2L, legacy));
+            assertThat(store.get("src").orElseThrow().model()).isEqualTo(legacy);
+            assertThat(f.rows().countDocuments()).isEqualTo(3);
+        });
+    }
+
+    @Test void discoveryFeedOnlyEmitsPublishedEnvelopesForTheCurrentCacheOwner() {
+        withFixture(f -> {
+            var store = f.store();
+            try (var publications = store.watchPublications()) {
+                store.save(discovery("ours", "initial", 1));
+                assertThat(publications.poll()).containsExactly("ours");
+                var foreign = new Document(f.envelope("ours")).append("_id", "foreign");
+                foreign.get("cacheScope", Document.class).put("cacheIncarnation", "another-owner");
+                f.rows().insertOne(new Document("_id", "foreign"));
+                f.rows().replaceOne(new Document("_id", "foreign"), foreign);
+                store.save(discovery("other-source", "current", 2));
+                assertThat(publications.poll()).containsExactly("other-source");
+            }
+        });
+    }
+
     @Test void anEmptyCompleteDiscoveryIsDistinctFromAnUnpublishedPendingEnvelope() {
         withFixture(f -> {
             var empty = new DiscoveredSourceModel("source-a", "example", 1L, new SourceModel(List.of()));
             f.store().save(empty); assertThat(f.store().get("source-a")).contains(empty);
             assertThat(f.envelope("source-a")).containsEntry("tableCount", 0); assertThat(f.rows().countDocuments()).isEqualTo(1);
+        });
+    }
+
+    @Test void startPlanningReadsOneGenerationWithOneModelCommand() {
+        withFixture(f -> {
+            var original = discovery("source-a", "original", 123L);
+            f.store().save(original);
+            f.store().save(discovery("source-b", "unrelated", 124L));
+            var commands = new ArrayList<String>();
+            var listener = new CommandListener() {
+                @Override public void commandStarted(CommandStartedEvent event) {
+                    if (event.getDatabaseName().equals(f.database().getName()) || event.getCommandName().equals("commitTransaction"))
+                        commands.add(event.getCommandName());
+                }
+            };
+            try (var observed = client(listener)) {
+                var access = new MongoCacheMetadataAccess(observed, observed.getDatabase(f.database().getName()),
+                        SCOPE, SystemCollections.CACHE_SOURCE_SCHEMAS, ACTIVE);
+                var start = new MongoCacheSchemaStore(access, true);
+                assertThat(start.get("source-a")).contains(original);
+                assertThat(commands).containsExactly("aggregate", "aggregate", "commitTransaction");
+                f.rows().updateOne(new Document("_id", "source-a"), new Document("$inc", new Document("tableCount", 1)));
+                assertUnreadable(() -> start.get("source-a"));
+            }
         });
     }
 
@@ -100,6 +169,7 @@ class MongoCacheSchemaStoreIT {
             try (var observed = client(listener)) { f.store(observed, ACTIVE).save(large); }
             assertThat(inserted.get()).isGreaterThanOrEqualTo(1); assertThat(published).hasValue(1);
             assertThat(f.store().get("large-source")).contains(large); assertThat(f.rows().countDocuments()).isEqualTo(4);
+            assertThat(f.domain().admittedStartSchemas(SCOPE, ACTIVE).get("large-source")).contains(large);
         });
     }
 
@@ -310,7 +380,7 @@ class MongoCacheSchemaStoreIT {
         withFixture(f -> {
             var store = f.store(); store.save(discovery("source-a", "old", 1L)); f.domain.advanceAuthGeneration(AUTH, 2, "auth-reset", ACTIVE);
             assertThat(store.get("source-a")).contains(discovery("source-a", "old", 1L));
-            f.rows().drop(); assertCode(() -> f.domain.schemas(SCOPE, ACTIVE), IoError.DOCUMENT_UNREADABLE);
+            f.rows().drop(); assertThat(f.domain.schemas(SCOPE, ACTIVE).get("source-a")).isEmpty();
             assertThat(f.database.listCollectionNames().into(new ArrayList<>())).doesNotContain("source_schemas");
             f.domain.close(); assertCode(() -> store.get("source-a"), IoError.CACHE_BUSINESS_FENCED);
         });

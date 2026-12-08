@@ -11,8 +11,11 @@ import threading
 import time
 import uuid
 
+import baseline
 import catalog as definitions
 import report
+import pressure
+import workloads
 
 
 ROOT = definitions.BENCHMARKS.parent
@@ -26,6 +29,7 @@ OPERATOR_SPECS = {
     "map-basic", "filter-basic", "js-basic", "unwind-basic", "union-basic", "join-basic", "nest-basic",
     "aggregate-basic",
     "mixed-double-map", "join-hot-update", "nest-child-update",
+    "join-rekey", "join-composite-key", "join-late-dimension",
 }
 DIMENSIONS = {
     "group", "operators", "phase", "mode", "profile", "source", "target",
@@ -42,6 +46,7 @@ LOAD_DEFAULTS = {
     "mix": None,
 }
 MAX_FIXTURE_INTEGER = 2**31 - 1
+JOIN_LATE_DIMENSION = "join.live.late-dimension.standard"
 
 
 def select(cases, explicit, where, suite, *, allow_empty=False):
@@ -68,6 +73,7 @@ def select(cases, explicit, where, suite, *, allow_empty=False):
     result = [
         case for case in cases
         if (not requested or case["id"] in requested)
+        and (requested or "manual-only" not in case["tags"])
         and (suite != "basic" or case["id"] in BASE_CASES)
         and (suite != "operators" or operator_scope(case))
         and (suite != "memory" or "memory-regression" in case["tags"])
@@ -95,7 +101,8 @@ def operator_scope(case):
 
 
 def implemented(case):
-    return case["id"] in BASE_CASES or operator_scope(case) or "memory-regression" in case["tags"]
+    return (case["id"] in BASE_CASES or operator_scope(case) or "memory-regression" in case["tags"]
+            or specification(case) in {"nest-relational-snapshot", "nest-relational-cdc"})
 
 
 def case_listing(case):
@@ -109,7 +116,27 @@ def identity(catalog):
 
 def make_entries(cases, args):
     load = {name: getattr(args, name, default) for name, default in LOAD_DEFAULTS.items()}
-    return [{"case": case, "scale": "qualification", **load} for case in cases]
+    entries = [{"case": case, "scale": "qualification", **load} for case in cases]
+    for entry in entries:
+        if entry["case"]["id"] == JOIN_LATE_DIMENSION and not hasattr(args, "rows"):
+            entry["rows"] = max(entry["rows"], late_dimension_minimum_rows(entry))
+    return entries
+
+
+def late_dimension_minimum_rows(entry):
+    parameters = entry["case"]["workload_spec"]["scenario"]["parameters"]
+    events = entry["rate"] * (entry["warmup_seconds"] + entry["measurement_seconds"])
+    unmatched = events * parameters["facts_per_late_dimension"]
+    unmatched_percent = 100 - parameters["match_percent"]
+    return max(unmatched + 1, (unmatched * 100 + unmatched_percent - 1) // unmatched_percent)
+
+
+def resolve_entries(cases, args):
+    if not args.formal_workloads:
+        return make_entries(cases, args), []
+    if any(hasattr(args, name) for name in LOAD_DEFAULTS):
+        raise ValueError("Formal workloads do not allow command-line load overrides")
+    return workloads.resolve(cases, definitions.read_json(args.formal_workloads), LOAD_DEFAULTS.keys())
 
 
 def allocate(entries, estimates, slots, limit, deadline, reserve):
@@ -153,8 +180,13 @@ def checked_entries(entries):
         if not implemented(case):
             raise ValueError(f"{case['id']}: execution is pending")
         for name in LOAD_DEFAULTS:
+            if (name == "backlog_events" and case["mode"] == "backlog-throughput"
+                    and entry.get("scale") == "formal" and type(entry[name]) is int and entry[name] == 0):
+                continue
             if name != "mix" and (type(entry[name]) is not int or not 1 <= entry[name] <= MAX_FIXTURE_INTEGER):
                 raise ValueError(f"--{name.replace('_', '-')} must fit a positive signed 32-bit integer")
+        if case["id"] == JOIN_LATE_DIMENSION and entry["rows"] < late_dimension_minimum_rows(entry):
+            raise ValueError(f"{JOIN_LATE_DIMENSION} needs enough facts for the warm-up and measurement dimension inserts")
         if entry["mix"] is not None:
             source = case["workload_spec"].get("incremental", {})
             if not source.get("allow_manual_mix_override", False):
@@ -189,9 +221,30 @@ def require_clean_manifest_checkout(catalog):
         raise ValueError("Manifest allocation and replay require a clean checkout")
 
 
+def record_measurement_entry(state):
+    workflow_output = os.environ.get("PERFORMANCE_ENTRY_OUTPUT")
+    if workflow_output:
+        with Path(workflow_output).open("a") as output:
+            output.write(f"entry={state}\n")
+
+
+def require_measurement_window(deadline):
+    if deadline is not None and deadline <= time.time():
+        record_measurement_entry("expired")
+        raise ValueError("The batch measurement deadline has already expired")
+
+
 def run_entries(entries, binding, args, manifest=None):
     checked_entries(entries)
-    if not args.boot_jar.is_file() or not args.connectors.is_dir():
+    deadline = getattr(args, "stop_at_epoch_seconds", None)
+    require_measurement_window(deadline)
+    boot_jar = args.boot_jar
+    if boot_jar is None:
+        packaged = [path for path in (ROOT / "app/target").glob("app-*-boot.jar") if path.is_file()]
+        if len(packaged) != 1:
+            raise ValueError("Expected one packaged application boot JAR; use --boot-jar to select it")
+        boot_jar = packaged[0]
+    if not boot_jar.is_file() or not args.connectors.is_dir():
         raise ValueError("Supply the candidate OP boot jar and pinned connector directory")
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=False)
@@ -203,12 +256,16 @@ def run_entries(entries, binding, args, manifest=None):
         "entries": entries,
         "connector_dir": str(args.connectors.resolve()),
         "output": str(output),
+        "endpoint_latency_probe": getattr(args, "endpoint_latency_probe", False),
+        "join_wide_latency_probe": getattr(args, "join_wide_latency_probe", False),
+        "backlog_completion_probe": getattr(args, "backlog_completion_probe", False),
+        "snapshot_completion_probe": getattr(args, "snapshot_completion_probe", False),
     }
     request_file = output / "request.json"
     write_json(request_file, request)
     command = [
         "mvn", "-B", "-pl", "e2e", "-am", "-Dtest=BenchmarkRunIT", "-Dsurefire.failIfNoSpecifiedTests=false",
-        f"-Dtapstate.e2e.boot-jar={args.boot_jar.resolve()}",
+        f"-Dtapstate.e2e.boot-jar={boot_jar.resolve()}",
         f"-Dtapstate.benchmarks.request={request_file}",
         f"-Dtapstate.e2e.resource-owner={run_id}",
         "-Dapi.version=1.44", "test",
@@ -225,6 +282,7 @@ def run_entries(entries, binding, args, manifest=None):
     started = time.monotonic()
     started_wall_ns = time.time_ns()
     with (output / "maven.log").open("w", encoding="utf-8") as log:
+        require_measurement_window(deadline)
         process = subprocess.Popen(command, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
         done = threading.Event()
         memory_intervals = {
@@ -237,7 +295,9 @@ def run_entries(entries, binding, args, manifest=None):
         sampler.start()
         code = 1
         try:
-            code = wait_for_fixture(process, output, upper_bound, manifest, started, started_wall_ns)
+            record_measurement_entry("launched")
+            code = wait_for_fixture(process, output, upper_bound, manifest, started, started_wall_ns,
+                                    stop_at_epoch_seconds=deadline)
         except (subprocess.TimeoutExpired, KeyboardInterrupt):
             code = 124
         finally:
@@ -249,6 +309,7 @@ def run_entries(entries, binding, args, manifest=None):
                 done.set()
                 sampler.join(timeout=8)
     results = []
+    pressure_limits = definitions.read_json(pressure.LIMITS)["limits"]
     for entry in entries:
         case = entry["case"]
         for repeat in range(1, entry["repeats"] + 1):
@@ -256,12 +317,17 @@ def run_entries(entries, binding, args, manifest=None):
             file = output / relative
             if file.is_file():
                 try:
-                    results.append(definitions.read_json(file))
+                    row = definitions.read_json(file)
+                    pressure.evaluate(row, entry, pressure_limits,
+                                      manifest["environment"] if manifest else row.get("environment_profile"))
+                    results.append(row)
                     continue
                 except (OSError, ValueError):
                     status, reason = "measurement-incomplete", "Could not read the raw result file"
             else:
                 status, reason = "not-run", f"Runner exited with {code} before the raw repeat was recorded"
+                if (output / relative.parent).is_dir() and code == 124:
+                    status, reason = "timed-out", "Batch deadline expired during this repeat"
             results.append({
                 "run_id": run_id, "case_id": case["id"], "case_version": case["case_version"],
                 "repeat": repeat, "status": status, "reason": reason,
@@ -271,20 +337,30 @@ def run_entries(entries, binding, args, manifest=None):
                "mongo_resource_file": "mongo-resource.jsonl" if (output / "mongo-resource.jsonl").is_file() else None}
     if manifest:
         summary.update(batch=args.batch, manifest_sha256=manifest["manifest_sha256"])
+        if "github_attempt" in manifest and os.environ.get("GITHUB_ACTIONS") == "true":
+            summary["github_attempt"] = github_attempt()
     write_json(output / "summary.json", summary)
     print(json.dumps({"run_id": run_id, "results": str(output / "summary.json"),
                       "statuses": [result["status"] for result in results]}))
     return 1 if code or any(result["status"] != "completed" for result in results) else 0
 
 
-def wait_for_fixture(process, output, fixture_limit, manifest, started, started_wall_ns):
+def wait_for_fixture(process, output, fixture_limit, manifest, started, started_wall_ns,
+                     *, stop_at_epoch_seconds=None):
     reserve = manifest.get("reserve_seconds", 0) if manifest else 0
     if type(reserve) is not int or reserve < 0:
         raise ValueError("Manifest reserve must be a nonnegative integer")
-    if not reserve:
+    if not reserve and stop_at_epoch_seconds is None:
         return process.wait(timeout=fixture_limit)
-    build_deadline = started + reserve
-    total_deadline = build_deadline + fixture_limit
+    wall_limit = (float("inf") if stop_at_epoch_seconds is None else
+                  stop_at_epoch_seconds - started_wall_ns / 1_000_000_000)
+    if not reserve:
+        remaining = started + min(wall_limit, fixture_limit) - time.monotonic()
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired(process.args, fixture_limit)
+        return process.wait(timeout=remaining)
+    build_deadline = started + min(wall_limit, reserve)
+    total_deadline = started + min(wall_limit, reserve + fixture_limit)
     marker = output / "fixture-started"
     while True:
         observed_at = time.monotonic()
@@ -365,6 +441,14 @@ def write_json(path, result):
     path.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
+def github_attempt():
+    run_id = int(os.environ["GITHUB_RUN_ID"])
+    attempt = int(os.environ["GITHUB_RUN_ATTEMPT"])
+    if run_id < 1 or attempt < 1:
+        raise ValueError("Expected a positive GitHub run ID and attempt")
+    return {"run_id": run_id, "attempt": attempt}
+
+
 def positive(value):
     parsed = int(value)
     if parsed < 1:
@@ -395,6 +479,8 @@ def add_load(parser):
         parser.add_argument("--" + name.replace("_", "-"), type=positive, default=argparse.SUPPRESS)
     parser.add_argument("--mix", type=mix, default=argparse.SUPPRESS,
                         help="Override the allowed CDC mix, e.g. 100/0/0.")
+    parser.add_argument("--formal-workloads", type=Path,
+                        help="Resolve each selected case from a versioned formal workload registry.")
 
 
 def main():
@@ -418,15 +504,28 @@ def main():
     allocator.add_argument("--environment", required=True)
     allocator.add_argument("--estimates", type=Path, required=True)
     allocator.add_argument("--output", type=Path, required=True)
+    allocator.add_argument("--bind-github-attempt", action="store_true")
     execute = sub.add_parser("run")
     add_selection(execute)
     add_load(execute)
     execute.add_argument("--manifest", type=Path)
     execute.add_argument("--batch", type=int, default=0)
+    execute.add_argument("--application-source", type=Path,
+                         help="Clean application checkout for a boot JAR measured by the current case harness.")
     execute.add_argument("--connectors", type=Path, required=True)
-    execute.add_argument("--boot-jar", type=Path, default=ROOT / "app/target/app-0.8.0-boot.jar")
+    execute.add_argument("--boot-jar", type=Path, help="Select the candidate boot JAR when more than one is present.")
     execute.add_argument("--output", type=Path, required=True)
     execute.add_argument("--offline", action="store_true")
+    execute.add_argument("--endpoint-latency-probe", action="store_true",
+                         help="Observe source events and target confirmations on supported MongoDB live cases.")
+    execute.add_argument("--join-wide-latency-probe", action="store_true",
+                         help="Explicitly enable the experimental endpoint latency probe for Join hot-update wide.")
+    execute.add_argument("--backlog-completion-probe", action="store_true",
+                         help="Observe source tails and final acknowledgements on supported fixed backlog cases.")
+    execute.add_argument("--snapshot-completion-probe", action="store_true",
+                         help="Observe the final target acknowledgement on supported MongoDB snapshots.")
+    execute.add_argument("--stop-at-epoch-seconds", type=positive,
+                         help="Stop the benchmark process at this absolute time, leaving time for evidence collection.")
     reporter = sub.add_parser("report")
     reporter.add_argument("--manifest", type=Path, required=True)
     reporter.add_argument("--summary", type=Path, action="append", default=[])
@@ -436,9 +535,10 @@ def main():
     args = parser.parse_args()
     try:
         if args.command == "report":
+            reference, reference_status = baseline.load(args.baseline)
             result = report.reconcile(definitions.read_json(args.manifest),
                                       [definitions.read_json(path) for path in args.summary],
-                                      definitions.read_json(args.baseline) if args.baseline else None)
+                                      reference, baseline_status=reference_status)
             write_json(args.output, result)
             if args.markdown:
                 args.markdown.write_text(report.markdown(result), encoding="utf-8")
@@ -450,11 +550,27 @@ def main():
             print(json.dumps({"identity": binding, "case": case_listing(selected)}, indent=2)
                   if args.format == "json" else definitions.render_markdown(catalog, selected))
             return 0
+        if args.command == "run" and args.application_source and (not args.manifest or not args.boot_jar):
+            raise ValueError("An external application checkout requires a manifest and explicit boot JAR")
         if args.command == "run" and args.manifest:
-            if args.id or args.where or args.suite != "all":
-                raise ValueError("Select in the manifest or on the command line")
+            if args.application_source:
+                source = args.application_source.resolve()
+                if not args.boot_jar.resolve().is_relative_to(source / "app/target"):
+                    raise ValueError("The boot JAR must come from the selected application checkout")
+                source_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=source, text=True).strip()
+                source_dirty = subprocess.check_output(["git", "status", "--porcelain", "--untracked-files=normal"],
+                                                       cwd=source, text=True).strip()
+                if source_dirty:
+                    raise ValueError("The application checkout must be clean")
+                catalog["code_sha"] = source_sha
+                binding = identity(catalog)
+            if args.id or args.where or args.suite != "all" or args.formal_workloads:
+                raise ValueError("Select the cases and workloads in the manifest or on the command line")
             manifest = definitions.read_json(args.manifest)
             entries = replay(catalog, manifest, args.batch)
+            if ("github_attempt" in manifest and os.environ.get("GITHUB_ACTIONS") == "true"
+                    and manifest["github_attempt"] != github_attempt()):
+                raise ValueError("Manifest belongs to another GitHub run attempt")
             for name in LOAD_DEFAULTS:
                 if hasattr(args, name) and any(entry[name] != getattr(args, name) for entry in entries):
                     raise ValueError(f"--{name.replace('_', '-')} conflicts with the manifest batch")
@@ -468,21 +584,39 @@ def main():
                       "cases": [case_listing(case) for case in page]}
             print(json.dumps(result, indent=2) if args.format == "json" else format_page(catalog, page, result))
             return 0
-        entries = make_entries(cases, args)
+        entries, missing_workloads = resolve_entries(cases, args)
         if args.command == "run":
+            if missing_workloads:
+                raise ValueError("; ".join(item["reason"] for item in missing_workloads))
             return run_entries(entries, binding, args)
         require_clean_manifest_checkout(catalog)
-        checked_entries(entries)
+        if entries:
+            checked_entries(entries)
         estimates = definitions.read_json(args.estimates)
         if estimates["environment"] != args.environment:
             raise ValueError("Timing estimates were recorded for a different environment")
-        allocation = allocate(entries, estimates["durations_seconds"], args.slots,
+        durations = (workloads.formal_estimates(entries, estimates) if args.formal_workloads
+                     else estimates["durations_seconds"])
+        allocation = allocate(entries, durations, args.slots,
                               args.batch_seconds, args.deadline_seconds, args.reserve_seconds)
+        allocation["unallocated"].extend(missing_workloads)
         manifest = {
             "identity": binding, "environment": args.environment,
             "execution_limit_seconds": min(args.batch_seconds, args.deadline_seconds - args.reserve_seconds),
             "selected_ids": [case["id"] for case in cases], **allocation,
         }
+        if args.formal_workloads:
+            manifest["scale"] = "formal"
+            manifest["whole_case_estimates_seconds"] = durations
+            manifest["selected_cases"] = [
+                {"id": case["id"], "version": case["case_version"], "scenario": case["description"],
+                 "mode": case["mode"], "phase": case["phase"], "profile": case["profile"],
+                 "repeats": case["workload_spec"]["repetition"]["count"],
+                 "paired_control": "paired-control" in case["tags"]}
+                for case in cases
+            ]
+        if args.bind_github_attempt:
+            manifest["github_attempt"] = github_attempt()
         manifest["manifest_sha256"] = definitions.digest(manifest)
         write_json(args.output, manifest)
         print(json.dumps({key: value for key, value in allocation.items() if key != "batches"}))

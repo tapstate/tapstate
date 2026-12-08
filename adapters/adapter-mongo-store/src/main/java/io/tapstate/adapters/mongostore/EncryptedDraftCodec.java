@@ -195,10 +195,21 @@ final class EncryptedDraftCodec {
             for (Document related : documents(value, "related")) {
                 keys(related, "id", "parentId", "sourceId", "table", "relation", "preTransforms");
                 Document relation = related.get("relation", Document.class);
-                keysWithOptional(relation, Set.of("rollup", "trackKeyChanges"), "on", "shape", "path", "key", "arrayKey");
+                keysWithOptional(relation, Set.of("rollup", "trackKeyChanges", "orOn"), "on", "shape", "path", "key", "arrayKey");
                 if (relation.containsKey("rollup")) normalize(relation, "rollup");
                 strings(relation, "key"); strings(relation, "arrayKey");
                 for (Document pair : documents(relation, "on")) keys(pair, "childField", "parentField");
+                if (relation.containsKey("orOn")) {
+                    Object alternatives = relation.get("orOn");
+                    if (!(alternatives instanceof List<?>)) invalid();
+                    for (Object alternative : (List<?>) alternatives) {
+                        if (!(alternative instanceof List<?>)) invalid();
+                        for (Object pair : (List<?>) alternative) {
+                            if (!(pair instanceof Document)) invalid();
+                            keys((Document) pair, "childField", "parentField");
+                        }
+                    }
+                }
                 transforms(related, "preTransforms");
             }
             transforms(value, "transforms");
@@ -222,7 +233,14 @@ final class EncryptedDraftCodec {
     }
 
     private static void transforms(Document parent, String field) {
-        for (Document transform : documents(parent, field)) { keys(transform, "id", "type", "fields"); normalize(transform, "fields"); }
+        for (Document transform : documents(parent, field)) {
+            keysWithOptional(transform, Set.of("softDelete"), "id", "type", "fields");
+            if (transform.containsKey("softDelete")
+                    && (!(transform.get("softDelete") instanceof String) || !"map".equals(transform.get("type")))) {
+                invalid();
+            }
+            normalize(transform, "fields");
+        }
     }
     private static void normalize(Document parent, String field) {
         Document value = parent.get(field, Document.class); if (value == null) invalid();

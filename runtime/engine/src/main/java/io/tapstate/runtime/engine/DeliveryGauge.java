@@ -1,5 +1,6 @@
 package io.tapstate.runtime.engine;
 
+import io.tapstate.core.lifecycle.CdcDeliveryTotals;
 import io.tapstate.core.lifecycle.HistogramValue;
 
 import java.util.Map;
@@ -65,6 +66,10 @@ interface DeliveryGauge {
      */
     void took(Map<String, HistogramValue> durationByTable);
 
+    /** Cumulative CDC-only durations, reported with confirmed writes. */
+    default void cdcDelivered(CdcDeliveryTotals totals) {
+    }
+
     /**
      * Takes the reading the two above are only readable against: the moment this sink began counting, as
      * epoch milliseconds. A running total with no start is a stream in which a restart and a decrease are
@@ -96,6 +101,10 @@ interface DeliveryGauge {
      * has fallen behind is behind on.
      */
     default void waiting(Map<String, Long> queuedByStream, Map<String, Long> inFlightByTable) {
+    }
+
+    /** The oldest timestamp of a CDC row observed waiting at this sink, or zero if none was observed. */
+    default void oldestPendingCdc(long eventMillis) {
     }
 
     /**

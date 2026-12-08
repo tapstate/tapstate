@@ -67,6 +67,9 @@ public final class ControlOperations {
             "Preview five future full validation occurrences in the selected time zone.", REST_ONLY);
 
     // system domain
+    public static final Operation SYSTEM_PDK_VERSION = new Operation(
+            "system.pdk-version", Scope.READ, false, null, "Read the packaged host PDK versions and checksums.", REST_ONLY);
+
     public static final Operation SYSTEM_VERSION = new Operation(
             "system.version", Scope.READ, false, ControlApiSchema.ref("system.version"),
             "Report which version of Tapstate this server is, plus the authoring grammar versions it "
@@ -143,6 +146,10 @@ public final class ControlOperations {
             "state-store.connect", Scope.WRITE, true, null,
             "Configure the one Cloud MongoDB Atlas destination for materialized views.", CLI_AND_REST);
 
+    public static final Operation STATE_STORE_CONNECTION_URI = new Operation(
+            "state-store.connection-uri", Scope.WRITE, true, null,
+            "Retrieve the bound application data store URI for an authorized human session.", REST_ONLY);
+
     public static final Operation STORAGE_STATUS = storage("storage.status", Scope.READ, false);
     public static final Operation STORAGE_TEST = storage("storage.test", Scope.WRITE, false);
     public static final Operation STORAGE_SETUP_COMMIT = storage("storage.setup.commit", Scope.WRITE, true);
@@ -196,6 +203,32 @@ public final class ControlOperations {
     public static final Operation CONNECTOR_ICON = new Operation(
             "connector.icon", Scope.READ, false, null,
             "Read the registered connector icon asset.", CLI_ONLY);
+
+    public static final Operation CONNECTOR_CENTER_LIST = new Operation(
+            "connector-center.list", Scope.READ, false, null,
+            "Read supported connectors and their download and local installation availability.", REST_ONLY);
+    public static final Operation CONNECTOR_CENTER_REFRESH = new Operation(
+            "connector-center.refresh", Scope.ADMIN, true, null,
+            "Refresh the official connector support and Maven download catalog.", REST_ONLY);
+    public static final Operation CONNECTOR_CENTER_DOWNLOAD = new Operation(
+            "connector-center.download", Scope.ADMIN, true, null,
+            "Install the selected compatible connector release and report its progress.", REST_ONLY);
+    public static final Operation CONNECTOR_CENTER_OPERATION = new Operation(
+            "connector-center.operation", Scope.READ, false, null,
+            "Read the transfer and installation progress of one connector operation.", REST_ONLY);
+    public static final Operation CONNECTOR_CENTER_UPLOAD = new Operation(
+            "connector-center.upload", Scope.ADMIN, true, null,
+            "Upload an on-prem connector JAR for verified local installation.", REST_ONLY);
+
+    /** Cloud sessions use the workload write capability to fetch and install official releases. */
+    public static Scope requiredScope(Operation operation, CredentialType credential) {
+        if (credential == CredentialType.CLOUD_SESSION
+                && (operation.id().equals(CONNECTOR_CENTER_REFRESH.id())
+                    || operation.id().equals(CONNECTOR_CENTER_DOWNLOAD.id()))) {
+            return Scope.WRITE;
+        }
+        return operation.scope();
+    }
 
     // data-browser domain: the read face over a declared source's own database — list its collections,
     // read one collection's rows, report one collection's size. All three read through to the connector
@@ -266,6 +299,9 @@ public final class ControlOperations {
     public static final Operation PIPELINE_LAYOUT_UPDATE = new Operation(
             "pipeline.layout.update", Scope.WRITE, false, null,
             "Replace editor-only node positions and viewport state for one Pipeline.", CLI_ONLY);
+    public static final Operation PIPELINE_ID_AVAILABILITY = new Operation(
+            "pipeline.id-availability", Scope.WRITE, false, null,
+            "Check whether a new Pipeline ID is unoccupied, without reserving it.", REST_ONLY);
     public static final Operation PIPELINE_CREATE = new Operation(
             "pipeline.create", Scope.WRITE, true, null,
             "Create one Pipeline definition after its referenced Sources and composition have been validated.",
@@ -292,6 +328,9 @@ public final class ControlOperations {
     public static final Operation PIPELINE_DRAFT_DELETE = new Operation(
             "pipeline-draft.delete", Scope.WRITE, true, null,
             "Discard one Pipeline draft using its current revision.", CLI_AND_REST);
+    public static final Operation PIPELINE_DRAFT_NODE_MODELS = new Operation(
+            "pipeline-draft.node-models", Scope.READ, false, null,
+            "Read model fields and refresh progress for selected draft nodes and streams.", CLI_AND_REST);
     public static final Operation PIPELINE_DRAFT_PREVIEW = new Operation(
             "pipeline-draft.preview", Scope.READ, false, null,
             "Compile one Pipeline draft without publishing or changing the applied artifact.", CLI_AND_REST);
@@ -354,6 +393,9 @@ public final class ControlOperations {
     public static final Operation PIPELINE_STATUS = mcp(
             "pipeline.status", Scope.READ, false,
             "Read a Pipeline's current lifecycle status.");
+    public static final Operation PIPELINE_RUN_PROGRESS = new Operation(
+            "pipeline.run-progress", Scope.READ, false, ControlApiSchema.ref("pipeline.run-progress"),
+            "Read the current or latest Pipeline run's observed milestones for Builder and Monitoring.", REST_ONLY);
     public static final Operation PIPELINE_METRICS = mcp(
             "pipeline.metrics", Scope.READ, false,
             "Read the bounded metrics snapshot most recently published for a Pipeline.");
@@ -363,6 +405,9 @@ public final class ControlOperations {
     public static final Operation PIPELINE_LOGS = mcp(
             "pipeline.logs", Scope.READ, false,
             "Read the bounded, secret-redacted log tail for a Pipeline.");
+    public static final Operation PIPELINE_LOG_LEVEL = new Operation(
+            "pipeline.log-level", Scope.WRITE, true, null,
+            "Set the minimum severity retained for one Pipeline's future node-local log lines.", CLI_ONLY);
     public static final Operation PIPELINE_METRICS_HISTORY = mcp(
             "pipeline.metrics.history", Scope.READ, false,
             "Read a bounded, reset-aware page of target-acknowledged output rates and selected table lag "
@@ -439,7 +484,13 @@ public final class ControlOperations {
     public static final Operation ALERT_TEST_RESULT = new Operation("alert.test-result", Scope.ADMIN, false, null, "Read scoped alert state using the original verified identity.", Map.of(Frontend.REST, Maturity.CURRENT));
     public static final Operation ALERT_RETRY = new Operation("alert.retry", Scope.ADMIN, true, null, "Manage scoped alert state using the original verified identity.", Map.of(Frontend.REST, Maturity.CURRENT));
 
+    public static final Operation RETRY_SETTINGS_GET = new Operation("retry-settings.get", Scope.ADMIN, false, null,
+            "Read the cluster retry settings and revision.", REST_ONLY);
+    public static final Operation RETRY_SETTINGS_REPLACE = new Operation("retry-settings.replace", Scope.ADMIN, true, null,
+            "Replace the cluster retry settings at the supplied revision.", REST_ONLY);
+
     private static final List<Operation> ALL = List.of(
+            RETRY_SETTINGS_GET, RETRY_SETTINGS_REPLACE,
             VALIDATION_EVALUATE, VALIDATION_SAVE, VALIDATION_GET, VALIDATION_SCHEDULE_PREVIEW, VALIDATION_START, VALIDATION_PROGRESS, VALIDATION_STOP, VALIDATION_HISTORY, VALIDATION_REPORT, VALIDATION_ROOTS, VALIDATION_ROOT, VALIDATION_SCHEDULE_DISABLE,
             ALERT_RULE_PREVIEW, ALERT_ROUTE_PREVIEW, ALERT_RESOURCES, ALERT_CATALOG, ALERT_CENTER, ALERT_DETAIL, ALERT_DELIVERIES, ALERT_HEALTH, ALERT_CONFIGURATION_LIST, ALERT_CONFIGURATION_SAVE, ALERT_CONFIGURATION_RETIRE, ALERT_PREVIEW, ALERT_TEST, ALERT_TEST_RESULT, ALERT_RETRY,
             AI_PROVIDER_GET,
@@ -450,7 +501,7 @@ public final class ControlOperations {
             AI_PROVIDER_MODELS,
             PIPELINE_DRAFT_ASSISTANT,
             PIPELINE_DRAFT_ASSISTANT_VALIDATE,
-            SYSTEM_VERSION,
+            SYSTEM_VERSION, SYSTEM_PDK_VERSION,
             ARTIFACT_APPLY,
             ARTIFACT_VALIDATE,
             ARTIFACT_GET,
@@ -466,7 +517,7 @@ public final class ControlOperations {
             SOURCE_DELETE,
             SAMPLE_SOURCE_LIST,
             SAMPLE_SOURCE_INSTALL,
-            STATE_STORE_CONNECT,
+            STATE_STORE_CONNECT, STATE_STORE_CONNECTION_URI,
             STORAGE_STATUS, STORAGE_TEST, STORAGE_SETUP_COMMIT, STORAGE_SETUP_STATUS, STORAGE_SETUP_ACTIVATE,
             STORAGE_RECOVERY_PLAN, STORAGE_RECOVERY_CONFIRM, STORAGE_RECOVERY_STATUS,
             CONFIGURATION_EXPORT, CONFIGURATION_IMPORT_PREFLIGHT, CONFIGURATION_IMPORT_COMMIT, CONFIGURATION_IMPORT_STATUS,
@@ -478,6 +529,8 @@ public final class ControlOperations {
             CONNECTOR_LIST,
             CONNECTOR_GET,
             CONNECTOR_ICON,
+            CONNECTOR_CENTER_LIST, CONNECTOR_CENTER_REFRESH, CONNECTOR_CENTER_DOWNLOAD,
+            CONNECTOR_CENTER_OPERATION, CONNECTOR_CENTER_UPLOAD,
             DATA_BROWSER_COLLECTIONS,
             DATA_BROWSER_FIND,
             DATA_BROWSER_STATS,
@@ -490,6 +543,7 @@ public final class ControlOperations {
             PIPELINE_GET,
             PIPELINE_LAYOUT_GET,
             PIPELINE_LAYOUT_UPDATE,
+            PIPELINE_ID_AVAILABILITY,
             PIPELINE_CREATE,
             PIPELINE_UPDATE,
             PIPELINE_DRAFT_LIST,
@@ -498,6 +552,7 @@ public final class ControlOperations {
             PIPELINE_DRAFT_REPLACE,
             PIPELINE_DRAFT_DELETE,
             PIPELINE_DRAFT_PREVIEW,
+            PIPELINE_DRAFT_NODE_MODELS,
             PIPELINE_PREVIEW,
             PIPELINE_DRAFT_PUBLISH,
             PIPELINE_DRAFT_REBASE,
@@ -507,9 +562,11 @@ public final class ControlOperations {
             PIPELINE_PAUSE,
             PIPELINE_RESUME,
             PIPELINE_STATUS,
+            PIPELINE_RUN_PROGRESS,
             PIPELINE_METRICS,
             PIPELINE_SNAPSHOT,
             PIPELINE_LOGS,
+            PIPELINE_LOG_LEVEL,
             PIPELINE_METRICS_HISTORY,
             PIPELINE_EXPLAIN,
             PIPELINE_POSITION,

@@ -16,6 +16,7 @@ import org.testcontainers.containers.MongoDBContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.utility.DockerImageName;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -61,6 +62,50 @@ class MongoDirectChannelStoreIT {
                 assertThat(reopened.recordBatch(batch,0,f.captureFence(),f.pipelineFence())).isTrue();
                 assertThat(reopened.load(CONTEXT).current().recordedThrough()).isOne();
             }
+        });
+    }
+
+    @Test
+    void aManualResumeKeepsTheCutoffUntilTheQualifyingBatchSettles() {
+        withBusiness(f -> {
+            var cutoff = Instant.parse("2026-01-01T00:00:00.123456789Z");
+            assertThat(f.store().load(CONTEXT).pendingStartAt()).isNull();
+            assertThat(f.store().beginCapture(CONTEXT,0,0,f.captureFence(),f.pipelineFence())).hasValue(1);
+            assertThat(f.store().confirmAnchor(CONTEXT,1,"anchor",cutoff,f.captureFence(),f.pipelineFence())).isTrue();
+            assertThat(f.store().control(CONTEXT,"orders")).isPresent();
+            var heartbeat = batch(1,1,0,Map.of());
+            assertThat(f.store().recordBatch(heartbeat,0,f.captureFence(),f.pipelineFence())).isTrue();
+            var quiet = f.store().load(CONTEXT);
+            assertThat(quiet.resumeToken()).isEqualTo(heartbeat.boundary().token());
+            assertThat(quiet.pendingStartAt()).isEqualTo(cutoff);
+
+            try (var session = f.client().startSession()) {
+                session.withTransaction(() -> {
+                    f.store().editPosition(session,quiet,"manual",Instant.EPOCH,f.captureFence(),f.pipelineFence());
+                    return null;
+                });
+            }
+            var edited = f.store().load(CONTEXT);
+            assertThat(edited.resumeToken()).isEqualTo("manual");
+            assertThat(edited.pendingStartAt()).isEqualTo(cutoff);
+            f.claims().release(f.capture());
+            var replacement = f.claims().acquire(f.capture().key(),new WorkloadOwner("replacement","boot2"),1,TTL).claim();
+            var fence = WorkloadClaimFence.from(replacement);
+            assertThat(f.store().beginCapture(CONTEXT,edited.revision(),1,fence,f.pipelineFence())).hasValue(2);
+            assertThat(f.store().confirmAnchor(CONTEXT,2,"manual",fence,f.pipelineFence())).isTrue();
+            assertThat(f.store().beginWriterRun(CONTEXT,2,"run",roster(),f.pipelineFence())).isTrue();
+            var qualifying = batch(2,1,1,Map.of("orders",0L));
+            assertThat(f.store().recordBatch(qualifying,0,fence,f.pipelineFence())).isTrue();
+            assertThat(f.store().advanceWriter(CONTEXT,2,"run","orders","fast",point(2,0),f.pipelineFence())).isTrue();
+            var partial = f.store().load(CONTEXT);
+            assertThat(partial.resumeToken()).isEqualTo("manual");
+            assertThat(partial.pendingStartAt()).isEqualTo(cutoff);
+
+            assertThat(f.store().advanceWriter(CONTEXT,2,"run","orders","slow",point(2,0),f.pipelineFence())).isTrue();
+            var settled = f.store().load(CONTEXT);
+            assertThat(settled.resumeToken()).isEqualTo(qualifying.boundary().token());
+            assertThat(settled.pendingStartAt()).isNull();
+            assertThat(raw(f)).doesNotContainKey("pendingStartAt");
         });
     }
     @Test void laterCompletedBatchesCannotSkipTheBlockedPrefixAndThenSettleTogether() {
@@ -166,6 +211,31 @@ class MongoDirectChannelStoreIT {
             assertThat(raw(f)).isEqualTo(before); assertThat(f.database().listCollectionNames().into(new ArrayList<>())).containsExactlyInAnyOrderElementsOf(names);
         });
     }
+    @Test void directProgressReadsAndWritesContinueWithoutTheBatchIndex() {
+        withBusiness(f -> {
+            var batches = SystemCollections.DIRECT_BATCHES.on(f.database());
+            var index = SystemCollections.DIRECT_BATCHES.indexes().getFirst();
+            batches.dropIndex(index.indexName());
+            open(f);
+            var commands = new ArrayList<String>();
+            var listener = new com.mongodb.event.CommandListener() {
+                @Override public void commandStarted(com.mongodb.event.CommandStartedEvent event) {
+                    commands.add(event.getCommandName());
+                }
+            };
+            var settings = com.mongodb.MongoClientSettings.builder()
+                    .applyConnectionString(new com.mongodb.ConnectionString(MONGO.getReplicaSetUrl()))
+                    .addCommandListener(listener).build();
+            try (var client = MongoClients.create(settings)) {
+                var direct = store(client, client.getDatabase(f.database().getName()));
+                direct.recordBatch(batch(1, 1, 2, Map.of("orders", 1L)), 0, f.captureFence(), f.pipelineFence());
+                assertThat(direct.pending(CONTEXT, 1)).hasSize(1);
+                assertThat(commands).doesNotContain("listCollections", "listIndexes");
+            }
+            assertThat(batches.listIndexes().into(new ArrayList<>())).noneMatch(row -> index.indexName().equals(row.get("name")));
+        });
+    }
+
     @Test void anIndividuallyCanonicalManifestStillMustMatchTheOriginalCrossResourceReceipt() {
         withBusiness(f -> {
             open(f); var original = batch(1,1,2,Map.of("orders",1L)); f.store().recordBatch(original,0,f.captureFence(),f.pipelineFence());
@@ -276,7 +346,7 @@ class MongoDirectChannelStoreIT {
             var claims = SystemCollections.CACHE_WORKLOAD_CLAIMS.on(f.database()).find().into(new ArrayList<>());
             var batches = SystemCollections.DIRECT_BATCHES.on(f.database()).find().into(new ArrayList<>());
             try (var witness = new MongoCommandWitness(MONGO.getReplicaSetUrl(),f.database().getName(),"delete","direct_batches")) {
-                var guarded = new MongoDirectChannelStore(witness.client,witness.database,BUSINESS,witness::refuseAfterCommand,MongoRateHistoryStore.DEFAULT_RETENTION);
+                var guarded = new MongoDirectChannelStore(witness.client,witness.database,BUSINESS,witness::refuseAfterCommand);
                 assertThatThrownBy(() -> guarded.advanceWriter(CONTEXT,1,"run","orders","slow",point(1,1),f.pipelineFence())).isInstanceOf(TapstateException.class);
                 witness.requireCommand();
             }
@@ -326,7 +396,7 @@ class MongoDirectChannelStoreIT {
     private static Document raw(Fixture f) { return SystemCollections.DIRECT_CHANNEL_OFFSETS.on(f.database()).find().first(); }
     private static void unavailable(Throwable error) { assertThat(error).isInstanceOfSatisfying(TapstateException.class,e -> assertThat(e.code()).isEqualTo(IoError.DIRECT_CHANNEL_UNAVAILABLE)); }
     private static void fenced(Throwable error) { assertThat(error).isInstanceOfSatisfying(TapstateException.class,e -> assertThat(e.code()).isEqualTo(IoError.WORKLOAD_CLAIM_FENCED)); }
-    private static MongoDirectChannelStore store(MongoClient client,MongoDatabase database) { return new MongoDirectChannelStore(client,database,BUSINESS,() -> {},MongoRateHistoryStore.DEFAULT_RETENTION); }
+    private static MongoDirectChannelStore store(MongoClient client,MongoDatabase database) { return new MongoDirectChannelStore(client,database,BUSINESS,() -> {}); }
     private static void withBusiness(Scenario scenario) {
         try (var client = MongoClients.create(MONGO.getReplicaSetUrl())) {
             var database = client.getDatabase("direct_"+UUID.randomUUID().toString().replace("-",""));

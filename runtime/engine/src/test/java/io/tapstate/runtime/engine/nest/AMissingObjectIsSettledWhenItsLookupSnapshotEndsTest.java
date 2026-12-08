@@ -122,19 +122,39 @@ class AMissingObjectIsSettledWhenItsLookupSnapshotEndsTest {
                 .contains(reserved);
     }
 
-    @Test
-    void oldSerializedRootsAreReDeterminedRatherThanAssumedComplete() throws Exception {
-        Fixture f = new Fixture(Map.of("customers", 1L));
+    private RootAssembly legacyRoot() throws Exception {
         try (var input = getClass().getResourceAsStream("/nest/root-uid2-before-missing-object-field.base64")) {
             assertThat(input).isNotNull();
             byte[] original = Base64.getMimeDecoder().decode(input.readAllBytes());
-            assertThat(new String(original, StandardCharsets.ISO_8859_1)).doesNotContain("missingObjectReferences");
+            assertThat(new String(original, StandardCharsets.ISO_8859_1)).doesNotContain("missingObjectReferences", "outputHistory");
             try (var object = new ObjectInputStream(new ByteArrayInputStream(original))) {
                 RootAssembly legacy = (RootAssembly) object.readObject();
                 assertThat(legacy.mayNeedReferenceUpdate()).isTrue();
-                f.roots.save(List.of(1), legacy);
+                assertThat(legacy.outputHistory()).isNull();
+                return legacy;
             }
         }
+    }
+
+    @Test
+    void legacyBytesCannotSupplyAnExplicitKeyEvenAfterTheReferenceArrives() throws Exception {
+        Fixture f = new Fixture(Map.of("customers", 1L));
+        f.roots.save(List.of(1), legacyRoot());
+        f.assembler.withOutputTargets(List.of(
+                new NestBinding.OutputTarget("orders", "orders", "origin", List.of("order_id"), List.of())));
+        Envelope registration = Envelope.insert(1L, "orders", row("order_id", 1, "cust_ref", "missing"), null)
+                .withOrder(new SourceOrder(1, 1));
+        feed(f.lookup, LookupProcessor.REGISTRATIONS, registration);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> f.customerKey("missing", new SourceOrder(2, 1)))
+                .isInstanceOf(io.tapstate.core.common.TapstateException.class);
+        assertThat(f.latest()).isEmpty();
+        assertThat(f.roots.load(List.of(1)).outputHistory()).isNull();
+    }
+
+    @Test
+    void oldSerializedRootsAreReDeterminedRatherThanAssumedComplete() throws Exception {
+        Fixture f = new Fixture(Map.of("customers", 1L));
+        f.roots.save(List.of(1), legacyRoot());
         Envelope registration = Envelope.insert(1L, "orders", row("order_id", 1, "cust_ref", "missing"), null)
                 .withOrder(new SourceOrder(1, 1));
         feed(f.lookup, LookupProcessor.REGISTRATIONS, registration);

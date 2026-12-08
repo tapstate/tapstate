@@ -600,6 +600,12 @@ public final class CanonicalWriter {
             b.scalar("on_full_load", e.onFullLoad().yaml());
         }
         execution(b, e.execution());
+        b.scalarSeq("match_fields", e.matchFields());
+        if (e.matchFieldsByTable() != null && !e.matchFieldsByTable().isEmpty()) {
+            B byTable = new B();
+            new TreeMap<>(e.matchFieldsByTable()).forEach(byTable::scalarSeq);
+            b.put("match_fields_by_table", byTable.build());
+        }
         return b.build();
     }
 

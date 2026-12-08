@@ -445,4 +445,57 @@ class StorageSetupServiceTest {
                     assertThat(refused.args().toString()).doesNotContain("sentinel-secret"); assertThat(refused.getCause()).isNull();
                 });
     }
+    @Test void aLegacyProbeFailureCannotInjectItsOperationIdentityOrMessageIntoLogs() {
+        var f = new Fixture();
+        var unsafe = new StorageSetupScope("cluster", "installation", "unsafe\noperation-secret", 2);
+        f.states.state = new StorageSetupStateStore.Status(unsafe, StorageSetupStateStore.Phase.CONFIG_PREPARED, 0);
+        f.probe = new StorageConnectionProbe() {
+            @Override public StorageBinding.Connection normalize(StorageBinding.Connection input) { return input; }
+            @Override public void test(StorageBinding.Connection input) { throw new TapstateException(IoError.STORE_UNAUTHORIZED, Map.of("secret", "credential-sentinel"), null); }
+            @Override public CacheTestResult testCache(StorageBinding.Connection input) { test(input); return CacheTestResult.emptyDatabase(); }
+        };
+        var logger = java.util.logging.Logger.getLogger(StorageSetupService.class.getName());
+        var records = new ArrayList<java.util.logging.LogRecord>();
+        var handler = new java.util.logging.Handler() {
+            @Override public void publish(java.util.logging.LogRecord record) { records.add(record); }
+            @Override public void flush() {}
+            @Override public void close() {}
+        };
+        logger.addHandler(handler);
+        try {
+            assertThatThrownBy(() -> f.service().test(unsafe, () -> {}, CANDIDATE, StorageSetupService.Layer.CACHE))
+                    .isInstanceOfSatisfying(TapstateException.class, failure -> assertThat(failure.args())
+                            .containsEntry("layer", "CACHE").containsEntry("causeCode", IoError.STORE_UNAUTHORIZED.code()));
+            assertThat(records).singleElement().satisfies(record -> assertThat(record.getMessage())
+                    .contains("operationId=unavailable", "generation=2", "layer=CACHE", "step=UNAVAILABLE")
+                    .doesNotContain("operation-secret", "credential-sentinel"));
+        } finally { logger.removeHandler(handler); }
+    }
+
+    @Test void aTypedProbeFailureLogsItsEvidenceBesideTheVerifiedOperation() {
+        var f = new Fixture();
+        f.probe = new StorageConnectionProbe() {
+            @Override public StorageBinding.Connection normalize(StorageBinding.Connection input) { return input; }
+            @Override public void test(StorageBinding.Connection input) {
+                throw new StorageProbeFailure(IoError.STORE_UNAUTHORIZED, Map.of(), StorageProbeFailure.Step.CONNECT,
+                        StorageProbeFailure.DriverType.SECURITY, -4, StorageProbeFailure.DriverType.COMMAND, 18);
+            }
+            @Override public CacheTestResult testCache(StorageBinding.Connection input) { test(input); return CacheTestResult.emptyDatabase(); }
+        };
+        var logger = java.util.logging.Logger.getLogger(StorageSetupService.class.getName());
+        var records = new ArrayList<java.util.logging.LogRecord>();
+        var handler = new java.util.logging.Handler() {
+            @Override public void publish(java.util.logging.LogRecord record) { records.add(record); }
+            @Override public void flush() {}
+            @Override public void close() {}
+        };
+        logger.addHandler(handler);
+        try {
+            assertThatThrownBy(() -> f.service().test(SCOPE, () -> {}, CANDIDATE, StorageSetupService.Layer.CACHE))
+                    .isInstanceOf(TapstateException.class);
+            assertThat(records).singleElement().satisfies(record -> assertThat(record.getMessage())
+                    .contains("operationId=operation", "generation=1", "layer=CACHE", "step=CONNECT", "cause_code=18"));
+        } finally { logger.removeHandler(handler); }
+    }
+
 }

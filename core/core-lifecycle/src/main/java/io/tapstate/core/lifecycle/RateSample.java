@@ -15,9 +15,9 @@ import java.util.Objects;
  * on the same numbers.
  *
  * <p>{@code counters} holds the pipeline-level totals the flat metrics face carries — records and bytes per
- * direction, errors per code, the driven count — and {@code lag} the per-table delay in seconds. Both are
- * a subset of that face on purpose: what is kept is what a line can be drawn from, and a sample is taken
- * once a minute for fifteen days, so every key in it is paid for twenty thousand times over.
+ * direction, errors per code, the driven count — plus the CDC delivery count and elapsed-time total.
+ * {@code lag} holds the per-table event age in seconds. A sample stores only what a line can be drawn
+ * from. It is taken once a minute for fifteen days, so each key is kept twenty thousand times over.
  *
  * <p>{@code countingSince} says what the counters accumulate from. Two samples with different starts
  * straddle a restart, and a reader differencing them must notice that first: a total that dropped with the
@@ -25,7 +25,19 @@ import java.util.Objects;
  * Absent when the run reported no start, which is a run that has counted nothing.
  */
 public record RateSample(String pipelineId, Instant observedAt, Map<String, Long> counters,
-        Map<String, Long> lag, Instant countingSince) {
+        Map<String, Long> lag, Instant countingSince, StartupEvidence startupEvidence) {
+
+    /** The actual runtime execution and, when verified, the common origin of both outbound counters. */
+    public record StartupEvidence(long jobId, long executionId, Instant zeroAt) {
+        public boolean sameExecution(StartupEvidence other) {
+            return other != null && jobId == other.jobId && executionId == other.executionId;
+        }
+    }
+
+    public RateSample(String pipelineId, Instant observedAt, Map<String, Long> counters,
+            Map<String, Long> lag, Instant countingSince) {
+        this(pipelineId, observedAt, counters, lag, countingSince, null);
+    }
 
     public RateSample {
         Objects.requireNonNull(pipelineId, "pipelineId");

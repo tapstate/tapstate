@@ -51,6 +51,16 @@ bad()  { printf '  FAIL  %s\n        %s\n' "$1" "$2"; failed=$((failed + 1)); }
 has()    { if grep -qE -- "$3" <<<"$(job "$2")"; then ok "$1"; else bad "$1" "job '$2' has no line matching /$3/"; fi }
 hasnt()  { if grep -qE -- "$3" <<<"$(job "$2")"; then bad "$1" "job '$2' still matches /$3/: $(grep -E -- "$3" <<<"$(job "$2")" | head -1)"; else ok "$1"; fi }
 
+smoke_guard() {
+  local step="$2"
+  # shellcheck disable=SC2016  # match the workflow expression literally
+  if grep -F -A1 -- "- name: $step" <<<"$(job "$1")" | grep -Fxq '        if: ${{ !inputs.skip-smoke }}'; then
+    ok "$step follows the shared smoke input"
+  else
+    bad "$step follows the shared smoke input" "the smoke step is missing its skip-smoke guard"
+  fi
+}
+
 # --- the approval is upstream of everything irreversible -------------------------------------------
 has "the publish job waits on the approval" publish 'needs:.*approve'
 has "the approval waits for the Cloud dev candidate" approve 'needs:.*cloud-dev'
@@ -60,9 +70,10 @@ has "Cloud dev reuses its existing workflow" cloud-dev 'uses: [.]\/[.]github/wor
 has "Cloud dev consumes the selected release version" cloud-dev 'version:.*needs[.]version[.]outputs[.]version'
 has "Cloud dev consumes the frozen Tapstate commit" cloud-dev 'source-sha:.*needs[.]version[.]outputs[.]sha'
 has "Cloud dev consumes the frozen Web commit" cloud-dev 'web-sha:.*needs[.]version[.]outputs[.]web_sha'
-for j in cloud-dev approve publish; do
-  hasnt "$j cannot bypass a failed prerequisite" "$j" '^    (if:|continue-on-error:)'
-done
+has "Cloud dev only runs when requested" cloud-dev '^      && inputs[.]build-cloud-dev$'
+has "approval only treats Cloud dev as optional when disabled" approve "!inputs[.]build-cloud-dev.*needs[.]cloud-dev[.]result == 'skipped'"
+has "publish requires successful approval" publish "needs[.]approve[.]result == 'success'"
+hasnt "publish cannot tolerate a failure" publish '^    continue-on-error:'
 has "cleanup waits until Cloud dev has stopped" cleanup 'needs:.*cloud-dev'
 has "cleanup waits until approval has concluded" cleanup 'needs:.*approve'
 
@@ -159,6 +170,7 @@ has   "the original publish archives remain unchanged" cloud-image 'sha256sum \-
 has   "real container smoke receives immutable image IDs" cloud-image 'cloud-image-smoke[.]sh "\$\{images\[0\]\}" "\$\{images\[1\]\}"'
 hasnt "runtime proof cannot rebuild the checked image" cloud-image '(^|[[:space:]])\-\-build([[:space:]]|$)'
 hasnt "a failed runtime proof cannot be ignored" cloud-image 'continue-on-error:|cloud-image-smoke[.]sh.*\|\|'
+smoke_guard cloud-image "run both checked images with their real Boot entrypoints"
 
 cloud_verify_at="$(job cloud-image | grep -n 'verify-image[.]py' | head -1 | cut -d: -f1)"
 onprem_verify_at="$(job cloud-image | grep -n 'onprem-web-provenance-check[.]json' | head -1 | cut -d: -f1)"
@@ -288,15 +300,18 @@ has "and retires the request it made of the documentation site" cleanup 'docs-re
 # ordering stands, and the attempt is made atomic from the other end instead.
 has "and retires the image it pushed"         cleanup 'packages/container/.*versions'
 has "and holds the permission to do that"     cleanup 'packages: write'
-# Every one of the three is guarded on nothing having been published, and the image is the one where
-# getting that wrong deletes the image out from under a release that DID go out. A step-level `if:`
-# is invisible to a grep over the whole job, so what is pinned is that there are three of them: drop
-# the guard from the new step and this is 2.
-if [ "$(job cleanup | grep -cE "publish[.]result != 'success'")" = 3 ]; then
-  ok "each of the three is guarded on nothing having been published"
+# Draft and documentation cleanup stay behind the publication guard. Image cleanup also requires
+# publication to have started so an attempt that never reached it cannot delete a versioned image.
+if [ "$(job cleanup | grep -cE "publish[.]result != 'success'")" = 2 ]; then
+  ok "draft and documentation cleanup require an unpublished release"
 else
-  bad "each of the three is guarded on nothing having been published" \
-      "wanted 3 (draft, documentation request, image), got $(job cleanup | grep -cE "publish[.]result != 'success'")"
+  bad "draft and documentation cleanup require an unpublished release" "expected two step-level guards"
+fi
+if grep -A1 -F 'name: retire the image this attempt pushed' <<<"$(job cleanup)" |
+   grep -Fxq "        if: needs.publish.result == 'failure' || needs.publish.result == 'cancelled'"; then
+  ok "image cleanup requires a failed or cancelled publication job"
+else
+  bad "image cleanup requires a failed or cancelled publication job" "missing the attempt guard"
 fi
 
 # --- one dispatch: the pin is this workflow's own first job ----------------------------------------
@@ -322,10 +337,22 @@ for j in version satellites; do
 done
 has "and refuses a branch that exists"    version 'already exists'
 
-# Gate 2 is the only one of the six with no step of its own: it is the smokes in `cli-native`, and it
-# blocks by being something the gate needs. Both halves are asserted, because either one going away
-# retires the gate in silence -- drop the smokes and the job still builds and still passes; drop the
-# dependency and a red smoke stops blocking anything downstream of it.
+# The Nightly verdict precedes the production builds, which still verify their own assets.
+has "the pin checks required CI against the exact source SHA" version 'checks-on-commit[.]sh'
+has "only the latest line uses the optional main CI check" version "if: inputs[.]check-main-ci && inputs[.]maintenance-tag == ''"
+hasnt "the release gates temporarily omit required main CI lookups" gates 'checks-on-commit[.]sh|\-\-from-ruleset|required CI green'
+has "the Nightly gate follows the short pin job" nightly '^    needs: version$'
+has "the release derives maintenance sources from the base tag" version 'release-maintenance[.]py'
+hasnt "the release no longer accepts a dispatch commit" version 'inputs[.]commit'
+has "the Nightly gate receives the pinned source" nightly 'SOURCE_SHA:.*needs[.]version[.]outputs[.]sha'
+has "the Nightly gate runs the dispatch-and-reuse helper" nightly 'run: python3 [.]github/scripts/release-nightly[.]py'
+has "cleanup observes the Nightly gate" cleanup 'needs:.*nightly'
+has "maintenance always requires Nightly" nightly "if: inputs[.]check-nightly [|][|] inputs[.]maintenance-tag != ''"
+for j in cli-native release-images; do
+  has "$j waits for the Nightly gate" "$j" 'needs:.*nightly'
+  has "$j skips repeated smoke in Release" "$j" '^      skip-smoke: true$'
+  has "$j only treats Nightly as optional when disabled" "$j" "!inputs[.]check-nightly.*needs[.]nightly[.]result == 'skipped'"
+done
 has "the native build uses the shared workflow" cli-native 'uses: [.]\/[.]github/workflows/cli-native\.yml'
 has "and uses the pinned source" cli-native 'source-sha: \$\{\{ needs\.version\.outputs\.sha \}\}'
 has "and uses the computed release version" cli-native 'release-version: \$\{\{ needs\.version\.outputs\.version \}\}'
@@ -336,38 +363,22 @@ has "the installer comes from the workflow revision or PR head" cli-native 'ref:
 has "the native build can select an older release source" cli-native 'ref: \$\{\{ inputs\.source-sha \}\}'
 has "the native CLI smoke runs" cli-native 'native-smoke\.sh'
 has "and so does the sidecar smoke" cli-native 'mcp-smoke\.sh'
+smoke_guard cli-native "native smoke (black-box against the produced binary, offline + online)"
+smoke_guard cli-native "MCP stdio smoke (Boot JAR sidecar)"
 workflow="$workflow_saved"
-has "and a red smoke blocks the gate" gates 'needs:.*cli-native'
+has "the release gate requires the CLI distribution build" gates 'needs:.*cli-native'
 
 # --- the gate is upstream of the draft -------------------------------------------------------------
-has "the draft waits on the gate"             draft  'needs:.*gates'
-has "the gate waits on the full reactor"       gates  'needs:.*reactor-regression'
-has "the reactor verifies the release commit" reactor-regression 'source-sha:.*needs[.]version[.]outputs[.]sha'
-has "the gate waits on the connector lane"    gates  'needs:.*connectors'
-has "the gate waits on the performance lane" gates  'needs:.*join-perf'
-# The slow lane starts alongside the build, not after it, which is the only reason its ~38 minutes
-# overlap the release rather than being added to it. "Not after the gate" is too weak a way to say
-# that -- waiting on the build instead would cost the same and still satisfy it -- so what is pinned
-# is that it waits on the version and nothing else.
-if [ "$(job connectors | grep -cE '^    needs: version[ \t]*$')" = 1 ]; then
-  ok "the connector lane starts as early as it can"
-else
-  bad "the connector lane starts as early as it can" \
-      "wanted exactly 'needs: version', got: $(job connectors | grep -E '^    needs:' | head -1)"
-fi
+has "the draft waits on the gate" draft 'needs:.*gates'
+has "the release gate requires the Nightly result" gates 'needs:.*nightly'
+for j in reactor-regression connectors join-perf; do
+  hasnt "Release has no standalone $j job" "$j" '.'
+done
 has  "the draft uses the release notes it assembles" draft 'body_path: release-notes[.]md'
 has  "and GitHub appends its own list"        draft  'generate_release_notes: true'
 
 # The draft is a draft, and creates no tag until somebody publishes it.
 has "the release starts as a draft"           draft  'draft: true'
-
-# --- the roadmap is written after the release, and never holds one back -------------------------
-# Both halves are one edit away from inverting. Drop `continue-on-error` and a board the credential
-# cannot reach turns every release run red -- after the release is already out, so the red says to
-# re-run a publish that must not be re-run. Move it off `publish` and it marks work Shipped that a
-# rejected approval means nobody ever received.
-has "the roadmap job is allowed to fail"        roadmap 'continue-on-error: true'
-has "and it writes the board only once the release is out" roadmap 'needs: \[version, publish\]'
 
 # --- the version write-back runs for the newest line and no other -------------------------------
 # The condition is the whole job. Opening the write-back for a fix to an older line walks the default
@@ -376,22 +387,26 @@ has "and it writes the board only once the release is out" roadmap 'needs: \[ver
 # look twice. Whether a release is the newest line is decided elsewhere and has its own cases; what is
 # unheld without this one is that the job asks. Deleting the `if` leaves the workflow valid, every
 # other case here passing, and the failure arriving as a version number nobody can explain.
-has "the write-back only opens for the newest line" write-back "if: needs.version.outputs.is_latest == 'true'"
+has "the write-back only opens for the newest line" write-back "needs[.]version[.]outputs[.]is_latest == 'true'"
 
-for j in release-images connectors join-perf; do
-  has "$j receives the exact release commit" "$j" 'source-sha:.*needs[.]version[.]outputs[.]sha'
-  hasnt "$j cannot ignore a failed run" "$j" '^    (if:|continue-on-error:)'
-done
+has "the image build receives the exact release commit" release-images 'source-sha:.*needs[.]version[.]outputs[.]sha'
 has "release calls the shared image workflow" release-images 'uses: .*release-images[.]yml'
+hasnt "production release cannot run in OP candidate mode" release-images 'onprem-only:'
 has "the shared image workflow receives the frozen Web commit" release-images 'web-sha:.*needs[.]version[.]outputs[.]web_sha'
 has "the shared image workflow receives the release version" release-images 'release-version:.*needs[.]version[.]outputs[.]version'
-has "release calls the shared connector workflow" connectors 'uses: .*real-connectors[.]yml'
-has "release calls the full join performance workflow" join-perf 'uses: .*join-perf[.]yml'
-hasnt "the release gate cannot ignore failed prerequisites" gates '^    (if:|continue-on-error:)'
+hasnt "the release gate cannot tolerate failed prerequisites" gates '^    continue-on-error:'
 for j in server-image cloud-server-jar cloud-image; do
   has "$j checks out the caller's immutable source" "$j" 'ref:.*inputs[.]source-sha'
-  hasnt "$j cannot ignore a failed build or smoke" "$j" '^    (if:|continue-on-error:)'
+  hasnt "$j cannot ignore a failed build or smoke" "$j" '^    continue-on-error:'
 done
+for j in server-image cloud-image; do
+  hasnt "$j retains its default success guard" "$j" '^    if:'
+done
+if [[ "$(job cloud-server-jar | grep '^    if:')" == "    if: \${{ !inputs.onprem-only }}" ]]; then
+  ok "the Cloud build only skips in explicit OP candidate mode"
+else
+  bad "the Cloud build only skips in explicit OP candidate mode" "unexpected Cloud job guard"
+fi
 
 # --- everything is built from the commit the version job resolved -------------------------------
 # The `commit` input is what makes a release from an older line possible at all, and it defaults to
@@ -437,11 +452,16 @@ triggers() {
   awk '/^on:$/ { inside = 1; next } /^[^ ]/ { inside = 0 }
        inside && /^  [a-z_]+:/ { sub(/:.*/, ""); sub(/^  /, ""); print }' "$1" | sort
 }
-if [ "$(triggers "$nightly")" = $'schedule\nworkflow_dispatch' ] &&
-   grep -qF -- '- cron: "0 10 * * *"' "$nightly"; then
-  ok "Nightly is scheduled for 18:00 Shanghai time or manually dispatched"
+feature="$here/../workflows/nightly-feature-test.yml"
+basic="$here/../workflows/nightly-basic-test.yml"
+if [ "$(triggers "$nightly")" = workflow_dispatch ] &&
+   [ "$(triggers "$feature")" = $'workflow_call\nworkflow_dispatch' ] &&
+   [ "$(triggers "$basic")" = $'workflow_call\nworkflow_dispatch\nworkflow_run' ] &&
+   [ "$(triggers "$here/../workflows/nightly-batch.yml")" = workflow_dispatch ] &&
+   grep -qF -- 'nightly_batch_control.py' "$here/../workflows/pipeline-performance-health.yml"; then
+  ok "Nightly is dispatched by health reconciliation or manually"
 else
-  bad "Nightly is scheduled for 18:00 Shanghai time or manually dispatched" "unexpected Nightly triggers"
+  bad "Nightly is dispatched by health reconciliation or manually" "unexpected Nightly triggers"
 fi
 for helper in release-images real-connectors; do
   if [ "$(triggers "$here/../workflows/$helper.yml")" = workflow_call ]; then
@@ -457,17 +477,36 @@ else
 fi
 release_workflow="$workflow"
 workflow="$nightly"
-has "Nightly verifies the run commit" reactor-regression 'source-sha:.*github[.]sha'
-hasnt "Nightly reactor execution is independent" reactor-regression '^    needs:'
+has "Nightly validates the explicit source against default branch history" source 'git merge-base --is-ancestor'
+has "Nightly verifies the resolved commit" reactor-regression 'source-sha:.*needs[.]source[.]outputs[.]sha'
+has "Nightly selects the OP mode from an explicit Web commit" release-images 'onprem-only:.*inputs[.]candidate-op-web-sha'
+has "the candidate Web commit must be a full SHA" prepare 'web_sha.*\[0-9a-f\].*40'
+for job_id in reactor-regression real-connectors cli-native gate-selftests distribution; do
+  has "$job_id is omitted from the OP candidate run" "$job_id" '^    if:.*!inputs[.]candidate-op-web-sha'
+done
+has "Nightly Maven resolves against the pinned source" maven-inputs 'source-sha:.*needs[.]source[.]outputs[.]sha'
+has "Nightly reactor waits for the shared Maven inputs" reactor-regression '^    needs:.*maven-inputs'
+has "Nightly connectors wait for the shared Maven inputs" real-connectors '^    needs:.*maven-inputs'
+has "Nightly requires Maven input preparation" verify-full-nightly 'needs:.*maven-inputs'
+has "the failure alert names Maven input preparation" notify-feishu 'failed[+]=[(]maven-inputs[)]'
 has "the failure alert observes reactor regression" notify-feishu 'needs:.*reactor-regression'
 has "the failure alert names reactor regression" notify-feishu 'failed[+]=[(]reactor-regression[)]'
-for j in real-connectors join-perf cli-native release-images; do
+for j in real-connectors cli-native release-images; do
   has "Nightly calls the shared $j workflow" "$j" "uses: .*${j}[.]yml"
-  has "Nightly pins $j to the event commit" "$j" 'source-sha:.*github[.]sha'
+  has "Nightly pins $j to the resolved commit" "$j" 'source-sha:.*needs[.]prepare[.]outputs[.]source-sha'
+  has "Nightly requires $j in the complete suite" verify-full-nightly "needs:.*$j"
   has "the failure alert observes $j" notify-feishu "needs:.*$j"
 done
+hasnt "Nightly omits the standalone Join performance matrix" join-perf '.'
+hasnt "Nightly completion excludes the Join performance matrix" verify-full-nightly 'join-perf'
+hasnt "Nightly alerts exclude the Join performance matrix" notify-feishu 'join-perf|JOIN_PERF'
 for j in prepare gate-selftests distribution; do
   has "the failure alert observes $j" notify-feishu "needs:.*$j"
+done
+has "Nightly requires the reactor in the complete suite" verify-full-nightly 'needs:.*reactor-regression'
+has "Nightly requires every full-suite dependency to pass" verify-full-nightly 'all.*result == "success"'
+for j in cli-native release-images; do
+  hasnt "Nightly keeps $j smoke enabled" "$j" 'skip-smoke:'
 done
 has "Nightly runs the release script self-tests" gate-selftests 'run:.*release-gate-selftests[.]sh'
 has "Nightly checks the complete assembled distribution" distribution 'bash .*prepare-release-distribution[.]sh'
@@ -478,11 +517,70 @@ if grep -qE 'contents: write|packages: write|gh release create|docker push|softp
 else
   ok "Nightly does not publish or register a release"
 fi
+workflow="$feature"
+has "Feature uses the source resolver" source 'nightly-source[.]py'
+has "Feature selects its reactor partition" reactor-regression 'nightly-lane: feature'
+has "Feature selects its connector partition" real-connectors 'nightly-lane: feature'
+has "Feature retains full build and distribution admission" verify-full-feature 'needs:.*cli-native.*release-images.*distribution'
+hasnt "Feature has no group notification job" notify-feishu '.'
+workflow="$basic"
+if sed -n '/^run-name:/,/^on:/p' "$basic" | grep -qF "github.event.workflow_run.run_attempt == 1" &&
+   grep -qF 'Nightly Basic Test (ineligible predecessor)' "$basic"; then
+  ok "ineligible successors cannot acquire a full Basic release title"
+else
+  bad "ineligible successors cannot acquire a full Basic release title" "manual or rerun predecessors would pollute complete release candidates"
+fi
+has "Basic uses the source resolver" source 'nightly-source[.]py'
+has "Basic selects its reactor partition" reactor-regression 'nightly-lane: basic'
+has "Basic selects its connector partition" real-connectors 'nightly-lane: basic'
+has "Basic independently requires its own test jobs" verify-full-basic 'needs:.*reactor-regression.*real-connectors'
+has "Basic requires every own dependency" verify-full-basic 'all.*result == "success"'
+has "Basic notification can resolve the scheduled source" notify-feishu 'fetch-depth: 0'
+has "Basic group notification requires the daily handoff" notify-feishu "if:.*github[.]event_name == 'workflow_run'"
+has "Basic group notification excludes reruns" notify-feishu "if:.*github[.]run_attempt == '1'"
+has "Basic notification has a bounded delivery budget" notify-feishu 'timeout-minutes: 5'
+has "Basic sends both test outcomes" notify-feishu 'if:.*always[(][)]'
+has "Basic publishes failure when its full check was prevented from running" notify-feishu "RESULT: .*verify-full-basic[.]result == 'skipped' && 'failure'"
+for suite in "$basic" "$feature"; do
+  if sed -n '/^run-name:/,/^on:/p' "$suite" | grep -qF "github.ref == format('refs/heads/{0}', github.event.repository.default_branch)"; then
+    ok "$(basename "$suite") restricts the full dispatch title to the default branch"
+  else
+    bad "$(basename "$suite") restricts the full dispatch title to the default branch" "a diagnostic run can appear to have the complete release profile"
+  fi
+done
+workflow="$here/../workflows/nightly-batch.yml"
+for lane in basic feature; do
+  has "Batch starts $lane without waiting for the other suite" "$lane" '^    needs: source$'
+  has "Batch gives $lane the same pinned source" "$lane" 'batch-source:.*needs[.]source[.]outputs[.]sha'
+  has "Batch delegates $lane to its existing suite" "$lane" "uses: .*nightly-$lane-test[.]yml"
+done
+workflow="$here/../workflows/pipeline-performance.yml"
+# shellcheck disable=SC2016  # Match the workflow expression literally.
+if job prepare | sed -n '/name: Select and allocate formal cases/,/uses: actions\/upload-artifact/p' | grep -qF 'GH_TOKEN: ${{ github.token }}'; then
+  ok "performance source-lineage query has its own token"
+else
+  bad "performance source-lineage query has its own token" "the selection step cannot read its Feature root"
+fi
+workflow="$here/../workflows/reactor-regression.yml"
+# shellcheck disable=SC2016  # Match the deferred shell variable literally.
+has "reactor validates the requested partition" verify-regression 'expected="nightly-\$NIGHTLY_LANE"'
+has "reactor preserves fixture selection for older source planners" test-shards 'if: startsWith.*matrix[.]shard.*e2e-'
+has "reactor preserves the original App input context" test-shards 'if.*SHARD.*== app-'
 workflow="$here/../workflows/join-perf.yml"
 has "the shared Join workflow checks out the requested commit" join-perf 'ref:.*inputs[.]source-sha'
-has "the shared Join workflow runs all eleven scenarios" join-perf 'joinperf.scenarios=F1,F2,I1,I2,I3,I4,R1,R2,R3,R4,R5'
-has "the shared Join workflow runs all three tiers" join-perf 'joinperf.tiers=hot,mixed,cold'
-has "the shared Join workflow requires the complete result" join-perf 'rows.*-lt 34'
+has "the shared Join workflow invokes the matrix runner" join-perf 'run: bash [.]github/scripts/join-perf[.]sh$'
+join_runner="$here/join-perf.sh"
+if grep -Eq '^[[:space:]]*-Djoinperf[.]scenarios=F1,F2,I1,I2,I3,I4,R1,R2,R3,R4,R5[[:space:]]' "$join_runner"; then
+  ok "the Join runner runs all eleven scenarios"
+else
+  bad "the Join runner runs all eleven scenarios" "the runner has an incomplete scenario set"
+fi
+if grep -Eq '^[[:space:]]*-Djoinperf[.]tiers=hot,mixed,cold[[:space:]]' "$join_runner"; then
+  ok "the Join runner runs all three tiers"
+else
+  bad "the Join runner runs all three tiers" "the runner has an incomplete tier set"
+fi
+has "the shared Join workflow requires the complete result" join-perf 'rows.*-ne 34'
 hasnt "the shared Join workflow cannot ignore a failing suite" join-perf 'continue-on-error:'
 workflow="$release_workflow"
 
@@ -491,6 +589,30 @@ if python3 "$here/release-cloud-dev-gates-test.py"; then
 else
   bad "the actual distribution-completeness check blocks Cloud dev publication" \
       "the release dependency graph or one of its negative controls failed"
+fi
+
+if python3 "$here/release-maintenance-test.py"; then
+  ok "maintenance resolution uses the exact reviewed refs across repositories"
+else
+  bad "maintenance resolution uses the exact reviewed refs across repositories" "see fixture failures above"
+fi
+
+if python3 "$here/release-nightly-test.py"; then
+  ok "the Nightly gate distinguishes complete evidence from runs that cannot authorize a release"
+else
+  bad "the Nightly gate distinguishes complete evidence from runs that cannot authorize a release" "the Actions API fixture checks failed"
+fi
+
+has "Sonar refresh follows publication and post-publication work" release-sonar 'needs:.*publish, satellites, cloud-ghcr, write-back'
+has "Sonar refresh requires successful publication" release-sonar "needs[.]publish[.]result == 'success'"
+has "Sonar refresh only runs for the latest release line" release-sonar "needs[.]version[.]outputs[.]is_latest == 'true'"
+has "the pinned commit must support the Sonar release profile" version "grep -q .*release-sonar:.*[.]github/workflows/ci[.]yml"
+has "Sonar refresh leaves legacy CI definitions to the tag push" release-sonar "needs[.]version[.]outputs[.]release_sonar == 'true'"
+has "cleanup waits for the Sonar refresh" cleanup 'needs:.*release-sonar'
+if python3 "$here/release-sonar-test.py"; then
+  ok "Sonar refresh dispatch, retry and version handling"
+else
+  bad "Sonar refresh dispatch, retry and version handling" "the offline release SonarQube fixtures failed"
 fi
 
 printf '\n%s passed, %s failed\n' "$passed" "$failed"

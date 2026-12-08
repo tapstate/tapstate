@@ -3,25 +3,26 @@ package io.tapstate.control.core;
 import io.tapstate.core.catalog.CatalogEntryReader;
 import io.tapstate.core.catalog.ConnectorCatalogEntry;
 import io.tapstate.core.catalog.TapstateCatalog;
+import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.dsl.DslError;
 import io.tapstate.core.dsl.DslException;
 import io.tapstate.core.dsl.DslParser;
 import io.tapstate.core.lifecycle.PipelineState;
-import io.tapstate.core.model.Resource;
 import io.tapstate.core.model.FromClause;
 import io.tapstate.core.model.FromRef;
 import io.tapstate.core.model.PipelineResource;
-import io.tapstate.core.model.Step;
+import io.tapstate.core.model.Resource;
 import io.tapstate.core.model.SourceResource;
+import io.tapstate.core.model.Step;
 import io.tapstate.core.model.canonical.CanonicalHash;
 import io.tapstate.core.model.canonical.CanonicalWriter;
-import io.tapstate.core.common.TapstateException;
-import io.tapstate.spi.store.ArtifactStore;
 import io.tapstate.spi.store.ArtifactBatchWrite;
 import io.tapstate.spi.store.ArtifactMutation;
+import io.tapstate.spi.store.ArtifactStore;
 import io.tapstate.spi.store.ArtifactWrite;
 import io.tapstate.spi.store.AuditRecord;
 import io.tapstate.spi.store.AuditStore;
+import io.tapstate.spi.store.ConnectionTestResult;
 import io.tapstate.spi.store.IoError;
 import io.tapstate.spi.store.StoredArtifactRecord;
 import org.junit.jupiter.api.Test;
@@ -34,6 +35,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -78,6 +80,18 @@ class ApplyServiceTest {
         }
     }
 
+    private enum StoreRefusal implements io.tapstate.core.common.TapstateErrorCode {
+        RETIREMENT_REQUIRED;
+
+        @Override public String code() { return io.tapstate.core.common.StoreErrorDefinitions.PIPELINE_RETIREMENT_REQUIRED.code(); }
+        @Override public io.tapstate.core.common.Severity severity() {
+            return io.tapstate.core.common.StoreErrorDefinitions.PIPELINE_RETIREMENT_REQUIRED.severity();
+        }
+        @Override public java.util.Set<String> placeholders() {
+            return io.tapstate.core.common.StoreErrorDefinitions.PIPELINE_RETIREMENT_REQUIRED.parameters();
+        }
+    }
+
     // A guaranteed-valid mongodb source used as a pure connection (X18 dual-role: no mode / tables).
     private static final String TGT_MG = """
             version: tapstate/v1
@@ -86,6 +100,214 @@ class ApplyServiceTest {
             connector: mongodb
             config: { uri: "mongodb://10.30.0.11:27017/ods", auth_source: admin }
             """;
+
+    private static final String CDC_MG = TGT_MG + "mode: cdc\ntables: [orders]\n";
+
+    @Test
+    void publishingAnOlderNestEnablesArrayTrackingWithoutRewritingItOnUnrelatedApply() {
+        String pipeline = nestPipeline(null);
+        store.saveAll(List.of(new DslParser().parse(pipeline)));
+        service.apply("author", List.of(draft(NEST_SOURCE), draft(TGT_MG)));
+        assertThat(stored("nested_orders")).doesNotContain("trackKeyChanges:");
+
+        service.apply("author", nestBatch(null));
+
+        assertThat(stored("nested_orders")).contains("trackKeyChanges: true");
+    }
+
+    @Test
+    void publishingARollupTracksKeysAndKeepsAnExplicitOptOut() {
+        String rollup = nestPipeline(null).replace("as: array", "as: rollup")
+                .replace("path: orders", "rollup: { order_count: { count: true } }");
+        service.apply("author", List.of(draft(NEST_SOURCE), draft(TGT_MG), draft(rollup)));
+        assertThat(stored("nested_orders")).contains("trackKeyChanges: true");
+
+        String optedOut = rollup.replace("as: rollup", "as: rollup\n          trackKeyChanges: false");
+        service.apply("author", List.of(draft(NEST_SOURCE), draft(TGT_MG), draft(optedOut)));
+
+        assertThat(stored("nested_orders")).contains("trackKeyChanges: false");
+    }
+
+    @Test
+    void publishingAnAppendNestLeavesAnOmittedTrackingSwitchOff() {
+        String append = nestPipeline(null).replace("key: [id]", "key: [id]\n      mode: append");
+        service.apply("author", List.of(draft(NEST_SOURCE), draft(TGT_MG), draft(append)));
+
+        assertThat(stored("nested_orders")).contains("mode: append").doesNotContain("trackKeyChanges:");
+    }
+
+    @Test
+    void countsOnlyNewlyCommittedPipelinesAcrossRepeatedWorkspaceApplies() {
+        var creations = new ArrayList<PipelineResource>();
+        service.onPipelineCreatedWithDefinition(creations::add);
+        var batch = nestBatch(null);
+        service.apply("author", batch);
+        service.apply("author", batch);
+        assertThat(creations).singleElement().satisfies(pipeline -> {
+            assertThat(pipeline.id()).isEqualTo("nested_orders");
+            assertThat(pipeline.serve()).isNotNull();
+            assertThat(pipeline.view()).isNull();
+        });
+    }
+
+    @Test
+    void measuresCreatedPipelinesOnceAndRecordsATypedCreationRefusal() {
+        var calls = new ArrayList<String>();
+        var retry = new AnalyticsRetry(java.util.UUID.randomUUID(), 1);
+        service.onPipelineCreationAttempt((context, pipeline) -> {
+            calls.add(context == null ? "batch_start" : "retry_start");
+            return new PipelineDraftService.FirstPublicationAttempt() {
+                @Override public void created(PipelineResource definition) {
+                    calls.add("created");
+                }
+
+                @Override public void failed(io.tapstate.core.common.TapstateErrorCode code, Phase phase,
+                        PipelineResource definition) {
+                    assertThat(code).isEqualTo(PipelineError.ALREADY_EXISTS);
+                    assertThat(phase).isEqualTo(Phase.ARTIFACT_WRITE);
+                    calls.add("failed");
+                }
+            };
+        });
+        var batch = nestBatch(null);
+        service.apply("author", batch);
+        service.apply("author", batch);
+        var stored = store.get("nested_orders").orElseThrow();
+        assertThat(service.create("author", stored, ControlOperations.PIPELINE_CREATE, retry).write().appliedSuccessfully())
+                .isFalse();
+        assertThat(calls).containsExactly("batch_start", "created", "retry_start", "failed");
+    }
+
+    @Test
+    void reportsConfirmedStoreRollbackForTypedAndBatchPipelineCreation() {
+        service.apply("author", List.of(draft(NEST_SOURCE), draft(TGT_MG)));
+        var pipeline = new DslParser().parse(nestPipeline(null));
+        var code = StoreRefusal.RETIREMENT_REQUIRED;
+        var refusal = new TapstateException(code, Map.of("pipeline", "rebuilt_dependency"), null);
+        var nextFailure = new java.util.concurrent.atomic.AtomicReference<RuntimeException>(refusal);
+        ArtifactStore refusingStore = new ArtifactStore() {
+            @Override public Optional<Resource> get(String id) { return store.get(id); }
+            @Override public List<Resource> list() { return store.list(); }
+            @Override public void saveAll(List<Resource> values) { throw nextFailure.get(); }
+            @Override public ArtifactBatchWrite writeAll(List<ArtifactWrite> writes) { throw nextFailure.get(); }
+        };
+        var observed = new ApplyService(TapstateCatalog::load, refusingStore, new AuditGate(auditStore, FIXED_CLOCK),
+                new EmptySchemaStore(), PlanAdvisories.none(), SchemaDerivation.none());
+        var events = new ArrayList<String>();
+        observed.onPipelineCreationAttempt((retry, definition) -> {
+            events.add("start");
+            return new PipelineDraftService.FirstPublicationAttempt() {
+                @Override public void created(PipelineResource created) { events.add("success"); }
+                @Override public void failed(io.tapstate.core.common.TapstateErrorCode failure, Phase phase, PipelineResource definition) {
+                    assertThat(failure).isSameAs(code);
+                    assertThat(phase).isEqualTo(Phase.ARTIFACT_WRITE);
+                    events.add("failed");
+                }
+            };
+        });
+
+        assertThatThrownBy(() -> observed.create("author", pipeline, ControlOperations.PIPELINE_CREATE)).isSameAs(refusal);
+        assertThat(events).containsExactly("start", "failed");
+        events.clear();
+        assertThatThrownBy(() -> observed.apply("author", nestBatch(null))).isSameAs(refusal);
+        assertThat(events).containsExactly("start", "failed");
+        assertThat(store.get("nested_orders")).isEmpty();
+        for (var unconfirmed : List.of(
+                new TapstateException(IoError.STORE_UNAVAILABLE, Map.of("detail", "unconfirmed transport"), null),
+                new TapstateException(IoError.PIPELINE_COMMIT_OUTCOME_UNKNOWN, Map.of("pipeline", "nested_orders"), null),
+                new IllegalStateException("programmer failure fixture"))) {
+            nextFailure.set(unconfirmed);
+            events.clear();
+            assertThatThrownBy(() -> observed.create("author", pipeline, ControlOperations.PIPELINE_CREATE)).isSameAs(unconfirmed);
+            assertThat(events).containsExactly("start");
+            events.clear();
+            assertThatThrownBy(() -> observed.apply("author", nestBatch(null))).isSameAs(unconfirmed);
+            assertThat(events).containsExactly("start");
+        }
+    }
+
+    @Test
+    void materializesThePreImageDefaultOnceAndPreservesAnExplicitFalse() {
+        var probes = new AtomicInteger();
+        ApplyService preImage = withPreImageProbe(probes, true, "boolean");
+        preImage.apply("bob", List.of(draft(CDC_MG)));
+        assertThat(((SourceResource) store.get("tgt_mg").orElseThrow()).config()).containsEntry("preImage", true);
+        assertThat(preImage.validate(List.of(draft(CDC_MG))).outcomes()).singleElement()
+                .extracting(ArtifactOutcome::change).isEqualTo(ArtifactOutcome.Change.UNCHANGED);
+        assertThat(preImage.apply("bob", List.of(draft(CDC_MG))).outcomes()).singleElement()
+                .extracting(ArtifactOutcome::change).isEqualTo(ArtifactOutcome.Change.UNCHANGED);
+
+        String disabled = CDC_MG.replace("auth_source: admin", "auth_source: admin, preImage: false");
+        preImage.apply("bob", List.of(draft(disabled)));
+        assertThat(preImage.apply("bob", List.of(draft(CDC_MG))).outcomes()).singleElement()
+                .extracting(ArtifactOutcome::change).isEqualTo(ArtifactOutcome.Change.UNCHANGED);
+        preImage.create("bob", new DslParser().parse(disabled.replace("tgt_mg", "opt_out")));
+        assertThat(((SourceResource) store.get("opt_out").orElseThrow()).config()).containsEntry("preImage", false);
+        assertThat(probes.get()).isEqualTo(1);
+    }
+
+    @Test
+    void requiresBothConnectorDeclarationAndConnectionCapabilityWithoutBackfillingExistingSources() {
+        var probes = new AtomicInteger();
+        Resource legacy = new DslParser().parse(CDC_MG.replace("tgt_mg", "legacy"));
+        store.save(legacy);
+        ApplyService preImage = withPreImageProbe(probes, true, "boolean");
+        preImage.apply("bob", List.of(draft(CDC_MG.replace("tgt_mg", "legacy"))));
+        assertThat(store.get("legacy")).contains(legacy);
+        assertThat(probes.get()).isZero();
+
+        ApplyService noDeclaration = withPreImageProbe(probes, true, "string");
+        noDeclaration.create("bob", new DslParser().parse(CDC_MG.replace("tgt_mg", "undeclared")));
+        assertThat(((SourceResource) store.get("undeclared").orElseThrow()).config()).doesNotContainKey("preImage");
+        assertThat(probes.get()).isZero();
+
+        ApplyService unsupported = withPreImageProbe(probes, false, "boolean");
+        unsupported.create("bob", new DslParser().parse(CDC_MG.replace("tgt_mg", "unsupported")));
+        assertThat(((SourceResource) store.get("unsupported").orElseThrow()).config()).doesNotContainKey("preImage");
+        assertThat(probes.get()).isEqualTo(1);
+    }
+
+    @Test
+    void anApplyDefaultCannotOverwriteAConcurrentCreate() {
+        var probes = new AtomicInteger();
+        ApplyService preImage = withPreImageProbe(probes, true, "boolean");
+        Resource concurrent = new DslParser().parse(CDC_MG.replace("auth_source: admin",
+                "auth_source: admin, preImage: false"));
+        store.concurrentWriter = () -> store.save(concurrent);
+        assertThatThrownBy(() -> preImage.apply("bob", List.of(draft(CDC_MG))))
+                .isInstanceOfSatisfying(TapstateException.class,
+                        error -> assertThat(error.code()).isEqualTo(ArtifactError.VERSION_CONFLICT));
+        assertThat(store.get("tgt_mg")).contains(concurrent);
+    }
+
+    @Test
+    void applyInheritsPreImageWhenTheSourceWasCreatedAfterThePlanningRead() {
+        var probes = new AtomicInteger();
+        ApplyService preImage = withPreImageProbe(probes, true, "boolean");
+        Resource concurrent = new DslParser().parse(CDC_MG.replace("auth_source: admin",
+                "auth_source: admin, preImage: false"));
+        store.afterRead = () -> store.save(concurrent);
+        assertThat(preImage.apply("bob", List.of(draft(CDC_MG))).outcomes()).singleElement()
+                .extracting(ArtifactOutcome::change).isEqualTo(ArtifactOutcome.Change.UNCHANGED);
+        assertThat(store.get("tgt_mg")).contains(concurrent);
+        assertThat(probes.get()).isZero();
+    }
+
+    private ApplyService withPreImageProbe(AtomicInteger probes, boolean supported, String fieldType) {
+        String spec = """
+                {"configOptions": {"node": {"properties": {"preImage": {"type": "%s"}}}}}
+                """.formatted(fieldType);
+        return new ApplyService(TapstateCatalog::load, store, new AuditGate(auditStore, FIXED_CLOCK),
+                new EmptySchemaStore(), PlanAdvisories.none(), SchemaDerivation.none(), null,
+                ResourceAttributionPolicy.onPrem(), StateDatabasePolicy.ON_PREM, DeploymentProfile.ON_PREM,
+                id -> new ConnectorDetail(id, id, "", "database", List.of(), "", false, false, "",
+                        List.of(), SpecSource.of("hash", spec), true),
+                connection -> {
+                    probes.incrementAndGet();
+                    return new ConnectionTestResult(connection.id(), connection.connectorId(),
+                            ConnectionTestResult.Outcome.PASSED, List.of(), FIXED_CLOCK.millis(), false, supported);
+                });
+    }
 
     @Test
     void managedCloudApplyPersistsServerGeneratedAttributionAndKeepsItOnReplay() {
@@ -1302,12 +1524,24 @@ class ApplyServiceTest {
                 TapstateCatalog::load, store, new AuditGate(new FailingAuditStore(), FIXED_CLOCK),
                 new EmptySchemaStore(), PlanAdvisories.none(), SchemaDerivation.none());
 
-        Throwable t = catchThrowable(() -> refusing.apply("alice", List.of(draft(TGT_MG))));
+        var failures = new ArrayList<io.tapstate.core.common.TapstateErrorCode>();
+        refusing.onPipelineCreationAttempt((retry, pipeline) -> new PipelineDraftService.FirstPublicationAttempt() {
+            @Override public void created(PipelineResource definition) {
+                throw new AssertionError("an unaudited Pipeline cannot be created");
+            }
+
+            @Override public void failed(io.tapstate.core.common.TapstateErrorCode code, Phase phase,
+                    PipelineResource definition) {
+                failures.add(code);
+            }
+        });
+        Throwable t = catchThrowable(() -> refusing.apply("alice", nestBatch(null)));
 
         assertThat(t).isInstanceOf(TapstateException.class);
         assertThat(((TapstateException) t).code()).isEqualTo(ControlError.AUDIT_BLOCKED);
         assertThat(store.saveCount).as("an unaudited apply does not execute").isZero();
         assertThat(store.get("tgt_mg")).isEmpty();
+        assertThat(failures).containsExactly(ControlError.AUDIT_BLOCKED);
     }
 
     @Test
@@ -1630,6 +1864,113 @@ class ApplyServiceTest {
             tables: [ ORDERS, ORDER_ITEMS, CUSTOMERS ]
             """;
 
+    @Test
+    void changedSharedDefinitionsReverifyMatchFieldConsumers() {
+        var verified = new ArrayList<String>();
+        var capturedViewStores = new ArrayList<Boolean>();
+        var derivation = new SchemaDerivation() {
+            @Override
+            public void derive(String pipelineId) {}
+
+            @Override
+            public boolean sameTargetDatabase(SourceResource original, SourceResource replacement) {
+                return original.config().get("uri").equals(replacement.config().get("uri"));
+            }
+
+            @Override
+            public void validateMatchFields(PipelineResource pipeline, PublishedInputs inputs) {
+                verified.add(pipeline.id());
+                capturedViewStores.add(inputs.definitions().containsKey("atlas-store"));
+            }
+        };
+        var checked = new ApplyService(TapstateCatalog::load, store, new AuditGate(auditStore, FIXED_CLOCK),
+                new EmptySchemaStore(), PlanAdvisories.none(), derivation);
+        String src = """
+                version: tapstate/v1
+                kind: source
+                id: src_mysql
+                connector: mysql
+                config: { host: 10.0.0.1 }
+                mode: cdc
+                tables: [orders]
+                """;
+        String mongo = """
+                version: tapstate/v1
+                kind: source
+                id: tgt_mongo
+                connector: mongodb
+                config: { uri: 'mongodb://a/orders' }
+                """;
+        String atlasStore = """
+                version: tapstate/v1
+                kind: source
+                id: atlas-store
+                connector: mongodb
+                config: { uri: 'mongodb://a/orders' }
+                """;
+        String map = """
+                version: tapstate/v1
+                kind: transform
+                id: shared_map
+                type: map
+                fields: { num: "$id" }
+                """;
+        String serve = """
+                version: tapstate/v1
+                kind: serve
+                id: shared_serve
+                sync: [{ id: out, source: tgt_mongo, match_fields: [num] }]
+                """;
+        String view = """
+                version: tapstate/v1
+                kind: view
+                id: shared_view
+                primary_key: id
+                storage: { warm: { collection: view_orders } }
+                """;
+        String consumer = """
+                version: tapstate/v1
+                kind: pipeline
+                id: keyed_consumer
+                source: src_mysql
+                transforms: [{ id: mapped, use: shared_map, from: src_mysql.orders }]
+                view: { use: shared_view, from: mapped }
+                serve: { use: shared_serve, from: mapped }
+                """;
+        checked.apply("alice", List.of(draft(src), draft(mongo), draft(atlasStore), draft(map), draft(serve), draft(view), draft(consumer)));
+        verified.clear();
+        capturedViewStores.clear();
+
+        // Editing ViewResource storage or primary_key reverifies the ViewBlock.Use consumer and includes the view store.
+        checked.plan(List.of(draft(view.replace("view_orders", "orders"))));
+        assertThat(verified).containsExactly("keyed_consumer");
+        assertThat(capturedViewStores).containsExactly(true);
+
+        verified.clear();
+        checked.plan(List.of(draft(view.replace("primary_key: id", "primary_key: num"))));
+        assertThat(verified).containsExactly("keyed_consumer");
+
+        // Unchanged ViewResource / ServeResource / TransformResource metadata edits skip consumer re-verification.
+        verified.clear();
+        checked.plan(List.of(
+                draft(view.replace("id: shared_view", "id: shared_view\nmetadata: { description: d }")),
+                draft(serve.replace("id: shared_serve", "id: shared_serve\nmetadata: { description: d }")),
+                draft(map.replace("id: shared_map", "id: shared_map\nmetadata: { description: d }"))));
+        assertThat(verified).isEmpty();
+
+        // Changed ServeResource, TransformResource, and moved target SourceResource each reverify the consumer.
+        checked.plan(List.of(draft(serve.replace("[num]", "[id]"))));
+        assertThat(verified).containsExactly("keyed_consumer");
+
+        verified.clear();
+        checked.plan(List.of(draft(map.replace("$id", "$other"))));
+        assertThat(verified).containsExactly("keyed_consumer");
+
+        verified.clear();
+        checked.plan(List.of(draft(mongo.replace("a/orders", "b/archive"))));
+        assertThat(verified).containsExactly("keyed_consumer");
+    }
+
     // The same oracle source with no pipeline referencing it — a standalone resource for batch tests.
     private static final String SRC_ORA_STANDALONE = SRC_ORA;
 
@@ -1685,6 +2026,7 @@ class ApplyServiceTest {
         private String failOnId = null;
         /** A writer that commits between the plan's comparison and this store's write. */
         private Runnable concurrentWriter = null;
+        private Runnable afterRead = null;
 
         @Override
         public void saveAll(List<Resource> artifacts) {
@@ -1789,6 +2131,11 @@ class ApplyServiceTest {
                 throw unreadable(id);
             }
             String canonical = byId.get(id);
+            if (afterRead != null) {
+                Runnable other = afterRead;
+                afterRead = null;
+                other.run();
+            }
             return canonical == null ? Optional.empty() : Optional.of(parser.parse(canonical));
         }
 

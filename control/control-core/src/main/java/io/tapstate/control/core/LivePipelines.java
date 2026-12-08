@@ -91,7 +91,11 @@ public final class LivePipelines {
      * wave through the one pipeline that is about to raise a held job onto the change.
      */
     public boolean changeWouldGoUnreported(String pipelineId) {
-        CheckpointDoc actual = state.read(pipelineId).orElse(null);
+        return changeWouldGoUnreported(pipelineId, pipelineId);
+    }
+
+    private boolean changeWouldGoUnreported(String pipelineId, String artifactId) {
+        CheckpointDoc actual = state.readForArtifactChange(pipelineId, artifactId).orElse(null);
         DesiredState intent = desired.read(pipelineId).orElse(null);
         return !isAtRest(actual, intent) && (intent == null || intent.targetState() != PipelineState.PAUSED);
     }
@@ -125,15 +129,8 @@ public final class LivePipelines {
      */
     public void refuseBufferingChangeWhileLive(PipelineResource stored, PipelineResource replacement) {
         Objects.requireNonNull(replacement, "replacement");
-        if (stored == null || !changeWouldGoUnreported(replacement.id())) {
-            return;
-        }
-        if (!nodeConfigs(stored).equals(nodeConfigs(replacement))) {
-            String id = replacement.id();
-            throw new TapstateException(ArtifactError.PIPELINE_NOT_STOPPED,
-                    Map.of("id", id, "actual", actualStateOf(id).name(), "desired", intentOf(id).name()),
-                    null);
-        }
+        if (stored == null) return;
+        boolean nodeConfigsChanged = !nodeConfigs(stored).equals(nodeConfigs(replacement));
         Map<String, Boolean> before = recordedSwitches(stored);
         List<String> moved = new ArrayList<>();
         for (Map.Entry<String, Boolean> after : recordedSwitches(replacement).entrySet()) {
@@ -141,6 +138,12 @@ public final class LivePipelines {
             if (was != null && !was.equals(after.getValue())) {
                 moved.add(after.getKey());
             }
+        }
+        if ((!nodeConfigsChanged && moved.isEmpty()) || !changeWouldGoUnreported(replacement.id())) return;
+        if (nodeConfigsChanged) {
+            String id = replacement.id();
+            throw new TapstateException(ArtifactError.PIPELINE_NOT_STOPPED,
+                    Map.of("id", id, "actual", actualStateOf(id).name(), "desired", intentOf(id).name()), null);
         }
         if (!moved.isEmpty()) {
             Collections.sort(moved);
@@ -224,7 +227,7 @@ public final class LivePipelines {
         List<String> live = ReferenceGraph.of(allStored).referencedBy(stored.id()).stream()
                 .map(ReferenceGraph.Edge::id)
                 .filter(pipelines::contains)
-                .filter(this::changeWouldGoUnreported)
+                .filter(pipeline -> changeWouldGoUnreported(pipeline, replacement.id()))
                 .sorted()
                 .toList();
         if (!live.isEmpty()) {
@@ -235,7 +238,7 @@ public final class LivePipelines {
         }
         List<String> unreadableLive = unreadablePipelineIds.stream()
                 .distinct()
-                .filter(this::changeWouldGoUnreported)
+                .filter(pipeline -> changeWouldGoUnreported(pipeline, replacement.id()))
                 .sorted()
                 .toList();
         if (!unreadableLive.isEmpty()) {

@@ -165,6 +165,11 @@ interface ControlPlaneClient extends AutoCloseable {
      */
     ConnectorRegisterOutcome register(URI baseUrl, String credential, byte[] artifact);
 
+    /** A missing endpoint identifies a server that still uses the legacy connector distribution. */
+    default java.util.Optional<ConnectorRegisterOutcome> downloadConnector(URI baseUrl, String credential, String connectorId) {
+        return java.util.Optional.empty();
+    }
+
     /**
      * Lists the connectors the online catalog exposes via {@code GET {baseUrl}/api/connectors},
      * authenticated by the bearer {@code credential}: the bundled snapshot union the rows derived for
@@ -322,6 +327,21 @@ interface ControlPlaneClient extends AutoCloseable {
      */
     LogsOutcome logs(URI baseUrl, String credential, String pipelineId);
 
+    /** Reads a cursor-resumable page; null cursor retains the latest-tail behavior. */
+    default LogsOutcome logs(URI baseUrl, String credential, String pipelineId, RemoteLogCursor after) {
+        return logs(baseUrl, credential, pipelineId);
+    }
+
+    /** Sets the minimum severity retained for a Pipeline's future node-local log lines. */
+    default PipelineLogLevelOutcome logLevel(URI baseUrl, String credential, String pipelineId, String level) {
+        return new PipelineLogLevelOutcome.Unreachable();
+    }
+
+    /** Reads the minimum severity currently retained for a Pipeline's node-local log lines. */
+    default PipelineLogLevelOutcome logLevel(URI baseUrl, String credential, String pipelineId) {
+        return new PipelineLogLevelOutcome.Unreachable();
+    }
+
     /**
      * Reads what a pipeline's join steps derive their output columns to be via
      * {@code GET {baseUrl}/api/pipelines/{pipelineId}/derived-schema}, authenticated by the bearer
@@ -376,6 +396,12 @@ interface ControlPlaneClient extends AutoCloseable {
      * {@code null}. Blocks the caller until it returns. Never throws.
      */
     String followLogs(URI baseUrl, String credential, String pipelineId, LogStream sink, BooleanSupplier stop);
+
+    /** Follows strictly after a cursor when the server supports the resumable protocol. */
+    default String followLogs(URI baseUrl, String credential, String pipelineId, RemoteLogCursor after,
+            LogStream sink, BooleanSupplier stop) {
+        return followLogs(baseUrl, credential, pipelineId, sink, stop);
+    }
 
     /**
      * Follows one collection's changes over the websocket, delivering each to {@code sink} until

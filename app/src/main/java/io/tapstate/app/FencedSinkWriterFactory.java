@@ -2,7 +2,9 @@ package io.tapstate.app;
 
 import com.hazelcast.core.HazelcastInstance;
 import com.hazelcast.function.SupplierEx;
+import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.event.Envelope;
+import io.tapstate.runtime.engine.EngineError;
 import io.tapstate.runtime.engine.PreparesTargets;
 import io.tapstate.spi.sink.SinkWriter;
 import io.tapstate.spi.sink.WriteResult;
@@ -59,7 +61,10 @@ final class FencedSinkWriterFactory implements io.tapstate.runtime.engine.Indexe
     @Override public Opening opening() {
         Opening batch = delegate instanceof io.tapstate.runtime.engine.IndexedSinkWriterFactory indexed
                 ? indexed.opening() : (member, local) -> delegate.get();
-        return (member, local) -> open(batch, member, local);
+        return new Opening() {
+            public SinkWriter open(int member, int local) throws Exception { return FencedSinkWriterFactory.this.open(batch, member, local); }
+            public int maximumConcurrentRemainingOpens() { return batch.maximumConcurrentRemainingOpens(); }
+        };
     }
 
     private SinkWriter open(Opening opening, int memberIndex, int localIndex) throws Exception {
@@ -102,6 +107,46 @@ final class FencedSinkWriterFactory implements io.tapstate.runtime.engine.Indexe
             ExecutionAuthorization.of(coordinator).require(fence);
             targets.prepareTargets(coordinator);
         }
+
+        @Override public boolean mayClearTargets() { return targets.mayClearTargets(); }
+
+        @Override
+        public VerifiedPreparation verifyBeforePeerClear(
+                HazelcastInstance coordinator,
+                java.util.Map<String, java.util.function.Consumer<io.tapstate.spi.sink.TargetKeyConstraints>> checks) {
+            var authorization = ExecutionAuthorization.of(coordinator);
+            authorization.require(fence);
+            var finish = targets.verifyBeforePeerClear(coordinator, checks);
+            authorization.require(fence);
+            return () -> {
+                authorization.require(fence);
+                var result = finish.finish();
+                authorization.require(fence);
+                return result;
+            };
+        }
+
+        @Override
+        public boolean supportsParallelKeyMoves() {
+            return targets.supportsParallelKeyMoves();
+        }
+
+        @Override
+        public java.util.Map<String, io.tapstate.spi.sink.TargetKeyConstraints> prepareTargetConstraints(
+                HazelcastInstance coordinator) {
+            return prepareTargetConstraints(coordinator, java.util.Map.of());
+        }
+
+        @Override
+        public java.util.Map<String, io.tapstate.spi.sink.TargetKeyConstraints> prepareTargetConstraints(
+                HazelcastInstance coordinator,
+                java.util.Map<String, java.util.function.Consumer<io.tapstate.spi.sink.TargetKeyConstraints>> selectedKeys) {
+            var authorization = ExecutionAuthorization.of(coordinator);
+            authorization.require(fence);
+            var constraints = targets.prepareTargetConstraints(coordinator, selectedKeys);
+            authorization.require(fence);
+            return constraints;
+        }
     }
 
     private static final class FencedSinkWriter implements SinkWriter {
@@ -140,7 +185,14 @@ final class FencedSinkWriterFactory implements io.tapstate.runtime.engine.Indexe
 
         @Override
         public io.tapstate.core.common.FailureFact failureFact(Throwable failure) {
-            return closing ? io.tapstate.core.common.FailureFact.unavailable(failure) : delegate.failureFact(failure);
+            if (closing) {
+                return io.tapstate.core.common.FailureFact.unavailable(failure);
+            }
+            // The processor checks the receipt after the delegate's write stage succeeds.
+            if (failure instanceof TapstateException coded && coded.code() == EngineError.SINK_WRITE_UNCONFIRMED) {
+                authorization.recordSinkWriteFailure(fence);
+            }
+            return delegate.failureFact(failure);
         }
 
         @Override

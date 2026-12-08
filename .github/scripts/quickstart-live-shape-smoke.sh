@@ -8,9 +8,8 @@
 #   * the arm64 leg. It is one matrix entry and one architecture assertion, and losing either leaves
 #     three legs passing while two of them run the same amd64 image. The arm64 half of the published
 #     image was built and pushed for four releases and started by nothing; this is how that came back.
-#   * where the upgrade lane starts. Resolved with --previous, it moves between two releases; resolved
-#     without, it installs the newest and "upgrades" to the newest, and every assertion downstream then
-#     compares a version against itself. In the log the two are indistinguishable.
+#   * where the upgrade lane starts. The two release tags must be resolved together so scheduled
+#     runs use the two highest versions and a manual dispatch can select a specific pair.
 #   * the volumes it upgrades across. `docker compose down -v` in place of `docker compose down` turns
 #     the upgrade into a fresh install, and the data assertions go on passing because a stack that
 #     started from nothing agrees with itself too.
@@ -108,22 +107,28 @@ cli_step="$(step "The CLI the quickstart installed is the release's own")"
 has "the installed CLI is held to the image tag this leg started" "$cli_step" \
   'PREPARED##\*:'
 
-# --- the connector jars --------------------------------------------------------------------------
-jars_step="$(step 'The connector jars the quickstart fetched are readable jars')"
-has "the fetched jars are opened, not just weighed" "$jars_step" 'zipfile'
-has "and their entries are read back" "$jars_step" 'testzip'
+# --- a re-run, against the real CLI --------------------------------------------------------------
+# The installer tolerates START on a RUNNING pipeline by the refusal's text, and only the real CLI
+# speaks the current text. Lose this step and that tolerance is checked against a fake alone again.
+rerun_step="$(step 'A second run in the same directory finishes on the running demo')"
+# shellcheck disable=SC2016  # the workflow's own text is `$SCRIPT`; expanding it here would search for ours
+has "the installer is run a second time, piped like the first" "$rerun_step" 'cat "\$SCRIPT" \| sh'
+has "and its exit status is the step's" "$rerun_step" 'pipefail'
+has "and it is held to reaching the end of setup" "$rerun_step" 'pipeline started\. The stack is running\.'
+
+# --- the connector inputs ------------------------------------------------------------------------
+jars_step="$(step "Verify the demo's connector inputs")"
+has "the candidate checks image JAR hashes" "$jars_step" 'sha256sum -c'
+has "the legacy published lane opens its downloaded JARs" "$jars_step" 'testzip'
 
 # --- where the upgrade starts --------------------------------------------------------------------
 resolve_step="$(step 'Resolve the two releases this leg moves between')"
-has "the upgrade starts from the release before the newest" "$resolve_step" \
-  'latest-release-tag\.sh --previous'
-# The two patterns below are regexes matched against the workflow's text, so the `$` is a dollar the
-# workflow contains and not one this script expands.
-# shellcheck disable=SC2016
-has "and refuses if both ends resolve to the same release" "$resolve_step" \
-  'from" != "\$to'
-has "and refuses if the two come back in the wrong version order" "$resolve_step" \
-  'sort -V'
+has "the upgrade resolves the two tags together" "$resolve_step" \
+  'latest-release-tag\.sh --upgrade-range'
+has "the upgrade receives the requested starting tag" "$resolve_step" \
+  'UPGRADE_FROM_TAG: .*inputs\.upgrade-from'
+has "the upgrade receives the requested target tag" "$resolve_step" \
+  'UPGRADE_TO_TAG: .*inputs\.upgrade-to'
 
 # --- what it upgrades across ---------------------------------------------------------------------
 upgrade_step="$(step 'Upgrade in place, following the documented steps')"
@@ -147,6 +152,9 @@ has "the lane refuses once a migration runner exists and it still asserts nothin
 # broken -- measured: the leg announced "the published release v0.4.1" and ran 0.3.0 two lines later,
 # on a day the published one-liner could not log in at all.
 leg_step="$(step 'Resolve what this leg runs')"
+has "the live setup receives its matrix server" "$leg_step" 'LEG: .*matrix\.server'
+has "the live setup receives the repository for release assets" "$leg_step" 'REPO: .*github\.repository'
+hasnt "the live setup has no upgrade range to resolve" "$leg_step" 'UPGRADE_(FROM|TO)_TAG|--upgrade-range'
 has "the published leg takes its script from the install site" "$leg_step" 'install\.tapstate\.dev'
 has "and its assets from the release tag"                      "$leg_step" 'raw\.githubusercontent\.com'
 # And the image is derived from the script, not from the compose as downloaded. The script pins the

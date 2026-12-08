@@ -48,6 +48,21 @@ final class AtlasRuntime implements AutoCloseable {
     private final KeyPair keys;
     private final String issuer;
     private final Map<String, String> codes = new ConcurrentHashMap<>();
+    private record ProductEvent(String type, Map<?, ?> payload) {}
+    private final Map<String, ProductEvent> productEvents = new ConcurrentHashMap<>();
+    private final Map<String, Object> rejectedRunTimes = new ConcurrentHashMap<>();
+    private final Map<String, Object> acceptedRunTimes = new ConcurrentHashMap<>();
+    private volatile boolean rejectSuccessfulRuns;
+    private final AtomicInteger activationRequests = new AtomicInteger();
+
+    int activationRequests() { return activationRequests.get(); }
+
+    void rejectSuccessfulRuns(boolean reject) { rejectSuccessfulRuns = reject; }
+    boolean sawRejectedRun() { return !rejectedRunTimes.isEmpty(); }
+    boolean replayedRejectedRun() {
+        return !rejectedRunTimes.isEmpty() && acceptedRunTimes.entrySet().containsAll(rejectedRunTimes.entrySet());
+    }
+
     private final AtomicInteger requests = new AtomicInteger();
     private final AtomicInteger exchanges = new AtomicInteger();
     private String cookie;
@@ -84,6 +99,34 @@ final class AtlasRuntime implements AutoCloseable {
                     "kty", "RSA", "kid", KID, "use", "sig", "alg", "RS256",
                     "n", base64(unsigned(key.getModulus().toByteArray())),
                     "e", base64(unsigned(key.getPublicExponent().toByteArray()))))));
+        });
+        cloud.createContext("/v1/api/clusters/" + clusterId + "/events", exchange -> {
+            requests.incrementAndGet();
+            if (!("Bearer " + TOKEN).equals(exchange.getRequestHeaders().getFirst("Authorization"))) {
+                respond(exchange, 401, Map.of());
+                return;
+            }
+            var body = (Map<?, ?>) JsonReader.parse(new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
+            if (body.get("type") instanceof String type && body.get("dedupeKey") instanceof String key) {
+                if ("cluster.product.pipeline_activated".equals(type)) activationRequests.incrementAndGet();
+                if ("cluster.product.task_run_success".equals(type)) {
+                    if (rejectSuccessfulRuns) {
+                        rejectedRunTimes.put(key, body.get("occurredAt"));
+                        respond(exchange, 503, Map.of());
+                        return;
+                    }
+                    acceptedRunTimes.put(key, body.get("occurredAt"));
+                }
+                if (body.get("payload") instanceof Map<?, ?> payload) {
+                    productEvents.putIfAbsent(key, new ProductEvent(type, payload));
+                }
+                respond(exchange, 200, Map.of("code", "ok", "data", Map.of(
+                        "id", "123456789012345678901234", "orgId", "123456789012345678901235",
+                        "source", "cluster", "type", type, "schemaVersion", 1, "dedupeKey", key,
+                        "payload", Map.of("clusterId", clusterId))));
+                return;
+            }
+            respond(exchange, 400, Map.of());
         });
         cloud.createContext("/", exchange -> {
             requests.incrementAndGet();
@@ -155,14 +198,18 @@ final class AtlasRuntime implements AutoCloseable {
             else if (firstBoot) control.bootstrapAndLogin("e2e", "e2e-password");
             else control.login("e2e", "e2e-password");
         } else if (cookie == null) {
-            String code = UUID.randomUUID().toString();
-            codes.put(code, server.baseUrl().getHost());
-            cookie = control.exchangeCloudCode(code);
+            cookie = control.exchangeCloudCode(issueExchangeCode(server));
         } else {
             control.useCloudSessionCookie(cookie);
         }
         if (prepared != null) prepared.awaitBusiness(control);
         return control;
+    }
+
+    String issueExchangeCode(ServerHandle server) {
+        String code = UUID.randomUUID().toString();
+        codes.put(code, server.baseUrl().getHost());
+        return code;
     }
 
     void register(ControlPlane control, String... connectors) {
@@ -171,9 +218,22 @@ final class AtlasRuntime implements AutoCloseable {
         }
     }
 
+    long productEventCount(String name) {
+        return productPayloads(name).size();
+    }
+
+    List<Map<?, ?>> productPayloads(String name) {
+        String type = "cluster.product." + name;
+        return productEvents.values().stream().filter(event -> type.equals(event.type())).map(ProductEvent::payload).toList();
+    }
+
     void assertAuthenticationBoundary() {
-        assertThat(exchanges.get()).as("a Cloud restart reuses its local session without another exchange")
-                .isEqualTo(mode == Mode.CLOUD ? 1 : 0);
+        assertAuthenticationBoundary(mode == Mode.CLOUD ? 1 : 0);
+    }
+
+    void assertAuthenticationBoundary(int expectedExchanges) {
+        assertThat(exchanges.get()).as("only explicit Cloud code exchanges contact the exchange endpoint")
+                .isEqualTo(expectedExchanges);
         if (mode == Mode.ON_PREM) {
             assertThat(requests.get()).as("on-prem does not contact the Cloud provider").isZero();
         }

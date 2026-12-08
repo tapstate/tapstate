@@ -1,15 +1,38 @@
 name: Nightly Test
+run-name: >-
+  ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+      && !inputs.reactor-only && !inputs.candidate-op-web-sha && inputs.connector-inputs != 'release'
+      && (inputs.maintenance-tag
+        && format('Full Nightly Test @ {0} / {1} / {2}', inputs.source-sha, inputs.maintenance-web-sha, inputs.maintenance-version)
+        || format('Full Nightly Test @ {0}', inputs.source-sha || github.sha)) || 'Nightly Test' }}
 
 on:
-  schedule:
-    # 18:00 Asia/Shanghai.
-    - cron: "0 10 * * *"
   workflow_dispatch:
     inputs:
+      source-sha:
+        description: Exact source commit for the full suite
+        type: string
+        default: ''
+      maintenance-tag:
+        description: Published base tag for the maintenance candidate
+        type: string
+        default: ''
+      maintenance-web-sha:
+        description: Web commit pinned for that candidate
+        type: string
+        default: ''
+      maintenance-version:
+        description: Patch version pinned for that candidate
+        type: string
+        default: ''
       reactor-only:
         description: Run only the full reactor regression for the selected branch
         type: boolean
         default: false
+      candidate-op-web-sha:
+        description: Build the on-prem release artifacts only, using this exact Web commit
+        type: string
+        default: ''
       connector-inputs:
         description: Connector input policy
         type: choice
@@ -20,36 +43,106 @@ permissions:
   contents: read
 
 jobs:
+  source:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      checks: read
+    outputs:
+      sha: ${{ steps.pin.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        if: inputs.source-sha
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Resolve the tested commit
+        id: pin
+        env:
+          PINNED_SHA: ${{ inputs.source-sha }}
+          MAINTENANCE_TAG: ${{ inputs.maintenance-tag }}
+          WEB_SHA: ${{ inputs.maintenance-web-sha }}
+          VERSION: ${{ inputs.maintenance-version }}
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_SATELLITE_TOKEN: ${{ secrets.RELEASE_SATELLITE_TOKEN }}
+          FULL_MODE: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && !inputs.reactor-only && !inputs.candidate-op-web-sha && inputs.connector-inputs != 'release' }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$MAINTENANCE_TAG" ]]; then
+            if [[ "$FULL_MODE" != true || ! "$PINNED_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "::error::A maintenance release needs the full suite on the default branch and a pinned source SHA."
+              exit 1
+            fi
+            python3 .github/scripts/release-maintenance.py "$MAINTENANCE_TAG" "$PINNED_SHA" "$WEB_SHA" "$VERSION"
+          elif [[ -n "$WEB_SHA" || -n "$VERSION" ]]; then
+            echo "::error::Maintenance build inputs require a maintenance tag."
+            exit 1
+          elif [[ -n "$PINNED_SHA" ]]; then
+            if [[ "$FULL_MODE" != true || ! "$PINNED_SHA" =~ ^[0-9a-f]{40}$ ]] ||
+               ! git merge-base --is-ancestor "$PINNED_SHA" "$GITHUB_SHA"; then
+              echo "::error::source-sha requires the full upstream suite on the default branch and an exact commit on its history."
+              exit 1
+            fi
+          fi
+          echo "sha=${PINNED_SHA:-$GITHUB_SHA}" >> "$GITHUB_OUTPUT"
+
+  maven-inputs:
+    if: ${{ !inputs.candidate-op-web-sha }}
+    needs: source
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/nightly-maven.yml
+    with:
+      source-sha: ${{ needs.source.outputs.sha }}
+
   reactor-regression:
+    if: ${{ !inputs.candidate-op-web-sha }}
+    needs: [source, maven-inputs]
+    permissions:
+      contents: read
+      actions: read
     uses: ./.github/workflows/reactor-regression.yml
     with:
-      source-sha: ${{ github.sha }}
+      source-sha: ${{ needs.source.outputs.sha }}
 
   prepare:
-    if: ${{ !inputs.reactor-only }}
+    if: ${{ inputs.candidate-op-web-sha || !inputs.reactor-only }}
+    needs: source
     runs-on: ubuntu-latest
     outputs:
+      source-sha: ${{ needs.source.outputs.sha }}
       web-sha: ${{ steps.inputs.outputs.web-sha }}
       version: ${{ steps.inputs.outputs.version }}
     steps:
       - name: Require the default branch for the Cloud build environment
-        if: github.ref != format('refs/heads/{0}', github.event.repository.default_branch)
+        if: ${{ !inputs.candidate-op-web-sha && github.ref != format('refs/heads/{0}', github.event.repository.default_branch) }}
         run: |
           echo "::error::Run Nightly Test from the default branch to access the protected Cloud build inputs."
           exit 1
       - uses: actions/checkout@v4
         with:
+          ref: ${{ needs.source.outputs.sha }}
           persist-credentials: false
       - name: Pin the build inputs
         id: inputs
         env:
           GH_TOKEN: ${{ secrets.RELEASE_SATELLITE_TOKEN }}
+          CANDIDATE_OP_WEB_SHA: ${{ inputs.candidate-op-web-sha }}
+          MAINTENANCE_WEB_SHA: ${{ inputs.maintenance-web-sha }}
+          MAINTENANCE_VERSION: ${{ inputs.maintenance-version }}
         run: |
           set -euo pipefail
-          web_branch="$(gh api repos/tapstate/tapstate-web --jq .default_branch)"
-          web_sha="$(gh api "repos/tapstate/tapstate-web/git/ref/heads/$web_branch" --jq .object.sha)"
+          web_sha="${MAINTENANCE_WEB_SHA:-$CANDIDATE_OP_WEB_SHA}"
+          if [[ -z "$web_sha" ]]; then
+            web_branch="$(gh api repos/tapstate/tapstate-web --jq .default_branch)"
+            web_sha="$(gh api "repos/tapstate/tapstate-web/git/ref/heads/$web_branch" --jq .object.sha)"
+          fi
           [[ "$web_sha" =~ ^[0-9a-f]{40}$ ]]
-          version="$(python3 -c 'import xml.etree.ElementTree as e; print(e.parse("pom.xml").findtext("./{*}properties/{*}revision"))')"
+          version="$MAINTENANCE_VERSION"
+          if [ -z "$version" ]; then
+            version="$(python3 -c 'import xml.etree.ElementTree as e; print(e.parse("pom.xml").findtext("./{*}properties/{*}revision"))')"
+          fi
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           {
             echo "web-sha=$web_sha"
@@ -57,59 +150,62 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
   real-connectors:
-    needs: prepare
+    if: ${{ !inputs.candidate-op-web-sha }}
+    needs: [prepare, maven-inputs]
+    permissions:
+      contents: read
+      actions: read
     uses: ./.github/workflows/real-connectors.yml
     with:
-      source-sha: ${{ github.sha }}
+      source-sha: ${{ needs.prepare.outputs.source-sha }}
       connector-inputs: ${{ inputs.connector-inputs || 'upstream' }}
     secrets:
       ENTERPRISE_CONNECTORS_READ_TOKEN: ${{ secrets.ENTERPRISE_CONNECTORS_READ_TOKEN }}
       TAPSTATE_ATLAS_TEST_URI: ${{ secrets.TAPSTATE_ATLAS_TEST_URI }}
       TAPSTATE_ATLAS_STANDARD_URI: ${{ secrets.TAPSTATE_ATLAS_STANDARD_URI }}
 
-  join-perf:
-    needs: prepare
-    permissions:
-      contents: read
-      actions: read
-    uses: ./.github/workflows/join-perf.yml
-    with:
-      source-sha: ${{ github.sha }}
-      trend-workflow: nightly-test.yml
-
   cli-native:
+    if: ${{ !inputs.candidate-op-web-sha }}
     needs: prepare
     uses: ./.github/workflows/cli-native.yml
     with:
-      source-sha: ${{ github.sha }}
+      source-sha: ${{ needs.prepare.outputs.source-sha }}
       release-version: ${{ needs.prepare.outputs.version }}
 
   release-images:
     needs: prepare
+    permissions:
+      contents: read
+      actions: write
     uses: ./.github/workflows/release-images.yml
     with:
-      source-sha: ${{ github.sha }}
+      source-sha: ${{ needs.prepare.outputs.source-sha }}
       web-sha: ${{ needs.prepare.outputs.web-sha }}
+      onprem-only: ${{ inputs.candidate-op-web-sha != '' }}
       release-version: ${{ needs.prepare.outputs.version }}
     secrets:
       RELEASE_SATELLITE_TOKEN: ${{ secrets.RELEASE_SATELLITE_TOKEN }}
       CLOUD_ARTIFACT_KEY: ${{ secrets.CLOUD_ARTIFACT_KEY }}
 
   gate-selftests:
+    if: ${{ !inputs.candidate-op-web-sha }}
     needs: prepare
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ needs.prepare.outputs.source-sha }}
           persist-credentials: false
       - run: bash .github/scripts/release-gate-selftests.sh
 
   distribution:
+    if: ${{ !inputs.candidate-op-web-sha }}
     needs: [prepare, cli-native, release-images]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ needs.prepare.outputs.source-sha }}
           persist-credentials: false
       - name: Write the version into the files that pin it
         env:
@@ -117,7 +213,7 @@ jobs:
         run: .github/scripts/set-version.sh "$VERSION"
       - uses: actions/download-artifact@v4
         with:
-          pattern: tapstate-*.tar.gz
+          pattern: tapstate-${{ needs.prepare.outputs.version }}-*.tar.gz
           path: staging
           merge-multiple: true
       - uses: actions/download-artifact@v4
@@ -129,19 +225,46 @@ jobs:
           pattern: cli-minimum-*
           path: minimums
           merge-multiple: true
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: release-tooling
+          sparse-checkout: .github/scripts/prepare-release-distribution.sh
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
       - name: Verify the same distribution that release assembles
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
-          SOURCE_SHA: ${{ github.sha }}
+          SOURCE_SHA: ${{ needs.prepare.outputs.source-sha }}
           WEB_SHA: ${{ needs.release-images.outputs.server_web_revision }}
           BOOT_SHA256: ${{ needs.release-images.outputs.server_boot_jar_sha256 }}
         run: |
           sort minimums/*.minimum > platform-minimums.txt
-          bash .github/scripts/prepare-release-distribution.sh "$VERSION" "$SOURCE_SHA" "$WEB_SHA" "$BOOT_SHA256"
+          bash release-tooling/.github/scripts/prepare-release-distribution.sh "$VERSION" "$SOURCE_SHA" "$WEB_SHA" "$BOOT_SHA256"
+
+  verify-full-nightly:
+    if: >-
+      ${{ !cancelled() && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+          && !inputs.reactor-only && !inputs.candidate-op-web-sha && inputs.connector-inputs != 'release' }}
+    needs: [source, prepare, maven-inputs, reactor-regression, real-connectors, cli-native, release-images, gate-selftests, distribution]
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Require every full-suite job to succeed
+        env:
+          JOBS: ${{ toJSON(needs) }}
+          SOURCE_SHA: ${{ needs.source.outputs.sha }}
+          WEB_SHA: ${{ needs.prepare.outputs.web-sha }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          jq -e 'all(.[]; .result == "success")' <<< "$JOBS" ||
+            { echo "::error::The full Nightly suite did not pass."; exit 1; }
+          printf 'Full Nightly Test passed for `%s` with Web `%s` and version `%s`.\n' \
+            "$SOURCE_SHA" "$WEB_SHA" "$VERSION" >> "$GITHUB_STEP_SUMMARY"
 
   notify-feishu:
     if: ${{ !cancelled() && github.event_name == 'schedule' && contains(needs.*.result, 'failure') }}
-    needs: [prepare, reactor-regression, real-connectors, join-perf, cli-native, release-images, gate-selftests, distribution]
+    needs: [source, prepare, maven-inputs, reactor-regression, real-connectors, cli-native, release-images, gate-selftests, distribution, verify-full-nightly]
     runs-on: ubuntu-latest
     permissions: {}
     steps:
@@ -149,14 +272,16 @@ jobs:
         env:
           WEBHOOK: ${{ secrets.NIGHTLY_FEISHU_WEBHOOK }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          SOURCE: ${{ needs.source.result }}
           PREPARE: ${{ needs.prepare.result }}
+          MAVEN_INPUTS: ${{ needs.maven-inputs.result }}
           REACTOR_REGRESSION: ${{ needs.reactor-regression.result }}
           REAL_CONNECTORS: ${{ needs.real-connectors.result }}
-          JOIN_PERF: ${{ needs.join-perf.result }}
           CLI_NATIVE: ${{ needs.cli-native.result }}
           RELEASE_IMAGES: ${{ needs.release-images.result }}
           GATE_SELFTESTS: ${{ needs.gate-selftests.result }}
           DISTRIBUTION: ${{ needs.distribution.result }}
+          VERIFY_FULL_NIGHTLY: ${{ needs.verify-full-nightly.result }}
         run: |
           set -euo pipefail
           if [[ -z "$WEBHOOK" ]]; then
@@ -164,14 +289,16 @@ jobs:
             exit 1
           fi
           failed=()
+          [[ "$SOURCE" != failure ]] || failed+=(source)
           [[ "$PREPARE" != failure ]] || failed+=(prepare)
+          [[ "$MAVEN_INPUTS" != failure ]] || failed+=(maven-inputs)
           [[ "$REACTOR_REGRESSION" != failure ]] || failed+=(reactor-regression)
           [[ "$REAL_CONNECTORS" != failure ]] || failed+=(real-connectors)
-          [[ "$JOIN_PERF" != failure ]] || failed+=(join-perf)
           [[ "$CLI_NATIVE" != failure ]] || failed+=(cli-native)
           [[ "$RELEASE_IMAGES" != failure ]] || failed+=(release-images)
           [[ "$GATE_SELFTESTS" != failure ]] || failed+=(gate-selftests)
           [[ "$DISTRIBUTION" != failure ]] || failed+=(distribution)
+          [[ "$VERIFY_FULL_NIGHTLY" != failure ]] || failed+=(verify-full-nightly)
           message="$(printf 'Nightly Test failed for %s @ %.12s\nFailed jobs: %s\n%s' "$GITHUB_REPOSITORY" "$GITHUB_SHA" "${failed[*]}" "$RUN_URL")"
           payload="$(jq -cn --arg message "$message" '{msg_type:"text",content:{text:$message}}')"
           if ! response="$(curl --fail --silent --max-time 20 --header 'Content-Type: application/json' \

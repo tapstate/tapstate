@@ -3,6 +3,7 @@ package io.tapstate.app;
 import com.hazelcast.core.Hazelcast;
 import com.hazelcast.core.HazelcastInstance;
 import com.hazelcast.function.SupplierEx;
+import io.tapstate.adapters.mongostore.MongoTargetCatalogProbe;
 import io.tapstate.adapters.pdk.ConnectorProvisioner;
 import io.tapstate.adapters.pdk.PdkSinkPort;
 import io.tapstate.adapters.pdk.SharedSinkConnectors;
@@ -14,6 +15,7 @@ import io.tapstate.spi.sink.OnFullLoad;
 import io.tapstate.spi.sink.SinkConfig;
 import io.tapstate.spi.sink.SinkWriter;
 import io.tapstate.spi.sink.TargetTable;
+import io.tapstate.spi.sink.TargetKeyConstraints;
 import io.tapstate.spi.sink.WriteMode;
 import io.tapstate.spi.store.KeyedStateStore;
 import java.util.Map;
@@ -173,15 +175,20 @@ final class PdkSinkWriterFactory implements io.tapstate.runtime.engine.IndexedSi
     }
     @Override public Opening opening() {
         var startup = new ScopedSinkStateProvider.WriterStartup();
-        return (member, local) -> forWriter(member, local, startup);
+        return new Opening() {
+            public SinkWriter open(int member, int local) { return forWriter(member, local, startup); }
+            public int maximumConcurrentRemainingOpens() {
+                return configured != null && startup.independentArtifact() ? 2 : 1;
+            }
+        };
     }
     private SinkWriter forWriter(int memberIndex,int localIndex,ScopedSinkStateProvider.WriterStartup startup) {
         if(memberIndex<0 || localIndex<0)throw new IllegalArgumentException("invalid writer coordinates");
         HazelcastInstance member = localMember();
         if(configured!=null)return ScopedSinkStateProvider.of(member).open(member,configured,config(),provisioner(member),sharing(member),"writer:"+memberIndex+":"+localIndex,startup)
-                .withTargetIdentities(identities).openPrepared(config(),targets);
+                .withTargetIdentities(identities).withCatalogFallback(MongoTargetCatalogProbe::read).openPrepared(config(),targets);
         return new PdkSinkPort(provisioner(member), stateStore(member), sharing(member), purpose)
-                .openPrepared(config(), targets);
+                .withCatalogFallback(MongoTargetCatalogProbe::read).openPrepared(config(), targets);
     }
 
     /** The member's table of shared sink connectors, or null where none is bound. */
@@ -192,9 +199,55 @@ final class PdkSinkWriterFactory implements io.tapstate.runtime.engine.IndexedSi
 
     @Override
     public void prepareTargets(HazelcastInstance coordinator) {
-        if(configured!=null){ScopedSinkStateProvider.of(coordinator).open(coordinator,configured,config(),provisioner(coordinator),null,"preparation")
-                .withTargetIdentities(identities).prepare(config(),targets);return;}
-        new PdkSinkPort(provisioner(coordinator), stateStore(coordinator), null, purpose).prepare(config(), targets);
+        preparationPort(coordinator, "preparation").prepare(config(), targets);
+    }
+
+    @Override
+    public boolean mayClearTargets() {
+        return fullLoad && onFullLoad == OnFullLoad.CLEAR;
+    }
+
+    @Override
+    public VerifiedPreparation verifyBeforePeerClear(
+            HazelcastInstance coordinator, Map<String, java.util.function.Consumer<TargetKeyConstraints>> checks) {
+        if (!supportsParallelKeyMoves()) return PreparesTargets.super.verifyBeforePeerClear(coordinator, checks);
+        var created = preparationPort(coordinator, "preparation").verifySelectedTables(config(), targets, checks);
+        return () -> {
+            preparationPort(coordinator, "preparation").finishVerifiedPreparation(config(), targets, checks, created);
+            return preparationPort(coordinator, "key-constraints").inspectTargetConstraints(config(), targets);
+        };
+    }
+
+    @Override
+    public boolean supportsParallelKeyMoves() {
+        return Set.of("mongodb", "mongodb-atlas", "aliyun-db-mongodb", "tencent-db-mongodb").contains(connectorId)
+                && purpose == PipelineNode.Purpose.SYNC && writeMode == WriteMode.UPSERT && ddl != DdlPolicy.APPLY
+                && !targets.isEmpty() && targets.values().stream().allMatch(target -> target.unwindIdentity() == null
+                        && (target.matchFields() != null || target.fields().stream().anyMatch(io.tapstate.spi.sink.TargetField::primaryKey)));
+    }
+
+    @Override
+    public Map<String, TargetKeyConstraints> prepareTargetConstraints(HazelcastInstance coordinator) {
+        return prepareTargetConstraints(coordinator, Map.of());
+    }
+
+    @Override
+    public Map<String, TargetKeyConstraints> prepareTargetConstraints(HazelcastInstance coordinator,
+            Map<String, java.util.function.Consumer<TargetKeyConstraints>> selectedKeys) {
+        if (!supportsParallelKeyMoves()) {
+            throw new IllegalStateException("target equality inspection requires a native keyed MongoDB upsert sink");
+        }
+        preparationPort(coordinator, "preparation").prepare(config(), targets, selectedKeys);
+        return preparationPort(coordinator, "key-constraints").inspectTargetConstraints(config(), targets);
+    }
+
+    private PdkSinkPort preparationPort(HazelcastInstance coordinator, String operation) {
+        return (configured == null
+                ? new PdkSinkPort(provisioner(coordinator), stateStore(coordinator), null, purpose)
+                : ScopedSinkStateProvider.of(coordinator)
+                        .open(coordinator, configured, config(), provisioner(coordinator), null, operation)
+                        .withTargetIdentities(identities))
+                .withCatalogFallback(MongoTargetCatalogProbe::read);
     }
 
     SinkConfig config() {

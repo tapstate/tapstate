@@ -20,6 +20,11 @@ import java.util.Map;
         ControlAuthProperties.class, ConnectorPluginProperties.class})
 @Import({ClusterMembershipConfiguration.class, StorageHttpFace.class})
 class StorageRootConfiguration {
+    @Bean(destroyMethod = "close")
+    CloudProductOutcomes cloudProductOutcomes(CloudRuntimeSettings settings) {
+        return settings.cloud() ? new CloudProductOutcomes(settings) : null;
+    }
+
     @Bean io.tapstate.core.validation.ValidationMetadataBudget validationMetadataBudget(){return new io.tapstate.core.validation.ValidationMetadataBudget();}
     @Bean(destroyMethod = "close") ValidationMemberResources validationMemberResources(io.tapstate.core.validation.ValidationMetadataBudget budget) { return new ValidationMemberResources(budget); }
     @Bean MemoryValidationSchedules memoryValidationSchedules(){return new MemoryValidationSchedules();}
@@ -84,10 +89,17 @@ class StorageRootConfiguration {
         return () -> root.runtime().configuration().map(io.tapstate.adapters.mongostore.MongoConfigurationDomain::schemaVersion).orElse(null);
     }
     @Bean CredentialAuthenticator credentialAuthenticator(StorageRoot root) {
-        return CredentialAuthenticator.scoped(root::authenticateCredentials);
+        return CredentialAuthenticator.scopedRequests(root::authenticateCredentials);
     }
     @Bean LocalAuthenticationContext.Provider localAuthenticationContexts(StorageRoot root) { return root::localAuthentication; }
-    @Bean ManagedAuthenticationContext.Provider managedAuthenticationContexts(StorageRoot root) { return root::managedAuthentication; }
+    @Bean ManagedAuthenticationContext.Provider managedAuthenticationContexts(StorageRoot root) {
+        return new ManagedAuthenticationContext.Provider() {
+            @Override public ManagedAuthenticationContext current() { return root.managedAuthentication(); }
+
+            // StorageRoot verifies publication while selecting the owner and checks for replacement before returning.
+            @Override public ManagedAuthenticationContext currentActive() { return current(); }
+        };
+    }
     @Bean ClusterIdentityService clusterIdentityService(StorageRoot root) {
         return new ClusterIdentityService(new ClusterIdentityStore() {
             @Override public java.util.Optional<ClusterIdentity> find() { return root.runtime().requireConfiguration().clusterIdentity().find(); }
@@ -107,6 +119,7 @@ class StorageRootConfiguration {
     @Bean io.tapstate.control.restapi.StorageEntryStatus storageEntryStatus(StorageRoot root, ObjectProvider<OnPremInstallation> installations) {
         return () -> {
             var entry = io.tapstate.control.restapi.StorageEntryStatus.Entry.UNAVAILABLE;
+            boolean businessReady = false;
             try {
                 var phase = root.phase();
                 var installation = installations.getIfAvailable();
@@ -120,23 +133,29 @@ class StorageRootConfiguration {
                         entry = io.tapstate.control.restapi.StorageEntryStatus.Entry.SETUP_REQUIRED;
                     } else if (phase == StorageRoot.Phase.AUTH_READY || phase == StorageRoot.Phase.BUSINESS_READY) {
                         entry = io.tapstate.control.restapi.StorageEntryStatus.Entry.LOGIN;
+                        businessReady = phase == StorageRoot.Phase.BUSINESS_READY && root.runtime().businessStarted();
                         if (installation != null && configuration.firstAdmin().load().orElseThrow(StorageRuntime::unavailable).phase() == FirstAdminStore.Phase.PENDING)
-                            entry = phase == StorageRoot.Phase.BUSINESS_READY && root.runtime().businessStarted() && installation.firstAdministratorReady()
+                            entry = businessReady && installation.firstAdministratorReady()
                                     ? io.tapstate.control.restapi.StorageEntryStatus.Entry.FIRST_ADMIN_REQUIRED
                                     : io.tapstate.control.restapi.StorageEntryStatus.Entry.UNAVAILABLE;
                     }
                 }
             } catch (io.tapstate.core.common.TapstateException unavailable) {
                 entry = io.tapstate.control.restapi.StorageEntryStatus.Entry.UNAVAILABLE;
+                businessReady = false;
             }
-            return new io.tapstate.control.restapi.StorageEntryStatus.Summary(root.mode().name(), entry);
+            return new io.tapstate.control.restapi.StorageEntryStatus.Summary(root.mode().name(), entry, businessReady);
         };
     }
     @Bean @org.springframework.context.annotation.Lazy
     InstalledConnectorTests installedConnectorTests(ConnectorPluginProperties properties, Clock clock,
             org.springframework.core.env.Environment environment, CloudRuntimeSettings cloud) {
-        return new InstalledConnectorTests(properties, clock, CloudConnectorSeedReadiness.localSelectionFileNames(
-                "true".equals(environment.getProperty(WebDistribution.DEVELOPMENT_CONFIRMATION_PROPERTY))), cloud.cloud());
+        var selected = CloudConnectorSeedReadiness.localSelectionFileNames(
+                "true".equals(environment.getProperty(WebDistribution.DEVELOPMENT_CONFIRMATION_PROPERTY)));
+        if (!cloud.cloud() && selected == null) {
+            selected = LocalConnectorRuntime.bundledFileNames(properties.getSeedDir());
+        }
+        return new InstalledConnectorTests(properties, clock, selected, cloud.cloud());
     }
     @Bean @org.springframework.context.annotation.Lazy
     StorageSetupService.DefaultTarget storageDefaultTarget(ObjectProvider<InstalledConnectorTests> connectors) {

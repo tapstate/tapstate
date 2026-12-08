@@ -26,7 +26,8 @@ def download(url: str, destination: Path, maximum: int) -> None:
         result = subprocess.run([
             "curl", "--fail", "--silent", "--show-error", "--location",
             "--proto", "=https", "--proto-redir", "=https", "--max-time", "60",
-            "--retry", "2", "--retry-max-time", "120", "--max-filesize", str(maximum),
+            # Retry interrupted TLS handshakes within the existing budget for these file downloads.
+            "--retry", "2", "--retry-all-errors", "--retry-max-time", "120", "--max-filesize", str(maximum),
             "--output", str(destination), url,
         ], capture_output=True, timeout=125, check=False)
     except (OSError, subprocess.TimeoutExpired):
@@ -51,10 +52,14 @@ def prepare(lock: Path, output: Path, base_url: str = PUBLIC_RELEASE) -> None:
         STAGE.stage(lock, jars, output)
 
 
-def prepare_mongodb(lock: Path, output: Path, base_url: str = PUBLIC_RELEASE, *, with_dummy: bool = False) -> None:
+def prepare_mongodb(lock: Path, output: Path, base_url: str = PUBLIC_RELEASE, *, with_dummy: bool = False,
+                    include: tuple[str, ...] = ()) -> None:
     """Prepare the verified test dependencies and licenses."""
     entries, licenses = STAGE.read_lock(lock)
     selected = {"mongodb", "dummy"} if with_dummy else {"mongodb"}
+    selected.update(include)
+    if missing := selected - {entry["id"] for entry in entries}:
+        raise STAGE.StageError(f"connector IDs are missing from the lock: {', '.join(sorted(missing))}")
     if output.exists() or output.is_symlink():
         raise STAGE.StageError("test input output already exists; refusing to overwrite it")
     with tempfile.TemporaryDirectory(prefix="mongodb-public-test-input-") as temporary:
@@ -81,12 +86,14 @@ def main() -> int:
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--mongodb-only", action="store_true", help="prepare the managed-target test JAR and licenses instead of a Cloud release bundle")
     parser.add_argument("--with-dummy", action="store_true", help="include the locked Dummy JAR with the MongoDB test inputs")
+    parser.add_argument("--include-connector", action="append", default=[],
+                        help="include another locked connector in the test inputs")
     args = parser.parse_args()
-    if args.with_dummy and not args.mongodb_only:
-        parser.error("--with-dummy requires --mongodb-only")
+    if (args.with_dummy or args.include_connector) and not args.mongodb_only:
+        parser.error("connector selection requires --mongodb-only")
     try:
         if args.mongodb_only:
-            prepare_mongodb(args.lock, args.output, with_dummy=args.with_dummy)
+            prepare_mongodb(args.lock, args.output, with_dummy=args.with_dummy, include=tuple(args.include_connector))
         else:
             prepare(args.lock, args.output)
     except STAGE.StageError as failure:

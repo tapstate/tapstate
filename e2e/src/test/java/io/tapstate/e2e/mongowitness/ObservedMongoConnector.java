@@ -13,11 +13,12 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Path;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
+import java.nio.file.Path;
 import java.nio.file.StandardWatchEventKinds;
-import java.util.concurrent.TimeUnit;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 
 /**
@@ -40,13 +41,99 @@ public final class ObservedMongoConnector implements TapConnector {
     @Override
     public void registerCapabilities(ConnectorFunctions functions, TapCodecsRegistry codecs) {
         delegate.registerCapabilities(functions, codecs);
-        Path witness;
-        try (InputStream in = getClass().getClassLoader().getResourceAsStream("mongo-write-witness-path.txt")) {
-            if (in == null) throw new AssertionError("missing write witness path");
-            witness = Path.of(new String(in.readAllBytes(), StandardCharsets.UTF_8));
-        } catch (java.io.IOException failure) {
-            throw new AssertionError("cannot read write witness path", failure);
+        Path relationalSnapshot = witnessPath("mongo-relational-snapshot-witness-path.txt");
+        if (relationalSnapshot != null) {
+            functions.supportWriteRecord(LatencyWitness.relationalSnapshotTarget(relationalSnapshot, functions.getWriteRecordFunction()));
+            return;
         }
+        Path nestSnapshot = witnessPath("mongo-nest-snapshot-witness-path.txt");
+        if (nestSnapshot != null) {
+            functions.supportBatchRead(LatencyWitness.snapshotSource(nestSnapshot, functions.getBatchReadFunction()));
+            functions.supportWriteRecord(LatencyWitness.nestSnapshotTarget(nestSnapshot, functions.getWriteRecordFunction()));
+            return;
+        }
+        Path aggregateSnapshot = witnessPath("mongo-aggregate-snapshot-witness-path.txt");
+        if (aggregateSnapshot != null) {
+            functions.supportBatchRead(LatencyWitness.aggregateSnapshotSource(aggregateSnapshot, functions.getBatchReadFunction()));
+            functions.supportWriteRecord(LatencyWitness.aggregateSnapshotTarget(aggregateSnapshot, functions.getWriteRecordFunction()));
+            return;
+        }
+        Path unwindSnapshot = witnessPath("mongo-unwind-snapshot-witness-path.txt");
+        if (unwindSnapshot != null) {
+            functions.supportBatchRead(LatencyWitness.snapshotSource(unwindSnapshot, functions.getBatchReadFunction()));
+            functions.supportWriteRecord(LatencyWitness.unwindSnapshotTarget(unwindSnapshot, functions.getWriteRecordFunction()));
+            return;
+        }
+        Path filteredSnapshot = witnessPath("mongo-filter-snapshot-witness-path.txt");
+        Path snapshot = filteredSnapshot == null ? witnessPath("mongo-snapshot-witness-path.txt") : filteredSnapshot;
+        if (snapshot != null) {
+            if (filteredSnapshot != null) {
+                functions.supportBatchRead(LatencyWitness.snapshotSource(snapshot, functions.getBatchReadFunction()));
+            }
+            functions.supportWriteRecord(LatencyWitness.snapshotTarget(snapshot, functions.getWriteRecordFunction()));
+            return;
+        }
+        Path nestLive = witnessPath("mongo-nest-live-witness-path.txt");
+        if (nestLive != null) {
+            functions.supportWriteRecord(LatencyWitness.nestBacklogTarget(nestLive, functions.getWriteRecordFunction()));
+            functions.supportStreamRead(LatencyWitness.nestLiveSource(nestLive, functions.getStreamReadFunction()));
+            return;
+        }
+        Path joinDimension = witnessPath("mongo-join-dimension-live-witness-path.txt");
+        if (joinDimension != null) {
+            functions.supportStreamRead(LatencyWitness.joinDimensionSource(joinDimension, functions.getStreamReadFunction()));
+            functions.supportWriteRecord(LatencyWitness.joinDimensionTarget(joinDimension, functions.getWriteRecordFunction()));
+            return;
+        }
+        Path aggregateLive = witnessPath("mongo-aggregate-live-witness-path.txt");
+        if (aggregateLive != null) {
+            functions.supportWriteRecord(LatencyWitness.aggregateLiveTarget(aggregateLive, functions.getWriteRecordFunction()));
+            functions.supportStreamRead(LatencyWitness.aggregateLiveSource(aggregateLive, functions.getStreamReadFunction()));
+            return;
+        }
+        Path unionLatency = witnessPath("mongo-union-latency-witness-path.txt");
+        Path latency = unionLatency == null ? witnessPath("mongo-latency-witness-path.txt") : unionLatency;
+        Path nestBacklog = witnessPath("mongo-nest-backlog-witness-path.txt");
+        if (nestBacklog != null) {
+            functions.supportWriteRecord(LatencyWitness.nestBacklogTarget(nestBacklog, functions.getWriteRecordFunction()));
+            functions.supportStreamRead(LatencyWitness.source(nestBacklog, functions.getStreamReadFunction(), true));
+            return;
+        }
+        Path aggregateBacklog = witnessPath("mongo-aggregate-backlog-witness-path.txt");
+        if (aggregateBacklog != null) {
+            functions.supportWriteRecord(LatencyWitness.aggregateBacklogTarget(aggregateBacklog, functions.getWriteRecordFunction()));
+            functions.supportStreamRead(LatencyWitness.source(aggregateBacklog, functions.getStreamReadFunction(), true));
+            return;
+        }
+        Path unwindBacklog = witnessPath("mongo-unwind-backlog-witness-path.txt");
+        Path unwindLatency = witnessPath("mongo-unwind-latency-witness-path.txt");
+        Path unwind = unwindBacklog == null ? unwindLatency : unwindBacklog;
+        if (unwind != null) {
+            functions.supportWriteRecord(LatencyWitness.unwindMemberTarget(unwind, functions.getWriteRecordFunction()));
+            functions.supportStreamRead(LatencyWitness.source(unwind, functions.getStreamReadFunction(), unwindBacklog != null));
+            return;
+        }
+        Path backlog = witnessPath("mongo-backlog-witness-path.txt");
+        Path measurement = latency == null ? backlog : latency;
+        if (measurement != null) {
+            functions.supportWriteRecord(LatencyWitness.target(measurement, functions.getWriteRecordFunction()));
+            functions.supportStreamRead(LatencyWitness.source(measurement, functions.getStreamReadFunction(),
+                    backlog != null || unionLatency != null));
+            return;
+        }
+        Path permit = witnessPath("mongo-write-permit-path.txt");
+        if (permit != null) {
+            var write = functions.getWriteRecordFunction();
+            functions.supportWriteRecord((context, events, table, consumer) -> {
+                if (table.getId().equals(permit.getFileName().toString())) {
+                    awaitWritePermit(permit);
+                }
+                write.writeRecord(context, events, table, consumer);
+            });
+            return;
+        }
+        Path witness = witnessPath("mongo-write-witness-path.txt");
+        if (witness == null) throw new AssertionError("missing write witness path");
         var original = functions.getWriteRecordFunction();
         if (original == null) throw new AssertionError("real Mongo connector registered no writer");
         functions.supportWriteRecord(WriteTableWitness.record(witness, original));
@@ -64,6 +151,37 @@ public final class ObservedMongoConnector implements TapConnector {
                     appendTailObservation(tail, "END");
                 }
             });
+        }
+    }
+
+    private Path witnessPath(String resource) {
+        try (InputStream in = getClass().getClassLoader().getResourceAsStream(resource)) {
+            return in == null ? null : Path.of(new String(in.readAllBytes(), StandardCharsets.UTF_8));
+        } catch (IOException failure) {
+            throw new AssertionError("cannot read witness path", failure);
+        }
+    }
+
+    private static void awaitWritePermit(Path permit) throws IOException, InterruptedException {
+        Path directory = permit.getParent();
+        if (!Files.isDirectory(directory) || Files.deleteIfExists(permit)) return;
+        try (var changes = directory.getFileSystem().newWatchService()) {
+            try {
+                directory.register(changes, StandardWatchEventKinds.ENTRY_CREATE);
+            } catch (NoSuchFileException released) {
+                return;
+            }
+            // Recheck after registration so a permit issued during setup is also consumed.
+            long deadline = System.nanoTime() + TimeUnit.MINUTES.toNanos(3);
+            while (Files.isDirectory(directory) && !Files.deleteIfExists(permit)) {
+                long remaining = deadline - System.nanoTime();
+                if (remaining <= 0) throw new AssertionError("snapshot fixture write permit was not released");
+                var changed = changes.poll(remaining, TimeUnit.NANOSECONDS);
+                if (changed != null) {
+                    changed.pollEvents();
+                    changed.reset();
+                }
+            }
         }
     }
 

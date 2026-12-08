@@ -1,5 +1,19 @@
 package io.tapstate.app;
 
+import io.tapstate.control.core.DraftModelRefresh.PlannedOutput;
+import io.tapstate.core.dsl.DslParser;
+import io.tapstate.core.dsl.NodeColumns;
+import io.tapstate.core.dsl.NodeModelDerivation;
+import io.tapstate.core.dsl.NodeModelEvidence;
+import io.tapstate.spi.sink.TargetField;
+import io.tapstate.spi.sink.TargetTable;
+import io.tapstate.core.model.PipelineResource;
+import io.tapstate.runtime.probe.PipelinePreviewRequest.DraftModelSelection;
+import io.tapstate.spi.store.DraftModelStore;
+import io.tapstate.spi.store.PipelineDraft;
+import io.tapstate.spi.store.PipelineDraftStore;
+import io.tapstate.spi.store.StorePort;
+
 import com.hazelcast.config.Config;
 import com.hazelcast.core.Hazelcast;
 import com.hazelcast.core.HazelcastInstance;
@@ -12,9 +26,13 @@ import io.tapstate.spi.sink.WriteResult;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.mockito.Mockito;
 
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletionException;
@@ -42,6 +60,100 @@ class PreviewMaterializerSinkWriterFactoryTest {
     }
 
     @Test
+    void aMatchKeyEditChangesMaterializationAndKeepsTheSamePerTableSnapshots() throws Exception {
+        var source = Mockito.mock(StoreBackedDagSource.class);
+        var store = Mockito.mock(StorePort.class);
+        var drafts = Mockito.mock(PipelineDraftStore.class);
+        var snapshots = Mockito.mock(DraftModelStore.class);
+        var draft = Mockito.mock(PipelineDraft.class);
+        Mockito.when(store.drafts()).thenReturn(drafts);
+        Mockito.when(store.draftModels()).thenReturn(snapshots);
+        Mockito.when(drafts.get("flow")).thenReturn(Optional.of(draft));
+        Mockito.when(draft.revision()).thenReturn(1L);
+        var plans = new ArrayList<PlannedOutput>();
+        var saved = new LinkedHashMap<String, DraftModelStore.Snapshot>();
+        for (String stream : List.of("orders", "returns")) {
+            String table = "archive_" + stream;
+            var output = new DraftModelStore.Output("target", table, stream);
+            var plan = new PlannedOutput(output, "a".repeat(64), null,
+                    () -> { throw new AssertionError("the saved model should be reused"); });
+            plans.add(plan);
+            var columns = NodeColumns.known(Map.of("id", "INT64 NOT NULL", "tenant", "STRING NOT NULL", "number", "INT64 NOT NULL"));
+            var input = new NodeModelDerivation.SourceNode(stream, "input", "input", stream, stream, columns);
+            var businessKey = stream.equals("orders") ? List.of("tenant", "number") : List.of("number");
+            var evidence = NodeModelEvidence.source(input, List.of(
+                    new NodeModelEvidence.SourceIdentity(NodeModelEvidence.Kind.PRIMARY_KEY, List.of("id"), true),
+                    new NodeModelEvidence.SourceIdentity(NodeModelEvidence.Kind.UNIQUE_INDEX, businessKey, true, true)));
+            var target = new TargetTable(table, List.of(new TargetField("id", "BIGINT", true)));
+            saved.put(plan.modelId(), new DraftModelStore.Snapshot(plan.modelId(), "target", stream, table,
+                    plan.inputFingerprint(), 1, DraftModelInputs.render(target, evidence, "a".repeat(64), List.of(stream))));
+        }
+        Mockito.when(snapshots.get("flow", saved.keySet())).thenReturn(saved);
+        Mockito.when(source.draftModelOutputs(Mockito.eq("target"), Mockito.any(), Mockito.isNull(), Mockito.isNull()))
+                .thenReturn(plans);
+        String prefix = """
+                version: tapstate/v1
+                kind: pipeline
+                id: flow
+                source: input
+                serve:
+                  from: input
+                  sync:
+                    - id: target
+                      source: sink
+                      rename: { prefix: archive_ }
+                """;
+        var parser = new DslParser();
+        var request = new DraftModelSelection("target", 1);
+        var primary = DraftPreviewModels.capture(store, source, null, (PipelineResource) parser.parse(prefix),
+                "target", request, () -> {});
+        String overrides = "      match_fields_by_table: { archive_orders: [tenant, number] }";
+        var config = (PipelineResource) parser.parse(prefix + "      match_fields: [number]\n" + overrides);
+        var selected = DraftPreviewModels.capture(store, source, null, config, "target", request, () -> {});
+        assertThat(selected.identities()).isEqualTo(primary.identities());
+        assertThat(primary.keys()).containsEntry("orders", List.of("id")).containsEntry("returns", List.of("id"));
+        var onlyOrders = DraftPreviewModels.capture(store, source, null,
+                (PipelineResource) parser.parse(prefix + overrides), "target", request, () -> {});
+        assertThat(onlyOrders.keys()).containsEntry("orders", List.of("tenant", "number")).containsEntry("returns", List.of("id"));
+
+        String map = mapName();
+        try (var writer = factory(map, selected.keys(), WriteMode.UPSERT).getEx()) {
+            var row = Map.<String, Object>of("tenant", "A", "id", 7, "number", 42);
+            writer.write(List.of(Envelope.insert(1, "orders", row, null), Envelope.insert(2, "returns", row, null)))
+                    .toCompletableFuture().join();
+            assertThat(member.<String, String>getMap(map).keySet()).containsExactlyInAnyOrder("orders:[\"A\",42]", "returns:[42]");
+        }
+        var badFields = (PipelineResource) parser.parse(prefix + overrides.replace("tenant", "missing"));
+        assertThatThrownBy(() -> DraftPreviewModels.capture(store, source, null, badFields, "target", request, () -> {}))
+                .hasMessageContaining("missing").hasMessageContaining("archive_orders");
+        var badTable = (PipelineResource) parser.parse(prefix + overrides.replace("archive_orders", "orders"));
+        assertThatThrownBy(() -> DraftPreviewModels.capture(store, source, null, badTable, "target", request, () -> {}))
+                .hasMessageContaining("orders").hasMessageContaining("target");
+        for (String invalid : List.of("[number]", "[number, tenant]")) {
+            var incomplete = (PipelineResource) parser.parse(prefix + overrides.replace("[tenant, number]", invalid));
+            assertThatThrownBy(() -> DraftPreviewModels.capture(store, source, null, incomplete, "target", request, () -> {}))
+                    .hasMessageContaining("complete ordered key");
+        }
+        Mockito.verify(snapshots, Mockito.times(7)).get("flow", saved.keySet());
+
+        // Even two individually valid order keys can collide when their streams land together.
+        var second = new PlannedOutput(new DraftModelStore.Output("target", "archive_orders", "other"),
+                "b".repeat(64), null, () -> { throw new AssertionError("unexpected derivation"); });
+        var first = plans.getFirst();
+        var orders = saved.get(first.modelId());
+        var other = new DraftModelStore.Snapshot(second.modelId(), "target", "other", "archive_orders",
+                second.inputFingerprint(), 1, orders.modelJson());
+        var merged = Map.of(first.modelId(), orders, second.modelId(), other);
+        Mockito.when(snapshots.get("flow", merged.keySet())).thenReturn(merged);
+        Mockito.when(source.draftModelOutputs(Mockito.eq("target"), Mockito.any(), Mockito.isNull(), Mockito.isNull()))
+                .thenReturn(List.of(first, second));
+        assertThatThrownBy(() -> DraftPreviewModels.capture(store, source, null, config, "target", request, () -> {}))
+                .hasMessageContaining("cross-stream-uniqueness-unproven");
+        Mockito.verify(snapshots).get("flow", merged.keySet());
+        Mockito.verifyNoMoreInteractions(snapshots);
+    }
+
+    @Test
     void appendsPayloadsFromRowsAndDoesNotRequireKeys() throws Exception {
         String mapName = mapName();
         SinkWriter writer = factory(mapName, Map.of(), WriteMode.APPEND).getEx();
@@ -55,7 +167,7 @@ class PreviewMaterializerSinkWriterFactoryTest {
                 .toCompletableFuture().join();
 
         Map<String, String> rows = member.getMap(mapName);
-        assertThat(result.written()).isEqualTo(3);
+        assertThat(result).isEqualTo(new WriteResult(3, 4));
         assertThat(rows.keySet()).containsExactlyInAnyOrder("append:00000000000000000000", "append:00000000000000000001",
                 "append:00000000000000000002");
         assertThat(PreviewDocumentStorage.decode(rows.get("append:00000000000000000002")))
@@ -96,6 +208,17 @@ class PreviewMaterializerSinkWriterFactoryTest {
     }
 
     @Test
+    void upsertPreviewAcknowledgesAnAbsentAfterImageWithoutMaterializingIt() {
+        String mapName = mapName();
+        try (SinkWriter writer = factory(mapName, Map.of("orders", List.of("id")), WriteMode.UPSERT).getEx()) {
+            var receipt = writer.write(List.of(Envelope.update(1L, "orders", Map.of("id", 1), null, null)))
+                    .toCompletableFuture().join();
+            assertThat(receipt).isEqualTo(new WriteResult(0, 1));
+            assertThat((Map<?, ?>) member.getMap(mapName)).isEmpty();
+        }
+    }
+
+    @Test
     void rejectsUnresolvedAndMissingOutputIdentityWithCodedFailures() {
         String mapName = mapName();
         SinkWriter writer = factory(mapName, Map.of("orders", List.of("id")), WriteMode.UPSERT).getEx();
@@ -109,6 +232,70 @@ class PreviewMaterializerSinkWriterFactoryTest {
                 .isInstanceOf(CompletionException.class)
                 .hasCauseInstanceOf(io.tapstate.core.common.TapstateException.class);
         writer.close();
+    }
+
+    @Test
+    void upsertsNullKeyValuesWhenTheStreamAllowsNullableGroupKeys() {
+        String mapName = mapName();
+        SinkWriter writer = new PreviewMaterializerSinkWriterFactory(
+                mapName, Map.of("by_region", List.of("region")), WriteMode.UPSERT, Set.of("by_region")).getEx();
+        Map<String, Object> nullRegionFirst = new java.util.LinkedHashMap<>();
+        nullRegionFirst.put("region", null);
+        nullRegionFirst.put("order_count", 1L);
+        Map<String, Object> nullRegionUpdated = new java.util.LinkedHashMap<>();
+        nullRegionUpdated.put("region", null);
+        nullRegionUpdated.put("order_count", 2L);
+
+        writer.write(List.of(
+                Envelope.insert(1L, "by_region", nullRegionFirst, null),
+                Envelope.insert(2L, "by_region", nullRegionUpdated, null),
+                Envelope.insert(3L, "by_region", Map.of("region", "EU", "order_count", 4L), null)))
+                .toCompletableFuture().join();
+
+        Map<String, String> rows = member.getMap(mapName);
+        assertThat(rows).hasSize(2);
+        assertThat(PreviewDocumentStorage.decode(rows.get("by_region:[null]")))
+                .containsEntry("region", null)
+                .containsEntry("order_count", 2L);
+        assertThat(PreviewDocumentStorage.decode(rows.get("by_region:[\"EU\"]")))
+                .containsEntry("region", "EU")
+                .containsEntry("order_count", 4L);
+        writer.close();
+    }
+
+    @Test
+    void aggregateStreamReplacesPriorFailureMarkersOnRecoveryWhileNonAggregateStreamMergesPartialUpdates() {
+        String mapName = mapName();
+        try (SinkWriter writer = new PreviewMaterializerSinkWriterFactory(
+                mapName,
+                Map.of("by_region", List.of("region"), "orders", List.of("id")),
+                WriteMode.UPSERT,
+                Set.of("by_region")).getEx()) {
+            writer.write(List.of(
+                    Envelope.insert(1L, "by_region", Map.of(
+                            "region", "EU",
+                            "order_count", 1L,
+                            "__tap", Map.of("aggregate", Map.of("code", "TS0500008"))), null),
+                    Envelope.insert(2L, "by_region", Map.of(
+                            "region", "EU",
+                            "order_count", 2L), null),
+                    Envelope.insert(3L, "orders", Map.of(
+                            "id", 10L,
+                            "region", "EU",
+                            "status", "open"), null),
+                    Envelope.update(4L, "orders", null, Map.of(
+                            "id", 10L,
+                            "status", "paid"), null)))
+                    .toCompletableFuture().join();
+        }
+
+        Map<String, String> rows = member.getMap(mapName);
+        assertThat(PreviewDocumentStorage.decode(rows.get("by_region:[\"EU\"]")))
+                .containsOnly(Map.entry("region", "EU"), Map.entry("order_count", 2L));
+        assertThat(PreviewDocumentStorage.decode(rows.get("orders:[10]")))
+                .containsEntry("id", 10L)
+                .containsEntry("region", "EU")
+                .containsEntry("status", "paid");
     }
 
     @Test

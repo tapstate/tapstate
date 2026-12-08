@@ -41,10 +41,12 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.awaitility.Awaitility.await;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 class ProcessObservationWriterTest {
@@ -106,6 +108,8 @@ class ProcessObservationWriterTest {
             var first = stage(writer, "first", 1);
             first.wrap(mock(ObservationStore.class)).afterSave(() -> {
                 assertThat(org.slf4j.MDC.get(PipelineLogAppender.PIPELINE_ID_MDC_KEY)).isEqualTo("first");
+                assertThat(org.slf4j.MDC.get(io.tapstate.core.logging.PipelineAttribution.STATE_GENERATION_MDC_KEY))
+                        .isEqualTo("1");
                 callbacks.add("first-watch");
             });
             writer.submit(first, () -> callbacks.add("first-history"), () -> callbacks.add("first-failed"));
@@ -342,6 +346,96 @@ class ProcessObservationWriterTest {
         }
     }
 
+    @Test void anInitialLoadAppendWakesImmediatelyAndCannotFailLifecyclePublication() throws Exception {
+        var cache = mock(MongoCacheDomain.class);
+        var history = mock(RateHistoryStore.class);
+        var pass = pass("orders");
+        var scope = pass.scope();
+        var claim = pass.claim();
+        var attempting = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var completed = new AtomicBoolean();
+        when(cache.pipelineRateHistory(any(), any(), any())).thenReturn(history);
+        doAnswer(call -> {
+            attempting.countDown();
+            assertThat(release.await(5, TimeUnit.SECONDS)).isTrue();
+            throw StorageRuntime.unavailable();
+        }).when(history).appendWithin(any(), any());
+        try (var writer = new ProcessObservationWriter(cache, Duration.ofMinutes(1))) {
+            var sample = new RateSample("orders", AT, Map.of("records.out", 2L), Map.of(), AT.minusSeconds(1));
+            writer.offerInitialLoadHistory(scope, claim, () -> {}, sample);
+            try {
+                assertThat(attempting.await(5, TimeUnit.SECONDS)).isTrue();
+                writer.now("orders", () -> completed.set(true));
+                assertThat(completed).isTrue();
+            } finally {
+                release.countDown();
+            }
+            await().atMost(Duration.ofSeconds(5)).until(() -> writer.usage().inFlight() == 0);
+            assertThat(completed).isTrue();
+            org.mockito.Mockito.verify(cache).pipelineRateHistory(org.mockito.ArgumentMatchers.eq(scope),
+                    org.mockito.ArgumentMatchers.eq(claim), any());
+        }
+    }
+
+    @Test void rejectedInitialLoadHistoryCannotFailAReplacementStopReceipt() throws Exception {
+        var cache = mock(MongoCacheDomain.class);
+        var previous = pass("orders");
+        var replacementScope = new PipelineIntentScope("cluster", 1, "cache", "orders", 2);
+        var replacementClaim = new WorkloadClaimFence(previous.claim().key(), previous.claim().owner(), 2, 1, 2);
+        var checkingOldSample = new CountDownLatch(1);
+        var rejectOldSample = new CountDownLatch(1);
+        var terminalAppends = new AtomicInteger();
+        var sample = new RateSample("orders", AT, Map.of(), Map.of(), null);
+        try (var writer = new ProcessObservationWriter(cache, false, () -> 0L)) {
+            writer.offerInitialLoadHistory(previous.scope(), previous.claim(), () -> {
+                checkingOldSample.countDown();
+                try {
+                    assertThat(rejectOldSample.await(5, TimeUnit.SECONDS)).isTrue();
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new AssertionError(interrupted);
+                }
+                throw StorageRuntime.unavailable();
+            }, sample);
+            TerminalPublication.Receipt receipt;
+            try {
+                assertThat(checkingOldSample.await(5, TimeUnit.SECONDS)).isTrue();
+                var terminal = new TerminalPublication(replacementScope, 2, 8, replacementClaim, AT.plusSeconds(1));
+                receipt = writer.terminalHistory(terminal, new ProcessObservationWriter.History("orders", terminal.observedAt(),
+                        128, () -> {}, remaining -> terminalAppends.incrementAndGet()));
+                assertThat(receipt.status()).isEqualTo(TerminalPublication.Status.PENDING);
+            } finally {
+                rejectOldSample.countDown();
+            }
+            await().atMost(Duration.ofSeconds(5)).until(() -> terminalAppends.get() == 1 && writer.usage().inFlight() == 0);
+            verifyNoInteractions(cache);
+            assertThat(receipt.status()).isEqualTo(TerminalPublication.Status.COMPLETE);
+            assertThat(receipt.seal()).isTrue();
+        }
+    }
+
+    @Test void admittingInitialLoadHistoryKeepsTheExistingStopReceipt() throws Exception {
+        var cache = mock(MongoCacheDomain.class);
+        var history = mock(RateHistoryStore.class);
+        var pass = pass("orders");
+        var sample = new RateSample("orders", AT, Map.of(), Map.of(), null);
+        var appends = new AtomicInteger();
+        when(cache.pipelineRateHistory(any(), any(), any())).thenReturn(history);
+        doAnswer(call -> { appends.incrementAndGet(); return null; }).when(history).appendWithin(any(), any());
+        try (var writer = new ProcessObservationWriter(cache, false, () -> 0L)) {
+            var terminal = new TerminalPublication(pass.scope(), 1, 7, pass.claim(), AT.plusSeconds(1));
+            var receipt = writer.terminalHistory(terminal, null);
+            assertThat(receipt.status()).isEqualTo(TerminalPublication.Status.COMPLETE);
+
+            writer.offerInitialLoadHistory(pass.scope(), pass.claim(), () -> {}, sample);
+
+            await().atMost(Duration.ofSeconds(5)).until(() -> appends.get() == 1 && writer.usage().inFlight() == 0);
+            assertThat(receipt.status()).isEqualTo(TerminalPublication.Status.COMPLETE);
+            assertThat(receipt.seal()).isTrue();
+        }
+    }
+
     @Test void aScheduledObservationCommitsWhileAnotherPipelineWaitsToAppendHistory() throws Exception {
         var cache = mock(MongoCacheDomain.class);
         when(cache.writeObservations(anyList())).thenAnswer(call -> Collections.nCopies(((List<?>) call.getArgument(0)).size(), null));
@@ -398,11 +492,12 @@ class ProcessObservationWriterTest {
                 when(intents.loadForActuation(pipeline)).thenReturn(Optional.of(intent));
                 when(ownership.permit(scope)).thenReturn(new PipelineActuationOwnership.Permit(true, claim));
                 var sampleTime = AT.plusSeconds(pipeline.equals("slow") ? 1 : 2);
-                when(publisher.publishScoped(org.mockito.ArgumentMatchers.eq(scope), any(), isNull(), isNull())).thenReturn(Optional.of(
-                        new Observation(pipeline, PipelineState.RUNNING, Map.of("records.out", 1L), Map.of(), Map.of(), null, sampleTime)));
+                when(publisher.publishScopedReading(org.mockito.ArgumentMatchers.eq(scope), any(), isNull(), isNull(), org.mockito.ArgumentMatchers.anyBoolean())).thenReturn(Optional.of(
+                        new ObservationPublisher.Publication(new Observation(pipeline, PipelineState.RUNNING,
+                                Map.of("records.out", 1L), Map.of(), Map.of(), null, sampleTime), true)));
             }
             var converger = mock(PipelineConverger.class);
-            when(converger.convergeScoped(any(), any(), isNull(), isNull(), any(), any())).thenReturn(
+            when(converger.convergeScoped(any(), any(), isNull(), isNull(), any(), any(), anyBoolean(), any())).thenReturn(
                     new ConvergeResult(ConvergeStatus.NOTHING_TO_DO, Optional.empty(), Optional.empty()));
             var sampler = new RateSampler(mock(RateHistoryStore.class), Duration.ofSeconds(1));
             var ports = new ConvergenceDriver.ScopedPorts(intents, views, () -> {}, pass -> null, pass -> null,
@@ -565,6 +660,86 @@ class ProcessObservationWriterTest {
     private static ProcessObservationWriter.History history(String pipeline, long seconds, Runnable append) {
         return new ProcessObservationWriter.History(new RateSample(pipeline, AT.plusSeconds(seconds),
                 Map.of("recordCount", 1L), Map.of(), null), ignored -> append.run());
+    }
+
+    @Test void terminalHistoryWaitsForActualAppendAndRejectsLateSamples() throws Exception {
+        var entered = new CountDownLatch(1);var release = new CountDownLatch(1);
+        try (var writer = new ProcessObservationWriter(mock(MongoCacheDomain.class), false);
+                var caller = Executors.newSingleThreadExecutor()) {
+            var pass = pass("orders");
+            var terminal = new TerminalPublication(pass.scope(), 1, 7, pass.claim(), AT);
+            var receipt = writer.terminalHistory(terminal, new ProcessObservationWriter.History("orders", AT, 128, () -> {}, remaining -> { entered.countDown();try { if (!release.await(3, TimeUnit.SECONDS)) throw new AssertionError("history was not released"); } catch (InterruptedException interrupted) { throw new AssertionError(interrupted); } }));
+            assertThat(receipt.status()).isEqualTo(TerminalPublication.Status.PENDING);
+            var flush = caller.submit(writer::flush);
+            assertThat(entered.await(2, TimeUnit.SECONDS)).isTrue();
+            assertThat(receipt.status()).isEqualTo(TerminalPublication.Status.PENDING);
+            assertThat(writer.terminalHistory(new TerminalPublication(pass("other").scope(), 1, 7, pass("other").claim(), AT), null).status())
+                    .isEqualTo(TerminalPublication.Status.COMPLETE);
+            release.countDown();flush.get(2, TimeUnit.SECONDS);
+            assertThat(receipt.status()).isEqualTo(TerminalPublication.Status.COMPLETE);
+            assertThat(writer.terminalHistory(terminal, null)).isSameAs(receipt);
+            writer.offerHistory(new ProcessObservationWriter.History("orders", AT.plusSeconds(1), 128, () -> {}, remaining -> {}));
+            assertThat(receipt.status()).isEqualTo(TerminalPublication.Status.FAILED);
+        } finally { release.countDown(); }
+    }
+
+    @Test void terminalHistoryCannotConfirmFailedDroppedOrSupersededEvidence() {
+        try (var writer = new ProcessObservationWriter(mock(MongoCacheDomain.class), false)) {
+            var pass = pass("orders");var terminal = new TerminalPublication(pass.scope(), 1, 7, pass.claim(), AT);
+            var failed = writer.terminalHistory(terminal, new ProcessObservationWriter.History("orders", AT, 128, () -> {}, remaining -> { throw StorageRuntime.unavailable(); }));
+            writer.flush();assertThat(failed.status()).isEqualTo(TerminalPublication.Status.FAILED);
+            var retried = writer.terminalHistory(terminal, new ProcessObservationWriter.History("orders", AT, 128, () -> {}, remaining -> {}));
+            writer.flush();assertThat(retried.status()).isEqualTo(TerminalPublication.Status.COMPLETE);
+            var newer = new TerminalPublication(pass.scope(), 2, 8, pass.claim(), AT.plusSeconds(1));
+            assertThat(writer.terminalHistory(newer, null).status()).isEqualTo(TerminalPublication.Status.COMPLETE);
+            assertThat(retried.status()).isEqualTo(TerminalPublication.Status.FAILED);
+            writer.retain(List.of());assertThat(writer.terminalHistory(newer, null).status()).isEqualTo(TerminalPublication.Status.COMPLETE);
+        }
+        try (var writer = new ProcessObservationWriter(mock(MongoCacheDomain.class), false)) {
+            for (int index = 0; index < 768; index++) writer.offerHistory(new ProcessObservationWriter.History("queued-" + index, AT, 128, () -> {}, remaining -> {}));
+            var pass = pass("orders");var terminal = new TerminalPublication(pass.scope(), 1, 7, pass.claim(), AT);
+            assertThat(writer.terminalHistory(terminal, new ProcessObservationWriter.History("orders", AT, 128, () -> {}, remaining -> {})).status())
+                    .isEqualTo(TerminalPublication.Status.FAILED);
+        }
+    }
+
+    @Test void sealedHistoryRefusesAnOldProducerUntilANormalPassReopensIt() {
+        try (var writer = new ProcessObservationWriter(mock(MongoCacheDomain.class), false)) {
+            var original = pass("orders");var terminal = new TerminalPublication(original.scope(), 1, 7, original.claim(), AT);
+            var writes = new AtomicInteger();
+            var receipt = writer.terminalHistory(terminal, new ProcessObservationWriter.History("orders", AT, 128, () -> {}, remaining -> writes.incrementAndGet()));
+            assertThat(receipt.seal()).isFalse();writer.flush();assertThat(receipt.seal()).isTrue();
+            writer.offerHistory(new ProcessObservationWriter.History("orders", AT.plusSeconds(1), 128, () -> {}, remaining -> writes.incrementAndGet()));
+            writer.flush();assertThat(writes).hasValue(1);assertThat(receipt.status()).isEqualTo(TerminalPublication.Status.COMPLETE);
+            writer.expecting(original);
+            writer.offerHistory(new ProcessObservationWriter.History("orders", AT.plusSeconds(2), 128, () -> {}, remaining -> writes.incrementAndGet()));
+            writer.flush();assertThat(writes).hasValue(2);assertThat(receipt.status()).isEqualTo(TerminalPublication.Status.FAILED);
+        }
+    }
+
+    @Test void aPartialSealCanBeReopenedWithoutReplayingItsCompletedAppend() {
+        try(var writer=new ProcessObservationWriter(mock(MongoCacheDomain.class),false)) {
+            var pass=pass("orders");var writes=new AtomicInteger();
+            var receipt=writer.terminalHistory(new TerminalPublication(pass.scope(),1,7,pass.claim(),AT),
+                    new ProcessObservationWriter.History("orders",AT,128,()->{},remaining->writes.incrementAndGet()));
+            writer.flush();assertThat(receipt.seal()).isTrue();receipt.reopen();receipt.reopen();writer.flush();
+            assertThat(writes).hasValue(1);
+            writer.offerHistory(new ProcessObservationWriter.History("orders",AT.plusSeconds(1),128,()->{},remaining->writes.incrementAndGet()));
+            writer.flush();assertThat(writes).hasValue(2);assertThat(receipt.status()).isEqualTo(TerminalPublication.Status.FAILED);
+        }
+    }
+
+    @Test void aFatalPriorBatchCannotGrantATerminalHistoryReceipt() throws Exception {
+        var cache=mock(MongoCacheDomain.class);var entered=new CountDownLatch(1);var release=new CountDownLatch(1);
+        when(cache.writeObservations(anyList())).thenAnswer(call->{entered.countDown();assertThat(release.await(3,TimeUnit.SECONDS)).isTrue();throw new AssertionError("original writer invariant");});
+        try(var writer=new ProcessObservationWriter(cache,false);var caller=Executors.newSingleThreadExecutor()) {
+            writer.submit(stage(writer,"orders",1),()->{},()->{});var flush=caller.submit(writer::flush);
+            assertThat(entered.await(2,TimeUnit.SECONDS)).isTrue();var pass=pass("orders");
+            var receipt=writer.terminalHistory(new TerminalPublication(pass.scope(),1,7,pass.claim(),AT),null);
+            assertThat(receipt.status()).isEqualTo(TerminalPublication.Status.PENDING);release.countDown();
+            assertThatThrownBy(()->flush.get(2,TimeUnit.SECONDS)).hasRootCauseInstanceOf(AssertionError.class);
+            assertThat(receipt.status()).isEqualTo(TerminalPublication.Status.FAILED);
+        }finally{release.countDown();}
     }
 
     private static ProcessObservationWriter.Stage stage(ProcessObservationWriter writer, String pipeline, long count) {

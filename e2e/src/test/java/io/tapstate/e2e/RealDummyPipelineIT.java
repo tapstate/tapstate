@@ -6,6 +6,7 @@ import com.mongodb.client.MongoClients;
 import com.mongodb.client.MongoCursor;
 import com.mongodb.client.model.changestream.ChangeStreamDocument;
 import io.tapstate.adapters.pdk.ConnectorError;
+import io.tapstate.core.common.JsonReader;
 import io.tapstate.core.common.JsonWriter;
 import io.tapstate.core.lifecycle.LifecycleVerb;
 import io.tapstate.core.lifecycle.PipelineState;
@@ -95,6 +96,7 @@ class RealDummyPipelineIT {
             System.out.printf("Raw Dummy CDC records.out: %d -> %d%n", first, recordsOut(control, cdc));
             cli(server, storage, "metrics " + cdc + "\nexit\n");
 
+            disableSnapshotRetry(control);
             String failing = "dummy_op_failure";
             Files.writeString(work.resolve("src_failure.tap.yml"),
                     source("src_failure", 32, true, "[1]") + "  batch_timeouts: bad-interval\n");
@@ -107,11 +109,7 @@ class RealDummyPipelineIT {
                     start dummy_op_failure
                     exit
                     """);
-            awaitState(control, failing, PipelineState.FAILED);
-            String failureCode = Await.answered("the Dummy capture failure code to be published",
-                    Duration.ofSeconds(10), () -> control.failureCode(failing));
-            assertThat(failureCode).isEqualTo(ConnectorError.CAPTURE_FAILED.code());
-            assertThat(control.logs(failing)).contains("bad-interval");
+            assertTerminalCaptureFailure(control, failing);
             cli(server, storage, "status " + failing + "\nexit\n");
 
             long afterFailure = recordsOut(control, cdc);
@@ -575,7 +573,8 @@ class RealDummyPipelineIT {
                 control.apply(Map.of("mongo.tap.yml", source, "target.tap.yml", target));
                 control.discoverSchema("src_mongo", "mongodb", Map.of("uri", uri, "preImage", true));
                 discoverDummyTarget(control);
-                var pipeline = pipeline(id, "cdc_only").replace("source: src_dummy", "source: src_mongo")
+                var pipeline = pipeline(id, "cdc_only").replace("source: src_dummy",
+                        "source: { id: src_mongo, nodeConfig: { preImage: true } }")
                         .replace("read_mode: cdc_only}", "read_mode: cdc_only, start_from: '" + cutoff + "'}");
                 control.apply(Map.of("mongo.tap.yml", source, "target.tap.yml", target, "pipeline.tap.yml", pipeline));
                 long startMillis = System.currentTimeMillis();
@@ -583,7 +582,9 @@ class RealDummyPipelineIT {
                 Await.until("the prewritten MongoDB delete acknowledgement", Duration.ofSeconds(30),
                         () -> acked(witness)[2] > 0 || control.state(id).filter(PipelineState.FAILED::equals).isPresent(),
                         () -> control.state(id) + " " + control.logs(id));
-                assertThat(control.state(id)).as(control.logs(id)).contains(PipelineState.RUNNING);
+                var state = Await.answered("the first pipeline status after the MongoDB delete acknowledgement",
+                        Duration.ofSeconds(10), () -> control.state(id));
+                assertThat(state).as(control.logs(id)).isEqualTo(PipelineState.RUNNING);
                 assertThat(control.errorCount(id)).contains(0L);
                 String position = Await.answered("MongoDB backlog durable target position", Duration.ofSeconds(10),
                         () -> control.durablePosition(id, "dummy_orders"));
@@ -772,6 +773,38 @@ class RealDummyPipelineIT {
                 exit
                 """.formatted(id));
         assertThat(applied).contains("dummy_orders", "primaryKey", "serial", "created  pipeline  " + id);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void assertTerminalCaptureFailure(ControlPlane control, String pipelineId) {
+        awaitState(control, pipelineId, PipelineState.FAILED);
+        String failureCode = Await.answered("the Dummy capture failure code to be published",
+                Duration.ofSeconds(10), () -> control.failureCode(pipelineId));
+        assertThat(failureCode).isEqualTo(ConnectorError.CAPTURE_FAILED.code());
+        String terminalPrefix = "Pipeline " + pipelineId + " entered FAILED [";
+        String logs = Await.answered("the Dummy terminal capture failure to be logged", Duration.ofSeconds(10), () -> {
+            String body = control.sourceRequest("GET", "/api/pipelines/" + pipelineId + "/logs", null, null, 200).body();
+            return body.contains(terminalPrefix) ? Optional.of(body) : Optional.empty();
+        });
+        assertThat(logs).contains("bad-interval");
+        var log = (Map<?, ?>) JsonReader.parse(logs);
+        var terminal = ((List<?>) log.get("lines")).stream()
+                .map(row -> (Map<String, Object>) row)
+                .filter(row -> String.valueOf(row.get("message")).startsWith(terminalPrefix))
+                .toList();
+        assertThat(terminal).singleElement().satisfies(row -> {
+            assertThat(row).containsEntry("level", "ERROR");
+            assertThat(row.get("message")).asString().contains("[" + failureCode + "]");
+            assertThat((Map<String, Object>) row.get("diagnostic")).containsEntry("code", failureCode);
+        });
+    }
+
+    private static void disableSnapshotRetry(ControlPlane control) {
+        // The published Dummy requests retry for batch failures. This case exercises terminal reporting.
+        var defaults = Map.<String, Object>of("enabled", true, "intervalMillis", 60_000L,
+                "maxDurationMillis", Duration.ofHours(8).toMillis());
+        assertThat(control.replaceRetrySettings(0, defaults, Map.of("snapshot-read", Map.of("enabled", false)))
+                .statusCode()).isEqualTo(200);
     }
 
     private static void awaitState(ControlPlane control, String id, PipelineState state) {

@@ -1,8 +1,11 @@
 package io.tapstate.app;
 
 import com.hazelcast.jet.core.DAG;
+import com.hazelcast.jet.core.JobStatus;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.lifecycle.DesiredState;
+import io.tapstate.core.lifecycle.PipelineRunProgress;
+import io.tapstate.core.lifecycle.PipelineRunStage;
 import io.tapstate.core.lifecycle.PipelineState;
 import io.tapstate.core.model.PipelineResource;
 import io.tapstate.runtime.engine.Engine;
@@ -15,6 +18,8 @@ import io.tapstate.spi.store.*;
 import org.junit.jupiter.api.Test;
 import java.time.Clock;
 import java.time.Duration;
+import java.time.Instant;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -67,6 +72,7 @@ class ScopedEngineLifecycleActuatorTest {
         when(submitted.awaitTerminal(any())).thenReturn(true); when(submitted.isCarryingAJob()).thenReturn(true);
         when(captures.forRun(any(),any(),any())).thenAnswer(call -> { events.add("bind:"+((ExecutionFence)call.getArgument(2)).executionGeneration()); return fixedCapture; });
         doAnswer(call -> { events.add("capture"); return null; }).when(fixedCapture).startCapture(eq("p"),any(ArtifactStore.class),any(SourceModelSnapshot.class));
+        when(fixedCapture.stopCaptureIfPresent(anyString(), anyBoolean())).thenCallRealMethod();
         when(fixedCapture.loadDelivered("p")).thenReturn(true);
         when(fixedCapture.captureBindings()).thenAnswer(call -> new PipelineCaptureBindings(new ExecutionFence(SCOPE,held.get()),Map.of(),false));
         when(ownership.beginExecution(eq(SCOPE),any())).thenAnswer(call -> {
@@ -83,18 +89,24 @@ class ScopedEngineLifecycleActuatorTest {
                     events.add("build"); return new DagSource.PlannedDag(new DAG(),ExecutionShape.totalOne(),List.of("node"),Map.of(),Map.of());
                 }),Map.of(),Optional.of(SourceModelSnapshot.capture("p",List.of(),mock(SchemaStore.class))),Optional.of(coordinates));
         when(dags.prepareStart(eq(pass),eq("cache"))).thenAnswer(call -> { events.add("prepare"); return preparation; });
+        when(dags.prepareStart(any(PipelineConvergencePass.class), anyString(), any())).thenCallRealMethod();
+        when(fixedCapture.prepareCaptureStart(anyString(), any(ArtifactStore.class), any(SourceModelSnapshot.class)))
+                .thenCallRealMethod();
     }
     private ScopedEngineLifecycleActuator.Ports ports() {
+        return ports(null);
+    }
+    private ScopedEngineLifecycleActuator.Ports ports(PipelineConnectorExecutions executions) {
         return new ScopedEngineLifecycleActuator.Ports((original,capacities,members,guard) -> {
             events.add("operators"); prepared.add(original); assertThat(members).containsExactly("node");
             onPrepare.run(); guard.run();
         },original -> { onRelease.run(); released.add(original); },(original,manifest) -> rebuilds.add(original),(original,command) -> new ExecutionPlanRecorder() {
-            @Override public void record(io.tapstate.core.lifecycle.ExecutionPlan plan) {}
+            @Override public void record(io.tapstate.core.lifecycle.ExecutionPlan plan) { events.add("record"); }
             @Override public void forget(String pipeline) { assertThat(pipeline).isEqualTo(original.pipelineId()); forgottenPlans.add(original); }
             @Override public void forget(io.tapstate.core.lifecycle.ExecutionPlan expected) {
                 assertThat(expected.pipelineId()).isEqualTo(original.pipelineId()); forgottenPlans.add(original);
             }
-        });
+        }, ignored -> false, executions);
     }
     private ScopedEngineLifecycleActuator actuator() {
         return new ScopedEngineLifecycleActuator(pass,engine,dags,captures,ownership,"cache",ConnectorReadiness.NONE,Clock.systemUTC(),ports(),submissions);
@@ -108,6 +120,42 @@ class ScopedEngineLifecycleActuatorTest {
     }
     private static OperatorRunManifest manifest(long execution) { return new OperatorRunManifest("p",new ExecutionFence(SCOPE,claim(execution)),List.of()); }
     private static TapstateException fenced() { return new TapstateException(IoError.WORKLOAD_CLAIM_FENCED,Map.of(),null); }
+
+    @Test void aPendingPlanningOriginDefersBeforeTakingAnExecutionAndRetriesTheSameStart() {
+        when(engine.captureRun("p")).thenReturn(Optional.empty());
+        var executions = mock(PipelineConnectorExecutions.class);
+        var pending = new PipelineConnectorExecutions.OriginPending(mock(CapturePreparation.class), mock(RequiredNoteScope.class));
+        when(dags.prepareStart(pass, "cache")).thenThrow(pending).thenReturn(preparation);
+        when(executions.waitForPlanningOrigin(eq(pass.intent()), eq(pending), any()))
+                .thenReturn(new RingNotOpenYet(new io.tapstate.runtime.srs.CaptureId("shared-capture")));
+        var actor = new ScopedEngineLifecycleActuator(pass, engine, dags, captures, ownership, "cache",
+                ConnectorReadiness.NONE, Clock.systemUTC(), ports(executions), submissions);
+
+        actor.start("p");
+        assertThat(pass.claim()).isEqualTo(claim(1));
+        assertThat(prepared).isEmpty();
+        verify(ownership, never()).beginExecution(eq(SCOPE), any());
+        verify(ownership, never()).startRefusedBeforeItsRun(eq(SCOPE), any());
+        verify(engine, never()).submitRun(eq("p"), any(), anyMap(), any(), any(OperatorRunManifest.class));
+
+        actor.start("p");
+        assertThat(pass.claim()).isEqualTo(claim(2));
+        verify(engine).submitRun(eq("p"), any(), anyMap(), any(), any(OperatorRunManifest.class));
+    }
+
+    @Test void aPendingPlanningOriginStillRefusesAStartWithACarryingJob() {
+        var executions = mock(PipelineConnectorExecutions.class);
+        when(dags.prepareStart(pass, "cache"))
+                .thenThrow(new PipelineConnectorExecutions.OriginPending(mock(CapturePreparation.class), mock(RequiredNoteScope.class)));
+        var actor = new ScopedEngineLifecycleActuator(pass, engine, dags, captures, ownership, "cache",
+                ConnectorReadiness.NONE, Clock.systemUTC(), ports(executions), submissions);
+
+        assertThatThrownBy(() -> actor.start("p")).isInstanceOfSatisfying(TapstateException.class,
+                failure -> assertThat(failure.code()).isEqualTo(IoError.NOTE_SCOPE_UNAVAILABLE));
+        verify(executions, never()).waitForPlanningOrigin(any(), any(), any());
+        verify(previous, never()).cancel();
+        verify(ownership).startRefusedBeforeItsRun(SCOPE, claim(1));
+    }
 
     @Test void anExplicitStartAfterAJoinRetiresTheOldRunBeforeAdvancingItsPassToTheNewTopology() {
         var oldGuard = pass.guardOriginal(claim(1));
@@ -126,6 +174,268 @@ class ScopedEngineLifecycleActuatorTest {
                 assertThat(value.executionIdentity()).isEqualTo(new ExecutionFence(SCOPE, next)));
         verify(previous).cancel();
         verify(engine).submitRun(eq("p"), any(), anyMap(), any(), any(OperatorRunManifest.class));
+    }
+
+    @Test void aWaitingSharedRingKeepsTheDirectRetryOnItsOriginalDeadline() {
+        var time = new java.util.concurrent.atomic.AtomicLong();
+        var retry = new CaptureReadRetry(new io.tapstate.core.common.RetryWindow(time::get));
+        var fact = new io.tapstate.core.common.FailureFact(new java.io.IOException("source read was interrupted"));
+        var policy = new io.tapstate.core.common.RetryPolicy(true, Duration.ofSeconds(2), Duration.ofSeconds(8));
+        retry.interrupted(fact);
+        time.set(Duration.ofSeconds(3).toNanos());
+        var root = mock(ScopedPipelineCaptureCoordinator.class);
+        when(root.forRun(any(), any(), any())).thenReturn(fixedCapture);
+        when(root.directRetry(new ExecutionFence(SCOPE, claim(1)))).thenReturn(Optional.of(retry));
+        when(root.directRetry(new ExecutionFence(SCOPE, claim(2)))).thenReturn(Optional.of(retry));
+        when(root.streamRetryPolicy()).thenReturn(policy);
+        doThrow(new RingNotOpenYet(new io.tapstate.runtime.srs.CaptureId("shared-capture")))
+                .when(fixedCapture).startCapture(eq("p"), any(ArtifactStore.class), any(SourceModelSnapshot.class));
+
+        var actor = new ScopedEngineLifecycleActuator(pass, engine, dags, root, ownership, "cache",
+                ConnectorReadiness.NONE, Clock.systemUTC(), ports(), submissions);
+        assertThat(actor.recoverSource("p", () -> true)).contains(new LifecycleActuator.SourceRecovery(null));
+        assertThat(retry.decision(policy)).isEqualTo(new CaptureReadRetry.Pending(fact, Duration.ofSeconds(2)));
+        verify(root).carryDirectRetries(new ExecutionFence(SCOPE, claim(1)), new ExecutionFence(SCOPE, claim(2)));
+        verify(root, never()).clearDirectRetries(SCOPE);
+        verify(engine, never()).submitRun(anyString(), any(DAG.class), anyMap(), any(NestSettings.class),
+                any(OperatorRunManifest.class));
+
+        time.set(Duration.ofSeconds(8).toNanos());
+        assertThat(retry.decision(policy)).isEqualTo(new CaptureReadRetry.Pending(fact, null));
+        assertThat(actor.recoverSource("p", () -> true)).contains(new LifecycleActuator.SourceRecovery(fact));
+        verify(root).clearDirectRetries(SCOPE);
+    }
+
+    @Test void aCancelledPredecessorKeepsTheAttemptedExecutionsRetryAndPartialCapture() {
+        var time = new java.util.concurrent.atomic.AtomicLong();
+        var retry = new CaptureReadRetry(new io.tapstate.core.common.RetryWindow(time::get));
+        var policy = new io.tapstate.core.common.RetryPolicy(true, Duration.ofSeconds(2), Duration.ofSeconds(8));
+        var failedRead = new io.tapstate.core.common.FailureFact(new java.io.IOException("source interrupted"));
+        retry.interrupted(failedRead);
+        time.set(Duration.ofSeconds(3).toNanos());
+        var unavailable = new TapstateException(EngineError.JOB_FAILED,
+                Map.of("pipeline", "p", "cause", "replacement reader still unavailable"), null);
+        var replacementFailure = new io.tapstate.core.common.FailureFact(unavailable);
+        retry.interrupted(replacementFailure);
+        held.set(claim(2));
+        when(previous.status()).thenReturn(com.hazelcast.jet.core.JobStatus.FAILED);
+        when(previous.isCarryingAJob()).thenReturn(false);
+        when(previous.failure()).thenReturn(Optional.empty());
+        var root = mock(ScopedPipelineCaptureCoordinator.class);
+        var partialCapture = mock(PipelineCaptureCoordinator.class);
+        when(partialCapture.stopCaptureIfPresent("p", false)).thenCallRealMethod();
+        var attempted = new ExecutionFence(SCOPE, claim(2));
+        var episodes = new java.util.concurrent.ConcurrentHashMap<ExecutionFence, CaptureReadRetry>();
+        episodes.put(attempted, retry);
+        when(root.forRun(any(), any(), any())).thenAnswer(call ->
+                attempted.equals(call.getArgument(2)) ? partialCapture : fixedCapture);
+        when(root.directRetry(any())).thenAnswer(call -> {
+            var episode = episodes.get(call.getArgument(0));
+            return episode != null && episode.waiting() ? Optional.of(episode) : Optional.empty();
+        });
+        when(root.hasDirectRetryFor(any(), any())).thenAnswer(call -> {
+            var episode = episodes.get(call.getArgument(0));
+            return episode != null && episode.waitingFor(call.getArgument(1));
+        });
+        when(root.streamRetryPolicy()).thenReturn(policy);
+        doAnswer(call -> {
+            var episode = episodes.remove(call.getArgument(0));
+            if (episode != null) episodes.put(call.getArgument(1), episode);
+            return null;
+        }).when(root).carryDirectRetries(any(), any());
+        doAnswer(call -> { episodes.clear(); return null; }).when(root).clearDirectRetries(SCOPE);
+        doAnswer(call -> {
+            retry.interrupted(replacementFailure);
+            throw unavailable;
+        }).when(fixedCapture).startCapture(eq("p"), any(ArtifactStore.class), any(SourceModelSnapshot.class));
+        var nextPass = new PipelineConvergencePass(pass.intent(), held.get(), views, () -> {});
+        when(dags.prepareStart(eq(nextPass), eq("cache"))).thenReturn(preparation);
+        var actor = new ScopedEngineLifecycleActuator(nextPass, engine, dags, root, ownership, "cache",
+                ConnectorReadiness.NONE, Clock.systemUTC(), ports(), submissions);
+        verify(root).forRun(SCOPE, claim(2), attempted);
+        var state = mock(StateStore.class);
+        when(state.read("p")).thenReturn(Optional.of(new io.tapstate.core.lifecycle.CheckpointDoc("p",
+                io.tapstate.core.lifecycle.StateJson.of(PipelineState.RUNNING), 1,
+                java.time.Instant.parse("2026-11-24T00:00:00Z"))));
+        var converger = new io.tapstate.runtime.scheduler.PipelineConverger(mock(DesiredStore.class), state,
+                actor, Clock.systemUTC());
+
+        time.set(Duration.ofSeconds(4).toNanos());
+        var result = converger.convergeScoped(nextPass.intent(), state, actor,
+                io.tapstate.runtime.scheduler.RebuildAdmission.never(), ignored -> {}, () -> true);
+        assertThat(result.status()).isEqualTo(io.tapstate.runtime.scheduler.ConvergeStatus.RECOVERING);
+        assertThat(held.get()).isEqualTo(claim(2));
+        assertThat(retry.decision(policy)).isEqualTo(new CaptureReadRetry.Pending(replacementFailure, Duration.ofSeconds(1)));
+        verify(ownership, never()).beginExecution(eq(SCOPE), any());
+
+        time.set(Duration.ofSeconds(5).toNanos());
+        assertThat(actor.recoverSource("p", () -> true)).contains(new LifecycleActuator.SourceRecovery(null));
+        var order = inOrder(partialCapture, ownership);
+        order.verify(partialCapture).stopCapture("p", false);
+        order.verify(ownership).beginExecution(SCOPE, claim(2));
+        verify(root).carryDirectRetries(attempted, new ExecutionFence(SCOPE, claim(3)));
+        assertThat(episodes.get(new ExecutionFence(SCOPE, claim(3)))).isSameAs(retry);
+        verify(previous, never()).cancel();
+        verify(root, never()).clearDirectRetries(SCOPE);
+
+        time.set(Duration.ofSeconds(8).toNanos());
+        assertThat(actor.recoverSource("p", () -> true)).contains(new LifecycleActuator.SourceRecovery(replacementFailure));
+        assertThat(episodes).isEmpty();
+    }
+
+    @Test void aPendingRetryCannotDiscardALivePredecessorBeforeRetirement() {
+        held.set(claim(2));
+        when(previous.status()).thenReturn(com.hazelcast.jet.core.JobStatus.RUNNING);
+        var root = mock(ScopedPipelineCaptureCoordinator.class);
+        when(root.forRun(any(), any(), any())).thenReturn(fixedCapture);
+        when(root.directRetry(new ExecutionFence(SCOPE, claim(2)))).thenReturn(Optional.of(new CaptureReadRetry()));
+        var nextPass = new PipelineConvergencePass(pass.intent(), held.get(), views, () -> {});
+        var actor = new ScopedEngineLifecycleActuator(nextPass, engine, dags, root, ownership, "cache",
+                ConnectorReadiness.NONE, Clock.systemUTC(), ports(), submissions);
+        verify(root).forRun(SCOPE, claim(2), new ExecutionFence(SCOPE, claim(1)));
+        actor.stop("p", false);
+        verify(previous).cancel();
+        verify(previous).awaitTerminal(any());
+    }
+
+    @Test void aCurrentTerminalJobKeepsItsOwnFailureWhileARetryIsPending() {
+        when(previous.status()).thenReturn(com.hazelcast.jet.core.JobStatus.FAILED);
+        var root = mock(ScopedPipelineCaptureCoordinator.class);
+        when(root.forRun(any(), any(), any())).thenReturn(fixedCapture);
+        var failed = new io.tapstate.core.common.FailureFact(new TapstateException(EngineError.JOB_FAILED,
+                Map.of("pipeline", "p", "cause", "current job failed"), null));
+        when(previous.failureFact()).thenReturn(Optional.of(failed));
+        var retry = new CaptureReadRetry();
+        retry.interrupted(failed);
+        when(root.directRetry(new ExecutionFence(SCOPE, claim(1)))).thenReturn(Optional.of(retry));
+        var actor = new ScopedEngineLifecycleActuator(pass, engine, dags, root, ownership, "cache",
+                ConnectorReadiness.NONE, Clock.systemUTC(), ports(), submissions);
+        assertThat(actor.failureFact("p")).containsSame(failed);
+        verify(root).forRun(SCOPE, claim(1), new ExecutionFence(SCOPE, claim(1)));
+    }
+
+    @Test void aSharedCaptureWaitReleasesItsUnsubmittedHotBindingsAcrossPasses() {
+        var placement = new OperatorPlacement(SCOPE, "cache", OperatorPlacement.Resource.NEST_STATE,
+                "nest", "[]", "state");
+        var capacity = new io.tapstate.runtime.engine.OperatorMapCapacity(placement, 512);
+        var coordinates = mock(OperatorCoordinatePlan.class);
+        when(coordinates.bind(any())).thenAnswer(call -> {
+            ExecutionFence fence = call.getArgument(0);
+            return new OperatorRunManifest("p", fence, List.of(new io.tapstate.runtime.engine.OperatorMapBinding(
+                    placement, fence, fence.operatorExecutionKey())));
+        });
+        when(coordinates.capacities()).thenReturn(List.of(capacity));
+        when(coordinates.nestDatabases()).thenReturn(Map.of());
+        preparation = new DagSource.StartPreparation(preparation.capacity(), preparation.stateLocations(),
+                preparation.artifactSnapshot(), preparation.planner(), preparation.sinkConnectors(), preparation.sourceModels(),
+                Optional.of(coordinates));
+        var member = mock(com.hazelcast.core.HazelcastInstance.class);
+        when(member.getUserContext()).thenReturn(new java.util.concurrent.ConcurrentHashMap<>());
+        when(member.getDistributedObjects()).thenReturn(List.of());
+        when(member.getConfig()).thenReturn(new com.hazelcast.config.Config());
+        var registry = io.tapstate.runtime.engine.OperatorMapBindings.bindTo(member,
+                (binding, active) -> mock(KeyedStateStore.class));
+        var installed = new ArrayList<OperatorRunManifest>();
+        var releasedHot = new ArrayList<OperatorRunManifest>();
+        var originalPorts = ports();
+        var recording = new ScopedEngineLifecycleActuator.Ports((original, capacities, members, guard) -> {
+            guard.run();
+            io.tapstate.runtime.engine.OperatorMapConfigurations.install(member, original, capacities);
+            installed.add(original);
+        }, original -> {
+            original.bindings().forEach(registry::release);
+            releasedHot.add(original);
+        }, originalPorts.rebuild(), originalPorts.plans());
+        doThrow(new RingNotOpenYet(new io.tapstate.runtime.srs.CaptureId("shared-owner-retrying")))
+                .when(fixedCapture).startCapture(eq("p"), any(ArtifactStore.class), any(SourceModelSnapshot.class));
+        new ScopedEngineLifecycleActuator(pass, engine, dags, captures, ownership, "cache",
+                ConnectorReadiness.NONE, Clock.systemUTC(), recording, submissions).start("p");
+        assertThat(registry.originals(SCOPE)).isEmpty();
+        assertThat(releasedHot).contains(installed.getFirst());
+        assertThat(installed.getFirst().executionIdentity()).isEqualTo(new ExecutionFence(SCOPE, claim(2)));
+
+        when(engine.captureRun("p")).thenReturn(Optional.empty());
+        var restartPass = new PipelineConvergencePass(pass.intent(), held.get(), views, () -> {});
+        when(dags.prepareStart(eq(restartPass), eq("cache"))).thenReturn(preparation);
+        new ScopedEngineLifecycleActuator(restartPass, engine, dags, captures, ownership, "cache",
+                ConnectorReadiness.NONE, Clock.systemUTC(), recording, submissions).start("p");
+        var stopIntent = new PipelineIntentSnapshot(SCOPE, 2,
+                new DesiredState("p", PipelineState.STOPPED, "hash", false));
+        var stopPass = new PipelineConvergencePass(stopIntent, held.get(), views, () -> {});
+        new ScopedEngineLifecycleActuator(stopPass, engine, dags, captures, ownership, "cache",
+                ConnectorReadiness.NONE, Clock.systemUTC(), recording, submissions).stop("p", false);
+        verify(dags).retireCoveredKeyMoves(stopPass);
+        assertThat(registry.originals(SCOPE)).isEmpty();
+        assertThat(releasedHot).containsAll(installed);
+        assertThat(installed).hasSize(2);
+        verify(engine, never()).submitRun(anyString(), any(DAG.class), anyMap(), any(), any(OperatorRunManifest.class));
+    }
+
+    @Test void anUnreleasedWaitingManifestRemainsAvailableToFailedStartCleanup() {
+        doThrow(new RingNotOpenYet(new io.tapstate.runtime.srs.CaptureId("shared-owner-retrying")))
+                .when(fixedCapture).startCapture(eq("p"), any(ArtifactStore.class), any(SourceModelSnapshot.class));
+        var attempts = new java.util.concurrent.atomic.AtomicInteger();
+        var unavailable = new TapstateException(IoError.STORE_UNAVAILABLE, Map.of("detail", "hot release interrupted"), null);
+        onRelease = () -> {
+            if (!prepared.isEmpty() && attempts.incrementAndGet() == 1) throw unavailable;
+        };
+        assertThatThrownBy(() -> actuator().start("p")).isSameAs(unavailable);
+        assertThat(attempts).hasValue(2);
+        assertThat(released).containsExactly(manifest(1), manifest(2));
+    }
+
+    @Test void aRefusedRecoveryBeforeReplacementSurfacesTheStartFailure() {
+        var time = new java.util.concurrent.atomic.AtomicLong();
+        var retry = new CaptureReadRetry(new io.tapstate.core.common.RetryWindow(time::get));
+        var otherSource = new CaptureReadRetry(new io.tapstate.core.common.RetryWindow(time::get));
+        retry.interrupted(new io.tapstate.core.common.FailureFact(new java.io.IOException("source interrupted")));
+        otherSource.interrupted(new io.tapstate.core.common.FailureFact(new java.io.IOException("another source interrupted")));
+        time.set(Duration.ofSeconds(3).toNanos());
+        var root = mock(ScopedPipelineCaptureCoordinator.class);
+        when(root.forRun(any(), any(), any())).thenReturn(fixedCapture);
+        when(root.directRetry(new ExecutionFence(SCOPE, claim(1))))
+                .thenAnswer(call -> Optional.of(retry.waiting() ? retry : otherSource));
+        when(root.streamRetryPolicy()).thenReturn(new io.tapstate.core.common.RetryPolicy(
+                true, Duration.ofSeconds(2), Duration.ofSeconds(8)));
+        var refused = new TapstateException(EngineError.JOB_FAILED,
+                Map.of("pipeline", "p", "cause", "recovery preparation refused"), null);
+        when(dags.prepareStart(eq(pass), eq("cache"))).thenThrow(refused);
+        var actor = new ScopedEngineLifecycleActuator(pass, engine, dags, root, ownership, "cache",
+                ConnectorReadiness.NONE, Clock.systemUTC(), ports(), submissions);
+
+        assertThat(actor.recoverSource("p", () -> true)).hasValueSatisfying(result ->
+                assertThat(result.failure()).isNotNull().satisfies(fact -> assertThat(fact.cause()).isSameAs(refused)));
+        verify(root).clearDirectRetries(SCOPE);
+        verify(ownership, never()).beginExecution(eq(SCOPE), any());
+    }
+
+    @Test void aMatchingReplacementFailureKeepsItsPendingRetry() {
+        var time = new java.util.concurrent.atomic.AtomicLong();
+        var retry = new CaptureReadRetry(new io.tapstate.core.common.RetryWindow(time::get));
+        var policy = new io.tapstate.core.common.RetryPolicy(true, Duration.ofSeconds(2), Duration.ofSeconds(8));
+        retry.interrupted(new io.tapstate.core.common.FailureFact(new java.io.IOException("source interrupted")));
+        time.set(Duration.ofSeconds(3).toNanos());
+        var root = mock(ScopedPipelineCaptureCoordinator.class);
+        when(root.forRun(any(), any(), any())).thenReturn(fixedCapture);
+        when(root.directRetry(new ExecutionFence(SCOPE, claim(1)))).thenReturn(Optional.of(retry));
+        when(root.streamRetryPolicy()).thenReturn(policy);
+        var failure = new TapstateException(EngineError.JOB_FAILED,
+                Map.of("pipeline", "p", "cause", "source still unavailable"), null);
+        var fact = new io.tapstate.core.common.FailureFact(failure);
+        doAnswer(call -> {
+            retry.interrupted(fact);
+            throw failure;
+        }).when(fixedCapture).startCapture(eq("p"), any(ArtifactStore.class), any(SourceModelSnapshot.class));
+        when(root.hasDirectRetryFor(eq(new ExecutionFence(SCOPE, claim(2))), any()))
+                .thenAnswer(call -> retry.waitingFor(call.getArgument(1)));
+        var actor = new ScopedEngineLifecycleActuator(pass, engine, dags, root, ownership, "cache",
+                ConnectorReadiness.NONE, Clock.systemUTC(), ports(), submissions);
+
+        assertThat(actor.recoverSource("p", () -> true)).contains(new LifecycleActuator.SourceRecovery(null));
+        assertThat(retry.decision(policy)).isEqualTo(new CaptureReadRetry.Pending(fact, Duration.ofSeconds(2)));
+        assertThat(retry.waitingFor(new TapstateException(EngineError.JOB_FAILED,
+                Map.of("pipeline", "p", "cause", "source still unavailable"), null))).isFalse();
+        verify(root, never()).clearDirectRetries(SCOPE);
     }
 
     @Test void failedSubmissionKeepsItsDiagnosticReadableAfterInvalidatingActuation() {
@@ -170,6 +480,29 @@ class ScopedEngineLifecycleActuatorTest {
         when(fixedCapture.isCapturing("p")).thenReturn(true);
 
         assertThat(actuator().isCarryingAJob("p")).isFalse();
+    }
+
+    @Test void aFastBoundedJobProvesItRanBeforeItsTargetAcknowledgementArrives() {
+        boundedCapture();
+        when(previous.completed()).thenReturn(true);
+        when(previous.isCarryingAJob()).thenReturn(false);
+        when(previous.status()).thenReturn(com.hazelcast.jet.core.JobStatus.COMPLETED);
+        when(fixedCapture.loadDelivered("p")).thenReturn(false);
+        var progress = new ArrayList<PipelineRunProgressEvents.Event>();
+        var actor = new ScopedEngineLifecycleActuator(pass, engine, dags, captures, ownership, "cache",
+                ConnectorReadiness.NONE, Clock.systemUTC(), ports(), submissions, progress::add);
+
+        assertThat(actor.completion("p")).isEmpty();
+        assertThat(progress).singleElement().satisfies(event -> {
+            assertThat(event.claim()).isEqualTo(claim(1));
+            assertThat(event.stage()).isEqualTo(PipelineRunStage.ENGINE_RUNNING);
+            assertThat(event.edge()).isEqualTo(PipelineRunProgressEvents.Edge.REACHED);
+            assertThat(event.at()).isNull();
+        });
+
+        when(fixedCapture.loadDelivered("p")).thenReturn(true);
+        assertThat(actor.completion("p")).contains(new LifecycleActuator.Completion("71", claim(1)));
+        assertThat(progress.getLast().stage()).isEqualTo(PipelineRunStage.INITIAL_LOAD_COMPLETED);
     }
 
     private void boundedCapture() {
@@ -217,6 +550,25 @@ class ScopedEngineLifecycleActuatorTest {
         new io.tapstate.runtime.scheduler.PipelineConverger(desired,state,actuator(),Clock.systemUTC()).converge("p");
         verify(fixedCapture).stopCapture("p",false);assertThat(released).containsExactly(manifest(1));
         assertThat(forgottenPlans).containsExactly(new ExecutionFence(SCOPE,claim(1)));verify(dags,never()).prepareStart(any(PipelineConvergencePass.class),anyString());
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void startOnlyReprovesPreviousCaptureWhenItWasStopped(boolean retired) {
+        when(engine.captureRun("p")).thenReturn(Optional.empty());
+        doReturn(retired).when(fixedCapture).stopCaptureIfPresent("p", false);
+        var localPorts = new ScopedEngineLifecycleActuator.Ports((m, c, n, g) -> {}, released::add,
+                (p, m) -> {}, (f, c) -> ExecutionPlanRecorder.NONE);
+        var actor = new ScopedEngineLifecycleActuator(pass, engine, dags, captures, ownership, "cache",
+                ConnectorReadiness.NONE, Clock.systemUTC(), localPorts, submissions);
+        var boundary = new IllegalStateException("execution boundary");
+        when(ownership.beginExecution(eq(SCOPE), any())).thenThrow(boundary);
+        assertThatThrownBy(() -> actor.start("p")).isSameAs(boundary);
+        // One proof at Start entry and one at old-instance cleanup. A real cleanup adds a post-proof.
+        verify(ownership, times(retired ? 3 : 2)).proveStartClaim(SCOPE, claim(1));
+        verify(fixedCapture).stopCaptureIfPresent("p", false);
+        verify(previous, never()).cancel();
+        assertThat(released).isEmpty();
     }
 
     @Test void ordinaryStopUsesTheCapturedJobAndNeverResolvesItsReplacementOrPurgesColdState() {
@@ -354,6 +706,33 @@ class ScopedEngineLifecycleActuatorTest {
         verify(ownership).beginExecution(SCOPE,claim(1)); verify(ownership,never()).beginExecution(anyString());
         verify(engine).submitRun(eq("p"),any(),anyMap(),any(),eq(manifest(2)));
     }
+    @Test void aStartDoesNotRepeatRemoteProofsForLocalPreparation() {
+        var actor = actuator();
+        clearInvocations(ownership);
+
+        actor.start("p");
+
+        long proofs = mockingDetails(ownership).getInvocations().stream()
+                .filter(call -> Set.of("proveClaim", "proveStartClaim").contains(call.getMethod().getName()))
+                .count();
+        // This fixture retires an old run, installs operators, starts capture and submits Jet.
+        assertThat(proofs).isLessThanOrEqualTo(13);
+        verify(engine).submitRun(eq("p"), any(), anyMap(), any(), eq(manifest(2)));
+    }
+
+    @Test void ownershipLostDuringDagBuildCannotPublishOrSubmit() {
+        preparation = new DagSource.StartPreparation(preparation.capacity(), Set.of(), preparation.artifactSnapshot(),
+                () -> new DagSource.PlannedTopology(List.of("node"), fence -> {
+                    held.set(claim(3));
+                    return new DagSource.PlannedDag(new DAG(), ExecutionShape.totalOne(), List.of("node"), Map.of(), Map.of());
+                }), Map.of(), preparation.sourceModels(), preparation.operatorPlan());
+
+        assertThatThrownBy(() -> actuator().start("p")).isInstanceOfSatisfying(TapstateException.class,
+                failure -> assertThat(failure.code()).isEqualTo(IoError.WORKLOAD_CLAIM_FENCED));
+        assertThat(events).doesNotContain("record", "submit");
+        verify(engine, never()).submitRun(anyString(), any(), anyMap(), any(), any(OperatorRunManifest.class));
+    }
+
     @Test void aCaptureResultFromAnotherExecutionCannotBuildOrSubmitTheNewRun() {
         when(fixedCapture.captureBindings()).thenReturn(new PipelineCaptureBindings(new ExecutionFence(SCOPE,claim(1)),Map.of(),false));
         assertThatThrownBy(() -> actuator().start("p")).isInstanceOfSatisfying(TapstateException.class,
@@ -403,6 +782,70 @@ class ScopedEngineLifecycleActuatorTest {
         verify(fixedCapture,never()).startCapture(anyString(),any(ArtifactStore.class),any(SourceModelSnapshot.class));
         verify(engine,never()).submitRun(anyString(),any(),anyMap(),any(),any(OperatorRunManifest.class));
     }
+    @Test void connectorReadinessOverlapsPlanningButOldRunWaitsForBoth() {
+        var checking = new java.util.concurrent.CountDownLatch(1);
+        var release = new java.util.concurrent.CountDownLatch(1);
+        var checked = new AtomicBoolean();
+        ConnectorReadiness readiness = (pipelineId, ids) -> {
+            assertThat(ids).containsExactly("sink");
+            checking.countDown();
+            await(release);
+            checked.set(true);
+            return Set.of();
+        };
+        doAnswer(call -> {
+            call.<java.util.function.BiConsumer<Set<String>, Map<String, String>>>getArgument(2)
+                    .accept(Set.of("sink"), Map.of());
+            try {
+                await(checking);
+                verify(previous, never()).cancel();
+                var p = preparation;
+                return new DagSource.StartPreparation(p.capacity(), p.stateLocations(), p.artifactSnapshot(), p.planner(),
+                        Map.of("target", "sink"), p.sourceModels(), p.operatorPlan());
+            } finally {
+                release.countDown();
+            }
+        }).when(dags).prepareStart(eq(pass), eq("cache"), any());
+        when(previous.awaitTerminal(any())).thenAnswer(call -> {
+            assertThat(checked.get()).isTrue();
+            return true;
+        });
+        new ScopedEngineLifecycleActuator(pass, engine, dags, captures, ownership, "cache",
+                readiness, Clock.systemUTC(), ports(), submissions).start("p");
+        verify(previous).cancel();
+        verify(engine).submitRun(eq("p"), any(), anyMap(), any(), any(OperatorRunManifest.class));
+    }
+
+    @Test void readOnlyCaptureInputsOverlapMapsAndCaptureOpensOnlyAfterBoth() {
+        var preparingCapture = new java.util.concurrent.CountDownLatch(1);
+        var mapsReady = new java.util.concurrent.CountDownLatch(1);
+        doAnswer(call -> {
+            preparingCapture.countDown();
+            await(mapsReady);
+            return (Runnable) () -> fixedCapture.startCapture("p", call.getArgument(1), call.getArgument(2));
+        }).when(fixedCapture).prepareCaptureStart(eq("p"), any(ArtifactStore.class), any(SourceModelSnapshot.class));
+        onPrepare = () -> {
+            try {
+                await(preparingCapture);
+                verify(fixedCapture, never()).startCapture(anyString(), any(ArtifactStore.class), any(SourceModelSnapshot.class));
+            } finally {
+                mapsReady.countDown();
+            }
+        };
+        actuator().start("p");
+        verify(fixedCapture).startCapture(eq("p"), any(ArtifactStore.class), any(SourceModelSnapshot.class));
+        verify(engine).submitRun(eq("p"), any(), anyMap(), any(), any(OperatorRunManifest.class));
+    }
+
+    private static void await(java.util.concurrent.CountDownLatch step) {
+        try {
+            assertThat(step.await(5, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError(interrupted);
+        }
+    }
+
     @Test void aTopologyWithoutAnOriginalMemberSnapshotCannotStartCapture() {
         preparation = new DagSource.StartPreparation(preparation.capacity(),Set.of(),preparation.artifactSnapshot(),
                 () -> fence -> new DagSource.PlannedDag(new DAG(),ExecutionShape.totalOne(),List.of("node"),Map.of(),Map.of()),
@@ -415,6 +858,69 @@ class ScopedEngineLifecycleActuatorTest {
                 .startCapture(eq("p"),any(ArtifactStore.class),any(SourceModelSnapshot.class));
         var actor = actuator(); actor.start("p"); assertThat(actor.isCarryingAJob("p")).isFalse(); assertThat(actor.failure("p")).isEmpty();
         verify(previous,never()).failure(); verify(engine,never()).submitRun(anyString(),any(),anyMap(),any(),any(OperatorRunManifest.class));
+    }
+    @Test void waitingForAnOriginDefersTheStartBeforePreparingAnyRuntimeResources() {
+        var bindings = mock(PipelineConnectorExecutions.class);
+        doThrow(new RingNotOpenYet(new io.tapstate.runtime.srs.CaptureId("capture")))
+                .when(bindings).prepare(eq(pass.intent()), anyList(), any(), any());
+        var original = ports();
+        var local = new ScopedEngineLifecycleActuator.Ports(original.operators(), original.releaseHot(),
+                original.rebuild(), original.plans(), original.capturePreparationLease(), bindings);
+        var state = new AtomicReference<>(PipelineRunProgress.empty("waiting-origin"));
+        var waitingAt = Instant.parse("2026-11-28T00:00:00Z");
+        var actor = new ScopedEngineLifecycleActuator(pass, engine, dags, captures, ownership, "cache",
+                ConnectorReadiness.NONE, Clock.fixed(waitingAt, ZoneOffset.UTC), local, submissions,
+                event -> state.updateAndGet(event::applyTo));
+
+        actor.start("p");
+
+        assertThat(state.get().active()).containsExactly(
+                new PipelineRunProgress.Activity(PipelineRunStage.WAITING_FOR_CAPTURE, waitingAt));
+        assertThat(prepared).isEmpty();
+        verify(fixedCapture, never()).prepareCaptureStart(anyString(), any(), any());
+        verify(bindings, never()).abandon(any(), any(), any());
+        verify(engine, never()).submitRun(anyString(), any(), anyMap(), any(), any(OperatorRunManifest.class));
+    }
+    @Test void aStartupErrorReleasesTheAttemptedResourcesBeforeRethrowingTheSameError() {
+        var failure = new AssertionError("partially prepared operator resources");
+        onPrepare = () -> { throw failure; };
+        var actor = actuator();
+
+        assertThatThrownBy(() -> actor.start("p")).isSameAs(failure);
+
+        assertThat(prepared).containsExactly(manifest(2));
+        assertThat(released).contains(manifest(2));
+        verify(engine, never()).submitRun(anyString(), any(), anyMap(), any(), any(OperatorRunManifest.class));
+    }
+    @Test void openingCaptureOnTheNextPassEndsItsWaitBeforeTheEngineStarts() {
+        var startingProgress = new AtomicReference<>(PipelineRunProgress.empty("same-start"));
+        // Reduce the actual events without a binding reset, which can also clear the old activity.
+        PipelineRunProgressEvents progress = event -> startingProgress.updateAndGet(event::applyTo);
+        var waitingAt = Instant.parse("2026-11-28T00:00:00Z");
+        var openedAt = waitingAt.plusSeconds(5);
+        doThrow(new RingNotOpenYet(new io.tapstate.runtime.srs.CaptureId("capture"))).doNothing()
+                .when(fixedCapture).startCapture(eq("p"), any(ArtifactStore.class), any(SourceModelSnapshot.class));
+
+        new ScopedEngineLifecycleActuator(pass, engine, dags, captures, ownership, "cache", ConnectorReadiness.NONE,
+                Clock.fixed(waitingAt, ZoneOffset.UTC), ports(), submissions, progress).start("p");
+
+        assertThat(startingProgress.get().active()).containsExactly(
+                new PipelineRunProgress.Activity(PipelineRunStage.WAITING_FOR_CAPTURE, waitingAt));
+        verify(engine, never()).submitRun(anyString(), any(), anyMap(), any(), any(OperatorRunManifest.class));
+
+        when(engine.captureRun("p")).thenReturn(Optional.empty());
+        when(submitted.status()).thenReturn(JobStatus.STARTING);
+        var nextPass = new PipelineConvergencePass(pass.intent(), held.get(), views, () -> {});
+        when(dags.prepareStart(eq(nextPass), eq("cache"))).thenReturn(preparation);
+        var next = new ScopedEngineLifecycleActuator(nextPass, engine, dags, captures, ownership, "cache", ConnectorReadiness.NONE,
+                Clock.fixed(openedAt, ZoneOffset.UTC), ports(), submissions, progress);
+        next.start("p");
+
+        assertThat(next.isCarryingAJob("p")).isTrue();
+        assertThat(startingProgress.get().active()).containsExactly(
+                new PipelineRunProgress.Activity(PipelineRunStage.WAITING_FOR_ENGINE, openedAt));
+        assertThat(startingProgress.get().milestones()).extracting(PipelineRunProgress.Milestone::stage)
+                .doesNotContain(PipelineRunStage.ENGINE_RUNNING);
     }
     @Test void aSubmissionThatLosesAuthorityIsCancelledThroughOnlyItsReturnedConcreteHandle() {
         when(engine.submitRun(eq("p"),any(),anyMap(),any(),any(OperatorRunManifest.class))).thenAnswer(call -> { held.set(claim(3)); return submitted; });
@@ -433,4 +939,36 @@ class ScopedEngineLifecycleActuatorTest {
         };
         assertThatThrownBy(() -> legacy.forRun(SCOPE,claim(1),new ExecutionFence(SCOPE,claim(1)))).isInstanceOf(TapstateException.class);
     }
+    private ScopedEngineLifecycleActuator actuatorWithLocalCaptureLease() {
+        var original = ports();
+        var local = new ScopedEngineLifecycleActuator.Ports(original.operators(), original.releaseHot(), original.rebuild(),
+                original.plans(), ignored -> true);
+        return new ScopedEngineLifecycleActuator(pass, engine, dags, captures, ownership, "cache", ConnectorReadiness.NONE,
+                Clock.systemUTC(), local, submissions);
+    }
+
+    @Test void localCapturePreparationLeaseCannotReplaceTheLaterJetSubmissionProof() {
+        var checkedAfterCapture = new AtomicBoolean();
+        when(ownership.proveStartClaim(eq(SCOPE), any())).thenAnswer(call -> {
+            if (events.contains("capture")) checkedAfterCapture.set(true);
+            return active.get() && held.get().equals(call.getArgument(1));
+        });
+        when(ownership.proveClaim(eq(SCOPE), any())).thenAnswer(call ->
+                !events.contains("record") && active.get() && held.get().equals(call.getArgument(1)));
+        assertThatThrownBy(() -> actuatorWithLocalCaptureLease().start("p")).isInstanceOfSatisfying(TapstateException.class,
+                error -> assertThat(error.code()).isEqualTo(IoError.WORKLOAD_CLAIM_FENCED));
+        assertThat(events).contains("capture", "build", "record");
+        assertThat(checkedAfterCapture).isTrue();
+        verify(engine, never()).submitRun(anyString(), any(DAG.class), anyMap(), any(NestSettings.class), any(OperatorRunManifest.class));
+    }
+
+    @Test void localCapturePreparationLeaseCannotReplaceTheCaptureBindingProof() {
+        when(ownership.proveStartClaim(eq(SCOPE), any())).thenAnswer(call ->
+                !events.contains("capture") && active.get() && held.get().equals(call.getArgument(1)));
+        assertThatThrownBy(() -> actuatorWithLocalCaptureLease().start("p")).isInstanceOfSatisfying(TapstateException.class,
+                error -> assertThat(error.code()).isEqualTo(IoError.WORKLOAD_CLAIM_FENCED));
+        assertThat(events).contains("capture").doesNotContain("build", "record", "submit");
+        verify(engine, never()).submitRun(anyString(), any(DAG.class), anyMap(), any(NestSettings.class), any(OperatorRunManifest.class));
+    }
+
 }

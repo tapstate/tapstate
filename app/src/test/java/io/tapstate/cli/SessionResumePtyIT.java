@@ -64,14 +64,22 @@ class SessionResumePtyIT {
             wait_no_echo = os.environ.pop("TAPSTATE_PTY_WAIT_NO_ECHO", "0") == "1"
             pid, fd = pty.fork()
             if pid == 0:
-                if os.environ.get("TERM", "") in ("", "dumb"):
-                    os.environ["TERM"] = "linux"
+                # Exercise the supported basic terminal profile consistently in CI.
+                os.environ["TERM"] = "linux"
+                # Terminal query replies are input bytes without a newline. Keep echo enabled so
+                # the masked-password assertion still exercises JLine, but avoid canonical buffering.
+                attrs = termios.tcgetattr(0)
+                attrs[3] &= ~termios.ICANON
+                attrs[6][termios.VMIN] = 1
+                attrs[6][termios.VTIME] = 0
+                termios.tcsetattr(0, termios.TCSANOW, attrs)
                 os.execvp(sys.argv[1], sys.argv[1:])
 
             output = bytearray()
             sent = False
             status = None
-            deadline = time.time() + 30
+            answered_queries = set()
+            deadline = time.monotonic() + 30
 
             def no_echo():
                 try:
@@ -79,7 +87,7 @@ class SessionResumePtyIT {
                 except (OSError, termios.error):
                     return False
 
-            while time.time() < deadline:
+            while time.monotonic() < deadline:
                 readable, _, _ = select.select([fd], [], [], 0.25)
                 if readable:
                     try:
@@ -89,7 +97,21 @@ class SessionResumePtyIT {
                     if not chunk:
                         break
                     output.extend(chunk)
-                if not sent and (no_echo() if wait_no_echo else bool(output)):
+                # Answer JLine's terminal probes as an ordinary Linux console would: unsupported
+                # private modes, no Kitty keyboard mode, and a basic VT100 device-attributes reply.
+                for query, response in (
+                    (b"\\x1b[?2026$p", b"\\x1b[?2026;0$y"),
+                    (b"\\x1b[?2027$p", b"\\x1b[?2027;0$y"),
+                    (b"\\x1b[?2048$p", b"\\x1b[?2048;0$y"),
+                    (b"\\x1b[?u", b"\\x1b[?0u"),
+                    (b"\\x1b[c", b"\\x1b[?1;0c"),
+                    (b"\\x1b[6n", b"\\x1b[1;1R"),
+                ):
+                    if query in output and query not in answered_queries:
+                        os.write(fd, response)
+                        answered_queries.add(query)
+                ready = (no_echo() and b">" in output) if wait_no_echo else b"\\x1b[?2004h>" in output
+                if not sent and ready:
                     os.write(fd, data)
                     sent = True
                 done, child_status = os.waitpid(pid, os.WNOHANG)
@@ -99,7 +121,7 @@ class SessionResumePtyIT {
             else:
                 os.kill(pid, signal.SIGKILL)
                 _, status = os.waitpid(pid, 0)
-                reason = b" waiting for terminal no-echo mode" if wait_no_echo and not sent else b""
+                reason = b" waiting for the masked prompt and terminal no-echo mode" if wait_no_echo and not sent else b""
                 output.extend(b"\\nPTY timeout" + reason + b"\\n")
 
             try:
@@ -174,7 +196,8 @@ class SessionResumePtyIT {
         ProcessResult login = runInPty(home, workspace, true, PASSWORD + "\n",
                 "auth", "login", USERNAME, "--context", "dev");
 
-        assertThat(login.exitCode()).as("masked login exits successfully").isZero();
+        assertThat(login.exitCode()).as("masked login exits successfully; PTY transcript:\n" + login.stdout())
+                .isZero();
         assertThat(login.stdout().contains("signed in as " + USERNAME))
                 .as("login reports the authenticated user").isTrue();
         assertThat(login.stdout().contains("session saved"))

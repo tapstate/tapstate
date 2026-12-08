@@ -1,8 +1,5 @@
 package io.tapstate.app;
 
-import java.util.OptionalLong;
-import java.time.Instant;
-import io.tapstate.core.lifecycle.DeliveryReading;
 import io.tapstate.core.lifecycle.ExecutionPlans;
 import org.springframework.beans.factory.ObjectProvider;
 import java.util.List;
@@ -18,6 +15,9 @@ import io.tapstate.runtime.scheduler.PipelineConverger;
 import io.tapstate.runtime.scheduler.RebuildAdmission;
 import io.tapstate.adapters.otel.OtelMetricsExport;
 import io.tapstate.spi.metrics.MetricsExport;
+import io.tapstate.core.lifecycle.CheckpointDoc;
+import io.tapstate.runtime.scheduler.ScopedPipelineStateStore;
+import io.tapstate.spi.store.PipelineIntentScope;
 import io.tapstate.spi.store.StorePort;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
@@ -26,6 +26,8 @@ import org.springframework.context.annotation.Configuration;
 import org.springframework.scheduling.annotation.EnableScheduling;
 
 import java.time.Clock;
+import java.time.Instant;
+import java.util.Optional;
 
 /**
  * Wires the runtime convergence loop into the assembly root — the first runtime-ring module the server
@@ -117,7 +119,7 @@ class RuntimeConvergenceConfiguration {
                 // rows counted where a source handed them over. On its own it says a pipeline is reading;
                 // beside the far end it says whether what it reads is arriving, which neither answers.
                 captureCoordinator::capturedRows,
-                id -> deliveredBy(engine, id),
+                engine::deliveryReading,
                 // Where the run spends its time, per stage of the graph, as the processors time their own
                 // units of work; a run that has timed nothing yet reports nothing rather than a stage at zero.
                 engine::stageDurations,
@@ -125,27 +127,39 @@ class RuntimeConvergenceConfiguration {
                 id -> captureCoordinator.initialLoad(id,
                         executionPlans.current(List.of(id)).get(id),
                         Instant.now()),
-                Clock.systemUTC())
-                // What each aggregate step holds and what it could not apply or give exactly. A group
-                // held at its last good values is marked in its own row, but only a reader of that row
-                // sees the mark; this is where the pipeline says it has any.
-                .withAggregateReadings(engine::aggregateReadings);
+                (id, at) -> captureCoordinator.measurements(id, executionPlans.current(List.of(id)).get(id), at),
+                Clock.systemUTC()).withAggregateReadings(engine::aggregateReadings)
+                .withOrdinaryResumeSample((scope, state, checkpoint, at) ->
+                        ordinaryResumeSample(engine, scope, state, checkpoint, at))
+                .withResumeSample((scope, binding, at) -> {
+                    var expected = new ExecutionFence(scope, binding.fence());
+                    return engine.captureRun(scope.pipelineId())
+                            .filter(run -> run.jobId() != binding.baseline().jobId()
+                                    && expected.equals(run.operatorManifest().executionIdentity()))
+                            .flatMap(Engine.Run::metrics)
+                            .map(sample -> ObservationPublisher.NativeSample.from(sample.jobId(), scope.pipelineId(), at,
+                                    sample.captured(), sample.delivered(), sample.stages()));
+                });
     }
 
-    /**
-     * What {@code engine}'s live job for {@code pipelineId} reports about rows that reached a target.
-     * A run with no start reported has counted nothing, so it reports nothing rather than totals nobody
-     * could place against a starting point.
-     */
-    private static DeliveryReading deliveredBy(Engine engine, String pipelineId) {
-        OptionalLong since = engine.countingSince(pipelineId);
-        if (since.isEmpty()) {
-            return DeliveryReading.NONE;
-        }
-        return new DeliveryReading(engine.recordsDelivered(pipelineId),
-                engine.bytesDelivered(pipelineId),
-                engine.newestDeliveredEventTime(pipelineId), Instant.ofEpochMilli(since.getAsLong()),
-                engine.deliveryDurations(pipelineId));
+    private static Optional<ObservationPublisher.OrdinarySample> ordinaryResumeSample(Engine engine,
+            PipelineIntentScope scope, ScopedPipelineStateStore state, CheckpointDoc checkpoint, Instant at) {
+        if (!engine.hasOrdinaryResume(scope.pipelineId())) return Optional.empty();
+        return engine.captureRun(scope.pipelineId()).map(run -> {
+            var resume = run.metricResume();
+            if (resume == null || !state.matchesOrdinaryResume(checkpoint, resume.binding())) return null;
+            var reading = run.metrics().filter(value -> value.executionId() != 0
+                    && !resume.isPausedExecution(value.executionId())).orElse(null);
+            if (reading == null) return ObservationPublisher.OrdinarySample.AWAITING_SAMPLE;
+            var sample = ObservationPublisher.NativeSample.from(reading.jobId(), scope.pipelineId(), at,
+                    reading.captured(), reading.delivered(), reading.stages());
+            return switch (run.matchMetricResume(resume, reading.executionId())) {
+                case AWAITING_ORDER -> ObservationPublisher.OrdinarySample.AWAITING_SAMPLE;
+                case RAW -> new ObservationPublisher.OrdinarySample(sample, null, null, reading.delivered());
+                case CARRY -> new ObservationPublisher.OrdinarySample(sample, resume.window(sample.jobId(), sample.starts()),
+                        resume.binding().baseline(), null);
+            };
+        });
     }
 
     /**
@@ -158,7 +172,7 @@ class RuntimeConvergenceConfiguration {
         return new RateSampler(storePort.rateHistory(), history.getSampleInterval());
     }
 
-    @Bean
+    @Bean(destroyMethod = "close")
     ConvergenceDriver convergenceDriver(
             PipelineConverger pipelineConverger, StorePort storePort, ObservationPublisher observationPublisher,
             RateSampler rateSampler, MetricsExport metricsExport,

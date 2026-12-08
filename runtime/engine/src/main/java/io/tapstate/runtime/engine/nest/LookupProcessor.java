@@ -5,6 +5,7 @@ import com.hazelcast.jet.core.AbstractProcessor;
 import com.hazelcast.jet.core.Inbox;
 import com.hazelcast.jet.core.Processor;
 import com.hazelcast.jet.core.Watermark;
+import com.hazelcast.jet.datamodel.Tuple2;
 import io.tapstate.core.event.ChainPosition;
 import io.tapstate.core.event.Envelope;
 import io.tapstate.core.event.PayloadBytes;
@@ -72,15 +73,6 @@ final class LookupProcessor extends AbstractProcessor implements Staged {
      * here rather than leaving the record to grow unnoticed.
      */
     static final int DEPARTED_REGISTRATIONS = 2;
-
-    /**
-     * The rows this namespace holds a second time, keyed by the value they held <em>before</em>, drawn only
-     * for a lookup made for an {@code orOn} alternative. There the key is an ordinary column rather than
-     * what identifies the row, so it can be edited, and the entry under the value it left would otherwise
-     * go on answering for a row that no longer carries it. Only an update with an earlier row can say
-     * where it was; anything else is passed over.
-     */
-    static final int DEPARTED_ROWS = 3;
 
     private final NestLookup lookup;
     private final NestStore<Map<String, Object>> store;
@@ -154,21 +146,8 @@ final class LookupProcessor extends AbstractProcessor implements Staged {
             processRows(inbox);
             return;
         }
-        if (ordinal == DEPARTED_ROWS) {
-            for (Object item; (item = inbox.peek()) != null; ) {
-                if (!(item instanceof SettledPositions)) {
-                    depart((Envelope) item);
-                }
-                inbox.remove();
-                if (!flush()) {
-                    return;
-                }
-            }
-            flush();
-            return;
-        }
         Set<Object> filed = ordinal == REGISTRATIONS
-                ? filedKeysIn(inbox, lookup.referenceFields()) : new LinkedHashSet<>();
+                ? filedReferencesIn(inbox) : new LinkedHashSet<>();
         for (Object item; (item = inbox.peek()) != null; ) {
             if (ordinal == REGISTRATIONS && registerSnapshotBatch(inbox, filed)) {
                 if (!flush()) return;
@@ -213,7 +192,7 @@ final class LookupProcessor extends AbstractProcessor implements Staged {
             if (referrers.contains(referrer)) return registrations;
             long weight = PayloadBytes.of(event);
             if (!registrations.isEmpty() && weight > ROW_BATCH_BYTES - bytes) return registrations;
-            List<Object> referenced = NestKeys.valuesOf(row, lookup.referenceFields(), lookup.mapName());
+            List<Object> referenced = referenceKey(event, row);
             if (matchesNothing(referenced)) return registrations;
             registrations.add(new Registration(event, referenced, referrer,
                     NestLookup.bucketKey(referenced, NestLookup.bucketOf(referrer))));
@@ -238,6 +217,12 @@ final class LookupProcessor extends AbstractProcessor implements Staged {
             if (filedRows.isEmpty() && inbox.peek() instanceof SettledPositions settled) {
                 SettledPositions.fold(owingNothing, settled.positions());
                 inbox.remove();
+                continue;
+            }
+            if (filedRows.isEmpty() && inbox.peek() instanceof Tuple2<?, ?> departure) {
+                depart((Envelope) departure.f1());
+                inbox.remove();
+                if (!flush()) return;
                 continue;
             }
             Map<Object, Set<Object>> buckets;
@@ -291,9 +276,8 @@ final class LookupProcessor extends AbstractProcessor implements Staged {
         Set<List<Object>> keys = new LinkedHashSet<>();
         long bytes = 0;
         for (Object item : inbox) {
-            if (item instanceof SettledPositions || rows.size() >= ROW_BATCH_LIMIT) return rows;
-            Envelope event = (Envelope) item;
-            List<Object> key = NestKeys.valuesOf(NestKeys.rowOf(event), lookup.partitionKey(), lookup.mapName());
+            if (!(item instanceof Envelope event) || rows.size() >= ROW_BATCH_LIMIT) return rows;
+            List<Object> key = lookupKey(event, NestKeys.rowOf(event));
             if (keys.contains(key)) return rows;
             // This bounds logical row payload as well as count; it is not a measurement of heap use.
             long eventBytes = PayloadBytes.of(event);
@@ -363,15 +347,16 @@ final class LookupProcessor extends AbstractProcessor implements Staged {
      * the stream is exactly the degeneration nothing else here is allowed either - and one that
      * reads identically to a batch from every angle but a count of the trips.
      *
-     * <p>For registrations, the keys are the rows they name; the reading stays fixed because the two edges
-     * are drained separately. For rows, the keys are their own identities and each is added after its first
-     * event in this drain, so two events for one new key mark only the first as its first filing.
+     * <p>Registration keys are the rows they name. The reading stays fixed because registrations and rows
+     * are drained separately.
      */
-    private Set<Object> filedKeysIn(Inbox inbox, List<String> fields) {
+    private Set<Object> filedReferencesIn(Inbox inbox) {
         Collection<Object> named = new LinkedHashSet<>();
         for (Object item : inbox) {
             if (!(item instanceof SettledPositions)) {
-                named.add(NestKeys.valuesOf(NestKeys.rowOf((Envelope) item), fields, lookup.mapName()));
+                Envelope event = (Envelope) item;
+                List<Object> key = referenceKey(event, NestKeys.rowOf(event));
+                if (!matchesNothing(key)) named.add(key);
             }
         }
         return named.isEmpty() ? new LinkedHashSet<>() : new LinkedHashSet<>(store.loadAll(named).keySet());
@@ -387,7 +372,7 @@ final class LookupProcessor extends AbstractProcessor implements Staged {
             unregister(event, row);
             return;
         }
-        List<Object> key = NestKeys.valuesOf(row, lookup.partitionKey(), lookup.mapName());
+        List<Object> key = lookupKey(event, row);
         if (matchesNothing(key)) {
             SettledPositions.fold(owingNothing, event.positions());
             return;
@@ -493,7 +478,7 @@ final class LookupProcessor extends AbstractProcessor implements Staged {
      * hand over in either order, so which one won would be a coin toss nothing reports.
      */
     private void register(Envelope event, Map<String, Object> row, Set<Object> filed) {
-        List<Object> referenced = NestKeys.valuesOf(row, lookup.referenceFields(), lookup.mapName());
+        List<Object> referenced = referenceKey(event, row);
         if (matchesNothing(referenced)) {
             // Points at nothing under this alternative, so nothing is recorded: a record under a key of nulls
             // would be woken by every row lacking that column, and could only fail the job on its fanout.
@@ -593,6 +578,7 @@ final class LookupProcessor extends AbstractProcessor implements Staged {
                 && referrer.equals(NestKeys.valuesOf(row, lookup.referrerIdentity(), lookup.mapName()))) {
             return;
         }
+        NestKeys.requireStateKey(left, lookup.referenceFields(), lookup.mapName(), event.src(), "reference link");
         references.remove(NestLookup.bucketKey(left, NestLookup.bucketOf(referrer)), referrer);
     }
 
@@ -605,31 +591,27 @@ final class LookupProcessor extends AbstractProcessor implements Staged {
         return lookup.alternative() && key.contains(null);
     }
 
-    /**
-     * Takes a row out from under the alternative key it held before an update, where the update moved it to
-     * another value. Only while the entry there is still that same row: another row may have been filed
-     * under the value since, and the two deliveries of these edges reach this vertex in no fixed order. The
-     * documents naming the value it left are woken, so they fall through to their next alternative.
-     */
+    private List<Object> referenceKey(Envelope event, Map<String, Object> row) {
+        return NestKeys.stateKeyOf(row, lookup.referenceFields(), lookup.mapName(),
+                event.src(), "reference link", lookup.alternative());
+    }
+
+    private List<Object> lookupKey(Envelope event, Map<String, Object> row) {
+        return NestKeys.stateKeyOf(row, lookup.partitionKey(), lookup.mapName(),
+                event.src(), "lookup identity", lookup.alternative());
+    }
+
+    /** A move and later reuse of its old key arrive on the same owner FIFO. */
     private void depart(Envelope event) {
-        if (event.op() != io.tapstate.core.event.Op.UPDATE) {
-            return;
-        }
         Map<String, Object> was = event.before();
-        if (was == null || !was.keySet().containsAll(lookup.partitionKey())) {
-            return;
-        }
-        List<Object> left = NestKeys.valuesOf(was, lookup.partitionKey(), lookup.mapName());
-        if (left.contains(null)
-                || left.equals(NestKeys.valuesOf(NestKeys.rowOf(event), lookup.partitionKey(), lookup.mapName()))) {
-            return;
-        }
+        List<Object> left = lookupKey(event, was);
+        if (matchesNothing(left)) return;
         Map<String, Object> filed = store.load(left);
-        if (filed == null || filed.isEmpty() || !sameRow(filed, was)) {
-            return;
-        }
-        store.save(left, NestLookup.gone(), false);
-        wake(left, event, false);
+        // Different source rows can share an alternative value. Only remove its current owner.
+        if (lookup.alternative() && (filed == null || filed.isEmpty() || !sameRow(filed, was))) return;
+        boolean firstFiling = filed == null;
+        store.save(left, NestLookup.gone(), firstFiling);
+        wake(left, event, firstFiling);
     }
 
     /** Whether a filed entry is the row an earlier image describes, by what identifies it where that is known. */

@@ -1,6 +1,7 @@
 package io.tapstate.e2e;
 
 import com.mongodb.client.MongoClients;
+import io.tapstate.core.common.JsonReader;
 import io.tapstate.testsupport.DockerGate;
 import org.bson.Document;
 import org.junit.jupiter.api.BeforeAll;
@@ -8,6 +9,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -81,6 +83,220 @@ class BoundedPipelinePreviewIT {
                     .isEqualTo(List.of(Map.of("ORDER_ID", "order-1", "company", "Northwind")));
             assertThat(control.artifactIds()).doesNotContain(SOURCE_ID, PIPELINE_ID, "preview_target");
             assertThat(source.resolve("preview-target")).doesNotExist();
+        }
+    }
+
+    @Test
+    void previewsOrderedNestAlternativesFromAStoredWizardDraft(@TempDir Path directory) throws Exception {
+        try (var storage = PreparedNativeStore.create(); ServerHandle server = Tiers.IN_PROCESS.launch(storage)) {
+            ControlPlane control = new ControlPlane(server.baseUrl());
+            storage.loginAndAwaitBusiness(control);
+            control.registerConnector(E2eConnectorJar.CONNECTOR_ID,
+                    Files.readAllBytes(E2eConnectorJar.buildInto(directory)));
+            Path source = Files.createDirectory(directory.resolve("source"));
+            Files.writeString(source.resolve("wallets.csv"), """
+                    id,primary_code,hub_ref,old_ref,tenant
+                    primary,code,hub,old,tenant-a
+                    hub-first,missing,hub,old,tenant-a
+                    legacy,missing,missing,old,tenant-a
+                    unmatched,missing,missing,old,tenant-b
+                    """);
+            Files.writeString(source.resolve("locations.csv"), """
+                    id,code,hub_id,old_id,tenant,name
+                    loc-1,code,h1,o1,unused,Primary
+                    loc-2,c2,hub,o2,unused,Hub
+                    loc-3,c3,h3,old,tenant-a,Legacy
+                    """);
+            control.discoverSchema(SOURCE_ID, E2eConnectorJar.CONNECTOR_ID, Map.of("uri", source.toString()));
+            String sourceYaml = """
+                    version: tapstate/v1
+                    kind: source
+                    id: preview_source
+                    connector: e2e_file
+                    config: { uri: "%s" }
+                    mode: cdc
+                    tables: [ wallets, locations ]
+                    """.formatted(source);
+            Path target = source.resolve("preview-target");
+            control.apply(Map.of("source.tap.yml", sourceYaml, "target.tap.yml", targetYaml(target)));
+            var alternatives = List.of(Map.of("hub_id", "hub_ref"), Map.of("old_id", "old_ref", "tenant", "tenant"));
+            var relation = Map.of("on", List.of(Map.of("childField", "code", "parentField", "primary_code")),
+                    "orOn", alternatives, "shape", "object", "path", "location", "key", List.of("id"));
+            var root = Map.of("id", "wallet", "sourceId", SOURCE_ID, "table", "wallets",
+                    "key", List.of("id"), "preTransforms", List.of());
+            var location = Map.of("id", "location", "parentId", "wallet", "sourceId", SOURCE_ID,
+                    "table", "locations", "relation", relation, "preTransforms", List.of());
+            var output = Map.of("kind", "source", "config",
+                    Map.of("sourceId", "preview_target", "table", "wallet_docs", "syncId", "preview_sync"));
+            var draft = Map.<String, Object>of("pipelineId", PIPELINE_ID, "mode", "wizard", "name", "Wallets",
+                    "wizard", Map.of("root", root, "related", List.of(location), "transforms", List.of(),
+                            "output", output));
+            var saved = control.createPipelineDraft(PIPELINE_ID, draft);
+            var savedWizard = (Map<?, ?>) saved.get("wizard");
+            var savedLocation = (Map<?, ?>) ((List<?>) savedWizard.get("related")).getFirst();
+            assertThat(((Map<?, ?>) savedLocation.get("relation")).get("orOn")).isEqualTo(alternatives);
+
+            var preview = control.sourceRequest("POST", "/api/pipelines/" + PIPELINE_ID + "/draft:preview",
+                    null, null, 200);
+            String pipelineDsl = (String) ((Map<?, ?>) JsonReader.parse(preview.body())).get("dsl");
+            var events = control.preview(PIPELINE_ID, "preview_sync", 4, SAMPLE_ID + "-wizard-or-on", List.of(
+                    new ControlPlane.PreviewDraft("pipeline.tap.yml", pipelineDsl)));
+
+            assertThat(events).extracting(event -> event.get("kind"))
+                    .as("Wizard Nest preview events: %s", events).endsWith("result.completed", "run.completed");
+            List<?> rows = documents(payload(events, "result.completed"));
+            assertThat(rows).hasSize(4);
+            assertThat(((Map<?, ?>) documentBy(rows, "id", "primary").get("location")).get("name"))
+                    .isEqualTo("Primary");
+            assertThat(((Map<?, ?>) documentBy(rows, "id", "hub-first").get("location")).get("name"))
+                    .isEqualTo("Hub");
+            assertThat(((Map<?, ?>) documentBy(rows, "id", "legacy").get("location")).get("name"))
+                    .isEqualTo("Legacy");
+            assertThat(documentBy(rows, "id", "unmatched").get("location")).isNull();
+            assertThat(target).doesNotExist();
+        }
+    }
+
+    @Test
+    void previewsGroupedAggregateFromAStoredWizardDraft(@TempDir Path directory) throws Exception {
+        try (var storage = PreparedNativeStore.create(); ServerHandle server = Tiers.IN_PROCESS.launch(storage)) {
+            ControlPlane control = new ControlPlane(server.baseUrl());
+            storage.loginAndAwaitBusiness(control);
+            control.registerConnector(E2eConnectorJar.CONNECTOR_ID,
+                    Files.readAllBytes(E2eConnectorJar.buildInto(directory)));
+            Path source = Files.createDirectory(directory.resolve("source"));
+            Files.writeString(source.resolve("orders.csv"), """
+                    id,region,amount,status,updated_at
+                    o1,APAC,100,paid,2026-01-01T10:00:00Z
+                    o2,APAC,250,shipped,2026-01-02T10:00:00Z
+                    o3,EU,80,paid,2026-01-01T12:00:00Z
+                    """);
+            control.discoverSchema(SOURCE_ID, E2eConnectorJar.CONNECTOR_ID, Map.of("uri", source.toString()));
+            String sourceYaml = """
+                    version: tapstate/v1
+                    kind: source
+                    id: preview_source
+                    connector: e2e_file
+                    config: { uri: "%s" }
+                    mode: cdc
+                    tables: [ orders ]
+                    """.formatted(source);
+            Path target = source.resolve("preview-target");
+            control.apply(Map.of("source.tap.yml", sourceYaml, "target.tap.yml", targetYaml(target)));
+
+            var root = Map.of("id", "root", "sourceId", SOURCE_ID, "table", "orders",
+                    "key", List.of("id"), "preTransforms", List.of());
+            var aggregateStep = Map.of("id", "sales_by_region", "type", "aggregate", "fields", Map.of(
+                    "groupBy", Map.of("region", "$region"),
+                    "fields", Map.of(
+                            "order_count", Map.of("count", true),
+                            "revenue", Map.of("sum", "=int(after.amount)"),
+                            "latest_status", Map.of("last", Map.of("value", "$status", "by", "$updated_at")))));
+            var output = Map.of("kind", "source", "config", Map.of(
+                    "sourceId", "preview_target",
+                    "table", "sales_by_region",
+                    "syncId", "preview_sync",
+                    "writeMode", "upsert",
+                    "onFullLoad", "clear"));
+            var draft = Map.<String, Object>of("pipelineId", PIPELINE_ID, "mode", "wizard", "name", "Sales",
+                    "wizard", Map.of("root", root, "related", List.of(), "transforms", List.of(aggregateStep),
+                            "output", output));
+            control.createPipelineDraft(PIPELINE_ID, draft);
+
+            var preview = control.sourceRequest("POST", "/api/pipelines/" + PIPELINE_ID + "/draft:preview",
+                    null, null, 200);
+            String pipelineDsl = (String) ((Map<?, ?>) JsonReader.parse(preview.body())).get("dsl");
+            var events = control.preview(PIPELINE_ID, "preview_sync", 3, SAMPLE_ID + "-wizard-aggregate", List.of(
+                    new ControlPlane.PreviewDraft("pipeline.tap.yml", pipelineDsl)));
+
+            assertThat(events).extracting(event -> event.get("kind"))
+                    .as("Wizard Aggregate preview events: %s", events).endsWith("result.completed", "run.completed");
+            List<?> rows = documents(payload(events, "result.completed"));
+            assertThat(rows).hasSize(2);
+            Map<String, Object> apac = documentBy(rows, "region", "APAC");
+            assertThat(((Number) apac.get("order_count")).longValue()).isEqualTo(2L);
+            assertThat(((Number) apac.get("revenue")).doubleValue()).isEqualTo(350.0);
+            assertThat(apac).containsEntry("latest_status", "shipped");
+            Map<String, Object> eu = documentBy(rows, "region", "EU");
+            assertThat(((Number) eu.get("order_count")).longValue()).isEqualTo(1L);
+            assertThat(((Number) eu.get("revenue")).doubleValue()).isEqualTo(80.0);
+            assertThat(eu).containsEntry("latest_status", "paid");
+            assertThat(target).doesNotExist();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"join", "nest"})
+    void aMapAfterAStatefulStepMaterializesOnItsRenamedKey(String operator, @TempDir Path directory)
+            throws Exception {
+        try (var storage = PreparedNativeStore.create(); ServerHandle server = Tiers.IN_PROCESS.launch(storage)) {
+            ControlPlane control = new ControlPlane(server.baseUrl());
+            storage.loginAndAwaitBusiness(control);
+            control.registerConnector(E2eConnectorJar.CONNECTOR_ID,
+                    Files.readAllBytes(E2eConnectorJar.buildInto(directory)));
+            Path source = Files.createDirectory(directory.resolve("source"));
+            Files.writeString(source.resolve("orders.csv"), "id,customer_id,amount\norder-1,customer-1,12\n");
+            Files.writeString(source.resolve("customers.csv"), "id,name\ncustomer-1,Northwind\n");
+            control.discoverSchema(SOURCE_ID, E2eConnectorJar.CONNECTOR_ID, Map.of("uri", source.toString()));
+
+            String assembly = operator.equals("join") ? """
+                  - id: assembled_orders
+                    type: join
+                    from: { o: orders, c: customers }
+                    engine: builtin
+                    sql: |
+                      SELECT o.id AS id, o.customer_id AS customer_id, o.amount AS amount
+                      FROM o JOIN c ON o.customer_id = c.id
+                """ : """
+                  - id: assembled_orders
+                    type: nest
+                    from: { o: orders, c: customers }
+                    root:
+                      from: o
+                      key: [ id ]
+                      embed:
+                        - { from: c, on: { id: customer_id }, as: object, path: customer }
+                """;
+            String pipeline = """
+                    version: tapstate/v1
+                    kind: pipeline
+                    id: preview_pipeline
+                    source: preview_source
+                    transforms:
+                    """ + assembly + """
+                      - id: projected_orders
+                        type: map
+                        from: assembled_orders
+                        fields:
+                          order_key: $id
+                          customer_id: false
+                          customer: false
+                          tag: x
+                          amount: "=int(after.amount)"
+                    serve:
+                      from: projected_orders
+                      sync: [{ id: preview_sync, source: preview_target }]
+                    """;
+            List<Map<String, Object>> events = control.preview(PIPELINE_ID, "preview_sync", 1,
+                    SAMPLE_ID + "-projected-" + operator, List.of(
+                            new ControlPlane.PreviewDraft("source.tap.yml", """
+                                    version: tapstate/v1
+                                    kind: source
+                                    id: preview_source
+                                    connector: e2e_file
+                                    config: { uri: "%s" }
+                                    mode: cdc
+                                    tables: [ orders, customers ]
+                                    """.formatted(source)),
+                            new ControlPlane.PreviewDraft("pipeline.tap.yml", pipeline),
+                            new ControlPlane.PreviewDraft("target.tap.yml",
+                                    targetYaml(source.resolve("preview-target")))));
+
+            assertThat(events).extracting(event -> event.get("kind"))
+                    .as("%s preview events: %s", operator, events)
+                    .endsWith("result.completed", "run.completed");
+            assertThat(documents(payload(events, "result.completed")))
+                    .isEqualTo(List.of(Map.of("order_key", "order-1", "tag", "x", "amount", 12L)));
         }
     }
 
@@ -474,9 +690,10 @@ class BoundedPipelinePreviewIT {
         return (List<?>) result.get("documents");
     }
 
-    private static Map<?, ?> documentBy(List<?> documents, String key, Object value) {
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> documentBy(List<?> documents, String key, Object value) {
         return documents.stream()
-                .map(Map.class::cast)
+                .map(entry -> (Map<String, Object>) entry)
                 .filter(document -> value.equals(document.get(key)))
                 .findFirst()
                 .orElseThrow(() -> new AssertionError("no preview document matched " + key + "=" + value));

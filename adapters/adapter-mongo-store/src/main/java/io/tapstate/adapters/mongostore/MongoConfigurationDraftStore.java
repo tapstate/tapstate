@@ -1,5 +1,6 @@
 package io.tapstate.adapters.mongostore;
 
+import com.mongodb.MongoException;
 import com.mongodb.ReadConcern;
 import com.mongodb.TransactionOptions;
 import com.mongodb.WriteConcern;
@@ -34,18 +35,31 @@ import java.util.logging.Logger;
 
 /** Private draft saves keep their own CAS; publication joins the existing configuration artifact transaction. */
 final class MongoConfigurationDraftStore implements PipelineDraftStore {
+    private static final String DELETED = "deleted";
+    private static final String DRAFT_SLOT = "draft";
+    private static final int MAX_COMMIT_ATTEMPTS = 3;
     private static final TransactionOptions TRANSACTION = TransactionOptions.builder()
             .readConcern(ReadConcern.SNAPSHOT).writeConcern(WriteConcern.MAJORITY.withJournal(true)).build();
     private static final Logger LOG = Logger.getLogger(MongoConfigurationDraftStore.class.getName());
     private final MongoClient client;
+    private final MongoDatabase database;
     private final MongoCollection<Document> drafts;
     private final MongoCollection<Document> versions;
     private final MongoConfigurationArtifactStore artifacts;
     private final EncryptedDraftCodec codec;
 
+    private final ModelWatchTiming watchTiming;
+
     MongoConfigurationDraftStore(MongoClient client, MongoDatabase database, SourceConfigCipherProvider ciphers,
             MongoConfigurationArtifactStore artifacts) {
+        this(client, database, ciphers, artifacts, ModelWatchTiming.DEFAULT);
+    }
+
+    MongoConfigurationDraftStore(MongoClient client, MongoDatabase database, SourceConfigCipherProvider ciphers,
+            MongoConfigurationArtifactStore artifacts, ModelWatchTiming watchTiming) {
+        this.watchTiming = watchTiming;
         this.client = Objects.requireNonNull(client, "client");
+        this.database = Objects.requireNonNull(database, "database");
         this.drafts = SystemCollections.CONFIG_PIPELINE_DRAFTS.on(database).withReadConcern(ReadConcern.MAJORITY)
                 .withWriteConcern(WriteConcern.MAJORITY.withJournal(true));
         this.versions = SystemCollections.CONFIGURATION_VERSION.on(database);
@@ -63,23 +77,23 @@ final class MongoConfigurationDraftStore implements PipelineDraftStore {
 
     void verify() {
         StoreIo.run(() -> {
-            var existing = drafts.listIndexes().into(new ArrayList<>());
-            // No index may expire necessary authoring data or its anti-resurrection revision.
-            if (existing.stream().anyMatch(index -> index.containsKey("expireAfterSeconds"))) {
-                throw new TapstateException(IoError.DOCUMENT_UNREADABLE, Map.of("id", "pipeline-drafts", "field", "index"), null);
-            }
-            for (var declared : SystemCollections.CONFIG_PIPELINE_DRAFTS.indexes()) {
-                var index = existing.stream().filter(candidate -> declared.indexName().equals(candidate.get("name"))).findFirst().orElse(null);
-                if (index == null || !new Document(declared.keys().getFirst(), 1).equals(index.get("key"))
-                        || Boolean.TRUE.equals(index.get("unique")) || index.containsKey("partialFilterExpression")
-                        || Boolean.TRUE.equals(index.get("sparse")) || Boolean.TRUE.equals(index.get("hidden"))) {
-                    throw new TapstateException(IoError.DOCUMENT_UNREADABLE, Map.of("id", "pipeline-drafts", "field", "index"), null);
-                }
-            }
             try (var cursor = drafts.find().iterator()) {
                 while (cursor.hasNext()) codec.verify(cursor.next());
             }
         });
+    }
+
+    @Override public io.tapstate.spi.store.SchemaStore.PublicationFeed watchSourceDefinitions() {
+        return MongoSchemaPublicationFeed.definitions(SystemCollections.SOURCES.on(database), watchTiming);
+    }
+
+    @Override public RevisionFeed watchRevisions() {
+        return new MongoDraftRevisionFeed(client, drafts, watchTiming);
+    }
+
+    @Override public Optional<Long> deletedRevision(String id) {
+        return transaction(session -> Optional.ofNullable(drafts.find(session,
+                new Document("_id", id).append(DELETED, true)).first()).map(codec::tombstoneRevision));
     }
 
     @Override public Optional<PipelineDraft> get(String id) {
@@ -88,6 +102,71 @@ final class MongoConfigurationDraftStore implements PipelineDraftStore {
             Document row = drafts.find(new Document("_id", id)).first();
             return row == null || deleted(row) ? Optional.empty() : Optional.of(codec.decode(row));
         });
+    }
+
+    @Override public Optional<PipelineDraftSummary> findSummary(String id) {
+        Objects.requireNonNull(id, "id");
+        return StoreIo.call(() -> {
+            Document row = drafts.find(new Document("_id", id))
+                    .projection(new Document("_id", 1).append("formatVersion", 1).append("revision", 1)
+                            .append(DELETED, 1).append("updatedAt", 1).append("summary", 1))
+                    .first();
+            return row == null || deleted(row) ? Optional.empty() : Optional.of(codec.summaryProjection(row));
+        });
+    }
+
+    @Override public Optional<Boolean> idOccupied(String id) {
+        Objects.requireNonNull(id, "id");
+        return Optional.of(StoreIo.call(() -> {
+            var kinds = artifacts.artifactIdCollections();
+            var stages = occupancyStages(id, kinds);
+            Document result = MongoValidationClaimObservation.lacksSnapshotRead(client)
+                    ? transaction(session -> MongoStartConfigRead.snapshot(database, session, stages))
+                    : MongoStartConfigRead.snapshot(database, stages);
+            return occupied(result, id, kinds.size());
+        }));
+    }
+
+    private static List<Document> occupancyStages(String id, List<String> kinds) {
+        var stages = MongoStartConfigRead.root();
+        stages.add(new Document("$project", new Document("_id", 1)));
+        // Every authoring kind shares the create-only ID namespace.
+        for (int i = 0; i < kinds.size(); i++) {
+            stages.add(occupancyLookup(kinds.get(i), artifactSlot(i), id, new Document("_id", 1)));
+        }
+        var deleted = new Document("$eq", List.of("$" + DELETED, true));
+        var draftHeader = new Document("_id", 1).append(DELETED, deleted)
+                .append("tombstone", new Document("$cond", List.of(deleted, MongoStartConfigRead.boundedValue(), false)));
+        stages.add(occupancyLookup(SystemCollections.CONFIG_PIPELINE_DRAFTS.collectionName(), DRAFT_SLOT, id, draftHeader));
+        return stages;
+    }
+
+    private boolean occupied(Document result, String id, int kinds) {
+        if (result == null) throw unreadableIdObservation(id);
+        for (int i = 0; i < kinds; i++) {
+            if (!result.getList(artifactSlot(i), Document.class).isEmpty()) return true;
+        }
+        var found = result.getList(DRAFT_SLOT, Document.class);
+        if (found.isEmpty()) return false;
+        var draft = found.getFirst();
+        if (!Boolean.TRUE.equals(draft.get(DELETED))) return true;
+        if (!(draft.get("tombstone") instanceof Document tombstone)) throw unreadableIdObservation(id);
+        codec.tombstoneRevision(tombstone);
+        return false;
+    }
+
+    private static String artifactSlot(int index) {
+        return "artifact" + index;
+    }
+
+    private static Document occupancyLookup(String collection, String field, String id, Document projection) {
+        return new Document("$lookup", new Document("from", collection).append("as", field)
+                .append("pipeline", List.of(new Document("$match", new Document("_id", id)),
+                        new Document("$project", projection))));
+    }
+
+    private static TapstateException unreadableIdObservation(String id) {
+        return new TapstateException(IoError.DOCUMENT_UNREADABLE, Map.of("id", id, "field", "identity"), null);
     }
 
     @Override public List<PipelineDraft> list() { return list(0, Integer.MAX_VALUE); }
@@ -122,17 +201,21 @@ final class MongoConfigurationDraftStore implements PipelineDraftStore {
     }
 
     @Override public PipelineDraftMutation create(PipelineDraft draft) {
+        return createWithDraft(draft).mutation();
+    }
+
+    @Override public Created createWithDraft(PipelineDraft draft) {
         PipelineDraft captured = codec.capture(Objects.requireNonNull(draft, "draft"));
         return transaction(session -> {
             Document current = drafts.find(session, new Document("_id", captured.pipelineId())).first();
             PipelineDraft candidate = captured;
             if (current != null) {
-                if (!deleted(current)) { codec.summary(current); return PipelineDraftMutation.ALREADY_EXISTS; }
+                if (!deleted(current)) { codec.summary(current); return new Created(PipelineDraftMutation.ALREADY_EXISTS, null); }
                 candidate = withRevision(captured, codec.tombstoneRevision(current) + 1);
             }
             Document encoded = codec.encode(candidate, session);
             drafts.replaceOne(session, new Document("_id", candidate.pipelineId()), encoded, new ReplaceOptions().upsert(true));
-            return PipelineDraftMutation.CREATED;
+            return new Created(PipelineDraftMutation.CREATED, candidate);
         });
     }
 
@@ -191,7 +274,7 @@ final class MongoConfigurationDraftStore implements PipelineDraftStore {
             throw new IllegalArgumentException("publication hash must match the captured Pipeline");
         }
         try {
-            return transaction(session -> {
+            return publicationTransaction(publication.pipelineId(), session -> {
                 Document row = drafts.find(session, new Document("_id", publication.pipelineId())).first();
                 if (row == null || deleted(row)) return new Published(PipelineDraftMutation.NOT_FOUND, 0);
                 PipelineDraft current = codec.decode(row);
@@ -221,7 +304,7 @@ final class MongoConfigurationDraftStore implements PipelineDraftStore {
             throw new IllegalArgumentException("definition change hash must match the captured Pipeline");
         }
         try {
-            return transaction(session -> {
+            return publicationTransaction(change.pipelineId(), session -> {
                 var observed = artifacts.getInTransaction(session, change.pipelineId());
                 if (observed.isEmpty() || !(observed.orElseThrow() instanceof PipelineResource)
                         || !change.expectedArtifactHash().equals(CanonicalHash.of(observed.orElseThrow()))) {
@@ -263,6 +346,22 @@ final class MongoConfigurationDraftStore implements PipelineDraftStore {
         if (!Boolean.TRUE.equals(row.get("deleted"))) return false;
         codec.tombstoneRevision(row); return true;
     }
+    private <T> T publicationTransaction(String pipelineId, Function<ClientSession, T> action) {
+        return transaction(session -> {
+            T result = action.apply(session);
+            // Commit explicitly so withTransaction still retries transient body failures but skips its own commit loop.
+            for (int attempt = 0; attempt < MAX_COMMIT_ATTEMPTS; attempt++) {
+                try {
+                    session.commitTransaction();
+                    return result;
+                } catch (MongoException error) {
+                    if (!error.hasErrorLabel(MongoException.UNKNOWN_TRANSACTION_COMMIT_RESULT_LABEL)) throw error;
+                }
+            }
+            throw StoreIo.pipelineCommitOutcomeUnknown(pipelineId);
+        });
+    }
+
     private <T> T transaction(Function<ClientSession, T> action) {
         return StoreIo.call(() -> {
             try (var session = client.startSession()) {

@@ -97,6 +97,13 @@ final class ExecutionAuthorization implements AutoCloseable {
     private final ScheduledExecutorService refresher;
     private final ThreadPoolExecutor proofReaders;
     private final Map<ReadKey, ScopedProof> scopedProofs = new ConcurrentHashMap<>();
+    private final java.util.concurrent.atomic.AtomicReference<Predicate<ExecutionFence>> localWriterLease =
+            new java.util.concurrent.atomic.AtomicReference<>(fence -> false);
+
+    /** Single-node OP can reuse the same member's already-acknowledged original renewal. */
+    void useLocalWriterLease(Predicate<ExecutionFence> lease) {
+        localWriterLease.set(Objects.requireNonNull(lease, "lease"));
+    }
 
     private record ProofResult(Entry entry, boolean denied) {}
 
@@ -110,6 +117,7 @@ final class ExecutionAuthorization implements AutoCloseable {
         final AtomicBoolean storeReading = new AtomicBoolean();
         long nextRead;
         long revision;
+        long publishedReadStartedAt;
         boolean reading;
         boolean lastReadSucceeded;
         boolean superseded;
@@ -219,6 +227,15 @@ final class ExecutionAuthorization implements AutoCloseable {
      * The exact live claim behind this member's answer, or {@code null} on an unfenced single-node member.
      * Refuses with a diagnosis when the member may no longer act for {@code fence}'s run.
      */
+    void requireFresh(ExecutionFence fence) {
+        require(fence);
+        long before = nanoTime.getAsLong();
+        var current = claims.readPipeline(fence.scope());
+        if (current.isEmpty() || !matches(WorkloadClaimFence.from(current.get().claim()), fence)
+                || nanoTime.getAsLong() - before >= current.get().leaseRemaining().toNanos()
+                || !nodeActive.getAsBoolean() || closed.get()) throw writerRefused(fence);
+    }
+
     WorkloadClaimFence require(ExecutionFence fence) {
         if (!fenced && (fence == null || fence.scope() == null)) {
             return null;
@@ -361,16 +378,17 @@ final class ExecutionAuthorization implements AutoCloseable {
         if (proof == null) throw writerRefused(fence);
         proof.lastUsed = System.nanoTime();
         var entry = requireWriterLease(fence, proof);
-        if (nanoTime.getAsLong() - entry.deadlineNanos() >= 0)
-            throw new WriterProofUnavailable(proof, entry.leaseDeadlineNanos());
+        long now = nanoTime.getAsLong();
+        if (now - entry.deadlineNanos() < 0 || localWriterLease.get().test(fence)) return;
+        if (now - entry.leaseDeadlineNanos() >= 0) throw writerRefused(fence);
+        throw new WriterProofUnavailable(proof, entry.leaseDeadlineNanos());
     }
 
     private Entry requireWriterLease(ExecutionFence fence, ScopedProof proof) {
         var result = proof.result;
         var entry = result.entry();
         if (!fenced || !accepts(fence) || closed.get() || !nodeActive.getAsBoolean() || result.denied()
-                || entry == null || !matches(entry.claim(), fence)
-                || nanoTime.getAsLong() - entry.leaseDeadlineNanos() >= 0) throw writerRefused(fence);
+                || entry == null || !matches(entry.claim(), fence)) throw writerRefused(fence);
         return entry;
     }
 
@@ -393,10 +411,13 @@ final class ExecutionAuthorization implements AutoCloseable {
                 TimeUnit.NANOSECONDS.toMillis(unavailable.leaseDeadline - nanoTime.getAsLong()), proof.readFailure);
         synchronized (proof) {
             while (true) {
-                long left = unavailable.leaseDeadline - nanoTime.getAsLong();
-                if (left <= 0 || scopedProofs.get(key) != proof) throw writerRefused(fence);
+                if (scopedProofs.get(key) != proof) throw writerRefused(fence);
                 var entry = requireWriterLease(fence, proof);
-                if (nanoTime.getAsLong() - entry.deadlineNanos() < 0) break;
+                if (localWriterLease.get().test(fence)) break;
+                long now = nanoTime.getAsLong();
+                long left = unavailable.leaseDeadline - now;
+                if (left <= 0 || now - entry.leaseDeadlineNanos() >= 0) throw writerRefused(fence);
+                if (now - entry.deadlineNanos() < 0) break;
                 proof.lastUsed = System.nanoTime();
                 requestScopedProof(key, proof, false);
                 try {
@@ -545,12 +566,7 @@ final class ExecutionAuthorization implements AutoCloseable {
                 result = proof.result;
                 var entry = result.entry();
                 if (liveMatch(result, matches)) return entry;
-                if (entry != null && !precedes.test(entry)
-                        && (result.denied() || !matches.test(entry))) return null;
-                // A completed read that cannot prove the requested fence is already an answer.
-                if (proof.revision != initialRevision) return null;
-                if (entry == null && result.denied() && proof.readFailure != null
-                        && System.nanoTime() - proof.nextRead < 0) return null;
+                if (refusesScopedProof(key, proof, matches, precedes, initialRevision, startedAt)) return null;
 
                 long left = 3 * windowNanos - (System.nanoTime() - startedAt);
                 if (left <= 0) throw proofUnavailable(key);
@@ -564,6 +580,21 @@ final class ExecutionAuthorization implements AutoCloseable {
             }
         }
         return null;
+    }
+
+    /** Caller holds the proof monitor so the result, revision and read start describe one publication. */
+    private static boolean refusesScopedProof(ReadKey key, ScopedProof proof, Predicate<Entry> matches,
+            Predicate<Entry> precedes, long initialRevision, long waitStartedAt) {
+        var result = proof.result;
+        var entry = result.entry();
+        if (entry != null && !precedes.test(entry) && (result.denied() || !matches.test(entry))) return true;
+        // A capture read already in flight can still describe the tenure before acquisition.
+        boolean currentRead = key.type() != WorkloadClaimType.CAPTURE
+                || proof.publishedReadStartedAt - waitStartedAt >= 0;
+        if (proof.revision != initialRevision && currentRead
+                && (entry == null || result.denied() || !matches.test(entry))) return true;
+        return entry == null && result.denied() && proof.readFailure != null
+                && System.nanoTime() - proof.nextRead < 0;
     }
 
     private boolean liveMatch(ProofResult result, Predicate<Entry> matches) {
@@ -614,6 +645,7 @@ final class ExecutionAuthorization implements AutoCloseable {
     }
 
     private void readScopedProof(ReadKey key, ScopedProof proof) {
+        long readStartedAt = System.nanoTime();
         long startedAt = nanoTime.getAsLong();
         ProofResult result = null;
         boolean scopeRead = false;
@@ -639,7 +671,7 @@ final class ExecutionAuthorization implements AutoCloseable {
                 LOG.debug("Could not refresh {} authorization for {}", key.type(), key.pipelineId(), unavailable);
             }
         } finally {
-            publishScopedProof(key, proof, result, scopeRead);
+            publishScopedProof(key, proof, result, scopeRead, readStartedAt);
         }
     }
 
@@ -651,27 +683,16 @@ final class ExecutionAuthorization implements AutoCloseable {
     }
 
     @SuppressWarnings("java:S2445")
-    private void publishScopedProof(ReadKey key, ScopedProof proof, ProofResult result, boolean scopeRead) {
+    private void publishScopedProof(ReadKey key, ScopedProof proof, ProofResult result, boolean scopeRead,
+            long readStartedAt) {
         // Publish and retire older scopes in one order. No store calls take either monitor.
         synchronized (scopedProofs) {
             synchronized (proof) {
                 proof.reading = false;
                 if (!closed.get() && !proof.superseded && scopedProofs.get(key) == proof) {
                     if (result != null) {
-                        var previous = proof.result.entry();
-                        if (result.denied() || previous != null && (result.entry() == null
-                                || !previous.claim().equals(result.entry().claim()))) dropLeases(key);
-                        if (key.scope() != null && !proof.scopeProved && newerScopeProved(key)) {
-                            proof.superseded = true;
-                            proof.result = new ProofResult(null, true);
-                        } else {
-                            proof.result = result;
-                            // A successful scoped read confirms the generation even before it has a claim.
-                            if (scopeRead && key.scope() != null && !proof.scopeProved) {
-                                proof.scopeProved = true;
-                                retireOlderScopes(key);
-                            }
-                        }
+                        publishScopedResult(key, proof, result, scopeRead);
+                        proof.publishedReadStartedAt = readStartedAt;
                         proof.revision++;
                     }
                     // A failed refresh retains any still-valid proof without moving its deadline.
@@ -681,6 +702,24 @@ final class ExecutionAuthorization implements AutoCloseable {
                     proof.lastReadSucceeded = scopeRead;
                 }
                 proof.notifyAll();
+            }
+        }
+    }
+
+    /** Caller holds both publication monitors, including while retiring older scopes. */
+    private void publishScopedResult(ReadKey key, ScopedProof proof, ProofResult result, boolean scopeRead) {
+        var previous = proof.result.entry();
+        if (result.denied() || previous != null && (result.entry() == null
+                || !previous.claim().equals(result.entry().claim()))) dropLeases(key);
+        if (key.scope() != null && !proof.scopeProved && newerScopeProved(key)) {
+            proof.superseded = true;
+            proof.result = new ProofResult(null, true);
+        } else {
+            proof.result = result;
+            // A successful scoped read confirms the generation even before it has a claim.
+            if (scopeRead && key.scope() != null && !proof.scopeProved) {
+                proof.scopeProved = true;
+                retireOlderScopes(key);
             }
         }
     }

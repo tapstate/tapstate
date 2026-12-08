@@ -25,6 +25,30 @@ class SampledTargetPreparationTest {
                 "sql",new PipelineCaptureBindings.SnapshotOnlySource("sql-chain",Set.of("customers"),1));
         return new StoreBackedDagSource.TargetPreparations(store,new PipelineCaptureBindings(ORIGINAL,Map.of(),Map.of(),snapshots,true,AUTHORING,Set.of("mongo")));
     }
+
+    @Test
+    void declaredSourcesSkipTheSampledModelScan() {
+        var plan = plan(mock(SinkPreparationStore.class));
+        plan.observeOrigins("declared", Set.of("sql"));
+        var targets = spy(new HashMap<String, TargetTable>());
+        assertThat(plan.eligibleStreams(targets)).isEmpty();
+        verifyNoInteractions(targets);
+    }
+
+    @Test
+    void onlyFullySampledPhysicalTablesCanReuseTheirOriginalModel() {
+        var plan = plan(mock(SinkPreparationStore.class));
+        for (var stream : List.of("left", "right", "orders", "otherSink")) {
+            plan.observeOrigins(stream, Set.of("mongo"));
+        }
+        plan.observeOrigins("mixed", Set.of("mongo", "sql"));
+        var customers = table("live_customers", "STRING(100)");
+        var orders = table("live_orders", "STRING(100)");
+        var targets = Map.of("left", customers, "right", customers, "orders", orders, "mixed", orders);
+        assertThat(plan.eligibleStreams(targets)).containsExactlyInAnyOrder("left", "right");
+        assertThat(plan.eligibleStreams(Map.of("otherSink", orders))).containsExactly("otherSink");
+    }
+
     @Test void samplingEvidenceCannotRestoreAnIndependentOrMixedDeclaredTarget() {
         var store=mock(SinkPreparationStore.class);var plan=plan(store);
         plan.observeOrigins("documents",Set.of("mongo"));plan.observeOrigins("declared",Set.of("sql"));plan.observeOrigins("mixed",Set.of("mongo","sql"));
@@ -36,7 +60,8 @@ class SampledTargetPreparationTest {
             List<SinkPreparationStore.Prepared> models=call.getArgument(0);assertThat(models).containsExactly(original);return models;
         });
         var notes=mock(RequiredNoteStore.class);when(notes.guardedBy(any())).thenReturn(notes);
-        when(notes.open(any())).thenAnswer(call -> new RequiredNoteScope(call.getArgument(0),1));
+        when(notes.openPipelineScopes(any(),any())).thenAnswer(call -> new RequiredNoteStore.PipelineScopes(
+                new RequiredNoteScope(call.getArgument(0),1),new RequiredNoteScope(call.getArgument(1),1)));
         when(notes.prepareOrigin(any(),any())).thenAnswer(call -> call.getArgument(1));
         var ref=new ConnectorRef(List.of(),"not.loaded","1.0",null,null,"d".repeat(64),false);
         var binder=new StoreBackedDagSource.PdkSinkWriterBinder(notes,id -> ref);
@@ -64,7 +89,7 @@ class SampledTargetPreparationTest {
             return Map.of("rows",new TargetIdentityPlan(TargetIdentityPlan.AUTOMATIC,"generated-target-identity",physical,"_id","source_id",List.of("source_id","items.id"),false,true));
         });
         try(var preparation=mockStatic(ConfiguredSinkRun.class)) {
-            preparation.when(() -> ConfiguredSinkRun.prepare(eq(ORIGINAL),any(),eq(PipelineNode.Purpose.SYNC),eq(notes),eq(connectors),any(),eq(false))).thenReturn(run);
+            preparation.when(() -> ConfiguredSinkRun.prepare(eq(ORIGINAL),any(),eq(PipelineNode.Purpose.SYNC),eq(notes),eq(connectors),any(),eq(false),isNull())).thenReturn(run);
             var factory=new PdkSinkWriterFactory("mongodb",Map.of(),WriteMode.UPSERT,DdlPolicy.FAIL,Map.of("rows",collision),NODE,OnFullLoad.APPEND,true);
             var bound=(PdkSinkWriterFactory)new StoreBackedDagSource.PdkSinkWriterBinder(notes,connectors).scoped(factory,ORIGINAL,plan,() -> {});
             assertThat(bound.targets()).containsEntry("rows",logical);assertThat(plan.models).containsExactly(original);

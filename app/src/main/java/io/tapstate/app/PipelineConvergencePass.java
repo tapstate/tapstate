@@ -8,6 +8,7 @@ import io.tapstate.spi.store.PipelineIntentScope;
 import io.tapstate.spi.store.PipelineIntentSnapshot;
 import io.tapstate.spi.store.PipelineStoreViews;
 import io.tapstate.spi.store.StateStore;
+import io.tapstate.spi.store.SinkPreparationStore;
 import io.tapstate.spi.store.WorkloadClaimFence;
 import io.tapstate.spi.store.WorkloadClaimType;
 
@@ -29,8 +30,31 @@ final class PipelineConvergencePass {
     private final AtomicReference<WorkloadClaimFence> claim;
     private final PipelineStoreViews views;
     private final Runnable requireActive;
-    private final StateStore state;
+    private final io.tapstate.runtime.scheduler.ScopedPipelineStateStore state;
     private final AtomicReference<PipelineCaptureBindings> captures = new AtomicReference<>();
+    private RetainedSwitch retainedSwitch;
+
+    record PreparedNest(StoppedNestStaging stage, SinkPreparationStore.NestReplacement replacement) implements AutoCloseable {
+        @Override public void close() { stage.close(); }
+    }
+
+    record RetainedSwitch(WorkloadClaimFence prior, SinkPreparationStore.MatchFieldChange change,
+            StoppedWriterCoverage stopped, Runnable requireCurrent, KeyMoveRecovery.VerifiedLogs verifyTargets,
+            java.util.function.Supplier<PreparedNest> prepareNest) {}
+
+    void stageRetainedSwitch(RetainedSwitch plan) {
+        if (retainedSwitch != null || !claim().equals(plan.prior())
+                || !intent.desired().revision().equals(plan.change().candidate().pipelineHash())) throw fenced();
+        retainedSwitch = plan;
+    }
+
+    RetainedSwitch takeRetainedSwitch(WorkloadClaimFence prior) {
+        var plan = retainedSwitch;
+        retainedSwitch = null;
+        if (plan != null && (!prior.equals(plan.prior())
+                || claim().executionGeneration() != Math.addExact(prior.executionGeneration(), 1))) throw fenced();
+        return plan;
+    }
 
     private final io.tapstate.spi.store.RateHistoryStore rateHistory = rateHistory(null);
 
@@ -131,13 +155,14 @@ final class PipelineConvergencePass {
         this.claim = new AtomicReference<>(original);
         this.views = Objects.requireNonNull(views, "views");
         this.requireActive = Objects.requireNonNull(requireActive, "requireActive");
-        this.state = new io.tapstate.runtime.scheduler.ScopedPipelineStateStore(intent.scope(),claim::get,views,requireActive);
+        this.state = new io.tapstate.runtime.scheduler.ScopedPipelineStateStore(intent,claim::get,views,requireActive);
     }
 
     PipelineIntentSnapshot intent() { return intent; }
     PipelineIntentScope scope() { return intent.scope(); }
     WorkloadClaimFence claim() { return claim.get(); }
     StateStore state() { return state; }
+    io.tapstate.runtime.scheduler.ScopedPipelineStateStore metricState() { return state; }
     ObservationStore observations() { return observations; }
     ObservationStore observationSample() {
         return views.pipelineObservations(scope(), claim(), requireActive);

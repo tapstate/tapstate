@@ -119,9 +119,14 @@ class LifecycleObservationIsolationIT {
                     () -> "B=" + amount(dbB) + " outbound=" + outbound(control));
             Supplier<Reading> read = () -> read(control, dbB);
             var vm = attach(server.output());
-            try {
-                for (var mode : List.of(Mode.LIFECYCLE_STOP, Mode.LIFECYCLE_STOP)) {
-                    if (control.state(A).filter(io.tapstate.core.lifecycle.PipelineState.RUNNING::equals).isEmpty()) {
+            try (AutoCloseable connection = vm::dispose; var pipelineId = pinPipelineId(vm)) {
+                for (int round = 1; round <= 2; round++) {
+                    var mode = Mode.LIFECYCLE_STOP;
+                    if (round == 2) {
+                        System.out.println("A before waiting for the first stop: " + control.state(A));
+                        Await.until("A has completed the first stop", START,
+                                () -> control.state(A).filter(io.tapstate.core.lifecycle.PipelineState.STOPPED::equals).isPresent(),
+                                () -> "A=" + control.state(A));
                         control.lifecycle(A, LifecycleVerb.START);
                         Await.until("A is running again for the second stop", START,
                                 () -> control.state(A).filter(io.tapstate.core.lifecycle.PipelineState.RUNNING::equals).isPresent(),
@@ -143,7 +148,7 @@ class LifecycleObservationIsolationIT {
                         }
                     }))) {
                         // Require a fresh request scheduled while A is held, rather than a pre-existing queued sample.
-                        invalidatePriorPeriodicRequests(vm, held);
+                        invalidatePriorPeriodicRequests(held, pipelineId.reference());
                         System.out.println("PRIOR_PERIODIC_REQUESTS_INVALIDATED pipeline=" + B);
                         beforeHold = read.get();
                         System.out.println("HOLD " + mode + " baseline=" + beforeHold + " stack=" + held.stack);
@@ -167,9 +172,11 @@ class LifecycleObservationIsolationIT {
                     var recovered = awaitFresh(read, beforeHold, beforeHold.amount + 1, "after release");
                     System.out.println("RELEASE " + mode + " recovered=" + recovered);
                 }
-            } finally { vm.dispose(); }
+                if (!failures.isEmpty()) {
+                    throw new AssertionError("B's real target advanced but its observation did not follow during: " + failures);
+                }
+            }
         }
-        if (!failures.isEmpty()) throw new AssertionError("B's real target advanced but its observation did not follow during: " + failures);
     }
 
     private static Reading awaitFresh(Supplier<Reading> read, Reading prior, long expect, String phase) {
@@ -252,12 +259,30 @@ class LifecycleObservationIsolationIT {
         } finally { manager.deleteEventRequest(request); }
     }
 
-    private static void invalidatePriorPeriodicRequests(VirtualMachine vm, Held held) {
+    private record PinnedString(StringReference reference) implements AutoCloseable {
+        @Override public void close() {
+            reference.enableCollection();
+        }
+    }
+
+    private static PinnedString pinPipelineId(VirtualMachine vm) {
+        // Suspend only during debugger setup so the new mirror survives until it is pinned.
+        vm.suspend();
+        try {
+            var pipelineId = vm.mirrorOf(B);
+            pipelineId.disableCollection();
+            return new PinnedString(pipelineId);
+        } finally {
+            vm.resume();
+        }
+    }
+
+    private static void invalidatePriorPeriodicRequests(Held held, StringReference pipelineId) {
         // The legacy inline publisher has no queued work. Invalidation does not change B's intent or data.
         if (held.observations() == null) return;
         try {
             var discard = held.observations().referenceType().methodsByName("discard").getFirst();
-            held.observations().invokeMethod(held.thread(), discard, List.of(vm.mirrorOf(B)),
+            held.observations().invokeMethod(held.thread(), discard, List.of(pipelineId),
                     ObjectReference.INVOKE_SINGLE_THREADED);
         } catch (InvalidTypeException | ClassNotLoadedException | IncompatibleThreadStateException | InvocationException failure) {
             throw new AssertionError("Could not invalidate requests preceding the held stop", failure);

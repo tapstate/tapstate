@@ -1,9 +1,12 @@
 package io.tapstate.app;
 
 import io.tapstate.adapters.mongostore.MongoCacheDomain;
+import io.tapstate.core.logging.PipelineAttribution;
 import io.tapstate.core.lifecycle.Observation;
 import io.tapstate.core.lifecycle.RateSample;
 import io.tapstate.spi.store.ObservationStore;
+import io.tapstate.spi.store.ResumeMetrics;
+import io.tapstate.spi.store.PipelineIntentScope;
 import io.tapstate.spi.store.WorkloadClaimFence;
 import java.time.Duration;
 import java.time.Instant;
@@ -45,9 +48,12 @@ final class ProcessObservationWriter implements AutoCloseable {
     private final Map<String, Long> historyAttempts = new LinkedHashMap<>();
     private final Set<String> activePipelines = new HashSet<>();
     private final Map<String, Integer> waitingBarriers = new HashMap<>();
+    private final Map<String, Integer> activeHistory = new HashMap<>();
+    private final Map<String, TerminalHistory> terminals = new HashMap<>();
     private final java.util.function.LongSupplier nanoTime;
     private long historySequence;
     private final AtomicBoolean drainingHistory = new AtomicBoolean();
+    private final AtomicBoolean historyWakeQueued = new AtomicBoolean();
     private final ScheduledThreadPoolExecutor observationTimer;
     private final ExecutorService observationWorkers;
     private final ScheduledThreadPoolExecutor historyTimer;
@@ -87,6 +93,9 @@ final class ProcessObservationWriter implements AutoCloseable {
 
     interface ActiveStore extends ObservationStore { Runnable writeGuard(); }
 
+    // Two bounded window documents, their in-memory slots and a second encoding for the active batch.
+    private static final long RESUME_PUBLICATION_BYTES = 2048;
+
     Stage stage(PipelineConvergencePass pass) { return new Stage(pass); }
 
     record Usage(int pending, int inFlight, long retainedBytes) {}
@@ -94,15 +103,82 @@ final class ProcessObservationWriter implements AutoCloseable {
         synchronized (pending) { return new Usage(pending.size() + pendingHistory.size(), inFlight, retainedBytes); }
     }
 
-    record History(String pipeline, Instant observedAt, long bytes, Runnable requireActive, Consumer<Duration> append) {
+    record History(String pipeline, Instant observedAt, long bytes, Runnable requireActive, Consumer<Duration> append,
+            boolean optional) {
+        History(String pipeline, Instant observedAt, long bytes, Runnable requireActive, Consumer<Duration> append) {
+            this(pipeline, observedAt, bytes, requireActive, append, false);
+        }
+
         History(RateSample sample, Consumer<Duration> append) {
             this(sample.pipelineId(), sample.observedAt(), historyBytes(sample), () -> {}, append);
         }
 
         History guardedBy(Runnable guard) {
             Runnable prior = requireActive;
-            return new History(pipeline, observedAt, bytes, () -> { guard.run(); prior.run(); }, append);
+            return new History(pipeline, observedAt, bytes, () -> { guard.run(); prior.run(); }, append, optional);
         }
+    }
+
+    private final class TerminalHistory implements TerminalPublication.Receipt {
+        final TerminalPublication publication;
+        boolean appended, failed, sealed;
+        TerminalHistory(TerminalPublication publication) { this.publication = publication; }
+        public void reopen() {
+            synchronized (pending) { if (terminals.get(publication.scope().pipelineId()) == this) sealed = false; }
+        }
+        public boolean seal() {
+            synchronized (pending) {
+                if (status() != TerminalPublication.Status.COMPLETE) return false;
+                sealed = true;return true;
+            }
+        }
+        public TerminalPublication.Status status() {
+            synchronized (pending) {
+                String id = publication.scope().pipelineId();
+                if (closed || failed || terminals.get(id) != this) return TerminalPublication.Status.FAILED;
+                if (!appended || activePipelines.contains(id) || pending.containsKey(id)
+                        || activeHistory.containsKey(id) || pendingHistory.stream().anyMatch(sample -> sample.pipeline().equals(id)))
+                    return TerminalPublication.Status.PENDING;
+                return TerminalPublication.Status.COMPLETE;
+            }
+        }
+    }
+
+    void expecting(PipelineConvergencePass pass) {
+        synchronized (pending) { terminals.remove(pass.scope().pipelineId()); }
+    }
+
+    /** The terminal append returns only after storage acknowledges it; ordinary sampler enqueueing is not a receipt. */
+    TerminalPublication.Receipt terminalHistory(TerminalPublication publication, History sample) {
+        String id = publication.scope().pipelineId();
+        synchronized (pending) {
+            if (closed || sample != null && (!id.equals(sample.pipeline()) || !publication.observedAt().equals(sample.observedAt())))
+                return TerminalPublication.failed();
+            var previous = terminals.get(id);
+            if (previous != null && previous.publication.equals(publication)
+                    && previous.status() != TerminalPublication.Status.FAILED) return previous;
+            if (previous == null && terminals.size() >= MAX_ENTRIES) return TerminalPublication.failed();
+            var receipt = new TerminalHistory(publication);
+            terminals.put(id, receipt);
+            if (sample == null) receipt.appended = true;
+            else {
+                var tracked = new History(sample.pipeline(), sample.observedAt(), sample.bytes(), sample.requireActive(), remaining -> {
+                    sample.append().accept(remaining);
+                    synchronized (pending) { receipt.appended = true; }
+                });
+                if (pending.size() + pendingHistory.size() + inFlight >= MAX_ENTRIES
+                        || retainedBytes + tracked.bytes() > MAX_BYTES || !enqueueHistory(tracked)) receipt.failed = true;
+            }
+            return receipt;
+        }
+    }
+
+    private void failTerminal(String pipeline) {
+        synchronized (pending) { var terminal = terminals.get(pipeline); if (terminal != null && !terminal.sealed) terminal.failed = true; }
+    }
+
+    private void failTerminal(History sample) {
+        if (!sample.optional()) failTerminal(sample.pipeline());
     }
 
     boolean submit(Stage stage, Runnable committed, Runnable failed) {
@@ -111,15 +187,21 @@ final class ProcessObservationWriter implements AutoCloseable {
 
     boolean submit(Stage stage, Runnable committed, History sampled, Runnable failed) {
         if (stage.observation == null) return true;
+        boolean sealed;
+        synchronized (pending) { var terminal = terminals.get(stage.pipeline());sealed = terminal != null && terminal.sealed; }
+        if (sealed) { failed.run();return false; }
+        failTerminal(stage.pipeline());
         stage.committed.add(committed);
         stage.sampled = sampled == null ? null : sampled.guardedBy(stage.original);
         stage.failed = failed;
-        stage.bytes = estimatedBytes(stage.observation) + (sampled == null ? 0 : sampled.bytes());
+        stage.bytes = estimatedBytes(stage.observation) + (sampled == null ? 0 : sampled.bytes())
+                + (stage.publication == null ? 0 : RESUME_PUBLICATION_BYTES);
         boolean accepted;
         synchronized (pending) {
             Stage previous = pending.get(stage.pipeline());
             long nextBytes = retainedBytes - (previous == null ? 0 : previous.bytes) + stage.bytes;
-            accepted = !closed && nextBytes <= MAX_BYTES
+            var terminal = terminals.get(stage.pipeline());
+            accepted = !closed && (terminal == null || !terminal.sealed) && nextBytes <= MAX_BYTES
                     && (previous != null || pending.size() + pendingHistory.size() + inFlight < MAX_ENTRIES);
             if (accepted) {
                 pending.put(stage.pipeline(), stage);
@@ -135,11 +217,31 @@ final class ProcessObservationWriter implements AutoCloseable {
 
     /** Already committed synchronous publications hand off only their compact sample. */
     void offerHistory(History sample) {
+        offerHistory(sample, false);
+    }
+
+    void offerInitialLoadHistory(PipelineIntentScope scope, WorkloadClaimFence original, Runnable guard, RateSample sample) {
+        // Initial-load history can drain during Stop without becoming part of its completion evidence.
+        var history = new History(sample.pipelineId(), sample.observedAt(), historyBytes(sample), guard,
+                remaining -> cache.pipelineRateHistory(scope, original, guard).appendWithin(sample, remaining), true);
+        offerHistory(history, true);
+    }
+
+    private void offerHistory(History sample, boolean wake) {
         if (sample == null) return;
         synchronized (pending) {
+            var terminal = terminals.get(sample.pipeline());
+            if (terminal != null && terminal.sealed) return;
+            failTerminal(sample);
             if (closed) return;
             if (pending.size() + pendingHistory.size() + inFlight < MAX_ENTRIES
                     && retainedBytes + sample.bytes() <= MAX_BYTES && enqueueHistory(sample)) {
+                if (wake && historyWakeQueued.compareAndSet(false, true)) {
+                    historyTimer.execute(() -> {
+                        historyWakeQueued.set(false);
+                        drainHistory();
+                    });
+                }
                 return;
             }
         }
@@ -172,7 +274,7 @@ final class ProcessObservationWriter implements AutoCloseable {
                 if (closed || nanoTime.getAsLong() - deadline >= 0) throw StorageRuntime.unavailable();
                 activePipelines.add(pipeline);
                 Stage removed = pending.remove(pipeline);
-                if (removed != null) retainedBytes -= removed.bytes;
+                if (removed != null) { retainedBytes -= removed.bytes; failTerminal(pipeline); }
             } catch (InterruptedException interrupted) {
                 Thread.currentThread().interrupt();
                 throw StorageRuntime.unavailable();
@@ -189,6 +291,7 @@ final class ProcessObservationWriter implements AutoCloseable {
                 Stage stage = iterator.next().getValue();
                 if (!pipelines.contains(stage.pipeline())) {
                     retainedBytes -= stage.bytes;
+                    failTerminal(stage.pipeline());
                     iterator.remove();
                 }
             }
@@ -196,10 +299,12 @@ final class ProcessObservationWriter implements AutoCloseable {
             while (history.hasNext()) {
                 History sample = history.next();
                 if (!pipelines.contains(sample.pipeline())) {
+                    failTerminal(sample);
                     releaseHistory(sample);
                     history.remove();
                 }
             }
+            terminals.keySet().retainAll(pipelines);
             var attempts = historyAttempts.keySet().iterator();
             while (attempts.hasNext()) {
                 String pipeline = attempts.next();
@@ -253,6 +358,8 @@ final class ProcessObservationWriter implements AutoCloseable {
         List<History> history = new ArrayList<>();
         try {
             writeObservations(batch, history);
+        } catch (Error fatal) {
+            batch.forEach(stage -> failTerminal(stage.pipeline()));throw fatal;
         } finally {
             handoffHistory(batch, history);
         }
@@ -270,7 +377,7 @@ final class ProcessObservationWriter implements AutoCloseable {
             if (closed) return;
             // Each completed Stage already reserved one entry and the bytes of its compact sample.
             for (History sample : history) {
-                if (!enqueueHistory(sample)) dropped++;
+                if (!enqueueHistory(sample)) { failTerminal(sample); dropped++; }
             }
         }
         if (dropped > 0) LOG.warn("History write capacity is exhausted; dropped {} committed observation samples", dropped);
@@ -298,7 +405,11 @@ final class ProcessObservationWriter implements AutoCloseable {
     private void writeObservations(List<Stage> batch, List<History> history) {
         List<RuntimeException> results;
         try {
-            results = cache.writeObservations(batch.stream().map(Stage::write).toList());
+            var writes = batch.stream().map(Stage::write).toList();
+            // A shared batch has one Mongo cost and cannot be attributed to one sample.
+            var single = batch.size() == 1 ? batch.getFirst() : null;
+            results = single == null ? cache.writeObservations(writes) : PipelineDiagnostics.observationWrite(
+                    single.pipeline(), single.diagnosticSampleId, () -> cache.writeObservations(writes));
         } catch (RuntimeException failure) {
             results = java.util.Collections.nCopies(batch.size(), failure);
         }
@@ -306,11 +417,12 @@ final class ProcessObservationWriter implements AutoCloseable {
             Stage stage = batch.get(index);
             try {
                 RuntimeException failure = results.get(index);
-                inPipeline(stage.pipeline(), () -> {
+                inPipeline(stage.pass.scope(), () -> {
                     if (failure == null) {
                         try {
                             stage.active.run();
                         } catch (RuntimeException guardFailure) {
+                            failTerminal(stage.pipeline());
                             stage.failed.run();
                             throw guardFailure;
                         }
@@ -318,10 +430,12 @@ final class ProcessObservationWriter implements AutoCloseable {
                         if (stage.sampled != null) history.add(stage.sampled);
                     } else {
                         LOG.warn("Could not publish the observation of pipeline {}", stage.pipeline(), failure);
+                        failTerminal(stage.pipeline());
                         stage.failed.run();
                     }
                 });
             } catch (RuntimeException failure) {
+                failTerminal(stage.pipeline());
                 LOG.warn("Observation follow-up failed for pipeline {}", stage.pipeline(), failure);
             }
         }
@@ -342,18 +456,21 @@ final class ProcessObservationWriter implements AutoCloseable {
     }
 
     private void appendHistory(History sample, long deadline) {
+        var appended = new AtomicBoolean();
         try {
             if (rememberHistoryAttempt(sample.pipeline())) inPipeline(sample.pipeline(), () -> {
                 sample.requireActive().run();
                 long remaining = deadline - nanoTime.getAsLong();
-                if (remaining > 0) sample.append().accept(Duration.ofNanos(remaining));
+                if (remaining > 0) { sample.append().accept(Duration.ofNanos(remaining)); appended.set(true); }
             });
         } catch (RuntimeException failure) {
             LOG.warn("Could not sample the history of pipeline {}", sample.pipeline(), failure);
         } finally {
             synchronized (pending) {
+                if (!appended.get()) failTerminal(sample);
                 releaseHistory(sample);
                 inFlight--;
+                activeHistory.computeIfPresent(sample.pipeline(), (id, count) -> count == 1 ? null : count - 1);
             }
         }
     }
@@ -367,6 +484,7 @@ final class ProcessObservationWriter implements AutoCloseable {
             }
             if (first != null) {
                 pendingHistory.remove(first);
+                activeHistory.merge(first.pipeline(), 1, Integer::sum);
                 inFlight++;
             }
             return first;
@@ -377,6 +495,18 @@ final class ProcessObservationWriter implements AutoCloseable {
         int attempt = Long.compare(historyAttempts.getOrDefault(left.pipeline(), Long.MIN_VALUE),
                 historyAttempts.getOrDefault(right.pipeline(), Long.MIN_VALUE));
         return attempt != 0 ? attempt : left.observedAt().compareTo(right.observedAt());
+    }
+
+    private static void inPipeline(PipelineIntentScope scope, Runnable action) {
+        String generationKey = PipelineAttribution.STATE_GENERATION_MDC_KEY;
+        String previous = MDC.get(generationKey);
+        MDC.put(generationKey, Long.toString(scope.stateGeneration()));
+        try {
+            inPipeline(scope.pipelineId(), action);
+        } finally {
+            if (previous == null) MDC.remove(generationKey);
+            else MDC.put(generationKey, previous);
+        }
     }
 
     private static void inPipeline(String pipeline, Runnable action) {
@@ -439,11 +569,13 @@ final class ProcessObservationWriter implements AutoCloseable {
     }
 
     final class Stage {
+        String diagnosticSampleId;
         private final PipelineConvergencePass pass;
         private final WorkloadClaimFence claim;
         private final Runnable original;
         private final List<Runnable> committed = new ArrayList<>();
         private Observation observation;
+        private ResumeMetrics.Publication publication;
         private long epoch;
         private long bytes;
         private Runnable failed = () -> {};
@@ -460,7 +592,7 @@ final class ProcessObservationWriter implements AutoCloseable {
         String pipeline() { return pass.scope().pipelineId(); }
 
         MongoCacheDomain.ObservationWrite write() {
-            return new MongoCacheDomain.ObservationWrite(pass.scope(), claim, active, observation, epoch);
+            return new MongoCacheDomain.ObservationWrite(pass.scope(), claim, active, observation, epoch, publication);
         }
 
         ObservationStore wrap(ObservationStore destination) {
@@ -470,8 +602,14 @@ final class ProcessObservationWriter implements AutoCloseable {
                 @Override public void save(Observation value) { throw new IllegalArgumentException("an observation requires its measured checkpoint epoch"); }
                 @Override public void save(Observation value, long checkpointEpoch) {
                     observation = value;
+                    publication = null;
                     epoch = checkpointEpoch;
                     active = () -> { originalGuard.run(); measured.run(); };
+                }
+                @Override public boolean saveResumed(Observation value, long checkpointEpoch, ResumeMetrics.Publication resume) {
+                    save(value, checkpointEpoch);
+                    publication = resume;
+                    return true;
                 }
                 @Override public void afterSave(Runnable action) { committed.add(action); }
                 @Override public Optional<Observation> read(String pipeline) { return destination.read(pipeline); }

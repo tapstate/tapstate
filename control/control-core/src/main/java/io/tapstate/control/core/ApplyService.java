@@ -1,33 +1,48 @@
 package io.tapstate.control.core;
 
+import io.tapstate.core.catalog.ConnectorForm;
 import io.tapstate.core.catalog.TapstateCatalog;
+import io.tapstate.core.common.JsonReader;
+import io.tapstate.core.common.StoreErrorDefinitions;
+import io.tapstate.core.common.TapstateErrorCode;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.common.TapstateType;
 import io.tapstate.core.dsl.CapabilityRules;
+import io.tapstate.core.dsl.DiscoveredTable;
 import io.tapstate.core.dsl.DslException;
 import io.tapstate.core.dsl.DslParser;
-import io.tapstate.core.dsl.DiscoveredTable;
+import io.tapstate.core.dsl.ReferenceGraph;
 import io.tapstate.core.dsl.RowExpressionTypeRules;
 import io.tapstate.core.dsl.TargetConnectorRules;
-import io.tapstate.core.dsl.ReferenceGraph;
 import io.tapstate.core.dsl.Workspace;
 import io.tapstate.core.dsl.WriteKeyRules;
 import io.tapstate.core.model.PipelineResource;
 import io.tapstate.core.model.Resource;
+import io.tapstate.core.model.ServeBlock;
+import io.tapstate.core.model.ServeResource;
+import io.tapstate.core.model.SourceMode;
 import io.tapstate.core.model.SourceRef;
 import io.tapstate.core.model.SourceResource;
+import io.tapstate.core.model.Step;
+import io.tapstate.core.model.SyncElement;
+import io.tapstate.core.model.TransformResource;
+import io.tapstate.core.model.ViewBlock;
+import io.tapstate.core.model.ViewResource;
 import io.tapstate.core.model.canonical.CanonicalHash;
 import io.tapstate.core.model.canonical.CanonicalWriter;
-import io.tapstate.spi.store.ArtifactStore;
+import io.tapstate.runtime.probe.ConnectionProbe;
 import io.tapstate.spi.store.ArtifactBatchWrite;
+import io.tapstate.spi.store.ArtifactStore;
 import io.tapstate.spi.store.ArtifactWrite;
+import io.tapstate.spi.store.ConnectionConfig;
 import io.tapstate.spi.store.DiscoveredSourceModel;
+import io.tapstate.spi.store.IoError;
 import io.tapstate.spi.store.SchemaStore;
 import io.tapstate.spi.store.SourceField;
 import io.tapstate.spi.store.SourceTable;
 
-import java.util.ArrayList;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -35,6 +50,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 
 /**
@@ -48,7 +64,8 @@ import java.util.function.Supplier;
  * include only the relevant dependency/referrer closure; offline {@link #plan} keeps the historical
  * contract that the submitted batch itself is the closure. A partial Source draft also reads the
  * stored Source and retains omitted top-level fields, including its connector config; an explicitly
- * supplied config replaces the whole config map. A draft carrying a precondition reads its stored
+ * supplied config replaces the config map and keeps a saved CDC preImage value when omitted.
+ * New Sources may get that default at write time from the connection probe. A draft carrying a precondition reads its stored
  * version to report a stale edit before the atomic write check; a pipeline reads back the srs
  * switches it has already recorded so that an unedited file re-applies as a no-op.
  * {@link #apply} runs a plan and then upserts each artifact into the store by its id, skipping the
@@ -90,6 +107,7 @@ public final class ApplyService {
 
     private final Supplier<TapstateCatalog> catalog;
     private final java.util.function.Function<String, ConnectorDetail> connectorDetail;
+    private final ConnectionProbe connectionProbe;
     private final ArtifactStore store;
     private final AuditGate auditGate;
     private final SchemaStore schemas;
@@ -107,9 +125,20 @@ public final class ApplyService {
     private final DeploymentProfile deploymentProfile;
     private final DslParser parser = new DslParser();
     private final CanonicalWriter writer = new CanonicalWriter();
+    private Consumer<PipelineResource> pipelineCreated = ignored -> {};
+    private java.util.function.BiFunction<AnalyticsRetry, PipelineResource, PipelineDraftService.FirstPublicationAttempt>
+            pipelineCreation = (retry, pipeline) -> null;
+    // These pre-commit domain refusals prove that the whole artifact write was rejected.
+    private static final Set<String> CONFIRMED_WRITE_REFUSALS = Set.of(
+            ControlError.AUDIT_BLOCKED.code(), ArtifactError.VERSION_CONFLICT.code(),
+            StoreErrorDefinitions.PIPELINE_RETIREMENT_REQUIRED.code(), StoreErrorDefinitions.SOURCE_CONFIG_KEYRING_INVALID.code(),
+            IoError.PIPELINE_INTENT_FENCED.code(), IoError.CLEARING_PIPELINE_INPUT_CONFLICT.code(),
+            IoError.PIPELINE_CLEAR_UNPROVEN.code(), IoError.NOTE_SCOPE_UNAVAILABLE.code(),
+            IoError.DOCUMENT_UNREADABLE.code(), IoError.DOCUMENT_TOO_LARGE.code());
     private static final String REASON = "reason";
     private static final Set<String> SOURCE_PATCH_FIELDS = Set.of(
             "metadata", "config", "mode", "tables", "srs", "execution", "experimental");
+    private static final String PRE_IMAGE = "preImage";
 
     public ApplyService(
             Supplier<TapstateCatalog> catalog, ArtifactStore store, AuditGate auditGate, SchemaStore schemas,
@@ -164,8 +193,19 @@ public final class ApplyService {
             PlanAdvisories advisories, SchemaDerivation derivation, LivePipelines live,
             ResourceAttributionPolicy attribution, StateDatabasePolicy stateDatabasePolicy,
             DeploymentProfile deploymentProfile, java.util.function.Function<String, ConnectorDetail> connectorDetail) {
+        this(catalog, store, auditGate, schemas, advisories, derivation, live, attribution,
+                stateDatabasePolicy, deploymentProfile, connectorDetail, null);
+    }
+
+    public ApplyService(
+            Supplier<TapstateCatalog> catalog, ArtifactStore store, AuditGate auditGate, SchemaStore schemas,
+            PlanAdvisories advisories, SchemaDerivation derivation, LivePipelines live,
+            ResourceAttributionPolicy attribution, StateDatabasePolicy stateDatabasePolicy,
+            DeploymentProfile deploymentProfile, java.util.function.Function<String, ConnectorDetail> connectorDetail,
+            ConnectionProbe connectionProbe) {
         this.live = live;
         this.connectorDetail = Objects.requireNonNull(connectorDetail, "connectorDetail");
+        this.connectionProbe = connectionProbe;
         this.deploymentProfile = Objects.requireNonNull(deploymentProfile, "deploymentProfile");
         this.catalog = Objects.requireNonNull(catalog, "catalog");
         this.store = Objects.requireNonNull(store, "store");
@@ -202,7 +242,7 @@ public final class ApplyService {
      * also retains the stored resources that completed their reference closure.
      */
     public CandidateWorkspacePlan planCandidateWorkspace(List<ArtifactDraft> drafts) {
-        return planCandidateWorkspace(drafts, ValidationScope.OFFLINE);
+        return planCandidateWorkspace(drafts, ValidationScope.OFFLINE, true);
     }
 
     /**
@@ -212,10 +252,19 @@ public final class ApplyService {
      * unsaved Pipeline candidate.
      */
     public CandidateWorkspacePlan planPreviewWorkspace(List<ArtifactDraft> drafts) {
-        return planCandidateWorkspace(drafts, ValidationScope.ONLINE_SOURCE);
+        return planCandidateWorkspace(drafts, ValidationScope.ONLINE_SOURCE, false);
     }
 
-    private CandidateWorkspacePlan planCandidateWorkspace(List<ArtifactDraft> drafts, ValidationScope scope) {
+    /**
+     * Validates a configuration import batch under the online source capability gate while also
+     * enforcing explicit target match-field proofs before admission.
+     */
+    CandidateWorkspacePlan planImportWorkspace(List<ArtifactDraft> drafts) {
+        return planCandidateWorkspace(drafts, ValidationScope.ONLINE_SOURCE, true);
+    }
+
+    private CandidateWorkspacePlan planCandidateWorkspace(
+            List<ArtifactDraft> drafts, ValidationScope scope, boolean verifyMatchFields) {
         Objects.requireNonNull(drafts, "drafts");
         List<Resource> resources = new ArrayList<>();
         List<Set<String>> declaredFields = new ArrayList<>();
@@ -253,19 +302,24 @@ public final class ApplyService {
             var inventory = store.draftPublicationInventory(pipeline);
             if (inventory.isPresent()) {
                 return planResourcesAndWorkspace(resources, preconditions, scope,
-                        publicationReads(pipeline, inventory.orElseThrow(), true));
+                        publicationReads(pipeline, inventory.orElseThrow(), true), verifyMatchFields);
             }
         }
-        return planResourcesAndWorkspace(resources, preconditions, scope);
+        return planResourcesAndWorkspace(resources, preconditions, scope, null, verifyMatchFields);
     }
 
     private MergedSource mergeSource(SourceResource submitted, Set<String> fields) {
-        if (fields.containsAll(SOURCE_PATCH_FIELDS)) {
+        boolean complete = fields.containsAll(SOURCE_PATCH_FIELDS);
+        if (complete && !omitsCdcPreImage(submitted)) {
             return new MergedSource(submitted, null);
         }
         Resource found = store.get(submitted.id()).orElse(null);
         if (!(found instanceof SourceResource existing)) {
             return new MergedSource(submitted, null);
+        }
+        if (complete) {
+            SourceResource merged = inheritSourcePreImage(submitted, existing);
+            return new MergedSource(merged, merged == submitted ? null : storedHash(existing));
         }
         if (!existing.connector().equals(submitted.connector()) && !fields.contains("config")) {
             throw new TapstateException(ControlError.MALFORMED_REQUEST,
@@ -281,7 +335,7 @@ public final class ApplyService {
                 fields.contains("srs") ? submitted.srs() : existing.srs(),
                 fields.contains("execution") ? submitted.execution() : existing.execution(),
                 fields.contains("experimental") ? submitted.experimental() : existing.experimental());
-        return new MergedSource(merged, storedHash(existing));
+        return new MergedSource(inheritSourcePreImage(merged, existing), storedHash(existing));
     }
 
     private record MergedSource(SourceResource resource, String storedHash) {
@@ -308,9 +362,16 @@ public final class ApplyService {
     private CandidateWorkspacePlan planResourcesAndWorkspace( // NOSONAR java:S3776 — method predates this PR; one-line connector-condition edit did not change its structure.
             List<Resource> submitted, Map<String, String> preconditions, ValidationScope validationScope,
             PublicationReads publication) {
-        Objects.requireNonNull(submitted, "submitted");
+        return planResourcesAndWorkspace(submitted, preconditions, validationScope, publication, true);
+    }
+
+    private CandidateWorkspacePlan planResourcesAndWorkspace(
+            List<Resource> requested, Map<String, String> preconditions, ValidationScope validationScope,
+            PublicationReads publication, boolean verifyMatchFields) {
+        Objects.requireNonNull(requested, "submitted");
         Objects.requireNonNull(preconditions, "preconditions");
         Objects.requireNonNull(validationScope, "validationScope");
+        List<Resource> submitted = requested.stream().map(NestTrackingDefaults::apply).toList();
         for (Resource resource : submitted) {
             if (resource instanceof SourceResource source
                     && SourceReadProjection.containsDisplayMarker(source)) {
@@ -319,7 +380,8 @@ public final class ApplyService {
                         null);
             }
         }
-        (publication == null ? store.managedDefaultSourceId() : publication.managedSource()).ifPresent(managed -> {
+        var managedSource = publication == null ? store.managedDefaultSourceId() : publication.managedSource();
+        managedSource.ifPresent(managed -> {
             for (Resource resource : submitted) {
                 if (resource instanceof PipelineResource pipeline && pipeline.sourceIds().contains(managed)
                         || resource instanceof SourceResource source && storeMarked(source))
@@ -328,7 +390,7 @@ public final class ApplyService {
             }
         });
         Set<String> submittedIds = submitted.stream().map(Resource::id).collect(java.util.stream.Collectors.toSet());
-        List<Resource> storedResources = publication == null ? ReadableArtifactInventory.list(store)
+        List<Resource> storedResources = publication == null ? store.listReadable()
                 : publication.inventory().resources();
         List<Resource> candidate = new ArrayList<>();
         for (Resource stored : storedResources) {
@@ -363,7 +425,8 @@ public final class ApplyService {
         }
         // Read once and handed to both: the gate judges the batch against it, then the advisory pass
         // advises on the same reading rather than paying a second round trip for a possibly different one.
-        Map<String, List<DiscoveredTable>> discovered = discoveredTables(validationResources, publication);
+        var observedModels = publication == null ? new LinkedHashMap<String, Optional<DiscoveredSourceModel>>() : publication.models();
+        Map<String, List<DiscoveredTable>> discovered = discoveredTables(validationResources, observedModels);
         RowExpressionTypeRules.validate(validationResources, discovered);
         WriteKeyRules.validate(validationResources, discovered);
         // Judged over the submitted resources and resolved against the whole candidate workspace.
@@ -388,6 +451,37 @@ public final class ApplyService {
             validatedById.put(resource.id(), resource);
             if (resource instanceof SourceResource source) {
                 batchSources.put(source.id(), source);
+            }
+        }
+        Map<String, Resource> candidateById = new LinkedHashMap<>();
+        candidate.forEach(resource -> candidateById.put(resource.id(), resource));
+        if (verifyMatchFields) {
+            var consumers = changedMatchFieldConsumers(submitted, storedResources, submittedIds, candidateById);
+            var proofInputs = new ArrayList<PipelineResource>();
+            for (Resource value : validated) {
+                if (value instanceof PipelineResource pipeline && submittedIds.contains(pipeline.id())
+                        && SchemaDerivation.needsMatchFieldProof(pipeline, validatedById)) {
+                    proofInputs.add(pipeline);
+                }
+            }
+            if (!consumers.isEmpty()) {
+                // Resolve each changed shared definition in its consuming pipeline. Fence the
+                // consumer and its dependencies with the same write as the proposed change.
+                for (Resource dependency : validationResources(candidate, consumers, ValidationScope.ONLINE_SOURCE)) {
+                    validatedById.putIfAbsent(dependency.id(), dependency);
+                    if (!submittedIds.contains(dependency.id())) {
+                        workspacePreconditions.computeIfAbsent(dependency.id(), ignored -> storedHash(dependency));
+                    }
+                }
+                for (var pipeline : consumers) {
+                    pipeline.sourceIds().forEach(id -> observedModels.computeIfAbsent(id, schemas::get));
+                    proofInputs.add(pipeline);
+                }
+            }
+            if (!proofInputs.isEmpty()) {
+                includeViewStores(proofInputs, candidate, submittedIds, managedSource, validatedById, workspacePreconditions);
+                var captured = new SchemaDerivation.PublishedInputs(validatedById, observedModels, managedSource);
+                for (var pipeline : proofInputs) derivation.validateMatchFields(pipeline, captured);
             }
         }
         Set<String> replacedConnectors = submitted.stream()
@@ -417,12 +511,106 @@ public final class ApplyService {
             String canonicalForm = writer.write(recorded);
             prepared.add(new PreparedArtifact(recorded, canonicalForm, CanonicalHash.of(recorded)));
         }
-        Map<String, Resource> candidateById = new LinkedHashMap<>();
-        candidate.forEach(resource -> candidateById.put(resource.id(), resource));
         prepared.forEach(artifact -> candidateById.put(artifact.id(), artifact.resource()));
         ApplyPlan plan = new ApplyPlan(
                 prepared, advisories.review(validated, discovered), preconditions, workspacePreconditions);
         return new CandidateWorkspacePlan(plan, List.copyOf(candidateById.values()));
+    }
+
+    private void includeViewStores(List<PipelineResource> proofInputs, List<Resource> candidate,
+            Set<String> submittedIds, Optional<String> managedSource, Map<String, Resource> validatedById,
+            Map<String, String> workspacePreconditions) {
+        if (proofInputs.stream().noneMatch(pipeline -> pipeline.view() != null)) return;
+        for (Resource resource : candidate) {
+            if (resource instanceof SourceResource source
+                    && (managedSource.map(source.id()::equals).orElse(false) || storeMarked(source)
+                            || "atlas-store".equals(source.id()))) {
+                validatedById.putIfAbsent(source.id(), source);
+                if (!submittedIds.contains(source.id())) {
+                    workspacePreconditions.computeIfAbsent(source.id(), ignored -> storedHash(source));
+                }
+            }
+        }
+    }
+
+    private record ChangedDefinitions(Set<String> serves, Set<String> transforms, Set<String> views,
+            Map<String, SourceResource> connections) {
+        boolean isEmpty() {
+            return serves.isEmpty() && transforms.isEmpty() && views.isEmpty() && connections.isEmpty();
+        }
+    }
+
+    private static ChangedDefinitions changedDefinitions(List<Resource> submitted, List<Resource> stored,
+            Set<String> submittedIds, Map<String, Resource> candidate) {
+        var serves = new LinkedHashSet<String>();
+        var transforms = new LinkedHashSet<String>();
+        var views = new LinkedHashSet<String>();
+        for (var resource : submitted) {
+            switch (resource) {
+                case ServeResource serve -> {
+                    if (serve.sync() != null && serve.sync().stream().anyMatch(SyncElement::hasMatchFields)) {
+                        serves.add(serve.id());
+                    }
+                }
+                case TransformResource transform -> transforms.add(transform.id());
+                case ViewResource view -> views.add(view.id());
+                default -> { }
+            }
+        }
+        var editedConnections = new LinkedHashMap<String, SourceResource>();
+        for (var previous : stored) {
+            if (!submittedIds.contains(previous.id())) continue;
+            pruneUnchangedDefinition(previous, candidate.get(previous.id()), serves, transforms, views, editedConnections);
+        }
+        return new ChangedDefinitions(serves, transforms, views, editedConnections);
+    }
+
+    private static void pruneUnchangedDefinition(Resource previous, Resource next, Set<String> serves,
+            Set<String> transforms, Set<String> views, Map<String, SourceResource> editedConnections) {
+        if (previous instanceof SourceResource prior && next instanceof SourceResource replacement
+                && (!prior.connector().equals(replacement.connector()) || !prior.config().equals(replacement.config()))) {
+            editedConnections.put(prior.id(), prior);
+        } else if (previous instanceof ServeResource prior && next instanceof ServeResource serve
+                && Objects.equals(prior.sync(), serve.sync())) {
+            serves.remove(prior.id());
+        } else if (previous instanceof TransformResource prior && next instanceof TransformResource transform
+                && prior.body().equals(transform.body())) {
+            transforms.remove(prior.id());
+        } else if (previous instanceof ViewResource prior && next instanceof ViewResource view
+                && Objects.equals(prior.primaryKey(), view.primaryKey())
+                && Objects.equals(prior.storage(), view.storage())) {
+            views.remove(prior.id());
+        }
+    }
+
+    private List<PipelineResource> changedMatchFieldConsumers(List<Resource> submitted, List<Resource> stored,
+            Set<String> submittedIds, Map<String, Resource> candidate) {
+        var changed = changedDefinitions(submitted, stored, submittedIds, candidate);
+        if (changed.isEmpty()) return List.of();
+        // Resolve each edited destination at most once, and only for pipelines with competing writers.
+        var moved = new LinkedHashMap<String, Boolean>();
+        java.util.function.Predicate<String> movedTarget = id -> changed.connections().containsKey(id)
+                && moved.computeIfAbsent(id, key -> !derivation.sameTargetDatabase(
+                        changed.connections().get(key), (SourceResource) candidate.get(key)));
+        var consumers = new ArrayList<PipelineResource>();
+        for (var resource : stored) {
+            if (!(resource instanceof PipelineResource pipeline) || submittedIds.contains(pipeline.id())) continue;
+            var sync = SchemaDerivation.syncTargets(pipeline, candidate);
+            if (sync.stream().noneMatch(SyncElement::hasMatchFields)) continue;
+            boolean competingWriters = sync.size() > 1 || pipeline.view() != null;
+            if (usesChangedDefinition(pipeline, changed)
+                    || competingWriters && sync.stream().map(SyncElement::source).anyMatch(movedTarget)) {
+                consumers.add(pipeline);
+            }
+        }
+        return consumers;
+    }
+
+    private static boolean usesChangedDefinition(PipelineResource pipeline, ChangedDefinitions changed) {
+        if (pipeline.serve() instanceof ServeBlock.Use use && changed.serves().contains(use.use())) return true;
+        if (pipeline.view() instanceof ViewBlock.Use use && changed.views().contains(use.use())) return true;
+        return !changed.transforms().isEmpty() && pipeline.transforms() != null && pipeline.transforms().stream()
+                .anyMatch(step -> step instanceof Step.Use use && changed.transforms().contains(use.use()));
     }
 
     private static boolean connectorChanged(List<Resource> stored, SourceResource replacement) {
@@ -507,7 +695,7 @@ public final class ApplyService {
      * the rest of the store is neither revalidated nor used as a global optimistic lock.
      */
     private static List<Resource> validationResources(
-            List<Resource> candidate, List<Resource> submitted, ValidationScope scope) {
+            List<Resource> candidate, List<? extends Resource> submitted, ValidationScope scope) {
         if (scope == ValidationScope.OFFLINE) {
             return List.copyOf(submitted);
         }
@@ -549,7 +737,11 @@ public final class ApplyService {
     }
 
     ArtifactWriteResult create(String principal, Resource resource, Operation operation) {
-        return writeTyped(principal, resource, ArtifactWrite.Intent.CREATE_ONLY, null, operation);
+        return create(principal, resource, operation, null);
+    }
+
+    ArtifactWriteResult create(String principal, Resource resource, Operation operation, AnalyticsRetry retry) {
+        return writeTyped(principal, resource, ArtifactWrite.Intent.CREATE_ONLY, null, operation, retry);
     }
 
     /** Applies one typed resource only while its stored canonical hash equals {@code expectedContentHash}. */
@@ -561,7 +753,7 @@ public final class ApplyService {
     ArtifactWriteResult replace(
             String principal, Resource resource, String expectedContentHash, Operation operation) {
         Objects.requireNonNull(expectedContentHash, "expectedContentHash");
-        return writeTyped(principal, resource, ArtifactWrite.Intent.REPLACE_ONLY, expectedContentHash, operation);
+        return writeTyped(principal, resource, ArtifactWrite.Intent.REPLACE_ONLY, expectedContentHash, operation, null);
     }
 
     private ArtifactWriteResult writeTyped(
@@ -569,10 +761,62 @@ public final class ApplyService {
             Resource resource,
             ArtifactWrite.Intent intent,
             String expectedContentHash,
-            Operation operation) {
+            Operation operation,
+            AnalyticsRetry retry) {
         Objects.requireNonNull(principal, "principal");
         Objects.requireNonNull(resource, "resource");
         Objects.requireNonNull(operation, "operation");
+        var creating = intent == ArtifactWrite.Intent.CREATE_ONLY && resource instanceof PipelineResource pipeline
+                ? pipelineCreation.apply(retry, pipeline) : null;
+        ApplyPlan plan;
+        try {
+            plan = planTypedWrite(principal, resource, intent, operation);
+        } catch (TapstateException refusal) {
+            if (creating != null) creating.failed(refusal.code(),
+                    PipelineDraftService.FirstPublicationAttempt.Phase.REQUEST_VALIDATION, (PipelineResource) resource);
+            throw refusal;
+        }
+        PreparedArtifact prepared = plan.artifacts().getFirst();
+        ArtifactWrite write = (switch (intent) {
+            case CREATE_ONLY -> ArtifactWrite.createOnly(prepared.resource());
+            case REPLACE_ONLY -> ArtifactWrite.replaceOnly(prepared.resource(), expectedContentHash);
+            case UPSERT -> throw new IllegalArgumentException("typed writes must be conditional");
+        }).guardedBy(plan.workspacePreconditions());
+        ArtifactBatchWrite outcome;
+        try {
+            outcome = auditGate.dispatchAll(operation,
+                    List.of(new AuditContext(principal, prepared.id(), expectedContentHash)),
+                    () -> store.writeAll(List.of(write)));
+        } catch (TapstateException refusal) {
+            if (creating != null && confirmsArtifactWriteRefusal(refusal.code())) {
+                creating.failed(refusal.code(), PipelineDraftService.FirstPublicationAttempt.Phase.ARTIFACT_WRITE,
+                        (PipelineResource) prepared.resource());
+            }
+            throw refusal;
+        }
+        if (prepared.resource() instanceof PipelineResource pipeline && intent == ArtifactWrite.Intent.CREATE_ONLY) {
+            if (outcome.appliedSuccessfully()) {
+                if (creating == null) pipelineCreated.accept(pipeline);
+                else creating.created(pipeline);
+            } else if (creating != null) {
+                var code = switch (outcome.refusal()) {
+                    case ALREADY_EXISTS -> PipelineError.ALREADY_EXISTS;
+                    case NOT_FOUND -> PipelineError.NOT_FOUND;
+                    case VERSION_CONFLICT -> pipeline.id().equals(outcome.refusedId())
+                            ? PipelineError.VERSION_CONFLICT : ArtifactError.VERSION_CONFLICT;
+                    default -> null;
+                };
+                if (code != null) creating.failed(code, PipelineDraftService.FirstPublicationAttempt.Phase.ARTIFACT_WRITE, pipeline);
+            }
+        }
+        return new ArtifactWriteResult(prepared, outcome);
+    }
+
+    static boolean confirmsArtifactWriteRefusal(TapstateErrorCode code) {
+        return CONFIRMED_WRITE_REFUSALS.contains(code.code());
+    }
+
+    private ApplyPlan planTypedWrite(String principal, Resource resource, ArtifactWrite.Intent intent, Operation operation) {
         Resource existing = store.get(resource.id()).orElse(null);
         Resource attributed = attribution.attribute(principal, resource, existing);
         if (attributed instanceof SourceResource source
@@ -581,6 +825,10 @@ public final class ApplyService {
                 && operation != ControlOperations.STATE_STORE_CONNECT) {
             throw new TapstateException(ControlError.MALFORMED_REQUEST,
                     Map.of(REASON, "the state store must be configured through its dedicated setup API"), null);
+        }
+        if (attributed instanceof SourceResource source) {
+            attributed = intent == ArtifactWrite.Intent.CREATE_ONLY && existing == null
+                    ? defaultSourcePreImage(source) : inheritSourcePreImage(source, existing);
         }
         ApplyPlan plan = planResources(List.of(attributed), Map.of(), ValidationScope.ONLINE_SOURCE);
         PreparedArtifact prepared = plan.artifacts().getFirst();
@@ -597,16 +845,7 @@ public final class ApplyService {
                         storedPipeline(stored, replacement.id()), replacement);
             }
         }
-        ArtifactWrite write = (switch (intent) {
-            case CREATE_ONLY -> ArtifactWrite.createOnly(prepared.resource());
-            case REPLACE_ONLY -> ArtifactWrite.replaceOnly(prepared.resource(), expectedContentHash);
-            case UPSERT -> throw new IllegalArgumentException("typed writes must be conditional");
-        }).guardedBy(plan.workspacePreconditions());
-        ArtifactBatchWrite outcome = auditGate.dispatchAll(
-                operation,
-                List.of(new AuditContext(principal, prepared.id(), expectedContentHash)),
-                () -> store.writeAll(List.of(write)));
-        return new ArtifactWriteResult(prepared, outcome);
+        return plan;
     }
 
     /** Validates and plans a batch while performing no store or audit write. */
@@ -731,6 +970,26 @@ public final class ApplyService {
         }
     }
 
+    void publishedNewPipeline(PipelineResource pipeline) {
+        pipelineCreated.accept(pipeline);
+    }
+
+    public ApplyService onPipelineCreationAttempt(
+            java.util.function.BiFunction<AnalyticsRetry, PipelineResource, PipelineDraftService.FirstPublicationAttempt> observer) {
+        pipelineCreation = Objects.requireNonNull(observer);
+        return this;
+    }
+
+    public ApplyService onPipelineCreated(Runnable listener) {
+        Objects.requireNonNull(listener);
+        return onPipelineCreatedWithDefinition(ignored -> listener.run());
+    }
+
+    public ApplyService onPipelineCreatedWithDefinition(Consumer<PipelineResource> listener) {
+        pipelineCreated = Objects.requireNonNull(listener);
+        return this;
+    }
+
     /**
      * Validates the batch (via {@link #plan}), then writes the changed set — created and updated
      * artifacts — into the store as one atomic batch, returning one outcome per artifact in submission
@@ -752,6 +1011,7 @@ public final class ApplyService {
         List<ArtifactOutcome> outcomes = new ArrayList<>();
         List<Resource> toWrite = new ArrayList<>();
         List<AuditContext> audited = new ArrayList<>();
+        Map<PipelineResource, PipelineDraftService.FirstPublicationAttempt> creationAttempts = new LinkedHashMap<>();
         Map<String, String> enforced = new LinkedHashMap<>(plan.workspacePreconditions());
         // Read once for the refusal below, and only when there is a reading to judge against.
         ReadableArtifactInventory.Snapshot inventory = live == null
@@ -787,6 +1047,13 @@ public final class ApplyService {
             }
             outcomes.add(outcome);
         }
+        for (int index = 0; index < outcomes.size(); index++) {
+            if (outcomes.get(index).change() == ArtifactOutcome.Change.CREATED
+                    && plan.artifacts().get(index).resource() instanceof PipelineResource pipeline) {
+                var attempt = pipelineCreation.apply(null, pipeline);
+                if (attempt != null) creationAttempts.put(pipeline, attempt);
+            }
+        }
         // The changed set is audited per artifact, then written as one atomic batch: all of it lands or,
         // on a write failure, none does.
         //
@@ -796,23 +1063,40 @@ public final class ApplyService {
         // first author's edit is gone, and nothing anywhere reports it. Passing them here makes the
         // comparison and the write one store operation, which is the only form of the check that
         // survives a concurrent writer.
-        ApplyResult result = auditGate.dispatchAll(ControlOperations.ARTIFACT_APPLY, audited, () -> {
-            String conflicted;
-            if (toWrite.isEmpty()) {
+        ApplyResult result;
+        try {
+            result = auditGate.dispatchAll(ControlOperations.ARTIFACT_APPLY, audited, () -> {
+                String conflicted;
+                if (toWrite.isEmpty()) {
+                    return new ApplyResult(outcomes, plan.warnings());
+                }
+                if (attributed.hasWriteFences()) {
+                    List<ArtifactWrite> writes = new ArrayList<>(toWrite.stream().map(attributed::write).toList());
+                    writes.set(0, writes.getFirst().guardedBy(enforced));
+                    conflicted = store.writeAll(writes).refusedId();
+                } else {
+                    conflicted = store.saveAll(toWrite, enforced).orElse(null);
+                }
+                if (conflicted != null) {
+                    throw new TapstateException(ArtifactError.VERSION_CONFLICT, Map.of("id", conflicted), null);
+                }
                 return new ApplyResult(outcomes, plan.warnings());
+            });
+        } catch (TapstateException refusal) {
+            if (confirmsArtifactWriteRefusal(refusal.code())) {
+                creationAttempts.forEach((pipeline, attempt) -> attempt.failed(refusal.code(),
+                        PipelineDraftService.FirstPublicationAttempt.Phase.ARTIFACT_WRITE, pipeline));
             }
-            if (attribution.requiresSnapshotFence()) {
-                List<ArtifactWrite> writes = new ArrayList<>(toWrite.stream().map(attributed::write).toList());
-                writes.set(0, writes.getFirst().guardedBy(enforced));
-                conflicted = store.writeAll(writes).refusedId();
-            } else {
-                conflicted = store.saveAll(toWrite, enforced).orElse(null);
+            throw refusal;
+        }
+        for (int index = 0; index < result.outcomes().size(); index++) {
+            if (result.outcomes().get(index).change() == ArtifactOutcome.Change.CREATED
+                    && plan.artifacts().get(index).resource() instanceof PipelineResource pipeline) {
+                var attempt = creationAttempts.get(pipeline);
+                if (attempt == null) pipelineCreated.accept(pipeline);
+                else attempt.created(pipeline);
             }
-            if (conflicted != null) {
-                throw new TapstateException(ArtifactError.VERSION_CONFLICT, Map.of("id", conflicted), null);
-            }
-            return new ApplyResult(outcomes, plan.warnings());
-        });
+        }
         // Every pipeline in the batch, whether or not this apply wrote it. An unchanged pipeline is
         // precisely the case that needs re-deriving: its content hash covers the pipeline document and
         // nothing else, so a source that moved under it leaves the hash byte-identical and the write
@@ -841,11 +1125,15 @@ public final class ApplyService {
         for (PreparedArtifact prepared : planned.artifacts()) {
             Resource existing = store.get(prepared.id()).orElse(null);
             Resource resource = attribution.attribute(principal, prepared.resource(), existing);
-            if (attribution.requiresSnapshotFence()) {
+            Resource effective = resource;
+            if (resource instanceof SourceResource source) {
+                effective = existing == null ? defaultSourcePreImage(source) : inheritSourcePreImage(source, existing);
+            }
+            if (attribution.requiresSnapshotFence() || effective != resource) {
                 if (existing == null) absentIds.add(prepared.id());
                 else existingHashes.put(prepared.id(), storedHash(existing));
             }
-            attributed.add(new PreparedArtifact(resource, writer.write(resource), CanonicalHash.of(resource)));
+            attributed.add(new PreparedArtifact(effective, writer.write(effective), CanonicalHash.of(effective)));
         }
         return new AttributedPlan(new ApplyPlan(
                 attributed, planned.warnings(), planned.preconditions(), planned.workspacePreconditions()),
@@ -853,11 +1141,51 @@ public final class ApplyService {
     }
 
     private record AttributedPlan(ApplyPlan plan, Map<String, String> existingHashes, Set<String> absentIds) {
+        boolean hasWriteFences() {
+            return !existingHashes.isEmpty() || !absentIds.isEmpty();
+        }
+
         ArtifactWrite write(Resource resource) {
-            // The same read that supplied attribution chooses the atomic write intent. A concurrent
-            // create or delete/recreate must not let an unconditional upsert install stale provenance.
-            return absentIds.contains(resource.id()) ? ArtifactWrite.createOnly(resource)
-                    : ArtifactWrite.replaceOnly(resource, Objects.requireNonNull(existingHashes.get(resource.id())));
+            // A default chosen for an absent Source is valid only if it is still absent at commit.
+            if (absentIds.contains(resource.id())) return ArtifactWrite.createOnly(resource);
+            String existingHash = existingHashes.get(resource.id());
+            return existingHash == null ? ArtifactWrite.upsert(resource) : ArtifactWrite.replaceOnly(resource, existingHash);
+        }
+    }
+
+    private static boolean omitsCdcPreImage(SourceResource source) {
+        return source.mode() == SourceMode.CDC && !source.config().containsKey(PRE_IMAGE);
+    }
+
+    private static SourceResource inheritSourcePreImage(SourceResource source, Resource existing) {
+        return omitsCdcPreImage(source) && existing instanceof SourceResource saved
+                && saved.connector().equals(source.connector()) && saved.config().containsKey(PRE_IMAGE)
+                ? withPreImage(source, saved.config().get(PRE_IMAGE)) : source;
+    }
+
+    private SourceResource defaultSourcePreImage(SourceResource source) {
+        return connectionProbe != null && omitsCdcPreImage(source) && !storeMarked(source)
+                && connectionSupportsPreImage(source) ? withPreImage(source, true) : source;
+    }
+
+    private static SourceResource withPreImage(SourceResource source, Object preImage) {
+        var config = new LinkedHashMap<>(source.config());
+        config.put(PRE_IMAGE, preImage);
+        return new SourceResource(source.id(), source.metadata(), source.connector(), config, source.mode(),
+                source.tables(), source.srs(), source.execution(), source.experimental());
+    }
+
+    private boolean connectionSupportsPreImage(SourceResource source) {
+        try {
+            ConnectorDetail connector = connectorDetail.apply(source.connector());
+            String spec = connector == null || connector.spec() == null ? null : connector.spec().text();
+            if (spec == null || !(JsonReader.parse(spec) instanceof Map<?, ?> root)) return false;
+            Map<?, ?> field = ConnectorForm.NODE.itemsIn(root).get(PRE_IMAGE);
+            if (field == null || !"boolean".equals(field.get("type"))) return false;
+            return connectionProbe.probe(new ConnectionConfig(source.id(), source.connector(), source.config()))
+                    .supportsSourcePreImage();
+        } catch (TapstateException unavailable) {
+            return false;
         }
     }
 
@@ -884,7 +1212,8 @@ public final class ApplyService {
         ONLINE_SOURCE
     }
 
-    private Map<String, List<DiscoveredTable>> discoveredTables(List<Resource> resources, PublicationReads publication) {
+    private Map<String, List<DiscoveredTable>> discoveredTables(List<Resource> resources,
+            Map<String, Optional<DiscoveredSourceModel>> observedModels) {
         Map<String, List<DiscoveredTable>> bySource = new LinkedHashMap<>();
         if (resources.stream().noneMatch(PipelineResource.class::isInstance)) {
             return bySource;
@@ -893,8 +1222,7 @@ public final class ApplyService {
             if (!(resource instanceof SourceResource source)) {
                 continue;
             }
-            var observed = publication == null ? schemas.get(source.id())
-                    : publication.models().computeIfAbsent(source.id(), schemas::get);
+            var observed = observedModels.computeIfAbsent(source.id(), schemas::get);
             observed
                     .filter(discovered -> discovered.connectorId().equals(source.connector()))
                     .ifPresent(discovered -> {

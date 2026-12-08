@@ -1,12 +1,15 @@
 package io.tapstate.app;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoClients;
+import com.mongodb.client.MongoDatabase;
 import io.tapstate.adapters.mongostore.CloudLatencyCommandProbe;
+import io.tapstate.adapters.mongostore.SystemCollections;
 import io.tapstate.control.core.*;
 import io.tapstate.control.restapi.ControlHttpFace;
 import io.tapstate.control.restapi.RestApiConfiguration;
@@ -91,7 +94,11 @@ class CloudStatusConfigLatencyIT {
                     // Control lifecycle/member availability without starting Hazelcast or a connector.
                     var business = mock(NativeBusinessContext.class);
                     when(business.available()).thenReturn(true);
-                    when(business.applicationDataVerification()).thenAnswer(ignored -> verification.snapshot());
+                    when(business.applicationDataVerification(any())).thenAnswer(invocation -> {
+                        var storage = invocation.<io.tapstate.adapters.mongostore.MongoConfigurationDomain.StorageStatusRead>getArgument(0);
+                        return storage.setup().binding().filter(bound.binding()::equals).isPresent()
+                                ? verification.snapshot(storage.defaultSource()) : DefaultSourceVerification.Verification.unknown();
+                    });
                     return business;
                 });
                 assertThat(root.phase()).isEqualTo(StorageRoot.Phase.BUSINESS_READY);
@@ -103,25 +110,29 @@ class CloudStatusConfigLatencyIT {
                         .run("--server.address=127.0.0.1", "--server.port=0", "--spring.main.banner-mode=off")) {
                     String origin = "http://127.0.0.1:"
                             + ((WebServerApplicationContext) context).getWebServer().getPort();
-                    status(http, origin, cookie, true);
+                    var config = configRaw.getDatabase(stored.configurationDatabase());
+                    verifyBindingLookup(http, origin, cookie, config);
+                    String namespace = config.getName() + "." + SystemCollections.CONFIG_CLUSTER_IDENTITY.collectionName();
                     for (int repeat = 0; repeat < 3; repeat++) {
-                        var scenarios = new ArrayList<>(List.of("baseline", "config-find-40", "baseline-restored"));
+                        var scenarios = new ArrayList<>(List.of("baseline", "config-aggregate-40", "baseline-restored"));
                         Collections.shuffle(scenarios, new Random(7431L + repeat));
                         for (String scenario : scenarios) {
-                            int millis = scenario.equals("config-find-40") ? 40 : 0;
-                            long before = delay(configRaw, millis);
+                            int millis = scenario.equals("config-aggregate-40") ? 40 : 0;
+                            long before = delay(configRaw, namespace, millis);
                             Sample sample;
                             long after;
                             try {
                                 sample = status(http, origin, cookie, true);
                             } finally {
-                                after = delay(configRaw, 0);
+                                after = delay(configRaw, namespace, 0);
                             }
-                            if (millis > 0) assertThat(after - before).as("CONFIG find delay was exercised").isPositive();
+                            long expectedHits = millis > 0 ? sample.observation().identityAggregates() : 0;
+                            assertThat(after - before).as("CONFIG identity aggregates hit the failpoint for %s", scenario)
+                                    .isEqualTo(expectedHits);
                             samples.add(new Sample(scenario, sample.elapsedMs(), sample.observation()));
-                            System.out.printf("CONFIG_LATENCY scenario=%s repeat=%d elapsedMs=%d commands=%d bindingReads=%d delayHits=%d%n",
+                            System.out.printf("CONFIG_LATENCY scenario=%s repeat=%d elapsedMs=%d commands=%d identityAggregates=%d delayHits=%d%n",
                                     scenario, repeat, sample.elapsedMs(), sample.observation().started(),
-                                    sample.observation().bindingReads(), after - before);
+                                    sample.observation().identityAggregates(), after - before);
                         }
                     }
                     root.managedAuthentication().service().invalidateJwt("jti");
@@ -131,12 +142,12 @@ class CloudStatusConfigLatencyIT {
         }
         assertThat(samples).hasSize(9);
         long baseline = median(samples, "baseline");
-        long delayed = median(samples, "config-find-40");
+        long delayed = median(samples, "config-aggregate-40");
         long restored = median(samples, "baseline-restored");
         System.out.printf("CONFIG_LATENCY_MEDIANS baselineMs=%d delayedMs=%d restoredMs=%d increaseMs=%d%n",
                 baseline, delayed, restored, delayed - baseline);
         assertThat(delayed - baseline)
-                .as("CONFIG find +40 ms must not amplify repeated synchronous validation into more than 3 seconds; "
+                .as("CONFIG aggregate +40 ms must not amplify repeated synchronous validation into more than 3 seconds; "
                         + "baseline=%d ms, delayed=%d ms, restored=%d ms", baseline, delayed, restored)
                 .isLessThanOrEqualTo(3000);
     }
@@ -157,11 +168,29 @@ class CloudStatusConfigLatencyIT {
                         "--setParameter", "enableTestCommands=1");
     }
 
-    private static long delay(MongoClient raw, int millis) {
+    private static void verifyBindingLookup(HttpClient http, String origin, String cookie, MongoDatabase config)
+            throws Exception {
+        // Use the server's command shape for the warm-up only so profiling does not affect the samples.
+        config.runCommand(new Document("profile", 2));
+        try {
+            status(http, origin, cookie, true);
+        } finally {
+            config.runCommand(new Document("profile", 0));
+        }
+        var commands = config.getCollection("system.profile")
+                .find(new Document("command.aggregate", SystemCollections.CONFIG_CLUSTER_IDENTITY.collectionName()))
+                .map(entry -> entry.get("command", Document.class)).into(new ArrayList<>());
+        assertThat(commands).as("CONFIG identity aggregate joins the storage binding")
+                .anySatisfy(command -> assertThat(command.getList("pipeline", Document.class))
+                        .anySatisfy(stage -> assertThat(stage.get("$lookup", Document.class))
+                                .containsEntry("from", SystemCollections.STORAGE_BINDING.collectionName())));
+    }
+
+    private static long delay(MongoClient raw, String namespace, int millis) {
         var command = new Document("configureFailPoint", "failCommand")
                 .append("mode", millis == 0 ? "off" : "alwaysOn");
-        if (millis > 0) command.append("data", new Document("failCommands", List.of("find"))
-                .append("blockConnection", true).append("blockTimeMS", millis));
+        if (millis > 0) command.append("data", new Document("failCommands", List.of("aggregate"))
+                .append("namespace", namespace).append("blockConnection", true).append("blockTimeMS", millis));
         return ((Number) raw.getDatabase("admin").runCommand(command).get("count")).longValue();
     }
 
@@ -182,7 +211,7 @@ class CloudStatusConfigLatencyIT {
             assertThat(observed.completed()).as("all synchronous driver commands completed").isEqualTo(observed.started());
             if (authorized) {
                 assertThat(response.body()).contains("\"status\":\"EXPIRED\"");
-                assertThat(observed.bindingReads()).as("real CONFIG publication checks were exercised").isGreaterThan(1);
+                assertThat(observed.identityAggregates()).as("real CONFIG identity aggregate was exercised").isPositive();
             }
             return new Sample("", elapsed, observed);
         } finally {

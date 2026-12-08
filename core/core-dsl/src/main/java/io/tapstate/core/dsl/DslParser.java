@@ -144,7 +144,8 @@ public final class DslParser {
     private static final Set<String> SERVE_INLINE_KEYS = Set.of("id", "from", "sync", "query", "push");
     static final Set<String> SOURCE_REF_KEYS = Set.of("id", "srs", "nodeConfig", "as");
     static final Set<String> SYNC_KEYS = Set.of(
-            "id", SOURCE_TOKEN, "write_mode", "rename", "ddl", "on_full_load", OPTIONS_FIELD, EXECUTION_FIELD);
+            "id", SOURCE_TOKEN, "write_mode", "rename", "ddl", "on_full_load", OPTIONS_FIELD, EXECUTION_FIELD,
+            "match_fields", "match_fields_by_table");
     static final Set<String> EXECUTION_KEYS = Set.of("parallelism", "batch");
     static final Set<String> BATCH_KEYS = Set.of("max_records", "max_wait");
     private static final String SOFT_DELETE_TOKEN = "soft_delete";
@@ -986,7 +987,9 @@ public final class DslParser {
                     rename(s.mapping("rename")),
                     enumByYaml(DdlPolicy.values(), DdlPolicy::yaml, s, "ddl"),
                     enumByYaml(OnFullLoad.values(), OnFullLoad::yaml, s, "on_full_load"),
-                    execution(s.mapping(EXECUTION_FIELD))));
+                    execution(s.mapping(EXECUTION_FIELD)),
+                    s.stringList("match_fields"),
+                    s.stringListMap("match_fields_by_table")));
         }
         return out;
     }
@@ -1393,19 +1396,27 @@ public final class DslParser {
      */
     private static String idOf(YamlMap m) {
         String id = m.string("id");
-        if (id != null && id.indexOf('.') >= 0) {
-            throw m.errorAt("id", DslError.ILLEGAL_VALUE,
-                    Map.of(VALUE_TOKEN, id, EXPECTED_TOKEN, "an id without '.', the reserved addressing separator (§2)"));
+        if (id != null) {
+            var required = idCharacterRequirement(id);
+            if (required.isPresent()) {
+                throw m.errorAt("id", DslError.ILLEGAL_VALUE,
+                        Map.of(VALUE_TOKEN, id, EXPECTED_TOKEN, required.orElseThrow()));
+            }
+        }
+        return id;
+    }
+
+    /** The canonical DSL character requirement an id violates, excluding presence checks. */
+    public static java.util.Optional<String> idCharacterRequirement(String id) {
+        if (id.indexOf('.') >= 0) {
+            return java.util.Optional.of("an id without '.', the reserved addressing separator (§2)");
         }
         // An id travels into places that write it as a line of text and read it back by splitting on
         // lines, so one carrying a newline is recorded as several and read back as names that were never
         // used. Refused here rather than encoded around downstream: every such place would have to be
         // found, and one missed is state left behind or another id's state dropped in its place.
-        if (id != null && hasControlCharacter(id)) {
-            throw m.errorAt("id", DslError.ILLEGAL_VALUE,
-                    Map.of(VALUE_TOKEN, id, EXPECTED_TOKEN, "an id without control characters"));
-        }
-        return id;
+        return hasControlCharacter(id) ? java.util.Optional.of("an id without control characters")
+                : java.util.Optional.empty();
     }
 
     private static boolean hasControlCharacter(String id) {

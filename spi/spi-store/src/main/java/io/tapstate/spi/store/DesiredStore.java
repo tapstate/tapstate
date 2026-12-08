@@ -23,21 +23,63 @@ public interface DesiredStore {
     /** Upserts the desired intent for its pipeline id (last write wins). */
     void save(DesiredState desired);
 
+    /** Writes an intent when no captured preparation is available, retaining whether the user chose Start. */
+    default void saveExplicitStart(DesiredState desired) {
+        save(desired);
+    }
+
     /** Returns the current desired intent for a pipeline, or empty if none is set. */
     Optional<DesiredState> read(String pipelineId);
 
     record StartIntent(Optional<DesiredState> desired, Optional<PipelineIntentScope> scope, long revision) {}
-    record StartPreparation(PipelineIntentScope scope, PipelinePreparationInputs inputs) {}
+    record ClearingStopIntent(StartIntent original, boolean prepared) {}
+    record StartPreparation(PipelineIntentScope scope, PipelinePreparationInputs inputs, PipelineRunAttempt.Dimensions dimensions) {
+        public StartPreparation(PipelineIntentScope scope, PipelinePreparationInputs inputs) {
+            this(scope, inputs, PipelineRunAttempt.Dimensions.EMPTY);
+        }
+    }
 
     record StartEntry(io.tapstate.core.model.PipelineResource pipeline, StartIntent intent, Optional<CheckpointDoc> checkpoint) {}
 
     default Optional<StartEntry> startEntry(String pipelineId) { return Optional.empty(); }
+
+    /** Attempts a retained Start with definition validation and the intent fence in the same transaction. */
+    default boolean commitRetainedStart(DesiredState desired, StartIntent original, StartPreparation preparation) {
+        return false;
+    }
 
     /** A deferred native start validates this captured definition before background preparation. */
     default boolean defersStart(DesiredState desired, StartIntent original, Optional<StartPreparation> preparation) { return false; }
 
     default StartIntent readForStart(String pipelineId) {
         return new StartIntent(read(pipelineId), Optional.empty(), 0);
+    }
+
+    /** Reads the current intent and the coordinates a retained transition must still match. */
+    default StartIntent readForRetainedTransition(String pipelineId) {
+        return readForStart(pipelineId);
+    }
+
+    /** Writes against the observed intent, or returns false if the store only supports a plain upsert. */
+    default boolean commitRetainedTransition(DesiredState desired, StartIntent original) {
+        return false;
+    }
+
+    default boolean commitRetainedTransition(DesiredState desired, StartIntent original, boolean stoppedAfterFailure) {
+        return commitRetainedTransition(desired, original);
+    }
+
+    default ClearingStopIntent readForClearingStop(String pipelineId) {
+        return new ClearingStopIntent(readForStart(pipelineId), false);
+    }
+
+    /** Writes against the observed clearing intent, or returns false if the store only supports a plain upsert. */
+    default boolean commitClearingStop(DesiredState desired, ClearingStopIntent original) {
+        return false;
+    }
+
+    default boolean commitClearingStop(DesiredState desired, ClearingStopIntent original, boolean stoppedAfterFailure) {
+        return commitClearingStop(desired, original);
     }
 
     default void saveStart(DesiredState desired, StartIntent original) {

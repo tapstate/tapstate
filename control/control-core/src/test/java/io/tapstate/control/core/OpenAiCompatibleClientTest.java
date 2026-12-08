@@ -392,7 +392,10 @@ class OpenAiCompatibleClientTest {
             assertThat(((Map<?, ?>) inputsSchema.get("items")).get("type")).isEqualTo("string");
             assertThat(unionSchema.get("required")).isEqualTo(List.of("from"));
             Map<?, ?> mapSchema = (Map<?, ?>) ((Map<?, ?>) configSchema.get("properties")).get("map");
-            Map<?, ?> fieldsSchema = (Map<?, ?>) ((Map<?, ?>) mapSchema.get("properties")).get("fields");
+            Map<?, ?> mapProperties = (Map<?, ?>) mapSchema.get("properties");
+            assertThat(((Map<?, ?>) mapProperties.get("softDelete")).get("type")).isEqualTo("string");
+            assertThat(mapSchema.get("required")).isEqualTo(List.of("fields", "passthroughUnlisted"));
+            Map<?, ?> fieldsSchema = (Map<?, ?>) mapProperties.get("fields");
             Map<?, ?> ruleSchema = (Map<?, ?>) ((Map<?, ?>) fieldsSchema.get("items")).get("properties");
             assertThat(((List<?>) ((Map<?, ?>) ruleSchema.get("ruleType")).get("enum")).toString())
                     .contains("delete", "rename", "compute", "literal");
@@ -400,6 +403,9 @@ class OpenAiCompatibleClientTest {
                     .map(item -> (Map<?, ?>) item).filter(item -> "system".equals(item.get("role")))
                     .map(item -> (String) item.get("content")).findFirst().orElseThrow();
             assertThat(systemPrompt).contains("passthroughUnlisted", "ruleType", "$<sourceField>");
+            assertThat(systemPrompt).contains("Preserve config.map.softDelete exactly when present",
+                    "Use no leading or trailing whitespace for a new marker name",
+                    "Remove the property to clear the soft-delete marker");
             assertThat(systemPrompt).contains("language of the latest user request",
                     "unless the user explicitly requests another reply language", identifierGuidance);
             assertThat(systemPrompt).contains("Bundled DSL semantics", "CEL boolean predicate",
@@ -737,5 +743,42 @@ class OpenAiCompatibleClientTest {
         server.start();
         try { action.accept(new AiProviderSettings("openai-compatible", "http://127.0.0.1:" + server.getAddress().getPort(), "test", "sk-test")); }
         finally { server.stop(0); }
+    }
+
+    @SuppressWarnings("unchecked")
+    @Test void proposalToolSchemaExposesOptionalDestinationOnFullLoadPolicyAndGuidance() throws Exception {
+        var captured = new java.util.concurrent.atomic.AtomicReference<Map<String, Object>>();
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/chat/completions", exchange -> {
+            captured.set((Map<String, Object>) JsonReader.parse(
+                    new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8)));
+            byte[] response = (chunk(Map.of("content", "Which full-load policy should I use?"), "stop")
+                    + "data: [DONE]\n\n").getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(200, response.length);
+            try (var output = exchange.getResponseBody()) { output.write(response); }
+        });
+        server.start();
+        try {
+            var settings = new AiProviderSettings("openai-compatible",
+                    "http://127.0.0.1:" + server.getAddress().getPort(), "test", "sk-test");
+            localClient().propose(settings, List.of(Map.of("role", "user", "content", "Explain aggregate full-load policy")),
+                    Map.of("proposalEnabled", true), ignored -> { });
+            Map<String, Object> request = captured.get();
+            List<Map<String, Object>> messages = (List<Map<String, Object>>) request.get("messages");
+            assertThat(String.valueOf(messages.getFirst().get("content")))
+                    .contains("destinationOnFullLoad", "never set destinationOnFullLoad to clear without the user's explicit choice");
+            List<Map<String, Object>> tools = (List<Map<String, Object>>) request.get("tools");
+            Map<String, Object> function = (Map<String, Object>) tools.getFirst().get("function");
+            Map<String, Object> parameters = (Map<String, Object>) function.get("parameters");
+            Map<String, Object> candidateWizard = (Map<String, Object>)
+                    ((Map<String, Object>) parameters.get("properties")).get("candidateWizard");
+            Map<String, Object> properties = (Map<String, Object>) candidateWizard.get("properties");
+            assertThat(properties).containsKey("destinationOnFullLoad");
+            assertThat((Map<String, Object>) properties.get("destinationOnFullLoad"))
+                    .containsEntry("enum", List.of("append", "clear", "fail"));
+            assertThat((List<String>) candidateWizard.get("required")).doesNotContain("destinationOnFullLoad");
+        } finally {
+            server.stop(0);
+        }
     }
 }

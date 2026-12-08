@@ -5,6 +5,7 @@ import io.tapstate.control.core.ConnectionTestService;
 import io.tapstate.control.core.SchemaDiscoveryService;
 import io.tapstate.control.core.SchemaQueryService;
 import io.tapstate.control.core.SchemaReport;
+import jakarta.servlet.http.HttpServletRequest;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
@@ -48,14 +49,18 @@ class ConnectionController {
 
     @Verb("connection.test")
     @PostMapping("/connections:test")
-    ConnectionTestResponse test(@RequestBody(required = false) ConnectionTestRequest request) {
+    ConnectionTestResponse test(@RequestBody(required = false) ConnectionTestRequest request, HttpServletRequest http) {
         // Refuse a missing / blank-field body at the boundary as a coded 400, rather than letting a null trip
         // the connection-config invariant guard deeper down (a 500).
         ConnectionTestRequest body =
                 MalformedRequest.require(request, "the request must carry a connection to test");
         MalformedRequest.requireText(body.id(), "a connection `id` is required");
         MalformedRequest.requireText(body.connectorId(), "a `connectorId` is required");
-        try { return ConnectionTestResponse.from(testService.test(body.id(), body.connectorId(), body.settings(), AuthenticatedCaller.subject()), catalog, ApiExceptionHandler.requestLocale()); }
+        try {
+            var report = testService.testDataSource(body.id(), body.connectorId(), body.settings(),
+                    AuthenticatedCaller.subject(), AnalyticsRetryHeaders.read(http));
+            return ConnectionTestResponse.from(report, catalog, ApiExceptionHandler.requestLocale());
+        }
         catch (io.tapstate.core.common.TapstateException failure) {
             if (io.tapstate.core.common.ConnectorErrorDefinitions.INSTANCES_BUSY.code().equals(failure.code().code())
                     || "connector.instances-busy".equals(failure.code().code())) throw new UnavailableCodedException(failure);

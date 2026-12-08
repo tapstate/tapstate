@@ -3,7 +3,10 @@ package io.tapstate.control.restapi;
 import io.tapstate.control.core.PipelineCatalogService;
 import io.tapstate.control.core.PipelineCatalogItem;
 import io.tapstate.control.core.PipelineObservationQueryService;
+import io.tapstate.control.core.PipelineRunProgressQuery;
 import io.tapstate.control.core.PipelineSnapshot;
+import io.tapstate.control.core.ConnectorUsageQuery;
+import org.springframework.beans.factory.annotation.Autowired;
 import io.tapstate.messages.MessageCatalog;
 import jakarta.servlet.http.HttpServletRequest;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -22,6 +25,14 @@ class PipelineObservationController {
     private final PipelineObservationQueryService observations;
     private final PipelineCatalogService pipelines;
     private final MessageCatalog catalog;
+    private ConnectorUsageQuery usage;
+    private PipelineRunProgressQuery runProgress;
+
+    @Autowired(required = false)
+    void connectorUsage(ConnectorUsageQuery usage) { this.usage = usage; }
+
+    @Autowired(required = false)
+    void runProgressQuery(PipelineRunProgressQuery runProgress) { this.runProgress = runProgress; }
 
     PipelineObservationController(PipelineObservationQueryService observations,
             PipelineCatalogService pipelines, MessageCatalog catalog) {
@@ -37,13 +48,24 @@ class PipelineObservationController {
         Optional<PipelineCatalogItem> item = pipelines.find(id);
         if (item.isPresent()) {
             PipelineCatalogItem pipeline = item.orElseThrow();
-            return observations.findStatusWithPlan(pipeline)
+            var result = observations.findStatusWithPlan(pipeline)
                     .map(status -> PipelineStatusResponse.of(pipeline, catalog, status, locale))
-                    .orElseGet(() -> PipelineStatusResponse.of(pipeline, catalog,
-                            java.time.Clock.systemUTC(), locale));
+                    .orElseGet(() -> PipelineStatusResponse.of(pipeline, catalog, java.time.Clock.systemUTC(), locale));
+            return connectorVersions(result, id);
         }
-        return PipelineStatusResponse.of(observations.status(id), catalog,
-                java.time.Clock.systemUTC(), locale);
+        return connectorVersions(PipelineStatusResponse.of(observations.status(id), catalog, java.time.Clock.systemUTC(), locale), id);
+    }
+
+    private PipelineStatusResponse connectorVersions(PipelineStatusResponse response, String id) {
+        return response.withConnectorVersions(usage == null ? java.util.List.of() : usage.forPipeline(id));
+    }
+
+    @Verb("pipeline.run-progress")
+    @GetMapping("/pipelines/{id}/run-progress")
+    PipelineRunProgressResponse runProgress(@PathVariable("id") String id) {
+        return runProgress == null ? PipelineRunProgressResponse.unavailable()
+                : runProgress.find(id).map(PipelineRunProgressResponse::from)
+                        .orElseGet(PipelineRunProgressResponse::unavailable);
     }
 
     @Verb("pipeline.metrics")

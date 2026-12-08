@@ -14,11 +14,11 @@ import java.util.function.Supplier;
 
 /** A fixed admitted cache owner; ordinary queries never acquire permission for unscoped runtime writes. */
 final class ThreeLayerStorePort implements StorePort {
+    private final boolean trackRunAttempts;
     private final MongoConfigurationDomain configuration;
     private final StorageRuntime.Bound bound;
     private final PipelineConvergencePass pass;
-    private final Consumer<PipelineIntentScope> prepare;
-    private final BiConsumer<PipelineIntentScope, PipelinePreparationInputs> prepareCaptured;
+    private final PrepareStart prepare;
     private final Control control;
     private final boolean deferFirstStart;
     private SrsStores metadataStores;
@@ -27,6 +27,10 @@ final class ThreeLayerStorePort implements StorePort {
     }
     private record Control(PipelineIntentScope scope, WorkloadClaimFence claim, Runnable active,
             MongoConfigurationDomain.AuthoringModels models) {}
+
+    @FunctionalInterface interface PrepareStart {
+        void prepare(PipelineIntentScope scope, long intentRevision, PipelinePreparationInputs inputs);
+    }
 
     ThreeLayerStorePort(MongoConfigurationDomain configuration, StorageRuntime.Bound bound,
             Consumer<PipelineIntentScope> prepare) {
@@ -39,34 +43,48 @@ final class ThreeLayerStorePort implements StorePort {
     ThreeLayerStorePort(MongoConfigurationDomain configuration, StorageRuntime.Bound bound,
             Consumer<PipelineIntentScope> prepare, BiConsumer<PipelineIntentScope, PipelinePreparationInputs> prepareCaptured,
             boolean deferFirstStart) {
-        this(configuration, bound, prepare, prepareCaptured, null, null, deferFirstStart);
+        this(configuration, bound, (scope, revision, inputs) -> {
+            if (inputs == null) prepare.accept(scope);
+            else prepareCaptured.accept(scope, inputs);
+        }, null, null, deferFirstStart, false);
     }
+
+    ThreeLayerStorePort(MongoConfigurationDomain configuration, StorageRuntime.Bound bound, PrepareStart prepare) {
+        this(configuration, bound, prepare, false);
+    }
+
+    ThreeLayerStorePort(MongoConfigurationDomain configuration, StorageRuntime.Bound bound, PrepareStart prepare,
+            boolean trackRunAttempts) {
+        this(configuration, bound, prepare, null, null, true, trackRunAttempts);
+    }
+
     private ThreeLayerStorePort(MongoConfigurationDomain configuration, StorageRuntime.Bound bound,
-            Consumer<PipelineIntentScope> prepare, BiConsumer<PipelineIntentScope, PipelinePreparationInputs> prepareCaptured,
-            PipelineConvergencePass pass, Control control, boolean deferFirstStart) {
+            PrepareStart prepare, PipelineConvergencePass pass, Control control, boolean deferFirstStart,
+            boolean trackRunAttempts) {
         this.configuration = Objects.requireNonNull(configuration); this.bound = Objects.requireNonNull(bound);
-        this.prepare = Objects.requireNonNull(prepare); this.prepareCaptured = Objects.requireNonNull(prepareCaptured);
+        this.prepare = Objects.requireNonNull(prepare);
         this.pass = pass; this.control = control; this.deferFirstStart = deferFirstStart;
+        this.trackRunAttempts = trackRunAttempts;
         bound.requireBusiness();
     }
     ThreeLayerStorePort forPass(PipelineConvergencePass original) {
         original.requirePipeline(original.scope().pipelineId());
         if (!business().equals(new CacheBusinessScope(original.scope().clusterId(), original.scope().bindingVersion(),
                 original.scope().cacheIncarnation()))) throw refused();
-        return new ThreeLayerStorePort(configuration, bound, prepare, prepareCaptured, original, null, false);
+        return new ThreeLayerStorePort(configuration, bound, prepare, original, null, false, false);
     }
     ThreeLayerStorePort forControl(PipelineIntentScope scope, WorkloadClaimFence claim, Runnable guard) {
         Objects.requireNonNull(guard).run();
         if (!scope.equals(scope(scope.pipelineId())) || claim.key().type() != WorkloadClaimType.PIPELINE_ACTUATION
                 || !claim.key().resourceId().equals(scope.pipelineId()) || !claim.key().clusterId().equals(scope.clusterId())) throw refused();
-        return new ThreeLayerStorePort(configuration, bound, prepare, prepareCaptured, null, new Control(scope, claim, guard, null), false);
+        return new ThreeLayerStorePort(configuration, bound, prepare, null, new Control(scope, claim, guard, null), false, false);
     }
     ThreeLayerStorePort forUnpreparedControl(MongoConfigurationDomain.AuthoringModels models, WorkloadClaimFence node, Runnable guard) {
         var scope = models.scope();
         Objects.requireNonNull(guard).run();
         if (!scope.equals(scope(scope.pipelineId())) || node.key().type() != WorkloadClaimType.NODE_SESSION
                 || !node.key().clusterId().equals(scope.clusterId())) throw refused();
-        return new ThreeLayerStorePort(configuration, bound, prepare, prepareCaptured, null, new Control(scope, node, guard, models), false);
+        return new ThreeLayerStorePort(configuration, bound, prepare, null, new Control(scope, node, guard, models), false, false);
     }
     private void active() {
         bound.requireBusiness();
@@ -74,6 +92,11 @@ final class ThreeLayerStorePort implements StorePort {
         if (control != null) control.active().run();
     }
     CacheBusinessScope business() { return bound.preparation().businessScope(); }
+
+    boolean isUnstartedClearSuccessor() {
+        if (pass == null) throw refused();
+        return configuration.rebuilds().guardedBy(this::active).isUnstartedClearSuccessor(pass.intent());
+    }
 
     void requirePublishedGeneration(String pipelineId, long generation) {
         bound.requireBusiness();
@@ -113,6 +136,20 @@ final class ThreeLayerStorePort implements StorePort {
         return new PlanningScope(original, this::active);
     }
 
+    long observationRevision() {
+        active();
+        return configuration.configurationRevision();
+    }
+
+    void verifySinkObservation(PipelineIntentScope original, long revision, Runnable verifyDependencies) {
+        long current = observationRevision();
+        if (!original.equals(scope(original.pipelineId()))) throw refused();
+        if (current == revision) return;
+        verifyDependencies.run();
+        if (configuration.bindings().cachePreparation().filter(binding -> business().equals(binding.businessScope())).isEmpty()
+                || current != observationRevision() || !original.equals(scope(original.pipelineId()))) throw refused();
+    }
+
     SchemaStore startSchemas() {
         active();
         return bound.cache().admittedStartSchemas(business(), this::active);
@@ -131,7 +168,82 @@ final class ThreeLayerStorePort implements StorePort {
 
     Optional<SourceCaptureResolution> sharedReadingForStart(io.tapstate.core.model.PipelineResource pipeline,
             io.tapstate.core.model.SourceResource source, SourceCaptureResolution canonical, Supplier<SrsStores> stores) {
-        return sharedReading(pipeline, source, canonical, true, stores, false);
+        return sharedReading(pipeline, source, canonical.forNativeScope(pipeline), true, stores, false);
+    }
+
+    boolean sharedStartSource(io.tapstate.core.model.PipelineResource pipeline, io.tapstate.core.model.SourceResource source) {
+        return sharedStartSource(pipeline, pipeline.sourceReference(source.id()));
+    }
+
+    boolean sharedStartSource(io.tapstate.core.model.PipelineResource pipeline, io.tapstate.core.model.SourceRef reference) {
+        return !(reference instanceof io.tapstate.core.model.SourceRef.Spec spec && !spec.srs())
+                && (pipeline.settings() == null || pipeline.settings().readMode() != io.tapstate.core.model.ReadMode.SNAPSHOT_ONLY);
+    }
+
+    Optional<ArtifactStore.ReadableInventory> startPlanningInventory(io.tapstate.core.model.PipelineResource pipeline) {
+        active();
+        var captured = configuration.startPlanningInventory(pipeline, business());
+        active();
+        return captured;
+    }
+
+    Optional<SourceCaptureResolution> startPlanningDescriptor(PipelineIntentScope original,
+            io.tapstate.core.model.PipelineResource pipeline, io.tapstate.core.model.SourceResource source,
+            SourceCaptureResolution canonical) {
+        active();
+        if (!sharedStartSource(pipeline, pipeline.sourceReference(canonical.sourceId()))) return Optional.of(canonical);
+        var isolated = canonical.forNativeScope(pipeline);
+        return sharedDescriptor(original, source, isolated,
+                id -> configuration.startPlanningCapture(original, business(), id), this::startPlanningSrs)
+                .map(fixed -> isolated.onPhysicalChain(isolated.chainId().value(), fixed.chainId()));
+    }
+
+    Optional<String> sharedCaptureForTopology(io.tapstate.core.model.PipelineResource pipeline,
+            io.tapstate.core.model.SourceResource source, SourceCaptureResolution canonical) {
+        if (unprepared(pipeline.id())) return Optional.empty();
+        return sharedDescriptor(scope(pipeline.id()), source, canonical,
+                id -> configuration.capturePreparations().read(business(), id), this::metadataStores)
+                .map(CapturePreparation::captureId);
+    }
+
+    private ConnectorRunBindings.Binding captureBinding(PipelineIntentScope scope, SourceCaptureResolution canonical) {
+        return configuration.intents().connectorBindings().load(scope)
+                .flatMap(value -> value.find(canonical.sourceId(), io.tapstate.core.model.PipelineNode.Purpose.CAPTURE)).orElse(null);
+    }
+
+    private static String captureId(ConnectorRunBindings.Binding binding, SourceCaptureResolution canonical) {
+        if (binding == null) return io.tapstate.core.model.canonical.SourceCaptureIdentity.sharedCapture(canonical.chainId().value());
+        if (binding.captureId() == null) throw refused();
+        return binding.captureId();
+    }
+
+    private Optional<CapturePreparation> sharedDescriptor(PipelineIntentScope original,
+            io.tapstate.core.model.SourceResource source, SourceCaptureResolution canonical,
+            java.util.function.Function<String, Optional<CapturePreparation>> read, Supplier<SrsStores> stores) {
+        var binding = captureBinding(original, canonical);
+        if (binding == null) {
+            var legacy = LegacySharedCapture.find(original, canonical, read, () -> stores.get().consumers());
+            if (legacy.isPresent()) return legacy.map(LegacySharedCapture.Retained::preparation);
+        }
+        String capture = captureId(binding, canonical);
+        var prepared = checkedSharedDescriptor(source, canonical, capture, binding, read.apply(capture));
+        active();
+        if (prepared.isPresent() && LegacySharedCapture.legacyCoordinate(canonical, prepared.orElseThrow())
+                && LegacySharedCapture.find(original, canonical, prepared.orElseThrow(), () -> stores.get().consumers()).isEmpty())
+            throw refused();
+        return prepared;
+    }
+
+    private Optional<CapturePreparation> checkedSharedDescriptor(io.tapstate.core.model.SourceResource source,
+            SourceCaptureResolution canonical, String capture, ConnectorRunBindings.Binding binding, Optional<CapturePreparation> prepared) {
+        if (prepared.isPresent()) {
+            var fixed = prepared.orElseThrow();
+            if (fixed.mode() != CapturePreparation.Mode.SHARED_SRS || !business().equals(fixed.scope()) || !capture.equals(fixed.captureId())
+                    || binding == null && !canonical.chainId().value().equals(fixed.canonicalChainId())
+                    || binding != null && !binding.chainId().equals(fixed.chainId())
+                    || !fixed.sourceIdentityHash().equals(io.tapstate.core.model.canonical.SourceCaptureIdentity.physical(source.connector(),canonical.config().settings()))) throw refused();
+        }
+        return prepared;
     }
 
     private Optional<SourceCaptureResolution> sharedReading(io.tapstate.core.model.PipelineResource pipeline,
@@ -142,27 +254,29 @@ final class ThreeLayerStorePort implements StorePort {
                 && Boolean.FALSE.equals(spec.srs())
                 || pipeline.settings()!=null && pipeline.settings().readMode()==io.tapstate.core.model.ReadMode.SNAPSHOT_ONLY)
             return Optional.of(canonical);
-        var original=scope(pipeline.id());String capture=io.tapstate.core.model.canonical.SourceCaptureIdentity.sharedCapture(canonical.chainId().value());
-        var prepared=configuration.capturePreparations().read(business(),capture);
+        var original=scope(pipeline.id());
+        var prepared = sharedDescriptor(original, source, canonical,
+                id -> configuration.capturePreparations().read(business(), id), stores);
         if(prepared.isEmpty()) {
             // Start planning can leave the absent-history proof to the transaction that creates capture.
-            if (verifyMissingCapture && (bound.cache().workloadClaims(business())
-                    .read(new WorkloadClaimKey(business().clusterId(), WorkloadClaimType.CAPTURE, capture)).isPresent()
-                    || stores.get().chains().load(canonical.chainId().value()).isPresent()))
-                throw new TapstateException(IoError.CAPTURE_STATE_REBUILD_REQUIRED,Map.of("capture",capture),null);
+            if (verifyMissingCapture) requireNoOrphanedCapture(canonical, captureId(captureBinding(original, canonical), canonical), stores);
             return requireAttachment?Optional.empty():Optional.of(canonical);
         }
         var fixed=prepared.orElseThrow();
-        if(fixed.mode()!=CapturePreparation.Mode.SHARED_SRS || !business().equals(fixed.scope()) || !capture.equals(fixed.captureId())
-                || !canonical.chainId().value().equals(fixed.canonicalChainId())
-                || !fixed.sourceIdentityHash().equals(io.tapstate.core.model.canonical.SourceCaptureIdentity.physical(source.connector(),canonical.config().settings())))throw refused();
         var topology=stores.get().consumers().attached(fixed.chainId());
         var reader=topology.consumers().stream().filter(member -> member.context().key().pipelineId().equals(pipeline.id())
                 && member.context().key().sourceId().equals(canonical.sourceId())).findFirst();
         active();if(!original.equals(scope(pipeline.id())))throw refused();
         if(reader.isEmpty() && requireAttachment)return Optional.empty();
         if(reader.isPresent() && reader.orElseThrow().context().stateGeneration()!=original.stateGeneration())throw refused();
-        return Optional.of(canonical.onPhysicalChain(fixed.canonicalChainId(),fixed.chainId()));
+        return Optional.of(canonical.onPhysicalChain(canonical.chainId().value(),fixed.chainId()));
+    }
+
+    private void requireNoOrphanedCapture(SourceCaptureResolution canonical, String capture, Supplier<SrsStores> stores) {
+        if (bound.cache().workloadClaims(business())
+                .read(new WorkloadClaimKey(business().clusterId(), WorkloadClaimType.CAPTURE, capture)).isPresent()
+                || stores.get().chains().load(canonical.chainId().value()).isPresent())
+            throw new TapstateException(IoError.CAPTURE_STATE_REBUILD_REQUIRED,Map.of("capture",capture),null);
     }
     PipelineIntentScope scope(String pipeline) {
         active();
@@ -179,17 +293,24 @@ final class ThreeLayerStorePort implements StorePort {
     }
     private PipelineIntentScope activeScope(String pipeline, PipelineStateMapping mapping) {
         if (!pipeline.equals(mapping.pipelineId()) || mapping.phase() != PipelineStateMapping.Phase.ACTIVE) throw refused();
+        return mappingScope(pipeline, mapping);
+    }
+    private PipelineIntentScope mappingScope(String pipeline, PipelineStateMapping mapping) {
+        if (!pipeline.equals(mapping.pipelineId())) throw refused();
         var cache = business();
         return new PipelineIntentScope(cache.clusterId(), cache.bindingVersion(), cache.cacheIncarnation(), pipeline, mapping.stateGeneration());
     }
-    private boolean unprepared(String pipeline) {
+    private PipelinePreparation preparation(String pipeline) {
         active();
-        return configuration.preparations().read(pipeline).orElseThrow(ThreeLayerStorePort::refused).phase()
-                == PipelinePreparation.Phase.UNASSIGNED;
+        return configuration.preparations().read(pipeline).orElseThrow(ThreeLayerStorePort::refused);
+    }
+    private boolean unprepared(String pipeline) {
+        return preparation(pipeline).phase() == PipelinePreparation.Phase.UNASSIGNED;
     }
     @Override public boolean pipelineRecoveryRequired(String pipeline) {
         var mapping = currentMapping(pipeline);
-        if (mapping.phase() == PipelineStateMapping.Phase.REBUILDING) return false;
+        if (mapping.phase() == PipelineStateMapping.Phase.REBUILDING
+                || mapping.phase() == PipelineStateMapping.Phase.RETIRING) return false;
         var original = activeScope(pipeline, mapping);
         var recoveries = configuration.cacheRecoveries();
         var summary = recoveries.read(pipeline);
@@ -215,9 +336,25 @@ final class ThreeLayerStorePort implements StorePort {
     @Override public ArtifactStore artifacts() { active(); return configuration.artifacts(); }
     @Override public CatalogStore catalog() { active(); return configuration.catalog(); }
     @Override public PipelineLayoutStore layouts() { active(); return configuration.layouts(); }
+    @Override public DraftModelStore draftModels() { active(); return bound.cache().draftModels(business(), this::active); }
     @Override public PipelineDraftStore drafts() { active(); return configuration.drafts(); }
     @Override public SchemaStore schemas() { active(); return bound.cache().schemas(business(), this::active); }
     @Override public ConnectorRegistry connectors() { active(); return bound.cache().connectors(business(), this::active); }
+    io.tapstate.spi.store.ConnectorArtifactHoldings connectorHoldings() {
+        active();
+        return bound.cache().connectorArtifactHoldings(business(), this::active);
+    }
+    Set<String> retainedConnectorArtifacts() {
+        active();
+        var retained = configuration.retainedConnectorArtifacts();
+        active();
+        return retained;
+    }
+
+    boolean copyLegacyConnectorArtifact(String hash, java.io.OutputStream output) throws java.io.IOException {
+        active();
+        return bound.cache().copyLegacyConnectorArtifact(business(), this::active, hash, output);
+    }
     @Override public ConnectorCatalogStore connectorCatalog() { active(); return bound.cache().connectorCatalog(business(), this::active); }
     @Override public ConnectorSpecStore connectorSpecs() { active(); return bound.cache().connectorSpecs(business(), this::active); }
     @Override public ConnectionTestResultStore connectionTestResults() { active(); return bound.cache().connectionTestResults(business(), this::active); }
@@ -245,12 +382,18 @@ final class ThreeLayerStorePort implements StorePort {
     @Override public DesiredStore desired() {
         return new DesiredStore() {
             @Override public void save(DesiredState desired) {
+                saveUncaptured(desired, PipelineIntentStore.RunAnalytics.NONE);
+            }
+            @Override public void saveExplicitStart(DesiredState desired) {
+                saveUncaptured(desired, startAnalytics(Optional.empty()));
+            }
+            private void saveUncaptured(DesiredState desired, PipelineIntentStore.RunAnalytics analytics) {
                 var original = scope(desired.pipelineId());
                 var intents = configuration.intents().guardedBy(ThreeLayerStorePort.this::active);
                 var previous = intents.load(desired.pipelineId());
                 if (previous.isPresent() && !previous.orElseThrow().scope().equals(original)) throw refused();
                 submit(desired, original, previous.map(PipelineIntentSnapshot::desired),
-                        previous.map(PipelineIntentSnapshot::intentRevision).orElse(0L), Optional.empty());
+                        previous.map(PipelineIntentSnapshot::intentRevision).orElse(0L), Optional.empty(), false, analytics);
             }
             @Override public Optional<StartEntry> startEntry(String pipeline) {
                 if (!deferFirstStart) return Optional.empty();
@@ -258,13 +401,20 @@ final class ThreeLayerStorePort implements StorePort {
                 var snapshot = configuration.startSnapshot(pipeline);
                 active();
                 return snapshot.map(value -> {
-                    var original = activeScope(pipeline, value.mapping());
                     var current = value.intent();
+                    if (value.mapping().phase() == PipelineStateMapping.Phase.REBUILDING
+                            && current.filter(intent -> !intent.deleted()
+                                    && intent.desired().purgeState()
+                                    && intent.scope().equals(mappingScope(pipeline, value.mapping()))).isPresent()) {
+                        throw new TapstateException(IoError.CLEARING_PIPELINE_INPUT_CONFLICT,
+                                Map.of("pipeline", pipeline, "id", pipeline), null);
+                    }
+                    var original = activeScope(pipeline, value.mapping());
                     if (current.isPresent() && !current.orElseThrow().scope().equals(original)) throw refused();
                     var desired = current.filter(valueAtStart -> !valueAtStart.deleted()).map(PipelineIntentSnapshot::desired);
                     var intent = new StartIntent(desired, Optional.of(original), current.map(PipelineIntentSnapshot::intentRevision).orElse(0L));
                     var checkpoint = desired.isPresent() && value.preparation().phase() == PipelinePreparation.Phase.COMPLETE
-                            ? bound.cache().pipelineStates(original).read(pipeline) : Optional.<CheckpointDoc>empty();
+                            ? Optional.of(bound.cache().startCheckpoint(original, ThreeLayerStorePort.this::active)) : Optional.<CheckpointDoc>empty();
                     active();
                     return new StartEntry(value.pipeline(), intent, checkpoint);
                 });
@@ -279,6 +429,77 @@ final class ThreeLayerStorePort implements StorePort {
             @Override public void saveStart(DesiredState desired, StartIntent original) {
                 saveStart(desired, original, Optional.empty());
             }
+            @Override public boolean commitRetainedTransition(DesiredState desired, StartIntent original) {
+                return commitRetainedTransition(desired, original, false);
+            }
+            @Override public boolean commitRetainedTransition(DesiredState desired, StartIntent original, boolean stoppedAfterFailure) {
+                active();
+                var scope = original.scope().orElseThrow(ThreeLayerStorePort::refused);
+                if (!scope.pipelineId().equals(desired.pipelineId())) throw refused();
+                submit(desired, scope, original.desired(), original.revision(), Optional.empty(), false,
+                        new PipelineIntentStore.RunAnalytics(null, trackRunAttempts && stoppedAfterFailure));
+                return true;
+            }
+            @Override public ClearingStopIntent readForClearingStop(String pipeline) {
+                active();
+                var snapshot = configuration.startSnapshot(pipeline).orElseThrow(ThreeLayerStorePort::refused);
+                active();
+                var scope = mappingScope(pipeline, snapshot.mapping());
+                var current = snapshot.intent();
+                if (current.isPresent() && !current.orElseThrow().scope().equals(scope)) throw refused();
+                var observed = current.filter(intent -> !intent.deleted()).map(PipelineIntentSnapshot::desired);
+                boolean prepared = snapshot.preparation().phase() == PipelinePreparation.Phase.COMPLETE
+                        && scope.equals(snapshot.preparation().scope());
+                if (snapshot.mapping().phase() != PipelineStateMapping.Phase.ACTIVE
+                        && !(snapshot.mapping().phase() == PipelineStateMapping.Phase.REBUILDING && prepared
+                                && observed.filter(intent -> intent.targetState() == PipelineState.STOPPED
+                                        && intent.purgeState()).isPresent())) throw refused();
+                return new ClearingStopIntent(new StartIntent(observed, Optional.of(scope),
+                        current.map(PipelineIntentSnapshot::intentRevision).orElse(0L)), prepared);
+            }
+            @Override public boolean commitClearingStop(DesiredState desired, ClearingStopIntent clearing) {
+                return commitClearingStop(desired, clearing, false);
+            }
+            @Override public boolean commitClearingStop(DesiredState desired, ClearingStopIntent clearing, boolean stoppedAfterFailure) {
+                active();
+                var original = clearing.original();
+                var scope = original.scope().orElseThrow(ThreeLayerStorePort::refused);
+                // A failed run can still have a RUNNING intent. Keep its reset out of CONFIG
+                // as well, so that a subsequent keeping stop remains available to the caller.
+                if (clearing.prepared() && configuration.keyMoveWindows().read(scope.pipelineId()).isPresent()) {
+                    if (original.desired().orElseThrow().targetState() == PipelineState.STOPPED
+                            || StateJson.parse(bound.cache().startCheckpoint(scope, ThreeLayerStorePort.this::active)
+                                    .stateJson()) == PipelineState.FAILED) {
+                        throw PipelineKeyMoveWindows.unresolved(scope.pipelineId());
+                    }
+                }
+                var result = configuration.intents().guardedBy(ThreeLayerStorePort.this::active)
+                        .compareAndSetClearingStop(scope, original.revision(), desired,
+                                new PipelineIntentStore.RunAnalytics(null, trackRunAttempts && stoppedAfterFailure));
+                return switch (result) {
+                    case SAVED -> true;
+                    case VERSION_CONFLICT -> throw new TapstateException(io.tapstate.control.core.PipelineError.VERSION_CONFLICT,
+                            Map.of("id", desired.pipelineId()), null);
+                    case FENCED -> throw refused();
+                };
+            }
+            @Override public boolean commitRetainedStart(DesiredState desired, StartIntent original, StartPreparation captured) {
+                if (!deferFirstStart || original.revision() < 1 || desired.purgeState()) return false;
+                active();
+                var scope = original.scope().orElseThrow(ThreeLayerStorePort::refused);
+                if (!scope.equals(captured.scope()) || !desired.revision().equals(captured.inputs().pipelineHash()))
+                    throw refused();
+                return switch (configuration.commitRetainedStart(scope, original.revision(), desired, captured.inputs(),
+                        ThreeLayerStorePort.this::active,
+                        () -> bound.cache().verifyRetainedTableSelection(scope, captured.inputs(), ThreeLayerStorePort.this::active),
+                        startAnalytics(Optional.of(captured)))) {
+                    case SAVED -> true;
+                    case FALLBACK -> false;
+                    case VERSION_CONFLICT -> throw new TapstateException(io.tapstate.control.core.PipelineError.VERSION_CONFLICT,
+                            Map.of("id", desired.pipelineId()), null);
+                };
+            }
+
             @Override public boolean defersStart(DesiredState desired, StartIntent original, Optional<StartPreparation> captured) {
                 return deferFirstStart && original.revision() == 0 && desired.targetState() == PipelineState.RUNNING
                         && !desired.purgeState() && captured.isPresent();
@@ -290,29 +511,48 @@ final class ThreeLayerStorePort implements StorePort {
                 if (defersStart(desired, original, captured)) {
                     var inputs = captured.orElseThrow();
                     if (!scope.equals(inputs.scope()) || !configuration.intents().guardedBy(ThreeLayerStorePort.this::active)
-                            .compareAndSetStart(scope, original.revision(), desired, inputs.inputs())) throw refused();
+                            .compareAndSetStart(scope, original.revision(), desired, inputs.inputs(), startAnalytics(captured))) throw refused();
                     return;
                 }
-                submit(desired, scope, original.desired(), original.revision(), captured);
+                submit(desired, scope, original.desired(), original.revision(), captured, true, startAnalytics(captured));
             }
             private void submit(DesiredState desired, PipelineIntentScope original, Optional<DesiredState> previous,
-                    long revision, Optional<StartPreparation> captured) {
+                    long revision, Optional<StartPreparation> captured, boolean explicitStart,
+                    PipelineIntentStore.RunAnalytics analytics) {
                 // An immediate start may supersede an explicitly clearing stop before convergence.
                 // That same fenced intent must finish replacement before preparing the new selection.
                 boolean clearsFirst = desired.purgeState() && desired.reassemble()
                         && previous.filter(value -> value.targetState() == PipelineState.STOPPED
                                 && value.purgeState()).isPresent();
+                if (clearsFirst && !previous.orElseThrow().revision().equals(desired.revision())) {
+                    throw new TapstateException(io.tapstate.control.core.PipelineError.VERSION_CONFLICT,
+                            Map.of("id", desired.pipelineId()), null);
+                }
                 if (desired.targetState() == PipelineState.RUNNING && !clearsFirst) {
-                    if (captured.isEmpty()) prepare.accept(original);
+                    if (captured.isEmpty()) prepare.prepare(original, revision, null);
                     else {
                         var inputs = captured.orElseThrow();
                         if (!original.equals(inputs.scope()) || !desired.revision().equals(inputs.inputs().pipelineHash()))
                             throw refused();
-                        prepareCaptured.accept(original, inputs.inputs());
+                        prepare.prepare(original, revision, inputs.inputs());
                     }
                 }
-                if (!configuration.intents().guardedBy(ThreeLayerStorePort.this::active)
-                        .compareAndSet(original, revision, desired)) throw refused();
+                var intents = configuration.intents().guardedBy(ThreeLayerStorePort.this::active);
+                boolean writesBindings = explicitStart && !clearsFirst;
+                boolean committed;
+                if (PipelineIntentStore.RunAnalytics.NONE.equals(analytics)) {
+                    committed = writesBindings ? intents.compareAndSetExplicitStart(original, revision, desired)
+                            : intents.compareAndSet(original, revision, desired);
+                } else {
+                    committed = writesBindings ? intents.compareAndSetExplicitStart(original, revision, desired, analytics)
+                            : intents.compareAndSet(original, revision, desired, analytics);
+                }
+                if (!committed) throw refused();
+            }
+            private PipelineIntentStore.RunAnalytics startAnalytics(Optional<StartPreparation> captured) {
+                return trackRunAttempts ? new PipelineIntentStore.RunAnalytics(Instant.now(), false,
+                        captured.map(StartPreparation::dimensions).orElse(PipelineRunAttempt.Dimensions.EMPTY))
+                        : PipelineIntentStore.RunAnalytics.NONE;
             }
             @Override public Optional<DesiredState> read(String pipeline) {
                 active(); return configuration.intents().load(pipeline).filter(value -> !value.deleted()).map(PipelineIntentSnapshot::desired);
@@ -325,8 +565,30 @@ final class ThreeLayerStorePort implements StorePort {
         if (pass != null) return pass.state();
         return new StateStore() {
             @Override public Optional<CheckpointDoc> read(String pipeline) {
-                var original = scope(pipeline);
-                return unprepared(pipeline) ? Optional.empty() : bound.cache().pipelineStates(original).read(pipeline);
+                return readCheckpoint(pipeline, scope(pipeline));
+            }
+            @Override public Optional<CheckpointDoc> readForArtifactChange(String pipeline, String artifact) {
+                if (control != null) return read(pipeline);
+                var mapping = currentMapping(pipeline);
+                if (mapping.phase() == PipelineStateMapping.Phase.REBUILDING) {
+                    var original = mappingScope(pipeline, mapping);
+                    if (configuration.intents().load(pipeline).filter(intent -> !intent.deleted()
+                            && intent.scope().equals(original) && intent.desired().purgeState()).isPresent()) {
+                        throw new TapstateException(IoError.CLEARING_PIPELINE_INPUT_CONFLICT,
+                                Map.of("pipeline", pipeline, "id", artifact), null);
+                    }
+                }
+                return readCheckpoint(pipeline, activeScope(pipeline, mapping));
+            }
+            private Optional<CheckpointDoc> readCheckpoint(String pipeline, PipelineIntentScope original) {
+                var prepared = preparation(pipeline);
+                if (prepared.phase() == PipelinePreparation.Phase.UNASSIGNED) return Optional.empty();
+                if (deferFirstStart && prepared.phase() == PipelinePreparation.Phase.ISSUED) {
+                    if (!original.equals(prepared.scope())) throw refused();
+                    // The CACHE checkpoint need not exist until deferred preparation completes.
+                    return Optional.empty();
+                }
+                return bound.cache().pipelineStates(original).read(pipeline);
             }
             @Override public void create(String pipeline, String json, Instant time) { throw refused(); }
             @Override public CasOutcome compareAndSwap(String pipeline, long epoch, String json, Instant time) { throw refused(); }
@@ -342,37 +604,68 @@ final class ThreeLayerStorePort implements StorePort {
         active();
         var result = new HashMap<String, PipelineCatalogState>();
         for (int offset = 0; offset < ids.size(); offset += 200) {
-            var page = ids.subList(offset, Math.min(offset + 200, ids.size()));
-            var headers = configuration.pipelineDisplayHeaders(page, includeIntents);
-            var scopes = new ArrayList<PipelineIntentScope>();
-            for (var entry : headers.entrySet()) {
-                var header = entry.getValue();
-                if (includeIntents && header.recovering()) continue;
-                if (header.preparation().phase() == PipelinePreparation.Phase.COMPLETE) {
-                    var original = activeScope(entry.getKey(), header.mapping());
-                    if (original.equals(header.preparation().scope())) scopes.add(original);
-                } else {
-                    result.put(entry.getKey(), new PipelineCatalogState(startFailure(entry.getKey(), header), header.desired(), header.intentFailure(), false,
-                            io.tapstate.core.lifecycle.PipelineState.NEW));
-                }
-            }
-            if (!scopes.isEmpty()) {
-                var cached = bound.cache().pipelineObservationBatch(scopes, this::active, includeIntents);
-                var after = configuration.pipelineDisplayHeaders(scopes.stream().map(PipelineIntentScope::pipelineId).toList(), false);
-                for (var entry : cached.entrySet()) {
-                    var header = headers.get(entry.getKey());
-                    var current = after.get(entry.getKey());
-                    if (current != null && current.mapping().equals(header.mapping())
-                            && current.preparation().equals(header.preparation())) {
-                        result.put(entry.getKey(), new PipelineCatalogState(entry.getValue().observation(),
-                                header.desired(), header.intentFailure(), entry.getValue().runningObservationUnavailable(),
-                                entry.getValue().checkpoint(), activeScope(entry.getKey(), header.mapping())));
-                    }
-                }
-            }
+            collectDisplayPage(ids.subList(offset, Math.min(offset + 200, ids.size())), includeIntents, result);
         }
         active();
         return Map.copyOf(result);
+    }
+
+    private void collectDisplayPage(List<String> page, boolean includeIntents, Map<String, PipelineCatalogState> result) {
+        var before = includeIntents ? configuration.pipelineDisplayHeadersBeforeCache(page, business())
+                : configuration.pipelineDisplayHeaders(page, false);
+        var scopes = displayCacheScopes(before, includeIntents);
+        if (scopes.isEmpty()) {
+            collectUnpreparedDisplayStates(before, includeIntents, result);
+            return;
+        }
+        var cached = bound.cache().pipelineObservationBatch(scopes, this::active, includeIntents);
+        // One intent read per page, after CACHE when a second CONFIG snapshot is needed.
+        var cacheIds = scopes.stream().map(PipelineIntentScope::pipelineId).toList();
+        var after = includeIntents ? configuration.pipelineDisplayHeadersAfterCache(page, cacheIds, before)
+                : configuration.pipelineDisplayHeaders(cacheIds, false);
+        collectUnpreparedDisplayStates(includeIntents ? after : before, includeIntents, result);
+        for (var entry : cached.entrySet()) {
+            String id = entry.getKey();
+            var original = before.get(id);
+            var current = after.get(id);
+            if (current != null && current.mapping().equals(original.mapping())
+                    && current.preparation().equals(original.preparation())
+                    && (!includeIntents || !current.recovering())) {
+                var observed = entry.getValue();
+                result.put(id, new PipelineCatalogState(observed.observation(), current.desired(), current.intentFailure(),
+                        observed.runningObservationUnavailable(), observed.checkpoint(),
+                        current.preparation().scope(), current.completedStopClear()));
+            }
+        }
+    }
+
+    private List<PipelineIntentScope> displayCacheScopes(
+            Map<String, MongoConfigurationDomain.PipelineDisplayHeader> headers, boolean includeIntents) {
+        var scopes = new ArrayList<PipelineIntentScope>();
+        for (var entry : headers.entrySet()) {
+            var header = entry.getValue();
+            if (includeIntents && header.recovering()) continue;
+            if (header.preparation().phase() == PipelinePreparation.Phase.COMPLETE) {
+                var scope = activeScope(entry.getKey(), header.mapping());
+                if (scope.equals(header.preparation().scope())) scopes.add(scope);
+            }
+        }
+        return scopes;
+    }
+
+    private static void collectUnpreparedDisplayStates(
+            Map<String, MongoConfigurationDomain.PipelineDisplayHeader> headers, boolean includeIntents,
+            Map<String, PipelineCatalogState> result) {
+        headers.forEach((id, header) -> {
+            if (includeIntents && header.recovering()) return;
+            if (header.preparation().phase() != PipelinePreparation.Phase.COMPLETE) {
+                result.put(id, new PipelineCatalogState(startFailure(id, header), header.desired(),
+                        header.intentFailure(), false, io.tapstate.core.lifecycle.PipelineState.NEW, null,
+                        header.completedStopClear(), header.unprovenStopClear()
+                                ? new io.tapstate.core.lifecycle.ObservationFailure(IoError.PIPELINE_CLEAR_UNPROVEN.code(),
+                                        Map.of("pipeline", id)) : null));
+            }
+        });
     }
 
     @Override public ObservationStore observations() {
@@ -403,11 +696,12 @@ final class ThreeLayerStorePort implements StorePort {
                     throw refused();
                 }
                 var mapping = retained.orElseThrow();
-                if (mapping.phase() == PipelineStateMapping.Phase.REBUILDING) return Optional.empty();
+                if (mapping.phase() == PipelineStateMapping.Phase.REBUILDING
+                        || mapping.phase() == PipelineStateMapping.Phase.RETIRING) return Optional.empty();
                 var original = activeScope(pipeline, mapping);
                 try {
                     var observation = readObservation(pipeline, original);
-                    // A display read never carries an old observation across a concurrent state rebuild.
+                    // A display read never carries an old observation across a state transition.
                     return mapping.equals(currentMapping(pipeline)) ? observation : Optional.empty();
                 } catch (TapstateException failure) {
                     boolean retiredScope = failure.code() == IoError.WORKLOAD_CLAIM_FENCED
@@ -486,11 +780,9 @@ final class ThreeLayerStorePort implements StorePort {
             for (var reference : pipeline.sources()) {
                 if (!(reference instanceof io.tapstate.core.model.SourceRef.Spec spec) || spec.srs()) continue;
                 var source = StoredArtifacts.requireSource(configuration.artifacts(), reference.id());
-                var key = source.srs() == null ? null : source.srs().key();
-                var settings = io.tapstate.core.model.PipelineSourceConfig.settings(reference, source);
-                var overrides = io.tapstate.core.model.PipelineSourceConfig.overrides(reference, source);
+                var coordinate = io.tapstate.core.model.PipelineSourceConfig.directCoordinate(reference, source);
                 if (!chain.equals(io.tapstate.core.model.canonical.SourceCaptureIdentity.directChannel(
-                        source.connector(), settings, key, pipeline.id(), reference.binding(), overrides))) continue;
+                        coordinate, pipeline.id(), reference.binding()))) continue;
                 if (unprepared(pipeline.id())) return Optional.empty();
                 var tables = PipelineTableSelection.resolve(pipeline, reference, source, SourceDiscovery.model(this, source));
                 var channel = DirectChannelPreparation.of(scope(pipeline.id()), source, reference, mode,
@@ -509,6 +801,26 @@ final class ThreeLayerStorePort implements StorePort {
                     pending == null ? null : pending.editedAt(), false);
         });
     }
+    Optional<SrsMeta> unsharedStartProgress(String chain) { return directPosition(chain); }
+    Optional<CapturePreparation> sinkObservationCapture(PipelineIntentScope original, io.tapstate.core.model.SourceResource source,
+            SourceCaptureResolution canonical) {
+        Supplier<SrsStores> stores = () -> bound.cache().srs(business(), this::active);
+        var prepared = sharedDescriptor(original, source, canonical,
+                id -> configuration.capturePreparations().read(business(), id), stores);
+        if (prepared.isEmpty()) {
+            requireNoOrphanedCapture(canonical, captureId(captureBinding(original, canonical), canonical), stores);
+        }
+        return prepared;
+    }
+
+    Optional<ConsumerOffset> sharedSinkOffset(PipelineIntentScope original, CapturePreparation prepared, String binding) {
+        // The cursor snapshot proves its own attachment, generation and checkpoint dependencies.
+        var context = new io.tapstate.spi.store.SrsConsumerContext(
+                new io.tapstate.spi.store.SrsConsumerKey(prepared.chainId(), original.pipelineId(), binding),
+                original.stateGeneration());
+        return bound.cache().observationCursor(business(), context, this::active);
+    }
+
     Optional<SrsMeta> startProgress(String chain, SrsStores stores) {
         if(stores.consumers().supportsControlSnapshot()){
             var held=stores.consumers().controlSnapshot(chain);

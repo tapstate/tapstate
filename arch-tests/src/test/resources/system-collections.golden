@@ -62,6 +62,7 @@ op_sessions | cache | MongoCacheDomain | migrated | 1 | secretHash+issuer
 cloud_sessions | cache | MongoCacheDomain | migrated | 1 | secretHash+issuer
 cloud_revocations | cache | MongoCacheDomain | migrated | 1 | -
 pipeline_intents | config | MongoPipelineIntentStore | migrated | 1 | -
+pipeline_key_move_windows | config | MongoKeyMoveWindowStore | migrated | 1 | -
 srs_events | cache | MongoSrsLogStore | migrated | 1 | -
 srs_log_bounds | cache | MongoSrsLogStore | migrated | 1 | -
 workload_claims | cache | MongoWorkloadClaimStore | owned-elsewhere | 1 | -
@@ -75,9 +76,11 @@ direct_channel_offsets | cache | MongoDirectChannelStore | migrated | 1 | -
 direct_batches | cache | MongoDirectChannelStore | migrated | 1 | _id.channel+_id.epoch+_id.ordinal
 pipeline_state | cache | MongoCachePipelineStateStore | migrated | 1 | -
 pipeline_observation | cache | MongoCachePipelineObservationStore | migrated | 1 | -
+pipeline_run_progress | cache | MongoCachePipelineRunProgressStore | migrated | 1 | -
 source_schemas | cache | MongoCacheSchemaStore | migrated | 1 | -
 connector_catalog | cache | MongoCacheConnectorCatalogStore | migrated | 1 | -
 connector_specs | cache | MongoCacheConnectorSpecStore | migrated | 1 | -
+connector_artifact_holdings | cache | MongoCacheConnectorArtifactHoldings | owned-elsewhere | 0 | -
 connection_test_results | cache | MongoCacheConnectionTestResultStore | migrated | 1 | -
 connector_artifacts (gridfs) | cache | MongoCacheConnectorRegistry | immutable | 1 | metadata.connectorId
 derived_schemas | cache | MongoCacheDerivedSchemaStore | migrated | 1 | -
@@ -95,6 +98,7 @@ sink_preparations | cache | MongoSinkPreparationStore | migrated | 1 | _id.scope
 capture_preparations | config | MongoCaptureStatePreparations | migrated | 1 | _id.clusterId+_id.bindingVersion+_id.capture
 snapshot_orders | cache | MongoSnapshotStateStore | migrated | 1 | -
 snapshot_counts | cache | MongoSnapshotStateStore | migrated | 1 | _id.scope
+nest_write_fences | cache | MongoLocalNestWrites | migrated | 1 | _id.scope.clusterId+_id.scope.bindingVersion+_id.scope.cacheIncarnation+_id.scope.pipelineId+_id.scope.stateGeneration
 alert_rules | config | MongoAlertConfigurationStore | migrated | 2 | _id.authorityId+_id.clusterId+cleanupAt+_id
 alert_receivers | config | MongoAlertConfigurationStore | migrated | 2 | _id.authorityId+_id.clusterId+cleanupAt+_id
 alert_subscriptions | config | MongoAlertConfigurationStore | migrated | 2 | _id.authorityId+_id.clusterId+cleanupAt+_id
@@ -108,3 +112,4 @@ alert_target_limits | config | MongoAlertNotificationStore | migrated | 2 | _id.
 alert_test_quotas | config | MongoAlertNotificationStore | migrated | 2 | _id.authorityId+_id.clusterId+cleanupAt+_id
 alert_node_lifecycles | config | MongoAlertNodeLifecycleStore | migrated | 1 | authorityId+clusterId+phase+nodeId+bootId
 ai_provider_settings | config | MongoConfigurationAiProviderSettingsStore | migrated | 2 | -
+retry_settings | config | MongoRetrySettingsStore | migrated | 1 | -

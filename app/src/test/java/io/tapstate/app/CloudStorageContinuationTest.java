@@ -66,6 +66,8 @@ class CloudStorageContinuationTest {
             when(states.load()).thenAnswer(ignored -> new StorageSetupStateStore.Status(SETUP, phase.get(), 1));
             when(states.loadView()).thenAnswer(ignored -> new StorageSetupStateStore.View(
                     states.load(), bindings.load(), bindings.cachePreparation()));
+            when(configuration.storageStatusRead(anyBoolean())).thenAnswer(ignored ->
+                    new MongoConfigurationDomain.StorageStatusRead(states.loadView(), Optional.empty(), 0, Optional.of(source)));
             when(bindings.complete(SETUP)).thenAnswer(ignored -> { phase.set(StorageSetupStateStore.Phase.COMPLETE); return binding; });
             var artifacts = mock(ArtifactStore.class); when(configuration.artifacts()).thenReturn(artifacts);
             when(artifacts.get("atlas-store")).thenReturn(Optional.of(source));
@@ -294,7 +296,7 @@ class CloudStorageContinuationTest {
                     .when(f.configuration).prepareAuthenticationRecovery(eq(f.cache), any());
             f.root.managedAuthentication();
             assertThat(f.root.runtime().current().orElseThrow().preparation().authScope()).isEqualTo(next.authScope());
-            doThrow(StorageRuntime.unavailable()).when(f.configuration).requireRequestAuthenticationPublished(eq(next), any(MongoReadBudget.class));
+            doThrow(StorageRuntime.unavailable()).when(f.configuration).requestAuthenticationSetup(eq(next), any(MongoReadBudget.class));
             assertThatThrownBy(() -> f.root.authenticateCredentials("tcs_ZGlhZ25vc3RpYw.unverified-secret"))
                     .isInstanceOfSatisfying(TapstateException.class, failure -> assertThat(failure.code()).isEqualTo(ControlError.STORAGE_UNAVAILABLE));
             verify(f.cache, times(1)).prepareFirstAuth(f.grant);
@@ -349,7 +351,7 @@ class CloudStorageContinuationTest {
             assertThatThrownBy(() -> f.continueWith(business)).isInstanceOf(TapstateException.class);
             f.continueWith(business);
             assertThat(f.root.initializationProgress().quotaExceeded()).isFalse();
-            doThrow(StorageRuntime.unavailable()).when(f.configuration).requireRequestAuthenticationPublished(eq(PREPARATION), any(MongoReadBudget.class));
+            doThrow(StorageRuntime.unavailable()).when(f.configuration).requestAuthenticationSetup(eq(PREPARATION), any(MongoReadBudget.class));
             assertThatThrownBy(() -> f.root.authenticateCredentials("tcs_ZGlhZ25vc3RpYw.unverified-secret"))
                     .isInstanceOfSatisfying(TapstateException.class,
                             failure -> assertThat(failure.code()).isEqualTo(ControlError.STORAGE_UNAVAILABLE));

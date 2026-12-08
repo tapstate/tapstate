@@ -1,5 +1,7 @@
 package io.tapstate.app;
 
+import io.tapstate.core.dsl.NodeColumns;
+
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.model.TransformBody;
 import java.util.Map;

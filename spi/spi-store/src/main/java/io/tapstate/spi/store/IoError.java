@@ -95,6 +95,9 @@ public enum IoError implements TapstateErrorCode {
     /** Issued first-state authority has incomplete or inconsistent CACHE history; no counters may be recreated. */
     PIPELINE_STATE_REBUILD_REQUIRED(IoErrorDefinitions.PIPELINE_STATE_REBUILD_REQUIRED),
 
+    /** A new reader requires pre-images that the retained shared capture cannot supply. */
+    SHARED_CAPTURE_SETTINGS_CONFLICT(IoErrorDefinitions.SHARED_CAPTURE_SETTINGS_CONFLICT),
+
     /** Missing canonical capture history requires explicitly confirmed Cluster cache recovery. */
     CAPTURE_STATE_REBUILD_REQUIRED(IoErrorDefinitions.CAPTURE_STATE_REBUILD_REQUIRED),
 
@@ -176,7 +179,29 @@ public enum IoError implements TapstateErrorCode {
     SOURCE_IDENTITY_UNAVAILABLE(IoErrorDefinitions.SOURCE_IDENTITY_UNAVAILABLE),
 
     /** A necessary Source lifecycle revision cannot advance without wrapping or losing ordering. */
-    SOURCE_IDENTITY_EXHAUSTED(IoErrorDefinitions.SOURCE_IDENTITY_EXHAUSTED);
+    SOURCE_IDENTITY_EXHAUSTED(IoErrorDefinitions.SOURCE_IDENTITY_EXHAUSTED),
+
+    /** A pipeline transaction may have committed, so its result must be checked before retrying. */
+    PIPELINE_COMMIT_OUTCOME_UNKNOWN(IoErrorDefinitions.PIPELINE_COMMIT_OUTCOME_UNKNOWN),
+    KEY_MOVE_RECOVERY_UNCERTAIN(IoErrorDefinitions.KEY_MOVE_RECOVERY_UNCERTAIN),
+    KEY_MOVE_NOT_INSTALLED(IoErrorDefinitions.KEY_MOVE_NOT_INSTALLED),
+
+    PIPELINE_CLEAR_UNPROVEN(IoErrorDefinitions.PIPELINE_CLEAR_UNPROVEN),
+
+    /** An accepted clearing Stop still needs this applied resource. */
+    CLEARING_PIPELINE_INPUT_CONFLICT(IoErrorDefinitions.CLEARING_PIPELINE_INPUT_CONFLICT),
+
+    /** A Start that carried a completed clear no longer matches the applied definition. */
+    CLEARED_PIPELINE_START_VERSION_CONFLICT(IoErrorDefinitions.CLEARED_PIPELINE_START_VERSION_CONFLICT),
+
+    /** An earlier shared capture opening left no checkpoint that proves a safe restart. */
+    SHARED_CDC_START_CHECKPOINT_UNPROVEN(IoErrorDefinitions.SHARED_CDC_START_CHECKPOINT_UNPROVEN),
+
+    /** An existing prepared target cannot continue under a different ordered match key. */
+    SYNC_MATCH_CHANGE_UNVERIFIED(IoErrorDefinitions.SYNC_MATCH_CHANGE_UNVERIFIED),
+
+    /** Stopped Nest root replacement exceeds its bounded root-count or byte budget. */
+    NEST_REPLACEMENT_CAPACITY(IoErrorDefinitions.NEST_REPLACEMENT_CAPACITY);
 
     private final ProductErrorDefinition definition;
 

@@ -1,6 +1,7 @@
 package io.tapstate.adapters.pdk;
 
 import io.tapstate.core.common.TapstateException;
+import io.tapstate.core.event.ConvertedValue;
 import io.tapstate.core.event.Envelope;
 import io.tapstate.core.event.Op;
 import io.tapstate.spi.sink.DdlPolicy;
@@ -14,21 +15,25 @@ import io.tapdata.pdk.apis.functions.connector.target.CreateIndexFunction;
 import io.tapstate.spi.sink.WriteMode;
 import io.tapstate.spi.sink.WriteResult;
 import io.tapdata.entity.event.dml.TapRecordEvent;
+import io.tapdata.entity.event.dml.TapUpdateRecordEvent;
 import io.tapdata.entity.schema.TapTable;
 import io.tapdata.pdk.apis.entity.WriteListResult;
 import io.tapdata.pdk.apis.functions.connector.target.WriteRecordFunction;
 
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ThreadFactory;
 import java.util.function.Supplier;
 
 /**
@@ -50,6 +55,10 @@ import java.util.function.Supplier;
  */
 final class PdkSinkWriter implements SinkWriter {
 
+    // PDK alternatives and target transactions can be keyed by thread name on a shared connector.
+    private static final ThreadFactory WRITER_THREADS =
+            Thread.ofPlatform().daemon().name("tapstate-sink-write-", 1).factory();
+
     private final PdkConnector connector;
     private final WriteRecordFunction write;
     private final WriteMode mode;
@@ -61,18 +70,22 @@ final class PdkSinkWriter implements SinkWriter {
     private SinkConfig identityConfig;
     private boolean identityPrepared;
     private final Set<String> verifiedDeferredIdentities = new HashSet<>();
+    private final Set<String> verifiedDeferredSelectedKeys = new HashSet<>();
+    private MongoCatalogFallback catalogFallback;
     // What closing this writer does to its connector: stops and closes it, or - where the connector is shared
     // by the writers of one sink - lets go of this writer's hold on it.
     private final Runnable letGo;
-    private final Map<String, TapTable> tableModels = new LinkedHashMap<>();
+
+    /** Immutable references to the resolved PDK descriptors shared by all batches of this stream. */
+    private record TableDescriptors(TapTable structure, TapTable write, boolean deferredDecimal) { }
+    private final Map<String, TableDescriptors> tableModels = new LinkedHashMap<>();
     // Blocking connector calls must leave the shared async pool available for engine lifecycle callbacks.
     // Publishes worker identity for self-join avoidance; Thread manages its mutable state.
     @SuppressWarnings("java:S3077")
     private volatile Thread writeThread;
     private boolean delivering;
     private final ExecutorService writes = Executors.newSingleThreadExecutor(task -> {
-        Thread thread = new Thread(task, "tapstate-sink-write");
-        thread.setDaemon(true);
+        Thread thread = WRITER_THREADS.newThread(task);
         writeThread = thread;
         return thread;
     });
@@ -173,11 +186,17 @@ final class PdkSinkWriter implements SinkWriter {
 
     /** Prepare selected tables even when their source snapshot contains no rows. */
     void prepareTargets() throws Throwable {
+        prepareTargets(true);
+    }
+
+    private void prepareTargets(boolean opening) throws Throwable {
         connector.underLoader(() -> {
             for (Map.Entry<String, TargetTable> entry : targets.entrySet()) {
                 TargetTable target = projectedTarget(entry.getKey(), entry.getValue());
                 if (target.hasDeferredDecimal()) continue;
-                preparation.prepare(target, tableModel(entry.getKey(), target));
+                TapTable table = tableModel(entry.getKey(), target).structure();
+                if (opening) preparation.prepareAtOpen(target, table);
+                else preparation.prepare(target, table);
             }
             if (identityConfig != null) {
                 PdkTargetIdentityPlanner.verifyEagerTargets(connector, identityConfig, targets, identities, operationObserver);
@@ -187,11 +206,15 @@ final class PdkSinkWriter implements SinkWriter {
         });
     }
 
-    private TapTable tableModel(String stream, TargetTable target) {
+    private TableDescriptors tableModel(String stream, TargetTable target) {
         return tableModels.computeIfAbsent(stream, ignored -> {
             TapTable resolved = TargetTapTable.build(target);
             connector.resolveTargetTypes(resolved);
-            return resolved;
+            boolean deferredDecimal = target.hasDeferredDecimal();
+            if (target.matchFields() == null) return new TableDescriptors(resolved, resolved, deferredDecimal);
+            TapTable writeTable = TargetTapTable.buildForWrite(target);
+            connector.resolveTargetTypes(writeTable);
+            return new TableDescriptors(resolved, writeTable, deferredDecimal);
         });
     }
 
@@ -202,6 +225,7 @@ final class PdkSinkWriter implements SinkWriter {
 
     private io.tapstate.spi.capture.SourceOperationObserver operationObserver=io.tapstate.spi.capture.SourceOperationObserver.NONE;
     PdkSinkWriter withOperationObserver(io.tapstate.spi.capture.SourceOperationObserver observer){operationObserver=java.util.Objects.requireNonNull(observer);preparation.withOperationObserver(observer);return this;}
+    PdkSinkWriter withCatalogFallback(MongoCatalogFallback fallback){catalogFallback=fallback;return this;}
     private void operation(String table,Throwable failure){
         try{operationObserver.completed(table,io.tapstate.spi.capture.SourceOperationObserver.Capability.TARGET_WRITE,failure);}
         catch(RuntimeException unavailable){org.slf4j.LoggerFactory.getLogger(getClass()).warn("Target operation collection is degraded");}
@@ -265,7 +289,7 @@ final class PdkSinkWriter implements SinkWriter {
     private void prepareSnapshotTarget(String stream, TargetTable target) {
         try {
             connector.underLoader(() -> {
-                prepareDeferredTarget(stream, target, tableModel(stream, target));
+                prepareDeferredTarget(stream, target, tableModel(stream, target).structure());
                 return null;
             });
         } catch (TapstateException failure) {
@@ -281,6 +305,10 @@ final class PdkSinkWriter implements SinkWriter {
         if (identity != null && !verifiedDeferredIdentities.contains(stream)) {
             PdkTargetIdentityPlanner.verifyPrepared(connector, identityConfig, targets.get(stream), identity, operationObserver);
             verifiedDeferredIdentities.add(stream);
+        }
+        if (selectedDocumentKey(target) && !verifiedDeferredSelectedKeys.contains(stream)) {
+            PdkSinkKeyConstraints.verifyDeferredSelectedTarget(connector, target, catalogFallback);
+            verifiedDeferredSelectedKeys.add(stream);
         }
     }
 
@@ -298,14 +326,14 @@ final class PdkSinkWriter implements SinkWriter {
                             "append mode rejects a multi-table batch before any connector write"));
                 }
                 if (!batch.keys().isEmpty()) {
-                    if (!identityPrepared) prepareTargets();
+                    if (!identityPrepared) prepareTargets(false);
                     for (String stream : batch.keys().keySet()) {
                         TargetTable target = projectedTarget(stream, targets.get(stream));
-                        if (target.hasDeferredDecimal()) prepareDeferredTarget(stream, target, tableModel(stream, target));
+                        if (target.hasDeferredDecimal()) prepareDeferredTarget(stream, target, tableModel(stream, target).structure());
                     }
                     batch.keys().forEach((stream, keys) -> PdkMongoIdentityGuard.verify(connector, identities.get(stream), keys));
                 }
-                return writeRows(rowsByTable);
+                return writeRows(rowsByTable, batch.move());
             });
         } catch (TapstateException e) {
             throw e;
@@ -315,11 +343,12 @@ final class PdkSinkWriter implements SinkWriter {
     }
 
     private record EncodedBatch(Map<String, List<TapRecordEvent>> rows,
-            Map<String, List<Map<String, Object>>> keys) { }
+            Map<String, List<Map<String, Object>>> keys, TapUpdateRecordEvent move) { }
 
     private EncodedBatch encodedRows(List<Envelope> records) {
         Map<String, List<Map<String, Object>>> keys = new LinkedHashMap<>();
         Map<String, List<TapRecordEvent>> rowsByTable = new LinkedHashMap<>();
+        TapUpdateRecordEvent move = null;
         for (Envelope env : records) {
             if (env.op() == Op.DDL) {
                 if (ddl == DdlPolicy.FAIL) {
@@ -332,11 +361,17 @@ final class PdkSinkWriter implements SinkWriter {
             TargetIdentityPlan identity = identities.get(env.src());
             Envelope row = identity == null ? env : TargetIdentityProjection.apply(identity, env);
             collectDocumentKeys(identity, row, keys);
-            TapRecordEvent encoded = encode(mode == WriteMode.APPEND ? asInsert(row) : row);
+            TargetTable target = projectedTarget(row.src(), targets.get(row.src()));
+            TapRecordEvent encoded = encode(mode == WriteMode.APPEND ? asInsert(row) : row, target);
             verifyDocumentKeys(identity, row, encoded);
+            if (selectedDocumentKey(target) && encoded instanceof TapUpdateRecordEvent update
+                    && PdkMongoKeyMove.changes(connector.connectorId(), target, update)) {
+                if (records.size() != 1) throw new IllegalStateException("A MongoDB key move requires an isolated write");
+                move = update;
+            }
             rowsByTable.computeIfAbsent(env.src(), ignored -> new ArrayList<>()).add(encoded);
         }
-        return new EncodedBatch(rowsByTable, keys);
+        return new EncodedBatch(rowsByTable, keys, move);
     }
 
     private static boolean documentIdentity(TargetIdentityPlan identity) {
@@ -355,15 +390,25 @@ final class PdkSinkWriter implements SinkWriter {
         if (identity != null && documentIdentity(identity)) MongoIdentityKeys.verifyEncoded(connector.conversions(), identity, row, encoded);
     }
 
-    private WriteResult writeRows(Map<String, List<TapRecordEvent>> rowsByTable) throws Throwable {
-        long[] accepted = {0};
+    private WriteResult writeRows(Map<String, List<TapRecordEvent>> rowsByTable, TapUpdateRecordEvent move) throws Throwable {
+        long written = 0;
+        long acknowledgedRows = 0;
         for (Map.Entry<String, List<TapRecordEvent>> entry : rowsByTable.entrySet()) {
             List<TapRecordEvent> rows = entry.getValue();
             TargetTable target = projectedTarget(entry.getKey(), targets.get(entry.getKey()));
-            TapTable table = target != null
-                    ? tableModel(entry.getKey(), target)
-                    : TargetTapTable.bare(rows.get(0).getTableId());
-            preparation.prepareForWrite(target, table);
+            TapTable table;
+            if (target == null) {
+                table = TargetTapTable.bare(rows.get(0).getTableId());
+                preparation.prepareForWrite(null, table);
+            } else {
+                var models = tableModel(entry.getKey(), target);
+                table = models.write();
+                if (target.hasDeferredDecimal()) {
+                    prepareDeferredTarget(entry.getKey(), target, models.structure());
+                } else {
+                    preparation.prepareForWrite(target, models.structure());
+                }
+            }
             if (target != null) {
                 // The connector receives both a table model and record events; its write path may
                 // route by the event table id, so both must name the resolved target collection.
@@ -373,12 +418,27 @@ final class PdkSinkWriter implements SinkWriter {
             // The frozen PDK API stores alternatives by the current thread name.
             writeAlternatives.forEach(connector.context().getConnectorCapabilities()::alternative);
             connector.requireActive();
-            try {write.writeRecord(connector.context(), rows, table,
-                    result -> accepted[0] += accepted(result));}
-            catch(Throwable failure){operation(table.getId(),failure);throw failure;}
-            operation(table.getId(),null);
+            int submittedRows = rows.size();
+            var outcome = new BatchOutcome();
+            try {
+                if (move != null) {
+                    var result = PdkMongoKeyMove.execute(connector, target, move);
+                    operation(table.getId(), null);
+                    return result;
+                }
+                write.writeRecord(connector.context(), rows, table, outcome::accept);
+                if (outcome.failure != null) throw outcome.failure;
+            } catch (Throwable failure) {
+                operation(table.getId(), failure);
+                throw failure;
+            }
+            operation(table.getId(), null);
+            written += outcome.written;
+            // The synchronous writer completed this table's submitted events without errors.
+            // Physical change counts can be lower for no-ops or higher for a key change.
+            if (outcome.reported) acknowledgedRows += submittedRows;
         }
-        return new WriteResult(accepted[0]);
+        return new WriteResult(written, acknowledgedRows);
     }
 
     private TargetTable projectedTarget(String stream, TargetTable original) {
@@ -386,20 +446,81 @@ final class PdkSinkWriter implements SinkWriter {
         return plan == null ? original : plan.target();
     }
 
-    private static long accepted(WriteListResult<TapRecordEvent> result) {
-        return result.getInsertedCount() + result.getModifiedCount() + result.getRemovedCount();
+    private static final class BatchOutcome {
+        private long written;
+        private boolean reported;
+        private Throwable failure;
+
+        void accept(WriteListResult<TapRecordEvent> result) {
+            var errors = result.getErrorMap();
+            if (failure == null && errors != null && !errors.isEmpty()) {
+                failure = errors.values().iterator().next();
+                if (failure == null) failure = new IllegalStateException("Connector rejected a row without a cause");
+            }
+            written += result.getInsertedCount() + result.getModifiedCount() + result.getRemovedCount();
+            reported = true;
+        }
     }
 
-    private TapRecordEvent encode(Envelope env) {
-        TargetTable target = projectedTarget(env.src(), targets.get(env.src()));
-        var fields = target == null ? Map.<String, io.tapdata.entity.schema.TapField>of()
-                : tableModel(env.src(), target).getNameFieldMap();
-        if (target != null && target.hasDeferredDecimal()) {
+    private boolean selectedDocumentKey(TargetTable target) {
+        return target != null && target.matchFields() != null && PdkTargetIdentityPlanner.hasFlexibleColumns(connector.connectorId());
+    }
+
+    private TapRecordEvent encode(Envelope env, TargetTable target) {
+        if (selectedDocumentKey(target)) {
+            requireImmutableDocumentId(target, env);
+        }
+        var models = target == null ? null : tableModel(env.src(), target);
+        var fields = models == null ? Map.<String, io.tapdata.entity.schema.TapField>of()
+                : models.write().getNameFieldMap();
+        if (models != null && models.deferredDecimal()) {
             return (TapRecordEvent) TapEventCodec.encode(env, connector.conversions(),
                     PdkDeferredDecimal.fields(target, fields, env.before()),
                     PdkDeferredDecimal.fields(target, fields, env.after()));
         }
         return (TapRecordEvent) TapEventCodec.encode(env, connector.conversions(), fields);
+    }
+
+    /** Validate the whole batch before the connector can apply the preceding writes or modifier. */
+    private void requireImmutableDocumentId(TargetTable target, Envelope row) {
+        boolean changesId = row.op() == Op.UPDATE && row.before() != null && row.after() != null
+                && row.before().containsKey("_id") && row.after().containsKey("_id")
+                && !sameDocumentId(row.before().get("_id"), row.after().get("_id"));
+        if (!changesId && (row.op() == Op.DELETE || row.removed().isEmpty()
+                || row.removed().stream().noneMatch(field -> field.equals("_id") || field.startsWith("_id.")))) return;
+        throw new TapstateException(ConnectorError.TARGET_IDENTITY_CHECK_FAILED, Map.of(
+                "connector", connector.connectorId(), "table", target.name(), "detail", "cannot change or remove immutable _id"), null);
+    }
+
+    /** A BSON document's field order is part of its identity, including documents nested inside it. */
+    private static boolean sameDocumentId(Object before, Object after) {
+        if (before == after) return true;
+        if (before instanceof Map<?, ?> left && after instanceof Map<?, ?> right) {
+            if (left.size() != right.size()) return false;
+            var next = right.entrySet().iterator();
+            for (var field : left.entrySet()) {
+                var other = next.next();
+                if (!Objects.equals(field.getKey(), other.getKey())
+                        || !sameDocumentId(field.getValue(), other.getValue())) return false;
+            }
+            return true;
+        }
+        if (before instanceof Collection<?> left && after instanceof Collection<?> right) {
+            if (left.size() != right.size()) return false;
+            var next = right.iterator();
+            for (Object item : left) {
+                if (!sameDocumentId(item, next.next())) return false;
+            }
+            return true;
+        }
+        if (before instanceof ConvertedValue left && after instanceof ConvertedValue right) {
+            return Objects.equals(left.originType(), right.originType())
+                    && Objects.equals(left.valueKind(), right.valueKind())
+                    && Objects.equals(left.typeDescription(), right.typeDescription())
+                    && Objects.equals(left.temporalDescription(), right.temporalDescription())
+                    && sameDocumentId(left.value(), right.value());
+        }
+        return Objects.deepEquals(before, after);
     }
 
     /** Reforge a row envelope into an insert (append mode): the row's payload becomes an inserted row. */

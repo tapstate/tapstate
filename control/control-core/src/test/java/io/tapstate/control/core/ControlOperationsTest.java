@@ -21,8 +21,9 @@ class ControlOperationsTest {
                         "storage.status", "storage.test", "storage.setup.commit", "storage.setup.status", "storage.setup.activate", "storage.recovery.plan", "storage.recovery.confirm", "storage.recovery.status",
                         "configuration.export", "configuration.import.preflight", "configuration.import.commit", "configuration.import.status",
                         "ai-provider.get", "ai-provider.replace", "ai-provider.select", "ai-provider.delete", "ai-provider.check", "ai-provider.models",
+                        "retry-settings.get", "retry-settings.replace",
                         "pipeline-draft.assistant", "pipeline-draft.assistant-validate",
-                        "system.version",
+                        "system.version", "system.pdk-version",
                         "artifact.apply",
                         "artifact.validate",
                         "artifact.get",
@@ -38,7 +39,7 @@ class ControlOperationsTest {
                         "source.delete",
                         "sample-source.list",
                         "sample-source.install",
-                        "state-store.connect",
+                        "state-store.connect", "state-store.connection-uri",
                         "connection.test",
                         "connection.test-result",
                         "connection.discover-schema",
@@ -47,6 +48,8 @@ class ControlOperationsTest {
                         "connector.list",
                         "connector.get",
                         "connector.icon",
+                        "connector-center.list", "connector-center.refresh", "connector-center.download",
+                        "connector-center.operation", "connector-center.upload",
                         "data-browser.collections",
                         "data-browser.find",
                         "data-browser.stats",
@@ -59,6 +62,7 @@ class ControlOperationsTest {
                         "pipeline.get",
                         "pipeline.layout.get",
                         "pipeline.layout.update",
+                        "pipeline.id-availability",
                         "pipeline.create",
                         "pipeline.update",
                         "pipeline-draft.list",
@@ -66,7 +70,7 @@ class ControlOperationsTest {
                         "pipeline-draft.create",
                         "pipeline-draft.replace",
                         "pipeline-draft.delete",
-                        "pipeline-draft.preview",
+                        "pipeline-draft.preview", "pipeline-draft.node-models",
                         "pipeline.preview",
                         "pipeline-draft.publish",
                         "pipeline-draft.rebase",
@@ -76,9 +80,11 @@ class ControlOperationsTest {
                         "pipeline.pause",
                         "pipeline.resume",
                         "pipeline.status",
+                        "pipeline.run-progress",
                         "pipeline.metrics",
                         "pipeline.snapshot",
                         "pipeline.logs",
+                        "pipeline.log-level",
                         "pipeline.metrics.history",
                         "pipeline.explain",
                         "pipeline.position",
@@ -132,6 +138,26 @@ class ControlOperationsTest {
         assertThat(registry.resolve("connector.list").scope()).isEqualTo(Scope.READ);
         assertThat(registry.resolve("connector.get").scope()).isEqualTo(Scope.READ);
         assertThat(registry.resolve("connector.icon").scope()).isEqualTo(Scope.READ);
+        for (String id : List.of("connector-center.list", "connector-center.operation")) {
+            assertThat(registry.resolve(id).scope()).isEqualTo(Scope.READ);
+            assertThat(registry.resolve(id).audited()).isFalse();
+        }
+        for (String id : List.of("connector-center.refresh", "connector-center.download", "connector-center.upload")) {
+            assertThat(registry.resolve(id).scope()).isEqualTo(Scope.ADMIN);
+            assertThat(registry.resolve(id).audited()).isTrue();
+        }
+        for (Operation operation : registry.all()) {
+            Scope cloudScope = switch (operation.id()) {
+                case "connector-center.refresh", "connector-center.download" -> Scope.WRITE;
+                default -> operation.scope();
+            };
+            assertThat(ControlOperations.requiredScope(operation, CredentialType.CLOUD_SESSION))
+                    .as(operation.id()).isEqualTo(cloudScope);
+            assertThat(ControlOperations.requiredScope(operation, CredentialType.HUMAN_JWT))
+                    .as(operation.id()).isEqualTo(operation.scope());
+            assertThat(ControlOperations.requiredScope(operation, CredentialType.MACHINE_TOKEN))
+                    .as(operation.id()).isEqualTo(operation.scope());
+        }
         // the three data-browser verbs look at what a declared source's own database holds. They read
         // through to the connector and persist nothing at all — not even the result, unlike the two
         // connection probes — so they are read-scoped.
@@ -150,10 +176,11 @@ class ControlOperationsTest {
         // read faces; read-scoped, unaudited.
         for (String id : List.of(
                 "pipeline.list", "pipeline.catalog", "pipeline.get", "pipeline.layout.get", "pipeline.status", "pipeline.metrics",
-                "pipeline.snapshot", "pipeline.logs", "pipeline.metrics.history", "pipeline.explain",
+                "pipeline.snapshot", "pipeline.logs", "pipeline.metrics.history", "pipeline.explain", "pipeline.run-progress",
                 "pipeline.start-checks")) {
             assertThat(registry.resolve(id).scope()).as(id).isEqualTo(Scope.READ);
         }
+        assertThat(registry.resolve("pipeline.log-level").scope()).isEqualTo(Scope.WRITE);
         for (String id : List.of("user.create", "user.passwd", "user.list", "token.create", "token.revoke", "token.list")) {
             assertThat(registry.resolve(id).scope()).as(id).isEqualTo(Scope.ADMIN);
         }
@@ -181,6 +208,7 @@ class ControlOperationsTest {
                         "pipeline.update",
                         "pipeline.delete",
                         "pipeline.create",
+                        "pipeline.log-level",
                         "user.create",
                         "user.passwd",
                         "token.create",
@@ -227,13 +255,19 @@ class ControlOperationsTest {
 
     @Test
     void theRegistryOpensEveryUsableOperationOnCliAndKeepsTheRevealReservationClosed() {
-        // The cluster context and Cloud-session provider selection are REST-only. The reveal
-        // reservation stays unpublished until its dedicated authorizer exists.
-        assertThat(registry.exposedOn(Frontend.CLI)).hasSize(88);
+        // Console-only operations stay out of CLI. The reveal reservation stays unpublished
+        // until its dedicated authorizer exists.
+        assertThat(registry.exposedOn(Frontend.CLI)).hasSize(90);
         assertThat(registry.all()).filteredOn(op -> !"source.reveal-config".equals(op.id())
+                && !"state-store.connection-uri".equals(op.id())
+                && !"system.pdk-version".equals(op.id())
                 && !"cluster.context".equals(op.id()) && !"pipeline.delete".equals(op.id())
-                && !"ai-provider.select".equals(op.id())
-                && !op.id().startsWith("validation.") && !op.id().startsWith("alert.")).allSatisfy(op ->
+                && !"pipeline.id-availability".equals(op.id())
+                && !"pipeline.run-progress".equals(op.id())
+                && !"ai-provider.select".equals(op.id()) && !op.id().startsWith("retry-settings.")
+                && !op.id().startsWith("validation.") && !op.id().startsWith("alert.")
+                && !op.id().startsWith("connector-center.")).allSatisfy(op ->
+
                 assertThat(op.exposure()).as(op.id()).containsEntry(Frontend.CLI, Maturity.CURRENT));
         assertThat(registry.all()).filteredOn(op -> op.id().startsWith("alert.")).hasSize(15).allSatisfy(op ->
                 assertThat(op.exposure()).containsOnlyKeys(Frontend.REST));
@@ -242,6 +276,13 @@ class ControlOperationsTest {
                 .containsEntry(Frontend.REST, Maturity.CURRENT).doesNotContainKey(Frontend.CLI);
         assertThat(registry.resolve("ai-provider.select").exposure())
                 .containsEntry(Frontend.REST, Maturity.CURRENT).containsOnlyKeys(Frontend.REST);
+        var availability = registry.resolve("pipeline.id-availability");
+        assertThat(availability.exposure()).containsExactlyEntriesOf(Map.of(Frontend.REST, Maturity.CURRENT));
+        assertThat(availability.scope()).isEqualTo(Scope.WRITE);
+        assertThat(availability.audited()).isFalse();
+        assertThat(registry.resolve("retry-settings.get").scope()).isEqualTo(Scope.ADMIN);
+        assertThat(registry.resolve("retry-settings.replace").scope()).isEqualTo(Scope.ADMIN);
+        assertThat(registry.resolve("retry-settings.replace").audited()).isTrue();
     }
 
     @Test
@@ -285,20 +326,25 @@ class ControlOperationsTest {
         assertThat(registry.exposedOn(Frontend.REST, Maturity.GA))
                 .extracting(Operation::id)
                 .containsExactlyInAnyOrder(
+                        "system.pdk-version",
+                        "connector-center.list", "connector-center.refresh", "connector-center.download",
+                        "connector-center.operation", "connector-center.upload",
                         "validation.evaluate", "validation.save", "validation.get", "validation.schedule-preview",
                         "validation.start", "validation.progress", "validation.stop", "validation.history",
                         "validation.report", "validation.roots", "validation.root", "validation.schedule-disable",
                         "alert.rule-preview", "alert.route-preview", "alert.catalog", "alert.resources", "alert.center", "alert.detail", "alert.deliveries", "alert.health", "alert.configuration.list", "alert.configuration.save", "alert.configuration.retire", "alert.preview", "alert.test", "alert.test-result", "alert.retry",
                         "ai-provider.get", "ai-provider.replace", "ai-provider.select", "ai-provider.delete", "ai-provider.check", "ai-provider.models",
+                        "retry-settings.get", "retry-settings.replace",
                         "pipeline-draft.assistant", "pipeline-draft.assistant-validate",
-                        "sample-source.list", "sample-source.install", "state-store.connect",
+                        "sample-source.list", "sample-source.install", "state-store.connect", "state-store.connection-uri",
                         "storage.status", "storage.test", "storage.setup.commit", "storage.setup.status", "storage.setup.activate", "storage.recovery.plan", "storage.recovery.confirm", "storage.recovery.status",
                         "configuration.export", "configuration.import.preflight", "configuration.import.commit", "configuration.import.status",
                         "cluster.context", "view.list",
                         "pipeline-draft.list", "pipeline-draft.get", "pipeline-draft.create",
-                        "pipeline-draft.replace", "pipeline-draft.delete", "pipeline-draft.preview",
+                        "pipeline-draft.replace", "pipeline-draft.delete", "pipeline-draft.preview", "pipeline-draft.node-models",
                         "pipeline.preview",
-                        "pipeline-draft.publish", "pipeline-draft.rebase", "pipeline.catalog", "pipeline.delete");
+                        "pipeline-draft.publish", "pipeline-draft.rebase", "pipeline.catalog", "pipeline.delete",
+                        "pipeline.id-availability", "pipeline.run-progress");
     }
 
     /**

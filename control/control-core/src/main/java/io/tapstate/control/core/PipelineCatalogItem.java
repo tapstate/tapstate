@@ -19,12 +19,27 @@ public record PipelineCatalogItem(
         Instant updatedAt,
         String contentHash,
         boolean hasArtifact,
-        Status status) {
+        Status status,
+        SyncLag syncLag) {
+
+    public PipelineCatalogItem(String id, String name, String description, String mode, Long revision,
+            Instant updatedAt, String contentHash, boolean hasArtifact, Status status) {
+        this(id, name, description, mode, revision, updatedAt, contentHash, hasArtifact, status, null);
+    }
 
     public PipelineCatalogItem {
         Objects.requireNonNull(id, "id");
         Objects.requireNonNull(name, "name");
         Objects.requireNonNull(status, "status");
+    }
+
+    /** A positive observation is a lower bound on lag, limited to CDC writes visible at the sink. */
+    public record SyncLag(SyncLagState state, Long lowerBoundMillis, Instant observedAt) {
+    }
+
+    public enum SyncLagState {
+        BEHIND,
+        UNKNOWN
     }
 
     /** Runtime truth and the current lifecycle target, exposed together so a list can show in-flight changes. */
@@ -35,7 +50,14 @@ public record PipelineCatalogItem(
             PipelineState observedState,
             ObservationFailure failure,
             Instant observedAt,
-            IntentReadFailure intentReadFailure) {
+            IntentReadFailure intentReadFailure,
+            StopState stopState) {
+
+        public Status(DisplayState state, UiState displayState, PipelineState desiredState,
+                PipelineState observedState, ObservationFailure failure, Instant observedAt,
+                IntentReadFailure intentReadFailure) {
+            this(state, displayState, desiredState, observedState, failure, observedAt, intentReadFailure, null);
+        }
 
         public Status(DisplayState state, UiState displayState, PipelineState desiredState,
                 PipelineState observedState, ObservationFailure failure, Instant observedAt) {
@@ -46,6 +68,12 @@ public record PipelineCatalogItem(
                 ObservationFailure failure, Instant observedAt) {
             this(state, UiState.of(state, true), desiredState, observedState, failure, observedAt, null);
         }
+    }
+
+    public enum StopState {
+        CLEARING,
+        RETAINED,
+        CLEARED
     }
 
     /** A coded failure to read lifecycle intent, carried separately from runtime observation facts. */

@@ -1,8 +1,11 @@
 package io.tapstate.control.core;
 
-import io.tapstate.core.model.Resource;
+import io.tapstate.core.common.TapstateErrorCode;
+import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.model.PipelineResource;
+import io.tapstate.core.model.Resource;
 import io.tapstate.core.model.canonical.CanonicalWriter;
+import io.tapstate.spi.store.IoError;
 import io.tapstate.spi.store.PipelineDraft;
 import io.tapstate.spi.store.PipelineDraftMutation;
 import io.tapstate.spi.store.PipelineDraftStore;
@@ -15,8 +18,8 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Optional;
 import java.util.Objects;
+import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -27,6 +30,58 @@ class PipelineDraftServiceTest {
     private final MemoryDraftStore store = new MemoryDraftStore();
     private final PipelineDraftService service = new PipelineDraftService(store,
             new PipelineDraftCompiler(), new CanonicalWriter(), Clock.fixed(NOW, ZoneOffset.UTC), null, null);
+
+    @Test
+    void exactOccupancyDoesNotReadDefinitionsAndLookupFailuresCannotBecomeAvailable() {
+        var exactStore = new MemoryDraftStore() {
+            private int observations;
+
+            @Override public Optional<Boolean> idOccupied(String id) {
+                assertThat(id).isEqualTo("orders");
+                return switch (++observations) {
+                    case 1 -> Optional.of(false);
+                    case 2 -> Optional.of(true);
+                    default -> throw new IllegalStateException("primary unavailable");
+                };
+            }
+
+            @Override public Optional<PipelineDraft> get(String id) {
+                throw new AssertionError("availability must not read the draft body");
+            }
+        };
+        var service = new PipelineDraftService(exactStore);
+        assertThat(service.idAvailable("orders")).isTrue();
+        assertThat(service.idAvailable("orders")).isFalse();
+        assertThatThrownBy(() -> service.idAvailable("orders")).hasMessage("primary unavailable");
+    }
+
+    @Test
+    void findSummaryDelegatesToMetadataProjectionWithoutReadingFullBody() {
+        var summary = new io.tapstate.spi.store.PipelineDraftSummary(
+                "orders", PipelineDraft.Mode.DAG, "Orders", null, 3, null, null, null, NOW, NOW, "alice");
+        var summaryStore = new MemoryDraftStore() {
+            @Override public Optional<io.tapstate.spi.store.PipelineDraftSummary> findSummary(String id) {
+                return "orders".equals(id) ? Optional.of(summary) : Optional.empty();
+            }
+
+            @Override public Optional<PipelineDraft> get(String id) {
+                throw new AssertionError("summary lookup must not read the full draft body");
+            }
+        };
+        var summaryService = new PipelineDraftService(summaryStore);
+        assertThat(summaryService.findSummary("orders")).contains(summary);
+        assertThat(summaryService.findSummary("missing")).isEmpty();
+    }
+
+    @Test
+    void validatesCanonicalIdsAndNeverAssumesAnUnwiredPortableStoreIsFree() {
+        for (String id : new String[]{null, "   ", "a.b", "a\nb"}) {
+            assertThatThrownBy(() -> service.idAvailable(id))
+                    .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class, failure ->
+                            assertThat(failure.code()).isEqualTo(ControlError.MALFORMED_REQUEST));
+        }
+        assertThatThrownBy(() -> service.idAvailable("valid id")).hasMessage("artifact store is not configured");
+    }
 
     @Test
     void createAssignsInitialRevisionAndServerOwnedMetadata() {
@@ -181,6 +236,43 @@ class PipelineDraftServiceTest {
     }
 
     @Test
+    void rejectsNewPaddedWizardMarkersOnCreateSaveAndCandidatePreview() {
+        List<PipelineDraft> padded = List.of(draftWithMapMarker("\u00A0is_deleted"), draftWithMapMarker("is_deleted "));
+        for (PipelineDraft draft : padded) {
+            assertThatThrownBy(() -> service.create(draft)).hasMessageContaining("softDelete");
+        }
+
+        PipelineDraft current = draftWithMapMarker("is_deleted");
+        store.seed(current);
+        for (PipelineDraft draft : padded) {
+            assertThatThrownBy(() -> service.save("orders", 1, draft)).hasMessageContaining("softDelete");
+            assertThatThrownBy(() -> service.previewCandidate("orders", draft)).hasMessageContaining("softDelete");
+        }
+        assertThat(store.get("orders")).contains(current);
+    }
+
+    @Test
+    void retainsAnExistingPaddedWizardMarkerWhenTheDraftIsEdited() {
+        PipelineDraft existing = draftWithMapMarker(" is_deleted ");
+        store.seed(existing);
+
+        assertThat(service.save("orders", 1, existing)).isEqualTo(PipelineDraftMutation.REPLACED);
+        assertThat(store.get("orders").orElseThrow().wizard().transforms().getFirst().softDelete())
+                .isEqualTo(" is_deleted ");
+        assertThat(new CanonicalWriter().write(service.previewCandidate("orders", existing)))
+                .contains("soft_delete: \" is_deleted \"");
+    }
+
+    private static PipelineDraft draftWithMapMarker(String marker) {
+        PipelineDraft template = draft(1, "alice", null, null, null, NOW, NOW);
+        PipelineDraft.Wizard wizard = new PipelineDraft.Wizard(template.wizard().root(), List.of(),
+                List.of(new PipelineDraft.Transform("mark-deleted", "map", Map.of(), marker)),
+                template.wizard().output());
+        return new PipelineDraft("orders", 1, 1, PipelineDraft.Mode.WIZARD, "Orders", "", null, wizard,
+                null, null, null, NOW, NOW, "alice");
+    }
+
+    @Test
     void previewCandidateValidatesCanonicalDslExpressionsAndPreservesTheCodedCause() {
         PipelineDraft current = draft(4, "alice", null, null, null, NOW, NOW);
         store.seed(current);
@@ -285,6 +377,116 @@ class PipelineDraftServiceTest {
     }
 
     @Test
+    void publicationWithoutAModelProviderPreservesTheDraftWithItsExplicitSelection() {
+        var template = draft(6, "alice", null, null, null, NOW, NOW);
+        var output = new PipelineDraft.Output("atlas", Map.of("sourceId", "atlas", "table", "orders", "matchFields", List.of("order_no")));
+        var candidate = new PipelineDraft("orders", 1, 6, PipelineDraft.Mode.WIZARD, "Orders", "", null,
+                new PipelineDraft.Wizard(template.wizard().root(), List.of(), List.of(), output),
+                null, null, null, NOW, NOW, "alice");
+        store.seed(candidate);
+        assertThatThrownBy(() -> service.publish("orders", 6, null, "alice"))
+                .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class,
+                        error -> assertThat(error.code()).isEqualTo(PipelineDraftError.INVALID));
+        assertThat(store.lastPublication).isNull();
+        assertThat(store.get("orders")).contains(candidate);
+    }
+
+    @Test
+    void observesFirstPublicationStartsAndConfirmedResultsWithoutCountingUpdates() {
+        var events = new ArrayList<String>();
+        var publications = new MemoryDraftStore() {
+            private boolean refuseWrite = true;
+
+            @Override public PipelineDraftMutation publish(PipelineDraft.Publication publication) {
+                events.add("write");
+                if (refuseWrite) {
+                    refuseWrite = false;
+                    return PipelineDraftMutation.ARTIFACT_CONFLICT;
+                }
+                return super.publish(publication);
+            }
+        };
+        publications.seed(draft(6, "alice", null, null, null, NOW, NOW));
+        var observed = new PipelineDraftService(publications).onFirstPublicationAttempt(retry -> {
+            events.add("start");
+            return new PipelineDraftService.FirstPublicationAttempt() {
+                @Override public void created(PipelineResource definition) {
+                    events.add("created " + definition.id());
+                }
+
+                @Override public void failed(TapstateErrorCode code, Phase phase, PipelineResource definition) {
+                    events.add(phase + " " + code.code());
+                }
+            };
+        });
+
+        assertThat(observed.publish("orders", 5, null, "alice").mutation()).isEqualTo(PipelineDraftMutation.REVISION_CONFLICT);
+        assertThat(observed.publish("orders", 6, null, "alice").mutation()).isEqualTo(PipelineDraftMutation.ARTIFACT_CONFLICT);
+        var created = observed.publish("orders", 6, null, "alice");
+        assertThat(created.mutation()).isEqualTo(PipelineDraftMutation.PUBLISHED);
+        publications.seed(draft(7, "alice", created.artifactHash(), 6L, created.artifactHash(), NOW, NOW));
+        assertThat(observed.publish("orders", 7, created.artifactHash(), "alice").mutation()).isEqualTo(PipelineDraftMutation.PUBLISHED);
+
+        assertThat(events).containsExactly("start", "REQUEST_VALIDATION " + PipelineDraftError.REVISION_CONFLICT.code(),
+                "start", "write", "ARTIFACT_WRITE " + PipelineDraftError.ARTIFACT_CONFLICT.code(),
+                "start", "write", "created orders", "write");
+    }
+
+    @Test
+    void reportsAConfirmedPublicationRollbackOnceAndPreservesTheOriginalFailure() {
+        for (var refusal : List.of(
+                new TapstateException(IoError.PIPELINE_INTENT_FENCED, Map.of(), null),
+                new TapstateException(IoError.DOCUMENT_TOO_LARGE, Map.of("id", "orders"), null))) {
+            var publications = new MemoryDraftStore() {
+                @Override public Published publishWithGeneration(PipelineDraft.Publication publication) { throw refusal; }
+            };
+            publications.seed(draft(6, "alice", null, null, null, NOW, NOW));
+            var events = new ArrayList<String>();
+            var observed = new PipelineDraftService(publications).onFirstPublicationAttempt(retry -> {
+                events.add("start");
+                return new PipelineDraftService.FirstPublicationAttempt() {
+                    @Override public void created(PipelineResource definition) { events.add("success"); }
+                    @Override public void failed(TapstateErrorCode failure, Phase phase, PipelineResource definition) {
+                        assertThat(failure).isSameAs(refusal.code());
+                        assertThat(phase).isEqualTo(Phase.ARTIFACT_WRITE);
+                        assertThat(definition.id()).isEqualTo("orders");
+                        events.add("failed");
+                    }
+                };
+            });
+
+            assertThatThrownBy(() -> observed.publish("orders", 6, null, "alice")).isSameAs(refusal);
+            assertThat(events).containsExactly("start", "failed");
+        }
+    }
+
+    @Test
+    void doesNotReportAnUncertainCommitAsAFailedCreation() {
+        for (var uncertain : List.of(
+                new TapstateException(IoError.PIPELINE_COMMIT_OUTCOME_UNKNOWN, Map.of("pipeline", "orders"), null),
+                new TapstateException(IoError.STORE_UNAVAILABLE, Map.of("detail", "unconfirmed transport"), null),
+                new IllegalStateException("programmer failure fixture"))) {
+            var publications = new MemoryDraftStore() {
+                @Override public PipelineDraftMutation publish(PipelineDraft.Publication publication) {
+                    throw uncertain;
+                }
+            };
+            publications.seed(draft(6, "alice", null, null, null, NOW, NOW));
+            var observed = new PipelineDraftService(publications).onFirstPublicationAttempt(retry -> new PipelineDraftService.FirstPublicationAttempt() {
+                @Override public void created(PipelineResource definition) {
+                    throw new AssertionError("unconfirmed creation sent a success event");
+                }
+
+                @Override public void failed(TapstateErrorCode code, Phase phase, PipelineResource definition) {
+                    throw new AssertionError("unconfirmed creation sent a failure event");
+                }
+            });
+
+            assertThatThrownBy(() -> observed.publish("orders", 6, null, "alice")).isSameAs(uncertain);
+        }
+    }
+
+    @Test
     void previewsAndPublishesWizardJavaScriptAndUnwind() {
         PipelineDraft template = draft(6, "alice", null, null, null, NOW, NOW);
         PipelineDraft complete = new PipelineDraft(template.pipelineId(), template.schemaVersion(),
@@ -346,7 +548,7 @@ class PipelineDraftServiceTest {
                 baseHash, publishedRevision, publishedHash, createdAt, updatedAt, updatedBy);
     }
 
-    private static final class MemoryDraftStore implements PipelineDraftStore {
+    private static class MemoryDraftStore implements PipelineDraftStore {
         private final Map<String, PipelineDraft> drafts = new LinkedHashMap<>();
         private final Map<String, Long> lastRevision = new LinkedHashMap<>();
         private PipelineDraft.Publication lastPublication;

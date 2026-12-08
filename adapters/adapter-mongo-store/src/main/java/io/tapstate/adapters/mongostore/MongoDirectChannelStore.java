@@ -8,7 +8,7 @@ import io.tapstate.core.event.ChainPosition;
 import io.tapstate.core.event.SourceOrder;
 import io.tapstate.spi.store.*;
 import org.bson.Document;
-import java.time.Duration;
+import java.time.Instant;
 import java.util.*;
 import java.util.function.BiFunction;
 
@@ -18,29 +18,27 @@ public final class MongoDirectChannelStore implements DirectChannelStore {
     private final MongoDatabase database;
     private final CacheBusinessScope scope;
     private final Runnable requireActive;
-    private final Duration retention;
 
-    MongoDirectChannelStore(MongoClient client,MongoDatabase database,CacheBusinessScope scope,Runnable requireActive,Duration retention) {
+    MongoDirectChannelStore(MongoClient client,MongoDatabase database,CacheBusinessScope scope,Runnable requireActive) {
         this.client = Objects.requireNonNull(client,"client"); this.database = Objects.requireNonNull(database,"database");
         this.scope = Objects.requireNonNull(scope,"scope"); this.requireActive = Objects.requireNonNull(requireActive,"requireActive");
-        this.retention = MongoCacheMetadataStructure.requireRetention(retention);
     }
     @Override public DirectChannelStore guardedBy(Runnable additional) {
         Objects.requireNonNull(additional,"requireActive");
-        return new MongoDirectChannelStore(client,database,scope,() -> { requireActive.run(); additional.run(); },retention);
+        return new MongoDirectChannelStore(client,database,scope,() -> { requireActive.run(); additional.run(); });
     }
     @Override public DirectChannelProgress load(DirectChannelContext context) { return transaction(context,null,(session,held) -> held.value()); }
     @Override public Optional<Control> control(DirectChannelContext context,String table){
         Objects.requireNonNull(context);if(table==null||table.isBlank()||table.length()>512)throw unavailable(context);
         if(!scope.equals(new CacheBusinessScope(context.scope().clusterId(),context.scope().bindingVersion(),context.scope().cacheIncarnation())))throw fenced();
-        var access=new MongoCachePipelineAccess(client,database,context.scope(),null,requireActive,retention);
-        return access.validationControlTransaction(SystemCollections.DIRECT_CHANNEL_OFFSETS,session->{
-            new MongoCacheMetadataStructure(database,retention).verifyDirect();MongoPipelineSourcePreparations.requireDirectTable(session,database,context,table);
+        var access=new MongoCachePipelineAccess(client,database,context.scope(),null,requireActive);
+        return access.validationControlTransaction(session -> {
+            MongoPipelineSourcePreparations.requireDirectTable(session,database,context,table);
             var projection=new Document("formatVersion",1).append("revision",1).append("current.epoch",1).append("current.captureFence",1).append("current.pipelineFence",1)
                     .append("currentType",new Document("$type","$current")).append("tablesType",new Document("$type","$tables"))
                     .append("selected",new Document("$in",List.of(new Document("$literal",table),new Document("$ifNull",List.of("$tables",List.of())))));
             var row=MongoValidationMetadata.read(session,SystemCollections.DIRECT_CHANNEL_OFFSETS.on(database),new Document("_id",MongoDirectChannelRecords.id(context)),projection,64*1024);
-            if(row==null||!context.equals(MongoDirectChannelRecords.context(row.get("_id",Document.class)))||!Integer.valueOf(1).equals(row.get("formatVersion"))
+            if(row==null||!context.equals(MongoDirectChannelRecords.context(row.get("_id",Document.class)))||!MongoDirectChannelRecords.supportsProgressVersion(row.get("formatVersion"))
                     ||!(row.get("revision") instanceof Long revision)||revision<0||revision==Long.MAX_VALUE||!"array".equals(row.get("tablesType"))||!(row.get("selected") instanceof Boolean selected))throw unavailable(context);
             if("null".equals(row.get("currentType")))return Optional.empty();
             if(!"object".equals(row.get("currentType"))||!(row.get("current") instanceof Document current)||!(current.get("epoch") instanceof Long epoch)||epoch<1||epoch==Long.MAX_VALUE)throw unavailable(context);
@@ -72,7 +70,60 @@ public final class MongoDirectChannelStore implements DirectChannelStore {
             return OptionalLong.of(current.epoch());
         });
     }
-    @Override public boolean confirmAnchor(DirectChannelContext context,long epoch,String sourcePosition,WorkloadClaimFence capture,WorkloadClaimFence pipeline) {
+    @Override public void beginRetainedCaptures(Map<String, DirectChannelProgress> stopped,
+            Map<String, WorkloadClaimFence> captures, WorkloadClaimFence pipeline, SinkPreparationStore.MatchFieldChange change) {
+        var expected = Map.copyOf(stopped);
+        var owners = Map.copyOf(captures);
+        if (expected.isEmpty() || !owners.keySet().equals(expected.keySet()) || pipeline == null) throw fenced();
+        var original = expected.values().iterator().next().context().scope();
+        if (!scope.equals(new CacheBusinessScope(original.clusterId(), original.bindingVersion(), original.cacheIncarnation()))) {
+            throw fenced();
+        }
+        var access = new MongoCachePipelineAccess(client, database, original, pipeline, requireActive);
+        access.stateTransaction(true, session -> {
+            if (expected.size() != change.original().sourceHashes().size()) throw fenced();
+            boolean retry = stageRetained(session, expected, owners, pipeline, change);
+            new MongoSinkPreparationStore(access).switchMatchFields(session, change, retry);
+            return null;
+        });
+    }
+
+    boolean stageRetained(ClientSession session, Map<String, DirectChannelProgress> expected,
+            Map<String, WorkloadClaimFence> owners, WorkloadClaimFence pipeline, SinkPreparationStore.MatchFieldChange change) {
+        var roster = change.original().directChannels();
+        if (expected.isEmpty() || !owners.keySet().equals(expected.keySet()) || roster.size() != expected.size()) {
+            throw fenced();
+        }
+        Boolean retry = null;
+        for (var prepared : roster) {
+            var context = prepared.context();
+            var source = context.sourceId();
+            var previous = expected.get(source);
+            var capture = owners.get(source);
+            requireCapture(context, capture);
+            if (previous == null || !context.equals(previous.context()) || !prepared.tables().equals(previous.tables())
+                    || previous.current() == null || previous.current().anchor() == null
+                    || previous.current().pendingCount() != 0 || previous.retained() != null
+                    || previous.pendingStartAt() != null || previous.resumeOverride() != null
+                    || previous.epoch() >= Long.MAX_VALUE - 1 || previous.writerRun() == null
+                    || previous.current().pipelineFence().executionGeneration() >= pipeline.executionGeneration()) {
+                throw unavailable(context);
+            }
+            proveCapture(session, capture);
+            var actual = held(session, context, prepared).value();
+            var token = previous.resumeToken();
+            var window = new DirectCaptureWindow(previous.epoch() + 1, capture, pipeline, token, 0, 0, null, null);
+            var baseline = new ChainPosition(SourceOrder.snapshotRow(window.epoch()), token);
+            var opened = next(previous, window, null, cursor(previous.cursor(), baseline), null);
+            if (retry == null) retry = actual.equals(opened);
+            if (!actual.equals(retry ? opened : previous)) throw unavailable(context);
+            if (!retry) replace(session, previous, opened, List.of(), List.of());
+        }
+        return Boolean.TRUE.equals(retry);
+    }
+
+    @Override public boolean confirmAnchor(DirectChannelContext context,long epoch,String sourcePosition,Instant initialStartAt,
+            WorkloadClaimFence capture,WorkloadClaimFence pipeline) {
         requireToken(sourcePosition); requireCapture(context,capture);
         return transaction(context,pipeline,(session,held) -> {
             proveCapture(session,capture); var old = held.value(); var current = original(old,epoch,capture,pipeline);
@@ -84,8 +135,10 @@ public final class MongoDirectChannelStore implements DirectChannelStore {
             if (old.retained() != null) remove(session,held.retained());
             var cursor = cursor(old.cursor(),new ChainPosition(SourceOrder.snapshotRow(epoch),sourcePosition));
             var anchored = new DirectCaptureWindow(epoch,capture,pipeline,sourcePosition,0,0,null,null);
+            Instant cutoff = old.cursor().sinkAcked() == null ? initialStartAt : old.pendingStartAt();
             if (old.revision() >= Long.MAX_VALUE - 1) throw unavailable(context);
-            var next = new DirectChannelProgress(old.context(),old.tables(),old.revision()+1,anchored,null,cursor,old.writerRun(),overriding?null:old.resumeOverride());
+            var next = new DirectChannelProgress(old.context(),old.tables(),old.revision()+1,anchored,null,cursor,old.writerRun(),
+                    overriding?null:old.resumeOverride(),cutoff);
             replace(session,old,next,List.of(),List.of()); return true;
         });
     }
@@ -222,15 +275,21 @@ public final class MongoDirectChannelStore implements DirectChannelStore {
                 before.cdcStartPosition(), before.snapshotEpoch(), Map.of(), ConsumerProgressKind.DIRECT_SOURCE);
         if (old.revision() >= Long.MAX_VALUE - 1) throw unavailable(context);
         var next = new DirectChannelProgress(context, old.tables(), old.revision()+1, old.current(), old.retained(), cursor, null,
-                new SourceResumeOverride(token, old.epoch(), at));
+                new SourceResumeOverride(token, old.epoch(), at), old.pendingStartAt());
         replace(session, old, next, held.current(), held.retained());
     }
     private void settleAndReplace(ClientSession session,DirectChannelProgress before,DirectCaptureWindow window,ConsumerOffset cursor,DirectWriterRun run,List<DirectBatch> pending) {
-        var prospective = new DirectChannelProgress(before.context(),before.tables(),before.revision(),window,null,cursor,run,before.resumeOverride());
+        var prospective = new DirectChannelProgress(before.context(),before.tables(),before.revision(),window,null,cursor,run,
+                before.resumeOverride(),before.pendingStartAt());
         var settled = DirectChannelAccounting.settle(prospective,pending);
-        remove(session,pending.stream().filter(batch -> batch.ordinal() <= settled.through()).toList());
+        int settledCount = Math.toIntExact(settled.through() - window.settledThrough());
+        var finished = pending.subList(0,settledCount);
+        Instant cutoff = before.pendingStartAt();
+        // Before the cutoff opens, only a qualifying batch can contribute target rows.
+        if (cutoff != null && finished.stream().anyMatch(batch -> !batch.targets().isEmpty())) cutoff = null;
+        remove(session,finished);
         var nextWindow = new DirectCaptureWindow(window.epoch(),window.captureFence(),window.pipelineFence(),window.anchor(),window.recordedThrough(),settled.through(),window.lastBoundary(),window.lastBatchHash());
-        replace(session,before,next(before,nextWindow,null,settled.cursor(),run),pending.stream().filter(batch -> batch.ordinal() > settled.through()).toList(),List.of());
+        replace(session,before,next(before,nextWindow,null,settled.cursor(),run,cutoff),pending.subList(settledCount,pending.size()),List.of());
     }
     private void remove(ClientSession session,List<DirectBatch> batches) {
         for (var batch : batches) if (SystemCollections.DIRECT_BATCHES.on(database).deleteOne(session,
@@ -242,16 +301,24 @@ public final class MongoDirectChannelStore implements DirectChannelStore {
                 .append("revision",before.revision()),MongoDirectChannelRecords.progress(after,current,retained)).getMatchedCount() != 1) throw unavailable(before.context());
     }
     private static DirectChannelProgress next(DirectChannelProgress old,DirectCaptureWindow current,DirectCaptureWindow retained,ConsumerOffset cursor,DirectWriterRun run) {
+        return next(old,current,retained,cursor,run,old.pendingStartAt());
+    }
+    private static DirectChannelProgress next(DirectChannelProgress old,DirectCaptureWindow current,DirectCaptureWindow retained,ConsumerOffset cursor,
+            DirectWriterRun run,Instant cutoff) {
         if (old.revision() >= Long.MAX_VALUE - 1) throw unavailable(old.context());
-        return new DirectChannelProgress(old.context(),old.tables(),old.revision()+1,current,retained,cursor,run,old.resumeOverride());
+        return new DirectChannelProgress(old.context(),old.tables(),old.revision()+1,current,retained,cursor,run,old.resumeOverride(),cutoff);
     }
     private record Held(DirectChannelProgress value,List<DirectBatch> current,List<DirectBatch> retained) {}
     void requireChannel(ClientSession session,DirectChannelContext context) { held(session,context); }
     private Held held(ClientSession session,DirectChannelContext context) {
+        return held(session, context, null);
+    }
+    private Held held(ClientSession session, DirectChannelContext context, DirectChannelPreparation prepared) {
         var row = SystemCollections.DIRECT_CHANNEL_OFFSETS.on(database).find(session,new Document("_id",MongoDirectChannelRecords.id(context))).first();
         if (row == null) throw unavailable(context);
         var progress = MongoDirectChannelRecords.progress(row);
-        MongoPipelineSourcePreparations.requireDirect(session,database,context,progress.tables());
+        if (prepared == null) MongoPipelineSourcePreparations.requireDirect(session,database,context,progress.tables());
+        else if (!prepared.context().equals(context) || !prepared.tables().equals(progress.tables())) throw unavailable(context);
         var byEpoch = new HashMap<Long,List<DirectBatch>>();
         for (var batchRow : SystemCollections.DIRECT_BATCHES.on(database).find(session,new Document("_id.channel",MongoDirectChannelRecords.id(context)))) {
             var batch = MongoDirectChannelRecords.batch(batchRow); if (!batch.context().equals(context)) throw unavailable(context);
@@ -281,11 +348,8 @@ public final class MongoDirectChannelStore implements DirectChannelStore {
     private <T> T transaction(DirectChannelContext context,WorkloadClaimFence pipeline,BiFunction<ClientSession,Held,T> action) {
         Objects.requireNonNull(context,"context");
         if (!scope.equals(new CacheBusinessScope(context.scope().clusterId(),context.scope().bindingVersion(),context.scope().cacheIncarnation()))) throw fenced();
-        var access = new MongoCachePipelineAccess(client,database,context.scope(),pipeline,requireActive,retention);
-        return access.metadataTransaction(SystemCollections.DIRECT_CHANNEL_OFFSETS,pipeline != null,session -> {
-            new MongoCacheMetadataStructure(database,retention).verifyDirect();
-            return action.apply(session,held(session,context));
-        });
+        var access = new MongoCachePipelineAccess(client,database,context.scope(),pipeline,requireActive);
+        return access.stateTransaction(pipeline != null, session -> action.apply(session, held(session, context)));
     }
     private static DirectCaptureWindow original(DirectChannelProgress progress,long epoch,WorkloadClaimFence capture,WorkloadClaimFence pipeline) {
         var current = progress.current(); if (current == null || current.epoch() != epoch) return null;
@@ -297,7 +361,7 @@ public final class MongoDirectChannelStore implements DirectChannelStore {
         if (row == null) throw fenced();
         var original = new MongoWorkloadClaimStore(table).inStrictSession(session).decodeStored(row);
         if (!capture.equals(WorkloadClaimFence.from(original))) throw fenced();
-        if (SystemCollections.CACHE_WORKLOAD_CLAIMS.on(database).updateOne(session,WorkloadClaimDocuments.live(capture),
+        if (WorkloadClaimDocuments.proveCapture(session, SystemCollections.CACHE_WORKLOAD_CLAIMS.on(database), capture,
                 new Document("$inc",new Document("fencedDirectWrites",1L))).getMatchedCount() != 1) throw fenced();
     }
     private static void requireCapture(DirectChannelContext context,WorkloadClaimFence capture) {

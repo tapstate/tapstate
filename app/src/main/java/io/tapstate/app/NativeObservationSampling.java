@@ -12,6 +12,7 @@ import io.tapstate.core.model.canonical.SourceCaptureIdentity;
 import io.tapstate.runtime.scheduler.ConvergeResult;
 import io.tapstate.runtime.scheduler.ObservationPublisher;
 import io.tapstate.spi.store.ObservationStore;
+import io.tapstate.spi.store.ResumeMetrics;
 import io.tapstate.spi.store.PipelineIntentStore;
 import java.time.Clock;
 import java.util.Collection;
@@ -29,7 +30,7 @@ import java.util.function.UnaryOperator;
 final class NativeObservationSampling {
     private record Published(long epoch, ExecutionFence execution) {}
 
-    private record Attempt(boolean resolved, Optional<Observation> observation) {
+    private record Attempt(boolean resolved, Optional<ObservationPublisher.Publication> observation) {
         static Attempt fallback() { return new Attempt(false, Optional.empty()); }
     }
 
@@ -41,6 +42,7 @@ final class NativeObservationSampling {
     private final String defaultSource;
     private final Clock clock;
     private final Map<String, Published> published = new ConcurrentHashMap<>();
+    private final Map<String, TerminalPublication> terminals = new ConcurrentHashMap<>();
 
     NativeObservationSampling(MongoConfigurationDomain configuration, MongoCacheDomain cache, ScopedPipelineCaptureCoordinator captures,
             Function<String, Optional<ExecutionFence>> execution, Function<String, ExecutionPlan> plans, String defaultSource, Clock clock) {
@@ -61,12 +63,12 @@ final class NativeObservationSampling {
                 .isPresent();
     }
 
-    Optional<Observation> publish(ObservationPublisher publisher, PipelineConvergencePass pass, ConvergeResult result,
+    Optional<ObservationPublisher.Publication> publish(ObservationPublisher publisher, PipelineConvergencePass pass, ConvergeResult result,
             PipelineIntentStore.ActuationReading config, ObservationFailure failure) {
         return publish(publisher, pass, result, config, failure, null);
     }
 
-    Optional<Observation> publish(ObservationPublisher publisher, PipelineConvergencePass pass, ConvergeResult result,
+    Optional<ObservationPublisher.Publication> publish(ObservationPublisher publisher, PipelineConvergencePass pass, ConvergeResult result,
             PipelineIntentStore.ActuationReading config, ObservationFailure failure,
             UnaryOperator<ObservationStore> deferred) {
         String id = pass.scope().pipelineId();
@@ -77,24 +79,25 @@ final class NativeObservationSampling {
                     () -> {
                         var store = pass.observationSample();
                         if (deferred != null) store = deferred.apply(guarded(store, () -> requireExecution(pass, original)));
-                        return publisher.publishScoped(pass.scope(), pass.state(), store, null);
+                        return publisher.publishScopedReading(pass.scope(), pass.state(), store, null, false);
                     }, deferred);
         }
         forget(id);
         var store = pass.observationSample();
-        return publisher.publishScoped(pass.scope(), pass.state(), deferred == null ? store : deferred.apply(store), failure);
+        return publisher.publishScopedReading(pass.scope(), pass.state(), deferred == null ? store : deferred.apply(store), failure, false);
     }
 
-    Optional<Observation> publishRunning(ObservationPublisher publisher, PipelineConvergencePass pass, CheckpointDoc checkpoint,
+    Optional<ObservationPublisher.Publication> publishRunning(ObservationPublisher publisher, PipelineConvergencePass pass, CheckpointDoc checkpoint,
             PipelineIntentStore.ActuationReading config, BooleanSupplier stillCurrent, Runnable requireCurrentTicket,
-            Supplier<Optional<Observation>> fallback) {
+            Supplier<Optional<ObservationPublisher.Publication>> fallback) {
         return publishRunning(publisher, pass, checkpoint, config, stillCurrent, requireCurrentTicket, fallback, null);
     }
 
-    Optional<Observation> publishRunning(ObservationPublisher publisher, PipelineConvergencePass pass, CheckpointDoc checkpoint,
+    Optional<ObservationPublisher.Publication> publishRunning(ObservationPublisher publisher, PipelineConvergencePass pass, CheckpointDoc checkpoint,
             PipelineIntentStore.ActuationReading config, BooleanSupplier stillCurrent, Runnable requireCurrentTicket,
-            Supplier<Optional<Observation>> fallback, UnaryOperator<ObservationStore> deferred) {
+            Supplier<Optional<ObservationPublisher.Publication>> fallback, UnaryOperator<ObservationStore> deferred) {
         String id = pass.scope().pipelineId();
+        if (!afterTerminal(pass, checkpoint)) return Optional.empty();
         var original = new ExecutionFence(pass.scope(), pass.claim());
         if (execution.apply(id).filter(original::equals).isEmpty()) {
             forget(id);
@@ -106,9 +109,9 @@ final class NativeObservationSampling {
             if (fast.resolved()) return fast.observation();
         }
         var observation = fallback.get();
-        if (deferred == null && observation.filter(value -> value.state() == PipelineState.RUNNING).isPresent()
+        if (deferred == null && observation.filter(value -> value.observation().state() == PipelineState.RUNNING).isPresent()
                 && execution.apply(id).filter(original::equals).isPresent()) {
-            published.put(id, reading);
+            synchronized (published) { if (afterTerminal(pass, checkpoint)) published.put(id, reading); }
         }
         return observation;
     }
@@ -116,7 +119,9 @@ final class NativeObservationSampling {
     void recordPublishedRunning(PipelineConvergencePass pass, CheckpointDoc checkpoint) {
         var original = new ExecutionFence(pass.scope(), pass.claim());
         if (execution.apply(pass.scope().pipelineId()).filter(original::equals).isPresent()) {
-            published.put(pass.scope().pipelineId(), new Published(checkpoint.epoch(), original));
+            synchronized (published) {
+                if (afterTerminal(pass, checkpoint)) published.put(pass.scope().pipelineId(), new Published(checkpoint.epoch(), original));
+            }
         }
     }
 
@@ -143,9 +148,9 @@ final class NativeObservationSampling {
                         selection.preparations().get(run.sourceId()).captureId())));
         var checked = configuration.observationConfiguration(config, defaultSource, capturesByBinding);
         if (checked.changed()) return new Attempt(true, Optional.empty());
+        current.run();
         var currentConfig = checked.configuration();
         if (currentConfig.isEmpty() || !matches(currentConfig.get(), facts, selection)) return Attempt.fallback();
-        current.run();
         var sample = captures.observationSample(selection, facts, plans.apply(id), clock.instant());
         if (sample.isEmpty()) return Attempt.fallback();
 
@@ -158,10 +163,14 @@ final class NativeObservationSampling {
                 if (!reading.updateExisting(value, epoch))
                     cache.pipelineObservations(pass.scope(), pass.claim(), current).save(value, epoch);
             }
+            @Override public boolean saveResumed(Observation value, long epoch, ResumeMetrics.Publication publication) {
+                current.run();
+                return cache.pipelineObservations(pass.scope(), pass.claim(), current).saveResumed(value, epoch, publication);
+            }
             @Override public void delete(String pipeline) { pass.observationSample().delete(pipeline); }
         };
         return new Attempt(true, publisher.publishRunning(pass.scope(), checkpoint,
-                deferred == null ? sink : deferred.apply(sink), sample.orElseThrow(), stillCurrent));
+                deferred == null ? sink : deferred.apply(sink), sample.orElseThrow(), stillCurrent, pass.metricState()));
     }
 
     void requireExecution(PipelineConvergencePass pass, ExecutionFence original) {
@@ -180,6 +189,10 @@ final class NativeObservationSampling {
             @Override public Runnable writeGuard() { return writeGuard; }
             @Override public void save(Observation value) { current.run(); store.save(value); }
             @Override public void save(Observation value, long epoch) { current.run(); store.save(value, epoch); }
+            @Override public boolean saveResumed(Observation value, long epoch, ResumeMetrics.Publication publication) {
+                current.run();
+                return store.saveResumed(value, epoch, publication);
+            }
             @Override public void afterSave(Runnable action) { store.afterSave(action); }
             @Override public Optional<Observation> read(String pipeline) { return store.read(pipeline); }
             @Override public Optional<Observation> beforeCompletion(String pipeline, long epoch) { return store.beforeCompletion(pipeline, epoch); }
@@ -200,14 +213,30 @@ final class NativeObservationSampling {
                     || !prepared.sourceIdentityHash().equals(SourceCaptureIdentity.physical(source.connector(), settings))) return false;
             var model = SourceDiscovery.matched(Optional.ofNullable(facts.schemas().get(source.id())), source);
             if (model == null) return false;
-            var resolved = SourceCaptureResolution.forPipeline(current.pipeline(), ref, source, model);
+            var resolved = SourceCaptureResolution.forPipeline(current.pipeline(), ref, source, model)
+                    .map(resolution -> resolution.forNativeScope(current.pipeline()));
             if (resolved.isEmpty() || !resolved.get().chainId().value().equals(prepared.canonicalChainId())
+                    && !LegacySharedCapture.legacyCoordinate(resolved.get(), prepared)
                     || !Set.copyOf(resolved.get().tables()).equals(entry.getValue().tables())) return false;
         }
         return true;
     }
 
+    void terminal(TerminalPublication terminal) {
+        synchronized (published) {
+            terminals.put(terminal.scope().pipelineId(), terminal);
+            published.remove(terminal.scope().pipelineId());
+        }
+    }
+
+    private boolean afterTerminal(PipelineConvergencePass pass, CheckpointDoc checkpoint) {
+        var terminal = terminals.get(pass.scope().pipelineId());
+        if (terminal == null || !terminal.scope().equals(pass.scope()) || !terminal.claim().equals(pass.claim())) return true;
+        return pass.intent() != null && pass.intent().intentRevision() > terminal.intentRevision()
+                || checkpoint.epoch() > terminal.checkpointEpoch();
+    }
+
     void forget(String id) { published.remove(id); }
 
-    void retain(Collection<String> ids) { published.keySet().retainAll(ids); }
+    void retain(Collection<String> ids) { published.keySet().retainAll(ids); terminals.keySet().retainAll(ids); }
 }

@@ -8,10 +8,15 @@ import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoCollection;
 import com.mongodb.client.MongoCursor;
 import com.mongodb.client.MongoDatabase;
+import com.mongodb.client.model.Aggregates;
 import com.mongodb.client.model.ReplaceOptions;
 import io.tapstate.core.common.TapstateException;
+import io.tapstate.core.dsl.DslError;
+import io.tapstate.core.dsl.ReferenceGraph;
+import io.tapstate.core.lifecycle.PipelineState;
 import io.tapstate.core.model.Resource;
 import io.tapstate.core.model.PipelineResource;
+import io.tapstate.core.model.SourceResource;
 import io.tapstate.core.model.PipelineConnectorNodes;
 import io.tapstate.spi.store.RequiredNoteOwner;
 import io.tapstate.core.model.canonical.CanonicalHash;
@@ -21,11 +26,16 @@ import io.tapstate.spi.store.ArtifactMutation;
 import io.tapstate.spi.store.ArtifactStore;
 import io.tapstate.spi.store.ArtifactWrite;
 import io.tapstate.spi.store.IoError;
+import io.tapstate.spi.store.PipelineIntentSnapshot;
+import io.tapstate.spi.store.PipelinePreparation;
+import io.tapstate.spi.store.PipelineStateMapping;
 import io.tapstate.spi.store.StoredArtifactRecord;
 import org.bson.Document;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -33,6 +43,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.Supplier;
 
 /**
  * Configuration resources in separate collections for each authoring kind. Every mutation writes the same
@@ -49,6 +60,20 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
             .readConcern(ReadConcern.SNAPSHOT)
             .writeConcern(WriteConcern.MAJORITY.withJournal(true))
             .build();
+    private static final int INVENTORY_ID_BATCH_SIZE = 64;
+    private static final int INVENTORY_ID_BATCH_BYTES = 16 * 1024;
+    private static final int INVENTORY_INLINE_ROWS = 16;
+
+    private static final String MATCHED_IDS = "matches";
+    private static final String CONDITIONAL = "$cond";
+    private static final String SOURCE_KIND = "source";
+    private static final String PIPELINE_SLOT = "pipeline";
+    private static final String PROJECT_STAGE = "$project";
+    private static final String LOOKUP_STAGE = "$lookup";
+    private static final String VALUE_FIELD = "value";
+    private static final String LIMIT_STAGE = "$limit";
+    private static final String MATCH_STAGE = "$match";
+    private static final String IDENTITY_FIELD = "identity";
 
     private final MongoClient client;
     private final MongoDatabase database;
@@ -88,7 +113,11 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
     }
 
     @Override public Optional<String> managedDefaultSourceId() {
-        return bindings.load().map(io.tapstate.spi.store.StorageBinding::defaultSourceId);
+        return bindings.managedDefaultSourceId();
+    }
+
+    List<String> artifactIdCollections() {
+        return collections.values().stream().map(collection -> collection.getNamespace().getCollectionName()).toList();
     }
 
     private static MongoCollection<Document> durable(MongoCollection<Document> collection) {
@@ -125,6 +154,7 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
                 MongoSourceIdentity.requireWritable(MongoSourceIdentitySchema.read(session, database,
                         ciphers.current().activeKeyId()), stored, id);
             }
+            requireClearingInputsUnchanged(session, List.of(), Set.of(id));
             requireRebuildDependenciesUnchanged(session, Set.of(id));
             if ("pipeline".equals(stored.getString("kind"))) stateMappings.refuseRemoval(session, id);
             else stateMappings.requireNoRetainedIdentity(session, id);
@@ -156,18 +186,35 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
     void writeAllInTransaction(ClientSession session, List<ArtifactWrite> requested) {
         requested.forEach(write -> collection(write.resource().kind()));
         // Evaluate all dependencies against one snapshot before applying any sibling write.
-        for (ArtifactWrite write : requested) {
-            for (Map.Entry<String, String> expected : write.readPreconditions().entrySet()) {
-                Document observed = find(session, expected.getKey());
-                if (observed == null || !expected.getValue().equals(observed.getString("contentHash"))) {
-                    throw new Refused(expected.getKey(), ArtifactMutation.VERSION_CONFLICT);
-                }
-            }
-        }
+        for (ArtifactWrite write : requested) requireReadVersions(session, write.readPreconditions());
+        requireClearingInputsUnchanged(session, requested, Set.of());
         requireRebuildDependenciesUnchanged(session, requested.stream().map(write -> write.resource().id()).collect(java.util.stream.Collectors.toSet()));
         Map<String, Set<PipelineConnectorNodes.Identity>> before = privateNodes(session);
         for (ArtifactWrite write : requested) write(session, write);
         reservePrivateScopes(session, before, requested);
+    }
+
+    private void requireReadVersions(ClientSession session, Map<String, String> expected) {
+        if (expected.isEmpty()) return;
+        // A shared Serve can fence many Pipelines. Read only the version headers, once per
+        // collection and page. Ambiguous collation or cross-kind matches need the point checks.
+        var ids = List.copyOf(expected.keySet());
+        for (int at = 0; at < ids.size(); at += INVENTORY_ID_BATCH_SIZE) {
+            var page = ids.subList(at, Math.min(at + INVENTORY_ID_BATCH_SIZE, ids.size()));
+            var rows = page.size() > 1 && page.stream().mapToLong(id -> 3L * id.length()).sum() <= INVENTORY_ID_BATCH_BYTES
+                    ? exactNamedRows(session, Set.copyOf(page), false, kind -> versionHeader())
+                    : Optional.<Map<String, Document>>empty();
+            for (String id : page) {
+                Document observed = rows.isPresent() ? rows.get().get(id) : find(session, id);
+                if (observed == null || !expected.get(id).equals(observed.getString("contentHash"))) {
+                    throw new Refused(id, ArtifactMutation.VERSION_CONFLICT);
+                }
+            }
+        }
+    }
+
+    private static Document versionHeader() {
+        return new Document("_id", "$_id").append("kind", "$kind").append("contentHash", "$contentHash");
     }
 
     /** Draft publication changes one Pipeline and therefore only that Pipeline's private identities. */
@@ -192,12 +239,13 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
             if (row == null || !expected.getValue().equals(row.getString("contentHash")))
                 throw new Refused(expected.getKey(), ArtifactMutation.VERSION_CONFLICT);
         }
+        ArtifactWrite write = expectedHash == null ? ArtifactWrite.createOnly(pipeline)
+                : ArtifactWrite.replaceOnly(pipeline, expectedHash);
+        requireClearingInputsUnchanged(session, List.of(write), Set.of());
         requireRebuildDependenciesUnchanged(session, Set.of(pipeline.id()));
         Set<PipelineConnectorNodes.Identity> before = existing instanceof PipelineResource old
                 ? privateNodes(old, captured) : Set.of();
         var after = privateNodes(pipeline, captured);
-        ArtifactWrite write = expectedHash == null ? ArtifactWrite.createOnly(pipeline)
-                : ArtifactWrite.replaceOnly(pipeline, expectedHash);
         Document operator = write(session, write, observed);
         return reservePublishedScopes(session, pipeline.id(), before, after, operator);
     }
@@ -227,6 +275,30 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
 
     Optional<Resource> getInTransaction(ClientSession session, String id) {
         return Optional.ofNullable(find(session, id)).map(this::decode);
+    }
+
+    /** Materialize Pipeline and physical Source definitions under their published identities in one transaction. */
+    Map<String, Resource> startupDefinitions(ClientSession session, String pipelineId) {
+        if (!MongoReadBudget.supportsSnapshotReads(client)) return Map.of();
+        var pipelineRow = collections.get("pipeline").find(session, new Document("_id", pipelineId)).first();
+        if (pipelineRow == null || !pipelineId.equals(pipelineRow.get("_id"))) return Map.of();
+        var decoded = decode(pipelineRow);
+        if (!(decoded instanceof PipelineResource pipeline)) return Map.of();
+        var ids = new java.util.LinkedHashSet<>(pipeline.sourceIds());
+        ids.add(pipelineId);
+        // Check all resource kinds together, including aliases and collisions, before reusing the bodies.
+        if (ids.size() > 16) return Map.of();
+        var keys = List.copyOf(ids);
+        var stages = MongoStartConfigRead.root();
+        MongoStartConfigRead.addArtifacts(stages, keys);
+        var rows = MongoStartConfigRead.artifacts(MongoStartConfigRead.snapshot(database, session, stages), keys);
+        if (rows.isEmpty() || rows.orElseThrow().size() != keys.size()) return Map.of();
+        var result = new LinkedHashMap<String, Resource>();
+        for (var row : rows.orElseThrow()) {
+            var resource = pipelineId.equals(row.get("_id")) ? pipeline : decode(row);
+            result.put(resource.id(), resource);
+        }
+        return result;
     }
 
     Map<String, Resource> preparationInputsInTransaction(ClientSession session, Set<String> ids) {
@@ -288,9 +360,9 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
             var pipeline = new ArrayList<Document>();
             pipeline.add(new Document("$match", new Document("_id", new Document("$in", requested))));
             if (headersOnly) {
-                pipeline.add(new Document("$project", new Document("kind", new Document("$cond",
+                pipeline.add(new Document("$project", new Document("kind", new Document(CONDITIONAL,
                         List.of(new Document("$eq", List.of("$kind", entry.getKey())), entry.getKey(), "")))
-                        .append("hash", new Document("$cond", List.of(
+                        .append("hash", new Document(CONDITIONAL, List.of(
                                 new Document("$eq", List.of(new Document("$type", "$contentHash"), "string")),
                                 new Document("$substrCP", List.of("$contentHash", 0, 65)), "")))
                         .append("bytes", new Document("$bsonSize", "$$ROOT"))));
@@ -373,6 +445,131 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
             }
         }
         return Map.copyOf(result);
+    }
+
+    /** Proves the declared dependencies before a clearing Stop starts protecting them. */
+    void requireClearingDependencies(ClientSession session, Document pipeline) {
+        requireKind(pipeline, "pipeline");
+        var pending = new ArrayDeque<Resource>();
+        var checked = new HashSet<ReferenceGraph.Edge>();
+        pending.add(decode(pipeline));
+        while (!pending.isEmpty()) {
+            Resource parent = pending.remove();
+            for (var edge : ReferenceGraph.declaredReferences(parent)) {
+                if (!checked.add(edge)) continue;
+                Document row = find(session, edge.id(), Set.of(edge.kind()));
+                if (row == null || !edge.id().equals(row.getString("_id"))) {
+                    throw new TapstateException(DslError.MISSING_REFERENCE,
+                            Map.of("ref", edge.id(), "path", parent.id() + "." + edge.kind()), null);
+                }
+                pending.add(decode(row));
+            }
+        }
+    }
+
+    /** The caller has already advanced the CONFIG version in this transaction. */
+    private void requireClearingInputsUnchanged(ClientSession session, List<ArtifactWrite> writes, Set<String> removals) {
+        if (writes.isEmpty() && removals.isEmpty()) return;
+        var clearing = SystemCollections.PIPELINE_INTENTS.on(database)
+                .find(session, new Document("purgeState", true).append("deleted", false)).into(new ArrayList<>());
+        if (clearing.isEmpty()) return;
+        var cache = bindings.cachePreparationForTransaction(session).orElse(null);
+        if (cache == null) return;
+        String cluster = cache.businessScope().clusterId();
+        var intentStore = new MongoPipelineIntentStore(client, database, cluster, bindings);
+        var pending = intentStore.decodeClearingForAuthoring(session, cache, clearing);
+
+        Map<String, List<Resource>> replacements = new LinkedHashMap<>();
+        for (var write : writes) {
+            Resource resource = write.resource();
+            replacements.computeIfAbsent(resource.id(), ignored -> new ArrayList<>()).add(resource);
+        }
+        Map<String, Optional<Document>> known = new HashMap<>();
+        for (var intent : pending) {
+            requireClearingIntentUnchanged(session, intent, cluster, replacements, removals, known);
+        }
+    }
+
+    private void requireClearingIntentUnchanged(ClientSession session, PipelineIntentSnapshot intent, String cluster,
+            Map<String, List<Resource>> replacements, Set<String> removals, Map<String, Optional<Document>> known) {
+        var desired = intent.desired();
+        if (desired.targetState() != PipelineState.STOPPED
+                && !(desired.targetState() == PipelineState.RUNNING && desired.reassemble())) return;
+        String pipelineId = intent.scope().pipelineId();
+        var row = mappings.find(session, new Document("_id", pipelineId)).first();
+        var mapping = MongoPipelineStateMappings.decode(pipelineId, row);
+        var preparation = MongoPipelinePreparationFacts.decode(pipelineId, row, cluster);
+        boolean sameGeneration = mapping.stateGeneration() == intent.scope().stateGeneration();
+        if (sameGeneration && preparation.phase() != PipelinePreparation.Phase.COMPLETE) return;
+        boolean activePrepared = mapping.phase() == PipelineStateMapping.Phase.ACTIVE && sameGeneration
+                && intent.scope().equals(preparation.scope());
+
+        Document stored = known.computeIfAbsent(pipelineId, id -> Optional.ofNullable(find(session, id)))
+                .orElseThrow(() -> unreadable(pipelineId, "references"));
+        if (!(decode(stored) instanceof PipelineResource root)) throw unreadable(pipelineId, "references");
+        if (removals.contains(pipelineId)) throw clearingInputConflict(pipelineId, pipelineId);
+
+        String pinnedHash = desired.revision();
+        String currentHash = stored.getString("contentHash");
+        boolean drifted = activePrepared && !pinnedHash.equals(currentHash);
+        requireClearingRootUnchanged(pipelineId, pinnedHash, currentHash, drifted,
+                replacements.getOrDefault(pipelineId, List.of()));
+        // The drifted definition cannot identify the accepted dependency closure.
+        if (!drifted) requireClearingClosurePreserved(session, root, activePrepared, replacements, removals, known);
+    }
+
+    private static void requireClearingRootUnchanged(String pipelineId, String pinnedHash, String currentHash,
+            boolean drifted, List<Resource> proposed) {
+        if (proposed.stream().noneMatch(candidate -> !CanonicalHash.of(candidate).equals(currentHash))) return;
+        if (drifted && proposed.stream().allMatch(candidate -> candidate instanceof PipelineResource
+                && pinnedHash.equals(CanonicalHash.of(candidate)))) {
+            throw new TapstateException(IoError.PIPELINE_CLEAR_UNPROVEN, Map.of("pipeline", pipelineId), null);
+        }
+        throw clearingInputConflict(pipelineId, pipelineId);
+    }
+
+    private void requireClearingClosurePreserved(ClientSession session, Resource root, boolean allowDependencyRepair,
+            Map<String, List<Resource>> replacements, Set<String> removals, Map<String, Optional<Document>> known) {
+        var queue = new ArrayDeque<Resource>();
+        var visited = new HashSet<String>();
+        queue.add(root);
+        while (!queue.isEmpty()) {
+            Resource parent = queue.remove();
+            if (!visited.add(parent.id())) continue;
+            for (var edge : ReferenceGraph.declaredReferences(parent)) {
+                String id = edge.id();
+                if (removals.contains(id)) throw clearingInputConflict(root.id(), id);
+                var stored = known.computeIfAbsent(id, key -> Optional.ofNullable(find(session, key))).orElse(null);
+                var dependency = clearingDependencyAfterWrite(root.id(), edge, stored,
+                        replacements.getOrDefault(id, List.of()), allowDependencyRepair);
+                if (dependency != null) queue.add(dependency);
+            }
+        }
+    }
+
+    private Resource clearingDependencyAfterWrite(String pipelineId, ReferenceGraph.Edge edge, Document stored,
+            List<Resource> proposed, boolean allowDependencyRepair) {
+        String storedHash = stored == null ? null : stored.getString("contentHash");
+        boolean changed = proposed.stream().anyMatch(candidate -> !CanonicalHash.of(candidate).equals(storedHash));
+        if (stored != null && edge.kind().equals(stored.getString("kind"))) {
+            if (changed) throw clearingInputConflict(pipelineId, edge.id());
+            return decode(stored);
+        }
+        if (!changed) return null;
+
+        // An older version could accept a clear with an unresolved dependency.
+        if (!allowDependencyRepair) throw clearingInputConflict(pipelineId, edge.id());
+        var repair = proposed.getFirst();
+        String repairHash = CanonicalHash.of(repair);
+        if (!edge.kind().equals(repair.kind())
+                || proposed.stream().anyMatch(candidate -> !repairHash.equals(CanonicalHash.of(candidate)))) {
+            throw clearingInputConflict(pipelineId, edge.id());
+        }
+        return repair;
+    }
+
+    private static TapstateException clearingInputConflict(String pipelineId, String artifactId) {
+        return new TapstateException(IoError.CLEARING_PIPELINE_INPUT_CONFLICT, Map.of("pipeline", pipelineId, "id", artifactId), null);
     }
 
     /** A pending rebuild keeps its exact authoring dependencies; unrelated configuration remains writable. */
@@ -554,12 +751,92 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
     @Override
     public Optional<Resource> get(String id) {
         Objects.requireNonNull(id, "id");
-        return readSnapshot(session -> Optional.ofNullable(find(session, id)).map(this::decode));
+        return readPointSnapshot(session -> Optional.ofNullable(findForRead(session, id)).map(this::decode));
+    }
+
+    @Override public Map<String, Resource> getAll(Set<String> ids) {
+        // Point lookups cost one aggregate in a source-only workspace. A full batch visits each kind once.
+        if (ids.size() <= collections.size()) return ArtifactStore.super.getAll(ids);
+        var requested = List.copyOf(ids);
+        return readSnapshot(session -> {
+            var found = new LinkedHashMap<String, Resource>();
+            for (int at = 0; at < requested.size(); at += INVENTORY_ID_BATCH_SIZE) {
+                var page = requested.subList(at, Math.min(at + INVENTORY_ID_BATCH_SIZE, requested.size()));
+                var rows = page.stream().mapToLong(id -> 3L * id.length()).sum() <= INVENTORY_ID_BATCH_BYTES
+                        ? exactNamedRows(session, Set.copyOf(page), false, kind -> MongoStartConfigRead.boundedValue())
+                        : Optional.<Map<String, Document>>empty();
+                if (rows.isPresent()) rows.get().forEach((id, raw) -> found.put(id, decode(raw)));
+                else for (String id : page) {
+                    var raw = findForRead(session, id);
+                    if (raw != null) found.put(id, decode(raw));
+                }
+            }
+            return Map.copyOf(found);
+        });
     }
 
     @Override public Optional<io.tapstate.spi.store.SourceBindingSnapshot> sourceBinding(String id) {
+        return ordinarySourceBinding(id);
+    }
+
+    Optional<io.tapstate.spi.store.SourceBindingSnapshot> retainedCaptureSourceBinding(String id) {
+        var budget = sourceBindingBudget();
+        return snapshotSourceBinding(id, budget, () -> ordinarySourceBinding(id, budget));
+    }
+
+    @Override public Optional<io.tapstate.spi.store.SourceBindingSnapshot> sourceBindingForSinkStartup(String id) {
+        var budget = sourceBindingBudget();
+        return snapshotSourceBinding(id, budget, () -> ordinarySourceBinding(id, budget));
+    }
+
+    private Optional<io.tapstate.spi.store.SourceBindingSnapshot> snapshotSourceBinding(String id, MongoReadBudget budget,
+            Supplier<Optional<io.tapstate.spi.store.SourceBindingSnapshot>> fallback) {
         Objects.requireNonNull(id, "id");
-        var budget = new MongoReadBudget(java.time.Duration.ofSeconds(5));
+        if (MongoValidationClaimObservation.lacksSnapshotRead(client)) return fallback.get();
+        return StoreIo.call(() -> {
+            var stages = MongoStartConfigRead.root();
+            var bounded = new Document(CONDITIONAL, List.of(
+                    new Document("$lte", List.of(new Document("$bsonSize", "$$ROOT"), 64 * 1024)), "$$ROOT", false));
+            stages.add(new Document("$project", new Document("identity", bounded)));
+            stages.add(MongoValidationClaimObservation.lookup(SystemCollections.SCHEMA_MIGRATIONS, "schema", "config",
+                    new Document("value", bounded)));
+            MongoStartConfigRead.addArtifacts(stages, List.of(id));
+            if (ciphers instanceof SourceConfigCipherProvider.Snapshot)
+                stages.add(MongoStartConfigRead.boundedLookup(SystemCollections.CLUSTER_KEYS, "sourceKey", "cluster"));
+            var selected = budget.database(database).withReadConcern(ReadConcern.SNAPSHOT);
+            var captured = SystemCollections.CONFIG_CLUSTER_IDENTITY.on(selected).aggregate(stages).first();
+            var identity = captured != null && captured.get("identity") instanceof Document value ? value : null;
+            var schema = MongoStartConfigRead.row(captured, "schema", "config")
+                    .filter(value -> value.get("value") instanceof Document).map(value -> value.get("value", Document.class));
+            var resources = MongoStartConfigRead.artifacts(captured, List.of(id));
+            if (identity == null || schema.isEmpty() || resources.isEmpty() || resources.orElseThrow().size() != 1)
+                return fallback.get();
+            var state = MongoSourceIdentitySchema.read(identity, schema.orElseThrow(), ciphers.current().activeKeyId());
+            if (state == null || state.phase() != MongoSourceIdentitySchema.Phase.READY)
+                throw MongoSourceIdentitySchema.unavailable(id);
+            var stored = resources.orElseThrow().getFirst();
+            if (!"source".equals(stored.get("kind"))) return Optional.empty();
+            MongoSourceIdentity.read(stored);
+            var key = MongoStartConfigRead.boundedRow(captured, "sourceKey", "cluster");
+            var cipher = key != null && ciphers instanceof SourceConfigCipherProvider.Snapshot verifier
+                    ? verifier.requireCurrent(key) : ciphers.refresh(budget);
+            var source = (SourceResource) new EncryptedArtifactCodec(cipher).decode(stored);
+            budget.requireRemaining();
+            return Optional.of(new io.tapstate.spi.store.SourceBindingSnapshot(source, stored.getString("contentHash"),
+                    MongoSourceIdentity.read(stored).binding()));
+        });
+    }
+
+    private static MongoReadBudget sourceBindingBudget() {
+        return new MongoReadBudget(java.time.Duration.ofSeconds(5));
+    }
+
+    private Optional<io.tapstate.spi.store.SourceBindingSnapshot> ordinarySourceBinding(String id) {
+        return ordinarySourceBinding(id, sourceBindingBudget());
+    }
+
+    private Optional<io.tapstate.spi.store.SourceBindingSnapshot> ordinarySourceBinding(String id, MongoReadBudget budget) {
+        Objects.requireNonNull(id, "id");
         Document stored = budget.transaction(client, session -> {
             var state = MongoSourceIdentitySchema.read(session, database, ciphers.current().activeKeyId());
             if (state == null || state.phase() != MongoSourceIdentitySchema.Phase.READY) {
@@ -584,6 +861,11 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
         return MongoSourceIdentity.fence(session, database, expected, ciphers.current().activeKeyId());
     }
 
+    boolean fenceSourceBinding(ClientSession session,io.tapstate.spi.store.SourceBindingIdentity expected,MongoAlertWriteFacts facts,Document source) {
+        return MongoSourceIdentity.fence(session,database,expected,ciphers.current().activeKeyId(),facts.identity(),
+                facts.row(SystemCollections.SCHEMA_MIGRATIONS,"config"),source,facts.row(SystemCollections.CLUSTER_KEYS,"cluster"));
+    }
+
     @Override
     public List<Resource> list() {
         return readSnapshot(session -> documents(session).stream().map(this::decode).toList());
@@ -594,12 +876,160 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
         return readableInventory().resources();
     }
 
+    private record StartRoot(PipelineResource pipeline, String defaultSourceId) {}
+
+    private StartRoot startRoot(ClientSession session, String id) {
+        if (!MongoBindingReadFacts.supported(client)) return null;
+        var stages = MongoStartConfigRead.root();
+        stages.add(new Document("$project", new Document("root", MongoStartConfigRead.boundedValue())));
+        stages.add(MongoStartConfigRead.boundedLookup(SystemCollections.PIPELINES, "pipeline", id));
+        stages.add(MongoStartConfigRead.boundedLookup(SystemCollections.STORAGE_BINDING, "binding", "cluster"));
+        stages.add(MongoStartConfigRead.boundedLookup(SystemCollections.STORAGE_SETUP, "setup", "cluster"));
+        stages.add(MongoStartConfigRead.boundedSingleton(SystemCollections.STORAGE_RECOVERY, "recovery"));
+        var defaultId = new Document("$arrayElemAt", List.of("$binding.value.defaultSourceId", 0));
+        var version = new Document("$arrayElemAt", List.of("$binding.value.bindingVersion", 0));
+        var globalId = new Document("bindingVersion", version).append("namespace", "pdk.global-state");
+        stages.add(joinStartRow(SystemCollections.SOURCES, "defaultSource", defaultId));
+        stages.add(joinStartRow(SystemCollections.PDK_NOTE_SCOPES, "global", globalId));
+        var otherKinds = List.of("pipeline", "transform", "view", "serve");
+        for (var kind : otherKinds) {
+            stages.add(new Document("$lookup", new Document("from", collection(kind).getNamespace().getCollectionName())
+                    .append("as", "occupied_" + kind).append("pipeline", List.of(new Document("$limit", 1),
+                            new Document("$project", new Document("_id", 0).append("present", new Document("$literal", true)))))));
+        }
+        var result = identity.aggregate(session, stages).first();
+        if (result == null || !(result.get("root") instanceof Document root) || !"cluster".equals(root.get("_id"))) return null;
+        var definition = MongoStartConfigRead.boundedRow(result, "pipeline", id);
+        var binding = MongoStartConfigRead.boundedRow(result, "binding", "cluster");
+        var setup = MongoStartConfigRead.boundedRow(result, "setup", "cluster");
+        var recovery = MongoStartConfigRead.boundedRow(result, "recovery", "cluster");
+        if (definition == null || setup == null || recovery == null || binding == null
+                || !(binding.get("defaultSourceId") instanceof String sourceId) || !(binding.get("bindingVersion") instanceof Long bindingVersion)
+                || !bindingVersion.equals(root.get("bindingVersion")) || bindingVersion <= 0) return null;
+        var source = MongoStartConfigRead.boundedRow(result, "defaultSource", sourceId);
+        var global = MongoStartConfigRead.boundedRow(result, "global", new Document("bindingVersion", bindingVersion).append("namespace", "pdk.global-state"));
+        if (source == null || global == null) return null;
+        requireKind(definition, "pipeline");
+        var pipeline = (PipelineResource) decode(definition);
+        // A populated foreign collection retains its own collation for the collision check.
+        boolean conflict = otherKinds.stream().anyMatch(kind -> !result.getList("occupied_" + kind, Document.class).isEmpty()
+                && collection(kind).find(session, new Document("_id", sourceId)).projection(new Document("_id", 1)).first() != null);
+        bindings.auditedObservationBinding(root, setup, binding, recovery, source, global, conflict);
+        return new StartRoot(pipeline, sourceId);
+    }
+
+    private static Document joinStartRow(SystemCollections table, String name, Document id) {
+        return new Document("$lookup", new Document("from", table.collectionName()).append("as", name)
+                .append("let", new Document("id", id)).append("pipeline", List.of(
+                        new Document("$match", new Document("$expr", new Document("$eq", List.of("$_id", "$$id")))),
+                        new Document("$limit", 2), new Document("$project", new Document("value", MongoStartConfigRead.boundedValue())))));
+    }
+
+    @Override public Optional<ReadableInventory> runtimeStartInventory(String pipelineId) {
+        Objects.requireNonNull(pipelineId, "pipelineId");
+        return readSnapshot(session -> {
+            var captured = startRoot(session, pipelineId);
+            PipelineResource pipeline;
+            Optional<String> binding;
+            if (captured == null) {
+                var row = find(session, pipelineId, Set.of("pipeline"));
+                if (row == null || !pipelineId.equals(row.getString("_id"))) return Optional.empty();
+                pipeline = (PipelineResource) decode(row);
+                binding = bindings.loadForTransaction(session).map(io.tapstate.spi.store.StorageBinding::defaultSourceId);
+            } else {
+                pipeline = captured.pipeline();
+                binding = Optional.of(captured.defaultSourceId());
+            }
+            if (binding.isEmpty() && pipeline.view() != null) return Optional.empty();
+
+            var references = new LinkedHashMap<String, Resource>();
+            references.put(pipelineId, pipeline);
+            var pending = new java.util.ArrayDeque<Resource>();
+            pending.add(pipeline);
+            while (!pending.isEmpty()) {
+                var requested = new LinkedHashMap<String, Set<String>>();
+                for (var edge : io.tapstate.core.dsl.ReferenceGraph.declaredReferences(pending.removeFirst())) {
+                    var found = references.get(edge.id());
+                    if (found != null && !found.kind().equals(edge.kind())) return Optional.empty();
+                    if (found == null) requested.computeIfAbsent(edge.kind(), ignored -> new java.util.LinkedHashSet<>()).add(edge.id());
+                }
+                // The managed target can be used implicitly by an inline or referenced view.
+                if (pipeline.view() != null && binding.isPresent() && !references.containsKey(binding.orElseThrow())) {
+                    requested.computeIfAbsent("source", ignored -> new java.util.LinkedHashSet<>()).add(binding.orElseThrow());
+                }
+                for (var entry : requested.entrySet()) {
+                    var remaining = entry.getValue();
+                    try (var cursor = collection(entry.getKey())
+                            .find(session, new Document("_id", new Document("$in", List.copyOf(remaining)))).iterator()) {
+                        while (cursor.hasNext()) {
+                            var found = cursor.next();
+                            requireKind(found, entry.getKey());
+                            if (!remaining.remove(found.getString("_id"))) return Optional.empty();
+                            var decoded = decode(found);
+                            if (references.putIfAbsent(decoded.id(), decoded) != null) return Optional.empty();
+                            if (decoded instanceof io.tapstate.core.model.ServeResource) pending.add(decoded);
+                        }
+                    }
+                    if (!remaining.isEmpty()) return Optional.empty();
+                }
+            }
+            return Optional.of(new ReadableInventory(List.copyOf(references.values()), Optional.empty(), binding,
+                    references.keySet()));
+        });
+    }
+
     @Override public Optional<ReadableInventory> draftPublicationInventory(PipelineResource candidate) {
         return definitionInventory(candidate, true);
     }
 
     @Override public Optional<ReadableInventory> startPlanningInventory(PipelineResource candidate) {
         return definitionInventory(candidate, false);
+    }
+
+    Optional<Resource> capturedStartDefinition(Document snapshot, String pipelineId) {
+        return MongoStartConfigRead.artifacts(snapshot, List.of(pipelineId))
+                .filter(rows -> rows.size() == 1).map(rows -> decode(rows.getFirst()));
+    }
+
+    Optional<ReadableInventory> capturedStartInventory(PipelineResource candidate,
+            io.tapstate.spi.store.CacheBusinessScope expected) {
+        if (candidate.serve() instanceof io.tapstate.core.model.ServeBlock.Use
+                || MongoValidationClaimObservation.lacksSnapshotRead(client)) return Optional.empty();
+        var refs = new java.util.LinkedHashSet<String>();
+        io.tapstate.core.dsl.ReferenceGraph.declaredReferences(candidate).forEach(edge -> refs.add(edge.id()));
+        // Both reserved IDs are read using the same snapshot as the published binding.
+        refs.add(io.tapstate.spi.store.StorageBinding.defaultSourceId(io.tapstate.spi.store.StorageBinding.Mode.OP));
+        refs.add(io.tapstate.spi.store.StorageBinding.defaultSourceId(io.tapstate.spi.store.StorageBinding.Mode.CLOUD));
+        if (refs.size() > 16) return Optional.empty();
+        var ids = List.copyOf(refs);
+        return StoreIo.call(() -> {
+            var stages = MongoStartConfigRead.root();
+            MongoStartConfigRead.addBinding(stages);
+            MongoStartConfigRead.addArtifacts(stages, ids);
+            var snapshot = MongoStartConfigRead.snapshot(database, stages);
+            var binding = MongoStartConfigRead.binding(snapshot, bindings, expected);
+            var rows = MongoStartConfigRead.artifacts(snapshot, ids);
+            if (binding.isEmpty() || rows.isEmpty()) return Optional.empty();
+            String managed = binding.orElseThrow().defaultSourceId();
+            Object managedHash = MongoStartConfigRead.row(snapshot, "binding", "cluster").orElseThrow().get("sourceHash");
+            var values = new ArrayList<Resource>();
+            var exact = new java.util.HashSet<String>();
+            for (var raw : rows.orElseThrow()) {
+                try {
+                    var value = decode(raw);
+                    exact.add(value.id());
+                    if (managed.equals(value.id()) && (!(value instanceof SourceResource)
+                            || !MongoStorageBindingStore.DEFAULT_ROLE.equals(raw.get("systemRole"))
+                            || !CanonicalHash.of(value).equals(managedHash))) return Optional.empty();
+                    values.add(value);
+                } catch (TapstateException failure) {
+                    if (failure.code() != IoError.DOCUMENT_UNREADABLE) throw failure;
+                    return Optional.empty();
+                }
+            }
+            if (!exact.contains(managed)) return Optional.empty();
+            return Optional.of(new ReadableInventory(values, Optional.empty(), Optional.of(managed), exact));
+        });
     }
 
     private Optional<ReadableInventory> definitionInventory(PipelineResource candidate, boolean includePipeline) {
@@ -629,29 +1059,31 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
     /** Match the requested keys using each collection's own collation inside the same snapshot. */
     private Optional<Map<String, Document>> publicationRows(ClientSession session, Set<String> ids, boolean includeStore,
             String materializeId) {
+        return exactNamedRows(session, ids, includeStore, kind -> {
+            if (materializeId == null || "serve".equals(kind)) return "$$ROOT";
+            return new Document(CONDITIONAL, List.of(
+                    new Document("$eq", List.of("$_id", new Document("$literal", materializeId))),
+                    "$$ROOT", versionHeader()));
+        });
+    }
+
+    private Optional<Map<String, Document>> exactNamedRows(ClientSession session, Set<String> ids,
+            boolean includeStore, java.util.function.Function<String, Object> selectRow) {
         var requested = List.copyOf(ids);
         var result = new LinkedHashMap<String, Document>();
         for (var entry : collections.entrySet()) {
             Document filter = new Document("_id", new Document("$in", requested));
             if (includeStore && "source".equals(entry.getKey())) filter = new Document("$or",
                     List.of(filter, new Document("body.metadata.labels.store", "true")));
-            var matching = new Document("$filter", new Document("input", new Document("$literal", requested))
-                    .append("as", "requestedId").append("cond", new Document("$eq", List.of("$$requestedId", "$_id"))));
-            Object selectedRow = "$$ROOT";
-            if (materializeId != null && !"serve".equals(entry.getKey())) {
-                selectedRow = new Document("$cond", List.of(
-                        new Document("$eq", List.of("$_id", new Document("$literal", materializeId))),
-                        "$$ROOT", new Document("_id", "$_id").append("kind", "$kind").append("contentHash", "$contentHash")));
-            }
-            var projection = new Document("row", selectedRow).append("matches", matching);
+            var projection = new Document("row", selectRow.apply(entry.getKey())).append(MATCHED_IDS, matchingRequestedIds(requested));
             try (var cursor = entry.getValue().aggregate(session, List.of(new Document("$match", filter),
                     new Document("$project", projection))).batchSize(32).iterator()) {
                 while (cursor.hasNext()) {
                     var selected = cursor.next();
-                    Document row = selected.get("row", Document.class);
+                    if (!(selected.get("row") instanceof Document row)) return Optional.empty();
                     requireKind(row, entry.getKey());
                     String id = row.getString("_id");
-                    var keys = selected.getList("matches", String.class);
+                    var keys = selected.getList(MATCHED_IDS, String.class);
                     if (!keys.equals(ids.contains(id) ? List.of(id) : List.of())
                             || result.putIfAbsent(id, row) != null) return Optional.empty();
                 }
@@ -662,41 +1094,130 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
 
     @Override
     public ReadableInventory readableInventory() {
-        return readSnapshot(session -> {
-            List<Document> stored = documents(session);
+        return readInventorySnapshot(session -> {
+            List<Document> stored = documents(session, inventorySlices(session));
             Set<String> populated = new HashSet<>();
             Map<String, Resource> readable = new LinkedHashMap<>();
             for (Document document : stored) {
                 populated.add(document.getString("kind"));
-                try {
-                    readable.put(document.getString("_id"), decode(document));
-                } catch (TapstateException failure) {
-                    if (failure.code() != IoError.DOCUMENT_UNREADABLE) throw failure;
-                }
+                decodeReadable(document).ifPresent(resource -> readable.put(resource.id(), resource));
             }
-            List<Resource> resources = new ArrayList<>();
-            Set<String> exactLookupIds = new HashSet<>();
-            for (Document document : stored) {
-                String id = document.getString("_id");
-                if (!readable.containsKey(id)) continue;
-                try {
-                    // Emptiness is collation-independent; every populated collection still resolves
-                    // the ID under its own collation in this same transaction snapshot.
-                    Document found = find(session, id, populated);
-                    if (found != null) {
-                        Resource resource = readable.get(found.getString("_id"));
-                        if (resource != null) {
-                            resources.add(resource);
-                            // Only this key was proven to resolve to itself under every collection's collation.
-                            if (id.equals(resource.id())) exactLookupIds.add(id);
-                        }
-                    }
-                } catch (TapstateException failure) {
-                    if (failure.code() != IoError.DOCUMENT_UNREADABLE) throw failure;
+            var resources = new ArrayList<Resource>();
+            var exactLookupIds = new HashSet<String>();
+            List<String> readableIds = List.copyOf(readable.keySet());
+            for (int at = 0; at < readableIds.size(); at += INVENTORY_ID_BATCH_SIZE) {
+                var ids = readableIds.subList(at, Math.min(at + INVENTORY_ID_BATCH_SIZE, readableIds.size()));
+                if (exactInventoryBatch(session, ids, populated)) {
+                    ids.forEach(id -> resources.add(readable.get(id)));
+                    exactLookupIds.addAll(ids);
+                } else {
+                    appendPointLookups(session, ids, populated, readable, resources, exactLookupIds);
                 }
             }
             return new ReadableInventory(resources, Optional.empty(), Optional.empty(), exactLookupIds);
         });
+    }
+
+    private <T> T readPointSnapshot(java.util.function.Function<ClientSession, T> body) {
+        if (!MongoReadBudget.supportsSnapshotReads(client)) return readSnapshot(body);
+        return StoreIo.call(() -> {
+            try (var session = client.startSession(com.mongodb.ClientSessionOptions.builder().snapshot(true).build())) {
+                return body.apply(session);
+            } catch (com.mongodb.MongoException failure) {
+                if (!failure.hasErrorLabel(com.mongodb.MongoException.TRANSIENT_TRANSACTION_ERROR_LABEL)) throw failure;
+                // Restart the complete identity check with the original transaction retry protocol.
+                return readSnapshot(body);
+            }
+        });
+    }
+
+    private <T> T readInventorySnapshot(java.util.function.Function<ClientSession, T> body) {
+        if (!MongoReadBudget.supportsSnapshotReads(client)) return readSnapshot(body);
+        return StoreIo.call(() -> {
+            try (var session = client.startSession(com.mongodb.ClientSessionOptions.builder().snapshot(true).build())) {
+                return body.apply(session);
+            }
+        });
+    }
+
+    private Map<String, List<Document>> inventorySlices(ClientSession session) {
+        if (!MongoReadBudget.supportsSnapshotReads(client)) return Map.of();
+        // Five slices of at most seventeen 64 KiB documents stay below the BSON result limit.
+        // The extra row proves overflow even when a document cannot be captured inline.
+        var capture = List.of(new Document(LIMIT_STAGE, INVENTORY_INLINE_ROWS + 1),
+                new Document(PROJECT_STAGE, new Document("_id", 0).append(VALUE_FIELD, MongoStartConfigRead.boundedValue())));
+        var stages = new ArrayList<Document>();
+        stages.addAll(capture);
+        stages.add(new Document("$facet", new Document(SOURCE_KIND, List.of(new Document(LIMIT_STAGE, INVENTORY_INLINE_ROWS + 1)))));
+        for (var entry : collections.entrySet()) {
+            if (entry.getKey().equals(SOURCE_KIND)) continue;
+            stages.add(new Document(LOOKUP_STAGE, new Document("from", entry.getValue().getNamespace().getCollectionName())
+                    .append(PIPELINE_SLOT, capture).append("as", entry.getKey())));
+        }
+        var row = collection(SOURCE_KIND).aggregate(session, stages).first();
+        if (row == null) return Map.of();
+        var complete = new LinkedHashMap<String, List<Document>>();
+        for (String kind : collections.keySet()) {
+            var slice = row.getList(kind, Document.class);
+            if (slice.size() > INVENTORY_INLINE_ROWS || slice.stream().anyMatch(value -> !(value.get(VALUE_FIELD) instanceof Document))) continue;
+            complete.put(kind, slice.stream().map(value -> value.get(VALUE_FIELD, Document.class)).toList());
+        }
+        return complete;
+    }
+
+    private Optional<Resource> decodeReadable(Document stored) {
+        try {
+            return Optional.of(decode(stored));
+        } catch (TapstateException failure) {
+            if (failure.code() != IoError.DOCUMENT_UNREADABLE) throw failure;
+            return Optional.empty();
+        }
+    }
+
+    private void appendPointLookups(ClientSession session, List<String> ids, Set<String> populated,
+            Map<String, Resource> readable, List<Resource> resources, Set<String> exactLookupIds) {
+        for (String id : ids) {
+            try {
+                Document found = find(session, id, populated);
+                Resource resource = found == null ? null : readable.get(found.getString("_id"));
+                if (resource == null) continue;
+                resources.add(resource);
+                if (id.equals(resource.id())) exactLookupIds.add(id);
+            } catch (TapstateException failure) {
+                if (failure.code() != IoError.DOCUMENT_UNREADABLE) throw failure;
+            }
+        }
+    }
+
+    private static Document matchingRequestedIds(List<String> ids) {
+        return new Document("$filter", new Document("input", new Document("$literal", ids))
+                .append("as", "requestedId").append("cond", new Document("$eq", List.of("$$requestedId", "$_id"))));
+    }
+
+    private boolean exactInventoryBatch(ClientSession session, List<String> ids, Set<String> populated) {
+        // Three bytes per UTF-16 code unit bounds the UTF-8 size, including surrogate pairs.
+        if (ids.stream().mapToLong(id -> 3L * id.length()).sum() > INVENTORY_ID_BATCH_BYTES) return false;
+        var filter = new Document("_id", new Document("$in", ids));
+        // The collection's default collation applies to both the indexed match and the comparison
+        // against every requested ID. Java equality then distinguishes an exact ID from an alias.
+        var boundedId = new Document(CONDITIONAL, List.of(
+                new Document("$lte", List.of(new Document("$strLenBytes", "$_id"), INVENTORY_ID_BATCH_BYTES)),
+                "$_id", false));
+        var stages = List.of(Aggregates.match(filter),
+                Aggregates.project(new Document("_id", boundedId).append(MATCHED_IDS, matchingRequestedIds(ids))));
+        var remaining = new HashSet<>(ids);
+        for (var entry : collections.entrySet()) {
+            if (!populated.contains(entry.getKey())) continue;
+            try (var cursor = entry.getValue().aggregate(session, stages).batchSize(INVENTORY_ID_BATCH_SIZE).iterator()) {
+                while (cursor.hasNext()) {
+                    var row = cursor.next();
+                    if (!(row.get("_id") instanceof String id)
+                            || !row.getList(MATCHED_IDS, String.class).equals(List.of(id))
+                            || !remaining.remove(id)) return false;
+                }
+            }
+        }
+        return remaining.isEmpty();
     }
 
     @Override public ReadableInventory readableInventory(String kind, String id) {
@@ -773,6 +1294,48 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
         });
     }
 
+    /** Empty namespaces can be excluded in one snapshot without borrowing another collection's collation. */
+    private Document findForRead(ClientSession session, String id) {
+        if (!MongoBindingReadFacts.supported(client)) return find(session, id);
+        var source = collection(SOURCE_KIND);
+        var stages = new ArrayList<Document>();
+        stages.add(new Document(MATCH_STAGE, new Document("_id", id)));
+        stages.add(new Document(LIMIT_STAGE, 1));
+        // Wrapping a near-limit BSON document would exceed the aggregate result limit.
+        stages.add(new Document(PROJECT_STAGE, new Document("_id", 0)
+                .append(VALUE_FIELD, MongoStartConfigRead.boundedValue())));
+        // A facet returns one envelope even when no Source matches the requested ID.
+        stages.add(new Document("$facet", new Document(SOURCE_KIND, List.of(new Document(LIMIT_STAGE, 1)))));
+        for (var entry : collections.entrySet()) {
+            if (entry.getKey().equals(SOURCE_KIND)) continue;
+            stages.add(MongoBindingReadFacts.occupancy(entry.getValue()));
+        }
+        var envelope = source.aggregate(session, stages).first();
+        if (envelope == null) return find(session, id);
+        Document found = capturedSource(session, id, envelope.getList(SOURCE_KIND, Document.class)).orElse(null);
+        for (var entry : collections.entrySet()) {
+            if (entry.getKey().equals(SOURCE_KIND)
+                    || envelope.getList(entry.getValue().getNamespace().getCollectionName(), Document.class).isEmpty()) continue;
+            // Populated kinds still evaluate their own ID predicate, including historical collations.
+            var candidate = entry.getValue().find(session, new Document("_id", id)).first();
+            if (candidate != null) {
+                requireKind(candidate, entry.getKey());
+                if (found != null) throw unreadable(id, IDENTITY_FIELD);
+                found = candidate;
+            }
+        }
+        return found;
+    }
+
+    private Optional<Document> capturedSource(ClientSession session, String id, List<Document> sources) {
+        if (sources.isEmpty()) return Optional.empty();
+        var source = collection(SOURCE_KIND);
+        var found = sources.getFirst().get(VALUE_FIELD) instanceof Document captured
+                ? captured : source.find(session, new Document("_id", id)).first();
+        if (found != null) requireKind(found, SOURCE_KIND);
+        return Optional.ofNullable(found);
+    }
+
     private Document find(ClientSession session, String id) {
         return find(session, id, collections.keySet());
     }
@@ -791,8 +1354,19 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
     }
 
     private List<Document> documents(ClientSession session) {
+        return documents(session, Map.of());
+    }
+
+    private List<Document> documents(ClientSession session, Map<String, List<Document>> captured) {
         List<Document> documents = new ArrayList<>();
-        for (var entry : collections.entrySet()) documents.addAll(read(session, entry.getValue(), entry.getKey()));
+        for (var entry : collections.entrySet()) {
+            var slice = captured.get(entry.getKey());
+            if (slice == null) documents.addAll(read(session, entry.getValue(), entry.getKey()));
+            else {
+                slice.forEach(document -> requireKind(document, entry.getKey()));
+                documents.addAll(slice);
+            }
+        }
         Set<String> ids = new HashSet<>();
         for (Document document : documents) {
             if (!ids.add(document.getString("_id"))) throw unreadable(document.getString("_id"), "identity");

@@ -1,11 +1,13 @@
 package io.tapstate.app;
 
+import io.tapstate.core.lifecycle.DeliveryReading;
 import io.tapstate.core.lifecycle.CheckpointDoc;
 import io.tapstate.core.lifecycle.Observation;
 import io.tapstate.core.lifecycle.ObservationFailure;
 import io.tapstate.core.lifecycle.PipelineState;
-import io.tapstate.core.lifecycle.StateJson;
+import io.tapstate.core.common.FailureFact;
 import io.tapstate.core.common.TapstateException;
+import io.tapstate.core.logging.SecretRedactor;
 import io.tapstate.spi.store.IoError;
 import io.tapstate.runtime.scheduler.ConvergeResult;
 import io.tapstate.runtime.scheduler.ConvergeStatus;
@@ -21,6 +23,8 @@ import io.tapstate.spi.store.PipelineIntentSnapshot;
 import io.tapstate.spi.store.PipelineStoreViews;
 import io.tapstate.spi.store.WorkloadClaimFence;
 import java.util.Objects;
+import java.util.function.LongSupplier;
+import io.tapstate.core.lifecycle.StateJson;
 import java.util.function.Function;
 import io.tapstate.spi.metrics.MetricsExport;
 import io.tapstate.spi.store.DesiredStore;
@@ -37,6 +41,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.slf4j.MDC;
 import org.springframework.scheduling.annotation.Scheduled;
+import io.tapstate.adapters.mongostore.MongoHttpDiagnosticsScope.Phase;
 
 /**
  * Periodically reconciles every pipeline's actual state toward its desired intent, then publishes each
@@ -46,7 +51,7 @@ import org.springframework.scheduling.annotation.Scheduled;
  * independently: a failure on one is logged and does not stop the pass, so one bad pipeline cannot
  * starve the rest.
  */
-final class ConvergenceDriver {
+final class ConvergenceDriver implements AutoCloseable {
 
     private static final Logger LOG = LoggerFactory.getLogger(ConvergenceDriver.class);
 
@@ -56,10 +61,46 @@ final class ConvergenceDriver {
     private final BooleanSupplier reconcileEligible;
     private final PipelineActuationOwnership actuation;
     private final ScopedPorts scoped;
+    private final PipelinePassExecutor passes;
+    private final java.util.concurrent.atomic.AtomicBoolean scanning = new java.util.concurrent.atomic.AtomicBoolean();
+    private int nextPipeline;
+    private int nextPeriodicPipeline;
+    private final LongSupplier nanoTime;
+    private static final long TERMINAL_RECHECK_NANOS = java.time.Duration.ofSeconds(30).toNanos();
+    private record TerminalPass(PipelineIntentScope scope, long revision, PipelineState target,
+            PipelineState actual, long completedAt, StoppedEvidence stopped, PipelineActuationOwnership.StopRelease release) {
+        TerminalPass checked(long now, PipelineActuationOwnership.StopRelease stoppedRelease) {
+            return new TerminalPass(scope, revision, target, actual, now, stopped, stoppedRelease);
+        }
+    }
+    private record StoppedEvidence(PipelineIntentSnapshot intent, CheckpointDoc checkpoint, WorkloadClaimFence claim,
+            TerminalPublication.Receipt history, TerminalPublication.Receipt alerts) {
+        TerminalPublication.Status status() {
+            var first = history.status();
+            var second = alerts.status();
+            if (first == TerminalPublication.Status.FAILED || second == TerminalPublication.Status.FAILED)
+                return TerminalPublication.Status.FAILED;
+            return first == TerminalPublication.Status.COMPLETE && second == TerminalPublication.Status.COMPLETE
+                    ? TerminalPublication.Status.COMPLETE : TerminalPublication.Status.PENDING;
+        }
+    }
+    private final Map<String, TerminalPass> terminalPasses = new java.util.concurrent.ConcurrentHashMap<>();
+    private final Map<String, PipelineIntentStore.ScanCandidate> waitingStarts = new ConcurrentHashMap<>();
+    private final Map<String, Long> attemptedStarts = new java.util.concurrent.ConcurrentHashMap<>();
+
     private final PeriodicObservations periodicObservations;
     private final PipelineConvergences pipelineConvergences;
-    private int nextPipeline;
-    private String nextRejectedPipeline;
+    private PipelineRunProgressEvents runProgress = PipelineRunProgressEvents.NONE;
+    private SecretRedactor failureRedactor = new SecretRedactor();
+
+    ConvergenceDriver withRunProgress(PipelineRunProgressEvents events) {
+        runProgress = Objects.requireNonNull(events);
+        return this;
+    }
+    ConvergenceDriver withFailureRedactor(SecretRedactor redactor) {
+        failureRedactor = Objects.requireNonNull(redactor);
+        return this;
+    }
     private final Map<String, PipelineIntentScope> unavailableObservations = new ConcurrentHashMap<>();
 
     /** The fixed store root and per-pass bindings; no current-scope or current-claim lookup is supplied. */
@@ -68,7 +109,16 @@ final class ConvergenceDriver {
             Function<PipelineConvergencePass, RebuildAdmission> rebuilds,
             Consumer<Collection<String>> retainRebuilds, PipelineAlertFeed alerts,
             Consumer<PipelineIntentStore.PendingStart> prepareStart,
-            Consumer<String> resumeRebuild, NativeObservationSampling observations, ProcessObservationWriter writes) {
+            Consumer<String> resumeRebuild, NativeObservationSampling observations, ProcessObservationWriter writes,
+            StoppedTerminalRecheck stoppedRecheck) {
+        ScopedPorts(PipelineIntentStore intents, PipelineStoreViews stores, Runnable active,
+                Function<PipelineConvergencePass, LifecycleActuator> actuators,
+                Function<PipelineConvergencePass, RebuildAdmission> rebuilds, Consumer<Collection<String>> retain,
+                PipelineAlertFeed alerts, Consumer<PipelineIntentStore.PendingStart> prepareStart, Consumer<String> resumeRebuild,
+                NativeObservationSampling observations, ProcessObservationWriter writes) {
+            this(intents, stores, active, actuators, rebuilds, retain, alerts, prepareStart, resumeRebuild,
+                    observations, writes, null);
+        }
         ScopedPorts(PipelineIntentStore intents, PipelineStoreViews stores, Runnable active,
                 Function<PipelineConvergencePass, LifecycleActuator> actuators,
                 Function<PipelineConvergencePass, RebuildAdmission> rebuilds, Consumer<Collection<String>> retain,
@@ -150,7 +200,7 @@ final class ConvergenceDriver {
     static ConvergenceDriver scoped(PipelineConverger converger, ObservationPublisher publisher,
             RateSampler sampler, MetricsExport export, BooleanSupplier reconcileEligible,
             PipelineActuationOwnership actuation, ScopedPorts scoped) {
-        return scoped(converger, publisher, sampler, export, reconcileEligible, actuation, scoped, null);
+        return scoped(converger, publisher, sampler, export, reconcileEligible, actuation, scoped, (PeriodicObservations) null);
     }
 
     static ConvergenceDriver scoped(PipelineConverger converger, ObservationPublisher publisher,
@@ -168,13 +218,45 @@ final class ConvergenceDriver {
                 actuation, Objects.requireNonNull(scoped, "scoped"), periodicObservations, pipelineConvergences);
     }
 
+    static ConvergenceDriver scoped(PipelineConverger converger, ObservationPublisher publisher,
+            RateSampler sampler, MetricsExport export, BooleanSupplier reconcileEligible,
+            PipelineActuationOwnership actuation, ScopedPorts scoped, LongSupplier nanoTime) {
+        return new ConvergenceDriver(converger, null, publisher, sampler, export, reconcileEligible,
+                actuation, Objects.requireNonNull(scoped), nanoTime);
+    }
+
+    static ConvergenceDriver scoped(PipelineConverger converger, ObservationPublisher publisher,
+            RateSampler sampler, MetricsExport export, BooleanSupplier reconcileEligible,
+            PipelineActuationOwnership actuation, ScopedPorts scoped, PeriodicObservations periodicObservations,
+            PipelineConvergences pipelineConvergences, LongSupplier nanoTime) {
+        return new ConvergenceDriver(converger, null, publisher, sampler, export, reconcileEligible,
+                actuation, Objects.requireNonNull(scoped), periodicObservations, pipelineConvergences, nanoTime);
+    }
+
     private ConvergenceDriver(PipelineConverger converger, DesiredStore desired, ObservationPublisher publisher,
             RateSampler sampler, MetricsExport export, BooleanSupplier reconcileEligible,
             PipelineActuationOwnership actuation, ScopedPorts scoped, PeriodicObservations periodicObservations,
             PipelineConvergences pipelineConvergences) {
+        this(converger, desired, publisher, sampler, export, reconcileEligible, actuation, scoped,
+                periodicObservations, pipelineConvergences, System::nanoTime);
+    }
+
+    private ConvergenceDriver(PipelineConverger converger, DesiredStore desired, ObservationPublisher publisher,
+            RateSampler sampler, MetricsExport export, BooleanSupplier reconcileEligible,
+            PipelineActuationOwnership actuation, ScopedPorts scoped, LongSupplier nanoTime) {
+        this(converger, desired, publisher, sampler, export, reconcileEligible, actuation, scoped, null, null, nanoTime);
+    }
+
+    private ConvergenceDriver(PipelineConverger converger, DesiredStore desired, ObservationPublisher publisher,
+            RateSampler sampler, MetricsExport export, BooleanSupplier reconcileEligible,
+            PipelineActuationOwnership actuation, ScopedPorts scoped, PeriodicObservations periodicObservations,
+            PipelineConvergences pipelineConvergences, LongSupplier nanoTime) {
+        this.nanoTime = Objects.requireNonNull(nanoTime);
         this.scoped = scoped;
         this.periodicObservations = periodicObservations;
         this.pipelineConvergences = pipelineConvergences;
+        passes = new PipelinePassExecutor(4, pipelineConvergences == null ? null
+                : (pipeline, operation) -> pipelineConvergences.offer(pipeline, operation) != PipelineConvergences.Offer.REJECTED);
         this.converger = converger;
         this.desired = scoped == null ? Objects.requireNonNull(desired, "desired") : null;
         this.publisher = publisher;
@@ -185,26 +267,193 @@ final class ConvergenceDriver {
     }
 
     @Scheduled(fixedDelayString = "${tapstate.converge.interval-ms:1000}")
-    void reconcile() {
-        if (!reconcileEligible.getAsBoolean()) {
+    void schedule() { scan(true); }
+
+    /** Inline without an external lifecycle worker; otherwise dispatch through its bounded queue. */
+    void reconcile() { scan(pipelineConvergences != null); }
+
+    private void scan(boolean asynchronous) {
+        boolean eligible = PipelineDiagnostics.measure(null, Phase.PIPELINE_ELIGIBILITY, () -> {
+            boolean allowed = reconcileEligible.getAsBoolean();
+            PipelineDiagnostics.event(allowed ? "member_eligible" : "member_not_eligible");
+            return allowed;
+        });
+        if (!eligible) return;
+        if (!scanning.compareAndSet(false, true)) {
+            PipelineDiagnostics.measure(null, Phase.PIPELINE_SCAN, () -> {
+                PipelineDiagnostics.event("scan_already_in_flight"); return null;
+            });
             return;
         }
-        Optional<PipelineIntentStore.DispatchSnapshot> dispatch = scoped == null || pipelineConvergences == null
-                ? Optional.empty() : scoped.intents().dispatchSnapshot();
-        List<String> listed = dispatch.map(PipelineIntentStore.DispatchSnapshot::pipelineIds)
-                .orElseGet(() -> scoped == null ? desired.pipelineIds() : scoped.intents().pipelineIds());
-        List<String> pipelineIds;
-        if (pipelineConvergences != null) {
-            dispatchConvergences(listed, dispatch.map(PipelineIntentStore.DispatchSnapshot::stopping).orElseGet(Set::of));
-            pipelineConvergences.retain(listed);
-            // A deleted Pipeline keeps its claim and budgets until its original local pass has ended.
-            var retained = new java.util.HashSet<>(listed);
-            retained.addAll(pipelineConvergences.pipelineIds());
-            pipelineIds = List.copyOf(retained);
-        } else {
-            listed.forEach(this::reconcilePipeline);
-            pipelineIds = listed;
+        try {
+            boolean prioritizeStarts = asynchronous && scoped != null;
+            List<PipelineIntentStore.ScanCandidate> candidates = PipelineDiagnostics.measure(null, Phase.PIPELINE_SCAN,
+                    () -> prioritizeStarts ? scoped.intents().scanCandidates()
+                            : (scoped == null ? desired.pipelineIds() : scoped.intents().pipelineIds()).stream()
+                                    .map(id -> new PipelineIntentStore.ScanCandidate(id, 0)).toList());
+            List<String> pipelineIds = candidates.stream().map(PipelineIntentStore.ScanCandidate::pipelineId).toList();
+            int size = candidates.size();
+            int start = size == 0 ? 0 : Math.floorMod(nextPipeline, size);
+            var periodic = new boolean[size];
+            for (int offset = 0; offset < size; offset++) {
+                int index = (start + offset) % size;
+                var candidate = candidates.get(index);
+                if (!asynchronous) passes.runInline(candidate.pipelineId(), () -> reconcilePipeline(candidate));
+                else if (!prioritizeStarts) passes.submit(candidate.pipelineId(), () -> reconcilePipeline(candidate));
+                else if (pipelineConvergences != null && candidate.targetState() == PipelineState.STOPPED) {
+                    // A blocked intent read belongs to the isolated Stop worker too. The worker
+                    // still reloads the current intent before admitting any Stop operation.
+                    if (periodicDue(candidate)) pipelineConvergences.beginStop(candidate.pipelineId(),
+                            () -> scheduledStop(candidate));
+                }
+                else if (isNewStart(candidate)) passes.submitStart(candidate.pipelineId(), () -> reconcileCurrentPipeline(candidate, false, true));
+                else periodic[index] = true;
+            }
+            if (prioritizeStarts && size > 0) {
+                // Keep the next turn across saturated scans, independently of new-start ordering.
+                int periodicStart = Math.floorMod(nextPeriodicPipeline, size);
+                for (int offset = 0; offset < size; offset++) {
+                    int index = (periodicStart + offset) % size;
+                    if (!periodic[index]) continue;
+                    var candidate = candidates.get(index);
+                    if (periodicDue(candidate) && passes.submitPeriodic(candidate.pipelineId(), () -> reconcilePipeline(candidate)))
+                        nextPeriodicPipeline = index + 1;
+                }
+            }
+            nextPipeline = size == 0 ? 0 : (start + 1) % size;
+            var retained = new java.util.HashSet<>(pipelineIds);
+            retained.addAll(passes.activePipelines());
+            if (pipelineConvergences != null) {
+                pipelineConvergences.retain(pipelineIds);
+                retained.addAll(pipelineConvergences.pipelineIds());
+            }
+            // No other scan admits work until this snapshot has been pruned. Workers may only
+            // remove their own completed reservation, so an active claim cannot be pruned away.
+            runProgress.retainPipelines(retained);
+            PipelineDiagnostics.measure(null, Phase.PIPELINE_RETAIN, () -> { retain(List.copyOf(retained)); return null; });
+        } finally { scanning.set(false); }
+    }
+
+    private boolean periodicDue(PipelineIntentStore.ScanCandidate candidate) {
+        var terminal = terminalPasses.get(candidate.pipelineId());
+        if (terminal == null) return true;
+        // This hint only delays a no-op pass. It never authorizes an operation or replaces
+        // fresh admission, scope, claim and write checks when that pass runs.
+        if (!terminal.scope().equals(candidate.scope()) || terminal.revision() != candidate.intentRevision()
+                || terminal.target() != candidate.targetState()) {
+            terminalPasses.remove(candidate.pipelineId(), terminal);
+            return true;
         }
+        if (terminal.stopped() != null && terminal.release() == null
+                && terminal.stopped().status() == TerminalPublication.Status.COMPLETE) return true;
+        return scoped.alerts().needsFrequentTerminalSamples(terminal.scope(), terminal.actual())
+                || nanoTime.getAsLong() - terminal.completedAt() >= TERMINAL_RECHECK_NANOS;
+    }
+
+    private void scheduledStop(PipelineIntentStore.ScanCandidate candidate) {
+        if (!reconcileEligible.getAsBoolean()) return;
+        var hint = terminalPasses.get(candidate.pipelineId());
+        if (hint != null && hint.stopped() != null && hint.scope().equals(candidate.scope())
+                && hint.revision() == candidate.intentRevision() && !scoped.alerts().needsFrequentTerminalSamples(hint.scope(), hint.actual())
+                && checkStopped(candidate.pipelineId(), hint)) return;
+        reconcilePipeline(candidate, true);
+    }
+
+    private boolean checkStopped(String pipeline, TerminalPass hint) {
+        var evidence = hint.stopped();
+        boolean retryRejected = hint.release()==null && evidence.history().status()==TerminalPublication.Status.COMPLETE
+                && evidence.alerts().status()==TerminalPublication.Status.FAILED && evidence.alerts().rejectedWithoutAdmission();
+        if (evidence.status() == TerminalPublication.Status.FAILED && !retryRejected
+                || periodicObservations != null && !periodicObservations.idle(pipeline)) return false;
+        try (var local = actuation.enterPass(hint.scope())) {
+            if (terminalPasses.get(pipeline) != hint) return false;
+            if (!actuation.finishStoppedRelease(pipeline)) return true;
+            var release = hint.release();
+            if (release != null && release.status() != PipelineActuationOwnership.StopReleaseStatus.CONFIRMED) return false;
+            var tenure = release == null ? StoppedTerminalRecheck.Tenure.HELD : StoppedTerminalRecheck.Tenure.ENDED;
+            if (!scoped.stoppedRecheck().unchanged(evidence.intent(), evidence.checkpoint(), evidence.claim(), tenure)) return false;
+            if(retryRejected){
+                if(evidence.history().status()!=TerminalPublication.Status.COMPLETE)return false;
+                var retried=evidence.alerts().retryRejected();if(retried==null)return false;
+                var repaired=new StoppedEvidence(evidence.intent(),evidence.checkpoint(),evidence.claim(),evidence.history(),retried);
+                terminalPasses.replace(pipeline,hint,new TerminalPass(hint.scope(),hint.revision(),hint.target(),hint.actual(),nanoTime.getAsLong(),repaired,null));
+                return true;
+            }
+            if (release == null && evidence.status() == TerminalPublication.Status.COMPLETE) {
+                if (periodicObservations != null && !periodicObservations.idle(pipeline)
+                        || sampler != null && !sampler.idle(hint.scope()) || !evidence.history().seal()) return false;
+                if (!evidence.alerts().seal()) {
+                    evidence.history().reopen();
+                    return false;
+                }
+                release = local.relinquishStopped(hint.scope(), evidence.claim());
+                if (release == null) {
+                    // No release was sent. Let the current tenure accept legitimate work again.
+                    evidence.history().reopen();
+                    evidence.alerts().reopen();
+                    return false;
+                }
+                if (release.status() == PipelineActuationOwnership.StopReleaseStatus.UNPROVEN) return false;
+            }
+            terminalPasses.replace(pipeline, hint, hint.checked(nanoTime.getAsLong(), release));
+            return true;
+        } catch (RuntimeException unavailable) {
+            LOG.debug("Could not confirm terminal tenure for pipeline {}", pipeline, unavailable);
+            return false;
+        }
+    }
+
+    private void rememberTerminal(PipelineConvergencePass pass, ConvergeResult result,
+            Optional<io.tapstate.core.lifecycle.Observation> projection, LifecycleActuator actuator, RebuildAdmission rebuilds, StoppedEvidence stopped) {
+        if (pass == null || result.status() != ConvergeStatus.CONVERGED || projection.isEmpty()
+                || result.checkpoint().isEmpty()) return;
+        var checkpoint = result.checkpoint().orElseThrow();
+        var actual = StateJson.parse(checkpoint.stateJson());
+        if (scoped.alerts().needsFrequentTerminalSamples(pass.scope(), actual)) return;
+        var intent = pass.intent();
+        var desired = intent.desired();
+        if (desired.purgeState() || desired.reassemble() && desired.rebuiltAtStateEpoch() == null
+                || desired.rebuildOwedAt(checkpoint)
+                || projection.orElseThrow().state() != actual) return;
+        boolean settled = actual == PipelineState.STOPPED && desired.targetState() == PipelineState.STOPPED;
+        var recovery = checkpoint.leaseRecovery();
+        if (actual == PipelineState.FAILED && (desired.targetState() == PipelineState.RUNNING
+                || desired.targetState() == PipelineState.PAUSED))
+            settled = !rebuilds.mayAdmitLater() || recovery != null && recovery.intentRevision() == intent.intentRevision()
+                    && recovery.attempts() >= PipelineConverger.MAX_LEASE_RECOVERY_ATTEMPTS;
+        if (!settled) return;
+        try {
+            if (actuator.isCarryingAJob(pass.scope().pipelineId())
+                    || pass.state().read(pass.scope().pipelineId()).filter(checkpoint::equals).isEmpty()) return;
+            terminalPasses.put(pass.scope().pipelineId(), new TerminalPass(pass.scope(), intent.intentRevision(),
+                    desired.targetState(), actual, nanoTime.getAsLong(), stopped, null));
+        } catch (TapstateException unavailableHint) {
+            // Publication already succeeded. An optional scheduling proof must not replace it
+            // with a reconcile failure; without the hint the next tick performs a full pass.
+            LOG.debug("Terminal scheduling hint unavailable for pipeline {}", pass.scope().pipelineId());
+        }
+    }
+
+    static boolean initialClaimMatches(PipelineIntentStore.ScanCandidate candidate, PipelineIntentSnapshot intent) {
+        return candidate.pipelineId().equals(intent.scope().pipelineId())
+                && candidate.startRevision() > 0 && candidate.startRevision() == candidate.intentRevision()
+                && candidate.intentRevision() == intent.intentRevision() && intent.scope().equals(candidate.scope())
+                && candidate.targetState() == PipelineState.RUNNING && intent.desired().targetState() == PipelineState.RUNNING;
+    }
+
+    private boolean isNewStart(PipelineIntentStore.ScanCandidate candidate) {
+        return candidate.startRevision() > attemptedStarts.getOrDefault(candidate.pipelineId(), 0L);
+    }
+
+    private void reconcilePipeline(PipelineIntentStore.ScanCandidate candidate) {
+        reconcilePipeline(candidate, false);
+    }
+
+    private void reconcilePipeline(PipelineIntentStore.ScanCandidate candidate, boolean stopOperation) {
+        reconcileCurrentPipeline(candidate, stopOperation);
+    }
+
+    private void retain(Collection<String> pipelineIds) {
         // Forget what is kept per pipeline for pipelines that are no longer desired, so a
         // deleted-while-failing pipeline does not leak a counter that nothing will ever clear. Both live
         // here rather than one at each end: it is one question -- which of these still exist -- and an
@@ -213,6 +462,9 @@ final class ConvergenceDriver {
         // pipeline: the control ring's synchronous surface into the runtime is a closed set, and this set
         // is already crossing once a tick with the same answer in it.
         reconcileFailures.keySet().retainAll(pipelineIds);
+        attemptedStarts.keySet().retainAll(pipelineIds);
+        waitingStarts.keySet().retainAll(pipelineIds);
+        terminalPasses.keySet().retainAll(pipelineIds);
         unavailableObservations.keySet().retainAll(pipelineIds);
         // Same for the claims: a pipeline that is gone still has this member named as its driver until the
         // lease runs out, which delays nothing but reads as an owner over something that no longer exists.
@@ -236,48 +488,26 @@ final class ConvergenceDriver {
         export.forgetPipelinesOutside(pipelineIds);
     }
 
-    private void dispatchConvergences(List<String> listed, Set<String> stopping) {
-        if (listed.isEmpty()) {
-            nextRejectedPipeline = null;
-            return;
-        }
-        int first = nextPipeline % listed.size();
-        nextPipeline = (first + 1) % listed.size();
-        int priority = nextRejectedPipeline == null ? -1 : listed.indexOf(nextRejectedPipeline);
-        if (priority >= 0 && !offerConvergence(nextRejectedPipeline, stopping.contains(nextRejectedPipeline))) return;
-
-        nextRejectedPipeline = null;
-        for (int offset = 0; offset < listed.size(); offset++) {
-            int index = (first + offset) % listed.size();
-            if (index == priority) continue;
-            String id = listed.get(index);
-            if (!offerConvergence(id, stopping.contains(id))) {
-                nextRejectedPipeline = id;
-                return;
-            }
-        }
+    private void reconcileCurrentPipeline(PipelineIntentStore.ScanCandidate candidate, boolean stopOperation) {
+        reconcileCurrentPipeline(candidate, stopOperation, false);
     }
 
-    private boolean offerConvergence(String pipelineId, boolean stopRequested) {
-        return pipelineConvergences.offer(pipelineId, () -> {
-            if (pipelineConvergences.stopping(pipelineId)) return;
-            if (stopRequested) pipelineConvergences.beginStop(pipelineId, () -> reconcilePipeline(pipelineId, true));
-            else reconcilePipeline(pipelineId);
-        }) != PipelineConvergences.Offer.REJECTED;
-    }
-
-    private void reconcilePipeline(String pipelineId) {
-        reconcilePipeline(pipelineId, false);
-    }
-
-    private void reconcilePipeline(String pipelineId, boolean stopOperation) {
-        if (!reconcileEligible.getAsBoolean()) return;
+    private void reconcileCurrentPipeline(PipelineIntentStore.ScanCandidate candidate, boolean stopOperation, boolean initialStart) {
+        String pipelineId = candidate.pipelineId();
+        if (!reconcileEligible.getAsBoolean()
+                || !stopOperation && pipelineConvergences != null && pipelineConvergences.stopping(pipelineId)) return;
+        var previousTerminal = terminalPasses.remove(pipelineId);
+        boolean refreshTerminal = previousTerminal != null && previousTerminal.stopped() != null;
+        if (scoped != null && scoped.stoppedRecheck() != null && !actuation.finishStoppedRelease(pipelineId)) return;
+        if (initialStart && candidate.equals(waitingStarts.get(pipelineId)) && actuation.awaitingNextAcquisition(candidate.scope())) return;
+        waitingStarts.remove(pipelineId);
         // Attribute every line logged while reconciling this pipeline to it, so the logs read face can
         // tail per pipeline. Cleared per pipeline so the slot never leaks onto the next one or an idle tick.
         MDC.put(PipelineLogAppender.PIPELINE_ID_MDC_KEY, pipelineId);
         PipelineConvergencePass pass = null;
         PipelineActuationOwnership.Pass localPass = null;
         boolean periodic = false;
+        boolean initialStartAwaitingProof = false;
         try {
             PipelineIntentStore.ActuationReading observationOrigin = null;
             PipelineActuationOwnership.Permit permit;
@@ -292,21 +522,45 @@ final class ConvergenceDriver {
                     observationOrigin = reading.orElse(null);
                     snapshot = reading.map(PipelineIntentStore.ActuationReading::intent);
                 }
+                if (snapshot.isEmpty() && (stopOperation || pipelineConvergences == null)
+                        && reconcileFirstClear(pipelineId)) return;
                 if (stopOperation && snapshot.filter(intent -> intent.desired() != null
                         && intent.desired().targetState() == PipelineState.STOPPED).isEmpty()) return;
                 if (snapshot.isEmpty()) {
                     var pendingStart = scoped.prepareStart() == null
-                            ? Optional.<PipelineIntentStore.PendingStart>empty() : scoped.intents().pendingStart(pipelineId);
+                            ? Optional.<PipelineIntentStore.PendingStart>empty()
+                            : runProgress.tracksTaskAttempts() ? scoped.intents().pendingStartForActuation(pipelineId)
+                                    : scoped.intents().pendingStart(pipelineId);
                     if (pendingStart.isPresent()) {
                         var pending = pendingStart.orElseThrow();
+                        if (pending.rejection() != null) {
+                            runProgress.rejectedStart(pending.intent(), pending.rejection().code().code(), pending.rejection().at());
+                            return;
+                        }
+                        runProgress.requested(pending.intent());
                         MDC.put(io.tapstate.core.logging.PipelineAttribution.STATE_GENERATION_MDC_KEY,
                                 Long.toString(pending.intent().scope().stateGeneration()));
-                        prepareStart(pending);
-                    } else if (scoped.resumeRebuild() != null) {
-                        scoped.resumeRebuild().accept(pipelineId);
+                        PipelineDiagnostics.intent(pending.intent());
+                        try (var timing = PipelineDiagnostics.phase(Phase.PIPELINE_PREPARATION)) {
+                            if (!prepareStart(pending)) return;
+                        }
+                        if (scoped.observations() == null) {
+                            snapshot = PipelineDiagnostics.measure(pipelineId, Phase.PIPELINE_INTENT,
+                                    () -> scoped.intents().loadForActuation(pipelineId).filter(pending.intent()::equals));
+                        } else {
+                            var reading = PipelineDiagnostics.measure(pipelineId, Phase.PIPELINE_INTENT,
+                                    () -> scoped.intents().readForActuation(pipelineId)
+                                            .filter(value -> pending.intent().equals(value.intent())));
+                            observationOrigin = reading.orElse(null);
+                            snapshot = reading.map(PipelineIntentStore.ActuationReading::intent);
+                        }
+                        if (snapshot.isEmpty()) return;
+                    } else {
+                        if (scoped.resumeRebuild() != null) scoped.resumeRebuild().accept(pipelineId);
+                        return;
                     }
-                    return;
                 }
+                PipelineDiagnostics.intent(snapshot.orElseThrow());
                 if (snapshot.get().deleted()) return;
                 if (!pipelineId.equals(snapshot.get().scope().pipelineId())) {
                     throw new TapstateException(
@@ -314,17 +568,30 @@ final class ConvergenceDriver {
                 }
                 if (!stopOperation && pipelineConvergences != null
                         && snapshot.get().desired().targetState() == PipelineState.STOPPED) {
-                    pipelineConvergences.beginStop(pipelineId, () -> reconcilePipeline(pipelineId, true));
+                    pipelineConvergences.beginStop(pipelineId, () -> reconcilePipeline(candidate, true));
                     return;
                 }
                 MDC.put(io.tapstate.core.logging.PipelineAttribution.STATE_GENERATION_MDC_KEY,
                         Long.toString(snapshot.get().scope().stateGeneration()));
-                permit = actuation.permit(snapshot.get().scope());
+                try (var timing = PipelineDiagnostics.phase(Phase.PIPELINE_CLAIM)) {
+                    var intent = snapshot.orElseThrow();
+                    boolean priority = initialStart && isNewStart(candidate) && initialClaimMatches(candidate, intent);
+                    permit = priority ? actuation.permit(intent.scope(), true) : actuation.permit(intent.scope());
+                    if (priority && !permit.granted() && actuation.awaitingNextAcquisition(intent.scope()))
+                        waitingStarts.put(pipelineId, candidate);
+                }
                 if (permit.granted()) {
+                    if (candidate.startRevision() != 0 && snapshot.get().intentRevision() == candidate.startRevision()
+                            && snapshot.get().desired().targetState() == PipelineState.RUNNING) {
+                        initialStartAwaitingProof = isNewStart(candidate);
+                        attemptedStarts.merge(pipelineId, candidate.startRevision(), Math::max);
+                    }
                     localPass = Objects.requireNonNull(actuation.enterPass(snapshot.get().scope()), "local convergence pass");
                     pass = new PipelineConvergencePass(snapshot.get(), permit.claim(),
-                            scoped.stores(), scoped.requireActive(), advanced -> alert(() -> scoped.alerts().expecting(advanced)));
-                    actuation.renewalFailure(snapshot.get().scope(), permit.claim()).ifPresent(pass::renewalFailed);
+                            scoped.stores(), scoped.requireActive(), this::expectingPublication);
+                    runProgress.requested(pass.intent());
+                    runProgress.observeTransitions(pass.intent(), pass.metricState());
+                    actuation.renewalFailure(pass.scope(), permit.claim()).ifPresent(pass::renewalFailed);
                 }
             }
             if (!permit.granted()) {
@@ -336,9 +603,14 @@ final class ConvergenceDriver {
                 return;
             }
             PipelineConvergencePass originalPass = pass;
-            if (scoped != null) alert(() -> scoped.alerts().expecting(originalPass));
-            ConvergeResult result = scoped == null ? converger.converge(pipelineId)
-                    : convergeScoped(originalPass, stopOperation);
+            if (scoped != null) expectingPublication(originalPass);
+            LifecycleActuator actuator = scoped == null ? null : scoped.actuators().apply(pass);
+            RebuildAdmission rebuilds = scoped == null ? null : scoped.rebuilds().apply(pass);
+            initialStartAwaitingProof = false;
+            ConvergeResult result;
+            try (var timing = PipelineDiagnostics.phase(Phase.PIPELINE_CONVERGE)) {
+                result = scoped == null ? converger.converge(pipelineId) : convergeScoped(originalPass, stopOperation, actuator, rebuilds);
+            }
             if (result.status() == ConvergeStatus.RECOVERING) return;
             if (periodicObservations != null && result.status() == ConvergeStatus.CONVERGED
                     && result.checkpoint().filter(checkpoint ->
@@ -358,19 +630,19 @@ final class ConvergenceDriver {
             discardPeriodic(pipelineId);
             ObservationFailure failure;
             if (result.status() == ConvergeStatus.FAILED) {
-                // The job died on its own; the converge side moved the pipeline to the observable FAILED
-                // state. This is the only pass that holds the cause, so it goes two ways: coded onto the
-                // observation, so a read face can say why, and into the log with its code and stack.
-                // Every later pass while the checkpoint stays FAILED publishes null and the publisher
-                // carries the stored reason forward — durably, so it survives a process restart too.
+                // Only the winning transition logs and counts a new failure. Subsequent passes read
+                // the stored reason along with the observation and do not report another failure.
                 failure = failedObservation(pipelineId, result);
             } else failure = null;
             PipelineConvergencePass sampledPass = pass;
             var config = observationOrigin;
-            writeObservationNow(pipelineId, () -> publishObservation(pipelineId, sampledPass, result, config, failure));
+            writeObservationNow(pipelineId, () -> publishObservation(pipelineId, sampledPass, result, config, failure, actuator, rebuilds, refreshTerminal));
             // A clean pass ends the failure streak; the next throw starts counting from one again.
             reconcileFailures.remove(pipelineId);
         } catch (RuntimeException e) {
+            PipelineDiagnostics.failed(e);
+            if (initialStartAwaitingProof && e instanceof TapstateException failure && failure.code() == IoError.STORE_UNAVAILABLE)
+                attemptedStarts.remove(pipelineId, candidate.startRevision());
             discardPeriodic(pipelineId);
             PipelineConvergencePass failedPass = pass;
             if (scoped != null) alert(() -> scoped.alerts().unavailable(failedPass));
@@ -401,21 +673,24 @@ final class ConvergenceDriver {
         }
     }
 
-    private ConvergeResult convergeScoped(PipelineConvergencePass pass, boolean stopOperation) {
+    private ConvergeResult convergeScoped(PipelineConvergencePass pass, boolean stopOperation,
+            LifecycleActuator actuator, RebuildAdmission rebuilds) {
         String pipelineId = pass.scope().pipelineId();
         var state = pass.state();
-        var actuator = scoped.actuators().apply(pass);
-        var rebuilds = scoped.rebuilds().apply(pass);
         Consumer<String> beforeCompletion = ignored -> {
             discardPeriodic(pipelineId);
             writeObservationNow(pipelineId, () -> publisher.publishScoped(pass.scope(),
-                    pass.state(), pass.observationSample(), null));
+                    pass.state(), pass.observationSample(), null)
+                    .ifPresent(observed -> runProgress.observation(pass.intent(), pass.claim(), observed)));
         };
-        BooleanSupplier currentIntent = () -> scoped.intents().loadForActuation(pipelineId)
-                .filter(pass.intent()::equals).isPresent();
-        if (stopOperation) return converger.convergeScoped(pass.intent(), state, actuator, rebuilds,
-                beforeCompletion, currentIntent, true);
-        return converger.convergeScoped(pass.intent(), state, actuator, rebuilds, beforeCompletion, currentIntent);
+        BooleanSupplier currentIntent = () -> currentIntent(pass);
+        return converger.convergeScoped(pass.intent(), state, actuator, rebuilds, beforeCompletion, currentIntent,
+                stopOperation, fact -> failureProjection(pipelineId, fact));
+    }
+
+    private void expectingPublication(PipelineConvergencePass pass) {
+        if (scoped.writes() != null && scoped.stoppedRecheck() != null) scoped.writes().expecting(pass);
+        alert(() -> scoped.alerts().expecting(pass));
     }
 
     private void writeObservationNow(String pipelineId, Runnable publication) {
@@ -424,25 +699,134 @@ final class ConvergenceDriver {
     }
 
     private void publishObservation(String pipelineId, PipelineConvergencePass pass, ConvergeResult result,
-            PipelineIntentStore.ActuationReading config, ObservationFailure failure) {
-        var projection = scoped == null ? publisher.publish(pipelineId, failure)
-                : scoped.observations() == null
-                        ? publisher.publishScoped(pass.scope(), pass.state(), pass.observationSample(), failure)
-                        : scoped.observations().publish(publisher, pass, result, config, failure);
-        projection.ifPresent(published -> {
-            if (scoped != null) alert(() -> scoped.alerts().published(pass, published, result.failure().orElse(null)));
-            if (scoped == null || scoped.writes() == null) sample(published, pass);
-            else {
-                var history = history(published, pass);
-                if (history != null) scoped.writes().offerHistory(history.guardedBy(pass.guardOriginal(pass.claim())));
+            PipelineIntentStore.ActuationReading config, ObservationFailure failure,
+            LifecycleActuator actuator, RebuildAdmission rebuilds, boolean refreshTerminal) {
+        Optional<ObservationPublisher.Publication> publication;
+        try (var timing = PipelineDiagnostics.phase(Phase.PIPELINE_PUBLISH)) {
+            publication = publishObservationReading(pipelineId, pass, result, config, failure, actuator, refreshTerminal);
+        }
+        StoppedEvidence evidence = null;
+        if (publication.isPresent()) {
+            var reading = publication.orElseThrow();
+            var published = reading.observation();
+            if (pass != null) runProgress.observation(pass.intent(), pass.claim(), published);
+            PipelineDiagnostics.event("observation_" + published.state().name());
+            if (pass == null) {
+                if (reading.measured()) sample(reading, null);
+            } else if (canSettleStopped(pass, result, published)) {
+                evidence = recordStoppedEvidence(pipelineId, pass, result, reading);
+            } else {
+                notifyObservation(pass, result, reading);
             }
-            export(published);
-        });
+            if (reading.measured()) export(published);
+        }
+        if (pass != null) rememberTerminal(pass, result, publication.map(ObservationPublisher.Publication::observation),
+                actuator, rebuilds, evidence);
     }
 
-    private static ObservationFailure failedObservation(String pipelineId, ConvergeResult result) {
+    private Optional<ObservationPublisher.Publication> publishObservationReading(String pipelineId, PipelineConvergencePass pass,
+            ConvergeResult result, PipelineIntentStore.ActuationReading config, ObservationFailure failure,
+            LifecycleActuator actuator, boolean refreshTerminal) {
+        var actual = result.checkpoint().map(checkpoint -> StateJson.parse(checkpoint.stateJson())).orElse(null);
+        if (scoped == null) return publisher.publish(pipelineId, failure)
+                .map(value -> new ObservationPublisher.Publication(value, true));
+        boolean terminal = actual == PipelineState.STOPPED || actual == PipelineState.FAILED;
+        if (scoped.observations() != null) {
+            if (!terminal) return scoped.observations().publish(publisher, pass, result, config, failure);
+            scoped.observations().forget(pipelineId);
+        }
+        boolean allowTerminalReuse = !finalStopSample(pass, actual) && !refreshTerminal
+                && !scoped.alerts().needsFreshTerminalMetrics(pass.scope());
+        var stoppedDelivery = actual == PipelineState.STOPPED ? actuator.stoppedDelivery().orElse(null) : null;
+        return publishScopedObservation(pass, result, failure, allowTerminalReuse, stoppedDelivery);
+    }
+
+    private boolean finalStopSample(PipelineConvergencePass pass, PipelineState actual) {
+        if (actual != PipelineState.STOPPED || scoped.stoppedRecheck() == null || pass == null) return false;
+        var desired = pass.intent().desired();
+        return desired.targetState() == PipelineState.STOPPED && !desired.purgeState() && !desired.reassemble();
+    }
+
+    private StoppedEvidence recordStoppedEvidence(String pipelineId, PipelineConvergencePass pass, ConvergeResult result,
+            ObservationPublisher.Publication reading) {
+        var published = reading.observation();
+        var checkpoint = result.checkpoint().orElseThrow();
+        var terminal = TerminalPublication.from(pass, checkpoint.epoch(), published);
+        scoped.observations().terminal(terminal);
+        var alertReceipt = TerminalPublication.failed();
+        try {
+            alertReceipt = scoped.alerts().terminalPublished(pass, terminal, published, result.failure().orElse(null), reading.measured());
+        } catch (RuntimeException unavailable) {
+            LOG.warn("Could not submit the final alert sample for pipeline {}", pipelineId);
+        }
+        var sample = reading.measured() && sampler != null ? RateSampler.sampleOf(published, reading.startupEvidence()) : null;
+        var history = sample == null ? null : new ProcessObservationWriter.History(sample,
+                remaining -> pass.rateHistory(remaining).append(sample));
+        var historyReceipt = scoped.writes().terminalHistory(terminal,
+                history == null ? null : history.guardedBy(pass.guardOriginal(pass.claim())));
+        return new StoppedEvidence(pass.intent(), checkpoint, pass.claim(), historyReceipt, alertReceipt);
+    }
+
+    private void notifyObservation(PipelineConvergencePass pass, ConvergeResult result, ObservationPublisher.Publication reading) {
+        var published = reading.observation();
+        if (scoped != null) alert(() -> scoped.alerts().published(pass, published, result.failure().orElse(null), reading.measured()));
+        if (!reading.measured()) return;
+        if (scoped == null || scoped.writes() == null) {
+            sample(reading, pass);
+        } else {
+            var history = history(reading, pass);
+            if (history != null) scoped.writes().offerHistory(history.guardedBy(pass.guardOriginal(pass.claim())));
+        }
+    }
+
+    private Optional<ObservationPublisher.Publication> publishScopedObservation(PipelineConvergencePass pass,
+            ConvergeResult result, ObservationFailure failure, boolean allowTerminalReuse, DeliveryReading stoppedDelivery) {
+        var observations = pass.observationSample();
+        try {
+            return stoppedDelivery == null
+                    ? publisher.publishScopedReading(pass.scope(), pass.state(), observations, failure, allowTerminalReuse)
+                    : publisher.publishScopedReading(pass.scope(), pass.state(), observations, failure, allowTerminalReuse, stoppedDelivery);
+        } catch (TapstateException unavailable) {
+            if (unavailable.code() != IoError.WORKLOAD_CLAIM_FENCED || failure != null
+                    || !settledStop(pass, result) || !currentIntent(pass)) throw unavailable;
+            // A stopped reader's old capture can be retired while its checkpoint and execution are still current.
+            var stopped = observations.republishStopped(result.checkpoint().orElseThrow()).orElseThrow(() -> unavailable);
+            return currentIntent(pass) ? Optional.of(new ObservationPublisher.Publication(stopped, false)) : Optional.empty();
+        }
+    }
+
+    private boolean currentIntent(PipelineConvergencePass pass) {
+        return scoped.intents().loadForActuation(pass.scope().pipelineId()).filter(pass.intent()::equals).isPresent();
+    }
+
+    private static boolean settledStop(PipelineConvergencePass pass, ConvergeResult result) {
+        if (result.status() != ConvergeStatus.CONVERGED || result.checkpoint().isEmpty()) return false;
+        var desired = pass.intent().desired();
+        var checkpoint = result.checkpoint().orElseThrow();
+        return StateJson.parse(checkpoint.stateJson()) == PipelineState.STOPPED && desired.targetState() == PipelineState.STOPPED
+                && !desired.purgeState() && !desired.reassemble() && !desired.rebuildOwedAt(checkpoint);
+    }
+
+    private boolean canSettleStopped(PipelineConvergencePass pass, ConvergeResult result, Observation observation) {
+        return pass != null && scoped.stoppedRecheck() != null && scoped.writes() != null && scoped.observations() != null
+                && observation.state() == PipelineState.STOPPED && settledStop(pass, result)
+                && !scoped.alerts().needsFrequentTerminalSamples(pass.scope(), observation.state())
+                && (periodicObservations == null || periodicObservations.idle(pass.scope().pipelineId()))
+                && (sampler == null || sampler.idle(pass.scope()));
+    }
+
+    private ObservationFailure failureProjection(String pipelineId, FailureFact fact) {
+        var primary = PipelineFailures.of(pipelineId, fact.cause(), fact.diagnostic(), fact.publicFailure());
+        var safeParams = new java.util.LinkedHashMap<String, String>();
+        primary.params().forEach((name, value) -> safeParams.put(name,
+                SecretRedactor.redactConnectionDiagnostic(failureRedactor.redactLog(value), List.of())));
+        return new ObservationFailure(primary.code(), safeParams, primary.diagnostic());
+    }
+
+    private ObservationFailure failedObservation(String pipelineId, ConvergeResult result) {
         var original = result.failure().orElse(null);
-        var failure = PipelineFailures.of(pipelineId, original, result.diagnostic(), result.publicFailure());
+        var failure = original == null ? PipelineFailures.of(pipelineId, null, result.diagnostic(), result.publicFailure())
+                : failureProjection(pipelineId, new FailureFact(original, result.diagnostic(), result.publicFailure()));
         var logDiagnostic = original == null ? failure.diagnostic()
                 : io.tapstate.core.logging.FailureLogSnapshot.of(new io.tapstate.core.common.FailureFact(
                         original, failure.diagnostic(), result.publicFailure()));
@@ -460,7 +844,7 @@ final class ConvergenceDriver {
         }
         var logParams = PipelineFailures.isCoded(original) ? failure.params()
                 : Map.of("pipeline", pipelineId, "cause", original == null ? "unknown" : original.getClass().getName());
-        LOG.atWarn().addKeyValue("diagnostic", logDiagnostic)
+        LOG.atError().addKeyValue("diagnostic", logDiagnostic)
                 .log("Pipeline {} entered FAILED [{}]: {}", pipelineId, failure.code(), logParams);
         return failure;
     }
@@ -505,18 +889,21 @@ final class ConvergenceDriver {
                         () -> scoped.observations().requireExecution(pass, execution));
             }
             var destination = deferred == null ? observation : deferred.apply(observation);
-            var projection = scoped.observations() == null
-                    ? publisher.publishRunningScoped(scope, checkpoint, destination, current)
-                    : scoped.observations().publishRunning(publisher, pass, checkpoint, config, current,
-                            requireCurrentTicket, () -> publisher.publishRunningScoped(scope, checkpoint, destination, current), deferred);
-            projection.ifPresent(published -> {
+            var projection = PipelineDiagnostics.measure(pipelineId, Phase.PIPELINE_SAMPLE, () -> {
+                if (stage != null) stage.diagnosticSampleId = PipelineDiagnostics.currentPassId();
+                return scoped.observations() == null
+                        ? publisher.publishRunningScoped(scope, checkpoint, destination, current, pass.metricState())
+                        : scoped.observations().publishRunning(publisher, pass, checkpoint, config, current,
+                                requireCurrentTicket, () -> publisher.publishRunningScoped(scope, checkpoint, destination, current, pass.metricState()), deferred);
+            });
+            projection.ifPresent(reading -> {
                 if (stage == null) {
-                    periodicCommitted(pass, checkpoint, published, admitted, current);
+                    periodicCommitted(pass, original, checkpoint, reading, admitted, current);
                 } else {
                     scoped.writes().submit(stage, () -> {
                         if (scoped.observations() != null) scoped.observations().recordPublishedRunning(pass, checkpoint);
-                        periodicCommitted(pass, checkpoint, published, admitted, current);
-                    }, history(published, pass), () -> alert(() -> scoped.alerts().unavailableIfExpected(pass)));
+                        periodicCommitted(pass, original, checkpoint, reading, admitted, current);
+                    }, history(reading, pass), () -> alert(() -> scoped.alerts().unavailableIfExpected(pass)));
                 }
             });
         } catch (RuntimeException unavailable) {
@@ -532,8 +919,11 @@ final class ConvergenceDriver {
         }
     }
 
-    private void periodicCommitted(PipelineConvergencePass pass, CheckpointDoc checkpoint, Observation published,
+    private void periodicCommitted(PipelineConvergencePass pass, WorkloadClaimFence original, CheckpointDoc checkpoint,
+            ObservationPublisher.Publication reading,
             BooleanSupplier admitted, BooleanSupplier current) {
+        var published = reading.observation();
+        runProgress.observation(pass.intent(), original, published);
         String pipelineId = pass.scope().pipelineId();
         if (unavailableObservations.remove(pipelineId, pass.scope())) {
             LOG.info("Periodic observation publication recovered for pipeline {}", pipelineId);
@@ -544,31 +934,69 @@ final class ConvergenceDriver {
             return pass.state().read(pipelineId).filter(checkpoint::equals).isPresent() && admitted.getAsBoolean();
         };
         alert(() -> scoped.alerts().publishedPeriodic(pass, published, alertCurrent));
-        if (scoped.writes() == null) sample(published, pass);
+        if (scoped.writes() == null) sample(reading, pass);
         if (current.getAsBoolean()) export(published, admitted);
     }
 
-    private ProcessObservationWriter.History history(Observation published, PipelineConvergencePass pass) {
+    private ProcessObservationWriter.History history(ObservationPublisher.Publication reading, PipelineConvergencePass pass) {
         if (sampler == null) return null;
-        var sample = RateSampler.sampleOf(published);
+        var sample = RateSampler.sampleOf(reading.observation(), reading.startupEvidence());
         if (sample == null) return null;
-        return new ProcessObservationWriter.History(sample,
-                remaining -> sampler.offerPrepared(sample, pass.scope(), pass.rateHistory(remaining)));
+        // The last confirmed reading cannot be sampled again after this execution stops.
+        if (reading.observation().state() == PipelineState.STOPPED && reading.startupEvidence() != null) {
+            return new ProcessObservationWriter.History(sample, remaining -> pass.rateHistory(remaining).append(sample));
+        }
+        return new ProcessObservationWriter.History(sample, remaining ->
+                sampler.offerPrepared(sample, pass.scope(), pass.rateHistory(remaining)));
     }
 
-    private void prepareStart(PipelineIntentStore.PendingStart pending) {
+    void stopForShutdown() { passes.stop(); }
+    void awaitStopped(long deadline) { passes.awaitStopped(deadline); }
+    @Override public void close() { passes.close(); }
+
+    private boolean prepareStart(PipelineIntentStore.PendingStart pending) {
         try {
             scoped.requireActive().run();
             scoped.prepareStart().accept(pending);
+            return true;
         } catch (TapstateException failure) {
             if (!(failure.code() instanceof IoError error) || (error != IoError.DOCUMENT_UNREADABLE
                     && error != IoError.PIPELINE_STATE_REBUILD_REQUIRED && error != IoError.PIPELINE_INTENT_FENCED)) throw failure;
-            scoped.intents().failStart(pending, error, failure.args());
+            if (runProgress.tracksTaskAttempts()) {
+                scoped.intents().recordStartFailure(pending, error, failure.args())
+                        .ifPresent(rejection -> runProgress.rejectedStart(pending.intent(), rejection.code().code(), rejection.at()));
+            } else {
+                scoped.intents().failStart(pending, error, failure.args());
+            }
+            return false;
         }
     }
 
+    private boolean reconcileFirstClear(String pipelineId) {
+        var pending = scoped.intents().pendingFirstClear(pipelineId);
+        if (pending.isEmpty()) return false;
+        var clear = pending.orElseThrow();
+        var original = clear.intent();
+        try (var local = actuation.enterPass(original.scope())) {
+            if (clear.issued()) {
+                scoped.intents().guardedBy(scoped.requireActive()).completeFirstClear(original, false);
+                return true;
+            }
+            boolean cacheAbsent = true;
+            try {
+                scoped.stores().requireUnpreparedPipelineAbsent(original.scope(), scoped.requireActive());
+            } catch (TapstateException unavailable) {
+                if (unavailable.code() != IoError.PIPELINE_STATE_REBUILD_REQUIRED
+                        && unavailable.code() != IoError.DOCUMENT_UNREADABLE) throw unavailable;
+                cacheAbsent = false;
+            }
+            scoped.intents().guardedBy(scoped.requireActive()).completeFirstClear(original, cacheAbsent);
+        }
+        return true;
+    }
+
     private void alert(Runnable action) {
-        try { action.run(); }
+        try (var timing = PipelineDiagnostics.phase(Phase.PIPELINE_ALERTS)) { action.run(); }
         catch (RuntimeException unavailable) { LOG.warn("Alert collection is degraded for this convergence pass"); }
     }
 
@@ -601,15 +1029,24 @@ final class ConvergenceDriver {
      * history a record kept beside it: a history that cannot be written must not cost a pipeline the read
      * face that says it is alive at all.
      */
-    private void sample(io.tapstate.core.lifecycle.Observation published, PipelineConvergencePass pass) {
+    private void sample(ObservationPublisher.Publication reading, PipelineConvergencePass pass) {
         if (sampler == null) {
             return;
         }
         try {
-            if (pass == null) sampler.offer(published);
-            else sampler.offer(published, pass.scope(), pass.rateHistory());
+            if (pass == null) {
+                sampler.offer(reading.observation());
+            } else if (reading.startupEvidence() == null) {
+                sampler.offer(reading.observation(), pass.scope(), pass.rateHistory());
+            } else {
+                var sample = RateSampler.sampleOf(reading.observation(), reading.startupEvidence());
+                if (sample != null) {
+                    if (reading.observation().state() == PipelineState.STOPPED) pass.rateHistory().append(sample);
+                    else sampler.offerPrepared(sample, pass.scope(), pass.rateHistory());
+                }
+            }
         } catch (RuntimeException unsampled) {
-            LOG.warn("Could not sample the history of pipeline {}", published.pipelineId(), unsampled);
+            LOG.warn("Could not sample the history of pipeline {}", reading.observation().pipelineId(), unsampled);
         }
     }
 }

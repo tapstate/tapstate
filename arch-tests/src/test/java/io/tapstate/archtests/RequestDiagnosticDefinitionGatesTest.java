@@ -58,6 +58,9 @@ class RequestDiagnosticDefinitionGatesTest {
         assertThat(baseline).hasSize(454).contains("control.malformed-request").doesNotContain("TS0210001");
         // This identity landed on main after the immutable migration snapshot.
         assertThat(baseline.add("actuation.sync-output-identity-unresolved")).isTrue();
+        // These retained startup and upgrade identities were introduced after the frozen snapshot.
+        for (String legacy : java.util.List.of("boot.migration-mode-conflict", "store.config-component-identity-required",
+                "store.config-component-identity-unverified")) assertThat(baseline.add(legacy)).isTrue();
         var aggregateBaseline = readCodes("legacy-error-codes-before-aggregate-migration.golden");
         assertThat(aggregateBaseline).hasSize(33).doesNotContainAnyElementsOf(baseline);
         baseline.addAll(aggregateBaseline);
@@ -65,6 +68,9 @@ class RequestDiagnosticDefinitionGatesTest {
         assertThat(managedBaseline).containsExactlyInAnyOrder("control.ai-managed-provider-auth-failed",
                 "control.ai-managed-provider-input-limit").doesNotContainAnyElementsOf(baseline);
         baseline.addAll(managedBaseline);
+        // The local artifact candidates used these identities before they received standard codes.
+        assertThat(baseline.add("connector.download-target-changed")).isTrue();
+        assertThat(baseline.add("connector.local-artifact-unavailable")).isTrue();
         Set<String> replacements = new TreeSet<>();
         for (String line : Files.readAllLines(Path.of("src/test/resources/product-code-migrations.tsv"))) {
             if (line.isBlank() || line.startsWith("#")) continue;
@@ -73,7 +79,7 @@ class RequestDiagnosticDefinitionGatesTest {
             assertThat(baseline.remove(pair[0])).as("existing legacy identity %s", pair[0]).isTrue();
             assertThat(replacements.add(pair[1])).as("unique replacement %s", pair[1]).isTrue();
         }
-        assertThat(replacements).hasSize(490);
+        assertThat(replacements).hasSize(495).contains("TS0310032", "TS0470019", "TS0470020");
         baseline.addAll(replacements);
         // Existing migrated contracts stay present; new product identities are append-only.
         assertThat(readCodes("error-codes.golden")).containsAll(baseline);
@@ -156,7 +162,14 @@ class RequestDiagnosticDefinitionGatesTest {
                     ? Severity.WARNING : Severity.ERROR);
             Map<String, Object> args = new java.util.HashMap<>();
             owner.placeholders().forEach(name -> args.put(name, "value-" + name));
-            assertThat(catalog.render(owner.code(), args)).isEqualTo(catalog.render(historical, args));
+            var current = catalog.render(owner.code(), args);
+            if (owner == ControlError.CLOUD_AUTH_UNAVAILABLE) {
+                assertThat(current.message()).isEqualTo("Managed Cloud authentication is unavailable.");
+                assertThat(current.solution()).isEqualTo("Try entering the cluster again from the Cloud Console later. "
+                        + "If the problem persists, contact your administrator.");
+            } else {
+                assertThat(current).isEqualTo(catalog.render(historical, args));
+            }
             var messages = new java.util.HashSet<String>();
             for (var locale : List.of(Locale.ENGLISH, Locale.SIMPLIFIED_CHINESE, Locale.TRADITIONAL_CHINESE)) {
                 var resolved = RequestDiagnosticCatalog.bundled().resolve(owner.code(), args, List.of(), locale).orElseThrow();
