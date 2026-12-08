@@ -64,8 +64,8 @@ class PipelineController {
 
     @Verb("pipeline.create")
     @PostMapping("/pipelines")
-    ResponseEntity<PipelineView> create(@RequestBody PipelineInput input) {
-        PipelineView created = pipelines.create(AuthenticatedCaller.subject(), input);
+    ResponseEntity<PipelineView> create(@RequestBody PipelineInput input, jakarta.servlet.http.HttpServletRequest request) {
+        PipelineView created = pipelines.create(AuthenticatedCaller.subject(), input, AnalyticsRetryHeaders.read(request));
         return ConditionalHttpHeaders.created(
                 UriComponentsBuilder.fromPath("/api/pipelines/{id}")
                         .buildAndExpand(created.id()).encode().toUri(),

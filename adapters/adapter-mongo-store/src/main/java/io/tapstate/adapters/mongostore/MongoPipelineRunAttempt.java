@@ -1,0 +1,86 @@
+package io.tapstate.adapters.mongostore;
+
+import io.tapstate.spi.store.PipelineRunAttempt;
+import io.tapstate.spi.store.PipelineIntentSnapshot;
+import io.tapstate.spi.store.WorkloadClaimFence;
+import org.bson.Document;
+
+import java.time.Instant;
+import java.util.UUID;
+import java.util.regex.Pattern;
+
+final class MongoPipelineRunAttempt {
+    static final String FIELD = "runAnalytics";
+    static final String TERMINAL_FIELD = "terminalRunAnalytics";
+    private static final Pattern CATEGORY = Pattern.compile("[a-z0-9_-]{1,32}");
+
+    private MongoPipelineRunAttempt() {}
+
+    static Document document(PipelineRunAttempt attempt) {
+        return new Document("operationId", attempt.operationId().toString())
+                .append("attemptId", attempt.attemptId().toString())
+                .append("retryCount", attempt.retryCount())
+                .append("startedAt", attempt.startedAt().toEpochMilli())
+                .append("stoppedAfterFailure", attempt.stoppedAfterFailure())
+                .append("sourceType", attempt.dimensions().sourceType())
+                .append("connectorType", attempt.dimensions().connectorType())
+                .append("pipelineType", attempt.dimensions().pipelineType());
+    }
+
+    static Document mapping(PipelineRunAttempt attempt, long generation, long revision) {
+        return new Document(FIELD, document(attempt)).append("stateGeneration", generation)
+                .append("intentRevision", revision);
+    }
+
+    static Document mappingFor(Document mapping, PipelineIntentSnapshot intent) {
+        if (mapping == null || intent == null || intent.deleted()
+                || !(mapping.get(FIELD) instanceof Document analytics)
+                || !Long.valueOf(intent.scope().stateGeneration()).equals(analytics.get("stateGeneration"))
+                || !Long.valueOf(intent.intentRevision()).equals(analytics.get("intentRevision"))) return null;
+        return analytics;
+    }
+
+    static PipelineIntentSnapshot attach(Document mapping, PipelineIntentSnapshot intent) {
+        var analytics = mappingFor(mapping, intent);
+        if (analytics == null) return intent;
+        return new PipelineIntentSnapshot(intent.scope(), intent.intentRevision(), intent.desired(), decode(analytics));
+    }
+
+    /** Optional telemetry must never make the operational record unreadable. */
+    static PipelineRunAttempt decode(Document row) {
+        if (!(row.get(FIELD) instanceof Document attempt)) return null;
+        try {
+            String operation = attempt.getString("operationId");
+            String execution = attempt.getString("attemptId");
+            if (operation == null || operation.length() != 36 || execution == null || execution.length() != 36) return null;
+            UUID operationId = UUID.fromString(operation);
+            UUID attemptId = UUID.fromString(execution);
+            if (!operation.equals(operationId.toString()) || !execution.equals(attemptId.toString())) return null;
+            long startedAt = attempt.getLong("startedAt");
+            if (startedAt < 0) return null;
+            return new PipelineRunAttempt(operationId, attemptId, attempt.getInteger("retryCount"),
+                    Instant.ofEpochMilli(startedAt), attempt.getBoolean("stoppedAfterFailure"),
+                    new PipelineRunAttempt.Dimensions(category(attempt.get("sourceType")), category(attempt.get("connectorType")),
+                            category(attempt.get("pipelineType"))));
+        } catch (IllegalArgumentException | NullPointerException | ClassCastException malformed) {
+            return null;
+        }
+    }
+
+    private static String category(Object stored) {
+        return stored instanceof String value && value.length() <= 32 && CATEGORY.matcher(value).matches() ? value : null;
+    }
+    static Document terminal(PipelineRunAttempt attempt, long epoch, WorkloadClaimFence claim) {
+        return new Document(FIELD, document(attempt)).append("epoch", epoch)
+                .append("claimGeneration", claim.claimGeneration()).append("executionGeneration", claim.executionGeneration());
+    }
+
+    static PipelineRunAttempt terminal(Document checkpoint, Document claim, long epoch) {
+        if (!(checkpoint.get(TERMINAL_FIELD) instanceof Document terminal)
+                || !Long.valueOf(epoch).equals(terminal.get("epoch"))
+                || !claim.getLong("executionGeneration").equals(terminal.get("executionGeneration"))
+                || !(terminal.get("claimGeneration") instanceof Long generation)
+                || generation < 1 || generation > claim.getLong("claimGeneration")) return null;
+        return decode(terminal);
+    }
+}

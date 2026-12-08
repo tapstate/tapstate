@@ -3,15 +3,17 @@ package io.tapstate.control.core;
 import io.tapstate.core.catalog.ConnectorForm;
 import io.tapstate.core.catalog.TapstateCatalog;
 import io.tapstate.core.common.JsonReader;
+import io.tapstate.core.common.StoreErrorDefinitions;
+import io.tapstate.core.common.TapstateErrorCode;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.common.TapstateType;
 import io.tapstate.core.dsl.CapabilityRules;
+import io.tapstate.core.dsl.DiscoveredTable;
 import io.tapstate.core.dsl.DslException;
 import io.tapstate.core.dsl.DslParser;
-import io.tapstate.core.dsl.DiscoveredTable;
+import io.tapstate.core.dsl.ReferenceGraph;
 import io.tapstate.core.dsl.RowExpressionTypeRules;
 import io.tapstate.core.dsl.TargetConnectorRules;
-import io.tapstate.core.dsl.ReferenceGraph;
 import io.tapstate.core.dsl.Workspace;
 import io.tapstate.core.dsl.WriteKeyRules;
 import io.tapstate.core.model.PipelineResource;
@@ -22,17 +24,18 @@ import io.tapstate.core.model.SourceResource;
 import io.tapstate.core.model.canonical.CanonicalHash;
 import io.tapstate.core.model.canonical.CanonicalWriter;
 import io.tapstate.runtime.probe.ConnectionProbe;
-import io.tapstate.spi.store.ArtifactStore;
 import io.tapstate.spi.store.ArtifactBatchWrite;
+import io.tapstate.spi.store.ArtifactStore;
 import io.tapstate.spi.store.ArtifactWrite;
 import io.tapstate.spi.store.ConnectionConfig;
 import io.tapstate.spi.store.DiscoveredSourceModel;
+import io.tapstate.spi.store.IoError;
 import io.tapstate.spi.store.SchemaStore;
 import io.tapstate.spi.store.SourceField;
 import io.tapstate.spi.store.SourceTable;
 
-import java.util.ArrayList;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -40,6 +43,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 
 /**
@@ -114,7 +118,17 @@ public final class ApplyService {
     private final DeploymentProfile deploymentProfile;
     private final DslParser parser = new DslParser();
     private final CanonicalWriter writer = new CanonicalWriter();
-    private Runnable pipelineCreated = () -> {};
+    private Consumer<PipelineResource> pipelineCreated = ignored -> {};
+    private java.util.function.BiFunction<AnalyticsRetry, PipelineResource, PipelineDraftService.FirstPublicationAttempt>
+            pipelineCreation = (retry, pipeline) -> null;
+    // These pre-commit domain refusals prove that the whole artifact write was rejected.
+    private static final Set<String> CONFIRMED_WRITE_REFUSALS = Set.of(
+            ControlError.AUDIT_BLOCKED.code(), ArtifactError.VERSION_CONFLICT.code(),
+            StoreErrorDefinitions.PIPELINE_RETIREMENT_REQUIRED.code(), StoreErrorDefinitions.SOURCE_CONFIG_KEYRING_INVALID.code(),
+            IoError.PIPELINE_INTENT_FENCED.code(), IoError.CLEARING_PIPELINE_INPUT_CONFLICT.code(),
+            IoError.PIPELINE_CLEAR_UNPROVEN.code(), IoError.NOTE_SCOPE_UNAVAILABLE.code(),
+            IoError.DOCUMENT_UNREADABLE.code(), IoError.DOCUMENT_TOO_LARGE.code());
+
     private static final Set<String> SOURCE_PATCH_FIELDS = Set.of(
             "metadata", "config", "mode", "tables", "srs", "execution", "experimental");
     private static final String PRE_IMAGE = "preImage";
@@ -573,7 +587,11 @@ public final class ApplyService {
     }
 
     ArtifactWriteResult create(String principal, Resource resource, Operation operation) {
-        return writeTyped(principal, resource, ArtifactWrite.Intent.CREATE_ONLY, null, operation);
+        return create(principal, resource, operation, null);
+    }
+
+    ArtifactWriteResult create(String principal, Resource resource, Operation operation, AnalyticsRetry retry) {
+        return writeTyped(principal, resource, ArtifactWrite.Intent.CREATE_ONLY, null, operation, retry);
     }
 
     /** Applies one typed resource only while its stored canonical hash equals {@code expectedContentHash}. */
@@ -585,7 +603,7 @@ public final class ApplyService {
     ArtifactWriteResult replace(
             String principal, Resource resource, String expectedContentHash, Operation operation) {
         Objects.requireNonNull(expectedContentHash, "expectedContentHash");
-        return writeTyped(principal, resource, ArtifactWrite.Intent.REPLACE_ONLY, expectedContentHash, operation);
+        return writeTyped(principal, resource, ArtifactWrite.Intent.REPLACE_ONLY, expectedContentHash, operation, null);
     }
 
     private ArtifactWriteResult writeTyped(
@@ -593,10 +611,62 @@ public final class ApplyService {
             Resource resource,
             ArtifactWrite.Intent intent,
             String expectedContentHash,
-            Operation operation) {
+            Operation operation,
+            AnalyticsRetry retry) {
         Objects.requireNonNull(principal, "principal");
         Objects.requireNonNull(resource, "resource");
         Objects.requireNonNull(operation, "operation");
+        var creating = intent == ArtifactWrite.Intent.CREATE_ONLY && resource instanceof PipelineResource pipeline
+                ? pipelineCreation.apply(retry, pipeline) : null;
+        ApplyPlan plan;
+        try {
+            plan = planTypedWrite(principal, resource, intent, operation);
+        } catch (TapstateException refusal) {
+            if (creating != null) creating.failed(refusal.code(),
+                    PipelineDraftService.FirstPublicationAttempt.Phase.REQUEST_VALIDATION, (PipelineResource) resource);
+            throw refusal;
+        }
+        PreparedArtifact prepared = plan.artifacts().getFirst();
+        ArtifactWrite write = (switch (intent) {
+            case CREATE_ONLY -> ArtifactWrite.createOnly(prepared.resource());
+            case REPLACE_ONLY -> ArtifactWrite.replaceOnly(prepared.resource(), expectedContentHash);
+            case UPSERT -> throw new IllegalArgumentException("typed writes must be conditional");
+        }).guardedBy(plan.workspacePreconditions());
+        ArtifactBatchWrite outcome;
+        try {
+            outcome = auditGate.dispatchAll(operation,
+                    List.of(new AuditContext(principal, prepared.id(), expectedContentHash)),
+                    () -> store.writeAll(List.of(write)));
+        } catch (TapstateException refusal) {
+            if (creating != null && confirmsArtifactWriteRefusal(refusal.code())) {
+                creating.failed(refusal.code(), PipelineDraftService.FirstPublicationAttempt.Phase.ARTIFACT_WRITE,
+                        (PipelineResource) prepared.resource());
+            }
+            throw refusal;
+        }
+        if (prepared.resource() instanceof PipelineResource pipeline && intent == ArtifactWrite.Intent.CREATE_ONLY) {
+            if (outcome.appliedSuccessfully()) {
+                if (creating == null) pipelineCreated.accept(pipeline);
+                else creating.created(pipeline);
+            } else if (creating != null) {
+                var code = switch (outcome.refusal()) {
+                    case ALREADY_EXISTS -> PipelineError.ALREADY_EXISTS;
+                    case NOT_FOUND -> PipelineError.NOT_FOUND;
+                    case VERSION_CONFLICT -> pipeline.id().equals(outcome.refusedId())
+                            ? PipelineError.VERSION_CONFLICT : ArtifactError.VERSION_CONFLICT;
+                    default -> null;
+                };
+                if (code != null) creating.failed(code, PipelineDraftService.FirstPublicationAttempt.Phase.ARTIFACT_WRITE, pipeline);
+            }
+        }
+        return new ArtifactWriteResult(prepared, outcome);
+    }
+
+    static boolean confirmsArtifactWriteRefusal(TapstateErrorCode code) {
+        return CONFIRMED_WRITE_REFUSALS.contains(code.code());
+    }
+
+    private ApplyPlan planTypedWrite(String principal, Resource resource, ArtifactWrite.Intent intent, Operation operation) {
         Resource existing = store.get(resource.id()).orElse(null);
         Resource attributed = attribution.attribute(principal, resource, existing);
         if (attributed instanceof SourceResource source
@@ -625,18 +695,7 @@ public final class ApplyService {
                         storedPipeline(stored, replacement.id()), replacement);
             }
         }
-        ArtifactWrite write = (switch (intent) {
-            case CREATE_ONLY -> ArtifactWrite.createOnly(prepared.resource());
-            case REPLACE_ONLY -> ArtifactWrite.replaceOnly(prepared.resource(), expectedContentHash);
-            case UPSERT -> throw new IllegalArgumentException("typed writes must be conditional");
-        }).guardedBy(plan.workspacePreconditions());
-        ArtifactBatchWrite outcome = auditGate.dispatchAll(
-                operation,
-                List.of(new AuditContext(principal, prepared.id(), expectedContentHash)),
-                () -> store.writeAll(List.of(write)));
-        if (outcome.appliedSuccessfully() && intent == ArtifactWrite.Intent.CREATE_ONLY
-                && prepared.resource() instanceof PipelineResource) pipelineCreated.run();
-        return new ArtifactWriteResult(prepared, outcome);
+        return plan;
     }
 
     /** Validates and plans a batch while performing no store or audit write. */
@@ -761,11 +820,22 @@ public final class ApplyService {
         }
     }
 
-    void publishedNewPipeline() {
-        pipelineCreated.run();
+    void publishedNewPipeline(PipelineResource pipeline) {
+        pipelineCreated.accept(pipeline);
+    }
+
+    public ApplyService onPipelineCreationAttempt(
+            java.util.function.BiFunction<AnalyticsRetry, PipelineResource, PipelineDraftService.FirstPublicationAttempt> observer) {
+        pipelineCreation = Objects.requireNonNull(observer);
+        return this;
     }
 
     public ApplyService onPipelineCreated(Runnable listener) {
+        Objects.requireNonNull(listener);
+        return onPipelineCreatedWithDefinition(ignored -> listener.run());
+    }
+
+    public ApplyService onPipelineCreatedWithDefinition(Consumer<PipelineResource> listener) {
         pipelineCreated = Objects.requireNonNull(listener);
         return this;
     }
@@ -791,6 +861,7 @@ public final class ApplyService {
         List<ArtifactOutcome> outcomes = new ArrayList<>();
         List<Resource> toWrite = new ArrayList<>();
         List<AuditContext> audited = new ArrayList<>();
+        Map<PipelineResource, PipelineDraftService.FirstPublicationAttempt> creationAttempts = new LinkedHashMap<>();
         Map<String, String> enforced = new LinkedHashMap<>(plan.workspacePreconditions());
         // Read once for the refusal below, and only when there is a reading to judge against.
         ReadableArtifactInventory.Snapshot inventory = live == null
@@ -826,6 +897,13 @@ public final class ApplyService {
             }
             outcomes.add(outcome);
         }
+        for (int index = 0; index < outcomes.size(); index++) {
+            if (outcomes.get(index).change() == ArtifactOutcome.Change.CREATED
+                    && plan.artifacts().get(index).resource() instanceof PipelineResource pipeline) {
+                var attempt = pipelineCreation.apply(null, pipeline);
+                if (attempt != null) creationAttempts.put(pipeline, attempt);
+            }
+        }
         // The changed set is audited per artifact, then written as one atomic batch: all of it lands or,
         // on a write failure, none does.
         //
@@ -835,26 +913,38 @@ public final class ApplyService {
         // first author's edit is gone, and nothing anywhere reports it. Passing them here makes the
         // comparison and the write one store operation, which is the only form of the check that
         // survives a concurrent writer.
-        ApplyResult result = auditGate.dispatchAll(ControlOperations.ARTIFACT_APPLY, audited, () -> {
-            String conflicted;
-            if (toWrite.isEmpty()) {
+        ApplyResult result;
+        try {
+            result = auditGate.dispatchAll(ControlOperations.ARTIFACT_APPLY, audited, () -> {
+                String conflicted;
+                if (toWrite.isEmpty()) {
+                    return new ApplyResult(outcomes, plan.warnings());
+                }
+                if (attributed.hasWriteFences()) {
+                    List<ArtifactWrite> writes = new ArrayList<>(toWrite.stream().map(attributed::write).toList());
+                    writes.set(0, writes.getFirst().guardedBy(enforced));
+                    conflicted = store.writeAll(writes).refusedId();
+                } else {
+                    conflicted = store.saveAll(toWrite, enforced).orElse(null);
+                }
+                if (conflicted != null) {
+                    throw new TapstateException(ArtifactError.VERSION_CONFLICT, Map.of("id", conflicted), null);
+                }
                 return new ApplyResult(outcomes, plan.warnings());
+            });
+        } catch (TapstateException refusal) {
+            if (confirmsArtifactWriteRefusal(refusal.code())) {
+                creationAttempts.forEach((pipeline, attempt) -> attempt.failed(refusal.code(),
+                        PipelineDraftService.FirstPublicationAttempt.Phase.ARTIFACT_WRITE, pipeline));
             }
-            if (attributed.hasWriteFences()) {
-                List<ArtifactWrite> writes = new ArrayList<>(toWrite.stream().map(attributed::write).toList());
-                writes.set(0, writes.getFirst().guardedBy(enforced));
-                conflicted = store.writeAll(writes).refusedId();
-            } else {
-                conflicted = store.saveAll(toWrite, enforced).orElse(null);
-            }
-            if (conflicted != null) {
-                throw new TapstateException(ArtifactError.VERSION_CONFLICT, Map.of("id", conflicted), null);
-            }
-            return new ApplyResult(outcomes, plan.warnings());
-        });
-        for (var outcome : result.outcomes()) {
-            if ("pipeline".equals(outcome.kind()) && outcome.change() == ArtifactOutcome.Change.CREATED) {
-                pipelineCreated.run();
+            throw refusal;
+        }
+        for (int index = 0; index < result.outcomes().size(); index++) {
+            if (result.outcomes().get(index).change() == ArtifactOutcome.Change.CREATED
+                    && plan.artifacts().get(index).resource() instanceof PipelineResource pipeline) {
+                var attempt = creationAttempts.get(pipeline);
+                if (attempt == null) pipelineCreated.accept(pipeline);
+                else attempt.created(pipeline);
             }
         }
         // Every pipeline in the batch, whether or not this apply wrote it. An unchanged pipeline is

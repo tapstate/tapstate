@@ -19,6 +19,8 @@ import io.tapstate.spi.store.IoError;
 import io.tapstate.spi.store.PipelineDraft;
 import io.tapstate.spi.store.PipelineDraftMutation;
 import io.tapstate.spi.store.PipelineDraftStore.Published;
+import io.tapstate.spi.store.PipelineDraftStore.RevisionFeed;
+import io.tapstate.spi.store.PipelineDraftStore.RevisionFeed.Notice;
 import io.tapstate.spi.store.StorageBinding;
 import io.tapstate.spi.store.StorageSetupScope;
 import io.tapstate.testsupport.RequiresDocker;
@@ -80,6 +82,32 @@ class MongoConfigurationDraftStoreIT {
                 assertThat(reopened.drafts().listSummaries()).singleElement().satisfies(summary -> assertThat(summary.name()).isEqualTo("summary-secret"));
             }
         });
+    }
+
+    @Test void storedRevisionsReplayAfterDowntimeAndEditsDuringBootstrapReachTheLiveFeed() {
+        withConfiguration((domain, database) -> {
+            var drafts = domain.drafts();
+            drafts.create(draft("orders", 1, PipelineDraft.Mode.DAG, null, null, null));
+            try (var feed = drafts.watchRevisions()) {
+                drafts.replace("orders", 1, draft("orders", 2, PipelineDraft.Mode.DAG, null, null, null));
+                // This revision committed after the subscription opened, before its recovery scan.
+                var second = new Notice("orders", 2L, false);
+                assertThat(feed.poll()).containsExactly(second);
+                awaitNotice(feed, second);
+                drafts.delete("orders", 2);
+                awaitNotice(feed, new Notice("orders", 2L, true));
+            }
+            drafts.create(draft("orders", 1, PipelineDraft.Mode.DAG, null, null, null));
+            try (var restarted = drafts.watchRevisions()) {
+                assertThat(restarted.poll()).containsExactly(new Notice("orders", 3L, false));
+            }
+        });
+    }
+
+    private static void awaitNotice(RevisionFeed feed, Notice expected) {
+        long deadline = System.nanoTime() + Duration.ofSeconds(12).toNanos();
+        while (System.nanoTime() < deadline) if (feed.poll().contains(expected)) return;
+        throw new AssertionError("missing draft revision notice " + expected);
     }
 
     @Test

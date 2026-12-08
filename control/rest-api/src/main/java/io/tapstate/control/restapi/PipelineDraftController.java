@@ -1,6 +1,7 @@
 package io.tapstate.control.restapi;
 
 import io.tapstate.control.core.ControlError;
+import io.tapstate.control.core.DraftNodeModels;
 import io.tapstate.control.core.PipelineDraftError;
 import io.tapstate.control.core.PipelineDraftService;
 import io.tapstate.core.common.TapstateException;
@@ -9,6 +10,7 @@ import io.tapstate.core.model.canonical.CanonicalWriter;
 import io.tapstate.spi.store.PipelineDraft;
 import io.tapstate.spi.store.PipelineDraftMutation;
 import io.tapstate.spi.store.PipelineDraftSummary;
+import jakarta.servlet.http.HttpServletRequest;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.http.CacheControl;
 import org.springframework.http.HttpHeaders;
@@ -37,8 +39,10 @@ class PipelineDraftController {
 
     private final ObjectProvider<PipelineDraftService> service;
     private final ObjectMapper json;
+    private final ObjectProvider<DraftNodeModels> models;
 
-    PipelineDraftController(ObjectProvider<PipelineDraftService> service, ObjectMapper json) {
+    PipelineDraftController(ObjectProvider<PipelineDraftService> service, ObjectMapper json, ObjectProvider<DraftNodeModels> models) {
+        this.models = models;
         this.service = Objects.requireNonNull(service, "service");
         this.json = Objects.requireNonNull(json, "json");
     }
@@ -113,20 +117,8 @@ class PipelineDraftController {
         long expected = body == null ? currentRevision(id) : number(body.get("revision"), "revision");
         PipelineResource artifact;
         if (body != null && body.containsKey("candidate")) {
-            if (!(body.get("candidate") instanceof Map<?, ?> raw)) {
-                throw new TapstateException(ControlError.MALFORMED_REQUEST,
-                        Map.of("reason", "candidate must be a draft object"), null);
-            }
-            Map<String, Object> candidate = new java.util.LinkedHashMap<>();
-            raw.forEach((key, value) -> {
-                if (!(key instanceof String field)) {
-                    throw new TapstateException(ControlError.MALFORMED_REQUEST,
-                            Map.of("reason", "candidate field names must be strings"), null);
-                }
-                candidate.put(field, value);
-            });
             artifact = service().previewCandidate(id,
-                    parse(candidate, id, expected, AuthenticatedCaller.subject()));
+                    parseCandidate(id, expected, body.get("candidate")));
         } else {
             artifact = service().preview(id, expected);
         }
@@ -134,13 +126,54 @@ class PipelineDraftController {
                 "dsl", new CanonicalWriter().write(artifact));
     }
 
+    @Verb("pipeline-draft.node-models")
+    @PostMapping("/pipelines/{id}/draft:node-models")
+    DraftNodeModels.Answer nodeModels(@PathVariable("id") String id, @RequestBody Map<String, Object> body) {
+        long revision = number(body.get("revision"), "revision");
+        if (!(body.get("nodeIds") instanceof List<?> values) || values.isEmpty() || values.size() > 1024) {
+            throw malformed("nodeIds must select between 1 and 1024 nodes");
+        }
+        var ids = new java.util.LinkedHashSet<String>();
+        for (var value : values) {
+            if (!(value instanceof String node) || node.isBlank() || node.length() > 512) throw malformed("invalid node id");
+            ids.add(node);
+        }
+        String table = null;
+        if (body.get("table") != null) {
+            if (!(body.get("table") instanceof String name) || name.isBlank()) throw malformed("table must be a nonblank name");
+            table = name;
+        }
+        boolean unsaved = body.get("candidate") != null;
+        var candidate = unsaved ? parseCandidate(id, revision, body.get("candidate")) : null;
+        var draft = service().modelCandidate(id, revision, candidate);
+        // Transient identity covers the whole submitted edit, including changes at the same saved revision.
+        var identity = unsaved ? body.get("candidate") : Map.of("pipelineId", id, "revision", revision);
+        String fingerprint = io.tapstate.core.model.canonical.CanonicalHash.ofText(json.writer()
+                .with(tools.jackson.databind.SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS).writeValueAsString(identity));
+        return unsaved ? models.getObject().candidate(draft, ids, fingerprint, table) : models.getObject().saved(draft, ids, fingerprint, table);
+    }
+
+    private PipelineDraft parseCandidate(String id, long revision, Object value) {
+        if (!(value instanceof Map<?, ?> raw)) throw malformed("candidate must be a draft object");
+        Map<String, Object> candidate = new java.util.LinkedHashMap<>();
+        raw.forEach((key, fieldValue) -> {
+            if (!(key instanceof String field)) throw malformed("candidate field names must be strings");
+            candidate.put(field, fieldValue);
+        });
+        return parse(candidate, id, revision, AuthenticatedCaller.subject());
+    }
+
+    private static TapstateException malformed(String reason) {
+        return new TapstateException(ControlError.MALFORMED_REQUEST, Map.of("reason", reason), null);
+    }
+
     @Verb("pipeline-draft.publish")
     @PostMapping("/pipelines/{id}/draft:publish")
-    Map<String, Object> publish(@PathVariable("id") String id, @RequestBody Map<String, Object> body) {
+    Map<String, Object> publish(@PathVariable("id") String id, @RequestBody Map<String, Object> body, HttpServletRequest http) {
         long expected = number(body.get("revision"), "revision");
         String artifactHash = body.get("artifactHash") instanceof String value ? value : null;
         PipelineDraftService.PublishResult result = service().publish(
-                id, expected, artifactHash, AuthenticatedCaller.subject());
+                id, expected, artifactHash, AuthenticatedCaller.subject(), AnalyticsRetryHeaders.read(http));
         refuse(result.mutation(), id);
         return Map.of("pipelineId", id, "revision", expected, "artifactHash", result.artifactHash(),
                 "published", true, "warnings", result.warnings());
@@ -246,15 +279,7 @@ class PipelineDraftController {
                 || outcome == PipelineDraftMutation.DELETED || outcome == PipelineDraftMutation.PUBLISHED) {
             return;
         }
-        PipelineDraftError error = switch (outcome) {
-            case NOT_FOUND -> PipelineDraftError.NOT_FOUND;
-            case ALREADY_EXISTS -> PipelineDraftError.ALREADY_EXISTS;
-            case REVISION_CONFLICT -> PipelineDraftError.REVISION_CONFLICT;
-            case MODE_CONFLICT -> PipelineDraftError.MODE_CONFLICT;
-            case ARTIFACT_CONFLICT -> PipelineDraftError.ARTIFACT_CONFLICT;
-            default -> throw new IllegalStateException("unexpected draft mutation: " + outcome);
-        };
-        throw error(error, id);
+        throw error(PipelineDraftService.refusalError(outcome), id);
     }
 
     private static TapstateException error(PipelineDraftError error, String id) {

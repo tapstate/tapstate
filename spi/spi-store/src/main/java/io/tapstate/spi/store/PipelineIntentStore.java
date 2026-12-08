@@ -1,6 +1,7 @@
 package io.tapstate.spi.store;
 
 import io.tapstate.core.lifecycle.DesiredState;
+import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -40,9 +41,31 @@ public interface PipelineIntentStore {
         return compareAndSet(scope, expected, desired) ? ClearingStopWrite.SAVED : ClearingStopWrite.FENCED;
     }
 
+    /** Carries optional analytics through the existing intent CAS. */
+    record RunAnalytics(Instant startingAt, boolean stoppedAfterFailure, PipelineRunAttempt.Dimensions dimensions) {
+        public RunAnalytics(Instant startingAt, boolean stoppedAfterFailure) {
+            this(startingAt, stoppedAfterFailure, PipelineRunAttempt.Dimensions.EMPTY);
+        }
+
+        public static final RunAnalytics NONE = new RunAnalytics(null, false);
+    }
+
+    default ClearingStopWrite compareAndSetClearingStop(PipelineIntentScope scope, long expected, DesiredState desired,
+            RunAnalytics analytics) {
+        return compareAndSetClearingStop(scope, expected, desired);
+    }
+
+    default boolean compareAndSet(PipelineIntentScope scope, long expected, DesiredState desired, RunAnalytics analytics) {
+        return compareAndSet(scope, expected, desired);
+    }
+
     /** Explicit starts publish their binding selection request in the same CONFIG transaction. */
     default boolean compareAndSetExplicitStart(PipelineIntentScope scope, long expected, DesiredState desired) {
         return compareAndSet(scope, expected, desired);
+    }
+
+    default boolean compareAndSetExplicitStart(PipelineIntentScope scope, long expected, DesiredState desired, RunAnalytics analytics) {
+        return compareAndSetExplicitStart(scope, expected, desired);
     }
 
     default ConnectorBindingStore connectorBindings() {
@@ -60,14 +83,30 @@ public interface PipelineIntentStore {
     }
 
     /** A durable request to prepare exactly the definition and intent that HTTP accepted. */
-    record PendingStart(PipelineIntentSnapshot intent, PipelinePreparationInputs inputs) {}
+    record StartRejection(IoError code, Instant at) {}
+
+    record PendingStart(PipelineIntentSnapshot intent, PipelinePreparationInputs inputs, StartRejection rejection) {
+        public PendingStart(PipelineIntentSnapshot intent, PipelinePreparationInputs inputs) {
+            this(intent, inputs, null);
+        }
+    }
 
     default boolean compareAndSetStart(PipelineIntentScope scope, long expected, DesiredState desired,
             PipelinePreparationInputs inputs) {
         throw new UnsupportedOperationException("deferred first start is not supported");
     }
 
+    default boolean compareAndSetStart(PipelineIntentScope scope, long expected, DesiredState desired,
+            PipelinePreparationInputs inputs, RunAnalytics analytics) {
+        return compareAndSetStart(scope, expected, desired, inputs);
+    }
+
     default Optional<PendingStart> pendingStart(String pipelineId) { return Optional.empty(); }
+
+    /** Includes a committed rejection only when it carries tracked analytics. */
+    default Optional<PendingStart> pendingStartForActuation(String pipelineId) {
+        return pendingStart(pipelineId);
+    }
 
     enum FirstClearResult { CLEARED, UNPROVEN }
 
@@ -92,6 +131,12 @@ public interface PipelineIntentStore {
     /** Records an optional public diagnostic for the same pending start and under the same fence. */
     default void failStart(PendingStart pending, IoError error, Map<String, Object> params) {
         failStart(pending, error);
+    }
+
+    /** Returns the failure only when this call committed it against the original Start. */
+    default Optional<StartRejection> recordStartFailure(PendingStart pending, IoError error, Map<String, Object> params) {
+        failStart(pending, error, params);
+        return Optional.empty();
     }
 
     /** Only the current native full-recovery permission may publish its first RUNNING intent. */
