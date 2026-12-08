@@ -24,12 +24,7 @@ final class BenchmarkOperatorOracle {
     static Map<String, BsonDocument> expected(String scenario, Map<String, List<BsonDocument>> source) {
         var result = new LinkedHashMap<String, BsonDocument>();
         switch (scenario) {
-            case "map-basic" -> source.get("records").forEach(row ->
-                    put(result, key(row, "_id"), new BsonDocument("_id", row.get("_id"))
-                            .append("payload", row.get("payload")).append("display_label", row.get("label"))
-                            .append("marker", new BsonString("mapped")).append("adjusted_value",
-                                    new BsonInt64(number(row, "value") + 1))));
-            case "filter-basic", "js-basic", "mixed-double-map" -> source.get("records").forEach(row -> {
+            case "map-basic", "filter-basic", "js-basic", "mixed-double-map" -> source.get("records").forEach(row -> {
                 var projected = projectSingleInputRow(scenario, row);
                 if (projected != null) put(result, key(row, "_id"), projected);
             });
@@ -124,7 +119,7 @@ final class BenchmarkOperatorOracle {
 
     static boolean streamsSnapshot(String scenario) {
         return switch (scenario) {
-            case "filter-basic", "js-basic", "mixed-double-map", "unwind-basic" -> true;
+            case "map-basic", "filter-basic", "js-basic", "mixed-double-map", "unwind-basic" -> true;
             default -> false;
         };
     }
@@ -139,7 +134,7 @@ final class BenchmarkOperatorOracle {
 
     static long snapshotOutputCount(String scenario, long firstKey, long inputRows) {
         // Source inspection has already verified that these keys are consecutive.
-        if (scenario.equals("js-basic")) return inputRows;
+        if (scenario.equals("js-basic") || scenario.equals("map-basic")) return inputRows;
         return inputRows / 2 + (inputRows % 2 != 0 && evenKey(firstKey) ? 1 : 0);
     }
 
@@ -209,6 +204,10 @@ final class BenchmarkOperatorOracle {
 
     private static BsonDocument projectSingleInputRow(String scenario, BsonDocument row) {
         return switch (scenario) {
+            case "map-basic" -> new BsonDocument("_id", row.get("_id"))
+                    .append("payload", row.get("payload")).append("display_label", row.get("label"))
+                    .append("marker", new BsonString("mapped"))
+                    .append("adjusted_value", new BsonInt64(number(row, "value") + 1));
             case "filter-basic" -> even(row) ? row : null;
             case "js-basic" -> script(row, number(row, "value") + 7);
             case "mixed-double-map" -> even(row) ? script(row, (number(row, "value") + 1) * 2) : null;

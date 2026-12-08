@@ -78,6 +78,11 @@ class BenchmarkOperatorOracleTest {
         assertEquals(1, BenchmarkOperatorOracle.snapshotOutputCount("filter-basic", 1, 3));
         assertEquals(2, BenchmarkOperatorOracle.snapshotOutputCount("filter-basic", 0, 3));
         assertEquals(3, BenchmarkOperatorOracle.snapshotOutputCount("js-basic", 1, 3));
+        assertEquals(3, BenchmarkOperatorOracle.snapshotOutputCount("map-basic", 1, 3));
+
+        var mapped = List.copyOf(BenchmarkOperatorOracle.expected("map-basic", Map.of("records", source)).values());
+        assertNull(BenchmarkOperatorOracle.difference("map-basic", source.iterator(), mapped.iterator()));
+        assertNotNull(BenchmarkOperatorOracle.difference("map-basic", source.iterator(), mapped.subList(1, 3).iterator()));
     }
 
     @Test
