@@ -73,7 +73,7 @@ public final class MongoStorageConnectionProbe implements StorageConnectionProbe
             } catch (io.tapstate.core.common.TapstateException failure) {
                 var unknown = rollback.unconfirmed(database);
                 if (unknown == null) throw failure;
-                return new CacheTestResult(true, null, new CacheProfile(null, null, unknown));
+                return new CacheTestResult(true, null, new CacheProfile(null, null, unknown, failure));
             }
             var unknown = rollback.unconfirmed(database);
             return new CacheTestResult(true, null,

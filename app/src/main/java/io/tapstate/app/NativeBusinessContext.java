@@ -141,17 +141,17 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
     }
 
     private void startCacheRttMonitor() {
-        if (!parent.getEnvironment().getProperty("tapstate.storage.cache-rtt.enabled", Boolean.class, true)) return;
         var member = context.getBean(HazelcastInstance.class);
         var membership = context.getBean(ClusterMembershipGate.class);
         var node = context.getBean(NodeSessionLease.class);
+        var alerts = alertRuntime.get();
+        java.util.function.Supplier<WorkloadClaimFence> selected = () -> selectedStoragePublisher(member, membership, node);
+        alerts.cacheRttOwner(() -> selected.get() != null);
+        if (!Boolean.TRUE.equals(parent.getEnvironment().getProperty("tapstate.storage.cache-rtt.enabled", Boolean.class, true))) return;
         var auth = original.preparation().authScope();
         var binding = auth.cacheIncarnation() + ":" + auth.bindingVersion();
         var resource = new io.tapstate.core.alerting.AlarmKey.Resource("cluster-storage", "cache", binding);
         var probe = original.cache().latencyProbe();
-        var alerts = alertRuntime.get();
-        java.util.function.Supplier<WorkloadClaimFence> selected = () -> selectedStoragePublisher(member, membership, node);
-        alerts.cacheRttOwner(() -> selected.get() != null);
         var monitor = new CacheRttMonitor(context.getBean(Clock.class), selected, probe::measure, probe::close,
                 binding, context.getBean(MetricsExport.class), (sample, proof) -> alerts.cacheRttInput(resource, proof, sample));
         cacheRttMonitor.set(monitor);

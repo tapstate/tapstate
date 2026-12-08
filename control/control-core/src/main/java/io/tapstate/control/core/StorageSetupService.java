@@ -320,6 +320,8 @@ public final class StorageSetupService {
         } catch (TapstateException refused) {
             throw testFailed(expected, Layer.CACHE, refused);
         }
+        var profile = result.profile();
+        if (profile != null && profile.failure() != null) logTestFailure(expected, Layer.CACHE, profile.failure());
         if (result.empty()) return result;
         String suggestion = result.suggestedDatabase();
         if (suggestion == null) {
@@ -331,6 +333,12 @@ public final class StorageSetupService {
     }
 
     private static TapstateException testFailed(StorageSetupScope expected, Layer layer, TapstateException refused) {
+        logTestFailure(expected, layer, refused);
+        return new TapstateException(ControlError.STORAGE_TEST_FAILED,
+                Map.of("layer", layer.name(), "causeCode", refused.code().code()), null);
+    }
+
+    private static void logTestFailure(StorageSetupScope expected, Layer layer, TapstateException refused) {
         String evidence = refused instanceof io.tapstate.spi.store.StorageProbeFailure probe ? probe.evidence() : "step=UNAVAILABLE";
         String operationId = expected.operationId().matches("[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
                 ? expected.operationId() : "unavailable";
@@ -338,8 +346,6 @@ public final class StorageSetupService {
                 "Storage test failed [operationId=" + operationId + " generation=" + expected.generation()
                         + " layer=" + layer + " code=" + ControlError.STORAGE_TEST_FAILED.code()
                         + " causeCode=" + refused.code().code() + " " + evidence + "]");
-        return new TapstateException(ControlError.STORAGE_TEST_FAILED,
-                Map.of("layer", layer.name(), "causeCode", refused.code().code()), null);
     }
 
     /** Retries only the saved original activation; it accepts no replacement connection settings. */

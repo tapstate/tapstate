@@ -671,34 +671,33 @@ final class PipelineAlertRuntime implements PipelineAlertFeed, AutoCloseable {
 
     boolean cacheRttInput(AlarmKey.Resource resource, Runnable publisher, AlertInput.CacheLatency input) {
         if (servicesReady.getCount() != 0) return false;
-        resourceInput(resource, CacheRtt.TYPE, 0, resource.incarnation(), publisher, publisher, input, () -> {}, true);
-        return true;
+        return resourceInput(resource, CacheRtt.TYPE, 0, resource.incarnation(), publisher, publisher, input, () -> {}, true);
     }
 
     private void requireCacheRttOwner() {
         active.run();
         if (!cacheRttOwner.get().getAsBoolean()) throw StorageRuntime.unavailable();
     }
-    private void resourceInput(AlarmKey.Resource resource,String typeId,long sourceRevision,String producer,
+    private boolean resourceInput(AlarmKey.Resource resource,String typeId,long sourceRevision,String producer,
             Runnable originalGuard,Runnable localProof,AlertInput input,Runnable settled,boolean shared) {
-        if(!inputAdmission.enter()){if(originalGuard instanceof PipelineGuard owner)owner.failed();settled.run();return;}
-        try {resourceInputAdmitted(resource,typeId,sourceRevision,producer,originalGuard,localProof,input,settled,shared,null);}
+        if(!inputAdmission.enter()){if(originalGuard instanceof PipelineGuard owner)owner.failed();settled.run();return false;}
+        try {return resourceInputAdmitted(resource,typeId,sourceRevision,producer,originalGuard,localProof,input,settled,shared,null);}
         finally{inputAdmission.leave();}
     }
-    private void resourceInputAdmitted(AlarmKey.Resource resource,String typeId,long sourceRevision,String producer,
+    private boolean resourceInputAdmitted(AlarmKey.Resource resource,String typeId,long sourceRevision,String producer,
             Runnable originalGuard,Runnable localProof,AlertInput input,Runnable settled,boolean shared,AlertInput.Operational cacheSample) {
         var owner=originalGuard instanceof PipelineGuard owned ? owned : null;
         var successful=new AtomicBoolean();var released=new AtomicBoolean();
-        if(owner!=null && !owner.admission.enter()){settled.run();return;}
+        if(owner!=null && !owner.admission.enter()){settled.run();return false;}
         Runnable completion=()->{
             if(!released.compareAndSet(false,true))return;
             if(owner!=null){if(!successful.get())owner.failed();owner.admission.leave();}
             settled.run();
         };
-        if(closed.get()){completion.run();return;}
+        if(closed.get()){completion.run();return false;}
         ResourceSlot slot;
         synchronized(objectAdmission){
-            if(!resourceSlots.containsKey(resource)&&resourceSlots.size()+slots.size()>=MAX_OBJECTS){reject(null,"object-budget");completion.run();return;}
+            if(!resourceSlots.containsKey(resource)&&resourceSlots.size()+slots.size()>=MAX_OBJECTS){reject(null,"object-budget");completion.run();return false;}
             slot=resourceSlots.computeIfAbsent(resource,ignored->new ResourceSlot());
         }
         var snapshot=rules.get();
@@ -707,7 +706,7 @@ final class PipelineAlertRuntime implements PipelineAlertFeed, AutoCloseable {
         var trace = input instanceof AlertInput.Operational op ? op.trace()
                 : input instanceof AlertInput.Conditions conditions ? conditions.trace() : null;
         int inputSize=512+(trace==null?0:trace.text().getBytes(java.nio.charset.StandardCharsets.UTF_8).length);
-        submitResourceAdmitted(slot,inputSize,()->{try{
+        return submitResourceAdmitted(slot,inputSize,()->{try{
             if(resourceSlots.get(resource)!=slot)throw refused("retired-resource");
             active.run();originalGuard.run();var resolved=services.get();
             if(resolved==null)throw refused("storage-not-ready");
@@ -766,8 +765,8 @@ final class PipelineAlertRuntime implements PipelineAlertFeed, AutoCloseable {
         if(!inputAdmission.enter()){refused.run();return;}
         try {submitResourceAdmitted(slot,bytes,action,refused,null);}finally{inputAdmission.leave();}
     }
-    private void submitResourceAdmitted(ResourceSlot slot,int bytes,Runnable action,Runnable refused,AlertInput.Operational cacheSample){
-        submitResourceReserved(slot,bytes,action,refused,cacheSample,QUEUE_SIZE);
+    private boolean submitResourceAdmitted(ResourceSlot slot,int bytes,Runnable action,Runnable refused,AlertInput.Operational cacheSample){
+        return submitResourceReserved(slot,bytes,action,refused,cacheSample,QUEUE_SIZE);
     }
     private boolean submitResourceReserved(ResourceSlot slot,int bytes,Runnable action,Runnable refused,AlertInput.Operational cacheSample,int taskLimit){
         if(closed.get()){refused.run();return false;}

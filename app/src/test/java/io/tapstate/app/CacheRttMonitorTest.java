@@ -74,6 +74,28 @@ class CacheRttMonitorTest {
         }
     }
 
+    @Test void replacingARefusedReadingCarriesThePublisherResetUntilAdmission() {
+        var now = new AtomicReference<>(Instant.parse("2026-01-01T00:00:00Z"));
+        var clock = org.mockito.Mockito.mock(Clock.class);
+        org.mockito.Mockito.when(clock.instant()).thenAnswer(call -> now.get());
+        var selected = node("n1");
+        var accepted = new AtomicBoolean();
+        var offered = new ArrayList<Boolean>();
+        try (var monitor = new CacheRttMonitor(clock, () -> selected, () -> new Ping(5, 5, 3, 12_000_000L),
+                () -> {}, "binding", MetricsExport.none(), (sample, guard) -> {
+                    offered.add(sample.newPublisher());
+                    return accepted.get();
+                })) {
+            monitor.runOnce();
+            now.updateAndGet(at -> at.plusSeconds(300));
+            accepted.set(true);
+            monitor.runOnce();
+            now.updateAndGet(at -> at.plusSeconds(300));
+            monitor.runOnce();
+            assertThat(offered).containsExactly(true, true, false);
+        }
+    }
+
     private static WorkloadClaimFence node(String node) {
         return new WorkloadClaimFence(new WorkloadClaimKey("cluster", WorkloadClaimType.NODE_SESSION, node),
                 new WorkloadOwner(node, node + "-boot"), 1, 0, 1);

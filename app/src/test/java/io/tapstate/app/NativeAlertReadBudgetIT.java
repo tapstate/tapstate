@@ -31,8 +31,15 @@ class NativeAlertReadBudgetIT {
         try(var mongo=new MongoDBContainer(DockerImageName.parse("mongo:7.0"))
                 .withTmpFs(Map.of("/data/db","rw","/data/configdb","rw"))
                 .withCreateContainerCmdModifier(cmd->cmd.getHostConfig().withMemory(768L*1024*1024).withNanoCPUs(1_000_000_000L))
-                .withCommand("--replSet","docker-rs","--bind_ip_all","--wiredTigerCacheSizeGB","0.25")){
+                .withCommand("--replSet","docker-rs","--bind_ip_all","--wiredTigerCacheSizeGB","0.25","--setParameter","enableTestCommands=1")){
             mongo.start();var storage=NativeAppStorage.createOnPremWithAdmin(mongo,"alert_read_budget","operator","isolated-budget-password");
+            // Force the first round to overlap startup so this test exercises the readiness boundary.
+            try (var client = MongoClients.create(storage.cacheUri())) {
+                client.getDatabase("admin").runCommand(new Document("configureFailPoint", "failCommand")
+                        .append("mode", new Document("times", 5))
+                        .append("data", new Document("failCommands", List.of("ping")).append("appName", "tapstate-cache-latency")
+                                .append("blockConnection", true).append("blockTimeMS", 1300)));
+            }
             try(var observer=MongoClients.create(storage.configurationUri());var http=HttpClient.newHttpClient();
                     var app=new SpringApplicationBuilder(Bootstrap.class).environment(CloudFixtureEnvironment.isolated())
                     .initializers(context->context.getBeanFactory().registerSingleton("alertReadBudgetProbe",probeFilter())).run(
@@ -62,6 +69,12 @@ class NativeAlertReadBudgetIT {
                 assertThat(grown.body()).isEqualTo(full.body());
                 assertThat(grown.commands().started()).as("unrelated scope growth adds no commands").isLessThanOrEqualTo(full.commands().started()+2);
                 assertThat(grown.commands().bytes()).as("unrelated rows are not returned for enrichment").isLessThanOrEqualTo(full.commands().bytes()+4096);
+                org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(30)).untilAsserted(() -> {
+                    var response = post(http, root, "/api/alerts/health", token, Map.of(), null);
+                    assertThat(response.statusCode()).isEqualTo(200);
+                    var health = AlertHttpModel.object(JsonReader.parse(response.body()));
+                    assertThat(AlertHttpModel.object(health.get("cacheRtt"))).containsEntry("status", "COMPLETE");
+                });
                 var catalog = observe(http, root, token, "catalog", Map.of());
                 var health = observe(http, root, token, "health", Map.of());
                 assertThat(AlertHttpModel.object(health.body().get("cacheRtt"))).containsEntry("status", "COMPLETE");

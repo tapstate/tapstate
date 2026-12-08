@@ -81,8 +81,17 @@ class AlertEvaluationHostIT {
                             disabled.typeId(), 1, disabled.resources(), disabled.parameters(), null, false, null);
                     assertThat(store.saveDefinition(disabled, retired, access)).isEqualTo(AlertStore.Outcome.STAGED);
                     var settled = store.definition(AlertConfiguration.Kind.RULE, id, access).orElseThrow();
-                    restarted.alertsForBoundRuntime(f.storeHost, catalog, f.clock);
-                    assertThat(store.definition(AlertConfiguration.Kind.RULE, id, access)).contains(settled);
+                    f.now.set(T.plus(Duration.ofDays(8)));
+                    try {
+                        store.maintenance().orElseThrow().maintain(new AlertMaintenance.Cursor(5, null, null),
+                                200, 4L * 1024 * 1024, Duration.ofSeconds(5));
+                        try (var afterMaintenance = MongoConfigurationDomain.open(f.settings, scope.clusterId())) {
+                            var reopened = afterMaintenance.alertsForBoundRuntime(f.storeHost, catalog, f.clock);
+                            assertThat(reopened.definition(AlertConfiguration.Kind.RULE, id, access)).contains(settled);
+                        }
+                    } finally {
+                        f.now.set(T);
+                    }
                     assertThat(settled.header().active()).isFalse();
                 }
                 String restoredDatabase = sourceDatabase + "_restored";
@@ -102,6 +111,35 @@ class AlertEvaluationHostIT {
                 }
             });
         }
+    }
+
+    @Test void boundRuntimeLeavesTheExistingRulesReadableAtCapacity() {
+        withFixture(f -> {
+            String sourceDatabase = new com.mongodb.ConnectionString(f.settings.uri()).getDatabase();
+            try (var client = MongoClients.create(f.settings.uri())) {
+                var rules = SystemCollections.ALERT_RULES.on(client.getDatabase(sourceDatabase));
+                var exemplar = rules.find(new Document("_id.id", f.rule.header().identity().id())).first();
+                var seeded = new ArrayList<Document>();
+                for (int i = 1; i < 1000; i++) {
+                    var row = new Document(exemplar);
+                    row.put("_id", new Document(exemplar.get("_id", Document.class)).append("id", "existing-" + i));
+                    row.put("incarnation", UUID.randomUUID().toString());
+                    seeded.add(row);
+                }
+                rules.insertMany(seeded);
+                var store = f.configuration.alertsForBoundRuntime(f.storeHost, BuiltinAlarmTypes.catalog(), f.clock);
+                var snapshot = store.evaluationSnapshot(null, 1);
+                assertThat(snapshot.rules().nextId()).isNull();
+                assertThat(snapshot.rules().rows()).hasSize(1000);
+                assertThat(rules.countDocuments()).isEqualTo(1000);
+
+                assertThat(rules.deleteOne(new Document("_id.id", "existing-999")).getDeletedCount()).isOne();
+                var reopened = f.configuration.alertsForBoundRuntime(f.storeHost, BuiltinAlarmTypes.catalog(), f.clock);
+                assertThat(reopened.evaluationSnapshot(null, 1).rules().nextId()).isNull();
+                assertThat(rules.countDocuments()).isEqualTo(1000);
+                assertThat(rules.find(new Document("_id.id", CacheRtt.DEFAULT_RULE_ID)).first()).isNotNull();
+            }
+        });
     }
 
     private static void runMongoTool(String... command) {

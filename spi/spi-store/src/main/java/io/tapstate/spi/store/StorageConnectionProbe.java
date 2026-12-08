@@ -1,5 +1,7 @@
 package io.tapstate.spi.store;
 
+import io.tapstate.core.common.TapstateException;
+
 /** Formal storage checks using the same normalized settings as the permanent storage client. */
 public interface StorageConnectionProbe {
     record CacheTestResult(boolean empty, String suggestedDatabase, CacheProfile profile) {
@@ -17,7 +19,11 @@ public interface StorageConnectionProbe {
     }
 
     /** Measurements for this explicit preflight. Durations retain their precision for classification. */
-    record CacheProfile(Ping ping, Write write, UnconfirmedRollback rollback) {}
+    record CacheProfile(Ping ping, Write write, UnconfirmedRollback rollback, TapstateException failure) {
+        public CacheProfile(Ping ping, Write write, UnconfirmedRollback rollback) {
+            this(ping, write, rollback, null);
+        }
+    }
     record Ping(int samples, int target, int minimum, Long medianNanos) {}
     record Write(long elapsedNanos, int bsonBytes) {}
     record UnconfirmedRollback(String database, String probeId, int attempts, String sessionId, Long transactionNumber) {}

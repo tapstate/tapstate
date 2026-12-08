@@ -39,6 +39,7 @@ final class CacheRttMonitor implements AutoCloseable {
 
     private WorkloadClaimFence publisher;
     private Publication pending;
+    private boolean publisherResetPending;
     private Instant nextRound = Instant.MIN;
 
     CacheRttMonitor(Clock clock, Supplier<WorkloadClaimFence> selected, Supplier<Ping> measure, Runnable closeProbe,
@@ -73,6 +74,7 @@ final class CacheRttMonitor implements AutoCloseable {
         }
         boolean newPublisher = !admitted.equals(publisher);
         if (newPublisher) {
+            publisherResetPending = true;
             pending = null;
             epoch.set(new Object());
             if (publisher != null) closeProbe.run();
@@ -100,14 +102,17 @@ final class CacheRttMonitor implements AutoCloseable {
             LOG.info("CACHE RTT [node={}, binding={}, status={}, samples={}, p50Millis={}]", reading.node(), bindingId,
                     status(reading, finished), ping.samples(), ping.medianNanos() == null ? null : CacheRttEvidence.milliseconds(ping.medianNanos()));
         }
-        pending = new Publication(new AlertInput.CacheLatency(finished, reading.node(), ping.samples(), ping.medianNanos(), newPublisher), () -> {
+        pending = new Publication(new AlertInput.CacheLatency(finished, reading.node(), ping.samples(), ping.medianNanos(), publisherResetPending), () -> {
             if (epoch.get() != generation || !current(admitted)) throw StorageRuntime.unavailable();
         });
         publishLatest();
     }
 
     private void publishLatest() {
-        if (pending != null && publish.apply(pending.sample(), pending.guard())) pending = null;
+        if (pending != null && publish.apply(pending.sample(), pending.guard())) {
+            pending = null;
+            publisherResetPending = false;
+        }
     }
 
     private boolean current(WorkloadClaimFence admission) {
