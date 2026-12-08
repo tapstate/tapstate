@@ -61,6 +61,7 @@ public final class PipelineExplainService {
     private final ExplanationMessages messages;
     private final ExecutionPlans plans;
     private final Supplier<List<String>> members;
+    private final java.util.function.Predicate<String> stopPending;
 
     public PipelineExplainService(ArtifactQueryService artifacts, ObservationStore observations,
             Clock clock, ExplanationMessages messages) {
@@ -79,12 +80,19 @@ public final class PipelineExplainService {
      */
     public PipelineExplainService(ArtifactQueryService artifacts, ObservationStore observations,
             Clock clock, ExplanationMessages messages, ExecutionPlans plans, Supplier<List<String>> members) {
+        this(artifacts, observations, clock, messages, plans, members, pipeline -> false);
+    }
+
+    public PipelineExplainService(ArtifactQueryService artifacts, ObservationStore observations,
+            Clock clock, ExplanationMessages messages, ExecutionPlans plans, Supplier<List<String>> members,
+            java.util.function.Predicate<String> stopPending) {
         this.artifacts = Objects.requireNonNull(artifacts, "artifacts");
         this.observations = Objects.requireNonNull(observations, "observations");
         this.clock = Objects.requireNonNull(clock, "clock");
         this.messages = Objects.requireNonNull(messages, "messages");
         this.plans = Objects.requireNonNull(plans, "plans");
         this.members = Objects.requireNonNull(members, "members");
+        this.stopPending = Objects.requireNonNull(stopPending, "stopPending");
     }
 
     /**
@@ -95,10 +103,13 @@ public final class PipelineExplainService {
         Objects.requireNonNull(pipelineId, "pipelineId");
         Observation observation = observations.read(pipelineId).orElseThrow(() -> unobserved(pipelineId));
         ExecutionPlan plan = plans.current(List.of(pipelineId)).get(pipelineId);
-        return diagnose(pipelineId, observation)
+        var diagnosis = diagnose(pipelineId, observation)
                 .withPlan(plan, plan == null ? List.of() : plan.notPlannedFor(members.get()))
                 .withRollups(rollupsOf(pipelineId))
                 .withAggregates(aggregatesOf(pipelineId, observation));
+        if (observation.state() != PipelineState.STOPPED && stopPending.test(pipelineId))
+            return diagnosis.withPending(new PipelineExplanation.Pending(PipelineExplanation.PendingReason.STOP_PENDING));
+        return diagnosis;
     }
 
     /** What an aggregate step's count of its own state travels under on the flat face, before the step. */
