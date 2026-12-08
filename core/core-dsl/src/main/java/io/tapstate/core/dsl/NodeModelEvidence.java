@@ -6,6 +6,7 @@ import io.tapstate.core.model.EmbedAs;
 import io.tapstate.core.model.FieldRule;
 import io.tapstate.core.model.TransformBody;
 import io.tapstate.core.model.ViewBlock;
+import io.tapstate.core.model.WriteMode;
 import io.tapstate.core.sql.Expr;
 import io.tapstate.core.sql.Expressions;
 import io.tapstate.core.sql.JoinPlan;
@@ -161,9 +162,14 @@ public record NodeModelEvidence(Map<String, Field> fields, List<Candidate> ident
     private static NodeModelEvidence expanded(String node, TransformBody.Unwind unwind, NodeColumns output, NodeModelEvidence input) {
         if (input.uncertainty == Reason.UNKNOWN_OUTPUT) return unknown();
         var fields = new LinkedHashMap<>(input.fields);
-        fields.put(unwind.path(), fromType(output.columns().get(unwind.path()), Presence.REQUIRED));
-        if (unwind.includeArrayIndex() != null) {
-            fields.put(unwind.includeArrayIndex(), fromType(output.columns().get(unwind.includeArrayIndex()), Presence.REQUIRED));
+        String expandedType = output.columns().get(unwind.path());
+        if (expandedType != null) {
+            fields.put(unwind.path(), fromType(expandedType, Presence.REQUIRED));
+        }
+        String indexColumn = unwind.includeArrayIndex();
+        String indexType = indexColumn == null ? null : output.columns().get(indexColumn);
+        if (indexType != null) {
+            fields.put(indexColumn, fromType(indexType, Presence.REQUIRED));
         }
         if (unwind.elementKey() != null) {
             // The port emits null when the element has no such property, and reports duplicate values without dropping rows.
@@ -203,7 +209,7 @@ public record NodeModelEvidence(Map<String, Field> fields, List<Candidate> ident
         var rootKeys = root.identities.stream().filter(key -> key.unavailable == null).toList();
         var declared = nest.root().key();
         List<Candidate> effective;
-        if ("append-only".equals(nest.root().mode())) {
+        if (WriteMode.APPEND.yaml().equals(nest.root().mode())) {
             effective = List.of();
         } else if (declared != null && !declared.isEmpty()) {
             effective = rootKeys.stream().filter(key -> key.matchesSet(declared)).toList();

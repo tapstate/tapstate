@@ -157,6 +157,35 @@ class ANestedDocumentReachesTheSinkWithTheRootsModelTest {
     }
 
     @Test
+    void nestArrayEmbedOverwritingRootPrimaryKeyDropsStaleRootIndexAndPreservesUnaffectedIndexes() {
+        String definition = PARSED_PIPELINE.replace("path: items,", "path: id,");
+        var store = parsedStore(definition, List.of(), List.of(
+                new DiscoveredSourceModel(PARENT_SOURCE, "mysql", 0L, new SourceModel(List.of(
+                        new SourceTable(PARENT_TABLE, List.of(
+                                new SourceField("id", "bigint", TapstateType.INT64),
+                                new SourceField("email", "varchar", TapstateType.STRING),
+                                new SourceField("name", "varchar", TapstateType.STRING)),
+                                List.of("id"), List.of(
+                                        new io.tapstate.spi.store.SourceIndex("uq_email", List.of("email"), true),
+                                        new io.tapstate.spi.store.SourceIndex("idx_id_email", List.of("id", "email"), false))))))));
+        var pipeline = (PipelineResource) store.artifacts().get(PIPELINE).orElseThrow();
+        var inputs = new DraftModelInputs(store.artifacts(), store.schemas());
+        var source = new StoreBackedDagSource(store, capturing(new AtomicReference<>())).forDraftModels(inputs);
+        var branch = new io.tapstate.control.core.PipelineDraftCompiler.ModelBranch(pipeline, List.of(FromRef.literal(STEP)), null);
+        var output = source.draftModelOutputs("target", branch, inputs, null).getFirst();
+        assertThat(output.diagnostic()).isNull();
+        var model = (Map<?, ?>) io.tapstate.core.common.JsonReader.parse(output.deriveJson().get());
+        assertThat((List<?>) model.get("candidateKeys")).isEmpty();
+        var renderedFields = ((List<?>) model.get("fields")).stream().map(Map.class::cast).toList();
+        assertThat(renderedFields).filteredOn(field -> "id".equals(field.get("name"))).singleElement().satisfies(id -> {
+            assertThat(id.get("inferredType")).isEqualTo("ARRAY");
+            assertThat(id.get("primaryKey")).isEqualTo(false);
+        });
+        var indexes = ((List<?>) model.get("indexes")).stream().map(Map.class::cast).toList();
+        assertThat(indexes).extracting(index -> index.get("fields")).containsExactly(List.of("email"));
+    }
+
+    @Test
     void aMapAfterNestPublishesItsProjectedFieldsTypesAndKeyToTheSyncTarget() {
         String pipeline = PARSED_PIPELINE.replace("serve:\n  from: order_doc\n", """
                   - id: project

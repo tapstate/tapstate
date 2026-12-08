@@ -17,7 +17,9 @@ import io.tapstate.spi.store.SchemaStore;
 import io.tapstate.spi.store.SourceModel;
 import io.tapstate.spi.store.SourceTable;
 
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -111,19 +113,23 @@ final class DraftModelInputs implements ArtifactStore {
         model.put("table", table.name());
         // Nest describes embedded output properties which the physical root table does not declare.
         var fields = new LinkedHashMap<String, TargetField>();
+        var reconciled = new HashSet<String>();
         for (var field : table.fields()) {
             var ev = evidence.fields().get(field.name());
             if (ev != null && (field.inferredType() != null && field.inferredType() != ev.type()
                     || field.primaryKey() && ev.presence() == NodeModelEvidence.Presence.CONDITIONAL)) {
                 fields.put(field.name(), new TargetField(field.name(), null, false, ev.type()));
+                reconciled.add(field.name());
             } else {
                 fields.put(field.name(), field);
             }
         }
         evidence.fields().forEach((name, field) -> fields.computeIfAbsent(name,
                 ignored -> new TargetField(name, null, false, field.type())));
+        var indexes = reconciled.isEmpty() ? table.indexes()
+                : table.indexes().stream().filter(index -> Collections.disjoint(index.fields(), reconciled)).toList();
         model.put("fields", fields.values());
-        model.put("indexes", table.indexes());
+        model.put("indexes", indexes);
         model.put("fieldEvidence", evidence.fields());
         model.put("candidateKeys", evidence.identities().stream().filter(key -> key.unavailable() == null).toList());
         model.put("unavailableKeys", evidence.identities().stream().filter(key -> key.unavailable() != null).toList());
