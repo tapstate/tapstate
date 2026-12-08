@@ -283,6 +283,89 @@ final class Synthetic {
         return SyntheticJar.compileToJar(dir, "synthetic.TimestampEchoingSource", source);
     }
 
+    static Path cdcCapabilityParitySource(Path dir, String channel) {
+        return SyntheticJar.compileToJar(dir, "synthetic.CapabilityParitySource", """
+                package synthetic;
+                import io.tapdata.pdk.apis.TapConnector;
+                import io.tapdata.pdk.apis.context.TapConnectionContext;
+                import io.tapdata.pdk.apis.entity.ConnectionOptions;
+                import io.tapdata.pdk.apis.entity.TestItem;
+                import io.tapdata.pdk.apis.entity.cdc.*;
+                import io.tapdata.pdk.apis.functions.ConnectorFunctions;
+                import io.tapdata.entity.codec.TapCodecsRegistry;
+                import io.tapdata.entity.schema.TapTable;
+                import io.tapdata.entity.schema.TapField;
+                import io.tapdata.entity.event.TapEvent;
+                import io.tapdata.entity.event.dml.TapInsertRecordEvent;
+                import io.tapdata.entity.utils.DataMap;
+                import java.util.List;
+                import java.util.Map;
+                import java.util.function.Consumer;
+
+                public class CapabilityParitySource implements TapConnector {
+                    private boolean initialized;
+                    public static class Offset implements java.io.Serializable {
+                        public String mark;
+                        public Offset() {}
+                        public Offset(String mark) { this.mark = mark; }
+                    }
+
+                    public void registerCapabilities(ConnectorFunctions functions, TapCodecsRegistry codecs) {
+                        functions.supportTimestampToStreamOffset((context, timestamp) -> {
+                            if (!initialized) throw new AssertionError("the real reader must initialize");
+                            System.setProperty("%1$s.resolved", "once");
+                            return new Offset(timestamp == null ? "present" : "at:" + timestamp);
+                        });
+                        functions.supportCdcEventCapabilities((context, request) -> {
+                            if (initialized) throw new AssertionError("the probe shares a live reader");
+                            var start = request.getStartPosition();
+                            var offset = (Offset) start.getReaderOffset();
+                            if (offset == null || context.getTableMap().get("t1") == null
+                                    || !"effective".equals(context.getConnectionConfig().get("readerValue"))
+                                    || !"effective".equals(context.getNodeConfig().get("readerValue"))
+                                    || !(context.getConnectionConfig().get("smallLong") instanceof Long)
+                                    || !(context.getNodeConfig().get("decimal") instanceof java.math.BigDecimal)
+                                    || !Boolean.FALSE.equals(context.getTableNodeConfig().get("t1").get("enabled"))) {
+                                throw new AssertionError("the probe lacks effective reader configuration");
+                            }
+                            System.setProperty("%1$s.probe", start.getKind() + ":" + start.getTimestampEpochMillis()
+                                    + ":" + offset.mark + ":" + request.getReadOptions().get("cutoffEpochMillis")
+                                    + ":" + request.getReadOptions().get("batchSize") + ":" + request.getTableIds());
+                            offset.mark = "probe-mutated-copy";
+                            var full = new CdcEventCapability(CdcEventEmission.SUPPORTED, CdcBeforeImage.FULL);
+                            return new CdcEventCapabilitiesResult(1, Map.of("UPDATE", full, "DELETE", full), Map.of());
+                        });
+                        functions.supportStreamRead((context, tables, offset, size, consumer) -> {
+                            var actual = (Offset) offset;
+                            System.setProperty("%1$s.read", actual.mark + ":" + size + ":" + tables);
+                            consumer.streamReadStarted();
+                            List<TapEvent> events = List.of(TapInsertRecordEvent.create().table("t1")
+                                    .referenceTime(1000L).after(Map.of("id", actual.mark)));
+                            consumer.accept(events, new Offset("after-batch"));
+                            consumer.streamReadEnded();
+                        });
+                    }
+                    public void init(TapConnectionContext context) {
+                        initialized = true;
+                        context.getConnectionConfig().put("readerValue", "effective");
+                        context.getConnectionConfig().put("smallLong", Long.valueOf(1));
+                        context.getNodeConfig().put("readerValue", "effective");
+                        context.getNodeConfig().put("decimal", new java.math.BigDecimal("1.00"));
+                        context.setTableNodeConfig(Map.of("t1", DataMap.create(Map.of("enabled", false))));
+                    }
+                    public void stop(TapConnectionContext context) {}
+                    public void discoverSchema(TapConnectionContext context, List<String> tables, int size,
+                            Consumer<List<TapTable>> consumer) {
+                        consumer.accept(tables.stream().map(name -> new TapTable(name).add(new TapField("id", "string"))).toList());
+                    }
+                    public ConnectionOptions connectionTest(TapConnectionContext context, Consumer<TestItem> consumer) {
+                        throw new AssertionError("the probe must not test the connection");
+                    }
+                    public int tableCount(TapConnectionContext context) { return 2; }
+                }
+                """.formatted(channel));
+    }
+
     static Path cdcCapabilityProbeSource(Path dir, String channel) {
         return SyntheticJar.compileToJar(dir, "synthetic.CapabilityProbe", """
                 package synthetic;

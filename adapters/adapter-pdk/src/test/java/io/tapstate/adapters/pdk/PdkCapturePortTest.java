@@ -739,6 +739,49 @@ class PdkCapturePortTest {
     }
 
     @Test
+    void aBoundProbeSeesTheActualReaderOffsetAndCannotMutateTheLiveReader(@TempDir Path dir) throws Exception {
+        String channel = "tapstate.test.cdc-parity." + java.util.UUID.randomUUID();
+        Path jar = Synthetic.cdcCapabilityParitySource(dir, channel);
+        var provisioner = provisioner(jar, "synthetic.CapabilityParitySource", null);
+        String resume;
+        try (var connector = PdkConnector.open("demo", provisioner.resolve("demo"), Map.of())) {
+            var type = connector.connector().getClass().getClassLoader()
+                    .loadClass("synthetic.CapabilityParitySource$Offset");
+            resume = ConnectorOffsetCodec.toToken("demo", type.getConstructor(String.class).newInstance("retained"));
+        }
+        var starts = List.of(CaptureStart.present(), CaptureStart.earliest(), CaptureStart.at(Instant.EPOCH),
+                CaptureStart.resume(new SourcePosition(resume)),
+                new CaptureStart.Resume(new SourcePosition(resume), Instant.ofEpochMilli(123)),
+                new CaptureStart.Resume(new SourcePosition(resume), null, true));
+        var expected = List.of("LATEST:null:present:null", "EARLIEST:null:at:0:null", "TIMESTAMP:0:at:0:0",
+                "RESUME:null:retained:null", "RESUME:null:retained:123", "SNAPSHOT_BOUNDARY:null:retained:null");
+        try (var port = new PdkCapturePort(provisioner)) {
+            for (int i = 0; i < starts.size(); i++) {
+                var delivered = new CountDownLatch(1);
+                var failure = new AtomicReference<Throwable>();
+                var evidence = new AtomicReference<Map<String, Map<Op, io.tapstate.core.event.CdcEventCapability>>>();
+                var listener = new CaptureListener() {
+                    @Override public void onBatch(List<Envelope> events, Optional<SourcePosition> position) { delivered.countDown(); }
+                    @Override public void onError(Throwable error) { failure.set(error); delivered.countDown(); }
+                };
+                try (var source = port.cdc(config("t1", "t2"), starts.get(i), listener, probe -> evidence.set(probe.get()))) {
+                    assertThat(delivered.await(5, TimeUnit.SECONDS)).isTrue();
+                    assertThat(failure.get()).isNull();
+                    assertThat(evidence.get()).containsOnlyKeys("t1", "t2");
+                    assertThat(System.getProperty(channel + ".probe"))
+                            .isEqualTo(expected.get(i) + ":1000:[t1, t2]");
+                    String mark = i == 0 ? "present" : i < 3 ? "at:0" : "retained";
+                    assertThat(System.getProperty(channel + ".read")).isEqualTo(mark + ":1000:[t1, t2]");
+                }
+            }
+        } finally {
+            System.clearProperty(channel + ".probe");
+            System.clearProperty(channel + ".read");
+            System.clearProperty(channel + ".resolved");
+        }
+    }
+
+    @Test
     void readOnlyProbeDistinguishesEarliestTimestampAndResumeInputs(@TempDir Path dir) throws Exception {
         String channel = "tapstate.test.cdc-probe." + java.util.UUID.randomUUID();
         Path jar = Synthetic.cdcCapabilityProbeSource(dir, channel);

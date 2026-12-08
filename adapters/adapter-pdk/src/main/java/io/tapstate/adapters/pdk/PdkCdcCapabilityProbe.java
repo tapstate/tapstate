@@ -24,7 +24,9 @@ final class PdkCdcCapabilityProbe {
             case CaptureStart.Present ignored -> new CdcStartPosition(CdcStartPositionKind.LATEST, null, offset);
             case CaptureStart.Earliest ignored -> new CdcStartPosition(CdcStartPositionKind.EARLIEST, null, offset);
             case CaptureStart.At at -> new CdcStartPosition(CdcStartPositionKind.TIMESTAMP, at.instant().toEpochMilli(), offset);
-            case CaptureStart.Resume ignored -> new CdcStartPosition(CdcStartPositionKind.RESUME, null, offset);
+            case CaptureStart.Resume resume -> new CdcStartPosition(
+                    resume.snapshotBoundary() ? CdcStartPositionKind.SNAPSHOT_BOUNDARY : CdcStartPositionKind.RESUME,
+                    null, offset);
         };
         Map<String, Object> options = cutoff == null ? Map.of("batchSize", batchSize)
                 : Map.of("batchSize", batchSize, "cutoffEpochMillis", cutoff.toEpochMilli());

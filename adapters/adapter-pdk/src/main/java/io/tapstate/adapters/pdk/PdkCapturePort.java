@@ -614,8 +614,29 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
      */
     @Override
     public Subscription cdc(CaptureConfig config, CaptureStart start, CaptureListener listener) {
+        return startCdc(config, start, listener, null);
+    }
+
+    @Override
+    public Subscription cdc(CaptureConfig config, CaptureStart start, CaptureListener listener,
+            CdcCapabilitiesObserver observer) {
+        return startCdc(config, start, listener, Objects.requireNonNull(observer, "observer"));
+    }
+
+    private Subscription startCdc(CaptureConfig config, CaptureStart start, CaptureListener listener,
+            CdcCapabilitiesObserver observer) {
         OracleLogMinerIdentifiers.validateConfigured(config);
-        PdkConnector connector = observed(openRuntime(config),"stream");
+        ConnectorRef reference;
+        PdkConnector opened;
+        try {
+            retryFailedOpenCleanup();
+            reference = provisioner.resolve(config.connectorId());
+            opened = openConfigured(config, config.node(), config.sharedNotes(), reference);
+        } catch (RuntimeException | Error failure) {
+            openingFailed(null, failure);
+            throw failure;
+        }
+        PdkConnector connector = observed(opened, "stream");
         StreamReadFunction stream;
         SourcePosition resumePosition = start instanceof CaptureStart.Resume resume ? resume.position() : null;
         Object resumeAt;
@@ -657,7 +678,7 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
                 connector.functions().getFlushOffsetFunction(), acknowledgeIntervalNanos, nanoClock);
         Thread thread = new Thread(
                 () -> streamLoop(connector, config, resumeAt, resumePosition, startAt, listener, stream, preflight,
-                        acknowledgements, delivery, recovery, boundary),
+                        acknowledgements, delivery, recovery, boundary, start, reference, observer),
                 "tapstate-cdc-" + connector.connectorId());
         thread.setDaemon(true);
         thread.start();
@@ -1194,12 +1215,16 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
     }
 
     private PdkConnector openConfigured(CaptureConfig config, PipelineNode node, SharedNotes notes) {
+        return openConfigured(config, node, notes, provisioner.resolve(config.connectorId()));
+    }
+
+    private PdkConnector openConfigured(CaptureConfig config, PipelineNode node, SharedNotes notes,
+            ConnectorRef reference) {
         if (node != null || notes != null) {
-            return PdkConnector.openPipelineSource(config.connectorId(), provisioner.resolve(config.connectorId()),
+            return PdkConnector.openPipelineSource(config.connectorId(), reference,
                     config.settings(), config.nodeConfig(), node, stateStore, notes, noteScopes);
         }
-        return PdkConnector.open(config.connectorId(), provisioner.resolve(config.connectorId()), config.settings(),
-                null, stateStore, null, null);
+        return PdkConnector.open(config.connectorId(), reference, config.settings(), null, stateStore, null, null);
     }
 
     /**
@@ -1399,7 +1424,8 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
             SourcePosition resumePosition, Long startAt,
             CaptureListener listener, StreamReadFunction stream, CompletableFuture<Void> preflight,
             Acknowledgements acknowledgements, CdcDelivery delivery, StreamRecovery recovery,
-            InitialCdcBoundary boundary) {
+            InitialCdcBoundary boundary, CaptureStart start, ConnectorRef reference,
+            CdcCapabilitiesObserver observer) {
         var interrupted = new AtomicReference<Throwable>();
         try {
             Map<String, TapTable> tables = connector.underLoader(
@@ -1426,6 +1452,10 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
                 StreamReadConsumer consumer = streamConsumer(connector, declared, listener,
                         acknowledgements, delivery, recovery, boundary, callbackFailure);
                 Object readerOffset = readerOffset(connector, startOffset, resumeAt != null, true);
+                if (observer != null && !delivery.closed) {
+                    var probe = fixedReaderProbe(connector, config, start, reference, readerOffset, tables);
+                    observer.beforeRead(probe);
+                }
                 if (delivery.closed || !recovery.beginInvocation()) return null;
                 try { stream.streamRead(connector.context(), config.streams(), readerOffset, BATCH_SIZE, consumer); }
                 catch (Throwable failure) {
@@ -1442,6 +1472,66 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
             if (downstreamFailure != null) throw downstreamFailure;
         } catch (Throwable failure) {
             reportStreamFailure(connector, listener, preflight, delivery, recovery, interrupted, failure);
+        }
+    }
+
+    private record CdcProbeInput(String offset, String connection, String node,
+            String tableNodes, String tables) {}
+
+    private java.util.function.Supplier<Map<String, Map<Op, CdcEventCapability>>> fixedReaderProbe(
+            PdkConnector reader, CaptureConfig config, CaptureStart start, ConnectorRef reference,
+            Object offset, Map<String, TapTable> tables) {
+        if (reader.functions().getCdcEventCapabilitiesFunction() == null) return Map::of;
+        CdcProbeInput input;
+        try {
+            String id = config.connectorId();
+            input = new CdcProbeInput(offset == null ? null : ConnectorOffsetCodec.toToken(id, offset),
+                    ConnectorOffsetCodec.toToken(id, reader.context().getConnectionConfig()),
+                    ConnectorOffsetCodec.toToken(id, reader.context().getNodeConfig()),
+                    ConnectorOffsetCodec.toToken(id, reader.context().getTableNodeConfig()),
+                    ConnectorOffsetCodec.toToken(id, new LinkedHashMap<>(tables)));
+        } catch (TapstateException unavailable) {
+            return Map::of;
+        }
+        return () -> probeFixedReader(config, start, reference, input);
+    }
+
+    @SuppressWarnings("unchecked") // All copied values came from the same typed reader context.
+    private Map<String, Map<Op, CdcEventCapability>> probeFixedReader(
+            CaptureConfig config, CaptureStart start, ConnectorRef reference, CdcProbeInput input) {
+        try (var connector = openConfigured(config, config.node(), config.sharedNotes(), reference)) {
+            var callback = connector.functions().getCdcEventCapabilitiesFunction();
+            if (callback == null) return Map.of();
+            var context = connector.context();
+            context.setStateMap(new PdkCdcCapabilityProbe.ReadOnlyNotes(context.getStateMap()));
+            context.setGlobalStateMap(new PdkCdcCapabilityProbe.ReadOnlyNotes(context.getGlobalStateMap()));
+            return connector.underLoader(() -> {
+                var loader = connector.connector().getClass().getClassLoader();
+                String id = config.connectorId();
+                context.setConnectionConfig((io.tapdata.entity.utils.DataMap)
+                        ConnectorOffsetCodec.fromToken(id, input.connection(), loader));
+                context.setNodeConfig((io.tapdata.entity.utils.DataMap)
+                        ConnectorOffsetCodec.fromToken(id, input.node(), loader));
+                context.setTableNodeConfig((Map<String, io.tapdata.entity.utils.DataMap>)
+                        ConnectorOffsetCodec.fromToken(id, input.tableNodes(), loader));
+                var tables = (Map<String, TapTable>) ConnectorOffsetCodec.fromToken(id, input.tables(), loader);
+                context.setTableMap(tableMap(tables));
+                var offset = input.offset() == null ? null : ConnectorOffsetCodec.fromToken(id, input.offset(), loader);
+                if (start instanceof CaptureStart.Resume && offset == null) return Map.of();
+                var selected = config.streams().isEmpty() ? List.copyOf(tables.keySet()) : config.streams();
+                var request = PdkCdcCapabilityProbe.request(selected, start, offset, cutoff(start), BATCH_SIZE);
+                return PdkCdcCapabilityProbe.resolve(selected, callback.probe(context, request));
+            });
+        } catch (TapstateException | io.tapdata.exception.TapCodeException unavailable) {
+            return Map.of();
+        } catch (InterruptedException cancelled) {
+            Thread.currentThread().interrupt();
+            return Map.of();
+        } catch (RuntimeException | Error failure) {
+            throw failure;
+        } catch (Throwable failure) {
+            throw new TapstateException(ConnectorError.CAPTURE_FAILED,
+                    Map.of(CONNECTOR, config.connectorId(), DETAIL, "the CDC capability probe failed"), null);
         }
     }
 

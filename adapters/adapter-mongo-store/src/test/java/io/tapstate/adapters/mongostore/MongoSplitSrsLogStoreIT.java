@@ -9,8 +9,14 @@ import com.mongodb.client.model.IndexOptions;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.event.Bytes;
 import io.tapstate.core.event.ConvertedValue;
+import io.tapstate.core.event.CdcEventCapability;
 import io.tapstate.core.event.Op;
 import io.tapstate.spi.store.IoError;
+import io.tapstate.spi.store.CacheBusinessScope;
+import io.tapstate.spi.store.SourceField;
+import io.tapstate.spi.store.SourceTable;
+import io.tapstate.spi.store.SrsCdcCapabilityRange;
+import io.tapstate.spi.store.SrsModelKey;
 import io.tapstate.spi.store.SrsLogBounds;
 import io.tapstate.spi.store.SrsLogRecord;
 import io.tapstate.spi.store.WorkloadClaim;
@@ -331,6 +337,265 @@ class MongoSplitSrsLogStoreIT {
             assertThatThrownBy(() -> f.log().readBatch(RING, 1, 1)).satisfies(MongoSplitSrsLogStoreIT::unreadable);
         });
     }
+
+    @Test
+    void declaredCoverageSurvivesRestartAndIntersectsTheDurableTrimBoundary() {
+        withCapabilityCache(f -> {
+            f.log().declareCdcCapabilities(RING, 7, f.fence(), fullEvidence());
+            var first = capabilityRecord(1, f.fence());
+            var second = capabilityRecord(2, f.fence());
+            f.log().storeAll(RING, 0, List.of(first, second));
+            assertThat(f.log().cdcCapabilityRanges(RING, 0, 9))
+                    .containsExactly(coverage(0, 1, f.fence(), fullEvidence()));
+            try (var reopened = client()) {
+                var log = capabilityLog(reopened, reopened.getDatabase(f.database().getName()));
+                assertThat(log.cdcCapabilityRanges(RING, 0, 9))
+                        .containsExactly(coverage(0, 1, f.fence(), fullEvidence()));
+                assertThat(log.load(RING, 1)).contains(second);
+                log.trim(RING, 0, f.fence());
+                assertThat(log.cdcCapabilityRanges(RING, 0, 9))
+                        .containsExactly(coverage(1, 1, f.fence(), fullEvidence()));
+                log.trim(RING, 9, f.fence());
+                assertThat(log.bounds(RING)).isEqualTo(new SrsLogBounds(1, 1));
+                assertThat(log.cdcCapabilityRanges(RING, 0, 9)).isEmpty();
+            }
+        });
+    }
+
+    @Test
+    void anExactRetryKeepsCoverageButAReplacementCreatesOnlyItsOwnUnknownGap() {
+        withCapabilityCache(f -> {
+            f.log().declareCdcCapabilities(RING, 7, f.fence(), fullEvidence());
+            var original = List.of(capabilityRecord(1, f.fence()), capabilityRecord(2, f.fence()),
+                    capabilityRecord(3, f.fence()));
+            f.log().storeAll(RING, 0, original);
+            f.log().storeAll(RING, 0, original);
+            assertThat(f.log().cdcCapabilityRanges(RING, 0, 9))
+                    .containsExactly(coverage(0, 2, f.fence(), fullEvidence()));
+            var replacement = capabilityRecord(99, f.fence());
+            f.log().store(RING, 1, replacement);
+            assertThat(f.log().load(RING, 1)).contains(replacement);
+            assertThat(f.log().cdcCapabilityRanges(RING, 0, 9)).containsExactly(
+                    coverage(0, 0, f.fence(), fullEvidence()), coverage(2, 2, f.fence(), fullEvidence()));
+            f.log().store(RING, 3, capabilityRecord(4, f.fence()));
+            assertThat(f.log().cdcCapabilityRanges(RING, 3, 3)).isEmpty();
+            assertThat(f.log().cdcCapabilityRanges(RING, 0, 2)).hasSize(2);
+        });
+    }
+
+    @Test
+    void aCollationMatchCannotProveEvidenceFromAnotherPhysicalRing() {
+        withCapabilityCache(f -> {
+            f.log().store(RING, 0, capabilityRecord(1, f.fence()));
+            var table = SystemCollections.SRS_CDC_CAPABILITIES;
+            f.database().createCollection(table.collectionName(), new com.mongodb.client.model.CreateCollectionOptions()
+                    .collation(com.mongodb.client.model.Collation.builder().locale("en")
+                            .collationStrength(com.mongodb.client.model.CollationStrength.SECONDARY).build()));
+            var evidence = table.on(f.database());
+            IndexEnsure.createIfAbsent(evidence, table.indexes().getFirst());
+            evidence.insertOne(new Document("_id", new Document("cacheIncarnation",
+                    CAPABILITY_SCOPE.cacheIncarnation().toUpperCase(java.util.Locale.ROOT))
+                    .append("ring", RING.toUpperCase(java.util.Locale.ROOT)).append("epoch", 7L)
+                    .append("fence", WorkloadClaimDocuments.stored(f.fence())))
+                    .append("formatVersion", 1).append("enabled", false).append("through", 0L)
+                    .append("ranges", List.of(new Document("first", 0L).append("last", 0L)))
+                    .append("capabilities", new Document("u", new Document("emission", "SUPPORTED").append("before", "FULL"))));
+            assertThat(f.log().load(RING, 0)).isPresent();
+            assertThat(f.log().cdcCapabilityRanges(RING, 0, 0)).isEmpty();
+        });
+    }
+
+    @Test
+    void anUnknownReprobeUnderTheSameWriterIdentityFreezesItsEarlierCoverage() {
+        withCapabilityCache(f -> {
+            f.log().declareCdcCapabilities(RING, 7, f.fence(), fullEvidence());
+            f.log().store(RING, 0, capabilityRecord(1, f.fence()));
+            f.log().declareCdcCapabilities(RING, 7, f.fence(), Map.of());
+            f.log().store(RING, 1, capabilityRecord(2, f.fence()));
+            assertThat(f.log().cdcCapabilityRanges(RING, 0, 9))
+                    .containsExactly(coverage(0, 0, f.fence(), fullEvidence()));
+            assertThat(f.log().load(RING, 1)).isPresent();
+        });
+    }
+
+    @Test
+    void aNewReaderCannotInheritAStillEnabledRemoteDeclarationAfterAnUnknownReprobe() {
+        withCapabilityCache(f -> {
+            f.log().declareCdcCapabilities(RING, 7, f.fence(), fullEvidence());
+            f.log().store(RING, 0, capabilityRecord(1, f.fence()));
+            f.database().runCommand(new Document("collMod", SystemCollections.SRS_CDC_CAPABILITIES.collectionName())
+                    .append("validator", new Document("enabled", true)).append("validationLevel", "strict"));
+            assertThatThrownBy(() -> f.log().declareCdcCapabilities(RING, 7, f.fence(), Map.of()))
+                    .isInstanceOf(TapstateException.class);
+            assertThat(f.log().cdcCapabilityRanges(RING, 0, 9))
+                    .containsExactly(coverage(0, 0, f.fence(), fullEvidence()));
+            assertThat(f.log().load(RING, 1)).isEmpty();
+        });
+    }
+
+    @Test
+    void anEvidenceRejectionRollsBackThenRetriesOnlyTheUncommittedRingWithoutEvidence() {
+        withCapabilityCache(f -> {
+            f.log().declareCdcCapabilities(RING, 7, f.fence(), fullEvidence());
+            f.log().declareCdcCapabilities(OTHER, 7, f.fence(), fullEvidence());
+            f.log().store(RING, 0, capabilityRecord(1, f.fence()));
+            f.database().runCommand(new Document("collMod", SystemCollections.SRS_CDC_CAPABILITIES.collectionName())
+                    .append("validator", new Document("enabled", false)).append("validationLevel", "strict"));
+            var before = claim(f.database());
+            f.commands().clear();
+            f.log().store(OTHER, 0, capabilityRecord(2, f.fence()));
+            var appendCommands = List.copyOf(f.commands());
+            var abort = appendCommands.stream().filter(command -> command.containsKey("abortTransaction")).toList();
+            var commits = appendCommands.stream().filter(command -> command.containsKey("commitTransaction")).toList();
+            assertThat(abort).hasSize(1);
+            assertThat(commits).hasSize(1);
+            assertThat(abort.getFirst().getNumber("txnNumber").longValue())
+                    .isLessThan(commits.getFirst().getNumber("txnNumber").longValue());
+            assertThat(claim(f.database()).getLong("fencedAppends") - before.getLong("fencedAppends"))
+                    .as("the aborted append does not publish its claim write").isOne();
+            assertThat(f.log().load(RING, 0)).contains(capabilityRecord(1, f.fence()));
+            assertThat(f.log().load(OTHER, 0)).contains(capabilityRecord(2, f.fence()));
+            assertThat(f.log().cdcCapabilityRanges(RING, 0, 9))
+                    .containsExactly(coverage(0, 0, f.fence(), fullEvidence()));
+            assertThat(f.log().cdcCapabilityRanges(OTHER, 0, 9)).isEmpty();
+            try (var reopened = client()) {
+                var remoteLog = capabilityLog(reopened, reopened.getDatabase(f.database().getName()));
+                remoteLog.store(RING, 1, capabilityRecord(3, f.fence()));
+                assertThat(remoteLog.cdcCapabilityRanges(RING, 0, 9))
+                        .containsExactly(coverage(0, 0, f.fence(), fullEvidence()));
+            }
+        });
+    }
+
+    @Test
+    void aRemoteReaderRemainsOnTheOriginalFailurePathWhenDisableCannotBePublished() {
+        withCapabilityCache(f -> {
+            f.log().declareCdcCapabilities(RING, 7, f.fence(), fullEvidence());
+            f.log().store(RING, 0, capabilityRecord(1, f.fence()));
+            f.database().runCommand(new Document("collMod", SystemCollections.SRS_CDC_CAPABILITIES.collectionName())
+                    .append("validator", new Document("formatVersion", 2)).append("validationLevel", "strict"));
+            f.commands().clear();
+            assertThatThrownBy(() -> f.log().store(RING, 1, capabilityRecord(2, f.fence())))
+                    .isInstanceOf(TapstateException.class);
+            assertThat(f.commands()).noneMatch(command -> command.containsKey("commitTransaction"));
+            assertThat(f.log().bounds(RING).largestSequence()).isZero();
+            assertThat(f.log().load(RING, 1)).isEmpty();
+            assertThat(f.log().cdcCapabilityRanges(RING, 0, 9))
+                    .containsExactly(coverage(0, 0, f.fence(), fullEvidence()));
+        });
+    }
+
+    @Test
+    void anUnknownCommitReplyRetriesTheCommitAndRetainsTheAlreadyCommittedEvidence() {
+        withCapabilityCache(f -> {
+            f.log().declareCdcCapabilities(RING, 7, f.fence(), fullEvidence());
+            var admin = f.client().getDatabase("admin");
+            f.commands().clear();
+            admin.runCommand(new Document("configureFailPoint", "failCommand")
+                    .append("mode", new Document("times", 1)).append("data", new Document("failCommands", List.of("commitTransaction"))
+                            .append("writeConcernError", new Document("code", 64).append("errmsg", "test commit reply lost"))
+                            .append("errorLabels", List.of("UnknownTransactionCommitResult"))));
+            try { f.log().store(RING, 0, capabilityRecord(1, f.fence())); }
+            finally { admin.runCommand(new Document("configureFailPoint", "failCommand").append("mode", "off")); }
+            var appendCommands = List.copyOf(f.commands());
+            var commits = appendCommands.stream().filter(command -> command.containsKey("commitTransaction")).toList();
+            assertThat(commits).hasSize(2).allSatisfy(command -> {
+                assertThat(command.get("lsid")).isEqualTo(commits.getFirst().get("lsid"));
+                assertThat(command.get("txnNumber")).isEqualTo(commits.getFirst().get("txnNumber"));
+            });
+            assertThat(appendCommands.stream().filter(command -> command.containsKey("abortTransaction"))).isEmpty();
+            assertThat(appendCommands.stream().filter(command -> command.containsKey("update")
+                    && command.getString("update").getValue().equals(SystemCollections.SRS_CDC_CAPABILITIES.collectionName())))
+                    .as("the same durable append is not re-executed after the lost reply").hasSize(1);
+            try (var reopened = client()) {
+                var log = capabilityLog(reopened, reopened.getDatabase(f.database().getName()));
+                assertThat(log.load(RING, 0)).contains(capabilityRecord(1, f.fence()));
+                assertThat(log.bounds(RING)).isEqualTo(new SrsLogBounds(0, -1));
+                assertThat(log.cdcCapabilityRanges(RING, 0, 9))
+                        .containsExactly(coverage(0, 0, f.fence(), fullEvidence()));
+            }
+        });
+    }
+
+    private static final CacheBusinessScope CAPABILITY_SCOPE = new CacheBusinessScope("cluster-a", 1, "incarnation-a");
+
+    private static Map<Op, CdcEventCapability> fullEvidence() {
+        var full = new CdcEventCapability(CdcEventCapability.Emission.SUPPORTED, CdcEventCapability.BeforeImage.FULL);
+        return Map.of(Op.UPDATE, full, Op.DELETE, full);
+    }
+
+    private static SrsCdcCapabilityRange coverage(long first, long last, WorkloadClaimFence fence,
+            Map<Op, CdcEventCapability> evidence) {
+        return new SrsCdcCapabilityRange(first, last, 7, fence, evidence);
+    }
+
+    private static SrsLogRecord capabilityRecord(long timestamp, WorkloadClaimFence fence) {
+        return new SrsLogRecord("offset-" + timestamp, Op.INSERT, timestamp, null, Map.of("id", timestamp), 0, fence, 7);
+    }
+
+    private static MongoSrsLogStore capabilityLog(MongoClient client, MongoDatabase database) {
+        return new MongoSrsLogStore(client, SystemCollections.SRS_EVENTS.on(database), SystemCollections.SRS_LOG_BOUNDS.on(database),
+                SystemCollections.CACHE_WORKLOAD_CLAIMS.on(database), new MongoSrsModelStore(client, database, CAPABILITY_SCOPE));
+    }
+
+    /** Explicit known-fresh adapter facts exercise append transactions without a production CONFIG setup. */
+    private static void withCapabilityCache(CapabilityScenario scenario) {
+        var commands = new java.util.concurrent.CopyOnWriteArrayList<org.bson.BsonDocument>();
+        var receipts = new MongoStructureFailureScope.CommandObserver();
+        var listener = new com.mongodb.event.CommandListener() {
+            @Override public void commandStarted(com.mongodb.event.CommandStartedEvent event) {
+                if (event.getCommand().containsKey("txnNumber")) commands.add(event.getCommand().clone());
+            }
+        };
+        try (var client = MongoClients.create(MongoClientSettings.builder()
+                .applyConnectionString(new ConnectionString(MONGO.getReplicaSetUrl()))
+                .addCommandListener(receipts).addCommandListener(listener).build())) {
+            receipts.bind(client);
+            var database = client.getDatabase("srs_capabilities_" + UUID.randomUUID().toString().replace("-", ""));
+            try {
+                try (var session = client.startSession()) {
+                    for (var table : List.of(SystemCollections.CACHE_IDENTITY, SystemCollections.CACHE_SCHEMA_MIGRATIONS,
+                            SystemCollections.SRS_CHAINS, SystemCollections.SRS_MODELS, SystemCollections.SRS_MODEL_CONTEXTS,
+                            SystemCollections.SRS_EVENTS, SystemCollections.SRS_LOG_BOUNDS, SystemCollections.CACHE_WORKLOAD_CLAIMS,
+                            SystemCollections.SRS_CONSUMERS, SystemCollections.CACHE_SRS_CONSUMER_OFFSETS)) {
+                        table.prepareCollectionOn(database, session);
+                        for (var index : table.indexes()) IndexEnsure.createInTransaction(session, table.on(database), index);
+                    }
+                }
+                SystemCollections.CACHE_IDENTITY.on(database).insertOne(new Document("_id", "cluster")
+                        .append("clusterId", CAPABILITY_SCOPE.clusterId()).append("layoutId", MongoConfigurationDomain.LAYOUT)
+                        .append("bindingVersion", 1L).append("cacheIncarnation", CAPABILITY_SCOPE.cacheIncarnation())
+                        .append("businessPhase", "READY").append("businessPreparationId", "business-a")
+                        .append("authGeneration", 1L).append("claimAdmissionFence", 0L));
+                SystemCollections.CACHE_SCHEMA_MIGRATIONS.on(database).insertOne(new Document("_id", "business")
+                        .append("installedVersion", 1).append("phase", "READY").append("epoch", 1L).append("operationId", "business-a"));
+                var claim = new MongoWorkloadClaimStore(SystemCollections.CACHE_WORKLOAD_CLAIMS.on(database)).acquire(
+                        new WorkloadClaimKey("cluster-a", WorkloadClaimType.CAPTURE, "capture-a"),
+                        new WorkloadOwner("node-a", "boot-a"), 1, Duration.ofMinutes(2)).claim();
+                var fence = WorkloadClaimFence.from(claim);
+                SystemCollections.SRS_CHAINS.on(database).insertOne(new Document("_id", "chain-a")
+                        .append("formatVersion", 1).append("epoch", 7L).append("cacheIncarnation", CAPABILITY_SCOPE.cacheIncarnation())
+                        .append("captureId", "capture-a").append("captureFence", WorkloadClaimDocuments.stored(fence)).append("retention", null)
+                        .append("requestedTables", List.of("customers", "orders")).append("servingTables", List.of("customers", "orders"))
+                        .append("modelContextHeads", List.of()).append("modelWriteFence", 0L).append("checkpointRevision", 0L)
+                        .append("checkpoint", null).append("checkpointAt", null).append("consumerCount", 0L)
+                        .append("consumerRevision", 0L).append("resumeOverride", null));
+                var models = new MongoSrsModelStore(client, database, CAPABILITY_SCOPE);
+                for (String table : List.of("orders", "customers")) {
+                    models.publishInitial(new SrsModelKey("chain-a", table, CAPABILITY_SCOPE.cacheIncarnation(), 7, 0),
+                            "srs.chain-a." + table, new SourceTable(table, List.of(new SourceField("id", "integer")),
+                                    List.of("id"), List.of()), fence);
+                }
+                scenario.run(new CapabilityFixture(client, database, capabilityLog(client, database), fence, commands));
+            } catch (Exception failure) { throw new AssertionError(failure); }
+            finally { database.drop(); }
+        }
+    }
+
+    private record CapabilityFixture(MongoClient client, MongoDatabase database, MongoSrsLogStore log,
+                                     WorkloadClaimFence fence, List<org.bson.BsonDocument> commands) {}
+
+    @FunctionalInterface private interface CapabilityScenario { void run(CapabilityFixture fixture) throws Exception; }
 
     private static SrsLogRecord record(long ts, WorkloadClaimFence fence) { return new SrsLogRecord("offset-" + ts, Op.INSERT, ts, null, Map.of("id", ts), 3, fence, 7); }
     private static Document claim(MongoDatabase database) { return SystemCollections.CACHE_WORKLOAD_CLAIMS.on(database).find().first(); }

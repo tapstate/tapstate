@@ -113,3 +113,4 @@ alert_test_quotas | config | MongoAlertNotificationStore | migrated | 2 | _id.au
 alert_node_lifecycles | config | MongoAlertNodeLifecycleStore | migrated | 1 | authorityId+clusterId+phase+nodeId+bootId
 ai_provider_settings | config | MongoConfigurationAiProviderSettingsStore | migrated | 2 | -
 retry_settings | config | MongoRetrySettingsStore | migrated | 1 | -
+srs_cdc_capabilities | cache | MongoSrsCdcCapabilities | owned-elsewhere | 1 | _id.cacheIncarnation+_id.ring+through
