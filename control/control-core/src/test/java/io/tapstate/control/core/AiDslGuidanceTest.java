@@ -27,7 +27,9 @@ class AiDslGuidanceTest {
 
     @Test void includesDslSemanticsWithoutHistoricalRuntimeClaims() {
         assertThat(AiDslGuidance.text()).contains("### Filter", "### Map", "### JavaScript",
-                "### Union", "### Nest", "### Join", "after.field", "tool schema")
+                "### Union", "### Nest", "### Join", "after.field", "tool schema",
+                "match_fields", "match_fields_by_table", "identifies each child row by `key`",
+                "Leave it absent on new arrays")
                 .doesNotContain("a03aa7265be765b9a48dd2464e2e987f24ada60e");
     }
 

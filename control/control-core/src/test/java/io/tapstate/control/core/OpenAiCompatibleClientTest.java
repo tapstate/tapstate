@@ -781,4 +781,65 @@ class OpenAiCompatibleClientTest {
             server.stop(0);
         }
     }
+
+    @SuppressWarnings("unchecked")
+    @Test void proposalToolSchemaExposesOptionalDestinationMatchFieldsAndCanonicalRelationPrimaryKey() throws Exception {
+        var captured = new AtomicReference<Map<String, Object>>();
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/chat/completions", exchange -> {
+            captured.set((Map<String, Object>) JsonReader.parse(
+                    new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8)));
+            byte[] response = (chunk(Map.of("content", "I can configure match fields."), "stop")
+                    + "data: [DONE]\n\n").getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(200, response.length);
+            try (var output = exchange.getResponseBody()) { output.write(response); }
+        });
+        server.start();
+        try {
+            var settings = new AiProviderSettings("openai-compatible",
+                    "http://127.0.0.1:" + server.getAddress().getPort(), "test", "sk-test");
+            localClient().propose(settings,
+                    List.of(Map.of("role", "user", "content", "Explain destinationMatchFields and child keys")),
+                    Map.of("proposalEnabled", true), ignored -> { });
+            Map<String, Object> request = captured.get();
+            List<Map<String, Object>> messages = (List<Map<String, Object>>) request.get("messages");
+            assertThat(String.valueOf(messages.getFirst().get("content")))
+                    .contains("destinationMatchFields", "Do not set legacy arrayKey for new relations");
+            List<Map<String, Object>> tools = (List<Map<String, Object>>) request.get("tools");
+            Map<String, Object> function = (Map<String, Object>) tools.getFirst().get("function");
+            Map<String, Object> parameters = (Map<String, Object>) function.get("parameters");
+            Map<String, Object> candidateWizard = (Map<String, Object>)
+                    ((Map<String, Object>) parameters.get("properties")).get("candidateWizard");
+            Map<String, Object> properties = (Map<String, Object>) candidateWizard.get("properties");
+            assertThat((List<String>) candidateWizard.get("required")).doesNotContain("destinationMatchFields");
+            Map<String, Object> matchFields = (Map<String, Object>) properties.get("destinationMatchFields");
+            assertThat(matchFields).containsEntry("type", "array")
+                    .containsEntry("items", Map.of("type", "string"));
+            assertThat(String.valueOf(matchFields.get("description")))
+                    .contains("upsert", "Omit to preserve");
+
+            Map<String, Object> relation = (Map<String, Object>)
+                    ((Map<String, Object>) properties.get("relations")).get("items");
+            for (int depth = 0; depth < 2; depth++) {
+                Map<String, Object> relationProperties = (Map<String, Object>) relation.get("properties");
+                assertThat((List<String>) relation.get("required"))
+                        .contains("primaryKey")
+                        .doesNotContain("arrayKey");
+                Map<String, Object> primaryKey = (Map<String, Object>) relationProperties.get("primaryKey");
+                assertThat(primaryKey).containsEntry("type", "array")
+                        .containsEntry("items", Map.of("type", "string"));
+                assertThat(String.valueOf(primaryKey.get("description")))
+                        .contains("embed[].key", "sub_array");
+                Map<String, Object> arrayKey = (Map<String, Object>) relationProperties.get("arrayKey");
+                assertThat(arrayKey).containsEntry("type", "array")
+                        .containsEntry("items", Map.of("type", "string"));
+                assertThat(String.valueOf(arrayKey.get("description")))
+                        .containsIgnoringCase("deprecated");
+                relation = (Map<String, Object>)
+                        ((Map<String, Object>) relationProperties.get("children")).get("items");
+            }
+        } finally {
+            server.stop(0);
+        }
+    }
 }

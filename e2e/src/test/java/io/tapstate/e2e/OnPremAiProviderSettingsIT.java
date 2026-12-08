@@ -9,10 +9,12 @@ import io.tapstate.control.core.AiProviderSettings;
 import io.tapstate.control.core.OpenAiCompatibleClient;
 import io.tapstate.core.common.JsonReader;
 import io.tapstate.core.common.JsonWriter;
+import io.tapstate.core.common.TapstateType;
 import io.tapstate.core.model.SourceMode;
 import io.tapstate.core.model.SourceResource;
 import io.tapstate.spi.store.DiscoveredSourceModel;
 import io.tapstate.spi.store.SourceField;
+import io.tapstate.spi.store.SourceIndex;
 import io.tapstate.spi.store.SourceModel;
 import io.tapstate.spi.store.SourceTable;
 import io.tapstate.testsupport.RequiresDocker;
@@ -242,6 +244,123 @@ class OnPremAiProviderSettingsIT {
                 }
             }
         } finally { upstream.stop(0); }
+    }
+
+    @Test void proposesDestinationMatchFieldsAndCanonicalChildKeysWithoutLegacyArrayKey() throws Exception {
+        var childRelation = Map.<String, Object>ofEntries(
+                Map.entry("id", "items"), Map.entry("source", "orders_src"), Map.entry("table", "order_items"),
+                Map.entry("type", "sub_array"), Map.entry("primaryKey", List.of("item_id")),
+                Map.entry("targetField", "items"), Map.entry("key", "order_id"), Map.entry("parentKey", "id"),
+                Map.entry("parentTable", "orders"),
+                Map.entry("conditions", List.of(Map.of("childKey", "order_id", "parentKey", "id"))),
+                Map.entry("transforms", List.of()), Map.entry("children", List.of()));
+        var wizard = Map.<String, Object>of(
+                "root", Map.of("source", "orders_src", "table", "orders", "keys", List.of("id"),
+                        "columns", List.of(), "transforms", List.of()),
+                "relations", List.of(childRelation),
+                "transforms", List.of(),
+                "destinationSourceId", "destination",
+                "destinationTable", "orders",
+                "destinationWriteMode", "upsert",
+                "destinationMatchFields", List.of("tenant_id", "order_no"));
+        var reply = new ReplyExample(
+                "Embed order_items under items keyed by item_id and match destination upserts on tenant_id, order_no.",
+                "I will add the nested order_items array and set destinationMatchFields.",
+                "Embedded order_items with primaryKey [item_id] and set destinationMatchFields to [tenant_id, order_no].");
+        var sentRequest = new AtomicReference<Map<?, ?>>();
+        var upstream = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        upstream.createContext("/v1/responses", exchange -> {
+            sentRequest.set((Map<?, ?>) JsonReader.parse(
+                    new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8)));
+            byte[] stream = providerStream(reply, wizard).getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().set("Content-Type", "text/event-stream");
+            exchange.sendResponseHeaders(200, 0);
+            try (var response = exchange.getResponseBody()) { response.write(stream); }
+        });
+        upstream.start();
+        try (var storage = PreparedNativeStore.create();
+                var configuration = MongoConfigurationDomain.open(
+                        new MongoConnectionSettings(storage.configurationUri(), null, Duration.ofSeconds(5)), storage.clusterId());
+                var cache = MongoCacheDomain.connect(configuration.bindings().load().orElseThrow().cache(),
+                        Duration.ofSeconds(5), "assistant-match-fields");
+                var client = HttpClient.newHttpClient()) {
+            seedOrdersAndItemsSources(configuration, cache);
+            var endpoint = URI.create("http://127.0.0.1:" + upstream.getAddress().getPort() + "/v1");
+            var constructor = OpenAiCompatibleClient.class.getDeclaredConstructor(Function.class);
+            constructor.setAccessible(true);
+            var provider = constructor.newInstance((Function<String, URI>) ignored -> endpoint);
+            try (var server = InProcessServer.startPrepared(storage, List.of(), provider)) {
+                var control = new ControlPlane(server.baseUrl());
+                storage.loginAndAwaitBusiness(control);
+                control.createPipelineDraft("orders", Map.of("pipelineId", "orders", "mode", "wizard", "name", "Orders",
+                        "wizard", Map.of("root", Map.of("id", "root", "sourceId", "orders_src", "table", "orders",
+                                        "key", List.of("id"), "preTransforms", List.of()),
+                                "related", List.of(), "transforms", List.of(), "output", Map.of("kind", "atlas",
+                                        "config", Map.of("sourceId", "destination", "table", "orders", "writeMode", "upsert")))));
+                request(client, server, control, "/api/ai-provider-settings", "PUT",
+                        Map.of("providerId", "openai-responses", "model", "test-model", "apiKey", "test-key"), 204);
+
+                var proposal = requestProposal(client, server, control, reply);
+                var tool = (Map<?, ?>) ((List<?>) sentRequest.get().get("tools")).getFirst();
+                var toolParams = (Map<?, ?>) tool.get("parameters");
+                var candidateSchema = (Map<?, ?>) ((Map<?, ?>) toolParams.get("properties")).get("candidateWizard");
+                var candidateProps = (Map<?, ?>) candidateSchema.get("properties");
+                assertThat(candidateProps.containsKey("destinationMatchFields")).isTrue();
+                assertThat(((List<?>) candidateSchema.get("required")).stream().map(String::valueOf).toList())
+                        .doesNotContain("destinationMatchFields");
+                var relationSchema = (Map<?, ?>) ((Map<?, ?>) candidateProps.get("relations")).get("items");
+                assertThat(((List<?>) relationSchema.get("required")).stream().map(String::valueOf).toList())
+                        .contains("primaryKey").doesNotContain("arrayKey");
+
+                var candidate = (Map<?, ?>) proposal.get("candidateWizard");
+                assertThat(candidate.get("destinationMatchFields")).isEqualTo(List.of("tenant_id", "order_no"));
+                var proposedRelation = (Map<?, ?>) ((List<?>) candidate.get("relations")).getFirst();
+                assertThat(proposedRelation.get("primaryKey")).isEqualTo(List.of("item_id"));
+                assertThat(proposedRelation.containsKey("arrayKey")).isFalse();
+                assertThat(((Map<?, ?>) proposal.get("diff")).get("after")).asString()
+                        .contains("match_fields:", "tenant_id", "order_no", "item_id")
+                        .doesNotContain("array_key", "arrayKey");
+
+                String review = request(client, server, control, "/api/pipelines/orders/draft:assistant-validate", "POST",
+                        Map.of("revision", 1, "candidateWizard", candidate), 200);
+                var reviewResult = (Map<?, ?>) JsonReader.parse(review);
+                assertThat(reviewResult.get("valid")).isEqualTo(true);
+
+                var clearedCandidate = new LinkedHashMap<String, Object>();
+                candidate.forEach((k, v) -> clearedCandidate.put((String) k, v));
+                clearedCandidate.put("destinationMatchFields", List.of());
+                String clearedReview = request(client, server, control, "/api/pipelines/orders/draft:assistant-validate", "POST",
+                        Map.of("revision", 1, "candidateWizard", clearedCandidate), 200);
+                var clearedResult = (Map<?, ?>) JsonReader.parse(clearedReview);
+                assertThat(clearedResult.get("valid")).isEqualTo(true);
+                assertThat(((Map<?, ?>) clearedResult.get("candidateWizard")).get("destinationMatchFields"))
+                        .isEqualTo(List.of());
+                assertThat(((Map<?, ?>) clearedResult.get("diff")).get("after")).asString()
+                        .doesNotContain("match_fields");
+            }
+        } finally { upstream.stop(0); }
+    }
+
+    private static void seedOrdersAndItemsSources(MongoConfigurationDomain configuration, MongoCacheDomain cache) {
+        configuration.artifacts().save(new SourceResource("orders_src", null, "mysql", Map.of(), SourceMode.CDC, null, null, null));
+        configuration.artifacts().save(new SourceResource("destination", null, "mongodb", Map.of(), null, null, null, null));
+        var orders = new SourceTable("orders",
+                List.of(
+                        new SourceField("id", "bigint", TapstateType.INT64),
+                        new SourceField("tenant_id", "varchar", TapstateType.STRING),
+                        new SourceField("order_no", "varchar", TapstateType.STRING)),
+                List.of("id"),
+                List.of(new SourceIndex("ux_orders_business", List.of("tenant_id", "order_no"), true)),
+                null,
+                List.of(List.of("tenant_id", "order_no")));
+        var items = new SourceTable("order_items",
+                List.of(
+                        new SourceField("item_id", "bigint", TapstateType.INT64),
+                        new SourceField("order_id", "bigint", TapstateType.INT64)),
+                List.of("item_id"),
+                List.of());
+        cache.schemas(configuration.bindings().cachePreparation().orElseThrow().businessScope(), () -> {})
+                .save(new DiscoveredSourceModel("orders_src", "mysql", 1, new SourceModel(List.of(orders, items))));
     }
 
     private static String providerStream(ReplyExample reply, Map<String, Object> wizard) {

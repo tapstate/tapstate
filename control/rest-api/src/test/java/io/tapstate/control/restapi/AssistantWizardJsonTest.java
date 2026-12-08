@@ -138,6 +138,124 @@ class AssistantWizardJsonTest {
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("destinationOnFullLoad");
     }
+
+    @Test void roundTripsPreservesAndClearsDestinationMatchFieldsAndTableOverrides() {
+        Map<String, Object> baseWizard = Map.of(
+                "root", Map.of("id", "root", "sourceId", "orders", "table", "orders", "key", List.of("id"), "preTransforms", List.of()),
+                "related", List.of(),
+                "transforms", List.of(),
+                "output", Map.of("kind", "atlas", "config", Map.of(
+                        "sourceId", "target", "table", "view", "inputTable", "orders",
+                        "writeMode", "upsert",
+                        "matchFields", List.of("tenant_id", "order_no"),
+                        "matchFieldsByTable", Map.of("view", List.of("tenant_id", "order_no")))));
+
+        Map<String, Object> readView = AssistantWizardJson.view(baseWizard);
+        assertThat(readView)
+                .containsEntry("destinationMatchFields", List.of("tenant_id", "order_no"))
+                .containsEntry("destinationMatchFieldsByTable", Map.of("view", List.of("tenant_id", "order_no")));
+        assertThatCode(() -> AssistantWizardJson.validateViewShape(readView)).doesNotThrowAnyException();
+        assertThat(AssistantWizardJson.wire(readView, baseWizard)).isEqualTo(baseWizard);
+
+        Map<String, Object> snakeWizard = Map.of(
+                "root", baseWizard.get("root"),
+                "related", List.of(),
+                "transforms", List.of(),
+                "output", Map.of("kind", "atlas", "config", Map.of(
+                        "sourceId", "target", "table", "view", "inputTable", "orders",
+                        "writeMode", "upsert",
+                        "match_fields", List.of("tenant_id", "order_no"),
+                        "match_fields_by_table", Map.of("view", List.of("tenant_id", "order_no")))));
+        Map<String, Object> snakeView = AssistantWizardJson.view(snakeWizard);
+        assertThat(snakeView)
+                .containsEntry("destinationMatchFields", List.of("tenant_id", "order_no"))
+                .containsEntry("destinationMatchFieldsByTable", Map.of("view", List.of("tenant_id", "order_no")));
+        assertThat(AssistantWizardJson.wire(snakeView, snakeWizard)).isEqualTo(baseWizard);
+
+        Map<String, Object> omittedView = new LinkedHashMap<>(readView);
+        omittedView.remove("destinationMatchFields");
+        omittedView.remove("destinationMatchFieldsByTable");
+        assertThatCode(() -> AssistantWizardJson.validateViewShape(omittedView)).doesNotThrowAnyException();
+        assertThat(AssistantWizardJson.wire(omittedView, baseWizard)).isEqualTo(baseWizard);
+
+        Map<String, Object> nullView = new LinkedHashMap<>(omittedView);
+        nullView.put("destinationMatchFields", null);
+        nullView.put("destinationMatchFieldsByTable", null);
+        assertThatCode(() -> AssistantWizardJson.validateViewShape(nullView)).doesNotThrowAnyException();
+        assertThat(AssistantWizardJson.wire(nullView, baseWizard)).isEqualTo(baseWizard);
+
+        Map<String, Object> clearedView = new LinkedHashMap<>(readView);
+        clearedView.put("destinationMatchFields", List.of());
+        clearedView.put("destinationMatchFieldsByTable", Map.of());
+        assertThatCode(() -> AssistantWizardJson.validateViewShape(clearedView)).doesNotThrowAnyException();
+        Map<String, Object> clearedWire = AssistantWizardJson.wire(clearedView, snakeWizard);
+        Map<String, Object> clearedConfig = AssistantWizardJson.object(
+                AssistantWizardJson.object(clearedWire.get("output")).get("config"));
+        assertThat(clearedConfig)
+                .doesNotContainKeys("matchFields", "match_fields", "matchFieldsByTable", "match_fields_by_table");
+        assertThat(AssistantWizardJson.view(clearedWire))
+                .doesNotContainKeys("destinationMatchFields", "destinationMatchFieldsByTable");
+        Map<String, Object> clearedCandidate = AssistantWizardJson.candidateView(clearedWire);
+        assertThat(clearedCandidate)
+                .containsEntry("destinationMatchFields", List.of())
+                .doesNotContainKey("destinationMatchFieldsByTable");
+        assertThat(AssistantWizardJson.object(AssistantWizardJson.object(
+                AssistantWizardJson.wire(clearedCandidate, baseWizard).get("output")).get("config")))
+                .doesNotContainKeys("matchFields", "match_fields");
+
+        for (Object invalidFields : List.of("tenant_id", List.of(123), List.of("  "), List.of("id", "id"))) {
+            Map<String, Object> badView = new LinkedHashMap<>(readView);
+            badView.put("destinationMatchFields", invalidFields);
+            assertThatThrownBy(() -> AssistantWizardJson.validateViewShape(badView))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("destinationMatchFields");
+        }
+        Map<Object, Object> nonStringKeyMap = new LinkedHashMap<>();
+        nonStringKeyMap.put(1, List.of("id"));
+        for (Object invalidByTable : List.of(List.of("id"), nonStringKeyMap,
+                Map.of("  ", List.of("id")), Map.of("view", List.of()), Map.of("view", "id"),
+                Map.of("view", List.of("id", "id")))) {
+            Map<String, Object> badView = new LinkedHashMap<>(readView);
+            badView.put("destinationMatchFieldsByTable", invalidByTable);
+            assertThatThrownBy(() -> AssistantWizardJson.validateViewShape(badView))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("destinationMatchFieldsByTable");
+        }
+    }
+
+    @Test void acceptsRelationsWithCanonicalPrimaryKeyAndNoLegacyArrayKey() {
+        Map<String, Object> canonicalRelation = new LinkedHashMap<>(Map.ofEntries(
+                Map.entry("id", "items"), Map.entry("source", "src"), Map.entry("table", "order_items"),
+                Map.entry("type", "sub_array"), Map.entry("primaryKey", List.of("item_id")),
+                Map.entry("targetField", "items"), Map.entry("key", "order_id"), Map.entry("parentKey", "id"),
+                Map.entry("parentTable", "orders"),
+                Map.entry("conditions", List.of(Map.of("childKey", "order_id", "parentKey", "id"))),
+                Map.entry("transforms", List.of()), Map.entry("children", List.of())));
+        Map<String, Object> proposal = view(List.of(canonicalRelation));
+        assertThatCode(() -> AssistantWizardJson.validateViewShape(proposal)).doesNotThrowAnyException();
+
+        Map<String, Object> wire = AssistantWizardJson.wire(proposal, Map.of("output", Map.of("kind", "atlas", "config", Map.of())));
+        Map<String, Object> relationWire = AssistantWizardJson.object(
+                AssistantWizardJson.object(AssistantWizardJson.list(wire.get("related")).getFirst()).get("relation"));
+        assertThat(relationWire).containsEntry("key", List.of("item_id")).containsEntry("arrayKey", List.of());
+
+        Map<String, Object> roundTrippedView = AssistantWizardJson.view(wire);
+        Map<String, Object> roundTrippedRelation = AssistantWizardJson.object(
+                AssistantWizardJson.list(roundTrippedView.get("relations")).getFirst());
+        assertThat(roundTrippedRelation).containsEntry("primaryKey", List.of("item_id"))
+                .doesNotContainKey("arrayKey");
+
+        Map<String, Object> nullArrayKeyRelation = new LinkedHashMap<>(canonicalRelation);
+        nullArrayKeyRelation.put("arrayKey", null);
+        assertThatCode(() -> AssistantWizardJson.validateViewShape(view(List.of(nullArrayKeyRelation))))
+                .doesNotThrowAnyException();
+
+        Map<String, Object> invalidArrayKeyRelation = new LinkedHashMap<>(canonicalRelation);
+        invalidArrayKeyRelation.put("arrayKey", "item_id");
+        assertThatThrownBy(() -> AssistantWizardJson.validateViewShape(view(List.of(invalidArrayKeyRelation))))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("arrayKey");
+    }
     @Test void mapTransformsRoundTripLiteralRenameComputeAndDeleteValues() {
         Map<String, Object> wizard = Map.of("root", Map.of("id", "root", "sourceId", "orders", "table", "orders", "key", List.of("id"), "preTransforms", List.of()),
                 "related", List.of(),
