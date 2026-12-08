@@ -10,6 +10,7 @@ import io.tapstate.core.model.canonical.CanonicalWriter;
 import io.tapstate.spi.store.PipelineDraft;
 import io.tapstate.spi.store.PipelineDraftMutation;
 import io.tapstate.spi.store.PipelineDraftSummary;
+import jakarta.servlet.http.HttpServletRequest;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.http.CacheControl;
 import org.springframework.http.HttpHeaders;
@@ -168,11 +169,11 @@ class PipelineDraftController {
 
     @Verb("pipeline-draft.publish")
     @PostMapping("/pipelines/{id}/draft:publish")
-    Map<String, Object> publish(@PathVariable("id") String id, @RequestBody Map<String, Object> body) {
+    Map<String, Object> publish(@PathVariable("id") String id, @RequestBody Map<String, Object> body, HttpServletRequest http) {
         long expected = number(body.get("revision"), "revision");
         String artifactHash = body.get("artifactHash") instanceof String value ? value : null;
         PipelineDraftService.PublishResult result = service().publish(
-                id, expected, artifactHash, AuthenticatedCaller.subject());
+                id, expected, artifactHash, AuthenticatedCaller.subject(), AnalyticsRetryHeaders.read(http));
         refuse(result.mutation(), id);
         return Map.of("pipelineId", id, "revision", expected, "artifactHash", result.artifactHash(),
                 "published", true, "warnings", result.warnings());
@@ -278,15 +279,7 @@ class PipelineDraftController {
                 || outcome == PipelineDraftMutation.DELETED || outcome == PipelineDraftMutation.PUBLISHED) {
             return;
         }
-        PipelineDraftError error = switch (outcome) {
-            case NOT_FOUND -> PipelineDraftError.NOT_FOUND;
-            case ALREADY_EXISTS -> PipelineDraftError.ALREADY_EXISTS;
-            case REVISION_CONFLICT -> PipelineDraftError.REVISION_CONFLICT;
-            case MODE_CONFLICT -> PipelineDraftError.MODE_CONFLICT;
-            case ARTIFACT_CONFLICT -> PipelineDraftError.ARTIFACT_CONFLICT;
-            default -> throw new IllegalStateException("unexpected draft mutation: " + outcome);
-        };
-        throw error(error, id);
+        throw error(PipelineDraftService.refusalError(outcome), id);
     }
 
     private static TapstateException error(PipelineDraftError error, String id) {
