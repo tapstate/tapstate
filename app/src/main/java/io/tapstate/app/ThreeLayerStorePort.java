@@ -313,6 +313,14 @@ final class ThreeLayerStorePort implements StorePort {
             rejectClearingRebuild(pipeline, conflictId, mapping, intents.load(pipeline));
         }
     }
+    private void rejectCurrentClearingRebuild(String pipeline, String conflictId) {
+        if (pass != null || control != null) return;
+        active();
+        var mapping = configuration.pipelineStates().read(pipeline);
+        active();
+        mapping.filter(row -> pipeline.equals(row.pipelineId()))
+                .ifPresent(row -> rejectIfClearingRebuild(pipeline, conflictId, row));
+    }
     private void rejectClearingRebuild(String pipeline, String conflictId, PipelineStateMapping mapping,
             Optional<PipelineIntentSnapshot> current) {
         if (mapping.phase() == PipelineStateMapping.Phase.REBUILDING
@@ -556,8 +564,7 @@ final class ThreeLayerStorePort implements StorePort {
             }
         }
         private void rejectActiveClearingRebuild(DesiredState desired) {
-            if (desired.purgeState() || pass != null || control != null) return;
-            rejectIfClearingRebuild(desired.pipelineId(), desired.pipelineId(), currentMapping(desired.pipelineId()));
+            if (!desired.purgeState()) rejectCurrentClearingRebuild(desired.pipelineId(), desired.pipelineId());
         }
         private void prepareForStart(PipelineIntentScope original, long revision, DesiredState desired,
                 Optional<StartPreparation> captured) {
@@ -594,12 +601,22 @@ final class ThreeLayerStorePort implements StorePort {
         if (pass != null) return pass.state();
         return new StateStore() {
             @Override public Optional<CheckpointDoc> read(String pipeline) {
-                return readCheckpoint(pipeline, resolveActiveScope(pipeline, pipeline));
+                return readCheckpoint(pipeline, pipeline, resolveActiveScope(pipeline, pipeline));
             }
             @Override public Optional<CheckpointDoc> readForArtifactChange(String pipeline, String artifact) {
-                return readCheckpoint(pipeline, resolveActiveScope(pipeline, artifact));
+                return readCheckpoint(pipeline, artifact, resolveActiveScope(pipeline, artifact));
             }
-            private Optional<CheckpointDoc> readCheckpoint(String pipeline, PipelineIntentScope original) {
+            private Optional<CheckpointDoc> readCheckpoint(String pipeline, String conflictId, PipelineIntentScope original) {
+                try {
+                    return readCheckpointFor(pipeline, original);
+                } catch (TapstateException failure) {
+                    if (failure.code() == IoError.CACHE_BUSINESS_FENCED || failure.code() == IoError.WORKLOAD_CLAIM_FENCED) {
+                        rejectCurrentClearingRebuild(pipeline, conflictId);
+                    }
+                    throw failure;
+                }
+            }
+            private Optional<CheckpointDoc> readCheckpointFor(String pipeline, PipelineIntentScope original) {
                 var prepared = preparation(pipeline);
                 if (prepared.phase() == PipelinePreparation.Phase.UNASSIGNED) return Optional.empty();
                 if (deferFirstStart && prepared.phase() == PipelinePreparation.Phase.ISSUED) {

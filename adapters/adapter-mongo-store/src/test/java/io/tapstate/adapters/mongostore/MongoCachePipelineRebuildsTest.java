@@ -70,6 +70,10 @@ class MongoCachePipelineRebuildsTest {
         var rowGen3 = claimRow(6L, 2L, GEN3_PREP, markerGen2, retiredGen2);
         assertThat(MongoCachePipelineRebuilds.requirePriorMarker(rowGen3, gen3, GEN3_PREP, state)).isFalse();
 
+        // Skipped unprepared intermediate generation: gen 2 retired, gen 3 deleted unprepared, gen 4 prepared.
+        var rowGen4Skipped = claimRow(6L, 2L, GEN4_PREP, markerGen2, retiredGen2);
+        assertThat(MongoCachePipelineRebuilds.requirePriorMarker(rowGen4Skipped, gen4, GEN4_PREP, state)).isFalse();
+
         // Multi-cycle delete+recreate: target generation < retired generation.
         var retiredGen3 = retiredState(gen3, GEN3_PREP, 7L, 8L, claimFence(5L, 2L));
         var rowGen4 = claimRow(7L, 2L, GEN4_PREP, markerGen2, retiredGen3);
@@ -81,7 +85,7 @@ class MongoCachePipelineRebuildsTest {
                 .append("pipelineRetirement", "not-a-doc");
         assertUnreadable(badRetirement, gen3, GEN3_PREP, state);
 
-        // Non-consecutive generation, different business, or different pipeline in retirement.
+        // Non-advancing generation, different business, or different pipeline in retirement.
         var wrongBusinessRetired = retiredState(new PipelineIntentScope(CLUSTER, 1, "other-cache", PIPELINE, 2),
                 GEN2_PREP, 5L, 6L, claimFence(4L, 1L));
         assertUnreadable(claimRow(6L, 2L, GEN3_PREP, markerGen2, wrongBusinessRetired), gen3, GEN3_PREP, state);
@@ -89,7 +93,7 @@ class MongoCachePipelineRebuildsTest {
                 GEN2_PREP, 5L, 6L, new WorkloadClaimFence(
                         new WorkloadClaimKey(CLUSTER, WorkloadClaimType.PIPELINE_ACTUATION, "other"), OWNER, 4L, 1L, 1));
         assertUnreadable(claimRow(6L, 2L, GEN3_PREP, markerGen2, wrongPipelineRetired), gen3, GEN3_PREP, state);
-        assertUnreadable(claimRow(6L, 2L, GEN3_PREP, markerGen2, retiredGen2), gen4, GEN4_PREP, state);
+        assertUnreadable(claimRow(6L, 2L, GEN3_PREP, markerGen2, retiredGen3), gen3, GEN3_PREP, state);
 
         // Target mismatches retirement business or generation exceeds retired generation.
         var otherCacheMarker = rebuildMarker(

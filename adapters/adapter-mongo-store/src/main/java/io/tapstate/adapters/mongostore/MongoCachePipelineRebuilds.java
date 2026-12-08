@@ -399,10 +399,11 @@ final class MongoCachePipelineRebuilds implements PipelineCacheRebuilds {
     private record PriorMarker(Document marker, PipelineIntentScope target, long epoch, long writeFence,
             WorkloadClaimFence claim) {}
     /**
-     * Tolerates only a pre-retirement marker carried into the immediate post-retirement generation
-     * (g + 1) by earlier releases. Keeping the generation check strictly equal to g + 1 and bounding
-     * the retirement counters below the live checkpoint and claim prevents rolled-back or corrupted
-     * records from bypassing fresh-full pin or detach guards.
+     * Tolerates a pre-retirement marker carried into a recreated generation from an earlier
+     * release. Allowing any generation strictly above the retired predecessor supports deleting an
+     * unprepared intermediate generation (which preserves the prior physical retirement), while
+     * bounding the marker and retirement counters below the live checkpoint and claim rejects
+     * corrupted or mismatched records.
      */
     private static boolean isPreRetirementRebuildMarker(Document row, PipelineIntentScope scope, Document state,
             PriorMarker prior) {
@@ -410,7 +411,7 @@ final class MongoCachePipelineRebuilds implements PipelineCacheRebuilds {
         var retired = MongoPipelineRetirementFacts.cache(retiredDoc);
         if (!MongoPipelineRetirementFacts.sameBusiness(scope, retired.scope())
                 || !scope.pipelineId().equals(retired.scope().pipelineId())
-                || scope.stateGeneration() != retired.scope().stateGeneration() + 1) return false;
+                || scope.stateGeneration() <= retired.scope().stateGeneration()) return false;
         var target = prior.target();
         if (!MongoPipelineRetirementFacts.sameBusiness(scope, target)
                 || !scope.pipelineId().equals(target.pipelineId())
