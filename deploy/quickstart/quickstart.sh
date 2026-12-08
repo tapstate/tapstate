@@ -604,10 +604,29 @@ setup_post() {
 *}"
     if [ "$status" != 200 ]; then
         code="$(printf '%s' "$body" | jq -r '.code // empty' 2>/dev/null || true)"
+        if [ "${2:-}" = profile ] && [ "$status" = 400 ]; then
+            case "$code" in TS0210001|control.malformed-request) return 2 ;; esac
+        fi
         printf 'quickstart: %s failed (HTTP %s%s)\n' "$1" "$status" "${code:+, $code}" >&2
         return 1
     fi
     printf '%s\n' "$body"
+}
+
+confirm_slow_cache() {
+    printf '%s' "$1" | jq -r '
+        .cacheProfile |
+        "quickstart: CACHE ping median: \(.ping.p50Ms // "unavailable") ms (\(.ping.samples // 0)/\(.ping.target // 0) responses)",
+        "quickstart: CACHE test write: \(.write.elapsedMs // "unavailable") ms"
+    ' >&2
+    ( : 3<>/dev/tty ) 2>/dev/null ||
+        die "CACHE is slow. Rerun Quickstart in a terminal to review and confirm storage setup."
+    { printf 'Continue with this CACHE? [y/N] ' >&3
+      read -r answer <&3 || return 1; } 3<>/dev/tty
+    case "$answer" in
+        [yY]|[yY][eE][sS]) return 0 ;;
+        *) return 1 ;;
+    esac
 }
 
 configure_storage() {
@@ -621,10 +640,26 @@ configure_storage() {
         {operationId, generation: .setupGeneration, candidate: {
             configuration: mongo("tapstate_config"), cache: mongo("tapstate_cache"), master: mongo("views")
         }}')" || die "could not read the storage setup scope"
-    test_result="$(printf '%s' "$setup" | jq -c '. + {layer: "CACHE"}' | setup_post /api/storage/test)" \
-        || die "could not test CACHE storage"
+    test_request="$(printf '%s' "$setup" | jq -c '. + {layer: "CACHE"}')"
+    test_result="$(printf '%s' "$test_request" | jq -c '. + {acceptCacheProfile: true}' \
+        | setup_post /api/storage/test profile)" || {
+        [ "$?" -eq 2 ] || die "could not test CACHE storage"
+        test_result="$(printf '%s' "$test_request" | setup_post /api/storage/test)" \
+            || die "could not test CACHE storage"
+    }
+    confirmed=false
+    case "$(printf '%s' "$test_result" | jq -r '.cacheProfile.status // empty')" in
+        PASSED|'') ;;
+        SLOW)
+            confirm_slow_cache "$test_result" || die "CACHE setup was declined. Rerun Quickstart to test again."
+            confirmed=true ;;
+        INSUFFICIENT_PING) die "CACHE returned too few ping responses. Check connectivity and rerun Quickstart." ;;
+        ROLLBACK_UNCONFIRMED) die "CACHE test rollback was not confirmed. Verify that the test transaction ended before rerunning Quickstart." ;;
+        *) die "CACHE storage test returned an unknown result" ;;
+    esac
     stamp="$(printf '%s' "$test_result" | jq -er .testStamp)" || die "CACHE storage test returned no proof"
-    printf '%s' "$setup" | jq -c --arg stamp "$stamp" '. + {testStamps: {CACHE: $stamp}}' \
+    printf '%s' "$setup" | jq -c --arg stamp "$stamp" --argjson confirmed "$confirmed" \
+        '. + {testStamps: {CACHE: $stamp}} | if $confirmed then . + {confirmSlowCache: true} else . end' \
         | setup_post /api/storage/setup/commit >/dev/null \
         || die "could not save the storage configuration"
 }

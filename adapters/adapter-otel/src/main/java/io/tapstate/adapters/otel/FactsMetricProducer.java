@@ -95,11 +95,22 @@ final class FactsMetricProducer implements MetricProducer {
     private final Map<String, Offered> latest = new ConcurrentHashMap<>();
     private final java.util.concurrent.atomic.AtomicReference<List<MetricFact>> runtimeFacts=
             new java.util.concurrent.atomic.AtomicReference<>(List.of());
+    private final java.util.concurrent.atomic.AtomicReference<List<MetricFact>> cacheRttFacts =
+            new java.util.concurrent.atomic.AtomicReference<>(List.of());
     void offerRuntime(Instant observedAt,List<MetricFact> facts) {
         if(facts.size()>64 || facts.stream().anyMatch(f->!f.name().startsWith("tapstate.alerting.") || f.type()!=MetricType.GAUGE
                 || f.points().size()!=1 || !f.points().getFirst().attributes().isEmpty() || !f.points().getFirst().observedAt().equals(observedAt)))
             throw new IllegalArgumentException("outside bounded runtime metrics contract");
         runtimeFacts.set(List.copyOf(facts));
+    }
+
+    void offerCacheRtt(Instant observedAt, List<MetricFact> facts) {
+        if (facts.size() > 2 || facts.stream().anyMatch(f -> !f.name().startsWith("tapstate.cache.rtt.")
+                || f.type() != MetricType.GAUGE || f.points().size() != 1 || !f.points().getFirst().attributes().isEmpty()
+                || !f.points().getFirst().observedAt().equals(observedAt))) {
+            throw new IllegalArgumentException("outside bounded CACHE RTT metrics contract");
+        }
+        cacheRttFacts.set(List.copyOf(facts));
     }
 
     /** Per instrument, the attribute sets that hold a series of their own past the export limit, in first-seen order. */
@@ -176,6 +187,9 @@ final class FactsMetricProducer implements MetricProducer {
             }
         }
         for(var fact:runtimeFacts.get())byInstrument.computeIfAbsent(fact.name(),name->new Series(fact.type(),fact.unit())).points.addAll(fact.points());
+        for (var fact : cacheRttFacts.get()) {
+            byInstrument.computeIfAbsent(fact.name(), name -> new Series(fact.type(), fact.unit())).points.addAll(fact.points());
+        }
         List<MetricData> out = new ArrayList<>();
         byInstrument.forEach((name, series) ->
                 out.add(metric(resource, name, series.type, series.unit, backstop(name, series.type, series.points))));

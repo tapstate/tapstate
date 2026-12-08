@@ -29,9 +29,11 @@ final class StorageOperationSchemas {
                 "description", "Caller-supplied unpadded base64url encoding of an independent 32-byte key; never stored or returned.");
         defs.put("StorageStatusRequest", object(List.of(), Map.of()));
         defs.put("StorageTestRequest", object(List.of("operationId", "generation", "candidate", "layer"), Map.of(
-                "operationId", text(), "generation", positive(), "candidate", candidate, "layer", choice("CACHE"))));
+                "operationId", text(), "generation", positive(), "candidate", candidate, "layer", choice("CACHE"),
+                "acceptCacheProfile", Map.of("type", "boolean"))));
         defs.put("StorageSetupCommitRequest", object(List.of("operationId", "generation", "candidate", "testStamps"), Map.of(
-                "operationId", text(), "generation", positive(), "candidate", candidate, "testStamps", stamps)));
+                "operationId", text(), "generation", positive(), "candidate", candidate, "testStamps", stamps,
+                "confirmSlowCache", Map.of("type", "boolean"))));
         defs.put("StorageSetupStatusRequest", operation());
         defs.put("StorageSetupActivateRequest", object(List.of("operationId", "generation", "bindingVersion"),
                 Map.of("operationId", text(), "generation", positive(), "bindingVersion", positive())));
@@ -56,9 +58,31 @@ final class StorageOperationSchemas {
                 "setupPhase", choice("LOCAL_SETUP", "CONFIG_PREPARED", "STORAGE_BOUND", "COMPLETE"), "bindingVersion", Map.of("type", "integer", "minimum", 0), "defaultSourceId", Map.of("anyOf", List.of(text(), Map.of("type", "null")))));
         defs.put("StorageSetupCommitResult", setupStatus); defs.put("StorageSetupStatusResult", setupStatus);
         defs.put("StorageSetupActivateResult", setupStatus);
-        defs.put("StorageTestResult", object(List.of("layer", "testStamp", "expiresAt", "checks"), Map.of(
-                "layer", choice("CACHE"), "testStamp", text(), "expiresAt", text(),
+        var numeric = Map.of("type", "number", "minimum", 0);
+        var bool = Map.of("type", "boolean");
+        var ping = object(List.of("samples", "target", "minimum", "warningMs", "slow"), Map.of(
+                "samples", nonnegative(), "target", positive(), "minimum", positive(), "p50Ms", numeric,
+                "warningMs", numeric, "slow", bool));
+        var write = object(List.of("elapsedMs", "bsonBytes", "documentCount", "sample", "warningMs", "slow"), Map.of(
+                "elapsedMs", numeric, "bsonBytes", positive(), "documentCount", positive(), "sample", choice("SYNTHETIC_BSON"),
+                "warningMs", numeric, "slow", bool));
+        var rollback = object(List.of("database", "probeId", "attempts", "sessionId", "transactionNumber"), Map.of(
+                "database", text(), "probeId", text(), "attempts", nonnegative(), "sessionId", text(),
+                "transactionNumber", nonnegative()));
+        var cacheProfile = object(List.of("status", "sampledAt"), Map.of(
+                "status", choice("PASSED", "SLOW", "INSUFFICIENT_PING", "ROLLBACK_UNCONFIRMED"),
+                "sampledAt", text(), "ping", ping, "write", write, "rollback", rollback));
+        var storageTest = new LinkedHashMap<>(object(List.of("layer", "checks"), Map.of(
+                "layer", choice("CACHE"), "testStamp", text(), "expiresAt", text(), "cacheProfile", cacheProfile,
                 "checks", Map.of("type", "array", "items", text()))));
+        storageTest.put("oneOf", List.of(
+                Map.of("required", List.of("testStamp", "expiresAt"), "properties", Map.of("cacheProfile",
+                        Map.of("properties", Map.of("status", choice("PASSED", "SLOW"))))),
+                Map.of("required", List.of("cacheProfile"), "not", Map.of("anyOf", List.of(
+                        Map.of("required", List.of("testStamp")), Map.of("required", List.of("expiresAt")))),
+                        "properties", Map.of("cacheProfile",
+                                Map.of("properties", Map.of("status", choice("INSUFFICIENT_PING", "ROLLBACK_UNCONFIRMED")))))));
+        defs.put("StorageTestResult", storageTest);
         var health = object(List.of("CONFIG", "CACHE", "MASTER"), Map.of("CONFIG", choice("UNKNOWN", "AVAILABLE", "UNAVAILABLE", "AUTH_READY"),
                 "CACHE", choice("UNKNOWN", "AVAILABLE", "UNAVAILABLE", "AUTH_READY"), "MASTER", choice("UNKNOWN", "AVAILABLE", "UNAVAILABLE", "AUTH_READY")));
         var snapshot = new LinkedHashMap<String,Object>();
