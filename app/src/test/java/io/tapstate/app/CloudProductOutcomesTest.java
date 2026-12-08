@@ -7,8 +7,11 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.hazelcast.core.HazelcastInstance;
 import com.sun.net.httpserver.HttpServer;
 import io.tapstate.adapters.pdk.ConnectorError;
+import io.tapstate.control.core.AuditGate;
+import io.tapstate.control.core.ConnectionTestService;
 import io.tapstate.control.core.PipelineDraftError;
 import io.tapstate.control.core.PipelineDraftService.FirstPublicationAttempt;
+import io.tapstate.control.core.SourceConnectionResolver;
 import io.tapstate.core.common.ConnectorErrorDefinitions;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.lifecycle.PipelineState;
@@ -18,7 +21,9 @@ import io.tapstate.core.model.PipelineResource;
 import io.tapstate.core.model.SourceRef;
 import io.tapstate.core.model.ViewBlock;
 import io.tapstate.runtime.scheduler.ScopedPipelineStateStore;
+import io.tapstate.spi.store.ConnectionConfig;
 import io.tapstate.spi.store.ConnectionTestResult;
+import io.tapstate.spi.store.ConnectionTestResultStore;
 import io.tapstate.spi.store.PipelineStoreViews;
 import io.tapstate.spi.store.PipelineIntentScope;
 import java.io.IOException;
@@ -49,6 +54,7 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class CloudProductOutcomesTest {
     private static final PipelineResource PIPELINE = new PipelineResource("private-pipeline", null,
@@ -269,6 +275,40 @@ class CloudProductOutcomesTest {
             assertThat(requests.get(5).at("/payload/operation_id")).isEqualTo(requests.get(3).at("/payload/operation_id"));
             assertThat(requests.get(5).at("/payload/attempt_id")).isNotEqualTo(requests.get(3).at("/payload/attempt_id"));
             assertThat(requests.get(5).at("/payload/retry_count").asInt(-1)).isOne();
+        } finally { server.stop(0); }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void recordsAnUnexpectedProbeFailureWithoutChangingTheException(boolean managed) throws Exception {
+        var requests = new CopyOnWriteArrayList<JsonNode>();
+        var server = recordingProductServer(requests);
+        var settings = CloudRuntimeSettings.resolve(start(server));
+        var defect = new IllegalStateException("private-probe-message");
+        var observer = new ConnectionTestService.Observer() {
+            @Override public boolean manages(ConnectionConfig config) { return managed; }
+            @Override public ConnectionTestService.Attempt begin(ConnectionConfig config) {
+                return ConnectionTestService.Attempt.NONE;
+            }
+        };
+        try {
+            try (var outcomes = CloudProductOutcomes.loopbackFixture(settings, 8, Clock.systemUTC())) {
+                var service = new ConnectionTestService(config -> { throw defect; },
+                        mock(ConnectionTestResultStore.class), new AuditGate(ignored -> {}, Clock.systemUTC()), null,
+                        SourceConnectionResolver.forAdHocConnections(), observer)
+                        .onRequestedTest(outcomes::beginConnectionTest);
+                assertThatThrownBy(() -> service.testDataSource("private-source", "mongodb", Map.of(), "operator"))
+                        .isSameAs(defect);
+            }
+            assertThat(requests).extracting(event -> event.path("type").asText()).containsExactly(
+                    "cluster.product.data_source_connection_start", "cluster.product.data_source_connection_failed");
+            var start = requests.get(0).path("payload");
+            var failure = requests.get(1).path("payload");
+            assertThat(failure.get("operation_id")).isNotNull().isEqualTo(start.get("operation_id"));
+            assertThat(failure.get("attempt_id")).isNotNull().isEqualTo(start.get("attempt_id"));
+            assertThat(failure.path("error_code").asText()).isEqualTo(ConnectorErrorDefinitions.TEST_FAILED.code());
+            assertThat(failure.path("error_category").asText()).isEqualTo("connection_check");
+            assertThat(failure.toString()).doesNotContain("private-probe-message", "private-source");
         } finally { server.stop(0); }
     }
 

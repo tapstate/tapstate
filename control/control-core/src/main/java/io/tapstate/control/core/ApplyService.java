@@ -3,15 +3,17 @@ package io.tapstate.control.core;
 import io.tapstate.core.catalog.ConnectorForm;
 import io.tapstate.core.catalog.TapstateCatalog;
 import io.tapstate.core.common.JsonReader;
+import io.tapstate.core.common.StoreErrorDefinitions;
+import io.tapstate.core.common.TapstateErrorCode;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.common.TapstateType;
 import io.tapstate.core.dsl.CapabilityRules;
+import io.tapstate.core.dsl.DiscoveredTable;
 import io.tapstate.core.dsl.DslException;
 import io.tapstate.core.dsl.DslParser;
-import io.tapstate.core.dsl.DiscoveredTable;
+import io.tapstate.core.dsl.ReferenceGraph;
 import io.tapstate.core.dsl.RowExpressionTypeRules;
 import io.tapstate.core.dsl.TargetConnectorRules;
-import io.tapstate.core.dsl.ReferenceGraph;
 import io.tapstate.core.dsl.Workspace;
 import io.tapstate.core.dsl.WriteKeyRules;
 import io.tapstate.core.model.PipelineResource;
@@ -22,17 +24,18 @@ import io.tapstate.core.model.SourceResource;
 import io.tapstate.core.model.canonical.CanonicalHash;
 import io.tapstate.core.model.canonical.CanonicalWriter;
 import io.tapstate.runtime.probe.ConnectionProbe;
-import io.tapstate.spi.store.ArtifactStore;
 import io.tapstate.spi.store.ArtifactBatchWrite;
+import io.tapstate.spi.store.ArtifactStore;
 import io.tapstate.spi.store.ArtifactWrite;
 import io.tapstate.spi.store.ConnectionConfig;
 import io.tapstate.spi.store.DiscoveredSourceModel;
+import io.tapstate.spi.store.IoError;
 import io.tapstate.spi.store.SchemaStore;
 import io.tapstate.spi.store.SourceField;
 import io.tapstate.spi.store.SourceTable;
 
-import java.util.ArrayList;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -118,6 +121,14 @@ public final class ApplyService {
     private Consumer<PipelineResource> pipelineCreated = ignored -> {};
     private java.util.function.BiFunction<AnalyticsRetry, PipelineResource, PipelineDraftService.FirstPublicationAttempt>
             pipelineCreation = (retry, pipeline) -> null;
+    // These pre-commit domain refusals prove that the whole artifact write was rejected.
+    private static final Set<String> CONFIRMED_WRITE_REFUSALS = Set.of(
+            ControlError.AUDIT_BLOCKED.code(), ArtifactError.VERSION_CONFLICT.code(),
+            StoreErrorDefinitions.PIPELINE_RETIREMENT_REQUIRED.code(), StoreErrorDefinitions.SOURCE_CONFIG_KEYRING_INVALID.code(),
+            IoError.PIPELINE_INTENT_FENCED.code(), IoError.CLEARING_PIPELINE_INPUT_CONFLICT.code(),
+            IoError.PIPELINE_CLEAR_UNPROVEN.code(), IoError.NOTE_SCOPE_UNAVAILABLE.code(),
+            IoError.DOCUMENT_UNREADABLE.code(), IoError.DOCUMENT_TOO_LARGE.code());
+
     private static final Set<String> SOURCE_PATCH_FIELDS = Set.of(
             "metadata", "config", "mode", "tables", "srs", "execution", "experimental");
     private static final String PRE_IMAGE = "preImage";
@@ -627,7 +638,7 @@ public final class ApplyService {
                     List.of(new AuditContext(principal, prepared.id(), expectedContentHash)),
                     () -> store.writeAll(List.of(write)));
         } catch (TapstateException refusal) {
-            if (creating != null && ControlError.AUDIT_BLOCKED.code().equals(refusal.code().code())) {
+            if (creating != null && confirmsArtifactWriteRefusal(refusal.code())) {
                 creating.failed(refusal.code(), PipelineDraftService.FirstPublicationAttempt.Phase.ARTIFACT_WRITE,
                         (PipelineResource) prepared.resource());
             }
@@ -649,6 +660,10 @@ public final class ApplyService {
             }
         }
         return new ArtifactWriteResult(prepared, outcome);
+    }
+
+    static boolean confirmsArtifactWriteRefusal(TapstateErrorCode code) {
+        return CONFIRMED_WRITE_REFUSALS.contains(code.code());
     }
 
     private ApplyPlan planTypedWrite(String principal, Resource resource, ArtifactWrite.Intent intent, Operation operation) {
@@ -918,8 +933,7 @@ public final class ApplyService {
                 return new ApplyResult(outcomes, plan.warnings());
             });
         } catch (TapstateException refusal) {
-            String code = refusal.code().code();
-            if (ControlError.AUDIT_BLOCKED.code().equals(code) || ArtifactError.VERSION_CONFLICT.code().equals(code)) {
+            if (confirmsArtifactWriteRefusal(refusal.code())) {
                 creationAttempts.forEach((pipeline, attempt) -> attempt.failed(refusal.code(),
                         PipelineDraftService.FirstPublicationAttempt.Phase.ARTIFACT_WRITE, pipeline));
             }

@@ -44,6 +44,7 @@ public final class ConnectionTestService {
     public interface RequestedTest {
         void completed(ConnectionTestResult result);
         void refused(TapstateException failure);
+        default void failedUnexpectedly() {}
     }
 
     /** Optional runtime-local observation; it never adds fields to the persisted test report. */
@@ -146,7 +147,7 @@ public final class ConnectionTestService {
             ConnectionTestResult result;
             try {
                 result = execute(resolved, principal);
-            } catch (TapstateException failure) {
+            } catch (RuntimeException failure) {
                 reportRequestedTest(requested, null, failure);
                 throw failure;
             }
@@ -189,8 +190,9 @@ public final class ConnectionTestService {
         if (result != null) {
             if (attempt == null) publishedResult.accept(result);
             else attempt.completed(result);
-        } else if (attempt != null && failure instanceof TapstateException refused) {
-            attempt.refused(refused);
+        } else if (attempt != null) {
+            if (failure instanceof TapstateException refused) attempt.refused(refused);
+            else if (failure instanceof RuntimeException) attempt.failedUnexpectedly();
         }
     }
 

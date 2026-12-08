@@ -148,6 +148,9 @@ final class NativePipelineRunProgressPublisher implements PipelineRunProgressEve
             return CloudProductOutcomes.taskAttempt(attempt, CloudProductOutcomes.taskFailureDimensions(terminal.errorCode()), failedAt);
         } catch (RuntimeException unavailable) {
             LOG.debug("Could not verify the persisted task error code for analytics");
+            if (unavailable instanceof TapstateException failure && failure.code() == IoError.STORE_UNAVAILABLE) {
+                throw unavailable;
+            }
             return Map.of();
         }
     }

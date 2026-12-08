@@ -121,6 +121,10 @@ final class CloudProductOutcomes implements AutoCloseable {
                         && !"cancelled".equals(failure.args().get("timeout")), clock.instant());
             }
 
+            @Override public void failedUnexpectedly() {
+                failed(ConnectorErrorDefinitions.TEST_FAILED.code(), false, clock.instant());
+            }
+
             private void failed(String code, boolean confirmedTimeout, Instant occurredAt) {
                 var parameters = attempt.parameters(dimensions);
                 if (ProductErrorModule.isRegistered(code)) parameters.put("error_code", code);

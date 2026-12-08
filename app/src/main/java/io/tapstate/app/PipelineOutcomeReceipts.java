@@ -12,10 +12,10 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Supplier;
 
-/** One business runtime's first activation and latest retained terminal checkpoint per live pipeline. */
+/** One business runtime's first activation and bounded recent occurrences per live pipeline. */
 final class PipelineOutcomeReceipts {
     private static final Duration REPORTING_WINDOW = Duration.ofHours(72);
-    private static final int RETAINED_TASK_OCCURRENCES = 8;
+    private static final int RETAINED_OCCURRENCES = 8;
     private final CloudProductOutcomes sender;
     private final Clock clock;
     private final ConcurrentHashMap<String, History> histories = new ConcurrentHashMap<>();
@@ -52,7 +52,7 @@ final class PipelineOutcomeReceipts {
     void retain(Set<String> pipelineIds) {
         histories.keySet().retainAll(pipelineIds);
         Instant now = clock.instant();
-        for (var history : histories.values()) history.retryActivation(now);
+        for (var history : histories.values()) history.retryRetained(now);
     }
 
     private History history(PipelineIntentScope scope) {
@@ -85,7 +85,7 @@ final class PipelineOutcomeReceipts {
 
         // The single sender freezes the payload before the first HTTP request and reuses it for transport retries.
         Map<String, Object> parameters() {
-            if (parameters == null) parameters = readParameters.get();
+            if (parameters == null) parameters = Map.copyOf(readParameters.get());
             return parameters;
         }
     }
@@ -95,6 +95,7 @@ final class PipelineOutcomeReceipts {
         final PipelineIntentScope scope;
         Occurrence activation;
         Occurrence terminal;
+        final LinkedHashMap<Long, Occurrence> terminals = new LinkedHashMap<>();
         final LinkedHashMap<TaskOccurrence, Occurrence> tasks = new LinkedHashMap<>();
 
         History(PipelineIntentScope scope) { this.scope = scope; }
@@ -104,20 +105,26 @@ final class PipelineOutcomeReceipts {
             offer(activation, clock.instant());
         }
 
-        synchronized void retryActivation(Instant now) {
+        synchronized void retryRetained(Instant now) {
             if (activation != null) offer(activation, now);
+            for (var occurrence : terminals.values()) offer(occurrence, now);
+            for (var occurrence : tasks.values()) offer(occurrence, now);
         }
 
         synchronized void terminal(String event, long epoch, Instant at, Supplier<Map<String, Object>> parameters) {
             if (terminal != null && terminal.epoch > epoch) return;
-            if (terminal == null || terminal.epoch < epoch) terminal = new Occurrence(event, epoch, at, parameters);
+            if (terminal == null || terminal.epoch < epoch) {
+                terminal = new Occurrence(event, epoch, at, parameters);
+                terminals.put(epoch, terminal);
+                if (terminals.size() > RETAINED_OCCURRENCES) terminals.pollFirstEntry();
+            }
             offer(terminal, clock.instant());
         }
 
         synchronized void task(String event, PipelineRunAttempt attempt, Instant at, Supplier<Map<String, Object>> parameters) {
             var key = new TaskOccurrence(event, attempt.attemptId());
             var occurrence = tasks.computeIfAbsent(key, ignored -> new Occurrence(event, 0, at, attempt, parameters));
-            if (tasks.size() > RETAINED_TASK_OCCURRENCES) tasks.pollFirstEntry();
+            if (tasks.size() > RETAINED_OCCURRENCES) tasks.pollFirstEntry();
             offer(occurrence, clock.instant());
         }
 

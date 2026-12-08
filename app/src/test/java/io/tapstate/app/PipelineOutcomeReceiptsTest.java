@@ -3,6 +3,7 @@ package io.tapstate.app;
 import com.hazelcast.core.HazelcastInstance;
 import io.tapstate.adapters.mongostore.MongoCacheDomain;
 import io.tapstate.core.common.ConnectorErrorDefinitions;
+import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.lifecycle.CheckpointDoc;
 import io.tapstate.core.lifecycle.DesiredState;
 import io.tapstate.core.lifecycle.ObservationFailure;
@@ -11,6 +12,7 @@ import io.tapstate.core.lifecycle.StateJson;
 import io.tapstate.core.model.PipelineNode;
 import io.tapstate.runtime.scheduler.ScopedPipelineStateStore;
 import io.tapstate.spi.store.ConnectorRunBindings;
+import io.tapstate.spi.store.IoError;
 import io.tapstate.spi.store.PipelineIntentScope;
 import io.tapstate.spi.store.PipelineIntentSnapshot;
 import io.tapstate.spi.store.PipelineIntentStore;
@@ -34,6 +36,7 @@ import java.util.function.Supplier;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 
@@ -210,6 +213,17 @@ class PipelineOutcomeReceiptsTest {
             replay.getValue().accept(laterFailure);
             verify(sender).pipeline(eq("task_run_failed"), eq(scope), eq(10L), eq(at.plusSeconds(1)), payload.capture(), any());
             assertThat(payload.getValue().get()).isEmpty();
+            assertThat(payload.getValue().get()).isEmpty();
+            verify(cache).pipelineTerminalAnalytics(eq(scope), eq(laterFailure), any());
+
+            var unreadable = new CheckpointDoc("orders", StateJson.of(PipelineState.FAILED), 12, at.plusSeconds(2));
+            when(cache.pipelineTerminalAnalytics(eq(scope), eq(unreadable), any()))
+                    .thenThrow(new TapstateException(IoError.DOCUMENT_UNREADABLE, Map.of("id", "fixture"), null));
+            replay.getValue().accept(unreadable);
+            verify(sender).pipeline(eq("task_run_failed"), eq(scope), eq(12L), eq(at.plusSeconds(2)), payload.capture(), any());
+            assertThat(payload.getValue().get()).isEmpty();
+            assertThat(payload.getValue().get()).isEmpty();
+            verify(cache).pipelineTerminalAnalytics(eq(scope), eq(unreadable), any());
         }
     }
 
@@ -230,6 +244,164 @@ class PipelineOutcomeReceiptsTest {
         assertThat(parameters.getValue().get()).containsAllEntriesOf(Map.of(
                 "source_type", "mongodb", "connector_type", "mongodb-atlas", "pipeline_type", "view",
                 "retry_count", 1, "operation_id", first.operationId().toString()));
+    }
+
+    @Test void aTemporaryReplayLookupCanRecoverBeforeThePayloadIsFrozen() {
+        var at = Instant.now();
+        var now = new AtomicReference<>(at);
+        var clock = mock(Clock.class);
+        when(clock.instant()).thenAnswer(ignored -> now.get());
+        var scope = new PipelineIntentScope("cluster", 1, "cache", "orders", 1);
+        var intent = new PipelineIntentSnapshot(scope, 5, new DesiredState("orders", PipelineState.RUNNING, "a".repeat(64)));
+        var failed = new CheckpointDoc("orders", StateJson.of(PipelineState.FAILED), 8, at);
+        var cache = mock(MongoCacheDomain.class);
+        var unavailable = new TapstateException(IoError.STORE_UNAVAILABLE, Map.of("detail", "fixture"), null);
+        var attempt = PipelineRunAttempt.started(at.minusSeconds(3), null);
+        when(cache.pipelineTerminalAnalytics(eq(scope), eq(failed), any())).thenThrow(unavailable)
+                .thenReturn(Optional.of(new MongoCacheDomain.PipelineTerminalAnalytics(attempt, ConnectorErrorDefinitions.READ_TIMEOUT.code())));
+        var member = mock(HazelcastInstance.class);
+        when(member.getUserContext()).thenReturn(new ConcurrentHashMap<>());
+        var sender = mock(CloudProductOutcomes.class);
+        var store = mock(ScopedPipelineStateStore.class);
+        ArgumentCaptor<Consumer<CheckpointDoc>> replay = ArgumentCaptor.captor();
+        ArgumentCaptor<Supplier<Map<String, Object>>> payload = ArgumentCaptor.captor();
+        ArgumentCaptor<Consumer<CloudProductOutcomes.Delivery>> delivery = ArgumentCaptor.captor();
+        try (var publisher = new NativePipelineRunProgressPublisher(cache, mock(), mock(), () -> {}, member, mock())
+                .withOutcomes(new PipelineOutcomeReceipts(sender, clock))) {
+            publisher.observeTransitions(intent, store);
+            verify(store).observeCheckpoints(any(), replay.capture());
+            replay.getValue().accept(failed);
+            verify(sender).pipeline(eq("task_run_failed"), eq(scope), eq(8L), eq(at), payload.capture(), delivery.capture());
+            assertThatThrownBy(() -> payload.getValue().get()).isSameAs(unavailable);
+            delivery.getValue().accept(CloudProductOutcomes.Delivery.RETRYABLE);
+            now.set(at.plusSeconds(30));
+            replay.getValue().accept(failed);
+            verify(sender, times(2)).pipeline(eq("task_run_failed"), eq(scope), eq(8L), eq(at), payload.capture(), delivery.capture());
+            var recovered = payload.getValue().get();
+            assertThat(recovered).containsEntry("attempt_id", attempt.attemptId().toString())
+                    .containsEntry("error_code", ConnectorErrorDefinitions.READ_TIMEOUT.code());
+            delivery.getValue().accept(CloudProductOutcomes.Delivery.RETRYABLE);
+            now.set(at.plusSeconds(60));
+            replay.getValue().accept(failed);
+            verify(sender, times(3)).pipeline(eq("task_run_failed"), eq(scope), eq(8L), eq(at), payload.capture(), any());
+            assertThat(payload.getValue().get()).isEqualTo(recovered);
+            verify(cache, times(2)).pipelineTerminalAnalytics(eq(scope), eq(failed), any());
+        }
+    }
+
+    @Test void retainedTaskOccurrencesRetryAfterTheBusinessAttemptHasBeenReplaced() {
+        var at = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MILLIS);
+        var now = new AtomicReference<>(at);
+        var clock = mock(Clock.class);
+        when(clock.instant()).thenAnswer(ignored -> now.get());
+        var scope = new PipelineIntentScope("cluster", 1, "cache", "orders", 1);
+        var first = PipelineRunAttempt.started(at, null);
+        var replacement = PipelineRunAttempt.started(at.plusSeconds(1), first);
+        var sender = mock(CloudProductOutcomes.class);
+        var delivered = new ArrayList<Map<String, Object>>();
+        doAnswer(call -> {
+            PipelineRunAttempt attempt = call.getArgument(1);
+            Supplier<Map<String, Object>> parameters = call.getArgument(3);
+            var frozen = parameters.get();
+            Consumer<CloudProductOutcomes.Delivery> receipt = call.getArgument(4);
+            if (attempt.equals(first) && now.get().equals(at)) receipt.accept(CloudProductOutcomes.Delivery.RETRYABLE);
+            else {
+                delivered.add(frozen);
+                receipt.accept(CloudProductOutcomes.Delivery.ACCEPTED);
+            }
+            return null;
+        }).when(sender).task(anyString(), any(), any(), any(), any());
+        var receipts = new PipelineOutcomeReceipts(sender, clock);
+        var fields = new HashMap<String, Object>(Map.of("attempt_id", first.attemptId().toString(), "retry_count", 0));
+        receipts.start(scope, first, () -> Map.copyOf(fields));
+        receipts.rejectedStart(scope, first, at, () -> Map.copyOf(fields));
+        fields.put("retry_count", 999);
+        receipts.start(scope, replacement, Map::of);
+        now.set(at.plusSeconds(30));
+        receipts.retain(java.util.Set.of("orders"));
+        assertThat(delivered).filteredOn(value -> first.attemptId().toString().equals(value.get("attempt_id")))
+                .hasSize(2).allSatisfy(value -> assertThat(value).containsEntry("retry_count", 0));
+        verify(sender, times(2)).task(eq("task_run_start"), eq(first), eq(at), any(), any());
+        verify(sender, times(2)).task(eq("task_run_failed"), eq(first), eq(at), any(), any());
+        now.set(at.plusSeconds(60));
+        receipts.retain(java.util.Set.of("orders"));
+        verify(sender, times(2)).task(eq("task_run_start"), eq(first), eq(at), any(), any());
+        verify(sender, times(2)).task(eq("task_run_failed"), eq(first), eq(at), any(), any());
+    }
+
+    @Test void aRetainedTerminalRetriesAfterANewerEpochHasBeenObserved() {
+        var at = Instant.now();
+        var now = new AtomicReference<>(at);
+        var clock = mock(Clock.class);
+        when(clock.instant()).thenAnswer(ignored -> now.get());
+        var scope = new PipelineIntentScope("cluster", 1, "cache", "orders", 1);
+        var sender = mock(CloudProductOutcomes.class);
+        var observed = new ArrayList<Long>();
+        doAnswer(call -> {
+            long epoch = call.getArgument(2);
+            observed.add(epoch);
+            Consumer<CloudProductOutcomes.Delivery> receipt = call.getArgument(5);
+            receipt.accept(epoch == 8 && now.get().equals(at)
+                    ? CloudProductOutcomes.Delivery.RETRYABLE : CloudProductOutcomes.Delivery.ACCEPTED);
+            return null;
+        }).when(sender).pipeline(anyString(), any(), anyLong(), any(), any(), any());
+        var receipts = new PipelineOutcomeReceipts(sender, clock);
+        receipts.terminal(scope, "task_run_failed", 8, at);
+        receipts.terminal(scope, "task_run_success", 10, at.plusSeconds(1));
+        now.set(at.plusSeconds(30));
+        receipts.retain(java.util.Set.of("orders"));
+        assertThat(observed).containsExactly(8L, 10L, 8L);
+    }
+
+    @Test void retainedRetriesStayBoundedAndRespectExpiryAndStateReplacement() {
+        var at = Instant.now();
+        var now = new AtomicReference<>(at);
+        var clock = mock(Clock.class);
+        when(clock.instant()).thenAnswer(ignored -> now.get());
+        var scope = new PipelineIntentScope("cluster", 1, "cache", "orders", 1);
+        var sender = mock(CloudProductOutcomes.class);
+        doAnswer(call -> {
+            Consumer<CloudProductOutcomes.Delivery> receipt = call.getArgument(4);
+            receipt.accept(CloudProductOutcomes.Delivery.RETRYABLE);
+            return null;
+        }).when(sender).task(anyString(), any(), any(), any(), any());
+        doAnswer(call -> {
+            Consumer<CloudProductOutcomes.Delivery> receipt = call.getArgument(5);
+            receipt.accept(CloudProductOutcomes.Delivery.RETRYABLE);
+            return null;
+        }).when(sender).pipeline(anyString(), any(), anyLong(), any(), any(), any());
+        var receipts = new PipelineOutcomeReceipts(sender, clock);
+        var attempts = new ArrayList<PipelineRunAttempt>();
+        for (int index = 0; index < 10; index++) {
+            var attempt = PipelineRunAttempt.started(at, null);
+            attempts.add(attempt);
+            receipts.rejectedStart(scope, attempt, at, Map::of);
+            receipts.terminal(scope, "task_run_failed", index + 1, at);
+        }
+        clearInvocations(sender);
+        now.set(at.plusSeconds(30));
+        receipts.retain(java.util.Set.of("orders"));
+        ArgumentCaptor<PipelineRunAttempt> retried = ArgumentCaptor.captor();
+        verify(sender, times(8)).task(eq("task_run_failed"), retried.capture(), eq(at), any(), any());
+        assertThat(retried.getAllValues()).containsExactlyElementsOf(attempts.subList(2, 10));
+        ArgumentCaptor<Long> epochs = ArgumentCaptor.captor();
+        verify(sender, times(8)).pipeline(eq("task_run_failed"), eq(scope), epochs.capture(), eq(at), any(), any());
+        assertThat(epochs.getAllValues()).containsExactly(3L, 4L, 5L, 6L, 7L, 8L, 9L, 10L);
+        clearInvocations(sender);
+        now.set(at.plusSeconds(60));
+        var replacement = new PipelineIntentScope("cluster", 1, "cache", "orders", 2);
+        receipts.activate(replacement, now.get());
+        clearInvocations(sender);
+        now.set(now.get().plusSeconds(30));
+        receipts.retain(java.util.Set.of("orders"));
+        verify(sender).pipeline(eq("pipeline_activated"), eq(replacement), eq(0L), any(), any(), any());
+        receipts.rejectedStart(scope, attempts.getFirst(), at, Map::of);
+        receipts.terminal(scope, "task_run_failed", 11, at);
+        verifyNoMoreInteractions(sender);
+        clearInvocations(sender);
+        now.set(at.plusSeconds(73 * 3600));
+        receipts.retain(java.util.Set.of("orders"));
+        verifyNoInteractions(sender);
     }
 
     @Test void classifiesOnlyKnownFailureStagesAndConfirmedTimeouts() {

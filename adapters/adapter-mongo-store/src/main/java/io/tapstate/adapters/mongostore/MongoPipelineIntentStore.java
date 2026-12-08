@@ -737,8 +737,12 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
             var receipt = new Document("formatVersion", 1).append("scope", MongoPipelinePreparationFacts.scope(scope))
                     .append("stopRevision", live.intentRevision()).append("intentRevision", revision)
                     .append("result", (cleared ? FirstClearResult.CLEARED : FirstClearResult.UNPROVEN).name());
+            var recorded = new Document(FIRST_CLEAR, receipt);
+            if (cleared && MongoPipelineRunAttempt.mappingFor(mapping, live) != null) {
+                recorded.append(MongoPipelineRunAttempt.FIELD + ".intentRevision", revision);
+            }
             ConfigurationVersion.advance(session, versions, client);
-            if (mappings.updateOne(session, mapping, new Document("$set", new Document(FIRST_CLEAR, receipt))
+            if (mappings.updateOne(session, mapping, new Document("$set", recorded)
                     .append("$inc", new Document("noteWriteFence", 1L))).getMatchedCount() != 1) throw fenced();
             if (cleared && intents.replaceOne(session, current, new Document(current)
                     .append("purgeState", false).append("intentRevision", revision)).getMatchedCount() != 1) throw fenced();

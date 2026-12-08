@@ -1,18 +1,18 @@
 package io.tapstate.control.core;
 
-import io.tapstate.core.model.PipelineResource;
+import io.tapstate.core.common.TapstateErrorCode;
+import io.tapstate.core.common.TapstateException;
+import io.tapstate.core.dsl.DslError;
+import io.tapstate.core.dsl.DslException;
+import io.tapstate.core.dsl.DslParser;
 import io.tapstate.core.model.FromRef;
 import io.tapstate.core.model.OnFullLoad;
+import io.tapstate.core.model.PipelineResource;
 import io.tapstate.core.model.Step;
 import io.tapstate.core.model.TransformBody;
 import io.tapstate.core.model.ViewBlock;
 import io.tapstate.core.model.canonical.CanonicalHash;
 import io.tapstate.core.model.canonical.CanonicalWriter;
-import io.tapstate.core.common.TapstateException;
-import io.tapstate.core.common.TapstateErrorCode;
-import io.tapstate.core.dsl.DslException;
-import io.tapstate.core.dsl.DslError;
-import io.tapstate.core.dsl.DslParser;
 import io.tapstate.spi.store.PipelineDraft;
 import io.tapstate.spi.store.PipelineDraftMutation;
 import io.tapstate.spi.store.PipelineDraftStore;
@@ -419,7 +419,15 @@ public final class PipelineDraftService {
         PipelineDraft.Publication publication = new PipelineDraft.Publication(
                 pipelineId, expectedDraftRevision, draft.baseArtifactHash(), artifact, artifactHash,
                 Instant.now(clock), updatedBy, plan == null ? java.util.Map.of() : plan.workspacePreconditions());
-        var written = store.publishWithGeneration(publication);
+        PipelineDraftStore.Published written;
+        try {
+            written = store.publishWithGeneration(publication);
+        } catch (TapstateException refusal) {
+            if (attempt != null && ApplyService.confirmsArtifactWriteRefusal(refusal.code())) {
+                attempt.failed(refusal.code(), FirstPublicationAttempt.Phase.ARTIFACT_WRITE, artifact);
+            }
+            throw refusal;
+        }
         PipelineDraftMutation outcome = written.mutation();
         if (outcome != PipelineDraftMutation.PUBLISHED) {
             return publicationRefusal(outcome, attempt, FirstPublicationAttempt.Phase.ARTIFACT_WRITE, artifact);
