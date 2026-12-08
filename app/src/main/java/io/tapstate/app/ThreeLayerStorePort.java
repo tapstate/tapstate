@@ -313,23 +313,49 @@ final class ThreeLayerStorePort implements StorePort {
             rejectClearingRebuild(pipeline, conflictId, mapping, intents.load(pipeline));
         }
     }
-    private void rejectCurrentClearingRebuild(String pipeline, String conflictId) {
-        if (pass != null || control != null) return;
+    private Optional<TapstateException> clearingRebuildConflict(String pipeline, String conflictId,
+            PipelineIntentScope expectedScope) {
+        if (pass != null || control != null) return Optional.empty();
         active();
         var mapping = configuration.pipelineStates().read(pipeline);
         active();
-        mapping.filter(row -> pipeline.equals(row.pipelineId()))
-                .ifPresent(row -> rejectIfClearingRebuild(pipeline, conflictId, row));
+        if (mapping.isEmpty()) return Optional.empty();
+        var row = mapping.orElseThrow();
+        if (!pipeline.equals(row.pipelineId()) || row.phase() != PipelineStateMapping.Phase.REBUILDING) {
+            return Optional.empty();
+        }
+        var currentScope = mappingScope(pipeline, row);
+        if (!expectedScope.equals(currentScope)) return Optional.empty();
+        var intents = configuration.intents();
+        if (intents != null && isClearingIntentFor(intents.load(pipeline), currentScope)) {
+            return Optional.of(new TapstateException(IoError.CLEARING_PIPELINE_INPUT_CONFLICT,
+                    Map.of(PIPELINE_PARAM, pipeline, "id", conflictId), null));
+        }
+        return Optional.empty();
+    }
+    private void rethrowClearingConflictIfSameScope(String pipeline, String conflictId,
+            PipelineIntentScope original, TapstateException failure) {
+        Optional<TapstateException> conflict;
+        try {
+            conflict = clearingRebuildConflict(pipeline, conflictId, original);
+        } catch (RuntimeException recheckFailure) {
+            if (recheckFailure != failure) failure.addSuppressed(recheckFailure);
+            return;
+        }
+        if (conflict.isPresent()) throw conflict.orElseThrow();
     }
     private void rejectClearingRebuild(String pipeline, String conflictId, PipelineStateMapping mapping,
             Optional<PipelineIntentSnapshot> current) {
         if (mapping.phase() == PipelineStateMapping.Phase.REBUILDING
-                && current.filter(intent -> !intent.deleted()
-                        && intent.desired().purgeState()
-                        && intent.scope().equals(mappingScope(pipeline, mapping))).isPresent()) {
+                && isClearingIntentFor(current, mappingScope(pipeline, mapping))) {
             throw new TapstateException(IoError.CLEARING_PIPELINE_INPUT_CONFLICT,
                     Map.of(PIPELINE_PARAM, pipeline, "id", conflictId), null);
         }
+    }
+    private static boolean isClearingIntentFor(Optional<PipelineIntentSnapshot> current, PipelineIntentScope scope) {
+        return current.filter(intent -> !intent.deleted()
+                && intent.desired().purgeState()
+                && intent.scope().equals(scope)).isPresent();
     }
     private PipelinePreparation preparation(String pipeline) {
         active();
@@ -568,12 +594,12 @@ final class ThreeLayerStorePort implements StorePort {
             }
             var intents = configuration.intents().guardedBy(ThreeLayerStorePort.this::active);
             if (!commitIntent(intents, original, revision, desired, explicitStart && !clearsFirst, analytics)) {
-                rejectActiveClearingRebuild(desired);
-                throw refused();
+                var fence = refused();
+                if (!desired.purgeState()) {
+                    rethrowClearingConflictIfSameScope(desired.pipelineId(), desired.pipelineId(), original, fence);
+                }
+                throw fence;
             }
-        }
-        private void rejectActiveClearingRebuild(DesiredState desired) {
-            if (!desired.purgeState()) rejectCurrentClearingRebuild(desired.pipelineId(), desired.pipelineId());
         }
         private void prepareForStart(PipelineIntentScope original, long revision, DesiredState desired,
                 Optional<StartPreparation> captured) {
@@ -620,7 +646,7 @@ final class ThreeLayerStorePort implements StorePort {
                     return readCheckpointFor(pipeline, original);
                 } catch (TapstateException failure) {
                     if (failure.code() == IoError.CACHE_BUSINESS_FENCED || failure.code() == IoError.WORKLOAD_CLAIM_FENCED) {
-                        rejectCurrentClearingRebuild(pipeline, conflictId);
+                        rethrowClearingConflictIfSameScope(pipeline, conflictId, original, failure);
                     }
                     throw failure;
                 }

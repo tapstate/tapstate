@@ -152,6 +152,22 @@ class ThreeLayerClearingStartTest {
                 new PipelineStateMapping("pipeline", 2, PipelineStateMapping.Phase.REBUILDING, "full-pending")));
         when(intents.load("pipeline")).thenReturn(Optional.of(new PipelineIntentSnapshot(scope, 8, keepingStop)));
         assertFenced(() -> store.commitRetainedTransition(paused, stale));
+
+        // Different-generation clearing rebuild preserves WORKLOAD_CLAIM_FENCED instead of 409 conflict.
+        var nextScope = new PipelineIntentScope("cluster", 1, "cache", "pipeline", 3);
+        when(mappings.read("pipeline")).thenReturn(Optional.of(
+                new PipelineStateMapping("pipeline", 3, PipelineStateMapping.Phase.REBUILDING, "full-next")));
+        when(intents.load("pipeline")).thenReturn(Optional.of(new PipelineIntentSnapshot(nextScope, 9, clearingStop)));
+        assertFenced(() -> store.commitRetainedTransition(paused, stale));
+
+        // Recheck failure preserves WORKLOAD_CLAIM_FENCED with the recheck error attached as suppressed.
+        var configDown = new IllegalStateException("config unavailable");
+        when(mappings.read("pipeline")).thenThrow(configDown);
+        assertThatThrownBy(() -> store.commitRetainedTransition(paused, stale))
+                .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                    assertThat(failure.code()).isEqualTo(IoError.WORKLOAD_CLAIM_FENCED);
+                    assertThat(failure.getSuppressed()).containsExactly(configDown);
+                });
     }
 
     @org.junit.jupiter.api.Test
@@ -214,8 +230,24 @@ class ThreeLayerClearingStartTest {
         doThrow(cacheFenced).when(states).read("pipeline");
         assertThatThrownBy(() -> port.state().read("pipeline")).isSameAs(cacheFenced);
 
+        // Different-generation clearing rebuild preserves original fence instead of reporting 409 conflict.
+        var nextScope = new PipelineIntentScope("cluster", 1, "cache", "pipeline", 3);
+        var nextRebuilding = new PipelineStateMapping("pipeline", 3, PipelineStateMapping.Phase.REBUILDING, "full-next");
+        when(mappings.read("pipeline")).thenReturn(Optional.of(activeMapping), Optional.of(nextRebuilding));
+        when(intents.load("pipeline")).thenReturn(Optional.of(new PipelineIntentSnapshot(nextScope, 9, clearingStop)));
+        doThrow(cacheFenced).when(states).read("pipeline");
+        assertThatThrownBy(() -> port.state().read("pipeline")).isSameAs(cacheFenced);
+
+        // Recheck failure preserves original checkpoint fence with suppressed recheck context.
+        var recheckFailed = new IllegalStateException("config unavailable");
+        var freshCacheFenced = new TapstateException(IoError.CACHE_BUSINESS_FENCED, Map.of(), null);
+        when(mappings.read("pipeline")).thenReturn(Optional.of(activeMapping)).thenThrow(recheckFailed);
+        doThrow(freshCacheFenced).when(states).read("pipeline");
+        assertThatThrownBy(() -> port.state().read("pipeline")).isSameAs(freshCacheFenced)
+                .satisfies(failure -> assertThat(failure.getSuppressed()).containsExactly(recheckFailed));
+
         // Non-fence failures pass through unchanged without rechecking REBUILDING.
-        when(mappings.read("pipeline")).thenReturn(Optional.of(activeMapping));
+        doReturn(Optional.of(activeMapping)).when(mappings).read("pipeline");
         doThrow(unreadable).when(states).read("pipeline");
         assertThatThrownBy(() -> port.state().read("pipeline")).isSameAs(unreadable);
     }
