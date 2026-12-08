@@ -123,7 +123,8 @@ class CloudConfigurationWriteConcernIT {
             assertThat(rules).extracting(row -> row.get("_id", Document.class).getString("id"))
                     .containsExactlyInAnyOrder("builtin-cluster.storage-unavailable",
                             "builtin-pipeline.failed", "builtin-pipeline.observation-stale", "builtin-source.connection-failed",
-                            "builtin-cluster.config-structure-drift", "builtin-cluster.cache-structure-drift");
+                            "builtin-cluster.config-structure-drift", "builtin-cluster.cache-structure-drift",
+                            "builtin-cluster.cache-rtt-high");
             assertThat(rules).allSatisfy(row -> assertThat(row.get("_id", Document.class))
                     .containsEntry("authorityId", ORGANIZATION).containsEntry("clusterId", CLUSTER));
             assertThat(Files.readString(server.output())).doesNotContain(TOKEN, uri, "Cloud configuration initialization failed");

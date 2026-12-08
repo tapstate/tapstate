@@ -109,16 +109,18 @@ public final class StorageControlDispatcher {
                 yield snapshot(snapshot);
             }
             case "storage.test" -> {
-                input.only("operationId", "generation", "candidate", "layer"); setupScope(input, caller);
-                var tested = available(setups).test(caller.setup(), active, candidate(input.child("candidate")), input.enumeration("layer", StorageSetupService.Layer.class));
-                yield Map.of("layer", tested.layer().name(), "testStamp", tested.testStamp(), "expiresAt", tested.expiresAt().toString(), "checks", tested.checks());
+                input.only("operationId", "generation", "candidate", "layer", "acceptCacheProfile"); setupScope(input, caller);
+                var tested = available(setups).test(caller.setup(), active, candidate(input.child("candidate")),
+                        input.enumeration("layer", StorageSetupService.Layer.class), input.optionalBoolean("acceptCacheProfile"));
+                yield storageTest(tested);
             }
             case "storage.setup.commit" -> {
-                input.only("operationId", "generation", "candidate", "testStamps"); setupScope(input, caller);
+                input.only("operationId", "generation", "candidate", "testStamps", "confirmSlowCache"); setupScope(input, caller);
                 var stamps = input.child("testStamps"); stamps.only("CACHE");
                 Map<StorageSetupService.Layer,String> proofs = new EnumMap<>(StorageSetupService.Layer.class);
                 proofs.put(StorageSetupService.Layer.CACHE, stamps.text("CACHE"));
-                yield setup(available(setups).commit(caller.subject(), caller.setup(), active, candidate(input.child("candidate")), proofs));
+                yield setup(available(setups).commit(caller.subject(), caller.setup(), active,
+                        candidate(input.child("candidate")), proofs, input.optionalBoolean("confirmSlowCache")));
             }
             case "storage.setup.activate" -> {
                 input.only("operationId", "generation", "bindingVersion"); setupScope(input, caller);
@@ -266,10 +268,58 @@ public final class StorageControlDispatcher {
         var out = new LinkedHashMap<String,Object>(); out.put("ticket", ticket(value.ticket())); out.put("phase", value.phase().name());
         out.put("attempts", value.attempts()); out.put("receipt", value.receipt() == null ? null : receipt(value.receipt())); return out;
     }
+    private static Map<String,Object> storageTest(StorageSetupService.TestResult tested) {
+        var out = new LinkedHashMap<String,Object>();
+        out.put("layer", tested.layer().name());
+        out.put("checks", tested.checks());
+        if (tested.testStamp() != null) {
+            out.put("testStamp", tested.testStamp());
+            out.put("expiresAt", tested.expiresAt().toString());
+        }
+        if (tested.profile() != null) out.put("cacheProfile", cacheProfile(tested.profile()));
+        return out;
+    }
+
+    private static Map<String,Object> cacheProfile(StorageSetupService.CacheAssessment assessment) {
+        var measurement = assessment.measurement();
+        var out = new LinkedHashMap<String,Object>();
+        out.put("status", assessment.status().name());
+        out.put("sampledAt", assessment.sampledAt().toString());
+        var ping = measurement.ping();
+        if (ping != null) {
+            var sample = new LinkedHashMap<String,Object>();
+            sample.put("samples", ping.samples());
+            sample.put("target", ping.target());
+            sample.put("minimum", ping.minimum());
+            sample.put("warningMs", assessment.pingWarningMs());
+            sample.put("slow", assessment.pingSlow());
+            if (ping.medianNanos() != null) sample.put("p50Ms", ping.medianNanos() / 1_000_000.0);
+            out.put("ping", sample);
+        }
+        var write = measurement.write();
+        if (write != null) {
+            out.put("write", Map.of("elapsedMs", write.elapsedNanos() / 1_000_000.0, "bsonBytes", write.bsonBytes(),
+                    "documentCount", 1, "sample", "SYNTHETIC_BSON", "warningMs", assessment.writeWarningMs(),
+                    "slow", assessment.writeSlow()));
+        }
+        var rollback = measurement.rollback();
+        if (rollback != null) {
+            out.put("rollback", Map.of("database", rollback.database(), "probeId", rollback.probeId(),
+                    "attempts", rollback.attempts(), "sessionId", rollback.sessionId(),
+                    "transactionNumber", rollback.transactionNumber()));
+        }
+        return out;
+    }
+
     private static final class Input {
         final Map<String,Object> values;
         Input(Map<String,Object> values) { if (values == null) throw malformed(); this.values = values; }
         void only(String... allowed) { if (!Set.of(allowed).containsAll(values.keySet())) throw malformed(); }
+        boolean optionalBoolean(String key) {
+            if (!values.containsKey(key)) return false;
+            if (!(values.get(key) instanceof Boolean value)) throw malformed();
+            return value;
+        }
         String text(String key) { return text(key, 4096); }
         String text(String key, int maximum) {
             if (!(values.get(key) instanceof String value) || value.isBlank() || value.length() > maximum) throw malformed(); return value;
