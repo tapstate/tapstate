@@ -1,8 +1,11 @@
 package io.tapstate.control.core;
 
-import io.tapstate.core.model.Resource;
+import io.tapstate.core.common.TapstateErrorCode;
+import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.model.PipelineResource;
+import io.tapstate.core.model.Resource;
 import io.tapstate.core.model.canonical.CanonicalWriter;
+import io.tapstate.spi.store.IoError;
 import io.tapstate.spi.store.PipelineDraft;
 import io.tapstate.spi.store.PipelineDraftMutation;
 import io.tapstate.spi.store.PipelineDraftStore;
@@ -15,8 +18,8 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Optional;
 import java.util.Objects;
+import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -353,6 +356,101 @@ class PipelineDraftServiceTest {
                 .isEqualTo(PipelineDraftMutation.REVISION_CONFLICT);
         assertThat(service.publish("orders", 6, "stale-hash", "alice").mutation())
                 .isEqualTo(PipelineDraftMutation.ARTIFACT_CONFLICT);
+    }
+
+    @Test
+    void observesFirstPublicationStartsAndConfirmedResultsWithoutCountingUpdates() {
+        var events = new ArrayList<String>();
+        var publications = new MemoryDraftStore() {
+            private boolean refuseWrite = true;
+
+            @Override public PipelineDraftMutation publish(PipelineDraft.Publication publication) {
+                events.add("write");
+                if (refuseWrite) {
+                    refuseWrite = false;
+                    return PipelineDraftMutation.ARTIFACT_CONFLICT;
+                }
+                return super.publish(publication);
+            }
+        };
+        publications.seed(draft(6, "alice", null, null, null, NOW, NOW));
+        var observed = new PipelineDraftService(publications).onFirstPublicationAttempt(retry -> {
+            events.add("start");
+            return new PipelineDraftService.FirstPublicationAttempt() {
+                @Override public void created(PipelineResource definition) {
+                    events.add("created " + definition.id());
+                }
+
+                @Override public void failed(TapstateErrorCode code, Phase phase, PipelineResource definition) {
+                    events.add(phase + " " + code.code());
+                }
+            };
+        });
+
+        assertThat(observed.publish("orders", 5, null, "alice").mutation()).isEqualTo(PipelineDraftMutation.REVISION_CONFLICT);
+        assertThat(observed.publish("orders", 6, null, "alice").mutation()).isEqualTo(PipelineDraftMutation.ARTIFACT_CONFLICT);
+        var created = observed.publish("orders", 6, null, "alice");
+        assertThat(created.mutation()).isEqualTo(PipelineDraftMutation.PUBLISHED);
+        publications.seed(draft(7, "alice", created.artifactHash(), 6L, created.artifactHash(), NOW, NOW));
+        assertThat(observed.publish("orders", 7, created.artifactHash(), "alice").mutation()).isEqualTo(PipelineDraftMutation.PUBLISHED);
+
+        assertThat(events).containsExactly("start", "REQUEST_VALIDATION " + PipelineDraftError.REVISION_CONFLICT.code(),
+                "start", "write", "ARTIFACT_WRITE " + PipelineDraftError.ARTIFACT_CONFLICT.code(),
+                "start", "write", "created orders", "write");
+    }
+
+    @Test
+    void reportsAConfirmedPublicationRollbackOnceAndPreservesTheOriginalFailure() {
+        for (var refusal : List.of(
+                new TapstateException(IoError.PIPELINE_INTENT_FENCED, Map.of(), null),
+                new TapstateException(IoError.DOCUMENT_TOO_LARGE, Map.of("id", "orders"), null))) {
+            var publications = new MemoryDraftStore() {
+                @Override public Published publishWithGeneration(PipelineDraft.Publication publication) { throw refusal; }
+            };
+            publications.seed(draft(6, "alice", null, null, null, NOW, NOW));
+            var events = new ArrayList<String>();
+            var observed = new PipelineDraftService(publications).onFirstPublicationAttempt(retry -> {
+                events.add("start");
+                return new PipelineDraftService.FirstPublicationAttempt() {
+                    @Override public void created(PipelineResource definition) { events.add("success"); }
+                    @Override public void failed(TapstateErrorCode failure, Phase phase, PipelineResource definition) {
+                        assertThat(failure).isSameAs(refusal.code());
+                        assertThat(phase).isEqualTo(Phase.ARTIFACT_WRITE);
+                        assertThat(definition.id()).isEqualTo("orders");
+                        events.add("failed");
+                    }
+                };
+            });
+
+            assertThatThrownBy(() -> observed.publish("orders", 6, null, "alice")).isSameAs(refusal);
+            assertThat(events).containsExactly("start", "failed");
+        }
+    }
+
+    @Test
+    void doesNotReportAnUncertainCommitAsAFailedCreation() {
+        for (var uncertain : List.of(
+                new TapstateException(IoError.PIPELINE_COMMIT_OUTCOME_UNKNOWN, Map.of("pipeline", "orders"), null),
+                new TapstateException(IoError.STORE_UNAVAILABLE, Map.of("detail", "unconfirmed transport"), null),
+                new IllegalStateException("programmer failure fixture"))) {
+            var publications = new MemoryDraftStore() {
+                @Override public PipelineDraftMutation publish(PipelineDraft.Publication publication) {
+                    throw uncertain;
+                }
+            };
+            publications.seed(draft(6, "alice", null, null, null, NOW, NOW));
+            var observed = new PipelineDraftService(publications).onFirstPublicationAttempt(retry -> new PipelineDraftService.FirstPublicationAttempt() {
+                @Override public void created(PipelineResource definition) {
+                    throw new AssertionError("unconfirmed creation sent a success event");
+                }
+
+                @Override public void failed(TapstateErrorCode code, Phase phase, PipelineResource definition) {
+                    throw new AssertionError("unconfirmed creation sent a failure event");
+                }
+            });
+
+            assertThatThrownBy(() -> observed.publish("orders", 6, null, "alice")).isSameAs(uncertain);
+        }
     }
 
     @Test

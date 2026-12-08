@@ -528,9 +528,16 @@ final class ConvergenceDriver implements AutoCloseable {
                         && intent.desired().targetState() == PipelineState.STOPPED).isEmpty()) return;
                 if (snapshot.isEmpty()) {
                     var pendingStart = scoped.prepareStart() == null
-                            ? Optional.<PipelineIntentStore.PendingStart>empty() : scoped.intents().pendingStart(pipelineId);
+                            ? Optional.<PipelineIntentStore.PendingStart>empty()
+                            : runProgress.tracksTaskAttempts() ? scoped.intents().pendingStartForActuation(pipelineId)
+                                    : scoped.intents().pendingStart(pipelineId);
                     if (pendingStart.isPresent()) {
                         var pending = pendingStart.orElseThrow();
+                        if (pending.rejection() != null) {
+                            runProgress.rejectedStart(pending.intent(), pending.rejection().code().code(), pending.rejection().at());
+                            return;
+                        }
+                        runProgress.requested(pending.intent());
                         MDC.put(io.tapstate.core.logging.PipelineAttribution.STATE_GENERATION_MDC_KEY,
                                 Long.toString(pending.intent().scope().stateGeneration()));
                         PipelineDiagnostics.intent(pending.intent());
@@ -582,9 +589,9 @@ final class ConvergenceDriver implements AutoCloseable {
                     localPass = Objects.requireNonNull(actuation.enterPass(snapshot.get().scope()), "local convergence pass");
                     pass = new PipelineConvergencePass(snapshot.get(), permit.claim(),
                             scoped.stores(), scoped.requireActive(), this::expectingPublication);
-                    var scope = pass.scope();
-                    runProgress.observeTransitions(scope, pass.metricState());
-                    actuation.renewalFailure(scope, permit.claim()).ifPresent(pass::renewalFailed);
+                    runProgress.requested(pass.intent());
+                    runProgress.observeTransitions(pass.intent(), pass.metricState());
+                    actuation.renewalFailure(pass.scope(), permit.claim()).ifPresent(pass::renewalFailed);
                 }
             }
             if (!permit.granted()) {
@@ -956,7 +963,12 @@ final class ConvergenceDriver implements AutoCloseable {
         } catch (TapstateException failure) {
             if (!(failure.code() instanceof IoError error) || (error != IoError.DOCUMENT_UNREADABLE
                     && error != IoError.PIPELINE_STATE_REBUILD_REQUIRED && error != IoError.PIPELINE_INTENT_FENCED)) throw failure;
-            scoped.intents().failStart(pending, error, failure.args());
+            if (runProgress.tracksTaskAttempts()) {
+                scoped.intents().recordStartFailure(pending, error, failure.args())
+                        .ifPresent(rejection -> runProgress.rejectedStart(pending.intent(), rejection.code().code(), rejection.at()));
+            } else {
+                scoped.intents().failStart(pending, error, failure.args());
+            }
             return false;
         }
     }

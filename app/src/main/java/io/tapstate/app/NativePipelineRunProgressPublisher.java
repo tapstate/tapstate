@@ -6,6 +6,7 @@ import io.tapstate.adapters.mongostore.MongoCachePipelineRunProgressStore.Execut
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.lifecycle.CheckpointDoc;
 import io.tapstate.core.lifecycle.Observation;
+import io.tapstate.core.lifecycle.ObservationFailure;
 import io.tapstate.core.lifecycle.StateJson;
 import io.tapstate.core.lifecycle.PipelineRunProgress;
 import io.tapstate.core.lifecycle.PipelineRunStage;
@@ -14,6 +15,7 @@ import io.tapstate.runtime.engine.Engine;
 import io.tapstate.runtime.scheduler.ScopedPipelineStateStore;
 import io.tapstate.runtime.srs.ChangeStreamReadyObserver;
 import io.tapstate.spi.store.CacheBusinessScope;
+import io.tapstate.spi.store.ConnectorRunBindings;
 import io.tapstate.spi.store.IoError;
 import io.tapstate.spi.store.PipelineIntentScope;
 import io.tapstate.spi.store.PipelineIntentSnapshot;
@@ -25,6 +27,7 @@ import io.tapstate.spi.store.WorkloadOwner;
 import java.time.Instant;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -33,6 +36,7 @@ import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
+import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -98,14 +102,88 @@ final class NativePipelineRunProgressPublisher implements PipelineRunProgressEve
     }
 
     @Override public void observeTransitions(PipelineIntentScope pipeline, ScopedPipelineStateStore store) {
-        if (outcomes != null) store.onCommittedCheckpoint(checkpoint -> reportTerminal(pipeline, checkpoint));
+        if (outcomes != null) store.onCommittedCheckpoint(checkpoint -> reportTerminal(pipeline, checkpoint, Map::of));
     }
 
-    private void reportTerminal(PipelineIntentScope pipeline, CheckpointDoc checkpoint) {
+    @Override public void observeTransitions(PipelineIntentSnapshot intent, ScopedPipelineStateStore store) {
+        if (outcomes == null) return;
+        store.observeCheckpoints((checkpoint, failure) -> reportTerminal(intent.scope(), checkpoint,
+                        () -> terminalParameters(intent, checkpoint, failure)),
+                checkpoint -> reportTerminal(intent.scope(), checkpoint, () -> replayedFailureParameters(intent.scope(), checkpoint)));
+    }
+
+    @Override public void requested(PipelineIntentSnapshot intent) {
+        var attempt = intent.runAttempt();
+        if (outcomes == null || attempt == null || attempt.stoppedAfterFailure()
+                || intent.desired().targetState() != PipelineState.RUNNING) return;
+        outcomes.start(intent.scope(), attempt, () -> CloudProductOutcomes.taskAttempt(attempt, sourceDimensionsFor(intent), null));
+    }
+
+    @Override public boolean tracksTaskAttempts() {
+        return outcomes != null;
+    }
+
+    @Override public void rejectedStart(PipelineIntentSnapshot intent, String code, Instant at) {
+        var attempt = intent.runAttempt();
+        if (outcomes == null || attempt == null) return;
+        requested(intent);
+        outcomes.rejectedStart(intent.scope(), attempt, at, () -> {
+            var parameters = new LinkedHashMap<>(CloudProductOutcomes.taskFailureDimensions(code));
+            parameters.put("failure_stage", "execution_start");
+            return CloudProductOutcomes.taskAttempt(attempt, parameters, at);
+        });
+    }
+
+    private Map<String, Object> terminalParameters(PipelineIntentSnapshot intent, CheckpointDoc checkpoint, ObservationFailure failure) {
+        var parameters = new LinkedHashMap<>(sourceDimensionsFor(intent));
+        if (failure != null) parameters.putAll(CloudProductOutcomes.taskFailureDimensions(failure.code()));
+        var failedAt = StateJson.parse(checkpoint.stateJson()) == PipelineState.FAILED ? checkpoint.touchTime() : null;
+        var attempt = intent.runAttempt();
+        return CloudProductOutcomes.taskAttempt(attempt == null || attempt.stoppedAfterFailure() ? null : attempt,
+                Map.copyOf(parameters), failedAt);
+    }
+
+    private Map<String, Object> replayedFailureParameters(PipelineIntentScope pipeline, CheckpointDoc checkpoint) {
+        try {
+            var persisted = cache.pipelineTerminalAnalytics(pipeline, checkpoint, active);
+            if (persisted.isEmpty()) return Map.of();
+            var terminal = persisted.orElseThrow();
+            var attempt = terminal.attempt();
+            if (attempt != null) {
+                outcomes.start(pipeline, attempt, () -> CloudProductOutcomes.taskAttempt(attempt, Map.of(), null));
+            }
+            var failedAt = StateJson.parse(checkpoint.stateJson()) == PipelineState.FAILED ? checkpoint.touchTime() : null;
+            return CloudProductOutcomes.taskAttempt(attempt, CloudProductOutcomes.taskFailureDimensions(terminal.errorCode()), failedAt);
+        } catch (RuntimeException unavailable) {
+            LOG.debug("Could not verify the persisted task error code for analytics");
+            if (unavailable instanceof TapstateException failure && failure.code() == IoError.STORE_UNAVAILABLE) {
+                throw unavailable;
+            }
+            return Map.of();
+        }
+    }
+
+    private void reportTerminal(PipelineIntentScope pipeline, CheckpointDoc checkpoint, Supplier<Map<String, Object>> parameters) {
         switch (StateJson.parse(checkpoint.stateJson())) {
-            case COMPLETED -> outcomes.terminal(pipeline, "task_run_success", checkpoint.epoch(), checkpoint.touchTime());
-            case FAILED -> outcomes.terminal(pipeline, "task_run_failed", checkpoint.epoch(), checkpoint.touchTime());
+            case COMPLETED -> outcomes.terminal(pipeline, "task_run_success", checkpoint.epoch(), checkpoint.touchTime(), parameters);
+            case FAILED -> outcomes.terminal(pipeline, "task_run_failed", checkpoint.epoch(), checkpoint.touchTime(), parameters);
             default -> { }
+        }
+    }
+
+    private Map<String, Object> sourceDimensionsFor(PipelineIntentSnapshot intent) {
+        try {
+            return intents.executionBindings(intent.scope())
+                    .filter(current -> current.intentRevision() == intent.intentRevision())
+                    .map(PipelineIntentStore.ExecutionBindings::bindings)
+                    .filter(bindings -> bindings.scope().equals(intent.scope()))
+                    .filter(bindings -> bindings.handoff() == null
+                            || bindings.handoff().phase() == ConnectorRunBindings.Phase.PUBLISHED)
+                    .map(CloudProductOutcomes::executionSourceDimensions)
+                    .orElseGet(Map::of);
+        } catch (RuntimeException unavailable) {
+            LOG.debug("Could not verify connection types for task analytics");
+            return Map.of();
         }
     }
 

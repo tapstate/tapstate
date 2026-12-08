@@ -2777,31 +2777,31 @@
     {
       "id": "mongo.config.operator_generations",
       "resourceVersion": 6,
-      "proposalVersion": 9,
+      "proposalVersion": 10,
       "kind": "COLLECTION",
       "layer": "CONFIG",
       "database": "CONFIG",
       "physicalNames": [
         "operator_generations"
       ],
-      "responsibility": "Stable Pipeline state generations, preparation and bounded previous/target recovery scopes. A separate validationPreparation field records only independent validation first-birth/closure authority for this Pipeline; it does not issue production preparation, store production models, or provide a validation oracle. A single optional validationCountOwner v1 annex binds manual COUNT write authority to the current validation preparation and owner tenure. An optional connectorBindings version 1 field holds the effective binding and at most one unfinished handoff for this Pipeline state generation. Each binding identifies the original start intent revision and node purpose, the exact connector ID, release version, SHA-256, note scope, and shared capture and chain IDs where applicable. The handoff tracks candidate preparation, publication and cleanup. An optional version-1 first clearing Stop result records the original scope and Stop intent revision, exact current intent revision, and CLEARED or UNPROVEN. A current enabled CONFIG transaction fences the original mapping and intent. Its success consumes the clearing intent in the same generation after a read-only CACHE absence proof and CONFIG revalidation; an unproven result retains the original Stop and authority. A later intent or scope cannot reuse this result. Ordinary clearing retains its authoring protection across the active and rebuilding phases. The registered operation still verifies the original scope, claim, checkpoint and input closure. An exact CACHE receipt is verified separately before the CONFIG completion transaction publishes one successor and consumes its clearing intent. Completion is durable even if a carried Start is refused when its expected definition moves afterward. The recorded target scope and result intent revision identify that carried Start without rereading a superseded definition as cleanup authority. No record or field is added.",
+      "responsibility": "Stable Pipeline state generations, preparation and bounded previous/target recovery scopes. A separate validationPreparation field records only independent validation first-birth/closure authority for this Pipeline; it does not issue production preparation, store production models, or provide a validation oracle. A single optional validationCountOwner v1 annex binds manual COUNT write authority to the current validation preparation and owner tenure. An optional connectorBindings version 1 field holds the effective binding and at most one unfinished handoff for this Pipeline state generation. Each binding identifies the original start intent revision and node purpose, the exact connector ID, release version, SHA-256, note scope, and shared capture and chain IDs where applicable. The handoff tracks candidate preparation, publication and cleanup. An optional version-1 first clearing Stop result records the original scope and Stop intent revision, exact current intent revision, and CLEARED or UNPROVEN. A current enabled CONFIG transaction fences the original mapping and intent. Its success consumes the clearing intent in the same generation after a read-only CACHE absence proof and CONFIG revalidation; an unproven result retains the original Stop and authority. A later intent or scope cannot reuse this result. Ordinary clearing retains its authoring protection across the active and rebuilding phases. The registered operation still verifies the original scope, claim, checkpoint and input closure. An exact CACHE receipt is verified separately before the CONFIG completion transaction publishes one successor and consumes its clearing intent. Completion is durable even if a carried Start is refused when its expected definition moves afterward. The recorded target scope and result intent revision identify that carried Start without rereading a superseded definition as cleanup authority. An optional fixed-size runAnalytics facet stores current anonymous Start correlation, up to three bounded source, connector and Pipeline type categories, and confirmed failed-stop or rejected-preparation facts. The original CONFIG intent fence and state generation bind it to the matching command. The facet does not participate in operational authorization. Older readers ignore this field and older writers cannot transfer it to a later intent revision.",
       "writers": [
+        "io.tapstate.adapters.mongostore.MongoPipelineIntentStore",
         "io.tapstate.adapters.mongostore.MongoPipelineStateMappings",
         "io.tapstate.adapters.mongostore.MongoStorageRecoveryCommands",
         "io.tapstate.adapters.mongostore.MongoPipelineStateRebuilds",
-        "io.tapstate.adapters.mongostore.MongoValidationPreparations",
-        "io.tapstate.adapters.mongostore.MongoPipelineIntentStore"
+        "io.tapstate.adapters.mongostore.MongoValidationPreparations"
       ],
       "readers": [
+        "io.tapstate.adapters.mongostore.MongoPipelineIntentStore",
         "io.tapstate.adapters.mongostore.MongoPipelineStateMappings",
         "io.tapstate.adapters.mongostore.MongoStorageRecoveryCommands",
         "io.tapstate.adapters.mongostore.MongoPipelineStateRebuilds",
-        "io.tapstate.adapters.mongostore.MongoValidationPreparations",
-        "io.tapstate.adapters.mongostore.MongoPipelineIntentStore"
+        "io.tapstate.adapters.mongostore.MongoValidationPreparations"
       ],
       "recovery": "connector-bindings",
       "consistency": "connector-bindings",
-      "growth": "One bounded stateRebuild annex per Pipeline; the strict version 2 variant adds one 64-character hexadecimal inputClosureHash. It replaces no prior scopes or confirmation facts, stores no schema bodies, secrets or unbounded history, and never backfills proof for version 1. Partial shared recovery keeps the bounded current controls and quarantined old physical namespaces described by its recovery profile; no retry-generated identities or automatic old-data destruction. The independent validation preparation field adds at most 8 KiB per Pipeline, with one current state and at most one flat closed predecessor, not a request history. The optional validationCountOwner is at most 1 KiB BSON per Pipeline, with no retained epochs. One effective binding set and at most one handoff per Pipeline state generation; size grows with the Pipeline nodes. No credential or note payload, source token or execution history is duplicated in this record. One bounded first clearing Stop result per Pipeline, retained with CONFIG, independent of event count and without a new index, audit history or CACHE resource. CACHE proof is a separate read with no cross-domain transaction.",
+      "growth": "One bounded stateRebuild annex per Pipeline; the strict version 2 variant adds one 64-character hexadecimal inputClosureHash. It replaces no prior scopes or confirmation facts, stores no schema bodies, secrets or unbounded history, and never backfills proof for version 1. Partial shared recovery keeps the bounded current controls and quarantined old physical namespaces described by its recovery profile; no retry-generated identities or automatic old-data destruction. The independent validation preparation field adds at most 8 KiB per Pipeline, with one current state and at most one flat closed predecessor, not a request history. The optional validationCountOwner is at most 1 KiB BSON per Pipeline, with no retained epochs. One effective binding set and at most one handoff per Pipeline state generation; size grows with the Pipeline nodes. No credential or note payload, source token or execution history is duplicated in this record. One bounded first clearing Stop result per Pipeline, retained with CONFIG, independent of event count and without a new index, audit history or CACHE resource. CACHE proof is a separate read with no cross-domain transaction. One fixed-size run analytics facet per generation mapping, without attempt history.",
       "evidence": [
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoPipelineStateMappingsIT.java",
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoCachePipelineRebuildsIT.java",
@@ -3746,14 +3746,14 @@
     {
       "id": "mongo.cache.pipeline_state",
       "resourceVersion": 3,
-      "proposalVersion": 3,
+      "proposalVersion": 4,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "pipeline_state"
       ],
-      "responsibility": "Actual durable Pipeline checkpoint/state in its original scope. Atomically commit FAILED and the optional terminalFailure with the existing epoch compare-and-set and full execution claim proof in the same CACHE client and session. Recovery reads the original failure code, safe named parameters and optional redacted technical detail from the already-read checkpoint without reporting a new failure. List reads omit the technical detail. The existing private resume metric handoff still follows the pipeline-resume-metric-continuation profile: freeze at PAUSE, bind at the rebuilding RESUME and update the successor in the existing allocator transaction. A qualifying PAUSE adds at most one find by full observation key. Jet termination, capture admission and Job submission stay outside those transactions.",
+      "responsibility": "Actual durable Pipeline checkpoint/state in its original scope. Atomically commit FAILED and the optional terminalFailure with the existing epoch compare-and-set and full execution claim proof in the same CACHE client and session. Recovery reads the original failure code, safe named parameters and optional redacted technical detail from the already-read checkpoint without reporting a new failure. List reads omit the technical detail. The existing private resume metric handoff still follows the pipeline-resume-metric-continuation profile: freeze at PAUSE, bind at the rebuilding RESUME and update the successor in the existing allocator transaction. A qualifying PAUSE adds at most one find by full observation key. Jet termination, capture admission and Job submission stay outside those transactions. An optional terminal analytics facet captures the accepted run attempt under the terminal checkpoint and original execution claim, so owner replay cannot attach a later run to the old failure or completion.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoCachePipelineStateStore",
         "io.tapstate.adapters.mongostore.MongoCacheWorkloadClaimStore"
@@ -3765,7 +3765,7 @@
       ],
       "recovery": "pipeline-terminal-failure",
       "consistency": "cache",
-      "growth": "At most one terminal failure per existing Pipeline checkpoint, at most 256 KiB complete BSON including identity and optional technical detail, with at most 8 KiB for the summary and identity. Drop optional detail first and bound safe parameter values while retaining the primary error code and committing the state. Preserve the independent one MiB combined BSON limit and metric cardinality bounds for one resume metric baseline and pause candidate. Clear obsolete terminal failure on the next lifecycle transition. No new collection, index, attempt history or cleanup task.",
+      "growth": "At most one terminal failure per existing Pipeline checkpoint, at most 256 KiB complete BSON including identity and optional technical detail, with at most 8 KiB for the summary and identity. Drop optional detail first and bound safe parameter values while retaining the primary error code and committing the state. Preserve the independent one MiB combined BSON limit and metric cardinality bounds for one resume metric baseline and pause candidate. Clear obsolete terminal failure on the next lifecycle transition. No new collection, index, attempt history or cleanup task. One optional fixed-size pair of UUIDs, retry count, acceptance time and up to three bounded type categories per terminal checkpoint, with its epoch and claim generations.",
       "evidence": [
         "app/src/test/java/io/tapstate/app/ManagedMongoStoreIsolationIT.java",
         "app/src/test/java/io/tapstate/app/ScopedResumeMetricsTest.java",
