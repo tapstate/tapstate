@@ -432,6 +432,21 @@ public final class MongoConfigurationDomain implements AutoCloseable {
     /** The assembly supplies original trusted host facts; this does not open CACHE or a sender. */
     public io.tapstate.spi.store.AlertStore alerts(io.tapstate.spi.store.AlertStore.Host host,
             io.tapstate.core.alerting.AlarmTypeCatalog catalog,java.time.Clock clock) {
+        return alertCoordinator(host, catalog, clock);
+    }
+
+    /** The admitted business runtime adds default rule data after deployment of a compatible version. */
+    public io.tapstate.spi.store.AlertStore alertsForBoundRuntime(io.tapstate.spi.store.AlertStore.Host host,
+            io.tapstate.core.alerting.AlarmTypeCatalog catalog, java.time.Clock clock) {
+        var coordinator = alertCoordinator(host, catalog, clock);
+        if (catalog.types().stream().anyMatch(type -> io.tapstate.core.alerting.CacheRtt.TYPE.equals(type.id()))) {
+            coordinator.ensureCacheRttRule();
+        }
+        return coordinator;
+    }
+
+    private MongoAlertCoordinator alertCoordinator(io.tapstate.spi.store.AlertStore.Host host,
+            io.tapstate.core.alerting.AlarmTypeCatalog catalog, java.time.Clock clock) {
         requireOpen();
         if(!clusterId.equals(host.scope().clusterId()))throw unreadable("alert-store","scope");
         startAlertSchemaVerification();

@@ -42,7 +42,7 @@ class AlertManagementWaitsForStartupIT {
             assertThat(types.stream().map(value -> (String) ((Map<?, ?>) value).get("id")))
                     .containsExactlyInAnyOrder("pipeline.failed", "pipeline.observation-stale",
                             "source.connection-failed", "cluster.storage-unavailable",
-                            "cluster.config-structure-drift", "cluster.cache-structure-drift");
+                            "cluster.config-structure-drift", "cluster.cache-structure-drift", "cluster.cache-rtt-high");
         }
     }
 

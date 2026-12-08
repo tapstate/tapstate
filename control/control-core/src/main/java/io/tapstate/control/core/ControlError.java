@@ -108,6 +108,10 @@ public enum ControlError implements TapstateErrorCode {
     STORAGE_DATABASES_OVERLAP(RequestErrorDefinitions.STORAGE_DATABASES_OVERLAP),
     STORAGE_TEST_REQUIRED(RequestErrorDefinitions.STORAGE_TEST_REQUIRED),
     STORAGE_TEST_FAILED(RequestErrorDefinitions.STORAGE_TEST_FAILED),
+    STORAGE_CACHE_PROFILE_REFRESH_REQUIRED(RequestErrorDefinitions.STORAGE_CACHE_PROFILE_REFRESH_REQUIRED),
+    STORAGE_CACHE_PING_INSUFFICIENT(RequestErrorDefinitions.STORAGE_CACHE_PING_INSUFFICIENT),
+    STORAGE_CACHE_ROLLBACK_UNCONFIRMED(RequestErrorDefinitions.STORAGE_CACHE_ROLLBACK_UNCONFIRMED),
+    STORAGE_CACHE_PROFILE_CONFIRM_REQUIRED(RequestErrorDefinitions.STORAGE_CACHE_PROFILE_CONFIRM_REQUIRED),
     /** A fresh CACHE candidate contains one or more collections. */
     STORAGE_CACHE_DATABASE_OCCUPIED(RequestErrorDefinitions.STORAGE_CACHE_DATABASE_OCCUPIED),
     /** An occupied CACHE candidate has a separately checked empty database suggestion. */
