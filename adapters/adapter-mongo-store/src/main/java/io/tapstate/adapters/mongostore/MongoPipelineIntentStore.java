@@ -119,15 +119,28 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
     }
     void rebindStopped(ClientSession session, io.tapstate.spi.store.PipelineCacheRecovery recovery, String pipelineHash) {
         var target = recovery.targetScope();
-        var previous = loadRetainedInTransaction(session, target.pipelineId());
-        if (previous.filter(PipelineIntentSnapshot::deleted).isPresent() || pipelineHash == null || !pipelineHash.matches("[0-9a-f]{64}")) throw fenced();
-        long revision = previous.map(PipelineIntentSnapshot::intentRevision).orElse(0L);
+        var row = intents.find(session, new Document("_id", target.pipelineId())).first();
+        var previous = row == null ? null : decode(row);
+        if (previous != null && previous.deleted() || pipelineHash == null || !pipelineHash.matches("[0-9a-f]{64}")) throw fenced();
+        long revision = previous == null ? 0 : previous.intentRevision();
         if (revision >= Long.MAX_VALUE - 1) throw fenced();
         var stopped = header(target, revision + 1, false).append("targetState", PipelineState.STOPPED.name())
                 .append("revision", pipelineHash).append("purgeState", false).append("assemblyRevision", null)
                 .append("reassemble", false).append("rebuiltAtStateEpoch", null);
-        if (previous.isEmpty()) intents.insertOne(session, stopped);
-        else if (intents.replaceOne(session, withoutStopPermit(target.pipelineId(), revision), stopped).getMatchedCount() != 1) throw fenced();
+        if (row == null) {
+            intents.insertOne(session, stopped);
+            return;
+        }
+        var filter = withoutStopPermit(target.pipelineId(), revision);
+        var permit = MongoStopReservation.readPermit(row);
+        if (permit != null) {
+            // Whole-cache recovery has already proved that the old generation cannot publish completion.
+            var original = previous.scope();
+            if (!original.equals(recovery.previousScope())) throw fenced();
+            filter = header(original, revision, false)
+                    .append(MongoStopReservation.PERMIT, MongoStopReservation.encodePermit(permit));
+        }
+        if (intents.replaceOne(session, filter, stopped).getMatchedCount() != 1) throw fenced();
     }
     void stopForSharedRecovery(ClientSession session,PipelineIntentScope scope,String pipelineHash) {
         var current=loadInTransaction(session,scope.pipelineId()).orElseThrow(MongoPipelineIntentStore::fenced);
@@ -153,8 +166,13 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
     }
 
     @Override public Optional<StopPermit> stopCompletionPermit(PipelineIntentSnapshot original) {
-        return transaction(session -> Optional.ofNullable(originalStopRow(session, original))
-                .map(MongoStopReservation::readPermit));
+        return transaction(session -> {
+            var row = intents.find(session, new Document("_id", original.scope().pipelineId())).first();
+            if (row == null || !original.equals(decode(row))) return Optional.empty();
+            var permit = MongoStopReservation.readPermit(row);
+            if (permit != null) requireAdmittedScope(session, original.scope());
+            return Optional.ofNullable(permit);
+        });
     }
 
     @Override public boolean acquireStopCompletion(PipelineIntentSnapshot original, StopPermit permit) {
@@ -1165,7 +1183,7 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
         if(table.replaceOne(session,new Document("_id",old.pipelineId()).append("intentRevision",revision),header(next,revision+1,true)).getMatchedCount()!=1)throw fenced();
     }
 
-    void requireRetirementAdmission(ClientSession session, String pipelineId, PipelineIntentSnapshot expected) {
+    void requirePermitFreeIntent(ClientSession session, String pipelineId, PipelineIntentSnapshot expected) {
         var row = intents.find(session, new Document("_id", pipelineId)).first();
         requireNoStopPermit(row);
         if (expected != null && (row == null || !expected.equals(decodeCurrent(session, row)))) throw fenced();

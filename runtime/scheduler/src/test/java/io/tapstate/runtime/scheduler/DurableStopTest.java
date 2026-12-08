@@ -66,10 +66,11 @@ class DurableStopTest {
     void aRecoveredPermitCompletesOrReplaysCacheWithoutClosingTheOriginalAgain(boolean alreadyCommitted) {
         retain(2, alreadyCommitted);
         config.permit = cache.retained.permit();
+        runtime.binding = () -> { throw new IllegalStateException("original engine is unavailable"); };
 
         assertThat(converge(intent(PipelineState.STOPPED)).status()).isEqualTo(ConvergeStatus.CONVERGED);
 
-        assertThat(calls).containsExactly("bind", "complete", "release", "retire");
+        assertThat(calls).containsExactly("complete", "release", "retire");
         assertThat(cache.checkpoint).isEqualTo(checkpoint(PipelineState.STOPPED, 5));
         assertThat(config.permit).isNull();
     }
@@ -86,6 +87,27 @@ class DurableStopTest {
         assertThat(cache.retained).isEqualTo(replacement);
         assertThat(cache.checkpoint).isEqualTo(checkpoint(PipelineState.RUNNING, 4));
         assertThat(config.permit).isNull();
+    }
+
+    @Test
+    void aRefusedCloseReportsTheFailureAndRetainsTheOriginalReservationForRetry() {
+        var stop = intent(PipelineState.STOPPED);
+        var refusal = new TapstateException(IoError.STORE_UNAVAILABLE, Map.of(), null);
+        runtime.closing = () -> { throw refusal; };
+
+        var failed = converge(stop);
+
+        assertThat(failed.status()).isEqualTo(ConvergeStatus.FAILED);
+        assertThat(failed.failure()).contains(refusal);
+        assertThat(failed.checkpoint()).contains(checkpoint(PipelineState.RUNNING, 4));
+        assertThat(cache.retained.completed()).isFalse();
+        assertThat(config.permit).isNull();
+        assertThat(calls).containsExactly("reserve", "bind", "close");
+
+        calls.clear();
+        runtime.closing = () -> {};
+        assertThat(converge(stop).status()).isEqualTo(ConvergeStatus.CONVERGED);
+        assertThat(calls).containsExactly("bind", "close", "acquire", "complete", "release", "retire");
     }
 
     @Test
@@ -322,6 +344,7 @@ class DurableStopTest {
     private final class Runtime implements LifecycleActuator {
         private boolean ready = true;
         private Runnable closing = () -> {};
+        private Runnable binding = () -> {};
         private StopReservation.Subject subject;
         private ResumeMetrics.Transition resume;
         @Override public ResumeMetrics.Transition resumeMetricTransition(PipelineState from, PipelineState to) {
@@ -330,6 +353,7 @@ class DurableStopTest {
         @Override public StopReservation.Subject stopSubject(String id) { return ORIGINAL; }
         @Override public void bindStopSubject(String id, StopReservation.Subject value) {
             calls.add("bind");
+            binding.run();
             subject = value;
         }
         @Override public boolean closeForStop(String id, boolean purge) {

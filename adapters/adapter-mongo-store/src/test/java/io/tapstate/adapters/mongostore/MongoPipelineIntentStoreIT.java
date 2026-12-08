@@ -555,7 +555,14 @@ class MongoPipelineIntentStoreIT {
                             .collationStrength(com.mongodb.client.model.CollationStrength.SECONDARY).build()));
             var source = StorageBinding.defaultSourceId(StorageBinding.Mode.OP);
             SystemCollections.TRANSFORM_DEFINITIONS.on(database).insertOne(new Document("_id", source.toUpperCase(java.util.Locale.ROOT)));
-            assertThat(domain.intents().loadForActuation(scope.pipelineId())).isPresent();
+            var store = domain.intents();
+            var original = store.loadForActuation(scope.pipelineId()).orElseThrow();
+            assertThat(store.stopCompletionPermit(original)).isEmpty();
+            var held = new io.tapstate.spi.store.StopReservation.StopPermit(original.intentRevision(), 2, java.util.UUID.randomUUID());
+            var row = new Document("_id", scope.pipelineId());
+            SystemCollections.PIPELINE_INTENTS.on(database).updateOne(row, new Document("$set",
+                    new Document(MongoStopReservation.PERMIT, MongoStopReservation.encodePermit(held))));
+            assertThat(store.stopCompletionPermit(original)).contains(held);
             assertThatThrownBy(() -> domain.intents().load(scope.pipelineId()))
                     .isInstanceOfSatisfying(TapstateException.class, failure -> {
                         assertThat(failure.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE);

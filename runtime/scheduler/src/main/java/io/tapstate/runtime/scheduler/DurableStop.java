@@ -5,6 +5,7 @@ import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.lifecycle.CheckpointDoc;
 import io.tapstate.core.lifecycle.PipelineState;
 import io.tapstate.core.lifecycle.StateJson;
+import io.tapstate.spi.store.IoError;
 import io.tapstate.spi.store.PipelineIntentSnapshot;
 import io.tapstate.spi.store.PipelineIntentStore;
 import io.tapstate.spi.store.ResumeMetrics;
@@ -85,21 +86,25 @@ final class DurableStop {
             checkpoint = opened.next();
         }
 
-        actuator.bindStopSubject(id, retained.subject());
-        if (!retained.completed()) {
-            if (permission.isEmpty()) {
-                if (!currentIntent.getAsBoolean()) return ConvergeResult.superseded();
+        if (!retained.completed() && permission.isEmpty()) {
+            if (!currentIntent.getAsBoolean()) return ConvergeResult.superseded();
+            try {
+                actuator.bindStopSubject(id, retained.subject());
                 if (!actuator.closeForStop(id, false)) return ConvergeResult.stopPending(checkpoint);
-                if (!intents.acquireStopCompletion(intent, retained.permit())) return ConvergeResult.superseded();
+            } catch (TapstateException refused) {
+                if (refused.code() == IoError.PIPELINE_INTENT_FENCED || refused.code() == IoError.WORKLOAD_CLAIM_FENCED)
+                    throw refused;
+                if (!currentIntent.getAsBoolean() || state.read(id).filter(checkpoint::equals).isEmpty())
+                    return ConvergeResult.superseded();
+                return ConvergeResult.failed(checkpoint, actuator.actuationFailureFact(id, refused));
             }
+            if (!intents.acquireStopCompletion(intent, retained.permit())) return ConvergeResult.superseded();
+        }
+        if (!retained.completed() || permission.isPresent()) {
             var result = finish(id, retained.permit());
             if (result.status() != ConvergeStatus.CONVERGED) return result;
             checkpoint = result.checkpoint().orElseThrow();
             retained = new StopReservation(retained.permit(), retained.subject(), retained.rebuildStamp(), true);
-        } else if (permission.isPresent()) {
-            // A restarted worker can observe a committed CACHE write whose CONFIG release did not return.
-            var result = finish(id, retained.permit());
-            if (result.status() != ConvergeStatus.CONVERGED) return result;
         }
 
         if (!currentIntent.getAsBoolean()) return ConvergeResult.superseded();

@@ -283,7 +283,12 @@ final class InProcessServer implements ServerHandle {
                 endTenure.invoke(held);
                 whileClosing.run();
             }
-            close.get(15, java.util.concurrent.TimeUnit.SECONDS);
+            try {
+                close.get(15, java.util.concurrent.TimeUnit.SECONDS);
+            } catch (java.util.concurrent.TimeoutException expired) {
+                close.cancel(true);
+                throw expired;
+            }
         }
     }
 
@@ -575,6 +580,28 @@ final class InProcessServer implements ServerHandle {
         for (org.springframework.context.ApplicationContext owner = candidate; owner != null; owner = owner.getParent())
             if (owner == context) return true;
         return false;
+    }
+
+    AutoCloseable afterExplainObservation(Runnable action) throws ReflectiveOperationException {
+        var service = refreshedContexts.stream().filter(owner -> owner.isActive() && belongsToThisServer(owner))
+                .filter(owner -> owner.getBeanFactory().containsLocalBean("pipelineExplainService"))
+                .findFirst().orElseThrow().getBean("pipelineExplainService");
+        var selected = service.getClass().getDeclaredField("observations");
+        selected.setAccessible(true);
+        var original = selected.get(service);
+        var port = io.tapstate.spi.store.ObservationStore.class;
+        var observed = java.lang.reflect.Proxy.newProxyInstance(port.getClassLoader(), new Class<?>[]{port},
+                (proxy, method, args) -> {
+                    try {
+                        Object result = method.invoke(original, args);
+                        if (method.getName().equals("read")) action.run();
+                        return result;
+                    } catch (java.lang.reflect.InvocationTargetException failure) {
+                        throw failure.getCause();
+                    }
+                });
+        selected.set(service, observed);
+        return () -> selected.set(service, original);
     }
 
     /** Injects an owned fault after HTTP admission and before the real atomic authoring write. */

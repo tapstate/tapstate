@@ -571,21 +571,45 @@ final class ThreeLayerStorePort implements StorePort {
                 }
                 return readCheckpoint(pipeline, activeScope(pipeline, mapping));
             }
-            private Optional<CheckpointDoc> readCheckpoint(String pipeline, PipelineIntentScope original) {
-                var prepared = preparation(pipeline);
-                if (prepared.phase() == PipelinePreparation.Phase.UNASSIGNED) return Optional.empty();
-                if (deferFirstStart && prepared.phase() == PipelinePreparation.Phase.ISSUED) {
-                    if (!original.equals(prepared.scope())) throw refused();
-                    // The CACHE checkpoint need not exist until deferred preparation completes.
-                    return Optional.empty();
-                }
-                return bound.cache().pipelineStates(original).read(pipeline);
-            }
             @Override public void create(String pipeline, String json, Instant time) { throw refused(); }
             @Override public CasOutcome compareAndSwap(String pipeline, long epoch, String json, Instant time) { throw refused(); }
             @Override public void delete(String pipeline) { throw refused(); }
         };
     }
+    boolean stopPendingForExplain(String pipeline) {
+        active();
+        var intent = configuration.intents().load(pipeline)
+                .filter(value -> !value.deleted() && value.desired().targetState() == PipelineState.STOPPED)
+                .orElse(null);
+        if (intent == null) return false;
+        var mapping = configuration.pipelineStates().read(pipeline).orElse(null);
+        if (mapping == null || mapping.phase() != PipelineStateMapping.Phase.ACTIVE
+                || !intent.scope().equals(mappingScope(pipeline, mapping)))
+            return false;
+        try {
+            return readCheckpoint(pipeline, intent.scope())
+                    .filter(checkpoint -> StateJson.parse(checkpoint.stateJson()) != PipelineState.STOPPED)
+                    .isPresent();
+        } catch (TapstateException failure) {
+            boolean retiredScope = failure.code() == IoError.WORKLOAD_CLAIM_FENCED
+                    || failure.code() == IoError.CACHE_BUSINESS_FENCED;
+            if (!retiredScope || configuration.pipelineStates().read(pipeline).filter(mapping::equals).isPresent())
+                throw failure;
+            return false;
+        }
+    }
+
+    private Optional<CheckpointDoc> readCheckpoint(String pipeline, PipelineIntentScope original) {
+        var prepared = preparation(pipeline);
+        if (prepared.phase() == PipelinePreparation.Phase.UNASSIGNED) return Optional.empty();
+        if (deferFirstStart && prepared.phase() == PipelinePreparation.Phase.ISSUED) {
+            if (!original.equals(prepared.scope())) throw refused();
+            // The CACHE checkpoint need not exist until deferred preparation completes.
+            return Optional.empty();
+        }
+        return bound.cache().pipelineStates(original).read(pipeline);
+    }
+
     @Override public Map<String, PipelineCatalogState> pipelineCatalogStates(List<String> ids) {
         return displayStates(ids, true);
     }

@@ -2,7 +2,6 @@ package io.tapstate.e2e;
 
 import com.mongodb.ConnectionString;
 import com.mongodb.client.MongoClients;
-import com.sun.jdi.Bootstrap;
 import com.sun.jdi.LongValue;
 import com.sun.jdi.ObjectReference;
 import com.sun.jdi.StringReference;
@@ -28,8 +27,6 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.net.InetAddress;
-import java.net.ServerSocket;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
@@ -214,6 +211,7 @@ class NativeStopCompletionIT {
                 assertThat(control.artifact(pipeline)).contains(artifact);
             }
 
+            server.awaitStopWorkerIdle(pipeline);
             assertThat(server.publishObservationsOnce()).isOne();
             Await.until("Stop recovery to release the permit and retire the reservation", READY,
                     () -> !intents.find(key).first().containsKey("stopCompletionPermit")
@@ -240,25 +238,51 @@ class NativeStopCompletionIT {
         }
     }
 
+    @Test void explainKeepsTheDiagnosisWhenClearingStopRegistersAfterTheObservation(@TempDir Path directory)
+            throws Exception {
+        try (var storage = PreparedNativeStore.create(); var server = InProcessServer.startPrepared(storage);
+                var config = MongoClients.create(storage.configurationUri())) {
+            var running = RunningPipeline.started(server, directory, storage);
+            var control = running.control();
+            String pipeline = running.pipelineId();
+            Await.answered("the running observation", () -> control.observedAt(pipeline));
+            assertThat(server.stopPublishingObservationsAndAwaitWorkers()).isOne();
+            control.stop(pipeline, true);
+            var before = control.explain(pipeline);
+            assertThat(before.get("pending")).isEqualTo(Map.of("reason", "STOP_PENDING"));
+
+            var mappings = SystemCollections.OPERATOR_GENERATIONS.on(config.getDatabase(storage.configurationDatabase()));
+            var original = new Document("_id", pipeline).append("phase", "ACTIVE");
+            var transitionFields = new Document("phase", "REBUILDING").append("operationId", "explain-clearing-stop");
+            try (var transition = server.afterExplainObservation(() ->
+                    assertThat(mappings.updateOne(original, new Document("$set", transitionFields))
+                            .getModifiedCount()).isOne())) {
+                var during = control.explain(pipeline);
+                assertThat(during.get("state")).isEqualTo("RUNNING");
+                assertThat(during.get("kind")).isNotNull().isEqualTo(before.get("kind"));
+                assertThat(during.get("pending")).isNull();
+            } finally {
+                mappings.updateOne(new Document("_id", pipeline).append("operationId", "explain-clearing-stop"),
+                        new Document("$set", new Document("phase", "ACTIVE").append("operationId", null)));
+            }
+        }
+    }
+
     @Test void aHeldSourceCloseLeavesTheActualStatePendingWhileAnotherPipelineMoves(@TempDir Path directory)
             throws Exception {
         Path sourceA = Files.createDirectory(directory.resolve("source-a"));
         Path sourceB = Files.createDirectory(directory.resolve("source-b"));
         Path targetA = Files.createDirectory(directory.resolve("target-a"));
         Path targetB = Files.createDirectory(directory.resolve("target-b"));
-        int debugPort;
-        try (var socket = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
-            debugPort = socket.getLocalPort();
-        }
         try (var storage = PreparedNativeStore.create();
                 var server = RealProcessServer.launchingPreparedInJvm(storage.configurationUri(), List.of(
                         "-Xmx768m", "-XX:ActiveProcessorCount=2",
-                        "-agentlib:jdwp=transport=dt_socket,server=y,suspend=n,address=127.0.0.1:" + debugPort), port -> List.of())) {
+                        "-agentlib:jdwp=transport=dt_socket,server=y,suspend=n,address=127.0.0.1:0"), port -> List.of())) {
             try {
                 server.awaitReady();
             } catch (AssertionError startup) {
                 try {
-                    var diagnostic = connect(debugPort);
+                    var diagnostic = server.attachDebugger();
                     try {
                         for (var thread : diagnostic.allThreads()) {
                             if (!thread.name().equals("main")) continue;
@@ -270,7 +294,7 @@ class NativeStopCompletionIT {
                 } catch (Exception unavailable) { startup.addSuppressed(unavailable); }
                 throw startup;
             }
-            var vm = connect(debugPort);
+            var vm = server.attachDebugger();
             try {
                 var control = new ControlPlane(server.baseUrl());
                 storage.loginAndAwaitBusiness(control);
@@ -346,16 +370,6 @@ class NativeStopCompletionIT {
                 vm.dispose();
             }
         }
-    }
-
-    private static VirtualMachine connect(int port) throws Exception {
-        var attach = Bootstrap.virtualMachineManager().attachingConnectors().stream()
-                .filter(connector -> connector.name().equals("com.sun.jdi.SocketAttach")).findFirst().orElseThrow();
-        var arguments = attach.defaultArguments();
-        arguments.get("hostname").setValue("127.0.0.1");
-        arguments.get("port").setValue(Integer.toString(port));
-        arguments.get("timeout").setValue("10000");
-        return attach.attach(arguments);
     }
 
     private record HeldClose(EventSet events, long jobId) { }

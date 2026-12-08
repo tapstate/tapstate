@@ -2049,6 +2049,27 @@ class MongoCachePipelineRebuildsIT {
         });
     }
 
+    @Test void rebuildAdmissionWaitsForTheStopCompletionPermit() {
+        withFixture(f -> {
+            f.advance("flow");
+            var request = modelFullRequest(f);
+            var intents = f.configuration.intents();
+            var permit = new io.tapstate.spi.store.StopReservation.StopPermit(request.intent().intentRevision(),
+                    request.originalStateEpoch() + 1, UUID.randomUUID());
+            assertThat(intents.acquireStopCompletion(request.intent(), permit)).isTrue();
+            var mapping = f.mapping();
+            long version = f.version();
+            assertCode(() -> f.configuration.rebuilds().begin(request), IoError.PIPELINE_INTENT_FENCED);
+            assertThat(f.mapping()).isEqualTo(mapping);
+            assertThat(f.version()).isEqualTo(version);
+
+            intents.releaseStopCompletion(request.intent(), permit);
+            f.configuration.rebuilds().begin(request);
+            assertThat(f.mapping().getString("phase")).isEqualTo("REBUILDING");
+            assertCode(() -> intents.acquireStopCompletion(request.intent(), permit), IoError.PIPELINE_INTENT_FENCED);
+        });
+    }
+
     @Test void aPendingClearCanRestoreAMissingDependencyWithoutChangingValidOnes() {
         withFixture(f -> {
             f.advance("flow");

@@ -7,8 +7,8 @@ import java.util.Optional;
 
 /**
  * The result of one convergence pass: its {@link ConvergeStatus}, the resulting checkpoint when the
- * pass ended at a state, and the job failure cause when the pass drove a dead job to FAILED. The
- * checkpoint is present for converged, failed, and pending work; the
+ * pass ended at a state, and the cause when an execution or lifecycle action failed. The
+ * checkpoint is present for converged, failed, and pending work. The
  * failure is present only for {@link ConvergeStatus#FAILED}.
  */
 public record ConvergeResult(

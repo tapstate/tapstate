@@ -21,8 +21,7 @@ public enum ConvergeStatus {
     SUPERSEDED,
 
     /**
-     * The pass found a pipeline it believed running had a dead job and drove it to the observable
-     * FAILED state. The result carries the job's failure cause so the caller can surface it.
+     * An execution or lifecycle action failed. The result carries the cause and the winning checkpoint.
      */
     FAILED
 }
