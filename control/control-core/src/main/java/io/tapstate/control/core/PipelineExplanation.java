@@ -102,6 +102,12 @@ public record PipelineExplanation(
                 evidence, cannotSay, next, pending, plan, awaitingRebalance, declared, aggregates);
     }
 
+    /** The same explanation, with evidence of a lifecycle operation in progress. */
+    public PipelineExplanation withPending(Pending operation) {
+        return new PipelineExplanation(pipelineId, state, kind, message, observedAt, observedAgeMillis, freshness,
+                evidence, cannotSay, next, operation, plan, awaitingRebalance, rollups, aggregates);
+    }
+
     /** The same explanation, listing what each aggregate step of the pipeline keeps. */
     public PipelineExplanation withAggregates(List<Aggregate> steps) {
         return new PipelineExplanation(pipelineId, state, kind, message, observedAt, observedAgeMillis, freshness,

@@ -329,14 +329,31 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
     @Override public void stopCapture(String pipeline,boolean purge) { throw refused(); }
 
     void retireScope(PipelineIntentScope scope, WorkloadClaimFence ceiling) {
-        List<Session> captured;
-        synchronized (this) {
-            active();
-            captured = sessions.values().stream().filter(session -> session.original.scope().equals(scope)).toList();
-            if (ceiling == null && !captured.isEmpty()) throw refused();
-            for (var session : captured) requireNotLater(session.original, ceiling);
+        for (var session : sessionsWithin(scope, ceiling)) stop(session);
+    }
+
+    boolean retireScopeForStop(PipelineIntentScope scope, WorkloadClaimFence ceiling) {
+        boolean closed = true;
+        for (var session : sessionsWithin(scope, ceiling)) {
+            if (!tryStop(session, null, false)) closed = false;
         }
-        for (var session : captured) stop(session);
+        return closed && !hasScope(scope);
+    }
+
+    private synchronized List<Session> sessionsWithin(PipelineIntentScope scope, WorkloadClaimFence ceiling) {
+        active();
+        var captured = sessions.values().stream().filter(session -> session.original.scope().equals(scope)).toList();
+        if (ceiling == null && !captured.isEmpty()) throw refused();
+        for (var session : captured) requireNotLater(session.original, ceiling);
+        return captured;
+    }
+
+    boolean retireExact(ExecutionFence original, WorkloadClaimFence ceiling) {
+        requireRun(original.scope(), ceiling, original);
+        requireNotLater(original, ceiling);
+        Session session;
+        synchronized (this) { session = sessions.get(original); }
+        return (session == null || tryStop(session, null, false)) && !startingOrActiveCaptures.contains(original);
     }
     boolean hasPipelineWork(String pipeline) {
         return hasOtherPipelineWork(pipeline, null);
@@ -1989,11 +2006,12 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
             if(tail!=null)tail.close();runtime.stopOpenings(guard);ioExitConfirmed=true;
         }
         void close(){reportsLive.set(false);closeIo();}
+        boolean awaitingPhysicalExit() { return !live.get() && !ioExitConfirmed; }
     }
     private boolean needed(Owner owner) {
         // Report expiry does not prove that an interrupted or failed physical close has finished.
         var physical = owner.physical;
-        if(physical!=null && !physical.live.get() && !physical.ioExitConfirmed)return true;
+        if(physical!=null && physical.awaitingPhysicalExit())return true;
         if(closed.get())return false;
         if(owner.drainingReports())return owner.reportTimeRemaining()&&physical!=null&&physical.reports.hasPendingReports();
         if(owner.sessions.stream().anyMatch(original -> driving.get().test(original.pipelineId())
@@ -2589,6 +2607,10 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
     }
 
     private void stop(Session session, Long shutdownDeadline) {
+        if (!tryStop(session, shutdownDeadline, true)) throw refused();
+    }
+
+    private boolean tryStop(Session session, Long shutdownDeadline, boolean waitForOpening) {
         CompletableFuture<Void> opening = null;
         synchronized (this) {
             if (session.starting && session.handoffFinished != null) {
@@ -2597,10 +2619,13 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
                 opening = session.handoffFinished;
             }
         }
-        if (opening != null) ShutdownAwait.future(opening, shutdownDeadline == null ? ShutdownAwait.deadline() : shutdownDeadline);
+        if (opening != null) {
+            if (!waitForOpening) return false;
+            ShutdownAwait.future(opening, shutdownDeadline == null ? ShutdownAwait.deadline() : shutdownDeadline);
+        }
         synchronized (this) {
-            if (sessions.get(session.original) != session) return;
-            if (session.starting || session.stopping) throw refused();
+            if (sessions.get(session.original) != session) return true;
+            if (session.starting || session.stopping) return false;
             session.stopping = true;
             session.ended.set(true);
         }
@@ -2613,6 +2638,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
             }
             for (var owner : originalOwners) detachAndRetire(session, owner, shutdownDeadline);
             synchronized (this) { forgetSession(session); }
+            return true;
         } finally {
             synchronized (this) { session.stopping = false; }
         }
@@ -2655,7 +2681,15 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         }
         try {
             try {
-                if (!owner.ended.get() && needed(owner)) return;
+                if (!owner.ended.get()) {
+                    var physical = owner.physical;
+                    // Keep this session available to retry any unfinished close from its opening.
+                    if (physical != null && physical.awaitingPhysicalExit()) {
+                        physical.close();
+                        owner.physical = null;
+                    }
+                    if (needed(owner)) return;
+                }
             } catch (TapstateException fenced) {
                 // Handoff may end this exact shared owner while Stop holds its retirement reservation.
                 if (!owner.ended.get() || !duringHandoff(owner, fenced)) throw fenced;

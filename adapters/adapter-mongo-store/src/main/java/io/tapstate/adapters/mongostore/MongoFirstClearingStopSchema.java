@@ -17,8 +17,17 @@ final class MongoFirstClearingStopSchema {
     private MongoFirstClearingStopSchema() {}
 
     static Document enablement(String clusterId, int componentVersion) {
-        return new Document("installedVersion", VERSION)
+        return enablement(clusterId, componentVersion, VERSION);
+    }
+
+    static Document enablement(String clusterId, int componentVersion, int installedVersion) {
+        return new Document("installedVersion", installedVersion)
                 .append(ENABLEMENT, marker(clusterId)).append(COMPONENT_VERSION, componentVersion);
+    }
+
+    static Document stopCompletionUpgrade(Document schema) {
+        return new Document("installedVersion", MongoStopReservation.CONFIG_VERSION)
+                .append(COMPONENT_VERSION, componentVersion(schema));
     }
 
     private static Document marker(String clusterId) {
@@ -31,18 +40,22 @@ final class MongoFirstClearingStopSchema {
     }
 
     static boolean enabled(Document schema, String clusterId) {
-        if (componentVersion(schema) == schema.getInteger("installedVersion")) return false;
+        componentVersion(schema);
+        if (!schema.containsKey(ENABLEMENT)) return false;
         if (!marker(clusterId).equals(schema.get(ENABLEMENT))) throw unreadable();
         return true;
     }
 
     static int componentVersion(Document schema) {
         if (schema == null || !(schema.get("installedVersion") instanceof Integer installed)) throw unreadable();
-        if (installed == VERSION) {
-            if (!(schema.get(COMPONENT_VERSION) instanceof Integer component) || component < 1 || component > 3
-                    || !(schema.get(ENABLEMENT) instanceof Document marker)
-                    || !(marker.get("clusterId") instanceof String cluster) || cluster.isBlank()
-                    || !marker(cluster).equals(marker)) throw unreadable();
+        if (installed == VERSION || installed == MongoStopReservation.CONFIG_VERSION) {
+            if (!(schema.get(COMPONENT_VERSION) instanceof Integer component) || component < 1 || component > 3)
+                throw unreadable();
+            if (installed == VERSION || schema.containsKey(ENABLEMENT)) {
+                if (!(schema.get(ENABLEMENT) instanceof Document marker)
+                        || !(marker.get("clusterId") instanceof String cluster) || cluster.isBlank()
+                        || !marker(cluster).equals(marker)) throw unreadable();
+            }
             return component;
         }
         if (installed < 1 || installed > 3 || schema.containsKey(ENABLEMENT) || schema.containsKey(COMPONENT_VERSION))
@@ -51,7 +64,7 @@ final class MongoFirstClearingStopSchema {
     }
 
     static Document validationVersionUpdate(Document schema) {
-        return new Document(Integer.valueOf(VERSION).equals(schema.get("installedVersion"))
+        return new Document(componentVersion(schema) != schema.getInteger("installedVersion")
                 ? COMPONENT_VERSION : "installedVersion", MongoValidationSchema.preparedConfigurationVersion(schema));
     }
 
