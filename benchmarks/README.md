@@ -143,7 +143,15 @@ individual estimates with the frozen case definitions and load. A selection with
 missing or mismatched recipes or estimates publishes an incomplete allocation
 and leaves every measurement job skipped.
 
-The formal snapshot recipes specify source rows. The relational Banking fixture
+The formal snapshot recipes specify source rows. A MongoDB snapshot can declare
+`op_heap_limit_mib` in its recipe. This value takes precedence over the default
+heap limit, including the one from a memory profile. Both arms of a paired
+case use the same limit. The manifest binds the limit as an execution
+condition, and comparison requires the same effective load, including the
+heap limit. The workload digest continues to identify the data and operation
+recipe used for planning estimates.
+
+The relational Banking fixture
 has 352,704 source rows including 11,328 customer roots. Both wide NEST fanout
 arms have 7,500 roots, with four or sixteen children per root.
 

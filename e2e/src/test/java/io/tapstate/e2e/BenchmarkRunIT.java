@@ -494,7 +494,9 @@ class BenchmarkRunIT {
             var target = targetDb.getCollection(RECORDS, BsonDocument.class);
             long startup = System.nanoTime();
             evidence.stage = "startup";
-            int heapLimit = memory ? number(memoryProfile, "op_heap_limit_mib") : 768;
+            int defaultHeapLimit = memory ? number(memoryProfile, "op_heap_limit_mib") : 768;
+            int heapLimit = entry.containsKey("op_heap_limit_mib") ? number(entry, "op_heap_limit_mib") : defaultHeapLimit;
+            evidence.result.put("op_heap_limit_mib", heapLimit);
             var jvmOptions = new ArrayList<>(List.of("-Xmx" + heapLimit + "m", "-XX:ActiveProcessorCount=2"));
             if (memory) {
                 jvmOptions.add("-Xlog:gc:file=" + folder.resolve("gc.log") + ":timemillis,uptime,level,tags");

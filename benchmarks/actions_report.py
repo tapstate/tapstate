@@ -457,8 +457,8 @@ def summary(result, repository):
                   "Backlog completion includes writes for the initial backlog and incoming changes covered "
                   "by the completion interval.", "",
                   "| Case | Profile | Repeats | Execution | Comparison | Evidence qualification | "
-                  "Covered measurements | Avg confirmed target rate |",
-                  "|---|---|---:|---|---|---|---|---:|"])
+                  "Configured OP heap (MiB) | Covered measurements | Avg confirmed target rate |",
+                  "|---|---|---:|---|---|---|---:|---|---:|"])
     for case_id in result["selected_ids"]:
         context = result["case_context"].get(case_id, {})
         case = result["case_verdicts"].get(case_id, {})
@@ -469,6 +469,7 @@ def summary(result, repository):
         }
         lines.append(table(f"{case_id}@{context.get('version', '-')}", context.get("profile"), context.get("repeats"),
                            case.get("execution"), case.get("comparison"), case.get("comparison_reasons") or "-",
+                           context.get("effective_load", {}).get("op_heap_limit_mib"),
                            measurements or None, sync_rate_label(rates.get(case_id, {}), context.get("repeats"))))
     lines.extend(["", "</details>"])
     pressure_rows = [(row, check) for row in result["results"] for check in row.get("pressure_checks", [])]
