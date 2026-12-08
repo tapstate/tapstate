@@ -322,6 +322,33 @@ class CanonicalWriterTest {
         }
 
         @Test
+        void writesOrderedMatchFieldsAndSortsTheFinalTableOverrideMap() {
+            SyncElement sync = new SyncElement("out", "warehouse", null, null, null, null, null,
+                    List.of("tenant_id", "order_no"),
+                    Map.of("z_archive", List.of("z_id"), "a_archive", List.of("tenant", "id")));
+            PipelineResource pipeline = new PipelineResource("orders_sync", null,
+                    List.of(SourceRef.bare("orders")), null, null,
+                    new ServeBlock.Inline(null, FromRef.literal("orders"), List.of(sync), null, null),
+                    null, null);
+
+            assertThat(writer.write(pipeline)).isEqualTo("""
+                    version: tapstate/v1
+                    kind: pipeline
+                    id: orders_sync
+                    source: orders
+                    serve:
+                      from: orders
+                      sync:
+                        - id: out
+                          source: warehouse
+                          match_fields: [tenant_id, order_no]
+                          match_fields_by_table:
+                            a_archive: [tenant, id]
+                            z_archive: [z_id]
+                    """);
+        }
+
+        @Test
         void expandsUseSugarAndOmitsUseEqualLocalIds() {
             // canonical-form.md sample C: string sugar becomes use: objects, from is always
             // explicit (auto-generated step id filter_1), id == use is omitted (§5).

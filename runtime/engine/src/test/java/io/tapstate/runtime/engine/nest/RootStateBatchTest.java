@@ -37,7 +37,7 @@ import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.ValueSource;
+import org.junit.jupiter.params.provider.CsvSource;
 
 class RootStateBatchTest {
     @Test
@@ -136,8 +136,8 @@ class RootStateBatchTest {
     }
 
     @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    void expiringRootsCommitTogetherBeforeTheirDocumentsAndWatermark(boolean reject) throws Exception {
+    @CsvSource({"false,false", "true,false", "false,true", "true,true"})
+    void expiringRootsCommitTogetherBeforeTheirDocumentsAndWatermark(boolean reject, boolean selected) throws Exception {
         withBackedStore((topology, store, cold, counts) -> {
             var outbox = new TestOutbox(2);
             var clock = new AtomicLong();
@@ -145,6 +145,8 @@ class RootStateBatchTest {
             var processor = new AssemblerProcessor(topology.assembler(), topology.slots(), store, "doc", axes,
                     Map.of(1, List.of("policy")), ReplayFloor.NONE, NestSettings.defaults(), clock::get,
                     NestSendPolicy.within(50));
+            var target = new NestBinding.OutputTarget("sink", "people", "origin", List.of("customer_id"), List.of());
+            if (selected) processor.withOutputTargets(List.of(target));
             processor.init(outbox, new TestProcessorContext());
             for (String root : List.of("C1", "C2")) {
                 feed(processor, 0, Envelope.insert(1, "customer", row("customer_id", root), null)
@@ -171,6 +173,13 @@ class RootStateBatchTest {
             } else {
                 assertThat(processor.tryProcessWatermark(1, watermark)).isFalse();
                 assertThat(outbox.queue(0)).hasSize(2).allMatch(Envelope.class::isInstance);
+                if (selected) {
+                    for (String key : List.of("C1", "C2")) {
+                        var last = store.load(List.of(key)).outputHistory().outputs().get(target);
+                        assertThat(last.values()).containsEntry("customer_id", key);
+                        assertThat(last.positions().get("policy").order()).isEqualTo(NestFixtures.at(key.equals("C1") ? 2 : 3));
+                    }
+                }
                 outbox.queue(0).clear();
                 assertThat(processor.tryProcessWatermark(1, watermark)).isTrue();
                 assertThat(outbox.queue(0)).containsExactly(watermark);

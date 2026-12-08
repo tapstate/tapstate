@@ -9,6 +9,8 @@ public interface SinkPreparationStore {
     long MAX_MODEL_ROW_BYTES=1048576;
     long MAX_SCOPE_MODEL_BYTES=8388608;
     default boolean hasPreparedModels(){return false;}
+    /** A reset following an explicit selection still needs a clearing snapshot before capture starts. */
+    default boolean requiresFullReplacement() { return false; }
     /** Original v2 body, before any assessment of a new observation; changed authoring cannot use this shortcut. */
     default Optional<Prepared> retainedModel(Key key,OnFullLoad policy,boolean fullLoad,PipelinePreparationInputs authoring){return Optional.empty();}
     default Map<Key,Prepared> retainedModels(Collection<Key> keys,OnFullLoad policy,boolean fullLoad,PipelinePreparationInputs authoring) {
@@ -58,6 +60,79 @@ public interface SinkPreparationStore {
     Attempt begin(Input originalTarget);
     Snapshot complete(Attempt originalAttempt,Result originalResult);
 
+    /** Keep the authored default even if every table overrides it. The receipts already hold override values. */
+    record MatchLayout(String node, List<String> defaults, List<String> overrides) {
+        public MatchLayout {
+            defaults = List.copyOf(defaults);
+            overrides = List.copyOf(overrides);
+            if (node.isBlank() || defaults.isEmpty() && overrides.isEmpty()
+                    || defaults.stream().anyMatch(String::isBlank) || new HashSet<>(defaults).size() != defaults.size()
+                    || overrides.stream().anyMatch(String::isBlank) || !overrides.equals(overrides.stream().distinct().sorted().toList())) {
+                throw new IllegalArgumentException("invalid sync match layout");
+            }
+        }
+
+        public static List<MatchLayout> of(io.tapstate.core.model.ServeBlock serve) {
+            if (!(serve instanceof io.tapstate.core.model.ServeBlock.Inline inline) || inline.sync() == null) return List.of();
+            var result = new ArrayList<MatchLayout>();
+            for (var sync : inline.sync()) {
+                if (!sync.hasMatchFields()) continue;
+                result.add(new MatchLayout(io.tapstate.core.model.PipelineConnectorNodes.syncNodeId(sync),
+                        sync.matchFields() == null ? List.of() : sync.matchFields(),
+                        sync.matchFieldsByTable() == null ? List.of() : sync.matchFieldsByTable().keySet().stream().sorted().toList()));
+            }
+            return List.copyOf(result);
+        }
+    }
+
+    default void prepareTargets(List<Input> targets, List<Prepared> models, List<MatchLayout> layout) {
+        if (!layout.isEmpty()) throw new io.tapstate.core.common.TapstateException(IoError.PIPELINE_STATE_REBUILD_REQUIRED,
+                Map.of("pipeline", targets.getFirst().key().scope().pipelineId()), null);
+        prepareTargets(targets, models);
+    }
+
+    /** A model body is optional for legacy receipts. Losing one invalidates the stopped comparison. */
+    record StoppedBatch(PipelinePreparationInputs authoring, List<Snapshot> receipts, Set<Key> modeled,
+            List<MatchLayout> layout) {
+        public StoppedBatch {
+            receipts = List.copyOf(receipts);
+            modeled = Set.copyOf(modeled);
+            layout = List.copyOf(layout);
+            Objects.requireNonNull(authoring);
+        }
+    }
+
+    /** Store-issued proof for replacing a verified Nest image in the successor transaction. */
+    interface NestReplacement {}
+
+    /** Inputs to a selection-only switch, rechecked against the original receipts at the capture boundary. */
+    record MatchFieldChange(StoppedBatch baseline, PipelinePreparationInputs candidate, List<Input> targets,
+            List<MatchLayout> layout, NestReplacement nest) {
+        public MatchFieldChange(StoppedBatch baseline, PipelinePreparationInputs candidate, List<Input> targets,
+                List<MatchLayout> layout) {
+            this(baseline, candidate, targets, layout, null);
+        }
+
+        public MatchFieldChange withNest(NestReplacement replacement) {
+            return new MatchFieldChange(baseline, candidate, targets, layout, Objects.requireNonNull(replacement));
+        }
+
+        public PipelinePreparationInputs original() { return baseline.authoring(); }
+
+        public MatchFieldChange {
+            targets = List.copyOf(targets);
+            layout = List.copyOf(layout);
+            var original = baseline.authoring();
+            if (baseline.receipts().isEmpty() || targets.size() != baseline.receipts().size()
+                    || original.pipelineHash().equals(candidate.pipelineHash())
+                    || !original.sourceHashes().equals(candidate.sourceHashes())
+                    || !original.selectedTables().equals(candidate.selectedTables())
+                    || !original.directChannels().equals(candidate.directChannels())) {
+                throw new IllegalArgumentException("a match-field switch must preserve the complete source preparation");
+            }
+        }
+    }
+
     record Key(PipelineIntentScope scope,PipelineNode.Purpose purpose,String nodeId,String target) {
         public Key {
             Objects.requireNonNull(scope,"scope"); Objects.requireNonNull(purpose,"purpose");
@@ -65,8 +140,24 @@ public interface SinkPreparationStore {
                 throw new IllegalArgumentException("target preparation requires one original view or sync node and table");
         }
     }
-    record Input(Key key,String modelHash,OnFullLoad policy,boolean fullLoad) {
+    /** An empty selection is the original inferred-key contract. The physical model hash stays independent. */
+    record Input(Key key, String modelHash, OnFullLoad policy, boolean fullLoad, List<String> matchFields,
+            String matchOriginHash) {
+        public Input(Key key, String modelHash, OnFullLoad policy, boolean fullLoad) {
+            this(key, modelHash, policy, fullLoad, List.of(), null);
+        }
+
         public Input {
+            matchFields = List.copyOf(matchFields);
+            // Old development receipts can be inspected, but cannot authorize an explicit selection.
+            if (matchOriginHash != null && (matchFields.isEmpty() || !matchOriginHash.matches("[0-9a-f]{64}"))) {
+                throw new IllegalArgumentException("invalid match origin digest");
+            }
+            if (!matchFields.isEmpty() && (key.purpose() != PipelineNode.Purpose.SYNC
+                    || matchFields.stream().anyMatch(String::isBlank)
+                    || new HashSet<>(matchFields).size() != matchFields.size())) {
+                throw new IllegalArgumentException("invalid ordered sync match fields");
+            }
             Objects.requireNonNull(key,"key"); Objects.requireNonNull(policy,"policy");
             if (modelHash == null || !modelHash.matches("[0-9a-f]{64}")) throw new IllegalArgumentException("target preparation requires a complete model hash");
         }

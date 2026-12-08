@@ -5,6 +5,10 @@ name: Real connectors
 on:
   workflow_call:
     inputs:
+      artifact-lane:
+        description: Namespace for artifacts when multiple suites share one run
+        type: string
+        default: ''
       source-sha:
         required: true
         type: string
@@ -26,6 +30,8 @@ permissions:
   contents: read
 
 env:
+  MAVEN_ARTIFACT_PREFIX: ${{ inputs.artifact-lane && format('{0}-', inputs.artifact-lane) || '' }}
+  NIGHTLY_ARTIFACT_PREFIX: ${{ inputs.artifact-lane && format('{0}-{1}-', inputs.artifact-lane, github.run_attempt) || '' }}
   CONNECTOR_INPUT_MODE: ${{ inputs.connector-inputs }}
   SOURCE_SHA: ${{ inputs.source-sha }}
   NIGHTLY_LANE: ${{ inputs.nightly-lane }}
@@ -34,6 +40,7 @@ jobs:
   connector-plan:
     outputs:
       matrix: ${{ steps.plan.outputs.matrix }}
+      artifact-prefix: ${{ steps.plan.outputs.artifact-prefix }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -43,6 +50,7 @@ jobs:
         id: plan
         run: |
           .github/scripts/connector-witnesses.sh plan ${NIGHTLY_LANE:+--nightly "$NIGHTLY_LANE"} --input-mode "$CONNECTOR_INPUT_MODE" --durations .github/connector-test-durations.json --output "$RUNNER_TEMP/connector-shards.json"
+          echo "artifact-prefix=$NIGHTLY_ARTIFACT_PREFIX" >> "$GITHUB_OUTPUT"
           echo "matrix=$(jq -c '{shard: [.shards[].id]}' "$RUNNER_TEMP/connector-shards.json")" >> "$GITHUB_OUTPUT"
           echo "requires_atlas=$(jq -r '.requires_atlas_fixtures' "$RUNNER_TEMP/connector-shards.json")" >> "$GITHUB_OUTPUT"
           jq -r '.connector_deferrals | "## Deferred external Atlas acceptance\n\(.reason)\nFollow-up: \(.issue)\n", (.classes[] | "- " + .)' "$RUNNER_TEMP/connector-shards.json" >> "$GITHUB_STEP_SUMMARY"
@@ -56,11 +64,14 @@ jobs:
           test -n "$TAPSTATE_ATLAS_STANDARD_URI" || { echo "Missing required Actions secret: TAPSTATE_ATLAS_STANDARD_URI" >&2; exit 1; }
       - uses: actions/upload-artifact@v4
         with:
-          name: connector-shard-plan
+          name: ${{ env.NIGHTLY_ARTIFACT_PREFIX }}connector-shard-plan
           path: ${{ runner.temp }}/connector-shards.json
+          overwrite: true
           if-no-files-found: error
 
   connector-jars:
+    outputs:
+      artifact-prefix: ${{ steps.identity.outputs.artifact-prefix }}
     needs: connector-plan
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -176,17 +187,22 @@ jobs:
         if: env.CONNECTOR_INPUT_MODE == 'upstream'
         run: python3 -B .github/scripts/_connector-inputs.py record --directory "$RUNNER_TEMP/connectors" --mode upstream --source-sha "$SOURCE_SHA"
       - name: Verify selected input identities
-        run: python3 -B .github/scripts/_connector-inputs.py verify --directory "$RUNNER_TEMP/connectors" --mode "$CONNECTOR_INPUT_MODE" --source-sha "$SOURCE_SHA"
+        id: identity
+        run: |
+          python3 -B .github/scripts/_connector-inputs.py verify --directory "$RUNNER_TEMP/connectors" --mode "$CONNECTOR_INPUT_MODE" --source-sha "$SOURCE_SHA"
+          echo "artifact-prefix=$NIGHTLY_ARTIFACT_PREFIX" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v4
         with:
-          name: connector-input-identity
+          name: ${{ env.NIGHTLY_ARTIFACT_PREFIX }}connector-input-identity
           path: ${{ runner.temp }}/connectors/connector-inputs.json
+          overwrite: true
           if-no-files-found: error
           retention-days: 7
       - uses: actions/upload-artifact@v4
         with:
-          name: connector-jars
+          name: ${{ env.NIGHTLY_ARTIFACT_PREFIX }}connector-jars
           path: ${{ runner.temp }}/connectors
+          overwrite: true
           if-no-files-found: error
           compression-level: 0
           retention-days: 7
@@ -223,9 +239,12 @@ jobs:
           sparse-checkout: |
             /.github/scripts/connector-maven-inputs.sh
             /.github/scripts/connector-maven-inputs.py
+            /.github/scripts/nightly-test-entry.py
       - name: Use the preparation scripts for the selected source
         if: inputs.source-sha != github.workflow_sha
-        run: cp .connector-maven-tools/.github/scripts/connector-maven-inputs.{sh,py} .github/scripts/
+        run: |
+          cp .connector-maven-tools/.github/scripts/connector-maven-inputs.{sh,py} .github/scripts/
+          cp .connector-maven-tools/.github/scripts/nightly-test-entry.py .github/scripts/
       - uses: actions/setup-java@v4
         timeout-minutes: 3
         with:
@@ -237,19 +256,19 @@ jobs:
       - uses: actions/download-artifact@v4
         timeout-minutes: 8
         with:
-          name: connector-maven-inputs
+          name: ${{ env.MAVEN_ARTIFACT_PREFIX }}connector-maven-inputs
           github-token: ${{ github.token }}
           run-id: ${{ github.run_id }}
           path: ${{ runner.temp }}/connector-maven/run
       - uses: actions/download-artifact@v4
         timeout-minutes: 2
         with:
-          name: connector-shard-plan
+          name: ${{ needs.connector-plan.outputs.artifact-prefix }}connector-shard-plan
           path: ${{ runner.temp }}
       - uses: actions/download-artifact@v4
         timeout-minutes: 2
         with:
-          name: connector-jars
+          name: ${{ needs.connector-jars.outputs.artifact-prefix }}connector-jars
           path: ${{ runner.temp }}/connectors
       - name: Restore verified Maven dependencies
         timeout-minutes: 5
@@ -266,20 +285,43 @@ jobs:
         env:
           MAVEN_ARGS: -o --settings ${{ runner.temp }}/connector-maven/mirror-settings.xml
         run: mvn -B -Dmaven.repo.local="$RUNNER_TEMP/m2" -DskipTests install
+      - name: Prepare the selected test-entry witness
+        id: test-entry-before
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          python3 -B .github/scripts/nightly-test-entry.py prepare \
+            --plan "$RUNNER_TEMP/connector-shards.json" --shard "$SHARD" --checkpoint "$RUNNER_TEMP/test-entry.json"
       - name: Run this exact connector witness shard
+        id: selected-tests
         timeout-minutes: 45
         # Docker 29 requires a newer API than the pinned testcontainers default.
         env:
           MAVEN_ARGS: -o --settings ${{ runner.temp }}/connector-maven/mirror-settings.xml -Dapi.version=1.44 -Dtapstate.e2e.connectors-dir=${{ runner.temp }}/connectors -Dtapstate.dummy.jar=${{ runner.temp }}/cloud-test-release/connectors/dummy-connector.jar
         run: .github/scripts/connector-witnesses.sh run ${NIGHTLY_LANE:+--nightly "$NIGHTLY_LANE"} --input-mode "$CONNECTOR_INPUT_MODE" --inputs "$RUNNER_TEMP/connectors/connector-inputs.json" --plan "$RUNNER_TEMP/connector-shards.json" --shard "$SHARD" --repo-local "$RUNNER_TEMP/m2"
+      - name: Inspect fresh selected test-entry evidence
+        if: ${{ always() && steps.test-entry-before.outcome == 'success' && steps.selected-tests.outcome != 'skipped' }}
+        id: test-entry
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          python3 -B .github/scripts/nightly-test-entry.py observe \
+            --plan "$RUNNER_TEMP/connector-shards.json" --shard "$SHARD" --checkpoint "$RUNNER_TEMP/test-entry.json"
+      - name: Confirm test entry from fresh reports
+        if: ${{ always() && steps.test-entry.outputs.state == 'entered' }}
+        run: echo 'At least one selected testcase entered on this run and attempt.'
+      - name: Confirm test entry did not start
+        if: ${{ always() && steps.test-entry.outputs.state == 'not-entered' }}
+        run: echo 'The selected test runner stopped before creating its invocation receipt.'
       - name: Admit reports and the sweep's witness ledger
         timeout-minutes: 3
         run: .github/scripts/connector-witnesses.sh pack ${NIGHTLY_LANE:+--nightly "$NIGHTLY_LANE"} --input-mode "$CONNECTOR_INPUT_MODE" --inputs "$RUNNER_TEMP/connectors/connector-inputs.json" --plan "$RUNNER_TEMP/connector-shards.json" --shard "$SHARD" --output "$RUNNER_TEMP/connector-results/$SHARD"
       - uses: actions/upload-artifact@v4
         timeout-minutes: 4
         with:
-          name: connector-results-${{ matrix.shard }}
+          name: ${{ env.NIGHTLY_ARTIFACT_PREFIX }}connector-results-${{ matrix.shard }}
           path: ${{ runner.temp }}/connector-results
+          overwrite: true
           if-no-files-found: error
           retention-days: 7
       - name: The scene where an end-to-end case failed
@@ -287,19 +329,20 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: connector-failure-${{ matrix.shard }}
+          name: ${{ env.NIGHTLY_ARTIFACT_PREFIX }}connector-failure-${{ matrix.shard }}
           path: |
             e2e/target/failure-scenes/
             e2e/target/failsafe-reports/
             e2e/target/witness-ledger.txt
             e2e/target/witness-ledgers/
+          overwrite: true
           if-no-files-found: ignore
           retention-days: 7
 
   # Each input policy has its own non-matrix verdict, including on missing shards.
   real-connectors:
     name: ${{ inputs.connector-inputs == 'release' && 'real-connectors-release' || 'real-connectors' }}
-    needs: [connector-plan, connector-witnesses]
+    needs: [connector-plan, connector-jars, connector-witnesses]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -309,17 +352,31 @@ jobs:
           ref: ${{ inputs.source-sha }}
       - uses: actions/download-artifact@v4
         with:
-          name: connector-input-identity
+          name: ${{ needs.connector-jars.outputs.artifact-prefix }}connector-input-identity
           path: ${{ runner.temp }}/connector-input-identity
       - uses: actions/download-artifact@v4
         with:
-          name: connector-shard-plan
+          name: ${{ needs.connector-plan.outputs.artifact-prefix }}connector-shard-plan
           path: ${{ runner.temp }}
       - uses: actions/download-artifact@v4
         with:
-          pattern: connector-results-*
-          merge-multiple: true
-          path: ${{ runner.temp }}/connector-results
+          pattern: ${{ inputs.artifact-lane && format('{0}-*-', inputs.artifact-lane) || '' }}connector-results-*
+          path: ${{ runner.temp }}/retained-connector-results
+      - name: Read the retained artifact selector from the active workflow
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .nightly-artifact-tools
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: /.github/scripts/nightly-artifact-results.py
+      - name: Select each shard's actual producing attempt
+        env:
+          ARTIFACT_LANE: ${{ inputs.artifact-lane }}
+        run: |
+          python3 -B .nightly-artifact-tools/.github/scripts/nightly-artifact-results.py \
+            --artifacts "$RUNNER_TEMP/retained-connector-results" --output "$RUNNER_TEMP/connector-results" \
+            --plan "$RUNNER_TEMP/connector-shards.json" --lane "$ARTIFACT_LANE" --family connector --attempt "$GITHUB_RUN_ATTEMPT"
       - name: Globally admit every witness and its exact ledger
         run: .github/scripts/connector-witnesses.sh verify ${NIGHTLY_LANE:+--nightly "$NIGHTLY_LANE"} --input-mode "$CONNECTOR_INPUT_MODE" --inputs "$RUNNER_TEMP/connector-input-identity/connector-inputs.json" --plan "$RUNNER_TEMP/connector-shards.json" --artifacts "$RUNNER_TEMP/connector-results" --restore .
       - name: Require successful shard jobs
@@ -335,10 +392,11 @@ jobs:
           fi
       - uses: actions/upload-artifact@v4
         with:
-          name: connector-aggregate
+          name: ${{ env.NIGHTLY_ARTIFACT_PREFIX }}connector-aggregate
           path: |
             e2e/target/failsafe-reports/
             e2e/target/witness-ledger.txt
             e2e/target/witness-ledgers/
+          overwrite: true
           if-no-files-found: error
           retention-days: 7

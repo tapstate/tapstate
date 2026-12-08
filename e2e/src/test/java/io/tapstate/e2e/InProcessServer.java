@@ -4,6 +4,12 @@ import io.tapstate.app.Bootstrap;
 import io.tapstate.app.IsolatedConnectionDiagnostics;
 import io.tapstate.app.ObservationWorkerFixture;
 import io.tapstate.runtime.scheduler.LifecycleActuator;
+import io.tapstate.spi.store.OperatorPlacement;
+import io.tapstate.spi.store.PipelineIntentScope;
+import io.tapstate.spi.store.PipelineIntentSnapshot;
+import io.tapstate.runtime.engine.nest.NestOutputReplay;
+import java.util.function.BiConsumer;
+import io.tapstate.spi.store.WorkloadClaimFence;
 import io.tapstate.testsupport.MongoRenewedTopology;
 import org.springframework.boot.builder.SpringApplicationBuilder;
 import org.springframework.boot.web.server.context.WebServerApplicationContext;
@@ -54,7 +60,7 @@ final class InProcessServer implements ServerHandle {
         this.ownsStagingDirectory = ownsStagingDirectory;
     }
 
-    void inspectStorageNow() throws ReflectiveOperationException {
+    private Object nativeBusiness() throws ReflectiveOperationException {
         Class<?> rootType = Class.forName("io.tapstate.app.StorageRoot");
         var root = context.getBean(rootType);
         var runtimeMethod = rootType.getDeclaredMethod("runtime");
@@ -62,7 +68,66 @@ final class InProcessServer implements ServerHandle {
         var runtime = runtimeMethod.invoke(root);
         var businessMethod = runtime.getClass().getDeclaredMethod("business");
         businessMethod.setAccessible(true);
-        var business = ((java.util.Optional<?>) businessMethod.invoke(runtime)).orElseThrow();
+        return ((java.util.Optional<?>) businessMethod.invoke(runtime)).orElseThrow();
+    }
+
+    @SuppressWarnings("unchecked")
+    Map<OperatorPlacement, Long> inspectStoppedNest(
+            PipelineIntentSnapshot intent, long epoch,
+            BiConsumer<String, NestOutputReplay> visitor) throws ReflectiveOperationException {
+        var business = nativeBusiness();
+        var method = business.getClass().getDeclaredMethod("inspectStoppedNest",
+                PipelineIntentSnapshot.class, long.class,
+                BiConsumer.class);
+        method.setAccessible(true);
+        return (Map<OperatorPlacement, Long>)
+                org.springframework.util.ReflectionUtils.invokeMethod(method, business, intent, epoch, visitor);
+    }
+
+    @SuppressWarnings("unchecked")
+    List<io.tapstate.spi.store.SinkPreparationStore.Input> stoppedSyncPreparations(PipelineIntentSnapshot intent,
+            long epoch, io.tapstate.core.model.PipelineResource candidate) throws ReflectiveOperationException {
+        var business = nativeBusiness();
+        var method = business.getClass().getDeclaredMethod("stoppedSyncPreparations",
+                PipelineIntentSnapshot.class, long.class, io.tapstate.core.model.PipelineResource.class);
+        method.setAccessible(true);
+        return (List<io.tapstate.spi.store.SinkPreparationStore.Input>) org.springframework.util.ReflectionUtils
+                .invokeMethod(method, business, intent, epoch, candidate);
+    }
+
+    @SuppressWarnings("unchecked")
+    Map<String, Long> compareStoppedSyncRows(PipelineIntentSnapshot intent,
+            long epoch, io.tapstate.core.model.PipelineResource candidate) throws ReflectiveOperationException {
+        var business = nativeBusiness();
+        var method = business.getClass().getDeclaredMethod("compareStoppedSyncRows",
+                PipelineIntentSnapshot.class, long.class, io.tapstate.core.model.PipelineResource.class);
+        method.setAccessible(true);
+        return (Map<String, Long>) org.springframework.util.ReflectionUtils
+                .invokeMethod(method, business, intent, epoch, candidate);
+    }
+
+    String prepareStoppedNestRows(PipelineIntentSnapshot intent, long epoch,
+            io.tapstate.core.model.PipelineResource candidate, java.util.function.BiConsumer<String, byte[]> staging)
+            throws ReflectiveOperationException {
+        var business = nativeBusiness();
+        var method = business.getClass().getDeclaredMethod("prepareStoppedNestRows",
+                PipelineIntentSnapshot.class, long.class, io.tapstate.core.model.PipelineResource.class,
+                java.util.function.BiConsumer.class);
+        method.setAccessible(true);
+        return (String) org.springframework.util.ReflectionUtils.invokeMethod(method, business, intent, epoch, candidate, staging);
+    }
+
+    String verifyStoppedNestRows(PipelineIntentSnapshot intent, long epoch,
+            io.tapstate.core.model.PipelineResource candidate) throws ReflectiveOperationException {
+        var business = nativeBusiness();
+        var method = business.getClass().getDeclaredMethod("verifyStoppedNestRows",
+                PipelineIntentSnapshot.class, long.class, io.tapstate.core.model.PipelineResource.class);
+        method.setAccessible(true);
+        return (String) org.springframework.util.ReflectionUtils.invokeMethod(method, business, intent, epoch, candidate);
+    }
+
+    void inspectStorageNow() throws ReflectiveOperationException {
+        var business = nativeBusiness();
         var field = business.getClass().getDeclaredField("storageInspection");
         field.setAccessible(true);
         var inspection = field.get(business);
@@ -281,6 +346,16 @@ final class InProcessServer implements ServerHandle {
                 .filter(owner -> owner.isActive() && belongsToThisServer(owner)).toList());
     }
 
+    void rejectInitialLoadSample(PipelineIntentScope scope, WorkloadClaimFence claim, Runnable beforeRejection) {
+        ObservationWorkerFixture.rejectInitialLoadSample(refreshedContexts.stream()
+                .filter(owner -> owner.isActive() && belongsToThisServer(owner)).toList(), scope, claim, beforeRejection);
+    }
+
+    void awaitStopWorkerIdle(String pipeline) {
+        ObservationWorkerFixture.awaitStopIdle(refreshedContexts.stream()
+                .filter(owner -> owner.isActive() && belongsToThisServer(owner)).toList(), pipeline);
+    }
+
     /** The real scheduled pass, for a case that controls its storage interleaving. */
     Runnable publishingObservations() {
         return synchronousPublishingPass(convergenceDriver());
@@ -371,6 +446,14 @@ final class InProcessServer implements ServerHandle {
         }
         if (publishers.size() != 1) throw new AssertionError("expected one native publisher: " + publishers.size());
         return publishers.getFirst();
+    }
+
+    /** Forces the next scheduled sample to exercise the normal position reader. */
+    void forgetCombinedObservation(String pipeline) throws ReflectiveOperationException {
+        Object sampling = field(field(convergenceDriver(), "scoped"), "observations");
+        var forget = sampling.getClass().getDeclaredMethod("forget", String.class);
+        forget.setAccessible(true);
+        forget.invoke(sampling, pipeline);
     }
 
     /** Hold one real start between committing capture preparation and opening the shared origin. */

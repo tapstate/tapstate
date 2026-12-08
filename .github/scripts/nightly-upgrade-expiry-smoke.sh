@@ -6,7 +6,7 @@ here="$(cd "$(dirname "$0")" && pwd)"
 repo="$(cd "$here/../.." && pwd)"
 workflow="$repo/.github/workflows/nightly-upgrade.yml"
 marker=adapters/adapter-mongo-store/src/main/java/io/tapstate/adapters/mongostore/MigrationError.java
-base="$(git -C "$repo" describe --tags --abbrev=0 HEAD)"
+base="$(git -C "$repo" describe --tags --abbrev=0 --match 'v[0-9]*.[0-9]*.[0-9]*' HEAD)"
 
 if [ ! -f "$workflow" ]; then
     echo "test setup: no upgrade workflow at $workflow" >&2

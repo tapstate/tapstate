@@ -57,7 +57,8 @@ public final class WriteKeyRules {
     private void validatePipeline(PipelineResource p) {
         boolean matchesOnAKey = false;
         for (SyncElement sync : syncElements(p.serve())) {
-            matchesOnAKey |= matchesOnAKey(sync);
+            // An explicit match and its per-table fallbacks are judged against each final stream at publication.
+            matchesOnAKey |= matchesOnAKey(sync) && !sync.hasMatchFields();
         }
         if (!matchesOnAKey) {
             return;
@@ -107,7 +108,7 @@ public final class WriteKeyRules {
         return sync.writeMode() == null || sync.writeMode() == WriteMode.UPSERT;
     }
 
-    private static DslException noKey(String table, String source) {
+    public static DslException noKey(String table, String source) {
         String path = "serve.sync";
         return new DslException(DslError.UPSERT_NEEDS_KEY, path, 0, 0, null,
                 Map.of("table", table, "source", source, "path", path));

@@ -5,8 +5,12 @@ from statistics import median
 import baseline as baseline_schema
 import catalog
 import verdict
+import pressure
 
 CASE_CONDITIONS = baseline_schema.CASE_CONDITIONS
+RUNNER_IDENTITY = ("cpu", "runner_image", "mongo_images")
+# Measurements from the standard x64 hosted tier currently qualify these MemTotal values.
+STANDARD_HOSTED_MEMORY_MIB = {"15701", "15983"}
 ARM_CONDITIONS = ("effective_input_rows", "mongo_topology", "target_delay_millis", "database_conditions",
                   "source_window_protocol")
 OOM_ATTRIBUTIONS = {"observed-java-out-of-memory", "observed-op-oom-kill"}
@@ -53,24 +57,29 @@ def reconcile(manifest, summaries, baseline=None, *, baseline_status=None, batch
             entry = expected[key]
             case = entry["case"]
             effective = {name: value for name, value in entry.items() if name not in {"case", "repeats"}}
+            partial_cdc = (pressure.is_formal(entry) and pressure.has_completed_arm(row)
+                           and row.get("status") != "completed" and not pressure.previously_assessed(row))
             if (row.get("case_version") != case["case_version"] or row.get("run_id") != summary["run_id"] or
-                    (row.get("status") == "completed" and
+                    ((row.get("status") == "completed" or pressure.previously_assessed(row) or partial_cdc) and
                      (row.get("definition_sha256") != case["definition_sha256"] or
                       row.get("effective_load") != effective or
                       row.get("code_sha") != manifest["identity"]["code_sha"] or
-                      not matches_execution(row, manifest["environment"], case)))):
+                      not matches_execution(row, manifest["environment"], case, partial=partial_cdc)))):
                 rows[key] = {"case_id": key[0], "repeat": key[1], "status": "invalid",
                              "reason": "repeat binding mismatch"}
             else:
                 rows[key] = row
     results = []
+    pressure_limits = catalog.read_json(pressure.LIMITS)["limits"]
     for key, entry in expected.items():
         fallback = {"case_id": key[0], "case_version": entry["case"]["case_version"],
                     "repeat": key[1], "status": "missing"}
         row = {**fallback, **rows.get(key, {})}
+        pressure.restore_legacy_regression(row, entry)
         observed = row if key in rows else None
         if observed and batch_conditions and baseline and baseline.get("schema_version") == baseline_schema.SOURCE_SCHEMA:
-            observed = {**row, "runner": batch_conditions.get(case_batches[key[0]], {})}
+            observed = {**row, "runner": runner_identity(
+                row, batch_conditions.get(case_batches[key[0]], {}), snapshot=row.get("mode") == "snapshot")}
         outcome = observed or row
         failures = memory_failures(outcome, baseline, manifest["environment"])
         checks = source_memory_checks(outcome, baseline, manifest["environment"])
@@ -84,6 +93,8 @@ def reconcile(manifest, summaries, baseline=None, *, baseline_status=None, batch
                 if row.get("reason"):
                     row["reason_before_memory_failure"] = row["reason"]
                 row.update(status="failed", last_stage="memory", reason=failures[0]["reason"])
+        row.pop("pressure_checks", None)
+        pressure.evaluate(row, entry, pressure_limits, manifest["environment"])
         if observed is not None and observed["status"] != row["status"]:
             observed["status"] = row["status"]
         comparison = compare(observed, baseline, manifest["environment"])
@@ -96,6 +107,15 @@ def reconcile(manifest, summaries, baseline=None, *, baseline_status=None, batch
             "environment": manifest["environment"], "baseline_id": baseline["id"] if baseline else None,
             "baseline_kind": baseline["kind"] if baseline else None, "errors": errors, "results": results,
             "statistics": summarize_repeats(results), "case_verdicts": verdict.case_verdicts(results, baseline)}
+    if snapshots := snapshot_coverage(results, entries, result["case_verdicts"]):
+        result["snapshot_coverage"] = snapshots
+        without_completion = {case_id for case_id, coverage in snapshots.items() if not coverage["comparable"]
+                              and any(metric["metric"] == "completion_ms"
+                                      for metric in result["case_verdicts"][case_id]["metrics"])}
+        if without_completion:
+            result["case_verdicts"] = verdict.case_verdicts(results, baseline, without_completion=without_completion)
+    if cdc := pressure.case_coverage(results, entries):
+        result["cdc_coverage"] = cdc
     if baseline_status is not None:
         result["baseline"] = baseline_status
     if "github_attempt" in manifest:
@@ -103,18 +123,66 @@ def reconcile(manifest, summaries, baseline=None, *, baseline_status=None, batch
     return result
 
 
-def matches_execution(row, profile, case):
+def snapshot_coverage(results, entries, verdicts):
+    by_case = {}
+    for row in results:
+        by_case.setdefault(row["case_id"], []).append(row)
+    coverage = {}
+    for entry in entries:
+        case = entry["case"]
+        if entry.get("scale") != "formal" or case.get("phase") != "snapshot":
+            continue
+        case_id = case["id"]
+        repeats = by_case[case_id]
+        observed_arms = set().union(*(arms_for(row) for row in repeats if row.get("status") == "completed"))
+        expected_arms = 2 if "paired-control" in case.get("tags", []) else 1
+        complete_evidence = len(repeats) == entry["repeats"] == 3 and len(observed_arms) == expected_arms and all(
+            row.get("status") == "completed" and arms_for(row).keys() == observed_arms
+            and all(snapshot_qualified(arm) for arm in arms_for(row).values()) for row in repeats
+        )
+        compared = {name for name in observed_arms if all(
+            "completion_ms" in row["comparisons"].get("arms", {}).get(name, {}) for row in repeats
+        )} if complete_evidence else set()
+        qualified = verdicts[case_id]["metrics"]
+        eligible = {m["arm"] for m in qualified if m["metric"] == "completion_ms"}
+        regression = any(m["arm"] in compared and m["metric"] == "completion_ms"
+                         and m["status"] == "suspected-regression" for m in qualified)
+        reasons = []
+        if not complete_evidence:
+            reasons.append("insufficient-snapshot-evidence")
+        elif compared != observed_arms:
+            reasons.extend(sorted({str(row["comparisons"].get("primary_reason", "reference-unavailable"))
+                                   for row in repeats
+                                   if any("completion_ms" not in row["comparisons"].get("arms", {}).get(arm, {})
+                                          for arm in observed_arms)}))
+        coverage[case_id] = {"comparable": bool(compared), "complete": bool(compared) and compared == observed_arms,
+                             "reasons": reasons, "automatic_verdict": regression or
+                             (bool(eligible) and eligible == observed_arms == compared)}
+    return coverage
+
+
+def snapshot_qualified(arm):
+    return ("target_readback_rows" in arm or arm.get("target_readback") == "verified"
+            or arm.get("content_witness", {}).get("scope") == "separate-observer-run") and any(
+        metric == "completion_nanos" for metric, _, _ in eligible_metrics(arm) if "snapshot_completion" in arm
+    )
+
+
+def matches_execution(row, profile, case, *, partial=False):
     if row.get("environment_profile") != profile:
         return False
+    expected_heap = row.get("effective_load", {}).get("op_heap_limit_mib")
     arms = row.get("paired_arms")
     if arms is None:
-        return "paired-control" not in case.get("tags", [])
+        return ("paired-control" not in case.get("tags", [])
+                and (expected_heap is None or row.get("op_heap_limit_mib") == expected_heap))
     if not isinstance(arms, dict) or not arms:
         return False
-    if "paired-control" in case.get("tags", []) and len(arms) != 2:
+    if "paired-control" in case.get("tags", []) and (len(arms) > 2 if partial else len(arms) != 2):
         return False
     arm_fields = ("case_id", "environment_profile", "code_sha", "run_id", "repeat", *CASE_CONDITIONS)
-    return all(isinstance(arm, dict) and arm.get("status") == "completed"
+    return all(isinstance(arm, dict) and (partial or arm.get("status") == "completed")
+               and (expected_heap is None or arm.get("op_heap_limit_mib") == expected_heap)
                and all(arm.get(field) == row.get(field) for field in arm_fields) for arm in arms.values())
 
 
@@ -362,8 +430,12 @@ def compare_reference(row, reference, kind, policy):
     result = {"reference": reference["measurement"], "rules_version": policy.get("version")}
     rules = policy.get("cases", {}).get(row["case_id"], {})
     conditions = reference["conditions"]
-    if not matches_reference(row, reference):
-        return {**result, "status": "incompatible"}
+    strict = matches_reference(row, reference)
+    snapshot_tier = (row.get("mode") == "snapshot" and row.get("scale") == "formal"
+                     and "snapshot_tier" in conditions["runner"])
+    same_tier = snapshot_tier and matches_snapshot_tier(row, reference)
+    if not strict and not same_tier:
+        return {**result, "status": "incompatible", "primary_reason": "incompatible-conditions"}
     comparisons = {}
     unavailable = {}
     for name, arm in arms_for(row).items():
@@ -372,6 +444,11 @@ def compare_reference(row, reference, kind, policy):
         groups_by_metric = reference["arms"][name]["metrics"]
         arm_results = {}
         for metric, value, binding in source_metrics(arm):
+            if not strict and metric != "completion_ms":
+                continue
+            primary = snapshot_tier and metric == "completion_ms"
+            if primary and (not same_tier or not snapshot_qualified(arm)):
+                continue
             match = [group for group in groups_by_metric.get(metric, ()) if group["availability"] == "measured"
                      and metric_binding_matches(group, binding)]
             if len(match) != 1:
@@ -382,6 +459,9 @@ def compare_reference(row, reference, kind, policy):
             else:
                 ratio(arm_results, metric, value, median, binding["source"],
                       {"case": conditions, **binding}, validator=finite_observation)
+            if primary and metric in arm_results:
+                cpu = row["runner"].get("cpu")
+                arm_results[metric]["automatic_eligible"] = bool(cpu and cpu.lower() != "unknown" and cpu == conditions["runner"]["cpu"])
         if arm_results:
             comparisons[name] = arm_results
     if unavailable:
@@ -396,10 +476,40 @@ def compare_reference(row, reference, kind, policy):
     return {**result, "status": status, "arms": comparisons}
 
 
-def matches_reference(row, reference):
+def runner_identity(row, batch, *, snapshot):
+    identity = {key: batch[key] for key in RUNNER_IDENTITY if key in batch}
+    if not snapshot:
+        return identity
+    environment = row.get("environment", {})
+    if (row.get("environment_profile") == "ubuntu-24.04-x64-op"
+            and environment.get("arch") == "amd64" and batch.get("architecture") == "x86_64"
+            and environment.get("cpu_count") == 4 and batch.get("cpu_count") == "4"
+            and str(batch.get("memory_mib")) in STANDARD_HOSTED_MEMORY_MIB
+            and environment.get("jdk") and (batch.get("java") or "").startswith('openjdk version "'
+                + environment["jdk"].split("+", 1)[0] + '"')
+            and identity.get("mongo_images") and identity.get("runner_image")):
+        identity["snapshot_tier"] = {"name": "github-ubuntu24-x64-4vcpu-16gb-v1", "jdk": environment["jdk"]}
+        identity["memory_mib"] = int(batch["memory_mib"])
+    return identity
+
+
+def matches_snapshot_tier(row, reference):
     conditions = reference["conditions"]
-    return (arms_for(row).keys() == reference["arms"].keys()
-            and all(row.get(key) == conditions[key] for key in (*CASE_CONDITIONS, "runner", "environment_profile")))
+    expected, actual = conditions["runner"], row.get("runner", {})
+    return ("snapshot_tier" in expected and expected["snapshot_tier"] == actual.get("snapshot_tier")
+            and expected["mongo_images"] == actual.get("mongo_images")
+            and arms_for(row).keys() == reference["arms"].keys()
+            and all(row.get(key) == conditions[key] for key in (*CASE_CONDITIONS, "environment_profile")))
+
+
+def matches_reference(row, reference, *, source=False):
+    conditions = reference["conditions"]
+    expected, actual = conditions["runner"], row.get("runner", {})
+    if not source:
+        expected = {key: expected.get(key) for key in RUNNER_IDENTITY}
+        actual = {key: actual.get(key) for key in RUNNER_IDENTITY}
+    return (expected == actual and arms_for(row).keys() == reference["arms"].keys()
+            and all(row.get(key) == conditions[key] for key in (*CASE_CONDITIONS, "environment_profile")))
 
 
 def metric_binding_matches(stored, observed):
@@ -409,6 +519,8 @@ def metric_binding_matches(stored, observed):
 def source_metrics(arm):
     """Convert eligible observations into the units carried by a versioned reference."""
     facts = {key: arm[key] for key in ARM_CONDITIONS if arm.get(key) is not None}
+    if arm.get("mode") == "snapshot" and arm.get("connector_sha256_by_id"):
+        facts["connector_sha256_by_id"] = arm["connector_sha256_by_id"]
     resources = arm.get("resources", {})
     for metric, value, source in eligible_metrics(arm):
         if not valid_metric_value(metric, value):

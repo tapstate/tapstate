@@ -49,6 +49,25 @@ class PerfReportTest(unittest.TestCase):
         self.assertEqual({"snapshot.rss_peak_kib"}, set(comparisons["arms"]["single"]))
         self.assertAlmostEqual(0.20, comparisons["arms"]["single"]["snapshot.rss_peak_kib"]["change_ratio"])
 
+    def test_configured_op_heap_binds_repeat_and_historical_comparison(self):
+        self.manifest["batches"][0]["entries"][0]["op_heap_limit_mib"] = 1536
+        self.manifest.pop("manifest_sha256")
+        self.manifest["manifest_sha256"] = catalog.digest(self.manifest)
+        self.summary["manifest_sha256"] = self.manifest["manifest_sha256"]
+        self.row["effective_load"]["op_heap_limit_mib"] = 1536
+
+        self.row["op_heap_limit_mib"] = 768
+        rejected = report.reconcile(self.manifest, [self.summary], self.baseline)["results"][0]
+        self.assertEqual(("invalid", "repeat binding mismatch"), (rejected["status"], rejected["reason"]))
+
+        self.row["op_heap_limit_mib"] = 1536
+        accepted = report.reconcile(self.manifest, [self.summary], self.baseline)["results"][0]
+        self.assertEqual("completed", accepted["status"])
+        self.assertIsNone(report.compatible_case(accepted, self.baseline, "fixture-env"))
+        reference = self.baseline["cases"][self.row["case_id"]]
+        reference["effective_load"]["op_heap_limit_mib"] = 1536
+        self.assertIs(reference, report.compatible_case(accepted, self.baseline, "fixture-env"))
+
     def test_backlog_comparison_uses_verified_callbacks_and_binds_the_protocol(self):
         self.row.update(mode="backlog-throughput", measurement_status="eligible",
                         backlog_probe={"protocol": "mongo-backlog-pdk-ack-v1"},
@@ -81,6 +100,16 @@ class PerfReportTest(unittest.TestCase):
         self.assertEqual("snapshot source reads and target writer acknowledgements", binding["source"])
         self.row["snapshot_completion"] = {"status": "insufficient"}
         self.assertNotIn("completion_ms", {metric for metric, _, _ in report.source_metrics(self.row)})
+
+    def test_insufficient_formal_snapshot_evidence_blocks_automatic_regression(self):
+        case_id = "copy.snapshot.basic.standard"
+        entries = [{"case": {"id": case_id, "phase": "snapshot"}, "scale": "formal", "repeats": 3}]
+        rows = [{"case_id": case_id, "status": "completed", "mode": "snapshot"} for _ in range(2)]
+        verdicts = {case_id: {"metrics": [{"arm": "single", "metric": "completion_ms",
+                                           "status": "suspected-regression"}], "comparison": "suspected-regression"}}
+        coverage = report.snapshot_coverage(rows, entries, verdicts)[case_id]
+        self.assertFalse(coverage["comparable"])
+        self.assertFalse(coverage["automatic_verdict"])
 
     def test_duplicate_repeat_invalidates_observation(self):
         result = report.reconcile(self.manifest, [self.summary, self.summary], self.baseline)

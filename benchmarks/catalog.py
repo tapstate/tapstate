@@ -49,6 +49,8 @@ def resolve_case(case, contracts, spec):
         "memory": contracts["memory"],
         "eligibility": contracts["eligibility"],
     }
+    if case["phase"] != "snapshot":
+        definition["fixed_pressure"] = contracts["fixed_pressure"]
     if "memory-regression" in case["tags"]:
         definition["memory_profile"] = contracts["memory_profile"]
     if case["source"] == "mongodb":

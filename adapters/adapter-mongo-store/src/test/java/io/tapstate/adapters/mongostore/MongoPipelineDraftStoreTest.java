@@ -209,7 +209,10 @@ class MongoPipelineDraftStoreTest {
         PipelineDraft draft = new PipelineDraft("orders", 1, 3, PipelineDraft.Mode.DAG,
                 "Orders", "draft", new PipelineDraft.Graph(
                         List.of(new PipelineDraft.Node("source", "source", "crm", "orders",
-                                Map.of("selected", true), Map.of("label", "Orders"))),
+                                Map.of("selected", true), Map.of("label", "Orders")),
+                                new PipelineDraft.Node("target", "target", "warehouse", "archive",
+                                        Map.of("matchFields", List.of("tenant", "ref"), "matchFieldsByTable",
+                                                Map.of("archive", List.of("tenant", "serial"))), Map.of())),
                         List.of(), new PipelineDraft.Viewport(1, 2, 0.75), Map.of("crm", Map.of("preImage", false))), null,
                 "hash-1", 2L, "hash-1", Instant.parse("2026-09-21T00:00:00Z"),
                 Instant.parse("2026-09-21T01:00:00Z"), "author");
@@ -280,6 +283,46 @@ class MongoPipelineDraftStoreTest {
         assertThat(storedTransforms.get(1)).doesNotContainKey("softDelete");
         assertThat(MongoPipelineDraftStore.fromDocument(stored)).isEqualTo(draft);
         assertThat(new EncryptedDraftCodec(mock(SourceConfigCipherProvider.class)).capture(draft)).isEqualTo(draft);
+    }
+
+    @Test
+    void preservesOrderedAlternativeMatchesInLegacyAndEncryptedDraftBodies() {
+        var alternatives = List.of(Map.of("hub.id", "hub.code"),
+                Map.of("legacy.id", "legacy.code", "$tenant", "$tenant"));
+        var relation = new PipelineDraft.Relation(List.of(new PipelineDraft.FieldPair("code", "code")),
+                PipelineDraft.Shape.OBJECT, "location", List.of("id"), List.of(), null, null, alternatives);
+        var wizard = new PipelineDraft.Wizard(
+                new PipelineDraft.Root("root", "source", "transactions", List.of("id"), List.of()),
+                List.of(new PipelineDraft.Related("locations", "root", "source", "locations", relation, List.of())),
+                List.of(), null);
+        var draft = new PipelineDraft("orders", 1, 1, PipelineDraft.Mode.WIZARD,
+                "Orders", null, null, wizard, null, null, null, Instant.EPOCH, Instant.EPOCH, "author");
+
+        Document stored = MongoPipelineDraftStore.toDocument(draft);
+        Document storedRelation = stored.get("wizard", Document.class).getList("related", Document.class)
+                .getFirst().get("relation", Document.class);
+        List<?> storedAlternatives = (List<?>) storedRelation.get("orOn");
+        Document firstPair = (Document) ((List<?>) storedAlternatives.getFirst()).getFirst();
+        assertThat(firstPair).containsEntry("childField", "hub.id").containsEntry("parentField", "hub.code");
+        assertThat(firstPair).containsOnlyKeys("childField", "parentField");
+        assertThat(MongoPipelineDraftStore.fromDocument(stored)).isEqualTo(draft);
+        var captured = new EncryptedDraftCodec(mock(SourceConfigCipherProvider.class)).capture(draft);
+        assertThat(captured).isEqualTo(draft);
+        assertThat(captured.wizard().related().getFirst().relation().orOn())
+                .containsExactlyElementsOf(alternatives);
+        var codec = new EncryptedDraftCodec(SourceConfigCipherProvider.fixed(new SourceConfigCipher(new byte[32])));
+        Document encrypted = codec.encode(draft, mock(ClientSession.class));
+        assertThat(encrypted.get("body")).isInstanceOf(String.class);
+        assertThat(encrypted.toJson()).doesNotContain("hub.id", "legacy.id", "$tenant");
+        assertThat(codec.decode(encrypted)).isEqualTo(draft);
+
+        storedRelation.remove("orOn");
+        PipelineDraft legacy = MongoPipelineDraftStore.fromDocument(stored);
+        assertThat(legacy.wizard().related().getFirst().relation().orOn()).isNull();
+        Document rewritten = MongoPipelineDraftStore.toDocument(legacy).get("wizard", Document.class)
+                .getList("related", Document.class).getFirst().get("relation", Document.class);
+        assertThat(rewritten).doesNotContainKey("orOn");
+        assertThat(new EncryptedDraftCodec(mock(SourceConfigCipherProvider.class)).capture(legacy)).isEqualTo(legacy);
     }
 
     @Test

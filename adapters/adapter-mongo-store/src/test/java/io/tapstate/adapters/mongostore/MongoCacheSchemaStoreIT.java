@@ -78,6 +78,51 @@ class MongoCacheSchemaStoreIT {
         });
     }
 
+    @Test void oldNativeReadersSeeCanonicalTablesAndNewReadersJoinOnlyTheirPublishedEvidence() {
+        withFixture(f -> {
+            var key = List.of("tenant", "number");
+            var table = new SourceTable("orders",
+                    key.stream().map(name -> new SourceField(name, "bigint", TapstateType.INT64)).toList(),
+                    List.of(), List.of(new SourceIndex("uq_order", key, true)), 3L, List.of(key));
+            var peer = new SourceTable("returns", table.fields(), List.of(), table.indexes());
+            var source = new DiscoveredSourceModel("src", "mysql", 1L, new SourceModel(List.of(table, peer)));
+            var store = f.store();
+            store.save(source);
+            assertThat(store.get("src")).contains(source);
+            assertThat(f.domain().admittedStartSchemas(SCOPE, ACTIVE).get("src")).contains(source);
+            var header = f.envelope("src");
+            var generation = header.getString(MongoSchemaStore.GENERATION);
+            var oldRows = f.rows().find(new Document("_id", MongoCacheSchemaStore.ownedKeys("src"))
+                    .append(MongoSchemaStore.GENERATION, generation)).sort(new Document("order", 1)).into(new ArrayList<>());
+            assertThat(oldRows).hasSize(2).allSatisfy(row -> assertThat(row).doesNotContainKey("requiredUniqueKeys"));
+            var legacyTable = new SourceTable("orders", table.fields(), List.of(), table.indexes(), 3L);
+            var legacy = new SourceModel(List.of(legacyTable, peer));
+            assertThat(MongoSchemaStore.toDiscovered(header, oldRows).model()).isEqualTo(legacy);
+            var evidence = new Document("_id", "." + oldRows.getFirst().getString("_id"));
+            f.rows().updateOne(evidence, new Document("$set", new Document("name", "returns")));
+            assertUnreadable(() -> store.get("src"));
+            store.save(new DiscoveredSourceModel("src", "mysql", 2L, legacy));
+            assertThat(store.get("src").orElseThrow().model()).isEqualTo(legacy);
+            assertThat(f.rows().countDocuments()).isEqualTo(3);
+        });
+    }
+
+    @Test void discoveryFeedOnlyEmitsPublishedEnvelopesForTheCurrentCacheOwner() {
+        withFixture(f -> {
+            var store = f.store();
+            try (var publications = store.watchPublications()) {
+                store.save(discovery("ours", "initial", 1));
+                assertThat(publications.poll()).containsExactly("ours");
+                var foreign = new Document(f.envelope("ours")).append("_id", "foreign");
+                foreign.get("cacheScope", Document.class).put("cacheIncarnation", "another-owner");
+                f.rows().insertOne(new Document("_id", "foreign"));
+                f.rows().replaceOne(new Document("_id", "foreign"), foreign);
+                store.save(discovery("other-source", "current", 2));
+                assertThat(publications.poll()).containsExactly("other-source");
+            }
+        });
+    }
+
     @Test void anEmptyCompleteDiscoveryIsDistinctFromAnUnpublishedPendingEnvelope() {
         withFixture(f -> {
             var empty = new DiscoveredSourceModel("source-a", "example", 1L, new SourceModel(List.of()));

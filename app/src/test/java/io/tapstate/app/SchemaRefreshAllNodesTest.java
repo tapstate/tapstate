@@ -1,5 +1,6 @@
 package io.tapstate.app;
 
+import io.tapstate.adapters.transform.JsOutputAnalysis;
 import io.tapstate.control.core.ApplyService;
 import io.tapstate.control.core.ArtifactDraft;
 import io.tapstate.control.core.ArtifactOutcome;
@@ -10,9 +11,12 @@ import io.tapstate.core.catalog.TapstateCatalog;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.common.TapstateType;
 import io.tapstate.core.dsl.DslParser;
+import io.tapstate.core.dsl.NodeColumns;
+import io.tapstate.core.dsl.NodeModelDerivation;
 import io.tapstate.core.lifecycle.DesiredState;
 import io.tapstate.core.lifecycle.PipelineState;
 import io.tapstate.core.lifecycle.StateJson;
+import io.tapstate.core.model.PipelineResource;
 import io.tapstate.core.model.SourceMode;
 import io.tapstate.core.model.SourceResource;
 import io.tapstate.core.model.TableRef;
@@ -47,6 +51,457 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 class SchemaRefreshAllNodesTest {
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void publicationQueryAndStartUseTheSameMapModelAndRetainLegacyScriptHistory(boolean script) {
+        InMemoryStorePort store = new InMemoryStorePort();
+        DslParser parser = new DslParser();
+        DRAFTS.subList(0, 2).forEach(draft -> store.artifacts().save(parser.parse(draft.content())));
+        String pipelineText = """
+                version: tapstate/v1
+                kind: pipeline
+                id: shared_models
+                source: orders_src
+                transforms:
+                  - { id: mapped, from: orders_src, type: map, fields: { order_no: "$id" } }
+                serve:
+                  from: mapped
+                  sync: [{ source: views }]
+                """;
+        if (script) {
+            pipelineText = pipelineText.replace("transforms:\n", "transforms:\n  - { id: legacy_script, from: orders_src, type: js, script: 'function process(record) { return record; }' }\n")
+                    .replace("id: mapped, from: orders_src", "id: mapped, from: legacy_script");
+        }
+        store.artifacts().save(parser.parse(pipelineText));
+        discover(store, false);
+        var audit = new AuditGate(record -> {}, Clock.systemUTC());
+        var schemas = new StoreBackedDerivedSchemas(store, audit);
+        var source = new StoreBackedDagSource(store);
+
+        DerivedSchema oldPin = null;
+        if (script) {
+            // File the version using the pre-AST derivation and the original history writer.
+            var resource = (PipelineResource) store.artifacts().get("shared_models").orElseThrow();
+            var table = store.schemas().get("orders_src").orElseThrow().model().tables().getFirst();
+            var vertex = new NodeModelDerivation.SourceNode("orders_src.orders", "orders_src", "orders_src",
+                    "orders", "orders", NodeColumns.known(SourceSchemaCopy.columnsOf(table)));
+            var prior = NodeModelDerivation.derive(resource, List.of(vertex), java.util.Set.of("orders_src"),
+                    Map.of(), false).nodes().get("legacy_script");
+            var history = store.derivedSchemas();
+            new StepSchemaRecord(history).record("shared_models", "legacy_script", prior.output(), prior.inputs(),
+                    prior.authored(), prior.inherited());
+            oldPin = history.latest("shared_models", "legacy_script").orElseThrow();
+            history.pin("shared_models", "legacy_script", oldPin.version());
+        }
+        String process = "function process(record) { return record; }";
+        try (var derivation = org.mockito.Mockito.mockStatic(NodeModelDerivation.class, org.mockito.Mockito.CALLS_REAL_METHODS);
+                var parsing = org.mockito.Mockito.mockStatic(JsOutputAnalysis.class, org.mockito.Mockito.CALLS_REAL_METHODS)) {
+            var answers = new ArrayList<NodeModelDerivation.EvidenceResult>();
+            if (script) {
+                derivation.when(() -> NodeModelDerivation.deriveForRecording(any(), any(), any(), any(),
+                        org.mockito.ArgumentMatchers.anyBoolean(), any(), any())).thenAnswer(call -> {
+                    var answer = (NodeModelDerivation.EvidenceResult) call.callRealMethod();
+                    answers.add(answer);
+                    return answer;
+                });
+            }
+            schemas.derive("shared_models");
+            if (script) {
+                parsing.verify(() -> JsOutputAnalysis.prepare(process));
+                assertThat(answers).singleElement().satisfies(answer -> {
+                    assertThat(answer.outputs().get("legacy_script").identities())
+                            .anyMatch(candidate -> candidate.matches(List.of("id")));
+                    assertThat(answer.outputs().get("mapped").identities())
+                            .anyMatch(candidate -> candidate.matches(List.of("order_no")));
+                });
+            } else {
+                parsing.verifyNoInteractions();
+                derivation.verify(() -> NodeModelDerivation.derive(any(), any(), any(), any(),
+                        org.mockito.ArgumentMatchers.anyBoolean()));
+            }
+        }
+        var published = store.derivedSchemas().latest("shared_models", "mapped").orElseThrow();
+        assertThat(published.schema()).containsKey("order_no").doesNotContainKey("id");
+        var historicalScript = store.derivedSchemas().latest("shared_models", "legacy_script");
+        if (script) {
+            assertThat(historicalScript).contains(oldPin);
+            assertThat(store.derivedSchemas().pinned("shared_models", "legacy_script")).contains(oldPin);
+            assertThat(historicalScript).get().extracting(DerivedSchema::derivedBy).isEqualTo("carried-through-1");
+            var inputs = new DraftModelInputs(store.artifacts(), store.schemas());
+            var saved = (io.tapstate.core.model.PipelineResource) store.artifacts().get("shared_models").orElseThrow();
+            var branch = new io.tapstate.control.core.PipelineDraftCompiler.ModelBranch(saved,
+                    List.of(io.tapstate.core.model.FromRef.literal("legacy_script")), null);
+            var plan = source.forDraftModels(inputs).draftModelOutputs("legacy_script", branch, inputs, null).getFirst();
+            var edit = (Map<?, ?>) io.tapstate.core.common.JsonReader.parse(plan.deriveJson().get());
+            assertThat(((Map<?, ?>) edit.get("fieldEvidence")).keySet()).isEqualTo(historicalScript.orElseThrow().schema().keySet());
+            var cases = (Map<?, ?>) ((Map<?, ?>) edit.get("scriptExits")).get("legacy_script");
+            assertThat(((Number) ((Map<?, ?>) cases.get("INSERT")).get("maxEmissions")).intValue()).isOne();
+            schemas.derive("shared_models");
+            assertThat(store.derivedSchemas().latest("shared_models", "legacy_script")).isEqualTo(historicalScript);
+            assertThat(store.derivedSchemas().pinned("shared_models", "legacy_script")).contains(oldPin);
+        }
+        assertThat(source.derivedNodesOf("shared_models").get("mapped").columns()).isEqualTo(published.schema());
+        assertThat(store.derivedSchemas().latest("shared_models", "mapped")).contains(published);
+        assertThat(store.derivedSchemas().pinned("shared_models", "mapped")).isEmpty();
+
+        OpenRingGenerations.forSources(store, "orders_src");
+        try (var parsing = org.mockito.Mockito.mockStatic(JsOutputAnalysis.class, org.mockito.Mockito.CALLS_REAL_METHODS)) {
+            source.dagFor("shared_models");
+            if (script) parsing.verify(() -> JsOutputAnalysis.prepare(process));
+            else parsing.verifyNoInteractions();
+        }
+
+        assertThat(store.derivedSchemas().latest("shared_models", "mapped")).contains(published);
+        assertThat(store.derivedSchemas().pinned("shared_models", "mapped")).contains(published);
+        assertThat(source.derivedNodesOf("shared_models").get("mapped").columns()).isEqualTo(published.schema());
+        if (script) {
+            assertThat(store.derivedSchemas().latest("shared_models", "legacy_script")).isEqualTo(historicalScript);
+            assertThat(store.derivedSchemas().pinned("shared_models", "legacy_script")).isEqualTo(historicalScript);
+        }
+    }
+
+    @Test
+    void separateWritersCannotReplayTheSameMoveThroughTwoNamesForOneCollection() {
+        var store = new InMemoryStorePort();
+        var audit = new AuditGate(record -> {}, Clock.systemUTC());
+        var apply = new ApplyService(TapstateCatalog::load, store.artifacts(), audit, store.schemas(),
+                PlanAdvisories.none(), new StoreBackedDerivedSchemas(store, audit));
+        var parser = new DslParser();
+        store.artifacts().save(parser.parse(DRAFTS.getFirst().content()));
+        var target = DRAFTS.get(1).content();
+        store.artifacts().save(parser.parse(target.replace("uri: u", "uri: 'mongodb://a,b/orders'")));
+        store.artifacts().save(parser.parse(target.replace("id: views", "id: peer")
+                .replace("uri: u", "uri: 'mongodb://B:27017,c/orders'")));
+        discover(store, false);
+        String definition = """
+                version: tapstate/v1
+                kind: pipeline
+                id: replicated_orders
+                source: orders_src
+                serve:
+                  from: orders
+                  sync:
+                    - { id: legacy, source: peer, rename: { map: { orders: live_orders } } }
+                    - { id: selected, source: views, rename: { prefix: live_ }, match_fields: [id] }
+                """;
+        var pipeline = (PipelineResource) parser.parse(definition);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> apply.planDraftPublication("alice", pipeline))
+                .isInstanceOfSatisfying(io.tapstate.core.dsl.DslException.class, failure ->
+                        assertThat(failure.path()).isEqualTo("selected.live_orders.match_fields"));
+        store.artifacts().save(pipeline);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> new StoreBackedDagSource(store).prepareStart(pipeline.id(), "default"))
+                .isInstanceOfSatisfying(io.tapstate.core.dsl.DslException.class, failure ->
+                        assertThat(failure.path()).isEqualTo("selected.live_orders.match_fields"));
+        var independent = parser.parse(definition.replace("orders: live_orders", "orders: archive_orders"));
+        assertThat(apply.planDraftPublication("alice", independent).artifacts()).hasSize(1);
+        // One replica set can be reached through entirely different seed lists or DNS aliases.
+        for (String alias : List.of("mongodb://c/orders", "mongodb://c")) {
+            store.artifacts().save(parser.parse(target.replace("id: views", "id: peer")
+                    .replace("uri: u", "uri: '" + alias + "'")));
+            org.assertj.core.api.Assertions.assertThatThrownBy(() -> apply.planDraftPublication("alice", pipeline))
+                    .isInstanceOfSatisfying(io.tapstate.core.dsl.DslException.class, failure ->
+                            assertThat(failure.path()).isEqualTo("selected.live_orders.match_fields"));
+            assertThat(apply.planDraftPublication("alice", independent).artifacts()).hasSize(1);
+        }
+        store.artifacts().save(parser.parse(target.replace("id: views", "id: peer")
+                .replace("uri: u", "uri: 'mongodb://b/other'")));
+        assertThat(apply.planDraftPublication("alice", pipeline).artifacts()).hasSize(1);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void movingOnlyThePeerConnectionCannotMakeTwoWritersShareTheSameCollection(boolean typed) {
+        var store = new InMemoryStorePort();
+        var audit = new AuditGate(record -> {}, Clock.systemUTC());
+        var schemas = org.mockito.Mockito.spy(new StoreBackedDerivedSchemas(store, audit));
+        var apply = new ApplyService(TapstateCatalog::load, store.artifacts(), audit, store.schemas(),
+                PlanAdvisories.none(), schemas);
+        var parser = new DslParser();
+        store.artifacts().save(parser.parse(DRAFTS.getFirst().content()));
+        var target = DRAFTS.get(1).content().replace("uri: u", "uri: 'mongodb://a/orders'");
+        store.artifacts().save(parser.parse(target));
+        var peer = target.replace("id: views", "id: peer").replace("a/orders", "b/archive");
+        var original = parser.parse(peer);
+        store.artifacts().save(original);
+        discover(store, false);
+        String delivery = """
+                sync:
+                  - {id: legacy, source: peer, rename: {map: {orders: live_orders}}}
+                  - {id: selected, source: views, rename: {prefix: live_}, match_fields: [id]}
+                """;
+        if (!typed) store.artifacts().save(parser.parse("version: tapstate/v1\nkind: serve\nid: delivery\n" + delivery));
+        String definition = """
+                version: tapstate/v1
+                kind: pipeline
+                id: replicated_orders
+                source: orders_src
+                serve:
+                  from: orders
+                """ + (typed ? delivery.indent(2) : "  use: delivery\n");
+        var pipeline = parser.parse(definition);
+        assertThat(apply.planDraftPublication("alice", pipeline).artifacts()).hasSize(1);
+        store.artifacts().save(pipeline);
+        var upstream = DRAFTS.getFirst().content().replace("host: h", "host: another");
+        apply.plan(List.of(new ArtifactDraft("orders_src", upstream)));
+        org.mockito.Mockito.verify(schemas, org.mockito.Mockito.never()).sameTargetDatabase(any(), any());
+        var changed = peer.replace("b/archive", "b/orders");
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> {
+            if (typed) apply.replace("alice", parser.parse(changed), io.tapstate.core.model.canonical.CanonicalHash.of(original));
+            else apply.apply("alice", List.of(new ArtifactDraft("peer", changed)));
+        }).isInstanceOfSatisfying(io.tapstate.core.dsl.DslException.class, error ->
+                assertThat(error.path()).isEqualTo("selected.live_orders.match_fields"));
+        assertThat(store.artifacts().get("peer")).contains(original);
+
+        var distinct = peer.replace("b/archive", "b/history");
+        var plan = apply.plan(List.of(new ArtifactDraft("peer", distinct)));
+        assertThat(plan.workspacePreconditions()).containsKeys("replicated_orders", "orders_src", "views");
+        if (!typed) assertThat(plan.workspacePreconditions()).containsKey("delivery");
+        var rotated = peer.replace("b/archive", "writer:rotated@b/archive");
+        assertThat(apply.plan(List.of(new ArtifactDraft("peer", rotated))).workspacePreconditions()).isEmpty();
+        if (typed) apply.replace("alice", parser.parse(rotated), io.tapstate.core.model.canonical.CanonicalHash.of(original));
+        else apply.apply("alice", List.of(new ArtifactDraft("peer", rotated)));
+        assertThat(((SourceResource) store.artifacts().get("peer").orElseThrow()).config())
+                .isEqualTo(((SourceResource) parser.parse(rotated)).config());
+    }
+
+    @Test
+    void explicitTableMatchesAllowANonPrimaryUniqueKeyAndKeepTheDefaultGateOnEveryOtherTable() {
+        var store = new InMemoryStorePort();
+        var audit = new AuditGate(record -> {}, Clock.systemUTC());
+        var apply = new ApplyService(TapstateCatalog::load, store.artifacts(), audit, store.schemas(),
+                PlanAdvisories.none(), new StoreBackedDerivedSchemas(store, audit));
+        var parser = new DslParser();
+        store.artifacts().save(parser.parse(DRAFTS.getFirst().content().replace("[orders]", "[orders, customers]")));
+        store.artifacts().save(parser.parse(DRAFTS.get(1).content()));
+        var fields = List.of(new SourceField("id", "bigint", TapstateType.INT64));
+        var key = List.of("id");
+        var unique = List.of(new io.tapstate.spi.store.SourceIndex("uq_id", key, true));
+        var orders = new SourceTable("orders", fields, List.of(), unique, null, List.of(key));
+        var customers = new SourceTable("customers", fields, key, List.of());
+        store.schemas().save(new DiscoveredSourceModel("orders_src", "mysql", 1, new SourceModel(List.of(orders, customers))));
+        String text = """
+                version: tapstate/v1
+                kind: pipeline
+                id: mixed_keys
+                source: orders_src
+                serve:
+                  from: [orders, customers]
+                  sync:
+                    - { id: out, source: views, rename: { prefix: archive_ }, match_fields_by_table: { archive_orders: [id] } }
+                """;
+        var pipeline = parser.parse(text);
+        assertThat(apply.planDraftPublication("alice", pipeline).artifacts()).hasSize(1);
+        var implicit = parser.parse(text.replace(", match_fields_by_table: { archive_orders: [id] }", ""));
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> apply.planDraftPublication("alice", implicit))
+                .isInstanceOfSatisfying(io.tapstate.core.dsl.DslException.class, error ->
+                        assertThat(error.args()).containsEntry("table", "orders"));
+        store.schemas().save(new DiscoveredSourceModel("orders_src", "mysql", 2,
+                new SourceModel(List.of(orders, new SourceTable("customers", fields, List.of(), unique, null, List.of(key))))));
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> apply.planDraftPublication("alice", pipeline))
+                .isInstanceOfSatisfying(io.tapstate.core.dsl.DslException.class, error ->
+                        assertThat(error.args()).containsEntry("table", "customers"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void changingAReusableServeChecksTheKeyAgainstEveryStoredConsumerBeforeWriting(boolean typed) {
+        var store = new InMemoryStorePort();
+        var audit = new AuditGate(record -> {}, Clock.systemUTC());
+        var discovery = org.mockito.Mockito.spy(store.schemas());
+        var apply = new ApplyService(TapstateCatalog::load, store.artifacts(), audit, discovery,
+                PlanAdvisories.none(), new StoreBackedDerivedSchemas(store, audit));
+        var parser = new DslParser();
+        DRAFTS.subList(0, 2).forEach(draft -> store.artifacts().save(parser.parse(draft.content())));
+        discover(store, false);
+        String serve = """
+                version: tapstate/v1
+                kind: serve
+                id: shared_output
+                sync: [{id: out, source: views, rename: {prefix: live_}}]
+                """;
+        var original = parser.parse(serve);
+        store.artifacts().save(original);
+        String consumer = """
+                version: tapstate/v1
+                kind: pipeline
+                id: %s
+                source: orders_src
+                transforms:
+                  - {id: projected, from: orders_src.orders, type: map, fields: {number: "$%s"}}
+                serve: {use: shared_output, from: projected}
+                """;
+        store.artifacts().save(parser.parse(consumer.formatted("first", "id")));
+        store.artifacts().save(parser.parse(consumer.formatted("second", "secret")));
+        String changed = serve.replace("{prefix: live_}", "{prefix: live_}, match_fields: [number]");
+        Runnable publish = () -> {
+            if (typed) apply.replace("alice", parser.parse(changed), io.tapstate.core.model.canonical.CanonicalHash.of(original));
+            else apply.apply("alice", List.of(DRAFTS.get(1), new ArtifactDraft("serve", changed)));
+        };
+        org.assertj.core.api.Assertions.assertThatThrownBy(publish::run)
+                .isInstanceOfSatisfying(io.tapstate.core.dsl.DslException.class,
+                        error -> assertThat(error.path()).isEqualTo("out.live_orders.match_fields"));
+        assertThat(store.artifacts().get("shared_output")).contains(original);
+        assertThat(store.derivedSchemas().latest("first", "projected")).isEmpty();
+        store.artifacts().save(parser.parse(consumer.formatted("second", "id")));
+        org.mockito.Mockito.clearInvocations(discovery);
+        publish.run();
+        org.mockito.Mockito.verify(discovery).get("orders_src");
+        assertThat(store.artifacts().get("shared_output")).contains(parser.parse(changed));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void changingAReusableViewReverifiesStoredMatchFieldConsumersBeforeWriting(boolean typed) {
+        var store = new InMemoryStorePort();
+        var audit = new AuditGate(record -> {}, Clock.systemUTC());
+        var apply = new ApplyService(TapstateCatalog::load, store.artifacts(), audit, store.schemas(),
+                PlanAdvisories.none(), new StoreBackedDerivedSchemas(store, audit));
+        var parser = new DslParser();
+        store.artifacts().save(parser.parse(DRAFTS.getFirst().content()));
+        var target = DRAFTS.get(1).content().replace("uri: u", "uri: 'mongodb://a/orders'");
+        store.artifacts().save(parser.parse(target));
+        store.artifacts().save(parser.parse("""
+                version: tapstate/v1
+                kind: source
+                id: atlas-store
+                connector: mongodb
+                config:
+                  uri: 'mongodb://a/orders'
+                """));
+        discover(store, false);
+        String viewYaml = """
+                version: tapstate/v1
+                kind: view
+                id: shared_view
+                primary_key: id
+                storage:
+                  warm:
+                    collection: view_orders
+                """;
+        var original = parser.parse(viewYaml);
+        store.artifacts().save(original);
+        var consumer = parser.parse("""
+                version: tapstate/v1
+                kind: pipeline
+                id: view_and_sync
+                source: orders_src
+                view:
+                  use: shared_view
+                  from: orders
+                serve:
+                  from: orders
+                  sync:
+                    - { id: out, source: views, match_fields: [id] }
+                """);
+        assertThat(apply.planDraftPublication("alice", consumer).artifacts()).hasSize(1);
+        store.artifacts().save(consumer);
+
+        String colliding = viewYaml.replace("collection: view_orders", "collection: orders");
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> {
+            if (typed) apply.replace("alice", parser.parse(colliding), io.tapstate.core.model.canonical.CanonicalHash.of(original));
+            else apply.apply("alice", List.of(new ArtifactDraft("view", colliding)));
+        }).isInstanceOfSatisfying(io.tapstate.core.dsl.DslException.class,
+                error -> assertThat(error.path()).isEqualTo("out.orders.match_fields"));
+        assertThat(store.artifacts().get("shared_view")).contains(original);
+
+        String metadataOnly = viewYaml.replace("id: shared_view", "id: shared_view\nmetadata:\n  description: renamed");
+        assertThat(apply.plan(List.of(new ArtifactDraft("view", metadataOnly))).workspacePreconditions()).isEmpty();
+
+        String changedPrimaryKey = viewYaml.replace("primary_key: id", "primary_key: secret");
+        assertThat(apply.plan(List.of(new ArtifactDraft("view", changedPrimaryKey))).workspacePreconditions())
+                .containsKeys("view_and_sync", "orders_src", "views", "atlas-store");
+
+        String safeChange = viewYaml.replace("collection: view_orders", "collection: view_orders_v2");
+        var plan = apply.plan(List.of(new ArtifactDraft("view", safeChange)));
+        assertThat(plan.workspacePreconditions()).containsKeys("view_and_sync", "orders_src", "views", "atlas-store");
+        if (typed) apply.replace("alice", parser.parse(safeChange), io.tapstate.core.model.canonical.CanonicalHash.of(original));
+        else apply.apply("alice", List.of(new ArtifactDraft("view", safeChange)));
+        assertThat(store.artifacts().get("shared_view")).contains(parser.parse(safeChange));
+    }
+
+    @Test
+    void sharedMapUsesTheCapturedDefinitionForPublicationAndRechecksItOnStart() {
+        var store = new InMemoryStorePort();
+        var audit = new AuditGate(record -> {}, Clock.systemUTC());
+        var schemas = new StoreBackedDerivedSchemas(store, audit);
+        var apply = new ApplyService(TapstateCatalog::load, store.artifacts(), audit, store.schemas(),
+                PlanAdvisories.none(), schemas);
+        var parser = new DslParser();
+        DRAFTS.subList(0, 2).forEach(draft -> store.artifacts().save(parser.parse(draft.content())));
+        discover(store, false);
+        String mapping = """
+                version: tapstate/v1
+                kind: transform
+                id: expose_number
+                type: map
+                fields: {number: "$id"}
+                """;
+        var original = parser.parse(mapping);
+        store.artifacts().save(original);
+        var pipeline = (PipelineResource) parser.parse("""
+                version: tapstate/v1
+                kind: pipeline
+                id: keyed
+                source: orders_src
+                transforms: [{id: projected, use: expose_number, from: orders_src.orders}]
+                serve:
+                  from: projected
+                  sync: [{id: out, source: views, match_fields: [number]}]
+                """);
+        assertThat(apply.planDraftPublication("alice", pipeline).artifacts()).hasSize(1);
+        store.artifacts().save(pipeline);
+        schemas.derive("keyed");
+        var recorded = store.derivedSchemas().latest("keyed", "projected").orElseThrow();
+        assertThat(recorded.schema()).containsKey("number");
+        var changed = parser.parse(mapping.replace("$id", "$secret"));
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> apply.replace("alice", changed,
+                io.tapstate.core.model.canonical.CanonicalHash.of(original)))
+                .isInstanceOfSatisfying(io.tapstate.core.dsl.DslException.class,
+                        failure -> assertThat(failure.path()).isEqualTo("out.orders.match_fields"));
+        assertThat(store.artifacts().get("expose_number")).contains(original);
+        // An older server could already have published an invalid shared definition.
+        store.artifacts().save(changed);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> new StoreBackedDagSource(store).prepareStart("keyed", "default"))
+                .isInstanceOfSatisfying(io.tapstate.core.dsl.DslException.class,
+                        failure -> assertThat(failure.path()).isEqualTo("out.orders.match_fields"));
+        assertThat(store.derivedSchemas().latest("keyed", "projected")).contains(recorded);
+    }
+
+    @Test
+    void publicationChecksTheRenamedKeyAgainstCurrentSourceEvidenceBeforeWriting() {
+        var store = new InMemoryStorePort();
+        var audit = new AuditGate(record -> {}, Clock.systemUTC());
+        var discovery = org.mockito.Mockito.spy(store.schemas());
+        var apply = new ApplyService(TapstateCatalog::load, store.artifacts(), audit, discovery,
+                PlanAdvisories.none(), new StoreBackedDerivedSchemas(store, audit));
+        DRAFTS.subList(0, 2).forEach(draft -> store.artifacts().save(new DslParser().parse(draft.content())));
+        discover(store, false);
+        String text = """
+                version: tapstate/v1
+                kind: pipeline
+                id: keyed
+                source: orders_src
+                transforms:
+                  - { id: projected, from: orders_src.orders, type: map, fields: { order_no: "$id" } }
+                serve:
+                  from: projected
+                  sync:
+                    - { id: out, source: views, rename: { prefix: archive_ }, match_fields_by_table: { archive_orders: [order_no] } }
+                """;
+        PipelineResource pipeline = (PipelineResource) new DslParser().parse(text);
+        assertThat(apply.planDraftPublication("alice", pipeline).artifacts()).hasSize(1);
+        org.mockito.Mockito.verify(discovery).get("orders_src");
+        var fields = store.schemas().get("orders_src").orElseThrow().model().tables().getFirst().fields();
+        store.schemas().save(new DiscoveredSourceModel("orders_src", "mysql", 2,
+                new SourceModel(List.of(new SourceTable("orders", fields, List.of("secret"), List.of())))));
+        // Keep the same tabular shape and the old selection. The new primary key belongs to another column.
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> apply.planDraftPublication("alice", pipeline))
+                .isInstanceOfSatisfying(io.tapstate.core.dsl.DslException.class,
+                        error -> assertThat(error.path()).contains("archive_orders.match_fields"));
+        assertThat(store.artifacts().get("keyed")).isEmpty();
+        assertThat(store.derivedSchemas().latest("keyed", "projected")).isEmpty();
+    }
 
     @Test
     void aRealMidRefreshStoreFailureIsVisibleAndAnUnchangedApplyRepairsIt() {

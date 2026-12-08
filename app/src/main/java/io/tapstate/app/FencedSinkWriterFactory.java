@@ -108,6 +108,24 @@ final class FencedSinkWriterFactory implements io.tapstate.runtime.engine.Indexe
             targets.prepareTargets(coordinator);
         }
 
+        @Override public boolean mayClearTargets() { return targets.mayClearTargets(); }
+
+        @Override
+        public VerifiedPreparation verifyBeforePeerClear(
+                HazelcastInstance coordinator,
+                java.util.Map<String, java.util.function.Consumer<io.tapstate.spi.sink.TargetKeyConstraints>> checks) {
+            var authorization = ExecutionAuthorization.of(coordinator);
+            authorization.require(fence);
+            var finish = targets.verifyBeforePeerClear(coordinator, checks);
+            authorization.require(fence);
+            return () -> {
+                authorization.require(fence);
+                var result = finish.finish();
+                authorization.require(fence);
+                return result;
+            };
+        }
+
         @Override
         public boolean supportsParallelKeyMoves() {
             return targets.supportsParallelKeyMoves();
@@ -116,9 +134,16 @@ final class FencedSinkWriterFactory implements io.tapstate.runtime.engine.Indexe
         @Override
         public java.util.Map<String, io.tapstate.spi.sink.TargetKeyConstraints> prepareTargetConstraints(
                 HazelcastInstance coordinator) {
+            return prepareTargetConstraints(coordinator, java.util.Map.of());
+        }
+
+        @Override
+        public java.util.Map<String, io.tapstate.spi.sink.TargetKeyConstraints> prepareTargetConstraints(
+                HazelcastInstance coordinator,
+                java.util.Map<String, java.util.function.Consumer<io.tapstate.spi.sink.TargetKeyConstraints>> selectedKeys) {
             var authorization = ExecutionAuthorization.of(coordinator);
             authorization.require(fence);
-            var constraints = targets.prepareTargetConstraints(coordinator);
+            var constraints = targets.prepareTargetConstraints(coordinator, selectedKeys);
             authorization.require(fence);
             return constraints;
         }

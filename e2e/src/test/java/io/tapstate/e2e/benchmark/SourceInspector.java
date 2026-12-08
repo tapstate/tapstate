@@ -1,6 +1,7 @@
 package io.tapstate.e2e.benchmark;
 
 import com.mongodb.client.MongoDatabase;
+import com.mongodb.client.cursor.TimeoutMode;
 import com.mongodb.client.model.Sorts;
 import java.nio.ByteBuffer;
 import java.security.MessageDigest;
@@ -53,7 +54,7 @@ public final class SourceInspector {
         Map<Integer, Long> lengths = new TreeMap<>();
         var digest = sha256();
         try (var cursor = source.getCollection(input.name(), RawBsonDocument.class).find().sort(Sorts.ascending("_id"))
-                .batchSize(batchSize).cursor()) {
+                .batchSize(batchSize).timeoutMode(TimeoutMode.ITERATION).cursor()) {
             while (cursor.hasNext()) {
                 var row = cursor.next();
                 if (row.getInt64("_id").getValue() != input.firstKey() + count || row.size() != recipe.scalar.fields()) {

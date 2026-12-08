@@ -1132,6 +1132,12 @@
     },
     {
       "module": "app",
+      "class": "io.tapstate.app.DraftModelSaveRefreshIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: L3 editable-model behavior spans a native save, background refresh, cache recovery, authenticated query and Jet preview. It asserts refreshed outputs and stable independent branches."
+    },
+    {
+      "module": "app",
       "class": "io.tapstate.app.DurableSinkAcknowledgementFenceIT",
       "nightly": "feature",
       "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. theSameExecutionKeepsAcknowledgingAfterItsTopologyRevisionChanges, anAcknowledgementAlreadyInFlightCannotAdvanceAfterItsRunIsSuperseded"
@@ -1141,6 +1147,12 @@
       "class": "io.tapstate.app.FullAssemblyStartupIT",
       "nightly": "basic",
       "reason": "R-BASIC: Reviewed normal Pipeline lifecycle or supporting store/session/configuration guarantee. roleAllBringsUpEverySixRingBeanInOneJvmAndServesHealth, theFullAssemblyLeavesNothingInTheStoreThatNothingDeclares"
+    },
+    {
+      "module": "app",
+      "class": "io.tapstate.app.HostedMcpDraftReadBudgetIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: L2 Hosted MCP and configuration adapter coordination; a MongoDB-backed HTTP list reads only a bounded metadata page as the draft catalog grows."
     },
     {
       "module": "app",
@@ -1882,6 +1894,12 @@
     },
     {
       "module": "e2e",
+      "class": "io.tapstate.e2e.APublishedModelAgreesWithTheStartedMapIT",
+      "nightly": "basic",
+      "reason": "R-BASIC: B-CORE, L3 product gap. Published Map output, authenticated model query, start pin and written target must agree for the same captured source model."
+    },
+    {
+      "module": "e2e",
       "class": "io.tapstate.e2e.AQuietNestTableResumesAfterRestartIT",
       "nightly": "feature",
       "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. aQuietTablesFirstChangeReachesTheNestAfterServerRestart"
@@ -2472,7 +2490,7 @@
       "module": "e2e",
       "class": "io.tapstate.e2e.DefaultKeyMoveRecoveryIT",
       "nightly": "feature",
-      "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. aCrashedMoveCannotReplayOverAnExternalReplacementAtItsOldKey"
+      "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. aCrashedMoveCannotReplayOverAnExternalReplacementAtItsOldKey, anUnacknowledgedBusinessKeyMoveCannotTargetTheReplacementRow"
     },
     {
       "module": "e2e",
@@ -2506,6 +2524,12 @@
     },
     {
       "module": "e2e",
+      "class": "io.tapstate.e2e.DraftModelKeyInferenceIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: Draft node-model HTTP contract for derived field provenance, candidate keys, and unavailable-key reasons across Map and Nest transforms. draftNodeModelsTraceRenamedDroppedAndNestedSourceKeysOverHttp"
+    },
+    {
+      "module": "e2e",
       "class": "io.tapstate.e2e.DuplicateStableNodeIdsCannotBothJoinIT",
       "nightly": "feature",
       "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. aSecondProcessClaimingATakenNodeIdIsRefusedAndTheClusterDoesNotGrow"
@@ -2527,6 +2551,12 @@
       "class": "io.tapstate.e2e.EnterpriseTargetPreparationIT",
       "nightly": "feature",
       "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. existingRowsHonorClearAppendAndFail, createsMissingTablesWithRecommendedNumericTypesAndOnePrimaryKey"
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.ExplicitTargetKeyIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: Real connector matching, CDC moves, old-key reuse and rollback of interrupted private, shared and mixed capture switches. anOrderedBusinessKeyMatchesExistingDocumentsThenMovesOnlyItsOwnTenant, projectedBusinessAndPrimaryKeysFollowFilterVisibilityAndSourceDeletes, sharedCaptureCombinesAnOverrideAndADifferentDefaultAcrossRestart"
     },
     {
       "module": "e2e",
@@ -2557,6 +2587,12 @@
       "class": "io.tapstate.e2e.GuidedFirstRunIT",
       "nightly": "feature",
       "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. newWritesAWorkspaceOfflineAndUpBindsItAndBringsItToRunning, upAgainConvergesOnAWorkspaceThatIsAlreadyUpAndChangesNothing"
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.HostedMcpDraftAuthoringIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: L3 Hosted MCP runtime and Cloud storage coordination; byte-bound HTTPS JWKS credentials enforce read/write scopes, author encrypted Pipeline drafts with conditional 304 checks, and publish stopped Pipelines. hostedCredentialsEnforceScopesAuthorSnapshotDraftsAndPublishStoppedPipelines"
     },
     {
       "module": "e2e",
@@ -2604,7 +2640,7 @@
       "module": "e2e",
       "class": "io.tapstate.e2e.KeylessTableIsRefusedAtApplyIT",
       "nightly": "feature",
-      "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. aKeylessTableIsRefusedForUpsertAndAcceptedForAppend, aTableKeyedOnlyByAUniqueIndexIsRefusedForNow"
+      "reason": "R-FEATURE: Covers implicit upsert keys, explicit selections after real index removal, and the discovery-to-publication contract. droppingOnlyTheSelectedUniqueIndexWithdrawsTheSavedCandidateAndRefusesPublication, aKeylessTableIsRefusedForUpsertAndAcceptedForAppend, aTableKeyedOnlyByAUniqueIndexIsRefusedForNow"
     },
     {
       "module": "e2e",
@@ -2904,7 +2940,7 @@
       "module": "e2e",
       "class": "io.tapstate.e2e.OldBinaryRefusesNewStoreIT",
       "nightly": "feature",
-      "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. aBinaryFromTheReleaseLineWillNotOpenAStoreThisBuildHasMigrated"
+      "reason": "R-FEATURE: Extended integration contract; a published binary refuses CONFIG after a real maintenance activation and can read the restored backup. aBinaryFromTheReleaseLineWillNotOpenAStoreThisBuildHasMigrated"
     },
     {
       "module": "e2e",
@@ -3230,6 +3266,13 @@
     {
       "module": "e2e",
       "class": "io.tapstate.e2e.PublishedExamplesIT",
+      "example": "examples/a-filtered-order-matches-its-renamed-key/spec.e2e.yml",
+      "nightly": "feature",
+      "reason": "R-FEATURE: A filtered row enters and leaves a renamed match key before source deletion."
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.PublishedExamplesIT",
       "example": "examples/a-join-naming-a-column-its-table-lacks-fails-with-a-code/spec.e2e.yml",
       "nightly": "feature",
       "reason": "R-FEATURE: Extended combination, boundary or failure contract. - assert: { failure_code: TS0360014 }"
@@ -3240,6 +3283,13 @@
       "example": "examples/a-large-recompute-finishes-after-the-input-stops/spec.e2e.yml",
       "nightly": "feature",
       "reason": "R-FEATURE: Extended combination, boundary or failure contract. - cdc: { shop_db.customers: { update: { where: { id: 1 }, set: { name: adelaide } } } }"
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.PublishedExamplesIT",
+      "example": "examples/a-map-renames-an-order-key/spec.e2e.yml",
+      "nightly": "basic",
+      "reason": "R-BASIC: The shared Map graph renames the order key and writes the final field values without leaving the original id field."
     },
     {
       "module": "e2e",
@@ -3303,6 +3353,13 @@
       "example": "examples/a-row-keeps-its-sequence-across-the-crossing/spec.e2e.yml",
       "nightly": "feature",
       "reason": "R-FEATURE: Extended combination, boundary or failure contract. - assert: { doc: { tgt_file.orders: { where: { id: 1 }, expect: { seq: 1 } } } }"
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.PublishedExamplesIT",
+      "example": "examples/a-script-emits-two-distinct-rows/spec.e2e.yml",
+      "nightly": "feature",
+      "reason": "R-FEATURE: JavaScript fan-out preserves two distinct row images across successive ctx.emit calls followed by return null."
     },
     {
       "module": "e2e",
@@ -3524,6 +3581,13 @@
     {
       "module": "e2e",
       "class": "io.tapstate.e2e.PublishedExamplesIT",
+      "example": "examples/renamed-tables-choose-their-own-match-fields/spec.e2e.yml",
+      "nightly": "feature",
+      "reason": "R-FEATURE: A renamed table overrides a node default that only exists on the other table."
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.PublishedExamplesIT",
       "example": "examples/rows-confirmed-by-a-target-are-counted-where-they-landed/spec.e2e.yml",
       "nightly": "basic",
       "reason": "R-BASIC: Classical Pipeline sync, merge, lifecycle or required diagnostic guarantee. - cdc: { src_file.orders: insert 2 }"
@@ -3576,6 +3640,13 @@
       "example": "examples/two-tables-become-one-document-in-the-managed-store/spec.e2e.yml",
       "nightly": "basic",
       "reason": "R-BASIC: Parent and child tables produce two managed order documents, preserving each customer and the respective item counts of three and one."
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.PublishedExamplesIT",
+      "example": "examples/two-targets-follow-a-renamed-nest-key/spec.e2e.yml",
+      "nightly": "feature",
+      "reason": "R-FEATURE: Both Nest destinations follow a renamed key through child deletion, reparenting, repeated root moves and deletion."
     },
     {
       "module": "e2e",
@@ -3947,7 +4018,13 @@
       "module": "e2e",
       "class": "io.tapstate.e2e.UpgradeFromPublishedImageIT",
       "nightly": "feature",
-      "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. aStoreTheReleasedBuildWroteBecomesWhatAFreshInstallOfThisBuildWouldHave"
+      "reason": "R-FEATURE: Extended integration contract; released native upgrade continues delivery, and the real legacy layout is refused without writes. aStoreTheReleasedBuildWroteBecomesWhatAFreshInstallOfThisBuildWouldHave, aRealLegacyStoreIsRefusedWithoutBeingChanged"
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.ValidationAdmissionKeepsPipelineObservationIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: Three real validation methods overlap one held CDC observation and exercise independent admission, monitoring, and delivery."
     },
     {
       "module": "e2e",

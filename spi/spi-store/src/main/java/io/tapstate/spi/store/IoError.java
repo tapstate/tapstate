@@ -192,7 +192,16 @@ public enum IoError implements TapstateErrorCode {
     CLEARING_PIPELINE_INPUT_CONFLICT(IoErrorDefinitions.CLEARING_PIPELINE_INPUT_CONFLICT),
 
     /** A Start that carried a completed clear no longer matches the applied definition. */
-    CLEARED_PIPELINE_START_VERSION_CONFLICT(IoErrorDefinitions.CLEARED_PIPELINE_START_VERSION_CONFLICT);
+    CLEARED_PIPELINE_START_VERSION_CONFLICT(IoErrorDefinitions.CLEARED_PIPELINE_START_VERSION_CONFLICT),
+
+    /** An earlier shared capture opening left no checkpoint that proves a safe restart. */
+    SHARED_CDC_START_CHECKPOINT_UNPROVEN(IoErrorDefinitions.SHARED_CDC_START_CHECKPOINT_UNPROVEN),
+
+    /** An existing prepared target cannot continue under a different ordered match key. */
+    SYNC_MATCH_CHANGE_UNVERIFIED(IoErrorDefinitions.SYNC_MATCH_CHANGE_UNVERIFIED),
+
+    /** Stopped Nest root replacement exceeds its bounded root-count or byte budget. */
+    NEST_REPLACEMENT_CAPACITY(IoErrorDefinitions.NEST_REPLACEMENT_CAPACITY);
 
     private final ProductErrorDefinition definition;
 

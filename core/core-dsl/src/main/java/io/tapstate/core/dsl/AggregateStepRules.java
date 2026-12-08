@@ -59,14 +59,25 @@ public final class AggregateStepRules {
             if (!(resource instanceof PipelineResource pipeline) || pipeline.transforms() == null) {
                 continue;
             }
+            List<Step> transforms = pipeline.transforms();
             Map<String, Step> steps = new LinkedHashMap<>();
-            pipeline.transforms().forEach(step -> steps.put(step.id(), step));
-            for (Step step : pipeline.transforms()) {
-                if (bodyOf(step, byId) instanceof TransformBody.Aggregate aggregate) {
+            transforms.forEach(step -> steps.put(step.id(), step));
+            for (int index = 0; index < transforms.size(); index++) {
+                Step step = transforms.get(index);
+                TransformBody body = bodyOf(step, byId);
+                if (body instanceof TransformBody.Aggregate aggregate) {
                     refuseTooManyFields(step.id(), aggregate);
                     refuseNameConflicts(step.id(), aggregate);
                     refuseUnsupportedInput(step, steps, byId);
                     refuseFiltersUpstream(step.id(), pipeline, byId);
+                } else if (body instanceof TransformBody.Filter) {
+                    String upstreamAggregate = aggregateAbove(
+                            refsOf(step.from()), steps, byId, new LinkedHashSet<>());
+                    if (upstreamAggregate != null) {
+                        throw new DslException(DslError.COMPOSITION, "transforms[" + index + "].from", 0, 0, null,
+                                Map.of("detail", "filter step '" + step.id() + "' reads aggregate step '"
+                                        + upstreamAggregate + "'; filtering aggregate output is not supported"));
+                    }
                 }
             }
             refuseTargetsThatKeepRows(pipeline, steps, byId);

@@ -46,6 +46,9 @@ jobs:
     # architectures share the one jar and differ only in the JRE base image and its apt layer, which is
     # what makes building arm64 under emulation cheap.
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: write
     outputs:
       web_revision: ${{ steps.web-provenance.outputs.revision }}
       web_files_sha256: ${{ steps.web-provenance.outputs.files-sha256 }}
@@ -330,6 +333,7 @@ jobs:
     environment: cloud-ghcr-release
     permissions:
       contents: read
+      actions: write
     outputs:
       digest: ${{ steps.verify.outputs.digest }}
       managed_bedrock: ${{ steps.verify.outputs.managed_bedrock }}

@@ -67,7 +67,7 @@ different dimensions are combined.
 
 ```sh
 python3 -B benchmarks/runner.py list --where operators=nest --limit 10
-python3 -B benchmarks/runner.py describe copy.snapshot.basic.standard@1
+python3 -B benchmarks/runner.py describe copy.snapshot.basic.standard@2
 mvn -pl e2e -am -DskipTests package
 python3 -B deploy/cloud/prepare-test-inputs.py --mongodb-only --with-dummy --output /tmp/perf-connectors
 python3 -B benchmarks/runner.py run --suite basic --connectors /tmp/perf-connectors --output /tmp/perf-run
@@ -116,7 +116,7 @@ IDs and are excluded from the scheduled selection. To run the relational NEST
 fixtures, choose `mode=ids` and supply `nest.snapshot.banking.deep` and
 `nest.live.customer360.sustained`. Their versioned recipes preserve the table
 counts and join topology with deterministic synthetic rows. CDC measures 400
-business mutations per second over 600 seconds, with source markers counted
+business mutations per second over 900 seconds, with source markers counted
 separately. Both cases verify the majority-visible target against source rows.
 
 Formal recipes live in `cases/formal-workloads.json`. Each `ID@version` entry
@@ -143,14 +143,60 @@ individual estimates with the frozen case definitions and load. A selection with
 missing or mismatched recipes or estimates publishes an incomplete allocation
 and leaves every measurement job skipped.
 
-Initial snapshot sizes are 100,000 rows for small and standard, 25,000 for wide
-and 10,000 for large. Individual calibrated recipes can retain other input
-sizes. Formal live workloads normally use 100 events per second with a 30-second
-warm-up and a 300-second scoring window. The two-input Union live case uses a
-hosted-calibrated rate of 50 events per second across both streams. The paired
-hotspot cases use lower, versioned rates to preserve the hot-region allocation
-when mutations sample existing keys without replacement. Lifecycle repeats
-retain three cycles with shorter scoring windows and matching idle observations.
+The formal snapshot recipes specify source rows. A MongoDB snapshot can declare
+`op_heap_limit_mib` in its recipe. This value takes precedence over the default
+heap limit, including the one from a memory profile. Both arms of a paired
+case use the same limit. The manifest binds the limit as an execution
+condition, and comparison requires the same effective load, including the
+heap limit. The workload digest continues to identify the data and operation
+recipe used for planning estimates.
+
+The relational Banking fixture
+has 352,704 source rows including 11,328 customer roots. Both wide NEST fanout
+arms have 7,500 roots, with four or sixteen children per root.
+
+Each formal CDC recipe specifies one source rate and one scoring duration.
+Formal backlog cases use the warm-up duration to inject while the pipeline is
+stopped, then resume and continue at the configured rate. Their zero
+`backlog_events` selects this timed protocol. Bounded qualification runs can
+still request an exact backlog with `--backlog-events`. Recover the original
+paused 100,000-fact JOIN snapshot recipes at revision
+`6fd7d360a0d326638d42a1a7d99b49ebf9e05ad7`.
+
+The Fixed CDC pressure table in the Actions summary and its downloadable
+Markdown report shows the configured offered source changes per second and the
+actual committed source business changes per second in the listed CDC window.
+The JSON report records those rates as `offered_per_second` and
+`achieved_per_second` in `pressure_checks`. Peak lag is the largest per-input
+count of source changes awaiting target confirmation.
+A source below 98% of the requested rate leaves the pressure measurement incomplete.
+The report records the longest observed recovery under continued input and
+whether a breach remains open when observation ends. For COPY slow-target,
+the target limit is released one third of the way through the scored injection. The remaining interval
+observes recovery. Each lifecycle cycle has an independent window.
+
+The pressure registry contains the formal thresholds for all 29 CDC cases.
+After the source reaches its tier, each input has its own breach timer. A
+sample still above the limit at or beyond the historical recovery reference
+produces a regression verdict in the report and daily alerts. A repeat that
+ran to completion and passed data checks remains completed. A new or shorter
+breach still open at the final sample is `pending-observation`. A missing
+matching calibration is `awaiting-reference`.
+
+Generate limits with `python3 -B benchmarks/pressure.py reference.json`.
+Append `--followup extended-report.json` for each same-tier recovery run.
+The formal reference fixes the per-case/arm lag threshold (largest window
+p95). Use three qualified repeats per arm from one run. Longer observations
+must match the rate, fixture and measurement conditions. They contribute
+recovered intervals and sampling resolution to the recovery allowance while
+preserving the formal workload identity. A terminal spike alone cannot set
+the allowance. Review the cited reports before adopting new limits.
+
+The Coverage by case table shows average confirmed target writes per second
+for snapshot and backlog cases. Each eligible repeat divides its confirmed
+target writes by its measured completion time in seconds, then the report
+averages those rates per arm. The backlog completion interval includes writes
+for the initial backlog and the incoming changes covered by that measurement.
 
 The report artifact `performance-report-<attempt>` includes `report.json` and
 `report.md`. The input and batch artifact names also carry the attempt. Versioned entries in

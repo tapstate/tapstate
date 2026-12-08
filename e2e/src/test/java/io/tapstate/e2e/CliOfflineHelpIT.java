@@ -19,6 +19,14 @@ import static org.assertj.core.api.Assertions.assertThatExceptionOfType;
 class CliOfflineHelpIT {
 
     @Test
+    void addHelpListsUnwind(@TempDir Path home) {
+        CliOnce.Run run = CliOnce.runWithPassword(null, List.of("-Duser.home=" + home), "add", "--help");
+
+        assertThat(run.exitCode()).as("add --help stderr: %s", run.stderr()).isZero();
+        assertThat(run.stdout()).containsPattern("(?m)^\\h*--type=TYPE\\h+Transform type:[\\w,\\s]*\\bunwind\\b");
+    }
+
+    @Test
     void shortHelpSkipsTheExplicitServerAndLogin(@TempDir Path home) throws IOException {
         try (ServerSocket server = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
             String url = "http://127.0.0.1:" + server.getLocalPort();

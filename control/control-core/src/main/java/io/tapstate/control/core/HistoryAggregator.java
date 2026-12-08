@@ -34,6 +34,7 @@ public final class HistoryAggregator {
     public static final String BYTES_OUT = "bytes.out";
 
     private static final int INTERNAL_SCALE = 30;
+    private static final int MAX_STARTUP_MARKERS = 8;
     private static final BigDecimal NANOS_PER_SECOND = BigDecimal.valueOf(1_000_000_000L);
 
     /** One completed point and the stateless position from which a later page recomputes. */
@@ -76,6 +77,7 @@ public final class HistoryAggregator {
     private final List<EmittedGap> gaps = new ArrayList<>();
 
     private Entry previous;
+    private final List<Entry> startupMarkers = new ArrayList<>();
     private RawCounterStart previousCounterStart;
     private boolean skipFirstCdc;
     private Bucket active;
@@ -128,9 +130,39 @@ public final class HistoryAggregator {
     /** Adds one in-window sample. Calls may span any number of store pages. */
     public void add(Entry current) {
         Objects.requireNonNull(current, "current");
-        if (previous != null && compare(previous.key(), current.key()) >= 0) {
+        Entry last = startupMarkers.isEmpty() ? previous : startupMarkers.getLast();
+        if (last != null && compare(last.key(), current.key()) >= 0) {
             throw new IllegalStateException("rate-history entries are not in stable ascending order");
         }
+        if (canDefer(current.sample())) {
+            startupMarkers.add(current);
+            return;
+        }
+        settleStartup(current);
+        if (!full()) addMeasured(current);
+    }
+
+    private boolean canDefer(RateSample sample) {
+        return previous != null && startupMarkers.size() < MAX_STARTUP_MARKERS
+                && verifiedZero(previous.sample()) && startupIdentityOnly(sample, previous.sample().startupEvidence())
+                && !previous.sample().observedAt().isBefore(from)
+                && !counterBoundary.isGap(previous.sample().observedAt(), sample.observedAt());
+    }
+
+    private void settleStartup(Entry next) {
+        if (startupMarkers.isEmpty()) return;
+        // Identity markers contain no plotted readings. Keep the confirmed interval in bucket order.
+        if (next == null || counterBoundary.isGap(previous.sample().observedAt(), next.sample().observedAt())
+                || startupBaseline(previous.sample(), next.sample(), from, null) == null) {
+            for (Entry marker : startupMarkers) {
+                if (full()) break;
+                addMeasured(marker);
+            }
+        }
+        startupMarkers.clear();
+    }
+
+    private void addMeasured(Entry current) {
         if (previous == null) {
             counterBoundary.advance(null, current.sample());
             addFrame(current, cdcForFrame(null, current.sample(), null));
@@ -147,6 +179,7 @@ public final class HistoryAggregator {
      * its readings and key are never output or treated as consumed.
      */
     public Projection finish(Entry successor) {
+        settleStartup(successor);
         if (!full() && successor != null && previous != null) {
             if (compare(previous.key(), successor.key()) >= 0) {
                 throw new IllegalStateException("a history successor does not follow the last sample");
@@ -162,6 +195,10 @@ public final class HistoryAggregator {
     /** True once the retained prefix contains the caller's page plus one proof of a following point. */
     public boolean full() {
         return emitted.size() >= outputCeiling;
+    }
+
+    int bufferedStartupSamples() {
+        return startupMarkers.size();
     }
 
     private void processPair(Entry left, Entry right, boolean includeRightFrame) {
@@ -331,6 +368,21 @@ public final class HistoryAggregator {
 
     static Long outboundGrowth(RateSample left, RateSample right, String name, Instant startup) {
         return startup == null ? growth(left, right, name) : right.counters().get(name);
+    }
+
+    static boolean verifiedZero(RateSample sample) {
+        return sample != null && sample.countingSince() == null && sample.startupEvidence() != null
+                && sample.startupEvidence().zeroAt() != null
+                && !sample.startupEvidence().zeroAt().isAfter(sample.observedAt())
+                && Long.valueOf(0L).equals(sample.counters().get(RECORDS_OUT))
+                && Long.valueOf(0L).equals(sample.counters().get(BYTES_OUT));
+    }
+
+    static boolean startupIdentityOnly(RateSample sample, RateSample.StartupEvidence evidence) {
+        return evidence != null && evidence.sameExecution(sample.startupEvidence())
+                && sample.startupEvidence().zeroAt() == null && sample.countingSince() == null
+                && sample.counters().size() == 1 && sample.counters().containsKey("recordCount")
+                && sample.lag().isEmpty();
     }
 
     /**

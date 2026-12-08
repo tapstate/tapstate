@@ -426,7 +426,17 @@ class HazelcastOperatorReadinessTest {
             pending.set(true);
             assertThatThrownBy(() -> reads.requireTerminal(SCOPE, original, () -> {})).isInstanceOf(TapstateException.class);
             pending.set(false);
+            var opening = new WorkloadClaimFence(original.key(), original.owner(), 3, 5, 1);
+            var exact = new ExecutionFence(SCOPE, opening);
+            when(left.hasPipelineWork(SCOPE.pipelineId())).thenReturn(true);
+            when(left.hasOtherPipelineWork(SCOPE.pipelineId(), exact)).thenReturn(false, true);
+            assertThatThrownBy(() -> reads.requireTerminal(SCOPE, original, () -> {})).isInstanceOf(TapstateException.class);
+            assertThatCode(() -> reads.requireTerminal(SCOPE, original, () -> {}, opening)).doesNotThrowAnyException();
+            assertThatThrownBy(() -> reads.requireTerminal(SCOPE, original, () -> {}, opening)).isInstanceOf(TapstateException.class);
+            when(left.hasPipelineWork(SCOPE.pipelineId())).thenReturn(false);
+            when(left.hasOtherPipelineWork(SCOPE.pipelineId(), exact)).thenReturn(false);
             when(right.hasPipelineWork(SCOPE.pipelineId())).thenReturn(true);
+            assertThatThrownBy(() -> reads.requireTerminal(SCOPE, original, () -> {}, opening)).isInstanceOf(TapstateException.class);
             assertThatThrownBy(() -> reads.requireTerminal(SCOPE, original, () -> {})).isInstanceOf(TapstateException.class);
             when(right.hasPipelineWork(SCOPE.pipelineId())).thenReturn(false);
             var priorScope = new PipelineIntentScope(SCOPE.clusterId(), SCOPE.bindingVersion(), SCOPE.cacheIncarnation(), SCOPE.pipelineId(), SCOPE.stateGeneration() - 1);

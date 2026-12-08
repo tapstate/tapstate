@@ -24,6 +24,17 @@ class PerfRunnerTest(unittest.TestCase):
         cls.catalog = catalog.build_catalog()
         cls.cases = cls.catalog["cases"]
 
+    def test_expiry_marker_precedes_measurement_entry(self):
+        with tempfile.TemporaryDirectory() as directory:
+            destination = Path(directory) / 'workflow-output'
+            with patch.dict(os.environ, {'PERFORMANCE_ENTRY_OUTPUT': str(destination)}), \
+                    patch.object(runner.time, 'time', return_value=100):
+                runner.require_measurement_window(101)
+                self.assertFalse(destination.exists())
+                with self.assertRaisesRegex(ValueError, 'already expired'):
+                    runner.require_measurement_window(100)
+                self.assertEqual('entry=expired\n', destination.read_text())
+
     def test_selection_filters_and_invalid_inputs(self):
         select = lambda filters: runner.select(self.cases, [], filters, "all")
         nest = {case["id"] for case in select(["group=nest"])}
@@ -38,8 +49,8 @@ class PerfRunnerTest(unittest.TestCase):
         self.assertEqual([], runner.select(self.cases, [], ["group=nest", "source=dummy"], "all", allow_empty=True))
         case_id = "copy.snapshot.basic.standard"
         for ids, filters, reason in [
-            ([case_id, case_id + "@1"], [], "Duplicate"),
-            ([case_id + "@2"], [], "Version mismatch"),
+            ([case_id, case_id + "@2"], [], "Duplicate"),
+            ([case_id + "@99"], [], "Version mismatch"),
             (["no-such-case"], [], "Unknown case"),
             ([], ["labels=nest"], "Unknown case filter"),
             ([], ["group=nest", "source=dummy"], "zero cases"),
@@ -177,6 +188,13 @@ class PerfRunnerTest(unittest.TestCase):
                 self.assertEqual(entries, execute.call_args.args[0])
             self.assertIn("load overrides", self.invoke(allocate + ["--rows", "96"], clean)[1])
 
+            recipe["op_heap_limit_mib"] = 1536
+            runner.write_json(registry, registry_data)
+            self.assertEqual(0, self.invoke(allocate, clean)[0])
+            with patch.object(runner, "run_entries", return_value=0) as execute:
+                self.assertEqual(0, self.invoke(replay, clean)[0])
+                self.assertEqual([dict(entries[0], op_heap_limit_mib=1536)], execute.call_args.args[0])
+
             recipe["load"]["rows"] = 20000
             runner.write_json(registry, registry_data)
             self.assertEqual(1, self.invoke(allocate, clean)[0])
@@ -203,9 +221,9 @@ class PerfRunnerTest(unittest.TestCase):
                 (selection("all"), [], []),
                 (selection("group", group="nest"), [], ["group=nest"]),
                 (selection("filter", filters="operators=nest, profile=wide"), [], ["operators=nest", "profile=wide"]),
-                (selection("ids", case_ids="copy.snapshot.basic.standard@1"), ["copy.snapshot.basic.standard@1"], []),
-                (selection("ids", case_ids="copy.snapshot.basic.standard@1, nest.snapshot.fanout.wide@2"),
-                 ["copy.snapshot.basic.standard@1", "nest.snapshot.fanout.wide@2"], []),
+                (selection("ids", case_ids="copy.snapshot.basic.standard@2"), ["copy.snapshot.basic.standard@2"], []),
+                (selection("ids", case_ids="copy.snapshot.basic.standard@2, nest.snapshot.fanout.wide@3"),
+                 ["copy.snapshot.basic.standard@2", "nest.snapshot.fanout.wide@3"], []),
             ]
             for flags, ids, filters in cases:
                 with self.subTest(selection=flags):

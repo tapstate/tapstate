@@ -70,5 +70,9 @@
   "TS0440018": {
     "message": "The sink confirmed {accepted} row events for a batch of {expected}. The pipeline stopped before acknowledging the batch.",
     "solution": "Check the target and the connector receipt before resuming. Some rows may already have been written and may be replayed."
+  },
+  "TS0440019": {
+    "message": "The earlier row on {stream} cannot establish whether it passed filter {node}.",
+    "solution": "Rewrite the filter using named fields available in the earlier source image. Reconcile the target before resuming if the filter changes."
   }
 }

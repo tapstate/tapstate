@@ -1,7 +1,21 @@
 {
   "cases": {
-    "aggregate.backlog.basic.standard@1": {
-      "definition_sha256": "4ec3b4af3d25ea4bbe7feb22ffa42dca6293a6462071f025cf23377f86701ffc",
+    "aggregate.backlog.basic.standard@2": {
+      "definition_sha256": "7da75e1117316918af650722b46bd663f24ab628758f13179e2647a3dace6836",
+      "load": {
+        "backlog_events": 0,
+        "measurement_seconds": 300,
+        "mix": null,
+        "rate": 100,
+        "repeats": 3,
+        "rows": 10000,
+        "timeout_seconds": 600,
+        "warmup_seconds": 30
+      },
+      "version": 2
+    },
+    "aggregate.live.basic.standard@2": {
+      "definition_sha256": "e537120081fdd41b194036e3a957df81d51926992560a076276ef474a4909af0",
       "load": {
         "backlog_events": 30000,
         "measurement_seconds": 300,
@@ -12,10 +26,94 @@
         "timeout_seconds": 600,
         "warmup_seconds": 30
       },
-      "version": 1
+      "version": 2
     },
-    "aggregate.live.basic.standard@1": {
-      "definition_sha256": "9b49135e7c315009e050e860a3f98d8e23f8d28d8f15b2c0a11036165813048e",
+    "aggregate.snapshot.basic.large@2": {
+      "definition_sha256": "7d9480ed4260cd00a37a3ad7eb35694b67fa9595518276f76497c60aa9afc49d",
+      "load": {
+        "backlog_events": 30000,
+        "measurement_seconds": 300,
+        "mix": null,
+        "rate": 100,
+        "repeats": 3,
+        "rows": 30000,
+        "timeout_seconds": 600,
+        "warmup_seconds": 30
+      },
+      "version": 2
+    },
+    "aggregate.snapshot.basic.small@2": {
+      "definition_sha256": "0770d9c0d3b35a5ab51fcf99d1c3fdc1d890b37b1a474dd998ed82357ed9a3f1",
+      "load": {
+        "backlog_events": 30000,
+        "measurement_seconds": 300,
+        "mix": null,
+        "rate": 100,
+        "repeats": 3,
+        "rows": 120000,
+        "timeout_seconds": 600,
+        "warmup_seconds": 30
+      },
+      "version": 2
+    },
+    "aggregate.snapshot.basic.standard@2": {
+      "definition_sha256": "fd6c45d347012d6b3f96dda7eb2b9d4805236f54f406a7ea3108d38e959fa4de",
+      "load": {
+        "backlog_events": 30000,
+        "measurement_seconds": 300,
+        "mix": null,
+        "rate": 100,
+        "repeats": 3,
+        "rows": 300000,
+        "timeout_seconds": 600,
+        "warmup_seconds": 30
+      },
+      "version": 2
+    },
+    "aggregate.snapshot.basic.wide@2": {
+      "definition_sha256": "9751addbd42026be33484fb36d9faf1e445d02fd6e69344cddffa1ead7d85087",
+      "load": {
+        "backlog_events": 30000,
+        "measurement_seconds": 300,
+        "mix": null,
+        "rate": 100,
+        "repeats": 3,
+        "rows": 75000,
+        "timeout_seconds": 600,
+        "warmup_seconds": 30
+      },
+      "version": 2
+    },
+    "copy.backlog.fixed-iud.standard@2": {
+      "definition_sha256": "6b281e90d89a4cae1c5335d05552f6312b983b344b1299c0354edecc1474ec45",
+      "load": {
+        "backlog_events": 0,
+        "measurement_seconds": 300,
+        "mix": null,
+        "rate": 90,
+        "repeats": 3,
+        "rows": 10000,
+        "timeout_seconds": 600,
+        "warmup_seconds": 30
+      },
+      "version": 2
+    },
+    "copy.live.basic.standard@2": {
+      "definition_sha256": "e8da8e856916a8adc9ab6864c096a6eda24be20c00d44b5f115736d907ba3ff1",
+      "load": {
+        "backlog_events": 30000,
+        "measurement_seconds": 300,
+        "mix": null,
+        "rate": 90,
+        "repeats": 3,
+        "rows": 10000,
+        "timeout_seconds": 600,
+        "warmup_seconds": 30
+      },
+      "version": 2
+    },
+    "copy.live.handoff.standard@2": {
+      "definition_sha256": "a7b4483e024c287ce856dc9ab87cc05f089bc786a9ff32b1010949d834389976",
       "load": {
         "backlog_events": 30000,
         "measurement_seconds": 300,
@@ -26,10 +124,109 @@
         "timeout_seconds": 600,
         "warmup_seconds": 30
       },
-      "version": 1
+      "version": 2
     },
-    "aggregate.snapshot.basic.large@1": {
-      "definition_sha256": "360ad2dc561ec2a57469042786c2a0dfdbcc674b5c0a222279344a4bed3a01f5",
+    "copy.live.slow-target.large@3": {
+      "definition_sha256": "0fe86e9ed33e4adc1712e4b15593bd77acaa3c49a3622dbf9bcf4c089d3a9e82",
+      "load": {
+        "backlog_events": 30000,
+        "measurement_seconds": 300,
+        "mix": null,
+        "rate": 90,
+        "repeats": 3,
+        "rows": 10000,
+        "timeout_seconds": 600,
+        "warmup_seconds": 30
+      },
+      "version": 2
+    },
+    "copy.snapshot.basic.large@3": {
+      "definition_sha256": "fe1ea69ec6849b3376ec613404dcfe856c83b23d06437325eabc4e1c547ae6aa",
+      "load": {
+        "backlog_events": 30000,
+        "measurement_seconds": 300,
+        "mix": null,
+        "rate": 100,
+        "repeats": 3,
+        "rows": 80000,
+        "timeout_seconds": 600,
+        "warmup_seconds": 30
+      },
+      "op_heap_limit_mib": 1536,
+      "version": 2
+    },
+    "copy.snapshot.basic.small@2": {
+      "definition_sha256": "268518405a4eb18365fc22793e6b4210edc1bd0084155509bf7d8137d94501a4",
+      "load": {
+        "backlog_events": 30000,
+        "measurement_seconds": 300,
+        "mix": null,
+        "rate": 100,
+        "repeats": 3,
+        "rows": 1500000,
+        "timeout_seconds": 600,
+        "warmup_seconds": 30
+      },
+      "version": 2
+    },
+    "copy.snapshot.basic.standard@2": {
+      "definition_sha256": "6d3bbfcbd12b1f4dcaa94b89e848bf4e20053f3739f0a4b12367a83d4bff37dc",
+      "load": {
+        "backlog_events": 30000,
+        "measurement_seconds": 300,
+        "mix": null,
+        "rate": 100,
+        "repeats": 3,
+        "rows": 150000,
+        "timeout_seconds": 600,
+        "warmup_seconds": 30
+      },
+      "version": 2
+    },
+    "copy.snapshot.basic.wide@3": {
+      "definition_sha256": "1babd4b17bf5d1358cd73eb4088686de31ae57702b73d68c545470c1fd6dc906",
+      "load": {
+        "backlog_events": 30000,
+        "measurement_seconds": 300,
+        "mix": null,
+        "rate": 100,
+        "repeats": 3,
+        "rows": 250000,
+        "timeout_seconds": 600,
+        "warmup_seconds": 30
+      },
+      "version": 2
+    },
+    "copy.snapshot.dummy-baseline.standard@2": {
+      "definition_sha256": "db7219084669a75a3ac248658c3c784a7f4375defcc0575d5bfff75fd6555b8b",
+      "load": {
+        "backlog_events": 30000,
+        "measurement_seconds": 300,
+        "mix": null,
+        "rate": 100,
+        "repeats": 3,
+        "rows": 1500000,
+        "timeout_seconds": 600,
+        "warmup_seconds": 30
+      },
+      "version": 2
+    },
+    "filter.backlog.basic.standard@2": {
+      "definition_sha256": "7e6de4c734408f28bb91c0aba7518732f663ae6b29301277d403f40e6e55925e",
+      "load": {
+        "backlog_events": 0,
+        "measurement_seconds": 300,
+        "mix": null,
+        "rate": 100,
+        "repeats": 3,
+        "rows": 10000,
+        "timeout_seconds": 600,
+        "warmup_seconds": 30
+      },
+      "version": 2
+    },
+    "filter.live.basic.standard@2": {
+      "definition_sha256": "c064023321fdf7ba57909bb91aa8b2d2f61ba305849c05641ff072eb7d2bb71e",
       "load": {
         "backlog_events": 30000,
         "measurement_seconds": 300,
@@ -40,304 +237,108 @@
         "timeout_seconds": 600,
         "warmup_seconds": 30
       },
-      "version": 1
+      "version": 2
     },
-    "aggregate.snapshot.basic.small@1": {
-      "definition_sha256": "a6558502d33906e0f06c13b40e27694e906c8539d37309625cb9193fc9cf8191",
+    "filter.snapshot.basic.large@2": {
+      "definition_sha256": "ff69d0c5ab02ad0c628da73f09e82df0658217ad3892c422022148b98cdd951b",
       "load": {
         "backlog_events": 30000,
         "measurement_seconds": 300,
         "mix": null,
         "rate": 100,
         "repeats": 3,
-        "rows": 40000,
+        "rows": 80000,
         "timeout_seconds": 600,
         "warmup_seconds": 30
       },
-      "version": 1
+      "version": 2
     },
-    "aggregate.snapshot.basic.standard@1": {
-      "definition_sha256": "cddc6add285c1a612759027161522422f47922c6d6c338d3bc085d3b3e32cffd",
+    "filter.snapshot.basic.small@2": {
+      "definition_sha256": "5c726e310020d4816c01fb13903218671b211d6ae751f900a58fda11ce3cb27e",
       "load": {
         "backlog_events": 30000,
         "measurement_seconds": 300,
         "mix": null,
         "rate": 100,
         "repeats": 3,
-        "rows": 100000,
+        "rows": 1200000,
         "timeout_seconds": 600,
         "warmup_seconds": 30
       },
-      "version": 1
+      "version": 2
     },
-    "aggregate.snapshot.basic.wide@1": {
-      "definition_sha256": "835be3bdadcdeaa9b44308cd6e66bf25b056ef33d2572a8390b97f6bb304c294",
+    "filter.snapshot.basic.standard@2": {
+      "definition_sha256": "9109739bc3948ab101348a830d8a33b55173ed4b7f19ce9625138462cd847197",
       "load": {
         "backlog_events": 30000,
         "measurement_seconds": 300,
         "mix": null,
         "rate": 100,
         "repeats": 3,
-        "rows": 25000,
+        "rows": 1200000,
         "timeout_seconds": 600,
         "warmup_seconds": 30
       },
-      "version": 1
+      "version": 2
     },
-    "copy.backlog.fixed-iud.standard@1": {
-      "definition_sha256": "7f023c567c7121ce554491b3ac180aa095207d26a11f1ab970c1b2e93567fd04",
+    "filter.snapshot.basic.wide@2": {
+      "definition_sha256": "8dedf2cbc03e0b7e528d1aa0d8b0fdb339544d75018e3ab56cd00014a24e50c6",
       "load": {
         "backlog_events": 30000,
         "measurement_seconds": 300,
         "mix": null,
         "rate": 100,
+        "repeats": 3,
+        "rows": 250000,
+        "timeout_seconds": 600,
+        "warmup_seconds": 30
+      },
+      "version": 2
+    },
+    "join.backlog.basic.standard@2": {
+      "definition_sha256": "eb77748a26c537aed58ef65e7bb4826154530ff0cd04d6c9f5d45cf42dd925e2",
+      "load": {
+        "backlog_events": 0,
+        "measurement_seconds": 300,
+        "mix": null,
+        "rate": 75,
         "repeats": 3,
         "rows": 10000,
         "timeout_seconds": 600,
         "warmup_seconds": 30
       },
-      "version": 1
+      "version": 2
     },
-    "copy.live.basic.standard@1": {
-      "definition_sha256": "eb7e1dbc0773c01a1d925659b14e79ab82466c59d4c3a0ee9bef4ef374ab4681",
+    "join.backlog.composite-key.standard@2": {
+      "definition_sha256": "d2f15ec9ee5dee13eceebfb1229db4a62417d39859c0d793f02871bdcee527a8",
       "load": {
-        "backlog_events": 30000,
+        "backlog_events": 0,
         "measurement_seconds": 300,
         "mix": null,
-        "rate": 100,
+        "rate": 50,
         "repeats": 3,
         "rows": 10000,
         "timeout_seconds": 600,
         "warmup_seconds": 30
       },
-      "version": 1
+      "version": 2
     },
-    "copy.live.handoff.standard@1": {
-      "definition_sha256": "84462327127fa7009ad808f3067e6e2319716310408689f885033f015618c9a9",
+    "join.backlog.rekey.standard@2": {
+      "definition_sha256": "aa278ecd8e968c3b7884150e08dea836ae2aa326266c7403af3251f5bf36507a",
       "load": {
-        "backlog_events": 30000,
+        "backlog_events": 0,
         "measurement_seconds": 300,
         "mix": null,
-        "rate": 100,
+        "rate": 30,
         "repeats": 3,
         "rows": 10000,
         "timeout_seconds": 600,
         "warmup_seconds": 30
       },
-      "version": 1
+      "version": 2
     },
-    "copy.live.slow-target.large@2": {
-      "definition_sha256": "e1447fd5bf019186ee3519e643bf28b024fdb880c9c18a2dd56e3d97feb5107a",
-      "load": {
-        "backlog_events": 30000,
-        "measurement_seconds": 300,
-        "mix": null,
-        "rate": 100,
-        "repeats": 3,
-        "rows": 10000,
-        "timeout_seconds": 600,
-        "warmup_seconds": 30
-      },
-      "version": 1
-    },
-    "copy.snapshot.basic.large@2": {
-      "definition_sha256": "6f16dde8e9835c0e58a793d78ce1ccedc1ebdcd98083b305ffc6212f998660e1",
-      "load": {
-        "backlog_events": 30000,
-        "measurement_seconds": 300,
-        "mix": null,
-        "rate": 100,
-        "repeats": 3,
-        "rows": 10000,
-        "timeout_seconds": 600,
-        "warmup_seconds": 30
-      },
-      "version": 1
-    },
-    "copy.snapshot.basic.small@1": {
-      "definition_sha256": "cb5f389cb127f1b750b9ed2c8e9a9b72cf3e0c3af2894698d60d130fa3949415",
-      "load": {
-        "backlog_events": 30000,
-        "measurement_seconds": 300,
-        "mix": null,
-        "rate": 100,
-        "repeats": 3,
-        "rows": 100000,
-        "timeout_seconds": 600,
-        "warmup_seconds": 30
-      },
-      "version": 1
-    },
-    "copy.snapshot.basic.standard@1": {
-      "definition_sha256": "cbc33ae22b4b35f89ea7636ddb66f4e4d9595bbe23082b2b928e674ce972f158",
-      "load": {
-        "backlog_events": 30000,
-        "measurement_seconds": 300,
-        "mix": null,
-        "rate": 100,
-        "repeats": 3,
-        "rows": 10000,
-        "timeout_seconds": 600,
-        "warmup_seconds": 30
-      },
-      "version": 1
-    },
-    "copy.snapshot.basic.wide@2": {
-      "definition_sha256": "e08a8d1429b514eab6ce7d01d8c35ea77e3841744c2ae632e3fbf9a6b75f1590",
-      "load": {
-        "backlog_events": 30000,
-        "measurement_seconds": 300,
-        "mix": null,
-        "rate": 100,
-        "repeats": 3,
-        "rows": 25000,
-        "timeout_seconds": 600,
-        "warmup_seconds": 30
-      },
-      "version": 1
-    },
-    "copy.snapshot.dummy-baseline.standard@1": {
-      "definition_sha256": "f81989e2b1bbc6ab9710c28e2ed321fb3b89699fd7a4c45af350bdb289ce661f",
-      "load": {
-        "backlog_events": 30000,
-        "measurement_seconds": 300,
-        "mix": null,
-        "rate": 100,
-        "repeats": 3,
-        "rows": 100000,
-        "timeout_seconds": 600,
-        "warmup_seconds": 30
-      },
-      "version": 1
-    },
-    "filter.backlog.basic.standard@1": {
-      "definition_sha256": "8b459ba0a04c592fe9c30910bdb9c4f148f786e40c320d6c2674f72ae9e0aeff",
-      "load": {
-        "backlog_events": 30000,
-        "measurement_seconds": 300,
-        "mix": null,
-        "rate": 100,
-        "repeats": 3,
-        "rows": 10000,
-        "timeout_seconds": 600,
-        "warmup_seconds": 30
-      },
-      "version": 1
-    },
-    "filter.live.basic.standard@1": {
-      "definition_sha256": "95827e6ef77341af41b2a419365609af58625a346a1cb2dc2d749daba9e4f9b6",
-      "load": {
-        "backlog_events": 30000,
-        "measurement_seconds": 300,
-        "mix": null,
-        "rate": 100,
-        "repeats": 3,
-        "rows": 10000,
-        "timeout_seconds": 600,
-        "warmup_seconds": 30
-      },
-      "version": 1
-    },
-    "filter.snapshot.basic.large@1": {
-      "definition_sha256": "1b9f33fb8251459aaa01e8270ad22b839776950c30d5d7285c44c6a5c51ac77e",
-      "load": {
-        "backlog_events": 30000,
-        "measurement_seconds": 300,
-        "mix": null,
-        "rate": 100,
-        "repeats": 3,
-        "rows": 10000,
-        "timeout_seconds": 600,
-        "warmup_seconds": 30
-      },
-      "version": 1
-    },
-    "filter.snapshot.basic.small@1": {
-      "definition_sha256": "453d54f8b0fd5a9daf87593024c413ffea70cb61a171b6dd89e1c90f27d09aa9",
-      "load": {
-        "backlog_events": 30000,
-        "measurement_seconds": 300,
-        "mix": null,
-        "rate": 100,
-        "repeats": 3,
-        "rows": 100000,
-        "timeout_seconds": 600,
-        "warmup_seconds": 30
-      },
-      "version": 1
-    },
-    "filter.snapshot.basic.standard@1": {
-      "definition_sha256": "5beed97d49fd4c1936b92ae9c1a69085959b30b8dd3c0e9e17db8175b8a290a1",
-      "load": {
-        "backlog_events": 30000,
-        "measurement_seconds": 300,
-        "mix": null,
-        "rate": 100,
-        "repeats": 3,
-        "rows": 100000,
-        "timeout_seconds": 600,
-        "warmup_seconds": 30
-      },
-      "version": 1
-    },
-    "filter.snapshot.basic.wide@1": {
-      "definition_sha256": "2d7ce2fd6a972f2a920c2d853086fbaf7d12e0cea28dad7138f5dca3826efd31",
-      "load": {
-        "backlog_events": 30000,
-        "measurement_seconds": 300,
-        "mix": null,
-        "rate": 100,
-        "repeats": 3,
-        "rows": 25000,
-        "timeout_seconds": 600,
-        "warmup_seconds": 30
-      },
-      "version": 1
-    },
-    "join.backlog.basic.standard@1": {
-      "definition_sha256": "027b3b2d9b682f4adf9c37ce146e208f9ce3a88a159ce3385b3cba26811e9803",
-      "load": {
-        "backlog_events": 30000,
-        "measurement_seconds": 300,
-        "mix": null,
-        "rate": 100,
-        "repeats": 3,
-        "rows": 10000,
-        "timeout_seconds": 600,
-        "warmup_seconds": 30
-      },
-      "version": 1
-    },
-    "join.backlog.composite-key.standard@1": {
-      "definition_sha256": "a33b91113375182241e7067f9a15fddfcff2185ba3382e71c61f987338aa6e48",
-      "load": {
-        "backlog_events": 30000,
-        "measurement_seconds": 300,
-        "mix": null,
-        "rate": 100,
-        "repeats": 3,
-        "rows": 10000,
-        "timeout_seconds": 600,
-        "warmup_seconds": 30
-      },
-      "version": 1
-    },
-    "join.backlog.rekey.standard@1": {
-      "definition_sha256": "691bd1a58c4d9183e8729077e25df4da4805d767abd4c97ed0c7dd4e3f575d5e",
-      "load": {
-        "backlog_events": 10000,
-        "measurement_seconds": 300,
-        "mix": null,
-        "rate": 100,
-        "repeats": 3,
-        "rows": 10000,
-        "timeout_seconds": 600,
-        "warmup_seconds": 30
-      },
-      "version": 1
-    },
-    "join.lifecycle.release.standard@2": {
-      "definition_sha256": "8367e8938813d6fee25b732ef07071fd04432a5f28e064b6a226dede79437752",
+    "join.lifecycle.release.standard@3": {
+      "definition_sha256": "bded2acca7606ce4526028a65cfdf71e1252cbe5f0e8e7956e2645e239c03042",
       "load": {
         "backlog_events": 30000,
         "measurement_seconds": 60,
@@ -348,10 +349,10 @@
         "timeout_seconds": 600,
         "warmup_seconds": 30
       },
-      "version": 1
+      "version": 2
     },
-    "join.live.basic.standard@1": {
-      "definition_sha256": "835297f2b202faa329e5fa55b08dc49f67b7c251d00826d2ae031924dc397811",
+    "join.live.basic.standard@2": {
+      "definition_sha256": "0c9bb8456251cc5a91b8bb6c0258fb0780a9ff8da9b5391938979d5280c4728b",
       "load": {
         "backlog_events": 30000,
         "measurement_seconds": 300,
@@ -362,10 +363,24 @@
         "timeout_seconds": 600,
         "warmup_seconds": 30
       },
-      "version": 1
+      "version": 2
     },
-    "join.live.hot-update.standard@1": {
-      "definition_sha256": "054b2929b2686f2d85ee83016582b121975f6b1f9c1dcec883f4fa96186c7a93",
+    "join.live.hot-update.standard@2": {
+      "definition_sha256": "6d67c62e531515ec46ea334200de8b03db0dc873ec3421822c3cb9f5fa011c6a",
+      "load": {
+        "backlog_events": 30000,
+        "measurement_seconds": 300,
+        "mix": null,
+        "rate": 5,
+        "repeats": 3,
+        "rows": 5000,
+        "timeout_seconds": 600,
+        "warmup_seconds": 30
+      },
+      "version": 3
+    },
+    "join.live.hot-update.wide@3": {
+      "definition_sha256": "91a68b989b7e0fe0781262b29b44abdd86a7a8229a5ce04877bcc1dd5aa74b76",
       "load": {
         "backlog_events": 30000,
         "measurement_seconds": 300,
@@ -378,22 +393,8 @@
       },
       "version": 2
     },
-    "join.live.hot-update.wide@2": {
-      "definition_sha256": "02601990ed702e5a87d5ff9cf1d044b724707c8a5318e968aea85547518b6e79",
-      "load": {
-        "backlog_events": 30000,
-        "measurement_seconds": 300,
-        "mix": null,
-        "rate": 5,
-        "repeats": 3,
-        "rows": 5000,
-        "timeout_seconds": 600,
-        "warmup_seconds": 30
-      },
-      "version": 1
-    },
-    "join.live.late-dimension.standard@1": {
-      "definition_sha256": "fce02afa116a28e76c7b69b9c9c16704c58beab85c74f367a29e39d60a901767",
+    "join.live.late-dimension.standard@2": {
+      "definition_sha256": "ae6b887d9fb4fb8b2da6996359258776add90958d882c48051cda8fb9700fd32",
       "load": {
         "backlog_events": 30000,
         "measurement_seconds": 30,
@@ -404,10 +405,95 @@
         "timeout_seconds": 600,
         "warmup_seconds": 10
       },
-      "version": 1
+      "version": 2
     },
-    "join.live.steady-state.standard@2": {
-      "definition_sha256": "7ccee221ca4a05be9851b6f5fa9764297c0b9d8bc6f4abf90d07a998f9dd8915",
+    "join.live.steady-state.standard@3": {
+      "definition_sha256": "e1f74f75d0a29f895162f597330f6b2440acde2dcc27ec038101fa59c41b5e18",
+      "load": {
+        "backlog_events": 30000,
+        "measurement_seconds": 300,
+        "mix": null,
+        "rate": 70,
+        "repeats": 3,
+        "rows": 10000,
+        "timeout_seconds": 600,
+        "warmup_seconds": 30
+      },
+      "version": 2
+    },
+    "join.snapshot.basic.large@2": {
+      "definition_sha256": "13037a472ba11fb373935e35b0cf0c3ce484edde0528530ca5680bb821d7ba12",
+      "load": {
+        "backlog_events": 30000,
+        "measurement_seconds": 300,
+        "mix": null,
+        "rate": 100,
+        "repeats": 3,
+        "rows": 20000,
+        "timeout_seconds": 600,
+        "warmup_seconds": 30
+      },
+      "op_heap_limit_mib": 1536,
+      "version": 2
+    },
+    "join.snapshot.basic.small@2": {
+      "definition_sha256": "a9ee91415dc269bb64c1f880d1254cab7f35274bacd730b7f2d188ef79e56782",
+      "load": {
+        "backlog_events": 30000,
+        "measurement_seconds": 300,
+        "mix": null,
+        "rate": 100,
+        "repeats": 3,
+        "rows": 200000,
+        "timeout_seconds": 1500,
+        "warmup_seconds": 30
+      },
+      "version": 2
+    },
+    "join.snapshot.basic.standard@2": {
+      "definition_sha256": "c9b6090bbcf70134ef578ed2497423cf260208eb775dc87af6ae45fc3259f5e2",
+      "load": {
+        "backlog_events": 30000,
+        "measurement_seconds": 300,
+        "mix": null,
+        "rate": 100,
+        "repeats": 3,
+        "rows": 200000,
+        "timeout_seconds": 1500,
+        "warmup_seconds": 30
+      },
+      "version": 2
+    },
+    "join.snapshot.basic.wide@2": {
+      "definition_sha256": "4703be2ca7e01be9bd328c84499fc3cf4b0391d261285cb2da5fe2908d752700",
+      "load": {
+        "backlog_events": 30000,
+        "measurement_seconds": 300,
+        "mix": null,
+        "rate": 100,
+        "repeats": 3,
+        "rows": 50000,
+        "timeout_seconds": 685,
+        "warmup_seconds": 30
+      },
+      "version": 2
+    },
+    "js.backlog.basic.standard@2": {
+      "definition_sha256": "b305176581fb73e5146ed035a529683b5d16051a363c4bc497bbca24fcae1540",
+      "load": {
+        "backlog_events": 0,
+        "measurement_seconds": 300,
+        "mix": null,
+        "rate": 100,
+        "repeats": 3,
+        "rows": 10000,
+        "timeout_seconds": 600,
+        "warmup_seconds": 30
+      },
+      "version": 2
+    },
+    "js.live.basic.standard@2": {
+      "definition_sha256": "e64cf98e03f84430cdd6f650cccb96a34f940a750945c918e0c4222b3307b4a1",
       "load": {
         "backlog_events": 30000,
         "measurement_seconds": 300,
@@ -418,10 +504,81 @@
         "timeout_seconds": 600,
         "warmup_seconds": 30
       },
-      "version": 1
+      "version": 2
     },
-    "join.snapshot.basic.large@1": {
-      "definition_sha256": "bba07a1468f92239708112f1ba1ce1d8b820e3c0661e67929e685bd7307e542e",
+    "js.snapshot.basic.large@2": {
+      "definition_sha256": "3e2a6d52e72cce362e4bd52f3fe8bdfd2c059d0ccb5ded41c8e82e4d8b543eed",
+      "load": {
+        "backlog_events": 30000,
+        "measurement_seconds": 300,
+        "mix": null,
+        "rate": 100,
+        "repeats": 3,
+        "rows": 80000,
+        "timeout_seconds": 600,
+        "warmup_seconds": 30
+      },
+      "op_heap_limit_mib": 1536,
+      "version": 2
+    },
+    "js.snapshot.basic.small@2": {
+      "definition_sha256": "f904d91ab6d08e063dc38b89e5ceeba16f8a2fed4fbf758a26aade37c9de3c80",
+      "load": {
+        "backlog_events": 30000,
+        "measurement_seconds": 300,
+        "mix": null,
+        "rate": 100,
+        "repeats": 3,
+        "rows": 1200000,
+        "timeout_seconds": 600,
+        "warmup_seconds": 30
+      },
+      "version": 2
+    },
+    "js.snapshot.basic.standard@2": {
+      "definition_sha256": "d4d9caf751b816d48dc91f47e3ff6c3f18c59c6f405d6268033f5024fa7290f3",
+      "load": {
+        "backlog_events": 30000,
+        "measurement_seconds": 300,
+        "mix": null,
+        "rate": 100,
+        "repeats": 3,
+        "rows": 1200000,
+        "timeout_seconds": 600,
+        "warmup_seconds": 30
+      },
+      "version": 2
+    },
+    "js.snapshot.basic.wide@2": {
+      "definition_sha256": "6109ee84d496b1190056d29ba3f3d5f3566786272787d05202681a14efc638c2",
+      "load": {
+        "backlog_events": 30000,
+        "measurement_seconds": 300,
+        "mix": null,
+        "rate": 100,
+        "repeats": 3,
+        "rows": 250000,
+        "timeout_seconds": 600,
+        "warmup_seconds": 30
+      },
+      "version": 2
+    },
+    "map.backlog.basic.standard@2": {
+      "definition_sha256": "7b1888082402592b754fdba8fac6a045ca5564f78db94fe48e8ecd3481c53298",
+      "load": {
+        "backlog_events": 0,
+        "measurement_seconds": 300,
+        "mix": null,
+        "rate": 100,
+        "repeats": 3,
+        "rows": 10000,
+        "timeout_seconds": 600,
+        "warmup_seconds": 30
+      },
+      "version": 2
+    },
+    "map.live.basic.standard@2": {
+      "definition_sha256": "ad2b4b05516726470585b0b7dc0990e24a7cdbd3ecca537a92a0829bc829d8da",
       "load": {
         "backlog_events": 30000,
         "measurement_seconds": 300,
@@ -432,279 +589,125 @@
         "timeout_seconds": 600,
         "warmup_seconds": 30
       },
-      "version": 1
+      "version": 2
     },
-    "join.snapshot.basic.small@1": {
-      "definition_sha256": "82c46c1c0e6b63735a93b2392df2e3a866bb5ba8e24f7a97d7a2baeda4dc8fcd",
+    "map.snapshot.basic.large@2": {
+      "definition_sha256": "5c6d28b0c50b45a1051ebce915a33b5aa049d232f6d0be766455cc2bf4171807",
       "load": {
         "backlog_events": 30000,
         "measurement_seconds": 300,
         "mix": null,
         "rate": 100,
         "repeats": 3,
-        "rows": 100000,
+        "rows": 80000,
         "timeout_seconds": 600,
         "warmup_seconds": 30
       },
-      "version": 1
+      "version": 2
     },
-    "join.snapshot.basic.standard@1": {
-      "definition_sha256": "9b9031eceabad1e97b9b7746388962d2c52fa56c607bdf39f4878ed04973e771",
+    "map.snapshot.basic.small@2": {
+      "definition_sha256": "5048998ae869b64e7a77967cd544b120cc7dc70a392751229add3a5ce0cdcc82",
       "load": {
         "backlog_events": 30000,
         "measurement_seconds": 300,
         "mix": null,
         "rate": 100,
         "repeats": 3,
-        "rows": 100000,
+        "rows": 1200000,
         "timeout_seconds": 600,
         "warmup_seconds": 30
       },
-      "version": 1
+      "version": 2
     },
-    "join.snapshot.basic.wide@1": {
-      "definition_sha256": "7768d6f5afe61478453ef5f5d321d47561e5371984adbeeeb8c53066a8e087b1",
+    "map.snapshot.basic.standard@2": {
+      "definition_sha256": "bc4da46dd47a28bc0f2ddee28e085fc422dd368e9bd65e5cf3c3667da38a22c4",
       "load": {
         "backlog_events": 30000,
         "measurement_seconds": 300,
         "mix": null,
         "rate": 100,
+        "repeats": 3,
+        "rows": 1200000,
+        "timeout_seconds": 600,
+        "warmup_seconds": 30
+      },
+      "version": 2
+    },
+    "map.snapshot.basic.wide@2": {
+      "definition_sha256": "ba38b6b247257b995f2b897ed6ee6c185c9352e687bf4b4790ae8ed9214d4764",
+      "load": {
+        "backlog_events": 30000,
+        "measurement_seconds": 300,
+        "mix": null,
+        "rate": 100,
+        "repeats": 3,
+        "rows": 250000,
+        "timeout_seconds": 600,
+        "warmup_seconds": 30
+      },
+      "version": 2
+    },
+    "mixed.snapshot.double-map.standard@2": {
+      "definition_sha256": "df9f8ff35140c8adc41be1482c1094c0f4df79e1ce8ccb2bca168b204106fee3",
+      "load": {
+        "backlog_events": 30000,
+        "measurement_seconds": 300,
+        "mix": null,
+        "rate": 100,
+        "repeats": 3,
+        "rows": 1000000,
+        "timeout_seconds": 600,
+        "warmup_seconds": 30
+      },
+      "version": 2
+    },
+    "nest.backlog.basic.standard@2": {
+      "definition_sha256": "91d0b40e8e913226959b1d9e52ebe2f878858c55617f3fd98bd795347c864737",
+      "load": {
+        "backlog_events": 0,
+        "measurement_seconds": 300,
+        "mix": null,
+        "rate": 100,
+        "repeats": 3,
+        "rows": 10000,
+        "timeout_seconds": 600,
+        "warmup_seconds": 30
+      },
+      "version": 2
+    },
+    "nest.live.basic.standard@2": {
+      "definition_sha256": "d74a5328451a0d30ba2c2126ec00ecc0ddca93866c48cd6130bf2c3cae153197",
+      "load": {
+        "backlog_events": 30000,
+        "measurement_seconds": 300,
+        "mix": null,
+        "rate": 100,
+        "repeats": 3,
+        "rows": 10000,
+        "timeout_seconds": 600,
+        "warmup_seconds": 30
+      },
+      "version": 2
+    },
+    "nest.live.child-update.standard@2": {
+      "definition_sha256": "9247189f6ce315394f954151ad359a7be3174796cd8808122e374090e46a4727",
+      "load": {
+        "backlog_events": 30000,
+        "measurement_seconds": 300,
+        "mix": null,
+        "rate": 20,
         "repeats": 3,
         "rows": 25000,
         "timeout_seconds": 600,
         "warmup_seconds": 30
       },
-      "version": 1
+      "version": 2
     },
-    "js.backlog.basic.standard@1": {
-      "definition_sha256": "ee5505d527735c35284b59e7a296f3bc4dfe271f5bb56df8b7ef71e10d4fda51",
+    "nest.live.customer360.sustained@2": {
+      "definition_sha256": "c97b6e4b5d74e0ff90425c0b8ee78b3bb5a3d6d7b4a3c38e1766bf1067db39ed",
       "load": {
         "backlog_events": 30000,
-        "measurement_seconds": 300,
-        "mix": null,
-        "rate": 100,
-        "repeats": 3,
-        "rows": 10000,
-        "timeout_seconds": 600,
-        "warmup_seconds": 30
-      },
-      "version": 1
-    },
-    "js.live.basic.standard@1": {
-      "definition_sha256": "1431ce11d3d2f3543cc2a9ed555bc3f6194a671bb514437db754834604377122",
-      "load": {
-        "backlog_events": 30000,
-        "measurement_seconds": 300,
-        "mix": null,
-        "rate": 100,
-        "repeats": 3,
-        "rows": 10000,
-        "timeout_seconds": 600,
-        "warmup_seconds": 30
-      },
-      "version": 1
-    },
-    "js.snapshot.basic.large@1": {
-      "definition_sha256": "e3414a2540b39cff2db4dea2a3d4c5df75bbf18218c7a0272660c92eb457e63a",
-      "load": {
-        "backlog_events": 30000,
-        "measurement_seconds": 300,
-        "mix": null,
-        "rate": 100,
-        "repeats": 3,
-        "rows": 10000,
-        "timeout_seconds": 600,
-        "warmup_seconds": 30
-      },
-      "version": 1
-    },
-    "js.snapshot.basic.small@1": {
-      "definition_sha256": "5553d14f072743d8ed208c161a10754aa755fa6c54fec9f9f43f8dc2a0c44cb8",
-      "load": {
-        "backlog_events": 30000,
-        "measurement_seconds": 300,
-        "mix": null,
-        "rate": 100,
-        "repeats": 3,
-        "rows": 100000,
-        "timeout_seconds": 600,
-        "warmup_seconds": 30
-      },
-      "version": 1
-    },
-    "js.snapshot.basic.standard@1": {
-      "definition_sha256": "780618cce9c2f8ff6c8a127118c181a9c8b9aeb765d649077360cd6c607c3092",
-      "load": {
-        "backlog_events": 30000,
-        "measurement_seconds": 300,
-        "mix": null,
-        "rate": 100,
-        "repeats": 3,
-        "rows": 100000,
-        "timeout_seconds": 600,
-        "warmup_seconds": 30
-      },
-      "version": 1
-    },
-    "js.snapshot.basic.wide@1": {
-      "definition_sha256": "3866d07b163db1704a7b54badce13350cb807fee6566d9661e888ebb34e611fd",
-      "load": {
-        "backlog_events": 30000,
-        "measurement_seconds": 300,
-        "mix": null,
-        "rate": 100,
-        "repeats": 3,
-        "rows": 25000,
-        "timeout_seconds": 600,
-        "warmup_seconds": 30
-      },
-      "version": 1
-    },
-    "map.backlog.basic.standard@1": {
-      "definition_sha256": "72bbf7a0fa896ea6a03262d0828dbcd76e033e4437a7114c2a64efb476a7161b",
-      "load": {
-        "backlog_events": 30000,
-        "measurement_seconds": 300,
-        "mix": null,
-        "rate": 100,
-        "repeats": 3,
-        "rows": 10000,
-        "timeout_seconds": 600,
-        "warmup_seconds": 30
-      },
-      "version": 1
-    },
-    "map.live.basic.standard@1": {
-      "definition_sha256": "15504ab79397cf8da610cb244de141f59b8346929e9f0479e94f750d1005c63e",
-      "load": {
-        "backlog_events": 30000,
-        "measurement_seconds": 300,
-        "mix": null,
-        "rate": 100,
-        "repeats": 3,
-        "rows": 10000,
-        "timeout_seconds": 600,
-        "warmup_seconds": 30
-      },
-      "version": 1
-    },
-    "map.snapshot.basic.large@1": {
-      "definition_sha256": "ecd08e0cce9f39b0627d7b53ce6bad22664d1904cadf323142e576323cefb816",
-      "load": {
-        "backlog_events": 30000,
-        "measurement_seconds": 300,
-        "mix": null,
-        "rate": 100,
-        "repeats": 3,
-        "rows": 10000,
-        "timeout_seconds": 600,
-        "warmup_seconds": 30
-      },
-      "version": 1
-    },
-    "map.snapshot.basic.small@1": {
-      "definition_sha256": "26f9ede8ac3952644043129236e7f4087342a7a90901e48c931c7ca7b9d192c7",
-      "load": {
-        "backlog_events": 30000,
-        "measurement_seconds": 300,
-        "mix": null,
-        "rate": 100,
-        "repeats": 3,
-        "rows": 100000,
-        "timeout_seconds": 600,
-        "warmup_seconds": 30
-      },
-      "version": 1
-    },
-    "map.snapshot.basic.standard@1": {
-      "definition_sha256": "cf13e434a21b42dc942c1551ddff4479f22eb2180b833deea7e46bb81a515ab7",
-      "load": {
-        "backlog_events": 30000,
-        "measurement_seconds": 300,
-        "mix": null,
-        "rate": 100,
-        "repeats": 3,
-        "rows": 100000,
-        "timeout_seconds": 600,
-        "warmup_seconds": 30
-      },
-      "version": 1
-    },
-    "map.snapshot.basic.wide@1": {
-      "definition_sha256": "cff34b47384c717f5eb3397e0ac6173576472e3208e056188068f597d8b7e6c9",
-      "load": {
-        "backlog_events": 30000,
-        "measurement_seconds": 300,
-        "mix": null,
-        "rate": 100,
-        "repeats": 3,
-        "rows": 25000,
-        "timeout_seconds": 600,
-        "warmup_seconds": 30
-      },
-      "version": 1
-    },
-    "mixed.snapshot.double-map.standard@1": {
-      "definition_sha256": "7aeb9b0134457b84dcd73edee650fa06c2b31c86ea89d03d965c2317cd3cf953",
-      "load": {
-        "backlog_events": 30000,
-        "measurement_seconds": 300,
-        "mix": null,
-        "rate": 100,
-        "repeats": 3,
-        "rows": 100000,
-        "timeout_seconds": 600,
-        "warmup_seconds": 30
-      },
-      "version": 1
-    },
-    "nest.backlog.basic.standard@1": {
-      "definition_sha256": "c54f1e3d7f117a4a5f14d4e38680fc3ab6f5e6e6fd408e901bfc64f31ee80cb0",
-      "load": {
-        "backlog_events": 30000,
-        "measurement_seconds": 300,
-        "mix": null,
-        "rate": 100,
-        "repeats": 3,
-        "rows": 10000,
-        "timeout_seconds": 600,
-        "warmup_seconds": 30
-      },
-      "version": 1
-    },
-    "nest.live.basic.standard@1": {
-      "definition_sha256": "1bb6719a5fccf03fd0a5e8c0e2b0c0739d5b23ac5a01bef91eb21ad1925b9882",
-      "load": {
-        "backlog_events": 30000,
-        "measurement_seconds": 300,
-        "mix": null,
-        "rate": 100,
-        "repeats": 3,
-        "rows": 10000,
-        "timeout_seconds": 600,
-        "warmup_seconds": 30
-      },
-      "version": 1
-    },
-    "nest.live.child-update.standard@1": {
-      "definition_sha256": "f91f34ac28ce3eb428cda7a2b8dce1b623ea91e54bffc75289edaead1f9d0a61",
-      "load": {
-        "backlog_events": 30000,
-        "measurement_seconds": 300,
-        "mix": null,
-        "rate": 25,
-        "repeats": 3,
-        "rows": 25000,
-        "timeout_seconds": 600,
-        "warmup_seconds": 30
-      },
-      "version": 1
-    },
-    "nest.live.customer360.sustained@1": {
-      "definition_sha256": "a03dcc5f57b9a073131303f04f185bc66c094e9b275561f4ebedff2cc6592d94",
-      "load": {
-        "backlog_events": 30000,
-        "measurement_seconds": 600,
+        "measurement_seconds": 900,
         "mix": null,
         "rate": 400,
         "repeats": 3,
@@ -712,108 +715,110 @@
         "timeout_seconds": 900,
         "warmup_seconds": 30
       },
-      "version": 1
+      "version": 2
     },
-    "nest.snapshot.banking.deep@1": {
-      "definition_sha256": "c2e7cc063d3407a694cf45a9b57cb9cb49e236b54568f2dc0185c69594e459e2",
+    "nest.snapshot.banking.deep@2": {
+      "definition_sha256": "5534bb5bdb1548c46878d064d2e8b08c78bdc957c4c2e2a53e6b44951bc45886",
       "load": {
         "backlog_events": 30000,
         "measurement_seconds": 300,
         "mix": null,
         "rate": 100,
         "repeats": 3,
-        "rows": 176352,
+        "rows": 352704,
         "timeout_seconds": 900,
         "warmup_seconds": 1
       },
-      "version": 1
+      "version": 2
     },
-    "nest.snapshot.basic.large@1": {
-      "definition_sha256": "ff77e6a023371b46124124cab866061a6f2ddb18af265e769de2f7f3283d6716",
+    "nest.snapshot.basic.large@2": {
+      "definition_sha256": "94138b88683288966e1c49238ee0a81d129a2d0d4de103cfbc2e87a2264271d8",
       "load": {
         "backlog_events": 30000,
         "measurement_seconds": 300,
         "mix": null,
         "rate": 100,
+        "repeats": 3,
+        "rows": 20000,
+        "timeout_seconds": 600,
+        "warmup_seconds": 30
+      },
+      "op_heap_limit_mib": 1536,
+      "version": 2
+    },
+    "nest.snapshot.basic.small@2": {
+      "definition_sha256": "7483a21821a1db6f93375ed52524151dceb04850313e085026ea20d21eb77ff6",
+      "load": {
+        "backlog_events": 30000,
+        "measurement_seconds": 300,
+        "mix": null,
+        "rate": 100,
+        "repeats": 3,
+        "rows": 200000,
+        "timeout_seconds": 600,
+        "warmup_seconds": 30
+      },
+      "version": 2
+    },
+    "nest.snapshot.basic.standard@2": {
+      "definition_sha256": "a28177296f34f21d70ea826162346d545e654776f0064c9c91dff1380659f0db",
+      "load": {
+        "backlog_events": 30000,
+        "measurement_seconds": 300,
+        "mix": null,
+        "rate": 100,
+        "repeats": 3,
+        "rows": 200000,
+        "timeout_seconds": 600,
+        "warmup_seconds": 30
+      },
+      "version": 2
+    },
+    "nest.snapshot.basic.wide@2": {
+      "definition_sha256": "016f31a091484ab798f7ffa86502427cfbbaca9aa63104fd4710cd816aafb9cf",
+      "load": {
+        "backlog_events": 30000,
+        "measurement_seconds": 300,
+        "mix": null,
+        "rate": 100,
+        "repeats": 3,
+        "rows": 50000,
+        "timeout_seconds": 600,
+        "warmup_seconds": 30
+      },
+      "version": 2
+    },
+    "nest.snapshot.fanout.wide@3": {
+      "definition_sha256": "35da69983adcf6c06602fb5ecf2a74395115046ed2a963fad8f403ec99550b45",
+      "load": {
+        "backlog_events": 30000,
+        "measurement_seconds": 300,
+        "mix": null,
+        "rate": 100,
+        "repeats": 3,
+        "rows": 30000,
+        "timeout_seconds": 600,
+        "warmup_seconds": 30
+      },
+      "op_heap_limit_mib": 1536,
+      "version": 2
+    },
+    "union.backlog.basic.standard@2": {
+      "definition_sha256": "77b6ff3dfe40a9b8da29e8add46198628c21b6a8c6330218df1ccdefc75e2df4",
+      "load": {
+        "backlog_events": 0,
+        "measurement_seconds": 300,
+        "mix": null,
+        "rate": 50,
         "repeats": 3,
         "rows": 10000,
         "timeout_seconds": 600,
         "warmup_seconds": 30
       },
-      "version": 1
+      "version": 2
     },
-    "nest.snapshot.basic.small@1": {
-      "definition_sha256": "b906b1e5d6d3ec4ade957877ad1b2d6841a742dc8ab34f8d4478c7c2f4e47ba6",
-      "load": {
-        "backlog_events": 30000,
-        "measurement_seconds": 300,
-        "mix": null,
-        "rate": 100,
-        "repeats": 3,
-        "rows": 100000,
-        "timeout_seconds": 600,
-        "warmup_seconds": 30
-      },
-      "version": 1
-    },
-    "nest.snapshot.basic.standard@1": {
-      "definition_sha256": "cbf403e349b7d5d12e6cef1af77d41e65a2bc5a736c5f9032489d16577f5dd48",
-      "load": {
-        "backlog_events": 30000,
-        "measurement_seconds": 300,
-        "mix": null,
-        "rate": 100,
-        "repeats": 3,
-        "rows": 100000,
-        "timeout_seconds": 600,
-        "warmup_seconds": 30
-      },
-      "version": 1
-    },
-    "nest.snapshot.basic.wide@1": {
-      "definition_sha256": "7b9ac9ab7c30fc1275aa09937ba710ed9d2edda549cfb9ce787d363739f426c4",
-      "load": {
-        "backlog_events": 30000,
-        "measurement_seconds": 300,
-        "mix": null,
-        "rate": 100,
-        "repeats": 3,
-        "rows": 25000,
-        "timeout_seconds": 600,
-        "warmup_seconds": 30
-      },
-      "version": 1
-    },
-    "nest.snapshot.fanout.wide@2": {
-      "definition_sha256": "d0d05f0dd61c87f519cde4c4fc0aca336116dbbd88d6396f9c5f9c02e644b9dc",
-      "load": {
-        "backlog_events": 30000,
-        "measurement_seconds": 300,
-        "mix": null,
-        "rate": 100,
-        "repeats": 3,
-        "rows": 10000,
-        "timeout_seconds": 600,
-        "warmup_seconds": 30
-      },
-      "version": 1
-    },
-    "union.backlog.basic.standard@1": {
-      "definition_sha256": "8614d6c6b1db184c309a85f4ab5f273919ba60a38df0717d01e9386b54ddcab5",
-      "load": {
-        "backlog_events": 30000,
-        "measurement_seconds": 300,
-        "mix": null,
-        "rate": 100,
-        "repeats": 3,
-        "rows": 10000,
-        "timeout_seconds": 600,
-        "warmup_seconds": 30
-      },
-      "version": 1
-    },
-    "union.live.basic.standard@1": {
-      "definition_sha256": "6f19073dcced7d2eff3c70211ddc2c6866c3355a7b39c19faa0cc9e7caf11c10",
+    "union.live.basic.standard@2": {
+      "definition_sha256": "82e5cb8fd3a01a523687ec4a5862e081bba319abb973bd52136aa873dbae923c",
       "load": {
         "backlog_events": 30000,
         "measurement_seconds": 300,
@@ -824,147 +829,149 @@
         "timeout_seconds": 600,
         "warmup_seconds": 30
       },
-      "version": 1
+      "version": 2
     },
-    "union.snapshot.basic.large@1": {
-      "definition_sha256": "0982e3cd94a44fa5bc2df42657e12898638e7799fc411c04a6c3ad02d6e24519",
+    "union.snapshot.basic.large@2": {
+      "definition_sha256": "b7d2132b710668b64b6cfef924de7fa5227ad0b473fadf89d76a08c71bccd2e7",
       "load": {
         "backlog_events": 30000,
         "measurement_seconds": 300,
         "mix": null,
         "rate": 100,
+        "repeats": 3,
+        "rows": 80000,
+        "timeout_seconds": 600,
+        "warmup_seconds": 30
+      },
+      "op_heap_limit_mib": 1536,
+      "version": 2
+    },
+    "union.snapshot.basic.small@2": {
+      "definition_sha256": "e71962cacbe700d76aa93473148cb72a26d471b22cc146d4c19dd50b14b7e7d1",
+      "load": {
+        "backlog_events": 30000,
+        "measurement_seconds": 300,
+        "mix": null,
+        "rate": 100,
+        "repeats": 3,
+        "rows": 1200000,
+        "timeout_seconds": 600,
+        "warmup_seconds": 30
+      },
+      "version": 2
+    },
+    "union.snapshot.basic.standard@2": {
+      "definition_sha256": "9d09a9fcdc72ce91d44486d5d6252295ad0f138f4b760d01f2ae595844736939",
+      "load": {
+        "backlog_events": 30000,
+        "measurement_seconds": 300,
+        "mix": null,
+        "rate": 100,
+        "repeats": 3,
+        "rows": 1200000,
+        "timeout_seconds": 600,
+        "warmup_seconds": 30
+      },
+      "version": 2
+    },
+    "union.snapshot.basic.wide@2": {
+      "definition_sha256": "12f24c3d903dfbd13aa2cd6e467dbe5776d3f47948a278448c6560a3e1d6a9a4",
+      "load": {
+        "backlog_events": 30000,
+        "measurement_seconds": 300,
+        "mix": null,
+        "rate": 100,
+        "repeats": 3,
+        "rows": 250000,
+        "timeout_seconds": 600,
+        "warmup_seconds": 30
+      },
+      "version": 2
+    },
+    "unwind.backlog.basic.standard@2": {
+      "definition_sha256": "b8e174d009370206d6c122d3d65dcea7d761d666b2fe62df784b9722a0fc9b19",
+      "load": {
+        "backlog_events": 0,
+        "measurement_seconds": 300,
+        "mix": null,
+        "rate": 80,
         "repeats": 3,
         "rows": 10000,
         "timeout_seconds": 600,
         "warmup_seconds": 30
       },
-      "version": 1
+      "version": 2
     },
-    "union.snapshot.basic.small@1": {
-      "definition_sha256": "f57d136959a78f3512653eca6ecdde029e47710c62742a7f89277dd0c4718686",
+    "unwind.live.basic.standard@2": {
+      "definition_sha256": "43267fee1920f0d6ceb1143e6914573b630931ffd58a5daba44087a48ba8716d",
       "load": {
         "backlog_events": 30000,
         "measurement_seconds": 300,
         "mix": null,
-        "rate": 100,
-        "repeats": 3,
-        "rows": 100000,
-        "timeout_seconds": 600,
-        "warmup_seconds": 30
-      },
-      "version": 1
-    },
-    "union.snapshot.basic.standard@1": {
-      "definition_sha256": "b5a53f5b2280d6b33aec3f5087e4e35bf49dec88a05f3713f1ff27eb6e4e4966",
-      "load": {
-        "backlog_events": 30000,
-        "measurement_seconds": 300,
-        "mix": null,
-        "rate": 100,
-        "repeats": 3,
-        "rows": 100000,
-        "timeout_seconds": 600,
-        "warmup_seconds": 30
-      },
-      "version": 1
-    },
-    "union.snapshot.basic.wide@1": {
-      "definition_sha256": "c6d84cf96a543bf37351063d662066f076c132d12151f628822fc4a916e6765e",
-      "load": {
-        "backlog_events": 30000,
-        "measurement_seconds": 300,
-        "mix": null,
-        "rate": 100,
-        "repeats": 3,
-        "rows": 25000,
-        "timeout_seconds": 600,
-        "warmup_seconds": 30
-      },
-      "version": 1
-    },
-    "unwind.backlog.basic.standard@1": {
-      "definition_sha256": "631a1f864da628b378adcfaf33fa173a6aab6ec669d2d638158ebc421649c80b",
-      "load": {
-        "backlog_events": 30000,
-        "measurement_seconds": 300,
-        "mix": null,
-        "rate": 100,
+        "rate": 80,
         "repeats": 3,
         "rows": 10000,
         "timeout_seconds": 600,
         "warmup_seconds": 30
       },
-      "version": 1
+      "version": 2
     },
-    "unwind.live.basic.standard@1": {
-      "definition_sha256": "5d194250e473a77a72a4f1c2621847456793da600108e77ab21fa3cfa90027ff",
+    "unwind.snapshot.basic.large@2": {
+      "definition_sha256": "9ecd4bad7bdc5e0cffe3305b9aead7166300425ef376894716cf323502941b6e",
       "load": {
         "backlog_events": 30000,
         "measurement_seconds": 300,
         "mix": null,
         "rate": 100,
         "repeats": 3,
-        "rows": 10000,
+        "rows": 80000,
         "timeout_seconds": 600,
         "warmup_seconds": 30
       },
-      "version": 1
+      "op_heap_limit_mib": 1536,
+      "version": 2
     },
-    "unwind.snapshot.basic.large@1": {
-      "definition_sha256": "071035a8c9b04aef70220f5e0e4152e7c2af6de354a7203b74f7ca4bab55cc7d",
+    "unwind.snapshot.basic.small@2": {
+      "definition_sha256": "d688112f4b5b6fa81f7b598366dc4c393a59cb1cfda5fd6d43b9d23dbed08047",
       "load": {
         "backlog_events": 30000,
         "measurement_seconds": 300,
         "mix": null,
         "rate": 100,
         "repeats": 3,
-        "rows": 10000,
+        "rows": 800000,
         "timeout_seconds": 600,
         "warmup_seconds": 30
       },
-      "version": 1
+      "version": 2
     },
-    "unwind.snapshot.basic.small@1": {
-      "definition_sha256": "eaf7907b08dc8fbb0e47d4ac3f4a30c2554ac61e175a13b5770c95dae614b6ba",
+    "unwind.snapshot.basic.standard@2": {
+      "definition_sha256": "5387cb9547ed6595ac26e4b1fade28020aa79972650bfe2cac4685df619b711d",
       "load": {
         "backlog_events": 30000,
         "measurement_seconds": 300,
         "mix": null,
         "rate": 100,
         "repeats": 3,
-        "rows": 100000,
-        "timeout_seconds": 600,
+        "rows": 800000,
+        "timeout_seconds": 965,
         "warmup_seconds": 30
       },
-      "version": 1
+      "version": 2
     },
-    "unwind.snapshot.basic.standard@1": {
-      "definition_sha256": "5826349c6af660bb18b1377cfa84c1f0f6720789b04834420725944dfcb8b560",
+    "unwind.snapshot.basic.wide@2": {
+      "definition_sha256": "f0c8e9112453ebacc6539653fdc0dd764e4c631cf56a56db51f317336cd38fb6",
       "load": {
         "backlog_events": 30000,
         "measurement_seconds": 300,
         "mix": null,
         "rate": 100,
         "repeats": 3,
-        "rows": 100000,
+        "rows": 200000,
         "timeout_seconds": 600,
         "warmup_seconds": 30
       },
-      "version": 1
-    },
-    "unwind.snapshot.basic.wide@1": {
-      "definition_sha256": "a25561574f41270e4a50eb79f8e3be89ae21cf0cc07666452cded0df2d2bb8de",
-      "load": {
-        "backlog_events": 30000,
-        "measurement_seconds": 300,
-        "mix": null,
-        "rate": 100,
-        "repeats": 3,
-        "rows": 25000,
-        "timeout_seconds": 600,
-        "warmup_seconds": 30
-      },
-      "version": 1
+      "version": 2
     }
   },
   "schema_version": 1

@@ -1,22 +1,34 @@
 package io.tapstate.app;
 
+import io.tapstate.adapters.transform.JsOutputAnalysis;
 import io.tapstate.adapters.transform.MapSpec;
 import io.tapstate.adapters.transform.StatelessTransforms;
 import io.tapstate.core.common.TapstateType;
+import io.tapstate.core.dsl.DeclaredColumnType;
+import io.tapstate.core.dsl.NodeColumns;
+import io.tapstate.core.dsl.NodeModelDerivation;
+import io.tapstate.core.dsl.NodeModelEvidence;
+import io.tapstate.core.event.ConvertedValue;
 import io.tapstate.core.event.Envelope;
 import io.tapstate.core.model.FieldRule;
+import io.tapstate.core.model.FromClause;
 import io.tapstate.core.model.FromRef;
+import io.tapstate.core.model.PipelineResource;
 import io.tapstate.core.model.PushElement;
 import io.tapstate.core.model.PushFormat;
+import io.tapstate.core.model.SourceRef;
+import io.tapstate.core.model.Step;
 import io.tapstate.core.model.TransformBody;
 import io.tapstate.core.model.ViewBlock;
 import io.tapstate.spi.transform.TransformPort;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
+import java.math.BigDecimal;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -100,6 +112,34 @@ class NodeColumnsAgainstRuntimeTest {
         // compare, and an empty output must not read as agreement.
         assertThat(out).hasSize(1);
         agree(derived, out.get(0).after());
+    }
+
+    @Test
+    void javascriptNumberCanCollapseTwoDecimalKeysWhileAnUntouchedKeySurvives() {
+        String script = "function process(r) { if (r.after) { r.after.id = Number(r.after.id); } return r; }";
+        var columns = NodeColumns.known(Map.of("id", DeclaredColumnType.declaredType(TapstateType.DECIMAL, false),
+                "reference", DeclaredColumnType.declaredType(TapstateType.STRING, false)));
+        var source = new NodeModelDerivation.SourceNode("db.orders", "db", "db", "orders", "orders", columns);
+        var step = Step.inline("convert", FromClause.list(FromRef.literal("db.orders")), new TransformBody.Js(script), Map.of());
+        var pipeline = new PipelineResource("numeric", null, List.of(SourceRef.bare("db")), List.of(step), null, null, null, null);
+        var primary = new NodeModelEvidence.SourceIdentity(NodeModelEvidence.Kind.PRIMARY_KEY, List.of("id"), true);
+        var unique = new NodeModelEvidence.SourceIdentity(NodeModelEvidence.Kind.UNIQUE_INDEX, List.of("reference"), true);
+        var model = NodeModelDerivation.deriveWithEvidence(pipeline, List.of(source), Set.of("db"), Map.of(),
+                false, Map.of(source.key(), List.of(primary, unique)), JsOutputAnalysis.forDerivation()).outputs().get("convert");
+
+        try (var js = StatelessTransforms.js(script)) {
+            var values = List.of("9007199254740992", "9007199254740993", "2.5").stream().map(text -> {
+                var decimal = new ConvertedValue(new BigDecimal(text), "DECIMAL");
+                var result = js.transform(insert(Map.of("id", decimal, "reference", text))).getFirst().after();
+                assertThat(result).containsEntry("reference", text);
+                return result.get("id");
+            }).toList();
+            assertThat(values).containsExactly(9_007_199_254_740_992L, 9_007_199_254_740_992L, 2.5D);
+        }
+        assertThat(model.fields().get("id")).isEqualTo(new NodeModelEvidence.Field(TapstateType.UNKNOWN,
+                NodeModelEvidence.Nullability.NON_NULL, NodeModelEvidence.Presence.REQUIRED, null));
+        assertThat(model.identities()).noneMatch(key -> key.matches(List.of("id")))
+                .anyMatch(key -> key.matches(List.of("reference")));
     }
 
     @Test

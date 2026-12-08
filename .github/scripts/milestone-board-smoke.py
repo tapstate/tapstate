@@ -49,7 +49,8 @@ if endpoint == "graphql":
     if 'field(name:"Status")' in query:
         answer({"data": {"organization": {"projectV2": {
             "id": "PVT8", "field": {"id": "STATUS_FIELD", "name": "Status",
-            "options": [{"id": "TODO", "name": "Todo"},
+            "options": [{"id": "BACKLOG", "name": "Backlog"},
+                        {"id": "TODO", "name": "Todo"},
                         {"id": "PROGRESS", "name": "In Progress"},
                         {"id": "DONE", "name": "Done"}]}
         }}}})
@@ -77,7 +78,7 @@ if endpoint == "graphql":
             item["pending_reads"] -= 1
             if not item["pending_reads"]:
                 item["status"] = "TODO"
-        names = {"TODO": "Todo", "PROGRESS": "In Progress", "DONE": "Done"}
+        names = {"BACKLOG": "Backlog", "TODO": "Todo", "PROGRESS": "In Progress", "DONE": "Done"}
         value = {"name": names[item["status"]]} if item["status"] else None
         answer({"data": {"node": {"fieldValueByName": value}}})
     if "addProjectV2ItemById" in query:
@@ -180,7 +181,8 @@ def run():
                       "ISSUE-999": {"id": "ITEM-ISSUE-999", "status": "TODO"}},
             "milestones": [week4, week8, week12],
             "issues": {"ISSUE-576": issue(576, week4, labels=["status:in-progress"]),
-                       "ISSUE-901": issue(901, week12, state="closed"),
+                       "ISSUE-901": issue(901, week12, state="closed", labels=["status:backlog"]),
+                       "ISSUE-902": issue(902, week12, labels=["status:backlog"]),
                        "ISSUE-999": issue(999, None)},
         }))
         env = dict(os.environ, GITHUB_REPOSITORY="tapstate/tapstate",
@@ -236,10 +238,12 @@ def run():
         assert len(state["views"]) == 2, "closing a milestone must not create a new view"
         state = invoke("milestone", {"action": "deleted", "milestone": retired})
         assert len(state["views"]) == 2
-        current = issue(900, week8)
+        current = issue(900, week8, labels=["status:backlog"])
         state = invoke("issues", {"issue": current})
+        assert state["items"]["ISSUE-900"]["status"] == "BACKLOG"
+        state = invoke("issues", {"action": "unlabeled", "issue": issue(900, week8)})
         assert state["items"]["ISSUE-900"]["status"] == "TODO"
-        current = issue(900, week8, labels=["status:in-progress"])
+        current = issue(900, week8, labels=["status:backlog", "status:in-progress"])
         state = invoke("issues", {"issue": current})
         assert state["items"]["ISSUE-900"]["status"] == "PROGRESS"
         current = issue(900, week8, state="closed", labels=["status:in-progress"])
@@ -264,6 +268,7 @@ def run():
         state = json.loads(state_file.read_text())
         assert any(view["name"] == week12["title"] for view in state["views"])
         assert state["items"]["ISSUE-901"]["status"] == "DONE"
+        assert state["items"]["ISSUE-902"]["status"] == "BACKLOG"
         assert state["items"]["ISSUE-576"]["status"] == "PROGRESS"
         assert "ISSUE-900" in state["items"], "reconcile must retain demilestoned items"
         assert "ISSUE-999" in state["items"], "reconcile must retain unrelated label-board items"

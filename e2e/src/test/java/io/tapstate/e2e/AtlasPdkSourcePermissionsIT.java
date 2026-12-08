@@ -148,7 +148,7 @@ class AtlasPdkSourcePermissionsIT {
             try (ServerHandle server = launchWithProductEvents(runtime, mode)) {
                 ControlPlane control = runtime.control(server, true);
                 runtime.register(control, CONNECTOR);
-                control.apply(workspace(source, target, pipeline, fixture.sourceUri(), targetUri, "snapshot_only"));
+                control.apply(workspace(source, target, pipeline, settings(fixture.sourceUri()), targetUri, "snapshot_only"));
                 control.discoverSchema(source, CONNECTOR, settings(fixture.sourceUri()));
                 fixture.permissions(false, true);
                 try (MongoClient reader = MongoClients.create(fixture.sourceUri())) {
@@ -187,6 +187,24 @@ class AtlasPdkSourcePermissionsIT {
                     Await.until("replacement replays the original checkpoint key and time exactly once", TIMEOUT,
                             () -> runtime.replayedRejectedRun() && expected.stream().allMatch(name -> runtime.productEventCount(name) == 1),
                             () -> expected.stream().map(name -> name + "=" + runtime.productEventCount(name)).toList().toString());
+                    var starts = runtime.productPayloads("task_run_start");
+                    assertThat(starts).as("both accepted Starts have their own attempt").hasSize(2);
+                    var first = runtime.productPayloads("task_run_failed").getFirst();
+                    var retry = runtime.productPayloads("task_run_success").getFirst();
+                    assertThat(first.get("operation_id")).isInstanceOf(String.class).isEqualTo(retry.get("operation_id"));
+                    assertThat(first.get("attempt_id")).isInstanceOf(String.class).isNotEqualTo(retry.get("attempt_id"));
+                    assertThat(first.get("retry_count")).isEqualTo(0L);
+                    assertThat(retry.get("retry_count")).isEqualTo(1L);
+                    assertThat(starts).allSatisfy(start -> {
+                        var terminal = start.get("retry_count").equals(0L) ? first : retry;
+                        assertThat(start.get("attempt_id")).isEqualTo(terminal.get("attempt_id"));
+                        assertThat(start.get("operation_id")).isEqualTo(terminal.get("operation_id"));
+                        assertThat(start.get("source_type")).isEqualTo("mongodb");
+                        assertThat(start.get("connector_type")).isEqualTo(CONNECTOR);
+                    });
+                    assertThat(first.get("duration_ms")).isInstanceOfSatisfying(Number.class,
+                            duration -> assertThat(duration.longValue()).isNotNegative());
+                    assertThat(List.of(first, retry).toString()).doesNotContain(PASSWORD, source, target, pipeline);
                 }
                 assertThat(runtime.activationRequests()).as("terminal replay sends only the run result").isEqualTo(liveActivations);
             }
@@ -230,7 +248,7 @@ class AtlasPdkSourcePermissionsIT {
             ControlPlane control = runtime.control(server, true);
             runtime.register(control, CONNECTOR);
             control.apply(workspace("permission_snapshot_source", "permission_snapshot_target", snapshot,
-                    fixture.sourceUri(), snapshotTargetUri, "snapshot_only"));
+                    settings(fixture.sourceUri()), snapshotTargetUri, "snapshot_only"));
             control.discoverSchema("permission_snapshot_source", CONNECTOR, settings(fixture.sourceUri()));
             control.lifecycle(snapshot, LifecycleVerb.START);
             MongoCollection<Document> snapshotRows = targetClient.getDatabase(snapshotTargetDatabase).getCollection(TABLE);
@@ -241,9 +259,11 @@ class AtlasPdkSourcePermissionsIT {
             awaitSnapshotProgress(control, snapshot);
             awaitState(control, snapshot, PipelineState.COMPLETED);
 
-            control.apply(workspace(source, "permission_cdc_target", cdc, fixture.sourceUri(), cdcTargetUri,
+            // Exercise watch authorization independently of the permission to prepare pre-images.
+            var cdcSettings = Map.<String, Object>of("isUri", true, "uri", fixture.sourceUri(), "preImage", false);
+            control.apply(workspace(source, "permission_cdc_target", cdc, cdcSettings, cdcTargetUri,
                     "snapshot_and_cdc"));
-            control.discoverSchema(source, CONNECTOR, settings(fixture.sourceUri()));
+            control.discoverSchema(source, CONNECTOR, cdcSettings);
             control.lifecycle(cdc, LifecycleVerb.START);
             // The connector's stream reader uses its shared write-privilege exception collector.
             // The successful snapshot and refused watch above identify this as a CDC permission failure.
@@ -329,8 +349,8 @@ class AtlasPdkSourcePermissionsIT {
         return Map.of("isUri", true, "uri", uri);
     }
 
-    private static Map<String, String> workspace(String source, String target, String pipeline, String sourceUri,
-            String targetUri, String readMode) {
+    private static Map<String, String> workspace(String source, String target, String pipeline,
+            Map<String, Object> sourceSettings, String targetUri, String readMode) {
         Map<String, String> resources = new LinkedHashMap<>();
         resources.put(source + ".tap.yml", """
                 version: tapstate/v1
@@ -340,7 +360,7 @@ class AtlasPdkSourcePermissionsIT {
                 config: %s
                 mode: %s
                 tables: [ probe ]
-                """.formatted(source, JsonWriter.write(settings(sourceUri)),
+                """.formatted(source, JsonWriter.write(sourceSettings),
                 "snapshot_only".equals(readMode) ? "snapshot" : "cdc"));
         resources.put(target + ".tap.yml", """
                 version: tapstate/v1
