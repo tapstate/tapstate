@@ -60,7 +60,6 @@ class NativeValidationReportHistoryIT {
             try(var material=new AlertStore.PrivateMaterial(null,AlertDeliveryNetworkIT.pem,endpoint)){
                 assertThat(store.saveReceiver(null,receiver,material,false,management)).isEqualTo(AlertStore.Outcome.STAGED);
             }
-            var route = eventRoute(store,scope,management,clock,"explicit-success","webhook",List.of(identity));
             var accepted=f.owners.reserve(f.request("FULL",1));
             assertThat(accepted.outcome()).isEqualTo(ValidationOwnerRouter.Outcome.ACCEPTED);
             var access=f.configuration.loadValidationAccess("flow",f.scope,f.cache,()->{});
@@ -70,6 +69,7 @@ class NativeValidationReportHistoryIT {
             assertThat(terminal.state()).isEqualTo(ValidationRunState.COMPLETED);
             assertThat(terminal.retired()).isTrue();
             assertThat(f.configuration.validationSuccessCompletions(null, 8)).isEmpty();
+            var route = eventRoute(store,scope,management,clock,"explicit-success","webhook",List.of(identity));
             f.configuration.reconcileValidationSuccessHandoffs(f.cache,f.scope,null,8,active);
             var completion=f.configuration.validationSuccessCompletions(null,8).getFirst();
             assertThat(completion.original()).isEqualTo(original.admission());
@@ -119,12 +119,14 @@ class NativeValidationReportHistoryIT {
                 new java.net.InetSocketAddress(java.net.InetAddress.getLoopbackAddress(), 0), 0);
         server.setHttpsConfigurator(new com.sun.net.httpserver.HttpsConfigurator(AlertDeliveryNetworkIT.serverTls));
         var received = new java.util.concurrent.CopyOnWriteArrayList<Map<String, Object>>();
+        var webhookStatus = new java.util.concurrent.atomic.AtomicInteger(202);
         var c2Requests = new java.util.concurrent.atomic.AtomicInteger();
         server.createContext("/validation-fault", exchange -> {
             try (exchange) {
+                int status = webhookStatus.get();
                 received.add(AlertHttpModel.object(io.tapstate.core.common.JsonReader.parse(
                         new String(exchange.getRequestBody().readAllBytes(), java.nio.charset.StandardCharsets.UTF_8))));
-                exchange.sendResponseHeaders(202, -1);
+                exchange.sendResponseHeaders(status, -1);
             }
         });
         server.createContext("/v1/api/clusters/", exchange -> {
@@ -226,21 +228,37 @@ class NativeValidationReportHistoryIT {
                         .containsEntry("errorCode", ValidationError.UNEXPECTED_FAILURE.code())
                         .containsEntry("runId", uncoded.run().identity().runId());
 
+                webhookStatus.set(422);
+                var refused = failIncremental(f, access, nextOwner(f, access), 5);
+                assertThat(refused.state()).isEqualTo(ValidationRunState.FAILED);
+                facts.retired(refused, NativeValidationReportFailure.capture(
+                        new io.tapstate.core.common.TapstateException(ValidationError.OWNER_NOT_AUTHORIZED,
+                                Map.of("pipeline", "flow"), null), redactor));
+                var deliveryRead = new AlertStore.ReadAccess(true, Set.of(), active);
+                await(() -> store.deliveries(null, 100, null, null, deliveryRead).rows().stream().anyMatch(row ->
+                        row.value().state().summary() == DeliveryEvidence.Outcome.NOT_ACCEPTED
+                                && row.value().state().attempts().stream().anyMatch(attempt ->
+                                        attempt.protocol().status() == 422)));
+                assertThat(faultWebhookItem(received.getLast(), "fault"))
+                        .containsEntry("runId", refused.run().identity().runId());
+                assertThat(access.history().terminal(WorkloadClaimFence.from(f.node), refused.run())).contains(refused);
+
                 assertThat(store.saveDefinition(route, route.retire(clock.instant(), management.subject()), management))
                         .isEqualTo(AlertStore.Outcome.STAGED);
-                var unmatched = failIncremental(f, access, nextOwner(f, access), 5);
-                var unmatchedCode = ValidationError.OWNER_NOT_AUTHORIZED;
+                var unmatched = failIncremental(f, access, nextOwner(f, access), 6);
+                var unmatchedCode = ValidationError.READ_PROTOCOL_VIOLATION;
                 facts.retired(unmatched, NativeValidationReportFailure.capture(
-                        new io.tapstate.core.common.TapstateException(unmatchedCode, Map.of("pipeline", "flow"), null), redactor));
+                        new io.tapstate.core.common.TapstateException(unmatchedCode, Map.of("table", "orders"), null), redactor));
                 await(() -> store.planning().states().stream().anyMatch(state -> state.value().validationFault() != null
                         && state.value().validationFault().task().errorCode().equals(unmatchedCode.code())
                         && state.value().snapshot().status() == AlertSnapshot.Status.FIRING));
                 planner.tick();
                 worker.tick();
                 AlertDeliveryRuntimeIT.settled(worker);
-                assertThat(store.deliveries(null, 100, null, null, new AlertStore.ReadAccess(true, Set.of(), active)).rows())
-                        .hasSize(4).allMatch(row -> row.value().state().summary() == DeliveryEvidence.Outcome.ACCEPTED);
-                assertThat(received).hasSize(4);
+                assertThat(store.deliveries(null, 100, null, null, deliveryRead).rows())
+                        .hasSize(5).filteredOn(row -> row.value().state().summary() == DeliveryEvidence.Outcome.ACCEPTED)
+                        .hasSize(4);
+                assertThat(received).hasSize(5);
                 assertThat(c2Requests).hasValue(0);
                 assertThat(received.toString()).doesNotContain("validation-outbound-fixture", "IllegalArgumentException");
             }

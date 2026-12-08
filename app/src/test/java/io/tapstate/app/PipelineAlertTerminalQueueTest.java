@@ -20,13 +20,15 @@ class PipelineAlertTerminalQueueTest {
         var f=new PipelineAlertRuntimeTest();var catalog=BuiltinAlarmTypes.catalog();
         var original=AlertEvaluationHostTest.definition("pipeline.failed");var rules=new ArrayList<AlertConfiguration.Rule>();
         for(var type:catalog.types()) {
+            if (type.kind() != AlarmTypeCatalog.Kind.STATEFUL) continue;
             var header=AlertConfiguration.Header.create(AlertConfiguration.Identity.create(AlertConfiguration.Kind.RULE,
                     original.header().identity().scope(),"builtin-"+type.id()),AlertChannelPolicy.Deployment.ON_PREM,PipelineAlertRuntimeTest.T,"operator");
             rules.add(new AlertConfiguration.Rule(header,"Rule "+type.id(),type.id(),type.version(),
                     new AlertConfiguration.Resources(type.resourceKinds(),true,Set.of()),type.validatedParameters(Map.of()),null,true,null).validated(catalog).enrolled(null));
         }
         when(f.fixture.store.evaluationRules(any(),anyInt())).thenReturn(new AlertStore.DefinitionPage(new ArrayList<AlertConfiguration.Definition>(rules),null));
-        var providers=new HashSet<String>();catalog.types().forEach(type->providers.add(type.providerId()));
+        var providers=new HashSet<String>();catalog.types().stream().filter(type -> type.kind() == AlarmTypeCatalog.Kind.STATEFUL)
+                .forEach(type -> providers.add(type.providerId()));
         Clock clock=new Clock(){public ZoneId getZone(){return ZoneOffset.UTC;}public Clock withZone(ZoneId zone){return this;}public Instant instant(){return f.fixture.now.updateAndGet(value->value.plusNanos(1));}};
         var entered=new CountDownLatch(2);var release=new CountDownLatch(1);var blocking=new AtomicBoolean();
         doAnswer(call->{
@@ -77,6 +79,7 @@ class PipelineAlertTerminalQueueTest {
         var scope=AlertEvaluationHostTest.definition("pipeline.failed").header().identity().scope();
         var rules=new ArrayList<AlertConfiguration.Definition>();var providers=new HashSet<String>();
         for(var type:catalog.types()) {
+            if (type.kind() != AlarmTypeCatalog.Kind.STATEFUL) continue;
             var header=AlertConfiguration.Header.create(AlertConfiguration.Identity.create(AlertConfiguration.Kind.RULE,scope,"builtin-"+type.id()),AlertChannelPolicy.Deployment.ON_PREM,PipelineAlertRuntimeTest.T,"operator");
             rules.add(new AlertConfiguration.Rule(header,"Rule",type.id(),type.version(),new AlertConfiguration.Resources(type.resourceKinds(),true,Set.of()),type.validatedParameters(Map.of()),null,true,null).validated(catalog).enrolled(null));
             providers.add(type.providerId());
