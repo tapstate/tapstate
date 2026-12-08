@@ -148,7 +148,7 @@ python3 - "$WORK/tls/ca.pem" "$TAPSTATE_RUNTIME_SMOKE_CANDIDATE" <<'PY_CANDIDATE
 import json, pathlib, sys
 ca = pathlib.Path(sys.argv[1]).read_text()
 candidate = {layer: {"kind": "MONGODB", "database": "image_" + layer,
-    "uri": "mongodb://fixture:fixture-mongo-password@mongo:27017/image_" + layer + "?replicaSet=rs0&authSource=admin", "caPem": ca}
+    "uri": "mongodb://fixture:fixture-mongo-password@mongo:27017/image_" + layer + "?replicaSet=rs0&authSource=admin&tls=true", "caPem": ca}
     for layer in ("cache", "master")}
 pathlib.Path(sys.argv[2]).write_text(json.dumps(candidate))
 PY_CANDIDATE
