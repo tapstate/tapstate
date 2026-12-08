@@ -83,6 +83,9 @@ class BenchmarkOperatorOracleTest {
         var mapped = List.copyOf(BenchmarkOperatorOracle.expected("map-basic", Map.of("records", source)).values());
         assertNull(BenchmarkOperatorOracle.difference("map-basic", source.iterator(), mapped.iterator()));
         assertNotNull(BenchmarkOperatorOracle.difference("map-basic", source.iterator(), mapped.subList(1, 3).iterator()));
+
+        assertNull(BenchmarkOperatorOracle.difference("union-basic", source.iterator(), source.iterator()));
+        assertNotNull(BenchmarkOperatorOracle.difference("union-basic", source.iterator(), List.of(even, odd, tail).iterator()));
     }
 
     @Test

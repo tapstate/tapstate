@@ -1011,8 +1011,7 @@ class BenchmarkRunIT {
         if (mode.equals("snapshot")) {
             long input = operators.rows.values().stream().mapToLong(Integer::longValue).sum();
             long output = streamingSnapshot
-                    ? BenchmarkOperatorOracle.snapshotOutputCount(operators.scenario,
-                            prepared.preparation().tables().get(operators.sources().getFirst()))
+                    ? BenchmarkOperatorOracle.snapshotOutputCount(operators, prepared.preparation().tables())
                     : initial.size();
             evidence.measure(initialStart, input, output);
             evidence.window("readback");

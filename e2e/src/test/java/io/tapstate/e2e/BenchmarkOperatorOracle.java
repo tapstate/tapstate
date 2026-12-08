@@ -119,12 +119,17 @@ final class BenchmarkOperatorOracle {
 
     static boolean streamsSnapshot(String scenario) {
         return switch (scenario) {
-            case "map-basic", "filter-basic", "js-basic", "mixed-double-map", "unwind-basic" -> true;
+            case "map-basic", "filter-basic", "js-basic", "mixed-double-map", "unwind-basic", "union-basic" -> true;
             default -> false;
         };
     }
 
-    static long snapshotOutputCount(String scenario, SourceInspector.Table input) {
+    static long snapshotOutputCount(BenchmarkOperators operators, Map<String, SourceInspector.Table> inputs) {
+        String scenario = operators.scenario;
+        if (scenario.equals("union-basic")) {
+            return operators.sources().stream().mapToLong(table -> inputs.get(table).rows()).sum();
+        }
+        SourceInspector.Table input = inputs.get(operators.sources().getFirst());
         if (scenario.equals("unwind-basic")) {
             return input.arrayLengths().entrySet().stream()
                     .mapToLong(entry -> entry.getKey() * entry.getValue()).sum();
@@ -141,18 +146,21 @@ final class BenchmarkOperatorOracle {
     static String difference(BenchmarkOperators operators, MongoDatabase source, MongoDatabase target) {
         String unexpected = unexpectedTarget(operators, target);
         if (unexpected != null) return unexpected;
-        String table = operators.sources().getFirst();
         boolean unwind = operators.scenario.equals("unwind-basic");
-        FindIterable<BsonDocument> outputRows = target.getCollection(table, BsonDocument.class).find();
-        if (unwind) {
-            outputRows.sort(Sorts.ascending(BenchmarkOperators.PARENT, BenchmarkOperators.ORDINAL)).allowDiskUse(true);
-        } else {
-            outputRows.sort(Sorts.ascending("_id"));
+        for (String table : operators.sources()) {
+            FindIterable<BsonDocument> outputRows = target.getCollection(table, BsonDocument.class).find();
+            if (unwind) {
+                outputRows.sort(Sorts.ascending(BenchmarkOperators.PARENT, BenchmarkOperators.ORDINAL)).allowDiskUse(true);
+            } else {
+                outputRows.sort(Sorts.ascending("_id"));
+            }
+            try (var input = source.getCollection(table, BsonDocument.class).find().sort(Sorts.ascending("_id")).cursor();
+                    var output = outputRows.cursor()) {
+                String difference = unwind ? differenceUnwind(input, output) : difference(operators.scenario, input, output);
+                if (difference != null) return "Target collection " + table + ": " + difference;
+            }
         }
-        try (var input = source.getCollection(table, BsonDocument.class).find().sort(Sorts.ascending("_id")).cursor();
-                var output = outputRows.cursor()) {
-            return unwind ? differenceUnwind(input, output) : difference(operators.scenario, input, output);
-        }
+        return null;
     }
 
     static String difference(String scenario, Iterator<BsonDocument> source, Iterator<BsonDocument> target) {
@@ -209,6 +217,7 @@ final class BenchmarkOperatorOracle {
                     .append("marker", new BsonString("mapped"))
                     .append("adjusted_value", new BsonInt64(number(row, "value") + 1));
             case "filter-basic" -> even(row) ? row : null;
+            case "union-basic" -> row;
             case "js-basic" -> script(row, number(row, "value") + 7);
             case "mixed-double-map" -> even(row) ? script(row, (number(row, "value") + 1) * 2) : null;
             default -> throw new AssertionError(scenario);
