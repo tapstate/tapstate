@@ -301,6 +301,28 @@ final class ThreeLayerStorePort implements StorePort {
         var cache = business();
         return new PipelineIntentScope(cache.clusterId(), cache.bindingVersion(), cache.cacheIncarnation(), pipeline, mapping.stateGeneration());
     }
+    private PipelineIntentScope resolveActiveScope(String pipeline, String conflictId) {
+        if (pass != null || control != null) return scope(pipeline);
+        var mapping = currentMapping(pipeline);
+        rejectIfClearingRebuild(pipeline, conflictId, mapping);
+        return activeScope(pipeline, mapping);
+    }
+    private void rejectIfClearingRebuild(String pipeline, String conflictId, PipelineStateMapping mapping) {
+        var intents = configuration.intents();
+        if (mapping.phase() == PipelineStateMapping.Phase.REBUILDING && intents != null) {
+            rejectClearingRebuild(pipeline, conflictId, mapping, intents.load(pipeline));
+        }
+    }
+    private void rejectClearingRebuild(String pipeline, String conflictId, PipelineStateMapping mapping,
+            Optional<PipelineIntentSnapshot> current) {
+        if (mapping.phase() == PipelineStateMapping.Phase.REBUILDING
+                && current.filter(intent -> !intent.deleted()
+                        && intent.desired().purgeState()
+                        && intent.scope().equals(mappingScope(pipeline, mapping))).isPresent()) {
+            throw new TapstateException(IoError.CLEARING_PIPELINE_INPUT_CONFLICT,
+                    Map.of(PIPELINE_PARAM, pipeline, "id", conflictId), null);
+        }
+    }
     private PipelinePreparation preparation(String pipeline) {
         active();
         return configuration.preparations().read(pipeline).orElseThrow(ThreeLayerStorePort::refused);
@@ -408,7 +430,7 @@ final class ThreeLayerStorePort implements StorePort {
         }
         private StartEntry toStartEntry(String pipeline, MongoConfigurationDomain.StartSnapshot value) {
             var current = value.intent();
-            rejectClearingRebuild(pipeline, value.mapping(), current);
+            rejectClearingRebuild(pipeline, pipeline, value.mapping(), current);
             var original = activeScope(pipeline, value.mapping());
             if (current.isPresent() && !current.orElseThrow().scope().equals(original)) throw refused();
             var desired = current.filter(valueAtStart -> !valueAtStart.deleted()).map(PipelineIntentSnapshot::desired);
@@ -419,29 +441,11 @@ final class ThreeLayerStorePort implements StorePort {
             return new StartEntry(value.pipeline(), intent, checkpoint);
         }
         @Override public StartIntent readForStart(String pipeline) {
-            var original = resolveStartScope(pipeline);
+            var original = resolveActiveScope(pipeline, pipeline);
             var current = configuration.intents().load(pipeline);
             if (current.isPresent() && !current.orElseThrow().scope().equals(original)) throw refused();
             return new StartIntent(current.filter(value -> !value.deleted()).map(PipelineIntentSnapshot::desired),
                     Optional.of(original), current.map(PipelineIntentSnapshot::intentRevision).orElse(0L));
-        }
-        private PipelineIntentScope resolveStartScope(String pipeline) {
-            if (pass != null || control != null) return scope(pipeline);
-            var mapping = currentMapping(pipeline);
-            if (mapping.phase() == PipelineStateMapping.Phase.REBUILDING) {
-                rejectClearingRebuild(pipeline, mapping, configuration.intents().load(pipeline));
-            }
-            return activeScope(pipeline, mapping);
-        }
-        private void rejectClearingRebuild(String pipeline, PipelineStateMapping mapping,
-                Optional<PipelineIntentSnapshot> current) {
-            if (mapping.phase() == PipelineStateMapping.Phase.REBUILDING
-                    && current.filter(intent -> !intent.deleted()
-                            && intent.desired().purgeState()
-                            && intent.scope().equals(mappingScope(pipeline, mapping))).isPresent()) {
-                throw new TapstateException(IoError.CLEARING_PIPELINE_INPUT_CONFLICT,
-                        Map.of(PIPELINE_PARAM, pipeline, "id", pipeline), null);
-            }
         }
         @Override public void saveStart(DesiredState desired, StartIntent original) {
             saveCapturedStart(desired, original, Optional.empty());
@@ -546,7 +550,14 @@ final class ThreeLayerStorePort implements StorePort {
                 prepareForStart(original, revision, desired, captured);
             }
             var intents = configuration.intents().guardedBy(ThreeLayerStorePort.this::active);
-            if (!commitIntent(intents, original, revision, desired, explicitStart && !clearsFirst, analytics)) throw refused();
+            if (!commitIntent(intents, original, revision, desired, explicitStart && !clearsFirst, analytics)) {
+                rejectActiveClearingRebuild(desired);
+                throw refused();
+            }
+        }
+        private void rejectActiveClearingRebuild(DesiredState desired) {
+            if (desired.purgeState() || pass != null || control != null) return;
+            rejectIfClearingRebuild(desired.pipelineId(), desired.pipelineId(), currentMapping(desired.pipelineId()));
         }
         private void prepareForStart(PipelineIntentScope original, long revision, DesiredState desired,
                 Optional<StartPreparation> captured) {
@@ -583,20 +594,10 @@ final class ThreeLayerStorePort implements StorePort {
         if (pass != null) return pass.state();
         return new StateStore() {
             @Override public Optional<CheckpointDoc> read(String pipeline) {
-                return readCheckpoint(pipeline, scope(pipeline));
+                return readCheckpoint(pipeline, resolveActiveScope(pipeline, pipeline));
             }
             @Override public Optional<CheckpointDoc> readForArtifactChange(String pipeline, String artifact) {
-                if (control != null) return read(pipeline);
-                var mapping = currentMapping(pipeline);
-                if (mapping.phase() == PipelineStateMapping.Phase.REBUILDING) {
-                    var original = mappingScope(pipeline, mapping);
-                    if (configuration.intents().load(pipeline).filter(intent -> !intent.deleted()
-                            && intent.scope().equals(original) && intent.desired().purgeState()).isPresent()) {
-                        throw new TapstateException(IoError.CLEARING_PIPELINE_INPUT_CONFLICT,
-                                Map.of(PIPELINE_PARAM, pipeline, "id", artifact), null);
-                    }
-                }
-                return readCheckpoint(pipeline, activeScope(pipeline, mapping));
+                return readCheckpoint(pipeline, resolveActiveScope(pipeline, artifact));
             }
             private Optional<CheckpointDoc> readCheckpoint(String pipeline, PipelineIntentScope original) {
                 var prepared = preparation(pipeline);

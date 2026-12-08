@@ -88,6 +88,70 @@ class ThreeLayerClearingStartTest {
                     assertThat(failure.code()).isEqualTo(IoError.CLEARING_PIPELINE_INPUT_CONFLICT);
                     assertThat(failure.args()).containsEntry("pipeline", "pipeline").containsEntry("id", "pipeline");
                 });
+        assertThatThrownBy(() -> port.state().read("pipeline"))
+                .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                    assertThat(failure.code()).isEqualTo(IoError.CLEARING_PIPELINE_INPUT_CONFLICT);
+                    assertThat(failure.args()).containsEntry("pipeline", "pipeline").containsEntry("id", "pipeline");
+                });
+        assertThatThrownBy(() -> port.state().readForArtifactChange("pipeline", "source"))
+                .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                    assertThat(failure.code()).isEqualTo(IoError.CLEARING_PIPELINE_INPUT_CONFLICT);
+                    assertThat(failure.args()).containsEntry("pipeline", "pipeline").containsEntry("id", "source");
+                });
+    }
+
+    @org.junit.jupiter.api.Test
+    void staleRetainedCommitDuringClearingRebuildReportsConflictAndPreservesOtherFences() {
+        var configuration = mock(MongoConfigurationDomain.class);
+        var bound = mock(StorageRuntime.Bound.class);
+        var mappings = mock(PipelineStateMappings.class);
+        var intents = mock(PipelineIntentStore.class);
+        var scope = new PipelineIntentScope("cluster", 1, "cache", "pipeline", 2);
+        when(bound.preparation()).thenReturn(new CachePreparation("setup",
+                new CacheAuthScope("cluster", 1, StorageBinding.Mode.OP, "cache", 1)));
+        when(configuration.pipelineStates()).thenReturn(mappings);
+        when(configuration.intents()).thenReturn(intents);
+        when(intents.guardedBy(any())).thenReturn(intents);
+        String hash = "b".repeat(64);
+        var running = new DesiredState("pipeline", PipelineState.RUNNING, hash, false);
+        var paused = new DesiredState("pipeline", PipelineState.PAUSED, hash, false);
+        var keepingStop = new DesiredState("pipeline", PipelineState.STOPPED, hash, false);
+        var clearingStop = new DesiredState("pipeline", PipelineState.STOPPED, hash, true);
+
+        // Read while ACTIVE, then a concurrent clearing stop advances intent revision and enters REBUILDING.
+        when(mappings.read("pipeline")).thenReturn(Optional.of(
+                new PipelineStateMapping("pipeline", 2, PipelineStateMapping.Phase.ACTIVE, null)));
+        when(intents.load("pipeline")).thenReturn(Optional.of(new PipelineIntentSnapshot(scope, 7, running)));
+        var port = new ThreeLayerStorePort(configuration, bound, original -> {});
+        var store = port.desired();
+        var stale = store.readForRetainedTransition("pipeline");
+
+        when(intents.compareAndSet(scope, 7L, paused)).thenReturn(false);
+        when(intents.compareAndSet(scope, 7L, keepingStop)).thenReturn(false);
+        when(mappings.read("pipeline")).thenReturn(Optional.of(
+                new PipelineStateMapping("pipeline", 2, PipelineStateMapping.Phase.REBUILDING, "full-pending")));
+        when(intents.load("pipeline")).thenReturn(Optional.of(new PipelineIntentSnapshot(scope, 8, clearingStop)));
+
+        assertThatThrownBy(() -> store.commitRetainedTransition(paused, stale))
+                .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                    assertThat(failure.code()).isEqualTo(IoError.CLEARING_PIPELINE_INPUT_CONFLICT);
+                    assertThat(failure.args()).containsEntry("pipeline", "pipeline").containsEntry("id", "pipeline");
+                });
+        assertThatThrownBy(() -> store.commitRetainedTransition(keepingStop, stale))
+                .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                    assertThat(failure.code()).isEqualTo(IoError.CLEARING_PIPELINE_INPUT_CONFLICT);
+                    assertThat(failure.args()).containsEntry("pipeline", "pipeline").containsEntry("id", "pipeline");
+                });
+
+        // Unrelated revision fence while ACTIVE or REBUILDING without a clearing intent stays WORKLOAD_CLAIM_FENCED.
+        when(mappings.read("pipeline")).thenReturn(Optional.of(
+                new PipelineStateMapping("pipeline", 2, PipelineStateMapping.Phase.ACTIVE, null)));
+        assertFenced(() -> store.commitRetainedTransition(paused, stale));
+
+        when(mappings.read("pipeline")).thenReturn(Optional.of(
+                new PipelineStateMapping("pipeline", 2, PipelineStateMapping.Phase.REBUILDING, "full-pending")));
+        when(intents.load("pipeline")).thenReturn(Optional.of(new PipelineIntentSnapshot(scope, 8, keepingStop)));
+        assertFenced(() -> store.commitRetainedTransition(paused, stale));
     }
 
     @org.junit.jupiter.api.Test

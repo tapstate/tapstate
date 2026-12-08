@@ -392,30 +392,36 @@ final class MongoCachePipelineRebuilds implements PipelineCacheRebuilds {
                 if (!preparationId.equals(marker.get(PREPARATION_ID))) throw unreadable(scope);
                 return true;
             }
-            if (isPreRetirementRebuildMarker(row, scope, marker, target, epoch, writeFence, claim)) return false;
+            if (isPreRetirementRebuildMarker(row, scope, state, new PriorMarker(marker, target, epoch, writeFence, claim))) return false;
             throw unreadable(scope);
         } catch (IllegalArgumentException | NullPointerException | ClassCastException invalid) { throw unreadable(scope); }
     }
+    private record PriorMarker(Document marker, PipelineIntentScope target, long epoch, long writeFence,
+            WorkloadClaimFence claim) {}
     /**
      * Tolerates only a pre-retirement marker carried into the immediate post-retirement generation
-     * (g + 1) by earlier releases. Keeping the generation check strictly equal to g + 1 prevents a
-     * rolled-back pre-retirement marker from bypassing fresh-full pin guards on a later generation
-     * (g + 2+) that still retains the same pipelineRetirement fact.
+     * (g + 1) by earlier releases. Keeping the generation check strictly equal to g + 1 and bounding
+     * the retirement counters below the live checkpoint and claim prevents rolled-back or corrupted
+     * records from bypassing fresh-full pin or detach guards.
      */
-    private static boolean isPreRetirementRebuildMarker(Document row, PipelineIntentScope scope, Document marker,
-            PipelineIntentScope target, long epoch, long writeFence, WorkloadClaimFence claim) {
+    private static boolean isPreRetirementRebuildMarker(Document row, PipelineIntentScope scope, Document state,
+            PriorMarker prior) {
         if (!(row.get("pipelineRetirement") instanceof Document retiredDoc)) return false;
         var retired = MongoPipelineRetirementFacts.cache(retiredDoc);
         if (!MongoPipelineRetirementFacts.sameBusiness(scope, retired.scope())
                 || !scope.pipelineId().equals(retired.scope().pipelineId())
                 || scope.stateGeneration() != retired.scope().stateGeneration() + 1) return false;
+        var target = prior.target();
         if (!MongoPipelineRetirementFacts.sameBusiness(scope, target)
                 || !scope.pipelineId().equals(target.pipelineId())
                 || target.stateGeneration() > retired.scope().stateGeneration()) return false;
-        if (target.equals(retired.scope()) && !retired.preparationId().equals(marker.get(PREPARATION_ID))) return false;
-        return epoch < retired.epoch() && writeFence < retired.writeFence()
-                && claim.claimGeneration() < retired.claim().claimGeneration()
-                && claim.executionGeneration() <= retired.claim().executionGeneration();
+        if (target.equals(retired.scope()) && !retired.preparationId().equals(prior.marker().get(PREPARATION_ID))) return false;
+        return prior.epoch() < retired.epoch() && retired.epoch() < state.getLong(EPOCH)
+                && prior.writeFence() < retired.writeFence() && retired.writeFence() < state.getLong(RUNTIME_WRITE_FENCE)
+                && prior.claim().claimGeneration() < retired.claim().claimGeneration()
+                && retired.claim().claimGeneration() < row.getLong(CLAIM_GENERATION)
+                && prior.claim().executionGeneration() <= retired.claim().executionGeneration()
+                && retired.claim().executionGeneration() <= row.getLong(EXECUTION_GENERATION);
     }
     private static TapstateException unreadable(PipelineIntentScope scope) {
         return new TapstateException(IoError.DOCUMENT_UNREADABLE, java.util.Map.of("id", scope.pipelineId(), "field", "pipeline-rebuild"), null);

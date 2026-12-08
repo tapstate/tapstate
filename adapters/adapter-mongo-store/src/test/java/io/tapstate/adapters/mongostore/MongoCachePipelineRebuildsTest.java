@@ -113,6 +113,18 @@ class MongoCachePipelineRebuildsTest {
         assertUnreadable(claimRow(6L, 2L, GEN3_PREP, equalClaimGenMarker, retiredGen2), gen3, GEN3_PREP, state);
         var higherExecGenMarker = rebuildMarker(gen1, gen2, GEN2_PREP, PREV_PREP, 3L, 4L, claimFence(2L, 2L));
         assertUnreadable(claimRow(6L, 2L, GEN3_PREP, higherExecGenMarker, retiredGen2), gen3, GEN3_PREP, state);
+
+        // Corrupted retirement counters at or ahead of the live checkpoint or claim must be rejected.
+        var retiredAtLiveEpoch = retiredState(gen2, GEN2_PREP, 10L, 6L, claimFence(4L, 1L));
+        assertUnreadable(claimRow(6L, 2L, GEN3_PREP, markerGen2, retiredAtLiveEpoch), gen3, GEN3_PREP, state);
+        var retiredAheadEpoch = retiredState(gen2, GEN2_PREP, 99L, 6L, claimFence(4L, 1L));
+        assertUnreadable(claimRow(6L, 2L, GEN3_PREP, markerGen2, retiredAheadEpoch), gen3, GEN3_PREP, state);
+        var retiredAtLiveFence = retiredState(gen2, GEN2_PREP, 5L, 10L, claimFence(4L, 1L));
+        assertUnreadable(claimRow(6L, 2L, GEN3_PREP, markerGen2, retiredAtLiveFence), gen3, GEN3_PREP, state);
+        var retiredAtLiveClaimGen = retiredState(gen2, GEN2_PREP, 5L, 6L, claimFence(6L, 1L));
+        assertUnreadable(claimRow(6L, 2L, GEN3_PREP, markerGen2, retiredAtLiveClaimGen), gen3, GEN3_PREP, state);
+        var retiredAheadExecGen = retiredState(gen2, GEN2_PREP, 5L, 6L, claimFence(4L, 3L));
+        assertUnreadable(claimRow(6L, 2L, GEN3_PREP, markerGen2, retiredAheadExecGen), gen3, GEN3_PREP, state);
     }
 
     @Test void requirePriorMarkerRejectsStructurallyCorruptedMarkers() {
@@ -187,6 +199,14 @@ class MongoCachePipelineRebuildsTest {
         var recreatedRow = claimRow(6L, 2L, GEN3_PREP, markerGen2, retiredGen2);
         assertThatCode(() -> MongoSrsConsumerStore.requireDetachWithoutActiveRebuild(recreatedRow, gen3, state, "chain-1"))
                 .doesNotThrowAnyException();
+
+        var corruptedRetired = retiredState(gen2, GEN2_PREP, 99L, 6L, claimFence(4L, 1L));
+        var corruptedRow = claimRow(6L, 2L, GEN3_PREP, markerGen2, corruptedRetired);
+        assertThatThrownBy(() -> MongoSrsConsumerStore.requireDetachWithoutActiveRebuild(corruptedRow, gen3, state, "chain-1"))
+                .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                    assertThat(failure.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE);
+                    assertThat(failure.args()).containsEntry("id", PIPELINE).containsEntry("field", "pipeline-rebuild");
+                });
     }
 
     @Test void issuePipelineLeaseAppliesOptionalUnsetFieldsAtomically() {
