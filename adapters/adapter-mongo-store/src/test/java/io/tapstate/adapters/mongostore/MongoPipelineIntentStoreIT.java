@@ -26,6 +26,8 @@ import io.tapstate.testsupport.RequiresDocker;
 import org.bson.BsonDocument;
 import org.bson.Document;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.testcontainers.containers.MongoDBContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.utility.DockerImageName;
@@ -548,14 +550,15 @@ class MongoPipelineIntentStoreIT {
     void actuationRetainsForeignCollectionCollationAndErrorPriority() {
         withConfiguration((domain, database, scope) -> {
             readyForActuation(domain, database, scope);
-            var name = SystemCollections.TRANSFORM_DEFINITIONS.collectionName();
-            SystemCollections.TRANSFORM_DEFINITIONS.on(database).drop();
-            database.createCollection(name, new com.mongodb.client.model.CreateCollectionOptions().collation(
-                    com.mongodb.client.model.Collation.builder().locale("en")
-                            .collationStrength(com.mongodb.client.model.CollationStrength.SECONDARY).build()));
-            var source = StorageBinding.defaultSourceId(StorageBinding.Mode.OP);
-            SystemCollections.TRANSFORM_DEFINITIONS.on(database).insertOne(new Document("_id", source.toUpperCase(java.util.Locale.ROOT)));
-            assertThat(domain.intents().loadForActuation(scope.pipelineId())).isPresent();
+            installForeignTransformCollation(database);
+            var store = domain.intents();
+            var original = store.loadForActuation(scope.pipelineId()).orElseThrow();
+            assertThat(store.stopCompletionPermit(original)).isEmpty();
+            var held = new io.tapstate.spi.store.StopReservation.StopPermit(original.intentRevision(), 2, java.util.UUID.randomUUID());
+            var row = new Document("_id", scope.pipelineId());
+            SystemCollections.PIPELINE_INTENTS.on(database).updateOne(row, new Document("$set",
+                    new Document(MongoStopReservation.PERMIT, MongoStopReservation.encodePermit(held))));
+            assertThat(store.stopCompletionPermit(original)).contains(held);
             assertThatThrownBy(() -> domain.intents().load(scope.pipelineId()))
                     .isInstanceOfSatisfying(TapstateException.class, failure -> {
                         assertThat(failure.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE);
@@ -569,6 +572,48 @@ class MongoPipelineIntentStoreIT {
                         assertThat(failure.args()).containsEntry("id", "pipeline-intent");
                     });
         });
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void stopPermitWritesUseTheAdmittedScopeAfterBindingAuditRejectsCollation(boolean heldBeforeChange) {
+        withConfiguration((domain, database, scope) -> {
+            readyForActuation(domain, database, scope);
+            var store = domain.intents();
+            assertThat(store.compareAndSet(scope, 1, intent(PipelineState.STOPPED, false, false, null))).isTrue();
+            var original = store.loadForActuation(scope.pipelineId()).orElseThrow();
+            var permit = new io.tapstate.spi.store.StopReservation.StopPermit(original.intentRevision(), 2, UUID.randomUUID());
+            if (heldBeforeChange) assertThat(store.acquireStopCompletion(original, permit)).isTrue();
+
+            installForeignTransformCollation(database);
+            assertThat(store.loadForActuation(scope.pipelineId())).contains(original);
+            assertThatThrownBy(() -> store.load(scope.pipelineId()))
+                    .isInstanceOfSatisfying(TapstateException.class, failure ->
+                            assertThat(failure.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE));
+
+            if (heldBeforeChange) {
+                store.releaseStopCompletion(original, permit);
+                assertThat(store.stopCompletionPermit(original)).isEmpty();
+            }
+            assertThat(store.acquireStopCompletion(original, permit)).isTrue();
+            assertThat(store.acquireStopCompletion(original, permit)).isTrue();
+            var other = new io.tapstate.spi.store.StopReservation.StopPermit(original.intentRevision(), 2, UUID.randomUUID());
+            assertThat(store.acquireStopCompletion(original, other)).isFalse();
+            store.releaseStopCompletion(original, other);
+            assertThat(store.stopCompletionPermit(original)).contains(permit);
+            store.releaseStopCompletion(original, permit);
+            assertThat(store.stopCompletionPermit(original)).isEmpty();
+        });
+    }
+
+    private static void installForeignTransformCollation(MongoDatabase database) {
+        var name = SystemCollections.TRANSFORM_DEFINITIONS.collectionName();
+        SystemCollections.TRANSFORM_DEFINITIONS.on(database).drop();
+        database.createCollection(name, new com.mongodb.client.model.CreateCollectionOptions().collation(
+                com.mongodb.client.model.Collation.builder().locale("en")
+                        .collationStrength(com.mongodb.client.model.CollationStrength.SECONDARY).build()));
+        var source = StorageBinding.defaultSourceId(StorageBinding.Mode.OP);
+        SystemCollections.TRANSFORM_DEFINITIONS.on(database).insertOne(new Document("_id", source.toUpperCase(java.util.Locale.ROOT)));
     }
 
     @Test
@@ -840,6 +885,49 @@ class MongoPipelineIntentStoreIT {
             }
             assertThat(store.remove(scope, revision)).isTrue();
             assertThat(domain.pipelineDisplayHeaders(List.of("flow"), true).get("flow").startFailure()).isEmpty();
+        });
+    }
+
+    @Test
+    void stopCompletionPermitOrdersTheOriginalStopWithAnExplicitStart() {
+        withConfiguration((domain, database, scope) -> {
+            readyForActuation(domain, database, scope);
+            var store = domain.intents();
+            var stop = intent(PipelineState.STOPPED, false, false, null);
+            var start = intent(PipelineState.RUNNING, false, true, 1L);
+            assertThat(store.compareAndSet(scope, 1, stop)).isTrue();
+            var original = store.load("flow").orElseThrow();
+            var permit = new io.tapstate.spi.store.StopReservation.StopPermit(2, 2, UUID.randomUUID());
+            var schemas = SystemCollections.SCHEMA_MIGRATIONS.on(database);
+            var current = schemas.find(new Document("_id", "config")).first();
+            assertThat(current.getInteger("installedVersion")).isEqualTo(MongoStopReservation.CONFIG_VERSION);
+            schemas.updateOne(current, new Document("$set", new Document("installedVersion", MongoFirstClearingStopSchema.VERSION)));
+            assertThatThrownBy(() -> store.acquireStopCompletion(original, permit)).satisfies(MongoPipelineIntentStoreIT::fenced);
+
+            SystemCollections.SCHEMA_MIGRATIONS.on(database).updateOne(new Document("_id", "config"),
+                    new Document("$set", new Document("installedVersion", MongoStopReservation.CONFIG_VERSION)));
+            assertThat(store.acquireStopCompletion(original, permit)).isTrue();
+            assertThat(store.acquireStopCompletion(original, permit)).isTrue();
+            assertThat(store.stopCompletionPermit(original)).contains(permit);
+            assertThatThrownBy(() -> store.compareAndSetExplicitStart(scope, 2, start))
+                    .satisfies(MongoPipelineIntentStoreIT::fenced);
+            assertThat(store.load("flow")).contains(original);
+
+            var wrong = new io.tapstate.spi.store.StopReservation.StopPermit(2, 2, UUID.randomUUID());
+            assertThat(store.acquireStopCompletion(original, wrong)).isFalse();
+            store.releaseStopCompletion(original, wrong);
+            assertThat(store.stopCompletionPermit(original)).contains(permit);
+            store.releaseStopCompletion(original, permit);
+            store.releaseStopCompletion(original, permit);
+            assertThat(store.stopCompletionPermit(original)).isEmpty();
+            assertThat(store.compareAndSetExplicitStart(scope, 2, start)).isTrue();
+            assertThat(store.acquireStopCompletion(original, permit)).isFalse();
+            assertThat(store.stopCompletionPermit(original)).isEmpty();
+            store.releaseStopCompletion(original, permit);
+            assertThat(store.load("flow").orElseThrow().intentRevision()).isEqualTo(3);
+            var replacement = store.load("flow").orElseThrow();
+            assertThatThrownBy(() -> store.acquireStopCompletion(replacement, permit)).satisfies(MongoPipelineIntentStoreIT::fenced);
+            assertThatThrownBy(() -> store.releaseStopCompletion(replacement, permit)).satisfies(MongoPipelineIntentStoreIT::fenced);
         });
     }
 

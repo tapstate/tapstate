@@ -420,6 +420,104 @@ class ScopedPipelineCaptureCoordinatorTest {
     private static final WorkloadOwner OWNER=new WorkloadOwner("node","boot");
     private static final WorkloadClaimFence PIPELINE=new WorkloadClaimFence(new WorkloadClaimKey("cluster",WorkloadClaimType.PIPELINE_ACTUATION,"flow"),OWNER,2,3,1);
     private static final ExecutionFence ORIGINAL=new ExecutionFence(SCOPE,PIPELINE);
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void stopClosesTheDisplacedCaptureWhenTheJetJobIsAbsent(boolean retainedStop) {
+        try (var f = new Fixture()) {
+            var original = f.coordinator.forRun(SCOPE, PIPELINE, ORIGINAL);
+            original.startCapture("flow", f.snapshot(), f.models());
+            assertThat(original.isCapturing("flow")).isTrue();
+
+            long firstSuccessor = PIPELINE.claimGeneration() + 1;
+            var successor = new WorkloadClaim(PIPELINE.key(), OWNER, retainedStop ? firstSuccessor + 1 : firstSuccessor,
+                    PIPELINE.executionGeneration(), PIPELINE.topologyRevision(), Instant.now().plusSeconds(60),
+                    PIPELINE.executionGeneration(), PIPELINE.claimGeneration(), Set.of(OWNER.nodeId()), 0, false);
+            var intent = new PipelineIntentSnapshot(SCOPE, 2, new DesiredState("flow", PipelineState.STOPPED, "hash", false));
+            var pass = new PipelineConvergencePass(intent, successor, f.pipelines, () -> {}, ignored -> {});
+            var engine = mock(io.tapstate.runtime.engine.Engine.class);
+            when(engine.captureRun("flow")).thenReturn(Optional.empty());
+            var ownership = mock(PipelineActuationOwnership.class);
+            when(ownership.proveClaim(SCOPE, WorkloadClaimFence.from(successor))).thenReturn(true);
+            var ports = new ScopedEngineLifecycleActuator.Ports((manifest, capacities, members, guard) -> {},
+                    ignored -> {}, (stopped, manifest) -> {}, (fixed, command) -> ExecutionPlanRecorder.NONE);
+            var actuator = new ScopedEngineLifecycleActuator(pass, engine, mock(DagSource.class), f.coordinator,
+                    ownership, "cache", ConnectorReadiness.NONE, Clock.systemUTC(), ports,
+                    new ScopedEngineLifecycleActuator.Submissions());
+
+            var subject = actuator.stopSubject("flow");
+            if (retainedStop) {
+                var reservedFence = new WorkloadClaimFence(PIPELINE.key(), OWNER, firstSuccessor,
+                        PIPELINE.executionGeneration(), PIPELINE.topologyRevision());
+                subject = new StopReservation.Subject(null, SCOPE, reservedFence);
+            }
+            actuator.bindStopSubject("flow", subject);
+            assertThat(actuator.closeForStop("flow", false)).isTrue();
+            assertThat(original.isCapturing("flow")).as("the displaced local capture must close before Stop completes").isFalse();
+        }
+    }
+
+    @Test void aCrossOwnerStopWaitsForTheOriginalCaptureClose() throws Exception {
+        var closeEntered = new CountDownLatch(1);
+        var releaseClose = new CountDownLatch(1);
+        var capture = healthyCaptureRun();
+        var successor = new WorkloadOwner("successor", "boot-successor");
+        try (var f = new Fixture(); var members = new HazelcastOperatorReadinessTest.RealMembers(false, OWNER, successor);
+                var worker = Executors.newSingleThreadExecutor()) {
+            doReturn(capture).when(f.runtime).beginSnapshotOnly(any(), anyLong(), any(), any(), any());
+            doAnswer(call -> {
+                closeEntered.countDown();
+                assertThat(releaseClose.await(15, TimeUnit.SECONDS)).isTrue();
+                return null;
+            }).when(f.runtime).stopSnapshot(same(capture));
+            var run = f.coordinator.forRun(SCOPE, PIPELINE, ORIGINAL);
+            run.startCapture("flow", f.snapshot(), f.models());
+
+            var next = new WorkloadClaimFence(PIPELINE.key(), successor,
+                    PIPELINE.claimGeneration() + 1, PIPELINE.executionGeneration(), PIPELINE.topologyRevision());
+            var intent = new PipelineIntentSnapshot(SCOPE, 2, new DesiredState("flow", PipelineState.STOPPED, "hash", false));
+            var pass = new PipelineConvergencePass(intent, next, f.pipelines, () -> {});
+            var engine = mock(io.tapstate.runtime.engine.Engine.class);
+            var ownership = mock(PipelineActuationOwnership.class);
+            when(ownership.proveClaim(SCOPE, next)).thenReturn(true);
+            var local = mock(ScopedPipelineCaptureCoordinator.class);
+            when(local.forRun(eq(SCOPE), eq(next), any())).thenReturn(mock(PipelineCaptureCoordinator.class));
+            var refused = new TapstateException(IoError.PIPELINE_INTENT_FENCED, Map.of(), null);
+            when(local.retireExact(ORIGINAL, next)).thenReturn(true).thenThrow(refused).thenReturn(true);
+            HazelcastOperatorReadiness.bindRetirement(members.a, f.coordinator, () -> {});
+            HazelcastOperatorReadiness.bindRetirement(members.b, local, () -> {});
+            var readiness = new HazelcastOperatorReadiness(members.b, Duration.ofSeconds(5));
+            var plans = mock(ExecutionPlanRecorder.class);
+            var ports = new ScopedEngineLifecycleActuator.Ports((manifest, capacities, roster, guard) -> {},
+                    ignored -> {}, (stopped, manifest) -> {}, (fixed, command) -> plans,
+                    ignored -> false, null, readiness::closeOriginalCapture);
+            var actuator = new ScopedEngineLifecycleActuator(pass, engine, mock(DagSource.class), local,
+                    ownership, "cache", ConnectorReadiness.NONE, Clock.systemUTC(), ports,
+                    new ScopedEngineLifecycleActuator.Submissions());
+            actuator.bindStopSubject("flow", new StopReservation.Subject(null, SCOPE, PIPELINE));
+
+            var closing = worker.submit(() -> run.stopCapture("flow", false));
+            try {
+                assertThat(closeEntered.await(5, TimeUnit.SECONDS)).isTrue();
+                assertThat(actuator.closeForStop("flow", false)).isFalse();
+                assertThatThrownBy(() -> actuator.closeForStop("flow", false))
+                        .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                            assertThat(failure.code()).isEqualTo(ActuationError.OPERATOR_STATE_UNAVAILABLE_ON_MEMBER);
+                            assertThat(failure.args()).containsEntry("member", successor.nodeId())
+                                    .containsEntry("reason", refused.code().code());
+                        });
+                assertThat(run.isCapturing("flow")).isTrue();
+                verifyNoInteractions(plans);
+            } finally {
+                releaseClose.countDown();
+            }
+            closing.get(5, TimeUnit.SECONDS);
+            assertThat(actuator.closeForStop("flow", false)).isTrue();
+            assertThat(run.isCapturing("flow")).isFalse();
+            verify(plans).forgetIfPresent("flow");
+        }
+    }
+
     @Test void aLostCaptureReleasesItsOriginalClaimOnlyAfterItsPhysicalReaderClosed() {
         try(var f=new Fixture(List.of("input"),1,ReadMode.SNAPSHOT_ONLY,Duration.ofMillis(100))) {
             f.rowCount.set(32);var unavailable=new TapstateException(IoError.SRS_MODEL_UNAVAILABLE,
@@ -1741,6 +1839,37 @@ class ScopedPipelineCaptureCoordinatorTest {
         }).when(f.runtime).startTail(any(),any(),any(),any(),any(),any(),any(),anyBoolean());
         var run=f.coordinator.forRun(SCOPE,PIPELINE,ORIGINAL);start.accept(run);
         return new OwnedShared(run, capture, tail, physical,prepared);
+    }
+
+    @ParameterizedTest @ValueSource(booleans = {false, true})
+    void stopRetainsAnOpeningSessionUntilItsFailedPhysicalCloseSucceeds(boolean byScope) {
+        try (var f = new Fixture(ReadMode.SNAPSHOT_AND_CDC)) {
+            var opening = new TapstateException(ConnectorError.CAPTURE_FAILED,
+                    Map.of("connector", "fixture", "detail", "opening failed"), null);
+            var cleanup = new TapstateException(IoError.STORE_UNAVAILABLE, Map.of(), null);
+            var closeBlocked = new java.util.concurrent.atomic.AtomicBoolean(true);
+            doAnswer(call -> {
+                if (call.getArgument(0) == f.tailGuard.get() && closeBlocked.get()) throw cleanup;
+                return null;
+            }).when(f.runtime).stopOpenings(any());
+            var held = ownedShared(f, true,
+                    run -> assertThatThrownBy(() -> run.startCapture("flow", f.snapshot(), f.models())).isSameAs(opening),
+                    () -> { throw opening; });
+            assertThat(opening.getSuppressed()).contains(cleanup);
+
+            var retire = (java.util.function.BooleanSupplier) () -> byScope
+                    ? f.coordinator.retireScopeForStop(SCOPE, PIPELINE) : f.coordinator.retireExact(ORIGINAL, PIPELINE);
+            try {
+                assertThatThrownBy(retire::getAsBoolean).isSameAs(cleanup);
+                assertThat(f.coordinator.hasScope(SCOPE)).isTrue();
+                verify(f.ownership, never()).release(held.claim());
+            } finally {
+                closeBlocked.set(false);
+            }
+            assertThat(retire.getAsBoolean()).isTrue();
+            assertThat(f.coordinator.hasScope(SCOPE)).isFalse();
+            verify(f.ownership).release(held.claim());
+        }
     }
 
     @Test void aSharedTailOpeningFailureBelongsOnlyToTheRunThatOpenedIt() {
