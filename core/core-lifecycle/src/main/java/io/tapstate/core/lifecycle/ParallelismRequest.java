@@ -67,6 +67,8 @@ public record ParallelismRequest(
          * processors would take one row's changes in an order nobody decides.
          */
         KEY_NOT_DERIVABLE("key-not-derivable", true),
+        /** Distinct source rows can exchange an output key before the sink orders their writes. */
+        MATCH_KEY_ORDER("match-key-order", false),
         /**
          * A step that keeps state one writer commits. Two processors would each commit part of a change
          * that has to land whole, so a wider target is held to one and reported, not refused.

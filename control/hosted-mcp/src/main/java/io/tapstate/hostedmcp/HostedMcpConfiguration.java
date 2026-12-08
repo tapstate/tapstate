@@ -1,0 +1,124 @@
+package io.tapstate.hostedmcp;
+
+import io.modelcontextprotocol.common.McpTransportContext;
+import io.modelcontextprotocol.json.jackson3.JacksonMcpJsonMapper;
+import io.modelcontextprotocol.server.McpServer;
+import io.modelcontextprotocol.server.McpStatelessSyncServer;
+import io.modelcontextprotocol.server.transport.HttpServletStatelessServerTransport;
+import io.tapstate.control.core.ControlError;
+import io.tapstate.control.core.ListBounds;
+import io.tapstate.core.common.TapstateException;
+import java.time.Clock;
+import java.time.Duration;
+import java.util.Map;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.core.annotation.Order;
+import org.springframework.boot.web.servlet.ServletRegistrationBean;
+import org.springframework.http.client.SimpleClientHttpRequestFactory;
+import org.springframework.security.config.annotation.web.builders.HttpSecurity;
+import org.springframework.security.config.annotation.web.configurers.AbstractHttpConfigurer;
+import org.springframework.security.config.http.SessionCreationPolicy;
+import org.springframework.security.oauth2.core.DelegatingOAuth2TokenValidator;
+import org.springframework.security.oauth2.jwt.JwtIssuerValidator;
+import org.springframework.security.oauth2.jwt.JwtTimestampValidator;
+import org.springframework.security.oauth2.jwt.NimbusJwtDecoder;
+import org.springframework.security.web.SecurityFilterChain;
+import org.springframework.security.web.context.SecurityContextHolderFilter;
+import org.springframework.web.client.RestTemplate;
+import tools.jackson.databind.json.JsonMapper;
+
+/** Explicit assembly entry point for the managed hosted MCP transport. */
+@Configuration(proxyBeanMethods = false)
+public class HostedMcpConfiguration {
+    static final Duration JWKS_HTTP_TIMEOUT = Duration.ofSeconds(3);
+
+    @Bean
+    HostedMcpCredentialVerifier hostedMcpCredentials(HostedMcpTrust trust) {
+        SimpleClientHttpRequestFactory requestFactory = new SimpleClientHttpRequestFactory();
+        requestFactory.setConnectTimeout(JWKS_HTTP_TIMEOUT);
+        requestFactory.setReadTimeout(JWKS_HTTP_TIMEOUT);
+        NimbusJwtDecoder decoder = NimbusJwtDecoder.withJwkSetUri(trust.jwksUri().toString())
+                .restOperations(new RestTemplate(requestFactory))
+                .validateType(false).build();
+        decoder.setJwtValidator(new DelegatingOAuth2TokenValidator<>(
+                new JwtTimestampValidator(HostedMcpCredentialVerifier.DEFAULT_CLOCK_SKEW),
+                new JwtIssuerValidator(trust.issuer())));
+        return new HostedMcpCredentialVerifier(trust, decoder, Clock.systemUTC());
+    }
+
+    @Bean
+    HostedMcpTools hostedMcpTools(ObjectProvider<HostedMcpAccess> accessProvider,
+            ObjectProvider<HostedMcpReadAccess> readsProvider) {
+        HostedMcpAccess access = accessProvider.getIfAvailable();
+        if (access != null) {
+            return new HostedMcpTools(access);
+        }
+        return HostedMcpTools.readOnly(adaptReadAccess(readsProvider.getObject()));
+    }
+
+    @Bean
+    @Order(-1)
+    SecurityFilterChain hostedMcpSecurity(HttpSecurity http, HostedMcpCredentialVerifier verifier,
+            HostedMcpTools tools) throws Exception {
+        http.securityMatcher("/mcp")
+                .csrf(AbstractHttpConfigurer::disable).formLogin(AbstractHttpConfigurer::disable)
+                .httpBasic(AbstractHttpConfigurer::disable).logout(AbstractHttpConfigurer::disable)
+                .requestCache(AbstractHttpConfigurer::disable)
+                .sessionManagement(sessions -> sessions.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
+                .addFilterAfter(new HostedMcpRequestFilter(verifier, tools, JsonMapper.builder().build()),
+                        SecurityContextHolderFilter.class)
+                .authorizeHttpRequests(authorize -> authorize.anyRequest().permitAll());
+        return http.build();
+    }
+
+    @Bean
+    HttpServletStatelessServerTransport hostedMcpTransport() {
+        return HttpServletStatelessServerTransport.builder()
+                .messageEndpoint("/mcp")
+                .jsonMapper(new JacksonMcpJsonMapper(JsonMapper.builder().build()))
+                .contextExtractor(request -> McpTransportContext.create(
+                        Map.of(HostedMcpTools.VERIFIED_REQUEST,
+                                request.getAttribute(HostedMcpTools.VERIFIED_REQUEST))))
+                .build();
+    }
+
+    @Bean(destroyMethod = "close")
+    McpStatelessSyncServer hostedMcpServer(HttpServletStatelessServerTransport transport, HostedMcpTools tools) {
+        return McpServer.sync(transport).serverInfo("tapstate-hosted", "1")
+                .requestTimeout(Duration.ofSeconds(20))
+                .immediateExecution(true)
+                .tools(tools.specifications()).build();
+    }
+
+    @Bean
+    ServletRegistrationBean<HttpServletStatelessServerTransport> hostedMcpServlet(
+            HttpServletStatelessServerTransport transport, McpStatelessSyncServer server) {
+        ServletRegistrationBean<HttpServletStatelessServerTransport> registration =
+                new ServletRegistrationBean<>(transport, "/mcp");
+        registration.setName("hostedMcp");
+        return registration;
+    }
+
+    private static HostedMcpAccess adaptReadAccess(HostedMcpReadAccess reads) {
+        return (verified, operation, arguments) -> {
+            int limit = bound(arguments, "limit", ListBounds.DEFAULT_LIMIT, 1, ListBounds.MAX_LIMIT);
+            int offset = bound(arguments, "offset", 0, 0, Integer.MAX_VALUE);
+            return reads.execute(verified.subject(), verified.clusterId(), operation, offset, limit);
+        };
+    }
+
+    private static int bound(Map<String, Object> arguments, String name, int fallback, int minimum, int maximum) {
+        Object value = arguments == null ? null : arguments.get(name);
+        if (value == null) {
+            return fallback;
+        }
+        if (!(value instanceof Number number) || number.doubleValue() != number.longValue()
+                || number.longValue() < minimum || number.longValue() > maximum) {
+            throw new TapstateException(ControlError.MALFORMED_REQUEST,
+                    Map.of("reason", name + " is outside its supported range"), null);
+        }
+        return number.intValue();
+    }
+}

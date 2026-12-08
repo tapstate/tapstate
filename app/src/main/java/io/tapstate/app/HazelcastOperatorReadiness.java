@@ -211,13 +211,20 @@ final class HazelcastOperatorReadiness {
         active.run(); if (!before.identities().equals(snapshot(scope.pipelineId()).identities())) throw fenced(); return List.copyOf(result);
     }
     void requireTerminal(PipelineIntentScope scope, WorkloadClaimFence original, Runnable active) {
+        requireTerminal(scope, original, active, null);
+    }
+
+    void requireTerminal(PipelineIntentScope scope, WorkloadClaimFence original, Runnable active, WorkloadClaimFence opening) {
+        if (opening != null && (!original.key().equals(opening.key()) || !original.owner().equals(opening.owner())
+                || original.claimGeneration() != opening.claimGeneration()
+                || opening.executionGeneration() != Math.addExact(original.executionGeneration(), 1))) throw fenced();
         if (original.key().type() != io.tapstate.spi.store.WorkloadClaimType.PIPELINE_ACTUATION
                 || !scope.clusterId().equals(original.key().clusterId()) || !scope.pipelineId().equals(original.key().resourceId())) throw fenced();
         active.run();
         var before = snapshot(scope.pipelineId());
         if (before.members().isEmpty()) throw fenced();
         long deadline = System.nanoTime() + Math.min(timeout.toNanos(), TimeUnit.SECONDS.toNanos(5));
-        var replies = member.getExecutorService(EXECUTOR).submitToMembers(new CollectTerminal(scope, before.identities()), before.members().values());
+        var replies = member.getExecutorService(EXECUTOR).submitToMembers(new CollectTerminal(scope, before.identities(), opening), before.members().values());
         for (var target : before.members().entrySet()) {
             active.run();
             var reply = answer(scope.pipelineId(), target.getKey(), replies.get(target.getValue()), deadline);
@@ -387,8 +394,10 @@ final class HazelcastOperatorReadiness {
         private final PipelineIntentScope scope;
         private final Map<String,Identity> expected;
         private transient HazelcastInstance member;
-        CollectTerminal(PipelineIntentScope scope, Map<String,Identity> expected) {
+        private final Ceiling opening;
+        CollectTerminal(PipelineIntentScope scope, Map<String,Identity> expected, WorkloadClaimFence opening) {
             this.scope = scope; this.expected = Map.copyOf(expected);
+            this.opening = opening == null ? null : Ceiling.from(opening);
         }
         @Override public void setHazelcastInstance(HazelcastInstance member) { this.member = member; }
         @Override public Result call() {
@@ -401,7 +410,11 @@ final class HazelcastOperatorReadiness {
                 retirement.active().run(); terminal.active().run();
                 for (var job : member.getJet().getJobs())
                     if (scope.pipelineId().equals(job.getName()) && !job.getStatus().isTerminal()) throw fenced();
-                if (retirement.captures().hasPipelineWork(scope.pipelineId()) || !terminal.settled().test(scope)
+                boolean localOpening = opening != null && opening.node().equals(actual.nodeId()) && opening.boot().equals(actual.bootId());
+                boolean busy = localOpening
+                        ? retirement.captures().hasOtherPipelineWork(scope.pipelineId(), new ExecutionFence(scope, opening.local()))
+                        : retirement.captures().hasPipelineWork(scope.pipelineId());
+                if (busy || !terminal.settled().test(scope)
                         || io.tapstate.runtime.engine.OperatorMapBindings.resolve(member, true).hasPipelineWork(scope.pipelineId())) throw fenced();
                 retirement.active().run(); terminal.active().run();
                 return new Result(actual, null);

@@ -88,6 +88,7 @@ import io.tapstate.spi.store.SchemaStore;
 import io.tapstate.core.model.SourceRef;
 import io.tapstate.core.model.PipelineResource;
 import io.tapstate.core.model.Embed;
+import io.tapstate.core.model.ServeBlock;
 import io.tapstate.core.model.Step;
 import io.tapstate.core.model.TransformBody;
 import io.tapstate.spi.store.TokenRecord;
@@ -349,6 +350,48 @@ class PipelineApiTest {
         assertThat(replaced.getHeaders().getCacheControl()).contains("no-store", "no-transform");
         assertThat(replaced.getBody()).containsEntry("revision", 2);
 
+        ResponseEntity<Void> unchanged = client().get().uri("/api/pipelines/draft-p1/draft")
+                .header(HttpHeaders.AUTHORIZATION, "Bearer " + token)
+                .header(HttpHeaders.IF_NONE_MATCH, "\"2\"")
+                .retrieve().toBodilessEntity();
+        assertThat(unchanged.getStatusCode()).isEqualTo(HttpStatus.NOT_MODIFIED);
+        assertThat(unchanged.getHeaders().getETag()).isEqualTo("\"2\"");
+        assertThat(unchanged.getHeaders().getCacheControl()).contains("no-store");
+
+        ResponseEntity<Void> weakListMatch = client().get().uri("/api/pipelines/draft-p1/draft")
+                .header(HttpHeaders.AUTHORIZATION, "Bearer " + token)
+                .header(HttpHeaders.IF_NONE_MATCH, "\"1\", W/\"2\"")
+                .retrieve().toBodilessEntity();
+        assertThat(weakListMatch.getStatusCode()).isEqualTo(HttpStatus.NOT_MODIFIED);
+
+        ResponseEntity<Void> literalBackslashListMatch = client().get().uri("/api/pipelines/draft-p1/draft")
+                .header(HttpHeaders.AUTHORIZATION, "Bearer " + token)
+                .header(HttpHeaders.IF_NONE_MATCH, "\"old\\\", \"2\"")
+                .retrieve().toBodilessEntity();
+        assertThat(literalBackslashListMatch.getStatusCode()).isEqualTo(HttpStatus.NOT_MODIFIED);
+
+        ResponseEntity<Map> quotedCommaWildcard = client().get().uri("/api/pipelines/draft-p1/draft")
+                .header(HttpHeaders.AUTHORIZATION, "Bearer " + token)
+                .header(HttpHeaders.IF_NONE_MATCH, "\"a,*,b\"")
+                .retrieve().toEntity(Map.class);
+        assertThat(quotedCommaWildcard.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(quotedCommaWildcard.getBody()).containsEntry("revision", 2);
+
+        ResponseEntity<Map> refreshed = client().get().uri("/api/pipelines/draft-p1/draft")
+                .header(HttpHeaders.AUTHORIZATION, "Bearer " + token)
+                .header(HttpHeaders.IF_NONE_MATCH, "\"1\"")
+                .retrieve().toEntity(Map.class);
+        assertThat(refreshed.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(refreshed.getHeaders().getETag()).isEqualTo("\"2\"");
+        assertThat(refreshed.getHeaders().getCacheControl()).contains("no-store");
+        assertThat(refreshed.getBody()).containsEntry("revision", 2);
+
+        int missingStatus = client().get().uri("/api/pipelines/missing-draft/draft")
+                .header(HttpHeaders.AUTHORIZATION, "Bearer " + token)
+                .header(HttpHeaders.IF_NONE_MATCH, "\"1\"")
+                .exchange((req, res) -> res.getStatusCode().value());
+        assertThat(missingStatus).isEqualTo(404);
+
         String overlayDraft = """
                 {"pipelineId":"pl1","mode":"wizard","name":"Orders pipeline","description":"Updated definition",
                  "baseArtifactHash":"%s",
@@ -444,10 +487,43 @@ class PipelineApiTest {
         assertThat(context.getBean(PipelineCatalogService.class).find("draft-p1").orElseThrow().hasArtifact())
                 .isTrue();
 
+        String publishedHash = String.valueOf(published.getBody().get("artifactHash"));
+        String publishedEtag = "\"2:2:" + publishedHash + "\"";
+        ResponseEntity<Map> postPublishRevalidated = client().get().uri("/api/pipelines/draft-p1/draft")
+                .header(HttpHeaders.AUTHORIZATION, "Bearer " + token)
+                .header(HttpHeaders.IF_NONE_MATCH, "\"2\"")
+                .retrieve().toEntity(Map.class);
+        assertThat(postPublishRevalidated.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(postPublishRevalidated.getHeaders().getETag()).isEqualTo(publishedEtag);
+        assertThat(postPublishRevalidated.getBody())
+                .containsEntry("revision", 2)
+                .containsEntry("publishedDraftRevision", 2)
+                .containsEntry("publishedArtifactHash", publishedHash)
+                .containsEntry("baseArtifactHash", publishedHash);
+
+        ResponseEntity<Void> postPublishUnchanged = client().get().uri("/api/pipelines/draft-p1/draft")
+                .header(HttpHeaders.AUTHORIZATION, "Bearer " + token)
+                .header(HttpHeaders.IF_NONE_MATCH, publishedEtag)
+                .retrieve().toBodilessEntity();
+        assertThat(postPublishUnchanged.getStatusCode()).isEqualTo(HttpStatus.NOT_MODIFIED);
+        assertThat(postPublishUnchanged.getHeaders().getETag()).isEqualTo(publishedEtag);
+
+        int emptyMarkerStatus = client().method(HttpMethod.DELETE).uri("/api/pipelines/draft-p1/draft")
+                .header(HttpHeaders.AUTHORIZATION, "Bearer " + token)
+                .header(HttpHeaders.IF_MATCH, "\"2::\"")
+                .exchange((req, res) -> res.getStatusCode().value());
+        assertThat(emptyMarkerStatus).isEqualTo(428);
+
+        int staleMarkerStatus = client().method(HttpMethod.DELETE).uri("/api/pipelines/draft-p1/draft")
+                .header(HttpHeaders.AUTHORIZATION, "Bearer " + token)
+                .header(HttpHeaders.IF_MATCH, "\"2:1:" + publishedHash + "\"")
+                .exchange((req, res) -> res.getStatusCode().value());
+        assertThat(staleMarkerStatus).isEqualTo(412);
+
         ResponseEntity<Void> deleted = client().method(HttpMethod.DELETE)
                 .uri("/api/pipelines/draft-p1/draft")
                 .header(HttpHeaders.AUTHORIZATION, "Bearer " + token)
-                .header(HttpHeaders.IF_MATCH, "\"2\"")
+                .header(HttpHeaders.IF_MATCH, publishedEtag)
                 .retrieve().toBodilessEntity();
         assertThat(deleted.getStatusCode()).isEqualTo(HttpStatus.NO_CONTENT);
         assertThat(context.getBean(FakePipelineDraftStore.class).get("draft-p1")).isEmpty();
@@ -1032,6 +1108,44 @@ class PipelineApiTest {
         assertThat(replaced.getStatusCode()).isEqualTo(HttpStatus.OK);
         assertThat(replaced.getBody()).containsEntry("revision", 2);
         assertThat(shapeOf(replaced.getBody())).isEqualTo("array");
+    }
+
+    @Test
+    void wizardPreviewKeepsChildKeysSeparateFromArrayOverridesAndTargetMatching() {
+        String token = machineToken(Scope.WRITE);
+        String base = "/api/pipelines/wizard-match-fields/draft";
+        String draft = """
+                {"pipelineId":"wizard-match-fields","mode":"wizard","name":"Orders",
+                 "wizard":{"root":{"id":"orders","sourceId":"shop","table":"orders","key":["id"]},
+                   "related":[{"id":"items","parentId":"orders","sourceId":"shop","table":"items",
+                     "relation":{"on":[{"childField":"order_id","parentField":"id"}],
+                       "orOn":[{"old_order_id":"id"}],"shape":"array","path":"items","key":["tenant","item_id"]}},
+                     {"id":"lines","parentId":"items","sourceId":"shop","table":"lines",
+                      "relation":{"on":[{"childField":"item_id","parentField":"item_id"}],
+                        "shape":"array","path":"lines","key":["detail_id"],"arrayKey":["line_no"]}}],
+                   "transforms":[],"output":{"kind":"atlas","config":{"sourceId":"target","table":"order_docs",
+                     "matchFields":["tenant","order_no"]}}}}
+                """;
+        client().post().uri(base).header(HttpHeaders.AUTHORIZATION, "Bearer " + token)
+                .contentType(MediaType.APPLICATION_JSON).body(draft).retrieve().toBodilessEntity();
+        Map saved = client().get().uri(base).header(HttpHeaders.AUTHORIZATION, "Bearer " + token)
+                .retrieve().body(Map.class);
+        assertThat(wizardRelation(saved, 0).get("key")).isEqualTo(List.of("tenant", "item_id"));
+        assertThat(wizardRelation(saved, 1).get("arrayKey")).isEqualTo(List.of("line_no"));
+
+        Map preview = client().post().uri(base + ":preview").header(HttpHeaders.AUTHORIZATION, "Bearer " + token)
+                .retrieve().body(Map.class);
+        var artifact = (PipelineResource) new DslParser().parse((String) preview.get("dsl"));
+        var nest = (TransformBody.Nest) ((Step.Inline) artifact.transforms().getFirst()).body();
+        var items = nest.root().embed().getFirst();
+        assertThat(items.key()).containsExactly("tenant", "item_id");
+        assertThat(items.arrayKey()).isNull();
+        assertThat(items.orOn()).containsExactly(Map.of("old_order_id", "id"));
+        var lines = items.embed().getFirst();
+        assertThat(lines.key()).containsExactly("detail_id");
+        assertThat(lines.arrayKey()).containsExactly("line_no");
+        assertThat(((ServeBlock.Inline) artifact.serve()).sync().getFirst().matchFields())
+                .containsExactly("tenant", "order_no");
     }
 
     @Test

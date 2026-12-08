@@ -100,8 +100,12 @@ final class ReservedColumn {
         for (SourceIndex index : table.indexes()) {
             indexes.add(new SourceIndex(index.name(), names(index.fields()), index.unique()));
         }
+        List<List<String>> required = new ArrayList<>(table.requiredUniqueKeys().size());
+        for (List<String> key : table.requiredUniqueKeys()) {
+            required.add(names(key));
+        }
         return new SourceTable(table.name(), fields, names(table.primaryKey()), indexes,
-                table.approximateRowCount());
+                table.approximateRowCount(), required);
     }
 
     /**

@@ -56,6 +56,24 @@ class PipelineDraftServiceTest {
     }
 
     @Test
+    void findSummaryDelegatesToMetadataProjectionWithoutReadingFullBody() {
+        var summary = new io.tapstate.spi.store.PipelineDraftSummary(
+                "orders", PipelineDraft.Mode.DAG, "Orders", null, 3, null, null, null, NOW, NOW, "alice");
+        var summaryStore = new MemoryDraftStore() {
+            @Override public Optional<io.tapstate.spi.store.PipelineDraftSummary> findSummary(String id) {
+                return "orders".equals(id) ? Optional.of(summary) : Optional.empty();
+            }
+
+            @Override public Optional<PipelineDraft> get(String id) {
+                throw new AssertionError("summary lookup must not read the full draft body");
+            }
+        };
+        var summaryService = new PipelineDraftService(summaryStore);
+        assertThat(summaryService.findSummary("orders")).contains(summary);
+        assertThat(summaryService.findSummary("missing")).isEmpty();
+    }
+
+    @Test
     void validatesCanonicalIdsAndNeverAssumesAnUnwiredPortableStoreIsFree() {
         for (String id : new String[]{null, "   ", "a.b", "a\nb"}) {
             assertThatThrownBy(() -> service.idAvailable(id))
@@ -356,6 +374,21 @@ class PipelineDraftServiceTest {
                 .isEqualTo(PipelineDraftMutation.REVISION_CONFLICT);
         assertThat(service.publish("orders", 6, "stale-hash", "alice").mutation())
                 .isEqualTo(PipelineDraftMutation.ARTIFACT_CONFLICT);
+    }
+
+    @Test
+    void publicationWithoutAModelProviderPreservesTheDraftWithItsExplicitSelection() {
+        var template = draft(6, "alice", null, null, null, NOW, NOW);
+        var output = new PipelineDraft.Output("atlas", Map.of("sourceId", "atlas", "table", "orders", "matchFields", List.of("order_no")));
+        var candidate = new PipelineDraft("orders", 1, 6, PipelineDraft.Mode.WIZARD, "Orders", "", null,
+                new PipelineDraft.Wizard(template.wizard().root(), List.of(), List.of(), output),
+                null, null, null, NOW, NOW, "alice");
+        store.seed(candidate);
+        assertThatThrownBy(() -> service.publish("orders", 6, null, "alice"))
+                .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class,
+                        error -> assertThat(error.code()).isEqualTo(PipelineDraftError.INVALID));
+        assertThat(store.lastPublication).isNull();
+        assertThat(store.get("orders")).contains(candidate);
     }
 
     @Test

@@ -18,9 +18,16 @@ import io.tapstate.core.dsl.Workspace;
 import io.tapstate.core.dsl.WriteKeyRules;
 import io.tapstate.core.model.PipelineResource;
 import io.tapstate.core.model.Resource;
+import io.tapstate.core.model.ServeBlock;
+import io.tapstate.core.model.ServeResource;
 import io.tapstate.core.model.SourceMode;
 import io.tapstate.core.model.SourceRef;
 import io.tapstate.core.model.SourceResource;
+import io.tapstate.core.model.Step;
+import io.tapstate.core.model.SyncElement;
+import io.tapstate.core.model.TransformResource;
+import io.tapstate.core.model.ViewBlock;
+import io.tapstate.core.model.ViewResource;
 import io.tapstate.core.model.canonical.CanonicalHash;
 import io.tapstate.core.model.canonical.CanonicalWriter;
 import io.tapstate.runtime.probe.ConnectionProbe;
@@ -235,7 +242,7 @@ public final class ApplyService {
      * also retains the stored resources that completed their reference closure.
      */
     public CandidateWorkspacePlan planCandidateWorkspace(List<ArtifactDraft> drafts) {
-        return planCandidateWorkspace(drafts, ValidationScope.OFFLINE);
+        return planCandidateWorkspace(drafts, ValidationScope.OFFLINE, true);
     }
 
     /**
@@ -245,10 +252,19 @@ public final class ApplyService {
      * unsaved Pipeline candidate.
      */
     public CandidateWorkspacePlan planPreviewWorkspace(List<ArtifactDraft> drafts) {
-        return planCandidateWorkspace(drafts, ValidationScope.ONLINE_SOURCE);
+        return planCandidateWorkspace(drafts, ValidationScope.ONLINE_SOURCE, false);
     }
 
-    private CandidateWorkspacePlan planCandidateWorkspace(List<ArtifactDraft> drafts, ValidationScope scope) {
+    /**
+     * Validates a configuration import batch under the online source capability gate while also
+     * enforcing explicit target match-field proofs before admission.
+     */
+    CandidateWorkspacePlan planImportWorkspace(List<ArtifactDraft> drafts) {
+        return planCandidateWorkspace(drafts, ValidationScope.ONLINE_SOURCE, true);
+    }
+
+    private CandidateWorkspacePlan planCandidateWorkspace(
+            List<ArtifactDraft> drafts, ValidationScope scope, boolean verifyMatchFields) {
         Objects.requireNonNull(drafts, "drafts");
         List<Resource> resources = new ArrayList<>();
         List<Set<String>> declaredFields = new ArrayList<>();
@@ -286,10 +302,10 @@ public final class ApplyService {
             var inventory = store.draftPublicationInventory(pipeline);
             if (inventory.isPresent()) {
                 return planResourcesAndWorkspace(resources, preconditions, scope,
-                        publicationReads(pipeline, inventory.orElseThrow(), true));
+                        publicationReads(pipeline, inventory.orElseThrow(), true), verifyMatchFields);
             }
         }
-        return planResourcesAndWorkspace(resources, preconditions, scope);
+        return planResourcesAndWorkspace(resources, preconditions, scope, null, verifyMatchFields);
     }
 
     private MergedSource mergeSource(SourceResource submitted, Set<String> fields) {
@@ -346,9 +362,16 @@ public final class ApplyService {
     private CandidateWorkspacePlan planResourcesAndWorkspace(
             List<Resource> submitted, Map<String, String> preconditions, ValidationScope validationScope,
             PublicationReads publication) {
-        Objects.requireNonNull(submitted, "submitted");
+        return planResourcesAndWorkspace(submitted, preconditions, validationScope, publication, true);
+    }
+
+    private CandidateWorkspacePlan planResourcesAndWorkspace(
+            List<Resource> requested, Map<String, String> preconditions, ValidationScope validationScope,
+            PublicationReads publication, boolean verifyMatchFields) {
+        Objects.requireNonNull(requested, "submitted");
         Objects.requireNonNull(preconditions, "preconditions");
         Objects.requireNonNull(validationScope, "validationScope");
+        List<Resource> submitted = requested.stream().map(NestTrackingDefaults::apply).toList();
         for (Resource resource : submitted) {
             if (resource instanceof SourceResource source
                     && SourceReadProjection.containsDisplayMarker(source)) {
@@ -357,7 +380,8 @@ public final class ApplyService {
                         null);
             }
         }
-        (publication == null ? store.managedDefaultSourceId() : publication.managedSource()).ifPresent(managed -> {
+        var managedSource = publication == null ? store.managedDefaultSourceId() : publication.managedSource();
+        managedSource.ifPresent(managed -> {
             for (Resource resource : submitted) {
                 if (resource instanceof PipelineResource pipeline && pipeline.sourceIds().contains(managed)
                         || resource instanceof SourceResource source && storeMarked(source))
@@ -366,7 +390,7 @@ public final class ApplyService {
             }
         });
         Set<String> submittedIds = submitted.stream().map(Resource::id).collect(java.util.stream.Collectors.toSet());
-        List<Resource> storedResources = publication == null ? ReadableArtifactInventory.list(store)
+        List<Resource> storedResources = publication == null ? store.listReadable()
                 : publication.inventory().resources();
         List<Resource> candidate = new ArrayList<>();
         for (Resource stored : storedResources) {
@@ -401,7 +425,8 @@ public final class ApplyService {
         }
         // Read once and handed to both: the gate judges the batch against it, then the advisory pass
         // advises on the same reading rather than paying a second round trip for a possibly different one.
-        Map<String, List<DiscoveredTable>> discovered = discoveredTables(validationResources, publication);
+        var observedModels = publication == null ? new LinkedHashMap<String, Optional<DiscoveredSourceModel>>() : publication.models();
+        Map<String, List<DiscoveredTable>> discovered = discoveredTables(validationResources, observedModels);
         RowExpressionTypeRules.validate(validationResources, discovered);
         WriteKeyRules.validate(validationResources, discovered);
         // Judged over the submitted resources and resolved against the whole candidate workspace.
@@ -426,6 +451,37 @@ public final class ApplyService {
             validatedById.put(resource.id(), resource);
             if (resource instanceof SourceResource source) {
                 batchSources.put(source.id(), source);
+            }
+        }
+        Map<String, Resource> candidateById = new LinkedHashMap<>();
+        candidate.forEach(resource -> candidateById.put(resource.id(), resource));
+        if (verifyMatchFields) {
+            var consumers = changedMatchFieldConsumers(submitted, storedResources, submittedIds, candidateById);
+            var proofInputs = new ArrayList<PipelineResource>();
+            for (Resource value : validated) {
+                if (value instanceof PipelineResource pipeline && submittedIds.contains(pipeline.id())
+                        && SchemaDerivation.needsMatchFieldProof(pipeline, validatedById)) {
+                    proofInputs.add(pipeline);
+                }
+            }
+            if (!consumers.isEmpty()) {
+                // Resolve each changed shared definition in its consuming pipeline. Fence the
+                // consumer and its dependencies with the same write as the proposed change.
+                for (Resource dependency : validationResources(candidate, consumers, ValidationScope.ONLINE_SOURCE)) {
+                    validatedById.putIfAbsent(dependency.id(), dependency);
+                    if (!submittedIds.contains(dependency.id())) {
+                        workspacePreconditions.computeIfAbsent(dependency.id(), ignored -> storedHash(dependency));
+                    }
+                }
+                for (var pipeline : consumers) {
+                    pipeline.sourceIds().forEach(id -> observedModels.computeIfAbsent(id, schemas::get));
+                    proofInputs.add(pipeline);
+                }
+            }
+            if (!proofInputs.isEmpty()) {
+                includeViewStores(proofInputs, candidate, submittedIds, managedSource, validatedById, workspacePreconditions);
+                var captured = new SchemaDerivation.PublishedInputs(validatedById, observedModels, managedSource);
+                for (var pipeline : proofInputs) derivation.validateMatchFields(pipeline, captured);
             }
         }
         Set<String> replacedConnectors = submitted.stream()
@@ -455,12 +511,106 @@ public final class ApplyService {
             String canonicalForm = writer.write(recorded);
             prepared.add(new PreparedArtifact(recorded, canonicalForm, CanonicalHash.of(recorded)));
         }
-        Map<String, Resource> candidateById = new LinkedHashMap<>();
-        candidate.forEach(resource -> candidateById.put(resource.id(), resource));
         prepared.forEach(artifact -> candidateById.put(artifact.id(), artifact.resource()));
         ApplyPlan plan = new ApplyPlan(
                 prepared, advisories.review(validated, discovered), preconditions, workspacePreconditions);
         return new CandidateWorkspacePlan(plan, List.copyOf(candidateById.values()));
+    }
+
+    private void includeViewStores(List<PipelineResource> proofInputs, List<Resource> candidate,
+            Set<String> submittedIds, Optional<String> managedSource, Map<String, Resource> validatedById,
+            Map<String, String> workspacePreconditions) {
+        if (proofInputs.stream().noneMatch(pipeline -> pipeline.view() != null)) return;
+        for (Resource resource : candidate) {
+            if (resource instanceof SourceResource source
+                    && (managedSource.map(source.id()::equals).orElse(false) || storeMarked(source)
+                            || "atlas-store".equals(source.id()))) {
+                validatedById.putIfAbsent(source.id(), source);
+                if (!submittedIds.contains(source.id())) {
+                    workspacePreconditions.computeIfAbsent(source.id(), ignored -> storedHash(source));
+                }
+            }
+        }
+    }
+
+    private record ChangedDefinitions(Set<String> serves, Set<String> transforms, Set<String> views,
+            Map<String, SourceResource> connections) {
+        boolean isEmpty() {
+            return serves.isEmpty() && transforms.isEmpty() && views.isEmpty() && connections.isEmpty();
+        }
+    }
+
+    private static ChangedDefinitions changedDefinitions(List<Resource> submitted, List<Resource> stored,
+            Set<String> submittedIds, Map<String, Resource> candidate) {
+        var serves = new LinkedHashSet<String>();
+        var transforms = new LinkedHashSet<String>();
+        var views = new LinkedHashSet<String>();
+        for (var resource : submitted) {
+            switch (resource) {
+                case ServeResource serve -> {
+                    if (serve.sync() != null && serve.sync().stream().anyMatch(SyncElement::hasMatchFields)) {
+                        serves.add(serve.id());
+                    }
+                }
+                case TransformResource transform -> transforms.add(transform.id());
+                case ViewResource view -> views.add(view.id());
+                default -> { }
+            }
+        }
+        var editedConnections = new LinkedHashMap<String, SourceResource>();
+        for (var previous : stored) {
+            if (!submittedIds.contains(previous.id())) continue;
+            pruneUnchangedDefinition(previous, candidate.get(previous.id()), serves, transforms, views, editedConnections);
+        }
+        return new ChangedDefinitions(serves, transforms, views, editedConnections);
+    }
+
+    private static void pruneUnchangedDefinition(Resource previous, Resource next, Set<String> serves,
+            Set<String> transforms, Set<String> views, Map<String, SourceResource> editedConnections) {
+        if (previous instanceof SourceResource prior && next instanceof SourceResource replacement
+                && (!prior.connector().equals(replacement.connector()) || !prior.config().equals(replacement.config()))) {
+            editedConnections.put(prior.id(), prior);
+        } else if (previous instanceof ServeResource prior && next instanceof ServeResource serve
+                && Objects.equals(prior.sync(), serve.sync())) {
+            serves.remove(prior.id());
+        } else if (previous instanceof TransformResource prior && next instanceof TransformResource transform
+                && prior.body().equals(transform.body())) {
+            transforms.remove(prior.id());
+        } else if (previous instanceof ViewResource prior && next instanceof ViewResource view
+                && Objects.equals(prior.primaryKey(), view.primaryKey())
+                && Objects.equals(prior.storage(), view.storage())) {
+            views.remove(prior.id());
+        }
+    }
+
+    private List<PipelineResource> changedMatchFieldConsumers(List<Resource> submitted, List<Resource> stored,
+            Set<String> submittedIds, Map<String, Resource> candidate) {
+        var changed = changedDefinitions(submitted, stored, submittedIds, candidate);
+        if (changed.isEmpty()) return List.of();
+        // Resolve each edited destination at most once, and only for pipelines with competing writers.
+        var moved = new LinkedHashMap<String, Boolean>();
+        java.util.function.Predicate<String> movedTarget = id -> changed.connections().containsKey(id)
+                && moved.computeIfAbsent(id, key -> !derivation.sameTargetDatabase(
+                        changed.connections().get(key), (SourceResource) candidate.get(key)));
+        var consumers = new ArrayList<PipelineResource>();
+        for (var resource : stored) {
+            if (!(resource instanceof PipelineResource pipeline) || submittedIds.contains(pipeline.id())) continue;
+            var sync = SchemaDerivation.syncTargets(pipeline, candidate);
+            if (sync.stream().noneMatch(SyncElement::hasMatchFields)) continue;
+            boolean competingWriters = sync.size() > 1 || pipeline.view() != null;
+            if (usesChangedDefinition(pipeline, changed)
+                    || competingWriters && sync.stream().map(SyncElement::source).anyMatch(movedTarget)) {
+                consumers.add(pipeline);
+            }
+        }
+        return consumers;
+    }
+
+    private static boolean usesChangedDefinition(PipelineResource pipeline, ChangedDefinitions changed) {
+        if (pipeline.serve() instanceof ServeBlock.Use use && changed.serves().contains(use.use())) return true;
+        if (pipeline.view() instanceof ViewBlock.Use use && changed.views().contains(use.use())) return true;
+        return !changed.transforms().isEmpty() && pipeline.transforms() != null && pipeline.transforms().stream()
+                .anyMatch(step -> step instanceof Step.Use use && changed.transforms().contains(use.use()));
     }
 
     private static boolean connectorChanged(List<Resource> stored, SourceResource replacement) {
@@ -545,7 +695,7 @@ public final class ApplyService {
      * the rest of the store is neither revalidated nor used as a global optimistic lock.
      */
     private static List<Resource> validationResources(
-            List<Resource> candidate, List<Resource> submitted, ValidationScope scope) {
+            List<Resource> candidate, List<? extends Resource> submitted, ValidationScope scope) {
         if (scope == ValidationScope.OFFLINE) {
             return List.copyOf(submitted);
         }
@@ -1062,7 +1212,8 @@ public final class ApplyService {
         ONLINE_SOURCE
     }
 
-    private Map<String, List<DiscoveredTable>> discoveredTables(List<Resource> resources, PublicationReads publication) {
+    private Map<String, List<DiscoveredTable>> discoveredTables(List<Resource> resources,
+            Map<String, Optional<DiscoveredSourceModel>> observedModels) {
         Map<String, List<DiscoveredTable>> bySource = new LinkedHashMap<>();
         if (resources.stream().noneMatch(PipelineResource.class::isInstance)) {
             return bySource;
@@ -1071,8 +1222,7 @@ public final class ApplyService {
             if (!(resource instanceof SourceResource source)) {
                 continue;
             }
-            var observed = publication == null ? schemas.get(source.id())
-                    : publication.models().computeIfAbsent(source.id(), schemas::get);
+            var observed = observedModels.computeIfAbsent(source.id(), schemas::get);
             observed
                     .filter(discovered -> discovered.connectorId().equals(source.connector()))
                     .ifPresent(discovered -> {

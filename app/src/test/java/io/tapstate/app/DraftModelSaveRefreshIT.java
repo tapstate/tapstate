@@ -154,7 +154,7 @@ class DraftModelSaveRefreshIT {
     }
 
     @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.ValueSource(strings = {"filter", "map", "aggregate", "filter-before-aggregate", "map-before-aggregate"})
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"filter", "map", "js", "aggregate", "filter-before-aggregate", "map-before-aggregate", "js-before-aggregate"})
     void savingAChainRunsEachRowTransformOnceAcrossItsNodeAndTargetModels(String kind) throws Exception {
         String database = "draft_" + kind + "_chain";
         try (var connection = new MongoConnection(new MongoConnectionSettings(MONGO.getReplicaSetUrl(database),
@@ -165,7 +165,8 @@ class DraftModelSaveRefreshIT {
             var planner = new DraftModelPlanner(store);
             var calls = new ConcurrentHashMap<String, AtomicInteger>();
             java.util.function.Function<PipelineDraft, List<PlannedOutput>> observed = draft -> planner.plan(draft, null).stream()
-                    .map(plan -> observed(plan, calls)).toList();
+                    .map(plan -> observed(plan, calls))
+                    .map(plan -> kind.startsWith("js") ? observeFirstScript(plan, calls) : plan).toList();
             assertThat(store.drafts().create(chain(1, kind))).isEqualTo(PipelineDraftMutation.CREATED);
             Map<DraftModelStore.Output, String> first;
             try (var worker = new DraftModelWorker(store, observed, Clock.systemUTC())) {
@@ -193,6 +194,14 @@ class DraftModelSaveRefreshIT {
                 String stored = store.draftModels().get("sync", Set.of(next.get(target))).get(next.get(target)).modelJson();
                 assertThat(stored).isEqualTo(expected);
                 if ("map".equals(kind)) assertThat(stored).contains("order_no");
+                if (kind.startsWith("js")) {
+                    var cases = new com.fasterxml.jackson.databind.ObjectMapper().readTree(stored).at("/scriptExits/first");
+                    var names = new java.util.ArrayList<String>();
+                    cases.fieldNames().forEachRemaining(names::add);
+                    assertThat(names).containsExactlyElementsOf(java.util.Arrays.stream(io.tapstate.core.dsl.JsNodeModel.Case.values())
+                            .map(Enum::name).toList());
+                    if ("js".equals(kind)) assertThat(stored).contains("status", "vip_code");
+                }
                 if ("aggregate".equals(kind)) assertThat(stored).contains("group_id", "counted");
                 if (kind.endsWith("-before-aggregate")) assertThat(stored).contains("group_id", "recounted").doesNotContain("\"counted\"");
             }
@@ -247,6 +256,14 @@ class DraftModelSaveRefreshIT {
                     case "map" -> Map.of("fields", Map.of("order_no", Map.of("sourceField", "id")));
                     case "aggregate" -> Map.of("key", List.of("id"), "groupBy", Map.of("group_id", "$id"),
                             "fields", Map.of("counted", Map.of("count", true)));
+                    case "js" -> Map.of("script", """
+                            function process(r, c) {
+                                if (!r.after) return r;
+                                r.after.status = 'new';
+                                if (r.after.id) { c.emit(r); r.after.vip_code = null; }
+                                return r;
+                            }
+                            """);
                     default -> Map.of("expr", "true");
                 }, Map.of("editorKind", "transform")),
                 second,
@@ -255,6 +272,18 @@ class DraftModelSaveRefreshIT {
                         new PipelineDraft.Edge("3", "second", "target")), new PipelineDraft.Viewport(0, 0, 1));
         return new PipelineDraft("sync", 1, revision, PipelineDraft.Mode.DAG, "sync", null, graph, null, null, null,
                 null, Instant.EPOCH, Instant.EPOCH.plusSeconds(revision), "author");
+    }
+
+    private static PlannedOutput observeFirstScript(PlannedOutput plan, ConcurrentHashMap<String, AtomicInteger> calls) {
+        if (plan.deriveJson() == null) return plan;
+        return new PlannedOutput(plan.output(), plan.inputFingerprint(), null, () -> {
+            try (var recording = Mockito.mockStatic(io.tapstate.core.dsl.JsNodeModel.class, invocation -> {
+                if ("derive".equals(invocation.getMethod().getName())) calls.computeIfAbsent("first", ignored -> new AtomicInteger()).incrementAndGet();
+                return invocation.callRealMethod();
+            })) {
+                return plan.deriveJson().get();
+            }
+        }, plan.members(), plan.rule(), plan.checkpoint());
     }
 
     private static PipelineDraft aggregateWithRawBranch(int revision, boolean throughFilter) {
@@ -757,6 +786,70 @@ class DraftModelSaveRefreshIT {
         }
     }
 
+    @Test void aSecondMapEditPreservesTheOutputNameButChangesTheSourceColumnForEachTable() throws Exception {
+        String database = "draft_key_origins";
+        try (var connection = new MongoConnection(new MongoConnectionSettings(MONGO.getReplicaSetUrl(database),
+                null, Duration.ofSeconds(5), "draft-key-origins-it"))) {
+            connection.verify();
+            var store = new MongoStorePort(connection, database + "_state");
+            var tables = List.of("orders", "returns");
+            seed(store, "salesdb", tables);
+            var fields = List.of("id", "tenant", "order_no", "alt_no").stream()
+                    .map(name -> new SourceField(name, "bigint", TapstateType.INT64)).toList();
+            var uniqueKeys = List.of(List.of("tenant", "order_no"), List.of("tenant", "alt_no"));
+            var indexes = uniqueKeys.stream().map(key -> new SourceIndex("uq_" + key.getLast(), key, true)).toList();
+            var models = tables.stream().map(table -> new SourceTable(table, fields, List.of("id"),
+                    indexes, null, uniqueKeys)).toList();
+            store.schemas().save(new DiscoveredSourceModel("salesdb", "mysql", 2, new SourceModel(models)));
+            var calls = new ConcurrentHashMap<String, AtomicInteger>();
+            Map<DraftModelStore.Output, String> previous = Map.of();
+            for (int revision : List.of(1, 2)) {
+                var draft = keyProjection(revision, tables);
+                if (revision == 1) assertThat(store.drafts().create(draft)).isEqualTo(PipelineDraftMutation.CREATED);
+                else assertThat(store.drafts().replace("sync", 1, draft)).isEqualTo(PipelineDraftMutation.REPLACED);
+                calls.clear();
+                var planner = new DraftModelPlanner(store);
+                try (var worker = new DraftModelWorker(store, saved -> planner.plan(saved, null).stream()
+                        .map(plan -> observed(plan, calls)).toList(), Clock.systemUTC())) {
+                    worker.start();
+                    var ready = awaitReady(store.draftModels(), revision, 8);
+                    assertThat(calls.get("selectKey").get()).isEqualTo(2);
+                    if (revision == 2) assertThat(calls).doesNotContainKey("aliases");
+                    for (var table : tables) {
+                        var output = new DraftModelStore.Output("target", table, table);
+                        String id = ready.get(output);
+                        assertThat(id).isNotNull().isNotEqualTo(previous.get(output));
+                        var model = store.draftModels().get("sync", Set.of(id)).get(id);
+                        var body = (Map<?, ?>) io.tapstate.core.common.JsonReader.parse(model.modelJson());
+                        var number = (Map<?, ?>) ((Map<?, ?>) body.get("fieldEvidence")).get("number");
+                        assertThat(number.get("origin")).isEqualTo(Map.of("source", "salesdb", "table", table,
+                                "field", revision == 1 ? "order_no" : "alt_no"));
+                        var keys = (List<?>) body.get("candidateKeys");
+                        assertThat(keys).hasSize(1);
+                        assertThat(((Map<?, ?>) keys.getFirst()).get("outputNames"))
+                                .isEqualTo(List.of(List.of("tenant"), List.of("number")));
+                    }
+                    previous = ready;
+                }
+            }
+        }
+    }
+
+    private static PipelineDraft keyProjection(int revision, List<String> tables) {
+        var aliases = Map.of("original", Map.of("sourceField", "order_no"), "alternate", Map.of("sourceField", "alt_no"));
+        var selection = Map.of("id", false, "number", Map.of("sourceField", revision == 1 ? "original" : "alternate"),
+                revision == 1 ? "alternate" : "original", false);
+        var graph = new PipelineDraft.Graph(List.of(
+                new PipelineDraft.Node("source", "source", "salesdb", null, Map.of("tables", tables), Map.of()),
+                new PipelineDraft.Node("aliases", "map", null, null, Map.of("fields", aliases), Map.of()),
+                new PipelineDraft.Node("selectKey", "map", null, null, Map.of("fields", selection), Map.of()),
+                new PipelineDraft.Node("target", "target", null, null, Map.of(), Map.of())),
+                List.of(new PipelineDraft.Edge("1", "source", "aliases"), new PipelineDraft.Edge("2", "aliases", "selectKey"),
+                        new PipelineDraft.Edge("3", "selectKey", "target")), new PipelineDraft.Viewport(0, 0, 1));
+        return new PipelineDraft("sync", 1, revision, PipelineDraft.Mode.DAG, "sync", null, graph, null, null, null,
+                null, Instant.EPOCH, Instant.EPOCH.plusSeconds(revision), "author");
+    }
+
     @Test void publishingRediscoveryWithoutTheOnlyUniqueIndexRefreshesSavedModelsWithoutAnotherEdit() throws Exception {
         try (var connection = new MongoConnection(new MongoConnectionSettings(MONGO.getReplicaSetUrl("draft_discovery"),
                 null, Duration.ofSeconds(5), "draft-discovery-it"))) {
@@ -767,7 +860,7 @@ class DraftModelSaveRefreshIT {
             var fields = List.of(new SourceField("id", "bigint", TapstateType.INT64),
                     new SourceField("order_no", "bigint", TapstateType.INT64));
             var indexed = new SourceTable("orders", fields, List.of("id"),
-                    List.of(new SourceIndex("unique_order", List.of("order_no"), true)));
+                    List.of(new SourceIndex("unique_order", List.of("order_no"), true)), null, List.of(List.of("order_no")));
             var unindexed = new SourceTable("orders", fields, List.of("id"), List.of());
             store.schemas().save(new DiscoveredSourceModel("salesdb", "mysql", 2, new SourceModel(List.of(indexed))));
             var planner = new DraftModelPlanner(store);
@@ -794,6 +887,8 @@ class DraftModelSaveRefreshIT {
                 var before = (Map<?, ?>) io.tapstate.core.common.JsonReader.parse(versions.get(initial.get(sales)).modelJson());
                 var after = (Map<?, ?>) io.tapstate.core.common.JsonReader.parse(versions.get(next.get(sales)).modelJson());
                 assertThat(after.get("fields")).isEqualTo(before.get("fields"));
+                assertThat(before.get("candidateKeys").toString()).contains("order_no");
+                assertThat(after.get("candidateKeys").toString()).contains("id").doesNotContain("order_no");
                 assertThat(before.get("indexes").toString()).contains("order_no");
                 assertThat(after.get("indexes").toString()).doesNotContain("order_no");
                 assertThat(after.get("physicalModelFingerprint")).isNotEqualTo(before.get("physicalModelFingerprint"));
@@ -910,10 +1005,11 @@ class DraftModelSaveRefreshIT {
             var models = new MongoStorePort(connection, "draft_checkpoint_state").draftModels();
             var checkpoint = Mockito.mock(io.tapstate.control.core.DraftModelRefresh.StageCheckpoint.class);
             Mockito.when(checkpoint.encode()).thenThrow(new IllegalStateException("optional encoding failed"));
+            var rule = io.tapstate.control.core.DraftModelRefresh.ModelRule.ORDERED_KEYS;
             var valid = new PlannedOutput(new DraftModelStore.Output("target", "archive", "orders"), "a".repeat(64),
-                    null, () -> "{}", List.of(), checkpoint);
+                    null, () -> "{}", List.of(), rule, checkpoint);
             var invalid = new PlannedOutput(new DraftModelStore.Output("target", "archive", "returns"), "b".repeat(64),
-                    null, () -> { throw new IllegalArgumentException("cannot render"); }, List.of(), checkpoint);
+                    null, () -> { throw new IllegalArgumentException("cannot render"); }, List.of(), rule, checkpoint);
             var refresh = new io.tapstate.control.core.DraftModelRefresh(models, ignored -> List.of(valid, invalid), Clock.systemUTC());
             assertThat(refresh.refresh(draft(1, "orders"))).isNull();
             var result = models.readNodes("sync", 1, Set.of("target")).orElseThrow();
@@ -1056,6 +1152,10 @@ class DraftModelSaveRefreshIT {
             NativeAppStorage.business(app).getBean(io.tapstate.control.core.SchemaDiscoveryService.class)
                     .discover("salesdb", "mongodb", config, NativeAppStorage.USERNAME);
             seed(store, "people", List.of("contacts"));
+            var contacts = new SourceTable("contacts", List.of(new SourceField("id", "bigint", TapstateType.INT64),
+                    new SourceField("customer_no", "bigint", TapstateType.INT64)), List.of("id"),
+                    List.of(new SourceIndex("uq_customer", List.of("customer_no"), true)), null, List.of(List.of("customer_no")));
+            store.schemas().save(new DiscoveredSourceModel("people", "mysql", 2, new SourceModel(List.of(contacts))));
             String base = "http://127.0.0.1:" + ((org.springframework.boot.web.server.context.WebServerApplicationContext) app).getWebServer().getPort();
             var login = OpAuthenticationRequestCostIT.request(http, base, "POST", "/auth/login", null,
                     Map.of("username", NativeAppStorage.USERNAME, "password", NativeAppStorage.PASSWORD, "createSession", false));
@@ -1107,14 +1207,223 @@ class DraftModelSaveRefreshIT {
                 assertThat(row.get("diagnostic")).isEqualTo("source-model-missing");
                 assertThat(row.get("modelId")).isNull();
             });
+            verifyCompoundIdentity(http, base, token, store, path);
+            verifyScriptOutputs(http, base, token, store, path);
             verifyFinalTableSelection(http, base, token, path, firstItem.get("modelId"));
             verifyBatchedSourceReads(http, base, token, store, path);
             verifyBoundPreview(http, base, token, store, (String) firstOutput(right).get("modelId"));
+            verifySharedServePublication(http, base, token, store);
+            verifySharedTransformPublication(http, base, token, store);
+            verifyLegacyRediscovery(http, base, token, store, path, contacts, saved);
             assertThat(store.drafts().get("sync").orElseThrow().revision()).isOne();
             assertThat(store.draftModels().current("sync").orElseThrow().revision()).isOne();
             assertThat(OpAuthenticationRequestCostIT.request(http, base, "POST", path, token,
                     Map.of("revision", 2, "nodeIds", List.of("salesTarget"))).status()).isEqualTo(412);
         }
+    }
+
+    private static void verifyLegacyRediscovery(java.net.http.HttpClient http, String base, String token, StorePort store,
+            String path, SourceTable contacts, Map<DraftModelStore.Output, String> saved) throws Exception {
+        var models = store.draftModels();
+        var people = new DraftModelStore.Output("contactsTarget", "archive_people", "contacts");
+        var sales = new DraftModelStore.Output("salesTarget", "archive_sales", "orders");
+        var previous = saved.get(people);
+        var original = models.get("sync", Set.of(previous)).get(previous);
+        var before = (Map<?, ?>) io.tapstate.core.common.JsonReader.parse(original.modelJson());
+        assertThat(before.get("candidateKeys").toString()).contains("customer_no");
+
+        // A legacy writer publishes the same columns and unique index without a NOT NULL observation.
+        var legacy = new SourceTable(contacts.name(), contacts.fields(), contacts.primaryKey(), contacts.indexes());
+        store.schemas().save(new DiscoveredSourceModel("people", "mysql", 3, new SourceModel(List.of(legacy))));
+        org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(20)).until(() -> {
+            var generation = models.current("sync").orElseThrow();
+            return models.progress("sync", generation, Set.of(people)).stream().anyMatch(row ->
+                    row.output().equals(people) && row.phase() == DraftModelStore.Phase.READY && !previous.equals(row.modelId()));
+        });
+        var refreshed = awaitReady(models, 1);
+        assertThat(refreshed.get(sales)).isEqualTo(saved.get(sales));
+        var response = OpAuthenticationRequestCostIT.request(http, base, "POST", path, token,
+                Map.of("revision", 1, "nodeIds", List.of("contactsTarget")));
+        assertThat(response.status()).as("%s", response.body()).isEqualTo(200);
+        assertThat(writeCommands(response)).isZero();
+        assertThat(commands(response, "find", "source_schemas")).isZero();
+        var row = firstOutput(response);
+        assertThat(row.get("modelId")).isEqualTo(refreshed.get(people));
+        var after = (Map<?, ?>) row.get("model");
+        assertThat(after.get("fields")).isEqualTo(before.get("fields"));
+        assertThat(after.get("indexes")).isEqualTo(before.get("indexes"));
+        assertThat(after.get("candidateKeys").toString()).contains("id").doesNotContain("customer_no");
+        assertThat(after.get("unavailableKeys").toString()).contains("customer_no", "PARTIAL_OR_UNVERIFIED_INDEX");
+    }
+
+    private static void verifySharedServePublication(java.net.http.HttpClient http, String base, String token,
+            StorePort store) throws Exception {
+        var parser = new io.tapstate.core.dsl.DslParser();
+        var output = store.artifacts().get("outputdb").orElseThrow();
+        var target = Map.of("content", new io.tapstate.core.model.canonical.CanonicalWriter().write(output));
+        String serve = """
+                version: tapstate/v1
+                kind: serve
+                id: shared_delivery
+                sync: [{id: documents, source: outputdb, match_fields: [id]}]
+                """;
+        var original = parser.parse(serve.replace(", match_fields: [id]", ""));
+        store.artifacts().save(original);
+        int firstReads = -1;
+        for (var table : List.of("orders", "returns")) {
+            store.artifacts().save(parser.parse("""
+                    version: tapstate/v1
+                    kind: pipeline
+                    id: copy_%s
+                    source: [{id: salesdb, srs: true}]
+                    serve: {use: shared_delivery, from: salesdb.%s}
+                    """.formatted(table, table)));
+            var check = OpAuthenticationRequestCostIT.request(http, base, "POST", "/api/artifacts:validate", token,
+                    Map.of("drafts", List.of(target, Map.of("content", serve))));
+            assertThat(check.status()).as("%s", check.body()).isEqualTo(200);
+            assertThat(check.body().get("valid")).isEqualTo(false);
+            assertThat(commands(check, "find", "source_schemas")).isEqualTo(2);
+            assertThat(writeCommands(check)).isZero();
+            int reads = commands(check, "find", "pipelines") + commands(check, "find", "serve_definitions")
+                    + commands(check, "aggregate", "sources");
+            if (firstReads < 0) firstReads = reads;
+            else assertThat(reads).isEqualTo(firstReads);
+        }
+        String path = "/api/artifacts:apply";
+        var refused = OpAuthenticationRequestCostIT.request(http, base, "POST", path, token,
+                Map.of("drafts", List.of(target, Map.of("content", serve))));
+        assertThat(refused.status()).as("%s", refused.body()).isEqualTo(400);
+        assertThat(refused.body().get("code")).isEqualTo("TS0010009");
+        assertThat(commands(refused, "find", "source_schemas")).isEqualTo(2);
+        assertThat(writeCommands(refused)).isZero();
+        assertThat(store.artifacts().get("shared_delivery")).contains(original);
+        var valid = serve.replace("[id]", "[_id]");
+        var applied = OpAuthenticationRequestCostIT.request(http, base, "POST", path, token,
+                Map.of("drafts", List.of(target, Map.of("content", valid))));
+        assertThat(applied.status()).as("%s", applied.body()).isEqualTo(200);
+        assertThat(commands(applied, "find", "source_schemas")).isEqualTo(2);
+        var stored = (io.tapstate.core.model.ServeResource) store.artifacts().get("shared_delivery").orElseThrow();
+        assertThat(stored.sync().getFirst().matchFields()).containsExactly("_id");
+    }
+
+    private static void verifySharedTransformPublication(java.net.http.HttpClient http, String base, String token,
+            StorePort store) throws Exception {
+        var parser = new io.tapstate.core.dsl.DslParser();
+        String definition = """
+                version: tapstate/v1
+                kind: transform
+                id: public_fields
+                type: map
+                fields: {id: false}
+                """;
+        var original = parser.parse(definition);
+        store.artifacts().save(original);
+        store.artifacts().save(parser.parse("""
+                version: tapstate/v1
+                kind: pipeline
+                id: projected_orders
+                source: [{id: salesdb, srs: true}]
+                transforms: [{id: project, use: public_fields, from: salesdb.orders}]
+                serve: {use: shared_delivery, from: project}
+                """));
+        var invalid = Map.<String, Object>of("drafts", List.of(Map.of("content", definition.replace("{id: false}", "{_id: false}"))));
+        var check = OpAuthenticationRequestCostIT.request(http, base, "POST", "/api/artifacts:validate", token, invalid);
+        assertThat(check.status()).as("%s", check.body()).isEqualTo(200);
+        assertThat(check.body().get("valid")).as("%s", check.body()).isEqualTo(false);
+        var refused = OpAuthenticationRequestCostIT.request(http, base, "POST", "/api/artifacts:apply", token, invalid);
+        assertThat(refused.status()).as("%s", refused.body()).isEqualTo(400);
+        assertThat(writeCommands(refused)).isZero();
+        assertThat(refused.body().get("code")).isEqualTo("TS0010009");
+        assertThat(refused.body().get("params")).isEqualTo(Map.of("path", "documents.orders.match_fields",
+                "value", "_id", "expected", "a required non-null scalar output field with a known type"));
+        assertThat(store.artifacts().get("public_fields")).contains(original);
+        assertThat(commands(refused, "find", "source_schemas")).isEqualTo(2);
+        var valid = definition.replace("type: map", "type: filter").replace("fields: {id: false}", "expr: 'true'");
+        var applied = OpAuthenticationRequestCostIT.request(http, base, "POST", "/api/artifacts:apply", token,
+                Map.of("drafts", List.of(Map.of("content", valid))));
+        assertThat(applied.status()).as("%s", applied.body()).isEqualTo(200);
+        assertThat(store.artifacts().get("public_fields")).contains(parser.parse(valid));
+    }
+
+    private static void verifyCompoundIdentity(java.net.http.HttpClient http, String base, String token,
+            StorePort store, String path) throws Exception {
+        seed(store, "billing", List.of("orders"));
+        var fields = List.of(new SourceField("id", "bigint", TapstateType.INT64),
+                new SourceField("tenant", "varchar", TapstateType.STRING));
+        var table = new SourceTable("orders", fields, List.of("tenant", "id"), List.of());
+        store.schemas().save(new DiscoveredSourceModel("billing", "mysql", 2, new SourceModel(List.of(table))));
+        var payload = candidate("billing", Map.of("order_no", Map.of("sourceField", "id")));
+        var response = OpAuthenticationRequestCostIT.request(http, base, "POST", path, token, payload);
+        assertThat(response.status()).as("%s", response.body()).isEqualTo(200);
+        var row = firstOutput(response);
+        var model = (Map<?, ?>) row.get("model");
+        var key = (Map<?, ?>) ((List<?>) model.get("candidateKeys")).getFirst();
+        assertThat(key.get("outputNames")).isEqualTo(List.of(List.of("tenant"), List.of("order_no")));
+        var number = (Map<?, ?>) ((Map<?, ?>) model.get("fieldEvidence")).get("order_no");
+        assertThat(number.get("origin")).isEqualTo(Map.of("source", "billing", "table", "orders", "field", "id"));
+        assertThat(number.get("nullability")).isEqualTo("NON_NULL");
+        var id = (String) row.get("modelId");
+        var snapshot = store.draftModels().get("sync", Set.of(id)).get(id);
+        assertThat(snapshot.ruleVersion()).isEqualTo(3);
+        assertThat(io.tapstate.core.common.JsonReader.parse(snapshot.modelJson())).isEqualTo(model);
+        var incomplete = OpAuthenticationRequestCostIT.request(http, base, "POST", path, token,
+                candidate("billing", Map.of("order_no", Map.of("sourceField", "id"), "tenant", false)));
+        assertThat(incomplete.status()).as("%s", incomplete.body()).isEqualTo(200);
+        var projected = (Map<?, ?>) firstOutput(incomplete).get("model");
+        assertThat(projected.get("candidateKeys")).isEqualTo(List.of());
+        var unavailable = (Map<?, ?>) ((List<?>) projected.get("unavailableKeys")).getFirst();
+        assertThat(unavailable.get("unavailable")).isEqualTo("INCOMPLETE_COMPONENTS");
+    }
+
+    private static void verifyScriptOutputs(java.net.http.HttpClient http, String base, String token, StorePort store, String path) throws Exception {
+        var fanout = candidate("billing", "js", Map.of("script", """
+                function process(r,c) {
+                    if (!r.after) return r;
+                    r.after.status = 'new';
+                    if (r.after.id) {
+                        c.emit(r);
+                        r.after.vip_code = null;
+                    }
+                    return r;
+                }
+                """));
+        var response = OpAuthenticationRequestCostIT.request(http, base, "POST", path, token, fanout);
+        assertThat(response.status()).as("%s", response.body()).isEqualTo(200);
+        var row = firstOutput(response);
+        String modelId = (String) row.get("modelId");
+        assertThat(store.draftModels().get("sync", Set.of(modelId)).get(modelId).ruleVersion()).isEqualTo(4);
+        var model = (Map<?, ?>) row.get("model");
+        var fields = (Map<?, ?>) model.get("fieldEvidence");
+        var vip = (Map<?, ?>) fields.get("vip_code");
+        assertThat(vip.get("presence")).isEqualTo("CONDITIONAL");
+        assertThat(vip.get("nullability")).isEqualTo("NULL_ONLY");
+        assertThat(((Map<?, ?>) fields.get("status")).get("presence")).isEqualTo("REQUIRED");
+        assertThat(model.get("candidateKeys")).isEqualTo(List.of());
+        var script = (Map<?, ?>) ((Map<?, ?>) model.get("scriptExits")).get("project");
+        assertThat(((Number) ((Map<?, ?>) script.get("INSERT")).get("maxEmissions")).intValue()).isEqualTo(2);
+        var repeat = OpAuthenticationRequestCostIT.request(http, base, "POST", path, token, fanout);
+        assertThat(firstOutput(repeat).get("modelId")).isEqualTo(row.get("modelId"));
+        assertThat(writeCommands(repeat)).isZero();
+
+        var missingImage = OpAuthenticationRequestCostIT.request(http, base, "POST", path, token,
+                candidate("billing", "js", Map.of("script",
+                        "function process(r){if(r.op === 'i') return {before:r.before}; return r;}")));
+        var incomplete = (Map<?, ?>) firstOutput(missingImage).get("model");
+        assertThat(incomplete.get("candidateKeys")).isEqualTo(List.of());
+        assertThat(incomplete.get("modelUncertainty")).isEqualTo("JS_PARTIAL");
+        var id = (Map<?, ?>) ((Map<?, ?>) incomplete.get("fieldEvidence")).get("id");
+        assertThat(id.get("presence")).isEqualTo("CONDITIONAL");
+
+        var invalid = OpAuthenticationRequestCostIT.request(http, base, "POST", path, token,
+                candidate("billing", "js", Map.of("script", "function process( {")));
+        var unknown = (Map<?, ?>) firstOutput(invalid).get("model");
+        assertThat(unknown.get("fields")).isEqualTo(List.of());
+        var problems = (Map<?, ?>) ((Map<?, ?>) unknown.get("scriptExits")).get("project");
+        var insert = (Map<?, ?>) problems.get("INSERT");
+        assertThat(insert.get("diagnostic")).isEqualTo("SYNTAX");
+        assertThat(((Number) insert.get("line")).intValue()).isEqualTo(1);
+        assertThat(((Number) insert.get("column")).intValue()).isEqualTo(19);
+        assertThat(insert.get("detail").toString()).contains("line", "column");
     }
 
     private static void verifyClusterScopedQueries(java.net.http.HttpClient http, String base, String token,
@@ -1223,7 +1532,8 @@ class DraftModelSaveRefreshIT {
         var mapper = tools.jackson.databind.json.JsonMapper.builder().build();
         var graph = mapper.convertValue(payload.get("graph"), PipelineDraft.Graph.class);
         var nodes = new java.util.ArrayList<>(graph.nodes());
-        nodes.set(2, new PipelineDraft.Node("target", "target", "outputdb", "archive_sales", Map.of(), Map.of()));
+        nodes.set(2, new PipelineDraft.Node("target", "target", "outputdb", "archive_sales",
+                Map.of("matchFieldsByTable", Map.of("archive_sales", List.of("_id"))), Map.of()));
         var executable = new PipelineDraft(draft.pipelineId(), 1, 1, PipelineDraft.Mode.DAG, draft.name(), null,
                 new PipelineDraft.Graph(nodes, graph.edges(), graph.viewport()), null, null, null, null, Instant.EPOCH, Instant.EPOCH, "author");
         var pipeline = new io.tapstate.control.core.PipelineDraftCompiler().compile(executable);
@@ -1286,8 +1596,16 @@ class DraftModelSaveRefreshIT {
     }
 
     private static Map<String, Object> candidate(String renamed) {
-        var graph = Map.of("nodes", List.of(Map.of("id", "s", "type", "source", "sourceId", "salesdb", "table", "orders"),
-                Map.of("id", "project", "type", "map", "config", Map.of("fields", Map.of(renamed, Map.of("sourceField", "id")))),
+        return candidate("salesdb", Map.of(renamed, Map.of("sourceField", "id")));
+    }
+
+    private static Map<String, Object> candidate(String source, Map<String, ?> fields) {
+        return candidate(source, "map", Map.of("fields", fields));
+    }
+
+    private static Map<String, Object> candidate(String source, String type, Map<String, ?> config) {
+        var graph = Map.of("nodes", List.of(Map.of("id", "s", "type", "source", "sourceId", source, "table", "orders"),
+                Map.of("id", "project", "type", type, "config", config),
                 Map.of("id", "target", "type", "target", "table", "archive_sales")),
                 "edges", List.of(Map.of("id", "1", "source", "s", "target", "project"), Map.of("id", "2", "source", "project", "target", "target")),
                 "viewport", Map.of("x", 0, "y", 0, "zoom", 1));
@@ -1301,7 +1619,7 @@ class DraftModelSaveRefreshIT {
             try (var calls = countRules(counts)) {
                 return plan.deriveJson().get();
             }
-        }, plan.members(), plan.checkpoint());
+        }, plan.members(), plan.rule(), plan.checkpoint());
     }
 
     private static org.mockito.MockedStatic<NodeColumns> countRules(ConcurrentHashMap<String, AtomicInteger> counts) {

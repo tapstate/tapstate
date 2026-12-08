@@ -146,7 +146,7 @@ public record NodeColumns(Map<String, String> columns, List<String> key, String 
     }
 
     /** Physical row targets carry extra storage declarations. A whole-graph assembly starts with logical types only.
-     * A single-input Map, Filter, Union or Unwind can pass or remove these descriptors but never creates one. */
+     * Single-input row rules and static scripts can pass or remove these descriptors but never create one. */
     public NodeColumns withoutStorageDeclarations() {
         if (numericTypes.isEmpty() && stringTypes.isEmpty() && legacyDecimalDeclarations.isEmpty()) return this;
         return new NodeColumns(columns, key, unknownBecause, origins, expanded, Map.of(), unchangedFields,

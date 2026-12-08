@@ -48,6 +48,20 @@ class ReservedColumnTest {
     }
 
     @Test
+    @DisplayName("a required unique key over a reserved column is kept, under the new name")
+    void aRequiredUniqueKeyFollowsTheRename() {
+        SourceTable table = new SourceTable("events",
+                List.of(column("id"), column(RESERVED), column("v")),
+                List.of("id"),
+                List.of(new SourceIndex("by_meta", List.of(RESERVED, "v"), true)), null,
+                List.of(List.of(RESERVED, "v")));
+
+        SourceTable entered = ReservedColumn.entered("cosmos_main", table);
+
+        assertThat(entered.requiredUniqueKeys()).containsExactly(List.of(RENAMED, "v"));
+    }
+
+    @Test
     @DisplayName("a table without a reserved column is returned as it is")
     void anOrdinaryTableIsUntouched() {
         SourceTable table = new SourceTable("orders", List.of(column("id"), column(RENAMED)),

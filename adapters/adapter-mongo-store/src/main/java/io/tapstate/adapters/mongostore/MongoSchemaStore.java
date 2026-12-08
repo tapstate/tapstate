@@ -347,11 +347,13 @@ public final class MongoSchemaStore implements SchemaStore {
         // A table nothing counted stores a null under the key rather than the key being left out; either
         // reads back as uncounted, and writing it keeps the shape of a stored table the same whether or
         // not the source could be counted.
-        return new Document("name", table.name())
+        var stored = new Document("name", table.name())
                 .append("fields", fields)
                 .append("primaryKey", List.copyOf(table.primaryKey()))
                 .append("indexes", indexes)
                 .append("approximateRowCount", table.approximateRowCount());
+        if (!table.requiredUniqueKeys().isEmpty()) stored.append("requiredUniqueKeys", table.requiredUniqueKeys());
+        return stored;
     }
 
     /** Nullable descriptor attributes retain the distinction between undeclared and zero. */
@@ -488,8 +490,17 @@ public final class MongoSchemaStore implements SchemaStore {
             }
             indexes.add(new SourceIndex(indexName, stringList(index.get("fields"), id), unique(index, id)));
         }
-        return new SourceTable(
-                name, fields, stringList(table.get("primaryKey"), id), indexes, approximateRowCount(table));
+        var required = new ArrayList<List<String>>();
+        if (table.containsKey("requiredUniqueKeys")) {
+            if (!(table.get("requiredUniqueKeys") instanceof List<?> keys)) throw unreadable(id);
+            for (var key : keys) required.add(stringList(key, id));
+        }
+        try {
+            return new SourceTable(name, fields, stringList(table.get("primaryKey"), id), indexes,
+                    approximateRowCount(table), required);
+        } catch (IllegalArgumentException inconsistentEvidence) {
+            throw unreadable(id);
+        }
     }
 
     /**

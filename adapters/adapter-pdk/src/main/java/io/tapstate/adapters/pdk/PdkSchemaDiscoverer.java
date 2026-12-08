@@ -98,7 +98,8 @@ public final class PdkSchemaDiscoverer implements SchemaDiscoverer {
     private SourceModel discover(String source, PdkConnector connector, boolean countRows) {
         try {
             List<TapTable> tables = drive(connector);
-            return entered(source, toSourceModel(tables, countRows?counts(connector,tables):Map.of(), null));
+            return entered(source, toSourceModel(tables, countRows ? counts(connector, tables) : Map.of(), null,
+                    PdkIdentityIndexes.isMysql(connector.connectorId(), connector.connector().getClass().getName())));
         } finally {
             connector.stopQuietly();
             connector.close();
@@ -211,7 +212,7 @@ public final class PdkSchemaDiscoverer implements SchemaDiscoverer {
 
     /** Normalizes the actual open session's metadata without launching a separate discovery or count. */
     static SourceModel structuralModel(List<TapTable> tables) {
-        return toSourceModel(tables, Map.of(), null);
+        return toSourceModel(tables, Map.of(), null, false);
     }
 
     /**
@@ -222,7 +223,7 @@ public final class PdkSchemaDiscoverer implements SchemaDiscoverer {
      * talks to a connector on either side of a pipeline.
      */
     static SourceModel enteredModel(String source, List<TapTable> tables) {
-        return entered(source, toSourceModel(tables, Map.of(), null));
+        return entered(source, toSourceModel(tables, Map.of(), null, false));
     }
 
     private static SourceModel entered(String source, SourceModel model) {
@@ -235,14 +236,18 @@ public final class PdkSchemaDiscoverer implements SchemaDiscoverer {
 
     /** Validation interprets native types without changing the model retained by capture. */
     static SourceModel validationModel(List<TapTable> tables, String connectorClass) {
-        return toSourceModel(tables, Map.of(), connectorClass);
+        return toSourceModel(tables, Map.of(), connectorClass, false);
     }
 
-    private static SourceModel toSourceModel(List<TapTable> tables, Map<TapTable, Long> counts, String connectorClass) {
+    private static SourceModel toSourceModel(List<TapTable> tables, Map<TapTable, Long> counts, String connectorClass,
+            boolean mysqlIndexCoverage) {
         List<SourceTable> mapped = new ArrayList<>(tables.size());
         for (TapTable table : tables) {
-            mapped.add(new SourceTable(
-                    table.getId(), fields(table, connectorClass), primaryKey(table), indexes(table), counts.get(table)));
+            var primary = primaryKey(table);
+            var indexes = indexes(table);
+            var required = mysqlIndexCoverage ? requiredUniqueKeys(table, primary, indexes) : List.<List<String>>of();
+            mapped.add(new SourceTable(table.getId(), fields(table, connectorClass), primary, indexes,
+                    counts.get(table), required));
         }
         return new SourceModel(mapped);
     }
@@ -269,6 +274,17 @@ public final class PdkSchemaDiscoverer implements SchemaDiscoverer {
     /** The primary-key column names in key order, as the table derives them from its fields. */
     private static List<String> primaryKey(TapTable table) {
         return new ArrayList<>(table.primaryKeys());
+    }
+
+    /** MySQL unique indexes cover the table; their nullable components can still repeat. */
+    private static List<List<String>> requiredUniqueKeys(TapTable table, List<String> primary, List<SourceIndex> indexes) {
+        if (table.getNameFieldMap() == null) return List.of();
+        return indexes.stream().filter(SourceIndex::unique).map(SourceIndex::fields)
+                .filter(key -> !key.isEmpty() && !key.equals(primary) && new java.util.HashSet<>(key).size() == key.size())
+                .filter(key -> key.stream().allMatch(name -> {
+                    var field = table.getNameFieldMap().get(name);
+                    return !name.isBlank() && field != null && Boolean.FALSE.equals(field.getNullable());
+                })).distinct().toList();
     }
 
     private static List<SourceIndex> indexes(TapTable table) {

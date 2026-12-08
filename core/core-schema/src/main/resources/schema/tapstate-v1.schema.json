@@ -251,13 +251,20 @@
       "description": "One field projection rule: rename a source field, drop a field, set a literal value, or compute a value from a CEL expression."
     },
     "FromClause": {
-      "description": "The upstream wiring of a transform step: either a list of references for streaming steps, or a map of named upstreams for nest and join. A join's map names one source table per alias - never another step, and never a /…/ pattern.",
+      "description": "The upstream wiring of a transform step: a reference or list of references for streaming steps, or a map of named upstreams for nest and join. A join's map names one source table per alias - never another step, and never a /…/ pattern.",
       "oneOf": [
         {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/FromRef"
-          }
+          "oneOf": [
+            {
+              "$ref": "#/$defs/FromRef"
+            },
+            {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/FromRef"
+              }
+            }
+          ]
         },
         {
           "type": "object",
@@ -749,7 +756,17 @@
         },
         "from": {
           "description": "The data source this serve block exposes.",
-          "$ref": "#/$defs/FromClause"
+          "oneOf": [
+            {
+              "$ref": "#/$defs/FromRef"
+            },
+            {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/FromRef"
+              }
+            }
+          ]
         },
         "sync": {
           "description": "Tables continuously synchronized to the serving layer.",
@@ -792,7 +809,17 @@
         },
         "from": {
           "description": "The data source this serve block exposes.",
-          "$ref": "#/$defs/FromClause"
+          "oneOf": [
+            {
+              "$ref": "#/$defs/FromRef"
+            },
+            {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/FromRef"
+              }
+            }
+          ]
         }
       },
       "required": [
@@ -1233,6 +1260,37 @@
           "description": "How this node runs: its target total parallelism across the cluster and its batch.",
           "$ref": "#/$defs/ExecutionSpec"
         },
+        "match_fields": {
+          "description": "Ordered target fields used to match rows when upserting; omitted fields retain the inferred key.",
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "\\S"
+          }
+        },
+        "match_fields_by_table": {
+          "description": "Ordered target match fields by final physical table name; overrides match_fields for that table.",
+          "type": "object",
+          "minProperties": 1,
+          "propertyNames": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "\\S"
+          },
+          "additionalProperties": {
+            "type": "array",
+            "minItems": 1,
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "pattern": "\\S"
+            }
+          }
+        },
         "internal_fields": {
           "description": "Whether this target receives the product-added row field that marks, for example, a stale aggregate row.",
           "$ref": "#/$defs/InternalFields",
@@ -1241,6 +1299,31 @@
       },
       "required": [
         "source"
+      ],
+      "allOf": [
+        {
+          "if": {
+            "anyOf": [
+              {
+                "required": [
+                  "match_fields"
+                ]
+              },
+              {
+                "required": [
+                  "match_fields_by_table"
+                ]
+              }
+            ]
+          },
+          "then": {
+            "properties": {
+              "write_mode": {
+                "const": "upsert"
+              }
+            }
+          }
+        }
       ],
       "additionalProperties": false
     },

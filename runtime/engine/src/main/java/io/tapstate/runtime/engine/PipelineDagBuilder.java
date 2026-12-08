@@ -9,6 +9,7 @@ import com.hazelcast.jet.core.ProcessorSupplier;
 import com.hazelcast.jet.core.Vertex;
 import io.tapstate.core.dsl.aggregate.AggregateDefinition;
 import io.tapstate.core.dsl.aggregate.AggregateStepSpec;
+import io.tapstate.core.event.Envelope;
 import io.tapstate.core.lifecycle.AwaitedLoad;
 import io.tapstate.core.model.BatchSpec;
 import io.tapstate.core.model.ExecutionSpec;
@@ -377,6 +378,7 @@ public final class PipelineDagBuilder {
         // drain independently, so a later position can land before an earlier one - the same reading an
         // assembly needs, and for the same reason.
         boolean assembled = shape.anyNative();
+        Set<String> assembledStreams = new LinkedHashSet<>();
         // Jet rejects two edges that share a source or destination ordinal, so every edge takes the
         // next free ordinal on each of its endpoints; a fan-in (union) and a fan-out (multi-sink)
         // then wire without collision.
@@ -408,9 +410,26 @@ public final class PipelineDagBuilder {
         // assembler stamping at its sources needs the same answer: an axis meaning one chain in the graph
         // and another at a source would have unrelated promises combined as though they were one.
         ChainAxes axes = frontier == null ? null : frontier.axes();
+        List<SinkNode> logicalSinks = guardPeerClears(sinkNodes(pipeline, bindings), shape);
+        var selected = selectedPaths(pipeline, bindings, logicalSinks, rawSources, shape, trace);
+        var assembledStages = new HashMap<String, String>();
+        if (trace == null && bindings.nest() != null) {
+            bindings.nest().compiledPlan().ifPresent(plan -> plan.steps().forEach((id, nest) ->
+                    nest.stages().forEach(stage -> assembledStages.put(stage.node(), id))));
+        }
+
 
         if (pipeline.transforms() != null) {
             for (Step step : pipeline.transforms()) {
+                if (selected.replaced().contains(step.id())) continue;
+                String assembly = assembledStages.get(step.id());
+                if (assembly != null) {
+                    var producer = byKey.get(assembly);
+                    byKey.put(step.id(), producer);
+                    drawn.add(step.id(), producer.getName());
+                    if (chains != null) chains.derived(step.id(), List.of(assembly));
+                    continue;
+                }
                 TransformBody.Nest nest = nestOf(step);
                 if (nest != null) {
                     Step.Inline inline = (Step.Inline) step;
@@ -448,6 +467,7 @@ public final class PipelineDagBuilder {
                     if (chains != null) {
                         chains.assembled(step.id(), nestUpstream(inline.from(), bindings));
                     }
+                    assembledStreams.add(step.id());
                     assembled = true;
                     continue;
                 }
@@ -474,6 +494,7 @@ public final class PipelineDagBuilder {
                     if (chains != null) {
                         chains.assembled(step.id(), nestUpstream(inline.from(), bindings));
                     }
+                    assembledStreams.add(step.id());
                     assembled = true;
                     continue;
                 }
@@ -489,7 +510,8 @@ public final class PipelineDagBuilder {
                         throw new IllegalStateException("aggregate step '" + step.id()
                                 + "' was given a width; it runs as one processor");
                     }
-                    List<String> upstream = resolveClause(step.from(), bindings);
+                    List<String> upstream = selected.inputs().isEmpty()
+                            ? resolveClause(step.from(), bindings) : selected.inputs().get(step.id());
                     Map<Integer, List<String>> carried = chains == null ? null : chains.perOrdinal(upstream);
                     AggregateStepSpec spec = bindings.aggregate().specs().apply(step);
                     AggregateStores stores = bindings.aggregate().stores();
@@ -510,6 +532,7 @@ public final class PipelineDagBuilder {
                         // The rows it sends are rows of its own, never rows a source read.
                         chains.assembled(name, upstream);
                     }
+                    assembledStreams.add(name);
                     connect(dag, verticesOf(upstream, byKey), vertex, outboundOrdinal, inboundOrdinal, shape);
                     attachTraceInputs(dag, name, step.from(), bindings, byKey, trace,
                             outboundOrdinal, inboundOrdinal, shape);
@@ -517,7 +540,8 @@ public final class PipelineDagBuilder {
                     assembled = true;
                     continue;
                 }
-                List<String> upstream = resolveClause(step.from(), bindings);
+                List<String> upstream = selected.inputs().isEmpty()
+                            ? resolveClause(step.from(), bindings) : selected.inputs().get(step.id());
                 Vertex vertex = transformVertex(dag, step, bindings, serialPorts, axes,
                         chains == null ? null : chains.perOrdinal(upstream), shape);
                 byKey.put(step.id(), vertex);
@@ -532,18 +556,17 @@ public final class PipelineDagBuilder {
             }
         }
 
-        // Every sink the graph draws, worked out before any is drawn. Which writers each chain reaches is only
-        // known once every sink is, and an execution has to have written that down before any of its writers
-        // can report.
-        List<SinkNode> sinks = sinkNodes(pipeline, bindings);
+        var sourceBranches = new LinkedHashMap<String, List<SelectedFilterBranches.SourceTarget>>();
+        List<SinkNode> sinks = wireTargetInputs(dag, selected, drawn, bindings, logicalSinks, rawSources, shape,
+                chains, axes, byKey, outboundOrdinal, inboundOrdinal, serialPorts, sourceBranches);
         Map<String, List<String>> writersByChain = chains == null ? null : writersByChain(sinks, chains, shape);
         var roster = writersByChain == null ? null : new SinkAckFactory.RunWriters(writersByChain, writersByOutput(sinks, chains, shape));
         boolean startsTheRun = sinkAck != null && writersByChain != null;
         for (SinkNode sink : sinks) {
             verticesOf(sink.upstream(), byKey).forEach(upstream -> drawn.feeds(sink.name(), upstream.getName()));
             if (shape.isNative(sink.name())) {
-                drawNativeSink(dag, sink, sinkAck, axes, chains, shape, byKey, outboundOrdinal, inboundOrdinal,
-                        startsTheRun ? roster : null, rawSources);
+                drawNativeSink(dag, sink, sinkAck, axes, chains, assembledStreams, shape, byKey, outboundOrdinal, inboundOrdinal,
+                        startsTheRun ? roster : null);
                 drawn.add(sink.name(), ROUTE_VERTEX_PREFIX + sink.name());
                 drawn.add(sink.name(), sink.name());
                 startsTheRun = false;
@@ -552,9 +575,11 @@ public final class PipelineDagBuilder {
             // A chain reaching the sink over several paths arrives in whatever order they drain in, which is
             // the reading an assembly needs, for the same reason.
             boolean severalPaths = chains != null && chains.anyOverSeveralPaths(sink.upstream());
+            var targets = shape.sinkTargets().getOrDefault(sink.name(), Map.of());
             ProcessorMetaSupplier supplier = preparingTargets(sinkVertex(sink.name(), sink.opened(), sinkAck, axes,
                     assembled || severalPaths, chains == null ? null : chains.perOrdinal(sink.upstream()),
-                    chains == null ? Map.of() : chains.assembledOutputs(sink.upstream()), sink.batch()), sink);
+                    chains == null ? Map.of() : chains.assembledOutputs(sink.upstream()), sink.batch(), targets),
+                    sink, targets);
             if (startsTheRun) {
                 supplier = WriterRunStart.of(supplier, sinkAck, roster);
                 startsTheRun = false;
@@ -564,7 +589,7 @@ public final class PipelineDagBuilder {
             connect(dag, verticesOf(sink.upstream(), byKey), vertex, outboundOrdinal, inboundOrdinal, shape);
         }
 
-        bindSourcePreflights(dag, rawSources, sinks, shape, serialPorts);
+        bindSourcePreflights(dag, pipeline, rawSources, sinks, logicalSinks, shape, serialPorts, sourceBranches, selected.inputs());
         // Only once every sink is known: what a source's changes wait for depends on every sink its rows reach.
         // Held against the durable record the acks write, so a graph whose sinks record nothing holds nothing.
         boolean readsSnapshot = pipeline.settings() == null || pipeline.settings().readMode() != ReadMode.CDC_ONLY;
@@ -584,42 +609,205 @@ public final class PipelineDagBuilder {
         return dag;
     }
 
-    private static void bindSourcePreflights(DAG dag, Set<String> rawSources, List<SinkNode> sinks,
-            ExecutionShape shape, Map<String, SourcePreflightStart.SerialPort> serialPorts) {
+    private record SelectedPaths(Map<String, List<String>> inputs,
+            Map<String, List<SelectedFilterBranches.Path>> bySink, Set<String> replaced) {}
+
+    /** A projected branch evaluates its filters itself. Draw the ordinary path only for consumers
+     * that still read it. Even a disconnected terminal processor receives and evaluates deletes. */
+    private static SelectedPaths selectedPaths(PipelineResource pipeline, DagBindings bindings,
+            List<SinkNode> sinks, Set<String> sources, ExecutionShape shape, DagTraceBinding trace) {
+        if (pipeline.transforms() == null || pipeline.transforms().isEmpty()
+                || shape.sinkTargets().values().stream().flatMap(map -> map.values().stream())
+                        .noneMatch(SinkTarget::explicitMatchFields)) {
+            return new SelectedPaths(Map.of(), Map.of(), Set.of());
+        }
+        var steps = new LinkedHashMap<String, Step.Inline>();
+        var inputs = new LinkedHashMap<String, List<String>>();
+        for (var step : pipeline.transforms()) {
+            if (step instanceof Step.Inline inline) steps.put(step.id(), inline);
+            inputs.put(step.id(), step.from() instanceof FromClause.Aliases
+                    ? nestUpstream(step.from(), bindings) : resolveClause(step.from(), bindings));
+        }
+        var bySink = new LinkedHashMap<String, List<SelectedFilterBranches.Path>>();
+        var replaced = new LinkedHashSet<String>();
+        var required = new LinkedHashSet<String>();
+        for (var sink : sinks) {
+            var targets = shape.sinkTargets().getOrDefault(sink.name(), Map.of());
+            var paths = targets.values().stream().anyMatch(SinkTarget::explicitMatchFields)
+                    ? SelectedFilterBranches.plan(inputs, sink.upstream(), sources, steps, shape)
+                    : List.<SelectedFilterBranches.Path>of();
+            bySink.put(sink.name(), paths);
+            if (trace == null && paths.stream().anyMatch(SelectedFilterBranches.Path::filtersRows)) {
+                paths.forEach(path -> replaced.addAll(path.nodes()));
+            } else {
+                required.addAll(sink.upstream());
+            }
+        }
+        for (var step : pipeline.transforms().reversed()) {
+            if (required.contains(step.id())) replaced.remove(step.id());
+            if (!replaced.contains(step.id())) required.addAll(inputs.get(step.id()));
+        }
+        return new SelectedPaths(inputs, bySink, replaced);
+    }
+
+    private static List<SinkNode> wireTargetInputs(DAG dag, SelectedPaths selected, NodeVertices drawn, DagBindings bindings,
+            List<SinkNode> sinks, Set<String> rawSources, ExecutionShape shape, PipelineChains chains, ChainAxes axes,
+            Map<String, Vertex> byKey, Map<Vertex, Integer> outboundOrdinal, Map<Vertex, Integer> inboundOrdinal,
+            Map<String, SourcePreflightStart.SerialPort> serialPorts,
+            Map<String, List<SelectedFilterBranches.SourceTarget>> sourceBranches) {
+        if (shape.sinkTargets().isEmpty()) return sinks;
+        var wired = new ArrayList<SinkNode>();
+        var mapPaths = new LinkedHashMap<String, List<SelectedFilterBranches.Path>>();
+        for (var sink : sinks) {
+            var targets = shape.sinkTargets().getOrDefault(sink.name(), Map.of());
+            var paths = selected.bySink().getOrDefault(sink.name(), List.of());
+            if (paths.isEmpty()) {
+                var coordination = directMoveTarget(sink, rawSources, chains, shape, targets);
+                wired.add(coordination == null ? sink
+                        : new SinkNode(sink.name(), sink.upstream(), sink.writers(), sink.batch(), coordination, sink.group(), sink.stripsInternalFields()));
+                continue;
+            }
+            var coordination = orderedMoveTarget(sink, paths.stream().map(SelectedFilterBranches.Path::source).toList(),
+                    chains, shape, targets);
+            if (paths.stream().noneMatch(SelectedFilterBranches.Path::filtersRows)) {
+                mapPaths.put(sink.name(), paths);
+                wired.add(new SinkNode(sink.name(), sink.upstream(), sink.writers(), sink.batch(), coordination, sink.group(), sink.stripsInternalFields()));
+                continue;
+            }
+            var projected = new ArrayList<String>();
+            for (var path : paths) {
+                String branch = "selected-filter." + sink.name() + "." + projected.size();
+                var input = List.of(path.source());
+                var port = path.factory(sink.name(), bindings.transformPorts(), targets);
+                var vertex = dag.newVertex(branch, TransformProcessor.metaSupplier(branch, port, axes,
+                        chains == null ? null : chains.perOrdinal(input)));
+                byKey.put(branch, vertex);
+                for (String node : path.nodes()) {
+                    if (selected.replaced().contains(node)) drawn.add(node, branch);
+                }
+                if (chains != null) chains.derived(branch, input);
+                connect(dag, verticesOf(input, byKey), vertex, outboundOrdinal, inboundOrdinal, shape);
+                projected.add(branch);
+                sourceBranches.computeIfAbsent(path.source(), ignored -> new ArrayList<>())
+                        .add(path.preflight(sink.name(), targets, path.admissionFactory(sink.name(), bindings.transformPorts(), targets, port),
+                                shape.isNative(sink.name()), coordination));
+            }
+            wired.add(new SinkNode(sink.name(), List.copyOf(projected), sink.writers(), sink.batch(), coordination, sink.group(), sink.stripsInternalFields()));
+        }
+        bindForkedMapPreflights(dag, bindings, wired, mapPaths, shape, serialPorts, sourceBranches);
+        return List.copyOf(wired);
+    }
+
+    private static void bindForkedMapPreflights(DAG dag, DagBindings bindings, List<SinkNode> sinks,
+            Map<String, List<SelectedFilterBranches.Path>> mapPaths, ExecutionShape shape,
+            Map<String, SourcePreflightStart.SerialPort> serialPorts,
+            Map<String, List<SelectedFilterBranches.SourceTarget>> sourceBranches) {
+        if (mapPaths.isEmpty()) return;
+        var sinkInputs = new LinkedHashSet<String>();
+        sinks.forEach(sink -> sinkInputs.addAll(sink.upstream()));
+        var terminals = new HashMap<String, String>();
+        for (var sink : sinks) {
+            for (var path : mapPaths.getOrDefault(sink.name(), List.of())) {
+                String terminal = terminals.computeIfAbsent(path.source(), source ->
+                        serialPrefix(dag, source, serialPorts, sinkInputs).terminal());
+                var targets = shape.sinkTargetsOf(sink.name());
+                // A covered path only needs the raw-image check; the regular prefix reuses its evaluated result.
+                boolean covered = sink.upstream().contains(terminal);
+                var port = covered ? null : path.factory(sink.name(), bindings.transformPorts(), targets);
+                sourceBranches.computeIfAbsent(path.source(), ignored -> new ArrayList<>()).add(
+                        path.preflight(sink.name(), targets, port, shape.isNative(sink.name()) && !covered,
+                                sink.coordination()));
+            }
+        }
+    }
+
+    private static SourcePreflightStart.Target directMoveTarget(SinkNode sink, Set<String> rawSources,
+            PipelineChains chains, ExecutionShape shape, Map<String, SinkTarget> targets) {
+        if (!shape.isNative(sink.name()) || !(sink.writers() instanceof PreparesTargets preparation)
+                || !preparation.supportsParallelKeyMoves()) return null;
+        if (!rawSources.containsAll(sink.upstream())) {
+            // An assembled document carries its own old image. Coordinate it at the physical
+            // table dispatcher after assembly, never by applying the sink key to a child row.
+            if (chains == null || sink.upstream().size() != 1 || targets.size() != 1
+                    || !targets.values().iterator().next().explicitMatchFields()
+                    || !chains.assembledOutputs(sink.upstream()).keySet().equals(targets.keySet())) return null;
+        }
+        if (targets.values().stream().map(SinkTarget::table).distinct().count() == targets.size()) {
+            return new SourcePreflightStart.Target(sink.name(), targets, preparation, sink.group());
+        }
+        return orderedMoveTarget(sink, sink.upstream(), chains, shape, targets);
+    }
+
+    private static SourcePreflightStart.Target orderedMoveTarget(SinkNode sink,
+            List<String> sources, PipelineChains chains, ExecutionShape shape,
+            Map<String, SinkTarget> targets) {
+        if (chains == null || !shape.isNative(sink.name()) || sources.size() != targets.size()
+                || !(sink.writers() instanceof PreparesTargets preparation) || !preparation.supportsParallelKeyMoves()) return null;
+        // Each serial path preserves one raw source's order. Shared tables need the same ordered match key.
+        var streams = new LinkedHashSet<String>();
+        sources.forEach(source -> streams.addAll(chains.of(source)));
+        if (!streams.equals(targets.keySet())) return null;
+        var byTable = new HashMap<String, SinkTarget>();
+        for (var target : targets.values()) {
+            var previous = byTable.putIfAbsent(target.table(), target);
+            if (previous != null && !SinkLaneClaims.sharesSelectedKey(previous, target)) return null;
+        }
+        return new SourcePreflightStart.Target(sink.name(), targets, preparation, sink.group());
+    }
+
+    private static void bindSourcePreflights(DAG dag, PipelineResource pipeline, Set<String> rawSources, List<SinkNode> sinks,
+            List<SinkNode> logicalSinks, ExecutionShape shape, Map<String, SourcePreflightStart.SerialPort> serialPorts,
+            Map<String, List<SelectedFilterBranches.SourceTarget>> sourceBranches,
+            Map<String, List<String>> upstreams) {
+        var sinkInputs = new LinkedHashMap<String, List<String>>();
+        logicalSinks.forEach(sink -> sinkInputs.put(sink.name(), sink.upstream()));
+        var coveredSinks = new LinkedHashSet<String>();
+        sourceBranches.values().forEach(branches -> branches.forEach(branch -> coveredSinks.add(branch.sink())));
+        var sourceImages = SelectedFilterSourceImages.plan(upstreams, pipeline, rawSources, sinkInputs, coveredSinks, shape);
         for (String source : rawSources) {
             var routes = new ArrayList<com.hazelcast.function.FunctionEx<Object, Object>>();
             var targets = new ArrayList<SourcePreflightStart.Target>();
-            var prefix = serialPrefix(dag, source, serialPorts);
+            var selected = new ArrayList<SourcePreflightStart.Selected>();
+            var prefix = serialPrefix(dag, source, serialPorts, Set.of());
             for (var edge : dag.getOutboundEdges(prefix.terminal())) {
                 String destination = edge.getDestName();
                 if (shape.isNative(destination) && shape.inputKeys().containsKey(destination)) {
                     routes.add(RoutingKeys.forNode(destination, shape.inputKeysOf(destination)));
                 }
                 for (var sink : sinks) {
+                    if (destination.equals(sink.name()) && shape.sinkTargets().containsKey(destination)) {
+                        selected.add(new SourcePreflightStart.Selected(destination, shape.sinkTargetsOf(destination)));
+                    }
                     if (!destination.equals(ROUTE_VERTEX_PREFIX + sink.name())) continue;
                     var tables = shape.sinkTargetsOf(sink.name());
-                    if (coordinatesMoves(sink, rawSources, tables)) {
-                        targets.add(new SourcePreflightStart.Target(sink.name(), tables, (PreparesTargets) sink.writers()));
+                    selected.add(new SourcePreflightStart.Selected(sink.name(), tables));
+                    if (sink.coordination() != null) {
+                        targets.add(sink.coordination());
                     } else {
                         routes.add(RoutingKeys.forSink(sink.name(), tables, false));
                     }
                 }
             }
+            var projections = sourceBranches.getOrDefault(source, List.of());
+            boolean preparesTargets = !targets.isEmpty()
+                    || projections.stream().anyMatch(branch -> branch.coordination() != null);
             dag.getVertex(source).updateMetaSupplier(delegate -> {
-                var checked = SourcePreflightStart.of(delegate, routes, targets,
-                        prefix.ports().isEmpty() || routes.isEmpty() && targets.isEmpty() ? null : prefix);
-                return targets.isEmpty() ? checked : PlannedMembersGuard.of(checked, shape.plannedMembers());
+                var checked = SourcePreflightStart.of(delegate, routes, targets, selected,
+                        prefix.ports().isEmpty() || routes.isEmpty() && targets.isEmpty() && selected.isEmpty()
+                                ? null : prefix,
+                        sourceImages.get(source), projections);
+                return preparesTargets ? PlannedMembersGuard.of(checked, shape.plannedMembers()) : checked;
             });
         }
     }
 
     /** Preserve the original source guard before the first fork, fan-in or state mutation. */
     private static SourcePreflightStart.Prefix serialPrefix(DAG dag, String source,
-            Map<String, SourcePreflightStart.SerialPort> serialPorts) {
+            Map<String, SourcePreflightStart.SerialPort> serialPorts, Set<String> undrawnSinkInputs) {
         String current = source;
         var ports = new ArrayList<SourcePreflightStart.SerialPort>();
         var edges = dag.getOutboundEdges(current);
-        while (edges.size() == 1) {
+        while (edges.size() == 1 && !undrawnSinkInputs.contains(current)) {
             String next = edges.getFirst().getDestName();
             var port = serialPorts.get(next);
             if (port == null || dag.getInboundEdges(next).size() != 1) break;
@@ -681,9 +869,43 @@ public final class PipelineDagBuilder {
         return gates;
     }
 
+    /** Jet initializes independent vertices concurrently. Verify every peer's selected key before a full-load clear. */
+    private static List<SinkNode> guardPeerClears(List<SinkNode> sinks, ExecutionShape shape) {
+        if (sinks.size() < 2 || shape.sinkTargets().isEmpty()) return sinks;
+        var clearers = new LinkedHashSet<String>();
+        for (var sink : sinks) {
+            if (sink.writers() instanceof PreparesTargets factory && factory.mayClearTargets()) clearers.add(sink.name());
+        }
+        if (clearers.isEmpty()) return sinks;
+        var selected = new ArrayList<TargetPreparationGroup.Selected>();
+        for (var sink : sinks) {
+            var streams = new LinkedHashMap<String,SinkTarget>();
+            shape.sinkTargets().getOrDefault(sink.name(), Map.of()).forEach((stream, target) -> {
+                if (target.explicitMatchFields()) streams.put(stream, target);
+            });
+            if (!streams.isEmpty()) {
+                var preparation = sink.writers() instanceof PreparesTargets factory ? factory : null;
+                selected.add(new TargetPreparationGroup.Selected(sink.name(), Map.copyOf(streams), preparation));
+            }
+        }
+        if (selected.isEmpty() || (selected.size() == 1 && clearers.size() == 1
+                && clearers.contains(selected.getFirst().node()))) return sinks;
+        var group = new TargetPreparationGroup(List.copyOf(selected));
+        var participants = new LinkedHashSet<>(clearers);
+        selected.forEach(sink -> participants.add(sink.node()));
+        return sinks.stream().map(sink -> participants.contains(sink.name())
+                ? new SinkNode(sink.name(), sink.upstream(), sink.writers(), sink.batch(), sink.coordination(), group, sink.stripsInternalFields())
+                : sink).toList();
+    }
+
     /** One sink a graph draws: its vertex, the producers it reads, the writers it opens and the batch it forms. */
     private record SinkNode(String name, List<String> upstream, SupplierEx<? extends SinkWriter> writers,
-            BatchSpec batch, boolean stripsInternalFields) {
+            BatchSpec batch, SourcePreflightStart.Target coordination, TargetPreparationGroup group,
+            boolean stripsInternalFields) {
+        SinkNode(String name, List<String> upstream, SupplierEx<? extends SinkWriter> writers, BatchSpec batch,
+                boolean stripsInternalFields) {
+            this(name, upstream, writers, batch, null, null, stripsInternalFields);
+        }
 
         /**
          * The writers as the sink vertex opens them. {@link #writers} stays the factory the bindings gave,
@@ -739,19 +961,21 @@ public final class PipelineDagBuilder {
      * the two edges - each of which carries every chain the sink receives.
      */
     private static void drawNativeSink(DAG dag, SinkNode sink, SinkAckFactory sinkAck, ChainAxes axes,
-            PipelineChains chains, ExecutionShape shape, Map<String, Vertex> byKey,
+            PipelineChains chains, Set<String> assembledStreams, ExecutionShape shape, Map<String, Vertex> byKey,
             Map<Vertex, Integer> outboundOrdinal, Map<Vertex, Integer> inboundOrdinal,
-            SinkAckFactory.RunWriters startsTheRun, Set<String> rawSources) {
+            SinkAckFactory.RunWriters startsTheRun) {
         String name = sink.name();
         Map<String, SinkTarget> targets = shape.sinkTargetsOf(name);
         int local = shape.localOf(name);
-        var preparation = sink.writers() instanceof PreparesTargets p ? p : null;
-        boolean coordinated = coordinatesMoves(sink, rawSources, targets);
+        boolean coordinated = sink.coordination() != null;
         var ingress = RoutingKeys.forSink(name, targets, coordinated);
         var writerLane = RoutingKeys.forSink(name, targets, false);
         var inputs = chains == null ? null : chains.perOrdinal(sink.upstream());
+        var assembledOutputs = chains == null ? Map.<String, List<String>>of() : chains.assembledOutputs(sink.upstream());
+        Set<String> sinkAssembled = chains != null ? assembledOutputs.keySet() : assembledStreams;
         ProcessorMetaSupplier routing = coordinated
-                ? PreparedSinkLaneRouters.of(name, targets, preparation, axes, inputs, shape.plannedMembers())
+                ? PreparedSinkLaneRouters.of(name, targets, sink.coordination().preparation(), sink.group(), axes, inputs,
+                        shape.plannedMembers(), sinkAssembled)
                 : SinkRouter.metaSupplier(targets, axes, inputs, shape.plannedMembers());
         Vertex router = dag.newVertex(ROUTE_VERTEX_PREFIX + name, routing).localParallelism(local);
         for (Vertex upstream : verticesOf(sink.upstream(), byKey)) {
@@ -767,8 +991,8 @@ public final class PipelineDagBuilder {
         ProcessorMetaSupplier writers = SinkProcessor.nativeMetaSupplier(name, sink.opened(),
                 sinkAck, () -> SettledFloor.forRoutedWriter(axes, SettledFloor.DEFAULT_MAX_ENTRIES_PER_CHAIN), edges,
                 shape.plannedMembers(), sink.batch().effectiveMaxRecords(), sink.batch().effectiveMaxWaitMillis(),
-                chains == null ? Map.of() : chains.assembledOutputs(sink.upstream()), targets, coordinated);
-        if (!coordinated) writers = preparingTargets(writers, sink);
+                assembledOutputs, targets, coordinated);
+        if (!coordinated) writers = preparingTargets(writers, sink, targets);
         if (startsTheRun != null) {
             writers = WriterRunStart.of(writers, sinkAck, startsTheRun);
         }
@@ -778,20 +1002,10 @@ public final class PipelineDagBuilder {
                 .partitioned(writerLane).distributed());
     }
 
-    private static boolean coordinatesMoves(SinkNode sink, Set<String> rawSources, Map<String, SinkTarget> targets) {
-        return sink.writers() instanceof PreparesTargets preparation && preparation.supportsParallelKeyMoves()
-                && rawSources.containsAll(sink.upstream()) && targets.values().stream().map(SinkTarget::table)
-                        .distinct().count() == targets.size();
-    }
-
-    /**
-     * {@code supplier}, preparing {@code sink}'s target tables as each execution starts, where its writers write
-     * only tables prepared for them: once for the sink, however many writers it runs.
-     */
-    private static ProcessorMetaSupplier preparingTargets(ProcessorMetaSupplier supplier, SinkNode sink) {
-        return sink.writers() instanceof PreparesTargets targets
-                ? TargetPreparationStart.of(supplier, targets)
-                : supplier;
+    private static ProcessorMetaSupplier preparingTargets(ProcessorMetaSupplier supplier, SinkNode sink,
+            Map<String, SinkTarget> targets) {
+        var preparation = sink.writers() instanceof PreparesTargets factory ? factory : null;
+        return TargetPreparationStart.of(supplier, sink.name(), preparation, targets, sink.group());
     }
 
     /**
@@ -906,10 +1120,10 @@ public final class PipelineDagBuilder {
     private static ProcessorMetaSupplier sinkVertex(String vertexName,
             SupplierEx<? extends SinkWriter> writerFactory,
             SinkAckFactory sinkAck, ChainAxes axes, boolean assembled, Map<Integer, List<String>> chainsByOrdinal,
-            Map<String, List<String>> assembledOutputs, BatchSpec batch) {
+            Map<String, List<String>> assembledOutputs, BatchSpec batch, Map<String, SinkTarget> selectedTargets) {
         if (sinkAck == null) {
             return SinkProcessor.metaSupplier(vertexName, writerFactory, batch.effectiveMaxRecords(),
-                    batch.effectiveMaxWaitMillis());
+                    batch.effectiveMaxWaitMillis(), selectedTargets);
         }
         SupplierEx<SinkFrontier> frontier = assembled
                 ? () -> new SettledFloor(axes, SettledFloor.DEFAULT_MAX_ENTRIES_PER_CHAIN)
@@ -918,7 +1132,7 @@ public final class PipelineDagBuilder {
                 ? null
                 : () -> new LevelBounds(chainsByOrdinal, axes, LevelBounds.HOLDS_NOTHING);
         return SinkProcessor.metaSupplier(vertexName, writerFactory, sinkAck, frontier, edges,
-                batch.effectiveMaxRecords(), batch.effectiveMaxWaitMillis(), assembledOutputs);
+                batch.effectiveMaxRecords(), batch.effectiveMaxWaitMillis(), assembledOutputs, selectedTargets);
     }
 
     /**
@@ -951,8 +1165,9 @@ public final class PipelineDagBuilder {
         }
         var port = bindings.transformPorts().apply(step);
         if (!wide) {
-            boolean canExpand = !(body instanceof TransformBody.MapProjection || body instanceof TransformBody.Filter);
-            serialPorts.put(step.id(), new SourcePreflightStart.SerialPort(port, canExpand));
+            boolean map = body instanceof TransformBody.MapProjection;
+            boolean canExpand = !(map || body instanceof TransformBody.Filter);
+            serialPorts.put(step.id(), new SourcePreflightStart.SerialPort(port, canExpand, map));
         }
         ProcessorMetaSupplier transform = wide
                 ? TransformProcessor.nativeMetaSupplier(step.id(), port, axes, chainsByOrdinal, shape.plannedMembers())
