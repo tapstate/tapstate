@@ -2,6 +2,8 @@ package io.tapstate.e2e;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -58,6 +60,47 @@ class BenchmarkOperatorOracleTest {
         assertFalse(BenchmarkOperatorOracle.equivalent(wrong, actual.get("2")));
         var wrongKey = BsonDocument.parse("{'_id':9,'payload':'right','display_label':'even','marker':'mapped','adjusted_value':8}");
         assertFalse(BenchmarkOperatorOracle.equivalent(wrongKey, actual.get("2")));
+    }
+
+    @Test
+    void streamedSnapshotReadbackChecksExactKeysAndValues() {
+        var odd = BsonDocument.parse("{'_id':1,'label':'odd','payload':'left','value':2}");
+        var even = BsonDocument.parse("{'_id':2,'label':'even','payload':'right','value':7}");
+        var tail = BsonDocument.parse("{'_id':3,'label':'odd','payload':'last','value':4}");
+        var source = List.of(odd, even, tail);
+        var wrongValue = BsonDocument.parse("{'_id':2,'label':'even','payload':'left','value':7}");
+
+        assertNull(BenchmarkOperatorOracle.difference("filter-basic", source.iterator(), List.of(even).iterator()));
+        assertNotNull(BenchmarkOperatorOracle.difference("filter-basic", source.iterator(), List.of(odd).iterator()));
+        assertNotNull(BenchmarkOperatorOracle.difference("filter-basic", source.iterator(), List.of(wrongValue).iterator()));
+        assertNotNull(BenchmarkOperatorOracle.difference("filter-basic", source.iterator(), List.of(even, tail).iterator()));
+        assertNotNull(BenchmarkOperatorOracle.difference("filter-basic", source.iterator(), List.<BsonDocument>of().iterator()));
+        assertEquals(1, BenchmarkOperatorOracle.snapshotOutputCount("filter-basic", 1, 3));
+        assertEquals(2, BenchmarkOperatorOracle.snapshotOutputCount("filter-basic", 0, 3));
+        assertEquals(3, BenchmarkOperatorOracle.snapshotOutputCount("js-basic", 1, 3));
+        assertEquals(3, BenchmarkOperatorOracle.snapshotOutputCount("map-basic", 1, 3));
+
+        var mapped = List.copyOf(BenchmarkOperatorOracle.expected("map-basic", Map.of("records", source)).values());
+        assertNull(BenchmarkOperatorOracle.difference("map-basic", source.iterator(), mapped.iterator()));
+        assertNotNull(BenchmarkOperatorOracle.difference("map-basic", source.iterator(), mapped.subList(1, 3).iterator()));
+
+        assertNull(BenchmarkOperatorOracle.difference("union-basic", source.iterator(), source.iterator()));
+        assertNotNull(BenchmarkOperatorOracle.difference("union-basic", source.iterator(), List.of(even, odd, tail).iterator()));
+    }
+
+    @Test
+    void streamedUnwindChecksParentMemberAndOrdinalEvenWithMatchingCounts() {
+        var parent = BsonDocument.parse("{'_id':1,'items':[{'k':0,'v':11},{'k':1,'v':12}]}");
+        var empty = BsonDocument.parse("{'_id':2,'items':[]}");
+        var source = List.of(parent, empty);
+        var expected = BenchmarkOperatorOracle.expected("unwind-basic", Map.of("parents", source));
+        var first = expected.get("1/0");
+        var second = expected.get("1/1");
+        var wrongOrdinal = second.clone().append(BenchmarkOperators.ORDINAL, new org.bson.BsonInt64(0));
+
+        assertNull(BenchmarkOperatorOracle.differenceUnwind(source.iterator(), List.of(first, second).iterator()));
+        assertNotNull(BenchmarkOperatorOracle.differenceUnwind(source.iterator(), List.of(first, first).iterator()));
+        assertNotNull(BenchmarkOperatorOracle.differenceUnwind(source.iterator(), List.of(first, wrongOrdinal).iterator()));
     }
 
     @Test
