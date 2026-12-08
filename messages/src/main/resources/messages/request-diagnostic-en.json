@@ -138,5 +138,9 @@
   "TS0210035": {
     "message": "This sign-in link is no longer valid.",
     "solution": "Return to the Cloud Console and select Enter for the cluster again."
+  },
+  "TS0210036": {
+    "message": "The Cluster requires storage setup before it can list Sources and Pipelines.",
+    "solution": "Open the authorized Cluster in Tapstate Cloud, finish storage setup, then retry this operation."
   }
 }

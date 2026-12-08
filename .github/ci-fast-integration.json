@@ -107,5 +107,7 @@
   {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoRequiredNoteStoreIT", "method": "localArtifactMarkerRemainsBoundToTheExactOriginalAndSurvivesClear"},
   {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoRequiredNoteStoreIT", "method": "privateRetirementRefusesOtherOperationsOwnersAndOrdinaryScopeManagement"},
   {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoCachePipelineStoresIT", "method": "aSettledStopCanBeRepublishedOnlyForTheSameCheckpointAndExecution"},
-  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoCachePipelineStoresIT", "method": "aStoppedObservationCanFollowTheSameClaimToItsCurrentTopology"}
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoCachePipelineStoresIT", "method": "aStoppedObservationCanFollowTheSameClaimToItsCurrentTopology"},
+  {"module": "app", "class": "io.tapstate.app.HostedMcpDraftReadBudgetIT", "method": "boundedHttpPagesUseTheConfigurationDraftProjection"},
+  {"module": "e2e", "class": "io.tapstate.e2e.HostedMcpDraftAuthoringIT", "method": "hostedCredentialsEnforceScopesAuthorSnapshotDraftsAndPublishStoppedPipelines"}
 ]

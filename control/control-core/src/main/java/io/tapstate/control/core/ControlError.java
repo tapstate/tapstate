@@ -114,6 +114,7 @@ public enum ControlError implements TapstateErrorCode {
     STORAGE_CACHE_DATABASE_OCCUPIED_SUGGESTED(RequestErrorDefinitions.STORAGE_CACHE_DATABASE_OCCUPIED_SUGGESTED),
     STORAGE_SCOPE_CONFLICT(RequestErrorDefinitions.STORAGE_SCOPE_CONFLICT),
     STORAGE_UNAVAILABLE(RequestErrorDefinitions.STORAGE_UNAVAILABLE),
+    STORAGE_SETUP_REQUIRED(RequestErrorDefinitions.STORAGE_SETUP_REQUIRED),
     STORAGE_QUOTA_EXCEEDED(RequestErrorDefinitions.STORAGE_QUOTA_EXCEEDED);
 
     private final String code;

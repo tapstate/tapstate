@@ -1150,6 +1150,12 @@
     },
     {
       "module": "app",
+      "class": "io.tapstate.app.HostedMcpDraftReadBudgetIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: L2 Hosted MCP and configuration adapter coordination; a MongoDB-backed HTTP list reads only a bounded metadata page as the draft catalog grows."
+    },
+    {
+      "module": "app",
       "class": "io.tapstate.app.ManagedAtlasCloudStoreIT",
       "nightly": "feature",
       "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. cloudMetadataOperatorStateAndViewsStayIsolatedAndRecoverTogether"
@@ -2581,6 +2587,12 @@
       "class": "io.tapstate.e2e.GuidedFirstRunIT",
       "nightly": "feature",
       "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. newWritesAWorkspaceOfflineAndUpBindsItAndBringsItToRunning, upAgainConvergesOnAWorkspaceThatIsAlreadyUpAndChangesNothing"
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.HostedMcpDraftAuthoringIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: L3 Hosted MCP runtime and Cloud storage coordination; byte-bound HTTPS JWKS credentials enforce read/write scopes, author encrypted Pipeline drafts with conditional 304 checks, and publish stopped Pipelines. hostedCredentialsEnforceScopesAuthorSnapshotDraftsAndPublishStoppedPipelines"
     },
     {
       "module": "e2e",

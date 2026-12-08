@@ -31,6 +31,7 @@
     <module>control-core</module>
     <module>rest-api</module>
     <module>mcp-server</module>
+    <module>hosted-mcp</module>
   </modules>
 
   <dependencyManagement>

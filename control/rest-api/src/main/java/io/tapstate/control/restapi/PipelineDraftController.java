@@ -14,6 +14,7 @@ import jakarta.servlet.http.HttpServletRequest;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.http.CacheControl;
 import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.DeleteMapping;
@@ -67,7 +68,20 @@ class PipelineDraftController {
 
     @Verb("pipeline-draft.get")
     @GetMapping("/pipelines/{id}/draft")
-    ResponseEntity<Map<String, Object>> get(@PathVariable("id") String id) {
+    ResponseEntity<Map<String, Object>> get(@PathVariable("id") String id,
+            @RequestHeader(name = HttpHeaders.IF_NONE_MATCH, required = false) String ifNoneMatch) {
+        if (ifNoneMatch != null && !ifNoneMatch.isBlank()) {
+            var summary = service().findSummary(id);
+            if (summary.isPresent()) {
+                String currentEtag = DraftEntityTag.format(summary.orElseThrow());
+                if (etagMatches(ifNoneMatch, currentEtag)) {
+                    return ResponseEntity.status(HttpStatus.NOT_MODIFIED)
+                            .cacheControl(CacheControl.noStore().noTransform())
+                            .eTag(currentEtag)
+                            .build();
+                }
+            }
+        }
         PipelineDraft draft = service().find(id).orElseThrow(() -> error(PipelineDraftError.NOT_FOUND, id));
         return response(draft);
     }
@@ -83,7 +97,7 @@ class PipelineDraftController {
         PipelineDraft created = service().find(id).orElseThrow(() -> error(PipelineDraftError.NOT_FOUND, id));
         URI location = UriComponentsBuilder.fromPath("/api/pipelines/{id}/draft")
                 .buildAndExpand(id).encode().toUri();
-        return ConditionalHttpHeaders.created(location, etag(created.revision()),
+        return ConditionalHttpHeaders.created(location, DraftEntityTag.format(created),
                 PipelineDraftJson.write(json, created));
     }
 
@@ -197,11 +211,11 @@ class PipelineDraftController {
                 AuthenticatedCaller.subject(), id, expected, (String) hash);
         refuse(outcome, id);
         PipelineDraft rebased = service().find(id).orElseThrow(() -> error(PipelineDraftError.NOT_FOUND, id));
-        return ConditionalHttpHeaders.ok(etag(rebased.revision()), PipelineDraftJson.write(json, rebased));
+        return ConditionalHttpHeaders.ok(DraftEntityTag.format(rebased), PipelineDraftJson.write(json, rebased));
     }
 
     private ResponseEntity<Map<String, Object>> response(PipelineDraft draft) {
-        return ConditionalHttpHeaders.ok(etag(draft.revision()), PipelineDraftJson.write(json, draft));
+        return ConditionalHttpHeaders.ok(DraftEntityTag.format(draft), PipelineDraftJson.write(json, draft));
     }
 
     private static Map<String, Object> summaryJson(PipelineDraftSummary draft) {
@@ -242,15 +256,15 @@ class PipelineDraftController {
                 .orElseThrow(() -> error(PipelineDraftError.NOT_FOUND, id));
     }
 
-    private static long expectedRevision(String id, String ifMatch) {
-        if (ifMatch == null || !ifMatch.matches("\"[1-9][0-9]*\"")) {
-            throw error(PipelineDraftError.PRECONDITION_REQUIRED, id);
+    private long expectedRevision(String id, String ifMatch) {
+        DraftEntityTag.Parsed parsed = DraftEntityTag.parsePrecondition(id, ifMatch);
+        if (parsed.composite()) {
+            var summary = service().findSummary(id);
+            if (summary.isPresent() && !ifMatch.equals(DraftEntityTag.format(summary.orElseThrow()))) {
+                throw error(PipelineDraftError.REVISION_CONFLICT, id);
+            }
         }
-        try {
-            return Long.parseLong(ifMatch.substring(1, ifMatch.length() - 1));
-        } catch (NumberFormatException error) {
-            throw error(PipelineDraftError.PRECONDITION_REQUIRED, id);
-        }
+        return parsed.revision();
     }
 
     private static long number(Object value, String field) {
@@ -270,8 +284,40 @@ class PipelineDraftController {
         }
     }
 
-    private static String etag(long revision) {
-        return "\"" + revision + "\"";
+    private static boolean etagMatches(String header, String expected) {
+        for (String candidate : splitEntityTags(header)) {
+            if ("*".equals(candidate) || expected.equals(candidate) || ("W/" + expected).equals(candidate)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static List<String> splitEntityTags(String header) {
+        List<String> tags = new java.util.ArrayList<>();
+        StringBuilder current = new StringBuilder();
+        boolean inQuotes = false;
+        for (int i = 0; i < header.length(); i++) {
+            char ch = header.charAt(i);
+            if (ch == '"') {
+                inQuotes = !inQuotes;
+                current.append(ch);
+            } else if (ch == ',' && !inQuotes) {
+                addTrimmedTag(tags, current);
+                current.setLength(0);
+            } else {
+                current.append(ch);
+            }
+        }
+        addTrimmedTag(tags, current);
+        return tags;
+    }
+
+    private static void addTrimmedTag(List<String> tags, StringBuilder current) {
+        String token = current.toString().trim();
+        if (!token.isEmpty()) {
+            tags.add(token);
+        }
     }
 
     private static void refuse(PipelineDraftMutation outcome, String id) {

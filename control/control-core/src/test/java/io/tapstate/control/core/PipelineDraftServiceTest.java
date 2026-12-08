@@ -56,6 +56,24 @@ class PipelineDraftServiceTest {
     }
 
     @Test
+    void findSummaryDelegatesToMetadataProjectionWithoutReadingFullBody() {
+        var summary = new io.tapstate.spi.store.PipelineDraftSummary(
+                "orders", PipelineDraft.Mode.DAG, "Orders", null, 3, null, null, null, NOW, NOW, "alice");
+        var summaryStore = new MemoryDraftStore() {
+            @Override public Optional<io.tapstate.spi.store.PipelineDraftSummary> findSummary(String id) {
+                return "orders".equals(id) ? Optional.of(summary) : Optional.empty();
+            }
+
+            @Override public Optional<PipelineDraft> get(String id) {
+                throw new AssertionError("summary lookup must not read the full draft body");
+            }
+        };
+        var summaryService = new PipelineDraftService(summaryStore);
+        assertThat(summaryService.findSummary("orders")).contains(summary);
+        assertThat(summaryService.findSummary("missing")).isEmpty();
+    }
+
+    @Test
     void validatesCanonicalIdsAndNeverAssumesAnUnwiredPortableStoreIsFree() {
         for (String id : new String[]{null, "   ", "a.b", "a\nb"}) {
             assertThatThrownBy(() -> service.idAvailable(id))
