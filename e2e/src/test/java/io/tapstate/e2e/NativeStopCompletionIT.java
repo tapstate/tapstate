@@ -238,6 +238,48 @@ class NativeStopCompletionIT {
         }
     }
 
+    @Test void repeatedStopRefusalsRemainVisibleWithoutCountingANewExecutionFailure(@TempDir Path directory)
+            throws Exception {
+        try (var storage = PreparedNativeStore.create(); var server = InProcessServer.startPrepared(storage);
+                var cache = MongoClients.create(storage.cacheUri())) {
+            var running = RunningPipeline.started(server, directory, storage);
+            var control = running.control();
+            String pipeline = running.pipelineId();
+            long before = Await.answered("the initial error count", () -> control.errorCount(pipeline));
+            assertThat(server.stopPublishingObservations()).isOne();
+            server.awaitObservationWorkersIdle();
+            var checkpoints = SystemCollections.CACHE_PIPELINE_STATE.on(cache.getDatabase(storage.cacheDatabase()));
+            var key = new Document("_id", pipeline);
+            var attempts = new java.util.concurrent.atomic.AtomicInteger();
+
+            try (var held = server.beforeClosingForStop(pipeline, () -> {
+                attempts.incrementAndGet();
+                throw new io.tapstate.core.common.TapstateException(io.tapstate.spi.store.IoError.STORE_UNAVAILABLE, Map.of(), null);
+            })) {
+                control.stop(pipeline, false);
+                for (int retry = 0; retry < 2; retry++) {
+                    assertThat(server.publishObservationsOnce()).isOne();
+                    server.awaitStopWorkerIdle(pipeline);
+                }
+                server.awaitObservationWorkersIdle();
+                assertThat(attempts).hasValue(2);
+                assertThat(checkpoints.find(key).first())
+                        .containsEntry("stateJson", "RUNNING").containsKey("stopReservation");
+                var explanation = control.explain(pipeline);
+                assertThat(explanation.get("kind")).isEqualTo("CODED_FAILURE");
+                assertThat(explanation.get("pending")).isEqualTo(Map.of("reason", "STOP_PENDING"));
+                org.junit.jupiter.api.Assertions.assertAll(
+                        () -> assertThat(control.errorCount(pipeline)).contains(before),
+                        () -> assertThat(control.logs(pipeline)).startsWith("200 ").doesNotContain("entered FAILED"));
+            }
+
+            assertThat(server.publishObservationsOnce()).isOne();
+            server.awaitStopWorkerIdle(pipeline);
+            assertThat(checkpoints.find(key).first())
+                    .containsEntry("stateJson", "STOPPED").doesNotContainKey("stopReservation");
+        }
+    }
+
     @Test void explainKeepsTheDiagnosisWhenClearingStopRegistersAfterTheObservation(@TempDir Path directory)
             throws Exception {
         try (var storage = PreparedNativeStore.create(); var server = InProcessServer.startPrepared(storage);

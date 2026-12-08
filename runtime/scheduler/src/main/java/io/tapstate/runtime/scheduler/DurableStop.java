@@ -96,7 +96,7 @@ final class DurableStop {
                     throw refused;
                 if (!currentIntent.getAsBoolean() || state.read(id).filter(checkpoint::equals).isEmpty())
                     return ConvergeResult.superseded();
-                return ConvergeResult.failed(checkpoint, actuator.actuationFailureFact(id, refused));
+                return ConvergeResult.stopPending(checkpoint, actuator.actuationFailureFact(id, refused));
             }
             if (!intents.acquireStopCompletion(intent, retained.permit())) return ConvergeResult.superseded();
         }

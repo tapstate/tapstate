@@ -639,6 +639,9 @@ final class ConvergenceDriver implements AutoCloseable {
                 // Only the winning transition logs and counts a new failure. Subsequent passes read
                 // the stored reason along with the observation and do not report another failure.
                 failure = failedObservation(pipelineId, result);
+            } else if (result.status() == ConvergeStatus.STOP_PENDING && result.failure().isPresent()) {
+                failure = failureProjection(pipelineId,
+                        new FailureFact(result.failure().orElseThrow(), result.diagnostic(), result.publicFailure()));
             } else failure = null;
             PipelineConvergencePass sampledPass = pass;
             var config = observationOrigin;
@@ -741,6 +744,11 @@ final class ConvergenceDriver implements AutoCloseable {
         var actual = result.checkpoint().map(checkpoint -> StateJson.parse(checkpoint.stateJson())).orElse(null);
         if (scoped == null) return publisher.publish(pipelineId, failure)
                 .map(value -> new ObservationPublisher.Publication(value, true));
+        if (result.status() == ConvergeStatus.STOP_PENDING && failure != null) {
+            if (scoped.observations() != null) scoped.observations().forget(pipelineId);
+            return publisher.publishStopRefusalScoped(pass.scope(), result.checkpoint().orElseThrow(),
+                    pass.state(), pass.observationSample(), failure);
+        }
         boolean terminal = actual == PipelineState.STOPPED || actual == PipelineState.FAILED;
         if (scoped.observations() != null) {
             if (!terminal) return scoped.observations().publish(publisher, pass, result, config, failure);

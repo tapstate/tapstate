@@ -97,7 +97,7 @@ class DurableStopTest {
 
         var failed = converge(stop);
 
-        assertThat(failed.status()).isEqualTo(ConvergeStatus.FAILED);
+        assertThat(failed.status()).isEqualTo(ConvergeStatus.STOP_PENDING);
         assertThat(failed.failure()).contains(refusal);
         assertThat(failed.checkpoint()).contains(checkpoint(PipelineState.RUNNING, 4));
         assertThat(cache.retained.completed()).isFalse();

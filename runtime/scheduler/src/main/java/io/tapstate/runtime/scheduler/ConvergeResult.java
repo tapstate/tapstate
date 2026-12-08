@@ -1,5 +1,6 @@
 package io.tapstate.runtime.scheduler;
 
+import io.tapstate.core.common.FailureFact;
 import io.tapstate.core.lifecycle.CheckpointDoc;
 
 import java.util.Objects;
@@ -9,7 +10,8 @@ import java.util.Optional;
  * The result of one convergence pass: its {@link ConvergeStatus}, the resulting checkpoint when the
  * pass ended at a state, and the cause when an execution or lifecycle action failed. The
  * checkpoint is present for converged, failed, and pending work. The
- * failure is present only for {@link ConvergeStatus#FAILED}.
+ * failure is present for {@link ConvergeStatus#FAILED} or for a refused close that remains
+ * {@link ConvergeStatus#STOP_PENDING}.
  */
 public record ConvergeResult(
         ConvergeStatus status, Optional<CheckpointDoc> checkpoint, Optional<Throwable> failure,
@@ -45,7 +47,12 @@ public record ConvergeResult(
         return new ConvergeResult(ConvergeStatus.STOP_PENDING, Optional.of(checkpoint), Optional.empty());
     }
 
-    static ConvergeResult failed(CheckpointDoc checkpoint, io.tapstate.core.common.FailureFact fact) {
+    static ConvergeResult stopPending(CheckpointDoc checkpoint, FailureFact refusal) {
+        return new ConvergeResult(ConvergeStatus.STOP_PENDING, Optional.of(checkpoint), Optional.of(refusal.cause()),
+                refusal.diagnostic(), refusal.publicFailure());
+    }
+
+    static ConvergeResult failed(CheckpointDoc checkpoint, FailureFact fact) {
         return new ConvergeResult(ConvergeStatus.FAILED, Optional.of(checkpoint), Optional.of(fact.cause()), fact.diagnostic(), fact.publicFailure());
     }
 

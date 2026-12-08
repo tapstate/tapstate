@@ -12,7 +12,7 @@ public enum ConvergeStatus {
     /** An automatic replacement has yet to publish a live execution. */
     RECOVERING,
 
-    /** The original execution is still closing. */
+    /** The original execution still needs to close, including after a retryable refusal. */
     STOP_PENDING,
 
     /**

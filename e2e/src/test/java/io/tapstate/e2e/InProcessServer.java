@@ -431,6 +431,10 @@ final class InProcessServer implements ServerHandle {
         });
     }
 
+    AutoCloseable beforeClosingForStop(String pipeline, Runnable before) throws ReflectiveOperationException {
+        return beforeActuation(pipeline, "closeForStop", ignored -> before.run());
+    }
+
     /** Fails only the worker's CONFIG release after it has committed the CACHE checkpoint. */
     AutoCloseable interruptStopBeforePermitRelease() throws ReflectiveOperationException {
         return replaceScopedPort("intents", original -> interruptedPermitRelease((PipelineIntentStore) original));

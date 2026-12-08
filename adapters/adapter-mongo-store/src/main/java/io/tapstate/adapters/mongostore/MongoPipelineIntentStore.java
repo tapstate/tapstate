@@ -215,8 +215,8 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
 
     private Document originalStopRow(ClientSession session, PipelineIntentSnapshot original) {
         var row = intents.find(session, new Document("_id", original.scope().pipelineId())).first();
-        if (row == null || !original.equals(decodeCurrent(session, row))) return null;
-        requireScope(session, original.scope(), true);
+        if (row == null || !original.equals(decode(row))) return null;
+        requireAdmittedScope(session, original.scope());
         return row;
     }
 

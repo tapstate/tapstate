@@ -942,6 +942,14 @@ class ObservationPublisherTest {
         assertThat(new ObservationPublisher(state, observations).publish("orders").orElseThrow().snapshot())
                 .isEqualTo(last.snapshot());
 
+        var refusal = new ObservationFailure("TS0480001", Map.of());
+        var scope = new io.tapstate.spi.store.PipelineIntentScope("cluster", 1, "cache", "orders", 1);
+        var refused = publisher.publishStopRefusalScoped(scope, state.read("orders").orElseThrow(),
+                state, observations, refusal).orElseThrow().observation();
+        assertThat(refused.failure()).isEqualTo(refusal);
+        assertThat(refused.snapshot()).isEqualTo(last.snapshot());
+        assertThat(refused.facts()).isEqualTo(last.facts());
+
         state.seed("orders", PipelineState.STOPPED);
         assertThat(publisher.publish("orders").orElseThrow().snapshot()).isEmpty();
     }
