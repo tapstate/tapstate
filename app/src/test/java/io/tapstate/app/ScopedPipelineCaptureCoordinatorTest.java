@@ -24,6 +24,78 @@ class ScopedPipelineCaptureCoordinatorTest {
     private static final String BOUNDED_CHAIN = "mck-key";
     private static final String SHARED_CHAIN = SourceCaptureIdentity.pipelineShared("fixture", Map.of(), "key", Map.of());
 
+    @ParameterizedTest @ValueSource(booleans = {false, true})
+    void firstSharedEpochRetriesAConsumerRevisionOnlyIfTheSelectionStillMatches(boolean expanded) {
+        try (var f = new Fixture(ReadMode.CDC_ONLY)) {
+            ownedShared(f, false, run -> {
+                var issued = (CaptureCreationResult.AlreadyIssued) f.configuration.issueFirstCreate(null);
+                var preparation = issued.preparation();
+                var chain = preparation.chainId();
+                var capture = preparation.captureId();
+                var tables = Set.of("orders");
+                var stores = f.sources.srs(BUSINESS, () -> {});
+                var chains = stores.chains();
+                var consumers = stores.consumers();
+                var unopened = chains.load(chain).orElseThrow();
+                var context = new SrsConsumerContext(new SrsConsumerKey(chain, "flow", "input"), 7);
+                var member = consumers.find(context.key()).orElseThrow();
+                var progress = consumers.progress(context).orElseThrow();
+                var topology = consumers.attached(chain);
+                var initial = new SrsConsumerStore.StartupSnapshot(unopened, progress, Optional.empty(), Map.of());
+                var attachment = new SrsConsumerStore.StartupAttachment(member,
+                        Optional.of(new SrsConsumerStore.StartupPreparation(initial, topology)));
+                when(f.sources.supportsAdmittedCaptureStartup()).thenReturn(true);
+                when(f.sources.withCaptureStartup(eq(BUSINESS), any())).thenCallRealMethod();
+                when(f.configuration.issueForStartup(any(), anyString())).thenReturn(issued);
+                when(f.configuration.inspectSharedHistory(eq(preparation), anyString(), anyString(), anyString(), anyString()))
+                        .thenReturn(new CaptureSharedHistory(preparation, false));
+                when(consumers.attachAndPrepareForStartup(context, tables, PIPELINE)).thenReturn(Optional.of(attachment));
+                when(f.notes.openCaptureScopes(any(), any())).thenCallRealMethod();
+                when(f.notes.prepareSharedOrigin(any(), any())).thenCallRealMethod();
+                var artifact = f.connectors.resolve("fixture");
+                when(f.connectors.resolveCaptureStartup("fixture")).thenReturn(artifact);
+
+                var demand = expanded ? Set.of("orders", "customers") : tables;
+                var peer = new SrsConsumerContext(new SrsConsumerKey(chain, "peer", "input"), 7);
+                var peerFence = new WorkloadClaimFence(new WorkloadClaimKey("cluster", WorkloadClaimType.PIPELINE_ACTUATION,
+                        "peer"), OWNER, 5, 6, 1);
+                var peerMember = new SrsConsumerMembership(peer, 1, false, demand, peerFence);
+                var revisedTopology = new SrsConsumerTopology(BUSINESS, chain, 2, List.of(member, peerMember));
+                var revised = new SrsChainState(chain, capture, "1h", 0, demand, Set.of(), 0, null, null, 2, 2);
+                when(chains.openServingEpochForStartup(eq(chain), eq(0L), eq(1L), eq(tables), any())).thenReturn(Optional.empty());
+                when(consumers.attachedWithChain(chain)).thenReturn(new SrsConsumerStore.AttachedChain(revisedTopology, revised));
+                var opened = new SrsChainState(chain, capture, "1h", 1, tables, tables, 0, null, null, 2, 2);
+                when(chains.openServingEpochForStartup(eq(chain), eq(0L), eq(2L), eq(tables), any())).thenReturn(Optional.of(opened));
+                var tail = mock(NativeSrsCaptureRunUnit.Tail.class);
+                when(tail.health()).thenReturn(new CaptureHealth());
+                doAnswer(call -> {
+                    var first = call.getArgument(1, NativeSrsCaptureRunUnit.FirstEpoch.class);
+                    assertThat(first.unopened()).isEqualTo(unopened);
+                    assertThat(call.getArgument(3, CaptureConfig.class).streams()).containsExactly("orders");
+                    assertThat(first.publish().get()).isEqualTo(opened);
+                    return tail;
+                }).when(f.runtime).startFirstTail(any(), any(), any(), any(), any(), any(), anyBoolean());
+
+                if (expanded) {
+                    assertThatThrownBy(() -> run.startCapture("flow", f.snapshot(), f.models())).isInstanceOf(RingNotOpenYet.class);
+                    verify(chains, never()).openServingEpochForStartup(eq(chain), eq(0L), eq(2L), anySet(), any());
+                } else {
+                    var ring = SrsRingbuffer.ringName(chain, "orders");
+                    var models = stores.models().publishedForNewSnapshot(chain, Map.of("orders", ring));
+                    when(consumers.startupSnapshot(eq(context), anyMap())).thenReturn(Optional.of(
+                            new SrsConsumerStore.StartupSnapshot(opened, progress, models, Map.of(ring, new SrsLogBounds(-1, -1)))));
+                    var arrived = new SrsConsumerProgress(context, 1, 1, progress.cursor(), null, null, Map.of("orders", -1L));
+                    when(consumers.startReadingAfterAndGet(context, 1, 0, Map.of("orders", -1L), PIPELINE))
+                            .thenReturn(Optional.of(arrived));
+                    run.startCapture("flow", f.snapshot(), f.models());
+                    verify(chains).openServingEpochForStartup(eq(chain), eq(0L), eq(2L), eq(tables), any());
+                    assertThat(run.captureBindings().logged().get("input").snapshotEpoch()).isOne();
+                }
+                verify(chains).openServingEpochForStartup(eq(chain), eq(0L), eq(1L), eq(tables), any());
+            }, () -> {});
+        }
+    }
+
     @Test void aFirstSharedSnapshotUsesTheExactPostArrivalConsumerReceipt() throws Exception {
         try (var f = new Fixture(ReadMode.SNAPSHOT_AND_CDC)) {
             var old = f.streamingProgress.get();

@@ -318,6 +318,7 @@ final class BoundedPipelinePreviewExecutor implements PipelinePreviewProbe, Auto
                 workerStarted = true;
             }
             PipelineResource executionPipeline = null;
+            DraftPreviewModels editModels = null;
             Throwable failure = null;
             List<Map<String, Object>> documents = List.of();
             List<Map<String, Object>> logicalDocuments = List.of();
@@ -338,8 +339,14 @@ final class BoundedPipelinePreviewExecutor implements PipelinePreviewProbe, Auto
                 PipelineResource inlined = PipelineInlining.inline(original, snapshot);
                 PipelineResource selected = selectOutput(inlined, request.outputId());
                 List<StoreBackedTargetIdentities.Resolved> identities = assessIdentities(selected, snapshot);
-                executionPipeline = isolatedPipeline(pruneToOutput(selected));
+                var pruned = pruneToOutput(selected);
                 StoreBackedDagSource dagSource = new StoreBackedDagSource(storePort, nestSettings, snapshot);
+                if (request.draftModel() != null) {
+                    var inputs = new DraftModelInputs(snapshot, storePort.schemas());
+                    dagSource = dagSource.forDraftModels(inputs);
+                    editModels = DraftPreviewModels.capture(storePort, dagSource, inputs, pruned, request.outputId(), request.draftModel(), this::checkActive);
+                }
+                executionPipeline = isolatedPipeline(pruned);
                 String sampleId = request.sampleId() == null ? request.runId() : request.sampleId();
                 sample = planner.load(request.principal(), request.pipelineId(), sampleId,
                         executionPipeline, dagSource, request.rootLimit(),
@@ -368,7 +375,7 @@ final class BoundedPipelinePreviewExecutor implements PipelinePreviewProbe, Auto
                                 "preview.trace.input." + digest(nodeId + "\u0000" + alias),
                                 nodeId, alias, traceMapName));
                 DAG dag = dagSource.previewDag(
-                        executionPipeline, inputMapName, resultMapName, traceBinding, executionId);
+                        executionPipeline, inputMapName, resultMapName, traceBinding, executionId, editModels);
                 checkActive();
                 JobConfig config = new JobConfig()
                         .setName(executionId)
@@ -410,7 +417,7 @@ final class BoundedPipelinePreviewExecutor implements PipelinePreviewProbe, Auto
                 for (Map<String, Object> node : trace) {
                     emit("step.completed", node);
                 }
-                emit("result.completed", Map.of(
+                var resultPayload = new LinkedHashMap<String, Object>(Map.of(
                         "format", resultFormat,
                         "documents", documents,
                         "logicalDocuments", logicalDocuments,
@@ -418,6 +425,8 @@ final class BoundedPipelinePreviewExecutor implements PipelinePreviewProbe, Auto
                         "rowCount", documents.size(),
                         "rootRows", sample == null ? 0 : sample.rootRows(),
                         "truncated", false));
+                if (editModels != null) resultPayload.put("models", editModels.identities());
+                emit("result.completed", resultPayload);
                 emit("run.completed", Map.of("rowCount", documents.size()));
             } finally {
                 finished.set(true);
@@ -720,7 +729,9 @@ final class BoundedPipelinePreviewExecutor implements PipelinePreviewProbe, Auto
 
         private Map<String, Object> failurePayload(Throwable problem) {
             if (problem instanceof TapstateException coded) {
-                if (coded.code() == ActuationError.PREVIEW_ASSOCIATION_KEY_DROPPED) {
+                if (coded.code() == ActuationError.PREVIEW_ASSOCIATION_KEY_DROPPED
+                        || coded.code() == io.tapstate.control.core.PipelineDraftError.REVISION_CONFLICT
+                        || coded.code() == io.tapstate.control.core.PipelineDraftError.NOT_FOUND) {
                     String message = io.tapstate.messages.MessageCatalog.bundled()
                             .render(coded.code(), coded.args()).message();
                     return Map.of("code", coded.code().code(), "reason", message, "params", coded.args());

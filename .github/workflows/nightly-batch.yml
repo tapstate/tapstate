@@ -1,6 +1,6 @@
 name: Nightly Test Batch
 run-name: >-
-  ${{ format('Nightly Test Batch ({0}) @ {1}', inputs.scope, inputs.source-sha || github.sha) }}${{ inputs.daily-slot && format(' | Daily {0}/{1}', inputs.daily-slot, inputs.generation) || '' }}
+  ${{ format('Nightly Test Batch ({0}) @ {1}', inputs.scope, inputs.source-sha || github.sha) }}${{ inputs.daily-slot && format(' | Daily {0}/{1}', inputs.daily-slot, inputs.generation) || inputs.automation-key && format(' | Auto {0}', inputs.automation-key) || '' }}
 
 on:
   workflow_dispatch:
@@ -12,6 +12,10 @@ on:
         default: both
       source-sha:
         description: Exact default-branch commit, or the current revision when empty
+        type: string
+        default: ''
+      automation-key:
+        description: Unique request identity for automated CI follow-up
         type: string
         default: ''
       daily-slot:
@@ -49,6 +53,10 @@ jobs:
           [[ "$SOURCE_SHA" =~ ^[a-f0-9]{40}$ ]]
           git merge-base --is-ancestor "$SOURCE_SHA" HEAD
           echo "sha=$SOURCE_SHA" >> "$GITHUB_OUTPUT"
+      - name: Validate the automated request identity
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B .github/scripts/nightly_batch_control.py validate-inputs
       - name: Verify and claim the daily generation
         if: inputs.daily-slot != ''
         env:
@@ -148,7 +156,7 @@ jobs:
           if-no-files-found: ignore
 
   report-combined:
-    if: ${{ !cancelled() && inputs.daily-slot == '' && inputs.scope == 'both' && github.run_attempt == '1' && needs.source.result == 'success' }}
+    if: ${{ !cancelled() && inputs.daily-slot == '' && inputs.automation-key == '' && inputs.scope == 'both' && github.run_attempt == '1' && needs.source.result == 'success' }}
     needs: [source, basic, feature]
     runs-on: ubuntu-latest
     permissions:

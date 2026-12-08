@@ -359,6 +359,11 @@ public final class MongoConnection implements AutoCloseable {
         this.verifiedSettings = clientSettings;
     }
 
+    ModelWatchTiming modelWatchTiming() {
+        if (verifiedSettings == null) throw new IllegalStateException("store connection not verified");
+        return ModelWatchTiming.forClient(verifiedSettings);
+    }
+
     /** Reuses all options and credentials of the verified endpoint in a separate driver pool. */
     MongoClient openNodeSessionClient() {
         if (verifiedSettings == null) throw new IllegalStateException("store connection not verified");

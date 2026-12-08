@@ -1,5 +1,7 @@
 package io.tapstate.e2e;
 
+import io.tapstate.testsupport.RequiresCloudReleaseInputs;
+
 import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoClients;
 import io.tapstate.adapters.mongostore.MongoHttpDiagnosticsScope;

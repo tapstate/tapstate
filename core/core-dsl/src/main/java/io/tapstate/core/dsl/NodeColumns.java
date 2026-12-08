@@ -1,15 +1,11 @@
-package io.tapstate.app;
+package io.tapstate.core.dsl;
 
 import io.tapstate.core.common.TapstateType;
-import io.tapstate.core.dsl.AggregateStepRules;
 import io.tapstate.core.dsl.aggregate.AggregateStepSpec;
 import io.tapstate.core.dsl.aggregate.ValueType;
 import io.tapstate.core.model.RollupFunction;
 import io.tapstate.core.common.NumericType;
 import io.tapstate.core.common.StringType;
-import io.tapstate.core.dsl.RowExpressions;
-import io.tapstate.core.dsl.UnwindWriteKeys;
-import io.tapstate.core.dsl.UnwindRules;
 import io.tapstate.core.model.FieldRule;
 import io.tapstate.core.model.PushElement;
 import io.tapstate.core.model.PushFormat;
@@ -102,64 +98,72 @@ import java.util.Set;
  *                      invalidating source uniqueness
  * @param legacyDecimalDeclarations the original type tokens carried by decimal values without numeric metadata
  */
-record NodeColumns(Map<String, String> columns, List<String> key, String unknownBecause,
+public record NodeColumns(Map<String, String> columns, List<String> key, String unknownBecause,
         Map<String, String> origins, boolean expanded, Map<String, NumericType> numericTypes,
         Set<String> unchangedFields, Map<String, StringType> stringTypes, List<String> unwindSourceIdFields,
         List<Set<String>> keyCandidates, Map<String, String> legacyDecimalDeclarations) {
 
-    NodeColumns(Map<String, String> columns, List<String> key, String unknownBecause,
+    public NodeColumns(Map<String, String> columns, List<String> key, String unknownBecause,
             Map<String, String> origins, boolean expanded, Map<String, NumericType> numericTypes,
             Set<String> unchangedFields, Map<String, StringType> stringTypes, List<String> unwindSourceIdFields) {
         this(columns, key, unknownBecause, origins, expanded, numericTypes, unchangedFields, stringTypes,
                 unwindSourceIdFields, key.stream().map(Set::of).toList(), Map.of());
     }
 
-    NodeColumns(Map<String, String> columns, List<String> key, String unknownBecause,
+    public NodeColumns(Map<String, String> columns, List<String> key, String unknownBecause,
             Map<String, String> origins, boolean expanded, Map<String, NumericType> numericTypes,
             Set<String> unchangedFields, Map<String, StringType> stringTypes) {
         this(columns, key, unknownBecause, origins, expanded, numericTypes, unchangedFields, stringTypes, List.of());
     }
 
-    NodeColumns(Map<String, String> columns, List<String> key, String unknownBecause,
+    public NodeColumns(Map<String, String> columns, List<String> key, String unknownBecause,
             Map<String, String> origins, boolean expanded) {
         this(columns, key, unknownBecause, origins, expanded, Map.of(), columns.keySet(), Map.of());
     }
 
-    NodeColumns(Map<String, String> columns, String unknownBecause) {
+    public NodeColumns(Map<String, String> columns, String unknownBecause) {
         this(columns, unknownBecause, Map.of());
     }
 
-    NodeColumns(Map<String, String> columns, String unknownBecause, Map<String, NumericType> numericTypes) {
+    public NodeColumns(Map<String, String> columns, String unknownBecause, Map<String, NumericType> numericTypes) {
         this(columns, unknownBecause, numericTypes, columns.keySet(), Map.of());
     }
 
-    NodeColumns(Map<String, String> columns, String unknownBecause, Map<String, NumericType> numericTypes,
+    public NodeColumns(Map<String, String> columns, String unknownBecause, Map<String, NumericType> numericTypes,
             Set<String> unchangedFields, Map<String, StringType> stringTypes) {
         this(columns, List.of(), unknownBecause, identityOrigins(columns), false,
                 numericTypes, unchangedFields, stringTypes);
     }
 
-    NodeColumns withStringTypes(Map<String, StringType> types) {
+    public NodeColumns withStringTypes(Map<String, StringType> types) {
         return new NodeColumns(columns, key, unknownBecause, origins, expanded, numericTypes, unchangedFields,
                 types, unwindSourceIdFields, keyCandidates, legacyDecimalDeclarations);
     }
 
-    NodeColumns withUnchangedFields(Set<String> fields) {
+    public NodeColumns withUnchangedFields(Set<String> fields) {
         return new NodeColumns(columns, key, unknownBecause, origins, expanded, numericTypes, fields,
                 stringTypes, unwindSourceIdFields, keyCandidates, legacyDecimalDeclarations);
     }
 
-    NodeColumns withNumericTypes(Map<String, NumericType> types) {
+    /** Physical row targets carry extra storage declarations. A whole-graph assembly starts with logical types only.
+     * A single-input Map, Filter, Union or Unwind can pass or remove these descriptors but never creates one. */
+    public NodeColumns withoutStorageDeclarations() {
+        if (numericTypes.isEmpty() && stringTypes.isEmpty() && legacyDecimalDeclarations.isEmpty()) return this;
+        return new NodeColumns(columns, key, unknownBecause, origins, expanded, Map.of(), unchangedFields,
+                Map.of(), unwindSourceIdFields, keyCandidates, Map.of());
+    }
+
+    public NodeColumns withNumericTypes(Map<String, NumericType> types) {
         return new NodeColumns(columns, key, unknownBecause, origins, expanded, types, unchangedFields,
                 stringTypes, unwindSourceIdFields, keyCandidates, legacyDecimalDeclarations);
     }
 
-    NodeColumns withLegacyDecimalDeclarations(Map<String, String> declarations) {
+    public NodeColumns withLegacyDecimalDeclarations(Map<String, String> declarations) {
         return new NodeColumns(columns, key, unknownBecause, origins, expanded, numericTypes, unchangedFields,
                 stringTypes, unwindSourceIdFields, keyCandidates, declarations);
     }
 
-    NodeColumns {
+    public NodeColumns {
         // Order-preserving rather than Map.copyOf: the declared order is the output order, and a copy
         // that loses it turns every rebuild of the same node into a differently ordered record.
         columns = Collections.unmodifiableMap(new LinkedHashMap<>(columns));
@@ -174,12 +178,12 @@ record NodeColumns(Map<String, String> columns, List<String> key, String unknown
     }
 
     /** The columns a node produces, worked out; it adds nothing to what tells its rows apart. */
-    static NodeColumns known(Map<String, String> columns) {
+    public static NodeColumns known(Map<String, String> columns) {
         return new NodeColumns(columns, List.of(), null, identityOrigins(columns), false);
     }
 
     /** The columns a node produces, and the ones of them it adds to the key of its output rows. */
-    static NodeColumns keyed(Map<String, String> columns, List<String> key) {
+    public static NodeColumns keyed(Map<String, String> columns, List<String> key) {
         return new NodeColumns(columns, key, null, identityOrigins(columns), !key.isEmpty());
     }
 
@@ -194,12 +198,12 @@ record NodeColumns(Map<String, String> columns, List<String> key, String unknown
      * that a caller walking whatever it was handed does not have to ask which of the two it got before
      * it can walk nothing.
      */
-    static NodeColumns unknown(String because) {
+    public static NodeColumns unknown(String because) {
         return new NodeColumns(Map.of(), List.of(), because, Map.of(), false);
     }
 
     /** Whether the columns are the answer, as opposed to the reason there is none. */
-    boolean known() {
+    public boolean known() {
         return unknownBecause == null;
     }
 
@@ -218,12 +222,12 @@ record NodeColumns(Map<String, String> columns, List<String> key, String unknown
      * only step handed schema changes - so for part of what it sees the question does not even apply,
      * and nothing here may work a row's shape out from one of those.
      */
-    static NodeColumns of(TransformBody body, Map<String, NodeColumns> inputs, JoinPlan compiledJoin) {
+    public static NodeColumns of(TransformBody body, Map<String, NodeColumns> inputs, JoinPlan compiledJoin) {
         return of(null, body, inputs, compiledJoin);
     }
 
     /** The same, for a caller that can say which step this is, so a refusal can name it. */
-    static NodeColumns of(String step, TransformBody body, Map<String, NodeColumns> inputs,
+    public static NodeColumns of(String step, TransformBody body, Map<String, NodeColumns> inputs,
             JoinPlan compiledJoin) {
         return switch (body) {
             case TransformBody.Js ignored ->
@@ -256,10 +260,10 @@ record NodeColumns(Map<String, String> columns, List<String> key, String unknown
      * as in SQL, and so may every field but a count: a group whose rows all carry null has no sum.
      */
     /** A node's columns as the types an aggregate step's expressions are checked against. */
-    static Map<String, ValueType> valueTypes(NodeColumns upstream) {
+    public static Map<String, ValueType> valueTypes(NodeColumns upstream) {
         Map<String, ValueType> input = new LinkedHashMap<>();
         upstream.columns().forEach((name, declared) -> {
-            TapstateType type = JoinSchemaDrift.typeOf(declared);
+            TapstateType type = DeclaredColumnType.typeOf(declared);
             NumericType numeric = upstream.numericTypes().get(name);
             input.put(name, type == TapstateType.DECIMAL
                     ? ValueType.decimal(numeric == null ? null : numeric.scale()) : ValueType.of(type));
@@ -278,7 +282,7 @@ record NodeColumns(Map<String, String> columns, List<String> key, String unknown
             boolean count = spec.fields().stream().anyMatch(field -> field.field().equals(name)
                     && (field.function() == RollupFunction.COUNT
                             || field.function() == RollupFunction.COUNT_DISTINCT));
-            columns.put(name, JoinSchemaDrift.declaredType(type.type(), !count));
+            columns.put(name, DeclaredColumnType.declaredType(type.type(), !count));
             if (type.type() == TapstateType.DECIMAL && type.scale() != null) {
                 numbers.put(name, new NumericType(null, null, null, null, null, null, 38, type.scale()));
             }
@@ -306,7 +310,7 @@ record NodeColumns(Map<String, String> columns, List<String> key, String unknown
      * inputs nobody can describe are not knowable either, and the name worth keeping is the node that
      * actually went dark rather than the one that merely could not see past it.
      */
-    static NodeColumns merged(Collection<NodeColumns> inputs) {
+    public static NodeColumns merged(Collection<NodeColumns> inputs) {
         if (inputs.isEmpty()) {
             throw new IllegalStateException("a node was worked out with no input at all; every node "
                     + "reads at least one stream, so this is a caller that wired none");
@@ -331,7 +335,7 @@ record NodeColumns(Map<String, String> columns, List<String> key, String unknown
         Map<String, String> out = new LinkedHashMap<>();
         seen.forEach((name, declared) -> out.put(name, carriedBy.get(name) == inputs.size()
                 ? declared
-                : JoinSchemaDrift.declaredType(JoinSchemaDrift.typeOf(declared), true)));
+                : DeclaredColumnType.declaredType(DeclaredColumnType.typeOf(declared), true)));
         NodeColumns first = inputs.iterator().next();
         Map<String, String> origins = new LinkedHashMap<>(first.origins());
         boolean expanded = false;
@@ -394,17 +398,17 @@ record NodeColumns(Map<String, String> columns, List<String> key, String unknown
         return inputs.stream().flatMap(input -> input.unwindSourceIdFields().stream()).distinct().toList();
     }
 
-    String unwindSourceIdField() {
+    public String unwindSourceIdField() {
         return unwindSourceIdFields.size() == 1 ? unwindSourceIdFields.getFirst() : null;
     }
 
     /** Two inputs' answers for one column: the type they agree on, and null wherever either allows it. */
     private static String reconciled(String seen, String declared) {
-        TapstateType type = JoinSchemaDrift.typeOf(seen) == JoinSchemaDrift.typeOf(declared)
-                ? JoinSchemaDrift.typeOf(seen)
+        TapstateType type = DeclaredColumnType.typeOf(seen) == DeclaredColumnType.typeOf(declared)
+                ? DeclaredColumnType.typeOf(seen)
                 : TapstateType.UNKNOWN;
-        return JoinSchemaDrift.declaredType(type,
-                JoinSchemaDrift.nullableOf(seen) || JoinSchemaDrift.nullableOf(declared));
+        return DeclaredColumnType.declaredType(type,
+                DeclaredColumnType.nullableOf(seen) || DeclaredColumnType.nullableOf(declared));
     }
 
     /**
@@ -447,11 +451,11 @@ record NodeColumns(Map<String, String> columns, List<String> key, String unknown
         Map<String, String> out = new LinkedHashMap<>(upstream.columns());
         if (out.containsKey(unwind.path())) {
             out.put(unwind.path(),
-                    JoinSchemaDrift.declaredType(elementType(unwind.elementType()), true));
+                    DeclaredColumnType.declaredType(elementType(unwind.elementType()), true));
         }
         if (unwind.includeArrayIndex() != null) {
             out.put(unwind.includeArrayIndex(),
-                    JoinSchemaDrift.declaredType(TapstateType.INT64, mayBeEmpty));
+                    DeclaredColumnType.declaredType(TapstateType.INT64, mayBeEmpty));
         }
         // The element's own identifying field is written beside the element as a column of its own,
         // because a key is addressed at the target by column and this one would otherwise be a name
@@ -462,7 +466,7 @@ record NodeColumns(Map<String, String> columns, List<String> key, String unknown
         // field of it either.
         if (unwind.elementKey() != null) {
             out.put(unwind.elementKey(),
-                    JoinSchemaDrift.declaredType(TapstateType.UNKNOWN, mayBeEmpty));
+                    DeclaredColumnType.declaredType(TapstateType.UNKNOWN, mayBeEmpty));
         }
         // Whatever the nodes above added stays added: a second expansion identifies its rows by its
         // own locator and the first one's together, and falling back to the table's own key would be
@@ -565,7 +569,7 @@ record NodeColumns(Map<String, String> columns, List<String> key, String unknown
         }
         Map<String, String> columns = new LinkedHashMap<>();
         for (OutputField field : compiledJoin.outputFields()) {
-            columns.put(field.name(), JoinSchemaDrift.declaredType(field));
+            columns.put(field.name(), DeclaredColumnType.declaredType(field));
         }
         return known(columns);
     }
@@ -574,7 +578,7 @@ record NodeColumns(Map<String, String> columns, List<String> key, String unknown
      * The column rule for a push format, currently exercised only by rule tests because push delivery
      * is not assembled. An omitted format selects the envelope rule.
      */
-    static NodeColumns of(PushElement element, NodeColumns upstream) {
+    public static NodeColumns of(PushElement element, NodeColumns upstream) {
         return switch (element.format()) {
             // The envelope wraps the row in metadata rather than reshaping it, so the row travels on
             // with the columns it arrived with. The wrapper's own names are not among them: they
@@ -598,7 +602,7 @@ record NodeColumns(Map<String, String> columns, List<String> key, String unknown
      * policy of its own - whether the shape is held to and how it may move - but a policy says what
      * happens to a shape rather than what the shape is, so nothing there is read here.
      */
-    static NodeColumns of(ViewBlock view, NodeColumns upstream) {
+    public static NodeColumns of(ViewBlock view, NodeColumns upstream) {
         return switch (view) {
             case ViewBlock.Inline ignored -> upstream;
             case ViewBlock.Use use -> throw notExpanded("view", use.use());
@@ -610,7 +614,7 @@ record NodeColumns(Map<String, String> columns, List<String> key, String unknown
      * is not assembled and these definitions must not acquire placeholder model records. The switch
      * remains exhaustive so a new serve shape requires an explicit enumeration rule.
      */
-    static List<PushElement> pushNodesOf(ServeBlock serve) {
+    public static List<PushElement> pushNodesOf(ServeBlock serve) {
         return switch (serve) {
             case ServeBlock.Inline inline -> inline.push() == null ? List.of() : inline.push();
             case ServeBlock.Use use -> throw notExpanded("serve", use.use());
@@ -673,11 +677,11 @@ record NodeColumns(Map<String, String> columns, List<String> key, String unknown
                 // A literal is the one column here that is known not to be absent: it is the same
                 // written-down value on every row.
                 case FieldRule.Literal literal ->
-                        out.put(output, JoinSchemaDrift.declaredType(literalType(literal.value()), false));
+                        out.put(output, DeclaredColumnType.declaredType(literalType(literal.value()), false));
                 // Nullable, always: an expression over a column that may be absent may itself yield
                 // nothing, and no part of the expression language says otherwise.
                 case FieldRule.Computed computed -> {
-                    out.put(output, JoinSchemaDrift.declaredType(
+                    out.put(output, DeclaredColumnType.declaredType(
                             RowExpressions.typedValueType(computed.celExpr(), upstreamTypes), true));
                     keepMovedDescriptors(output, computed.celExpr(), upstream, numbers, strings, decimals);
                 }
@@ -783,7 +787,7 @@ record NodeColumns(Map<String, String> columns, List<String> key, String unknown
      * not one of these is unknown rather than the closest of them, for the same reason a computed
      * value outside the expression language's own types is.
      */
-    static TapstateType literalType(Object value) {
+    public static TapstateType literalType(Object value) {
         return switch (value) {
             case Boolean ignored -> TapstateType.BOOLEAN;
             case String ignored -> TapstateType.STRING;
@@ -797,7 +801,7 @@ record NodeColumns(Map<String, String> columns, List<String> key, String unknown
     /** The upstream columns as the expression checker wants them: the type alone, without the null. */
     private static Map<String, TapstateType> typesOf(NodeColumns upstream) {
         Map<String, TapstateType> types = new LinkedHashMap<>();
-        upstream.columns().forEach((name, declared) -> types.put(name, JoinSchemaDrift.typeOf(declared)));
+        upstream.columns().forEach((name, declared) -> types.put(name, DeclaredColumnType.typeOf(declared)));
         return types;
     }
 

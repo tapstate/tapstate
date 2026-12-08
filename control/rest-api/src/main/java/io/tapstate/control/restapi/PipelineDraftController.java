@@ -1,6 +1,7 @@
 package io.tapstate.control.restapi;
 
 import io.tapstate.control.core.ControlError;
+import io.tapstate.control.core.DraftNodeModels;
 import io.tapstate.control.core.PipelineDraftError;
 import io.tapstate.control.core.PipelineDraftService;
 import io.tapstate.core.common.TapstateException;
@@ -37,8 +38,10 @@ class PipelineDraftController {
 
     private final ObjectProvider<PipelineDraftService> service;
     private final ObjectMapper json;
+    private final ObjectProvider<DraftNodeModels> models;
 
-    PipelineDraftController(ObjectProvider<PipelineDraftService> service, ObjectMapper json) {
+    PipelineDraftController(ObjectProvider<PipelineDraftService> service, ObjectMapper json, ObjectProvider<DraftNodeModels> models) {
+        this.models = models;
         this.service = Objects.requireNonNull(service, "service");
         this.json = Objects.requireNonNull(json, "json");
     }
@@ -79,8 +82,8 @@ class PipelineDraftController {
         PipelineDraft created = service().find(id).orElseThrow(() -> error(PipelineDraftError.NOT_FOUND, id));
         URI location = UriComponentsBuilder.fromPath("/api/pipelines/{id}/draft")
                 .buildAndExpand(id).encode().toUri();
-        return ResponseEntity.created(location)
-                .eTag(etag(created.revision())).body(PipelineDraftJson.write(json, created));
+        return ConditionalHttpHeaders.created(location, etag(created.revision()),
+                PipelineDraftJson.write(json, created));
     }
 
     @Verb("pipeline-draft.replace")
@@ -113,25 +116,54 @@ class PipelineDraftController {
         long expected = body == null ? currentRevision(id) : number(body.get("revision"), "revision");
         PipelineResource artifact;
         if (body != null && body.containsKey("candidate")) {
-            if (!(body.get("candidate") instanceof Map<?, ?> raw)) {
-                throw new TapstateException(ControlError.MALFORMED_REQUEST,
-                        Map.of("reason", "candidate must be a draft object"), null);
-            }
-            Map<String, Object> candidate = new java.util.LinkedHashMap<>();
-            raw.forEach((key, value) -> {
-                if (!(key instanceof String field)) {
-                    throw new TapstateException(ControlError.MALFORMED_REQUEST,
-                            Map.of("reason", "candidate field names must be strings"), null);
-                }
-                candidate.put(field, value);
-            });
             artifact = service().previewCandidate(id,
-                    parse(candidate, id, expected, AuthenticatedCaller.subject()));
+                    parseCandidate(id, expected, body.get("candidate")));
         } else {
             artifact = service().preview(id, expected);
         }
         return Map.of("pipelineId", id, "revision", expected, "artifact", artifact,
                 "dsl", new CanonicalWriter().write(artifact));
+    }
+
+    @Verb("pipeline-draft.node-models")
+    @PostMapping("/pipelines/{id}/draft:node-models")
+    DraftNodeModels.Answer nodeModels(@PathVariable("id") String id, @RequestBody Map<String, Object> body) {
+        long revision = number(body.get("revision"), "revision");
+        if (!(body.get("nodeIds") instanceof List<?> values) || values.isEmpty() || values.size() > 1024) {
+            throw malformed("nodeIds must select between 1 and 1024 nodes");
+        }
+        var ids = new java.util.LinkedHashSet<String>();
+        for (var value : values) {
+            if (!(value instanceof String node) || node.isBlank() || node.length() > 512) throw malformed("invalid node id");
+            ids.add(node);
+        }
+        String table = null;
+        if (body.get("table") != null) {
+            if (!(body.get("table") instanceof String name) || name.isBlank()) throw malformed("table must be a nonblank name");
+            table = name;
+        }
+        boolean unsaved = body.get("candidate") != null;
+        var candidate = unsaved ? parseCandidate(id, revision, body.get("candidate")) : null;
+        var draft = service().modelCandidate(id, revision, candidate);
+        // Transient identity covers the whole submitted edit, including changes at the same saved revision.
+        var identity = unsaved ? body.get("candidate") : Map.of("pipelineId", id, "revision", revision);
+        String fingerprint = io.tapstate.core.model.canonical.CanonicalHash.ofText(json.writer()
+                .with(tools.jackson.databind.SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS).writeValueAsString(identity));
+        return unsaved ? models.getObject().candidate(draft, ids, fingerprint, table) : models.getObject().saved(draft, ids, fingerprint, table);
+    }
+
+    private PipelineDraft parseCandidate(String id, long revision, Object value) {
+        if (!(value instanceof Map<?, ?> raw)) throw malformed("candidate must be a draft object");
+        Map<String, Object> candidate = new java.util.LinkedHashMap<>();
+        raw.forEach((key, fieldValue) -> {
+            if (!(key instanceof String field)) throw malformed("candidate field names must be strings");
+            candidate.put(field, fieldValue);
+        });
+        return parse(candidate, id, revision, AuthenticatedCaller.subject());
+    }
+
+    private static TapstateException malformed(String reason) {
+        return new TapstateException(ControlError.MALFORMED_REQUEST, Map.of("reason", reason), null);
     }
 
     @Verb("pipeline-draft.publish")
@@ -164,11 +196,11 @@ class PipelineDraftController {
                 AuthenticatedCaller.subject(), id, expected, (String) hash);
         refuse(outcome, id);
         PipelineDraft rebased = service().find(id).orElseThrow(() -> error(PipelineDraftError.NOT_FOUND, id));
-        return ResponseEntity.ok().eTag(etag(rebased.revision())).body(PipelineDraftJson.write(json, rebased));
+        return ConditionalHttpHeaders.ok(etag(rebased.revision()), PipelineDraftJson.write(json, rebased));
     }
 
     private ResponseEntity<Map<String, Object>> response(PipelineDraft draft) {
-        return ResponseEntity.ok().eTag(etag(draft.revision())).body(PipelineDraftJson.write(json, draft));
+        return ConditionalHttpHeaders.ok(etag(draft.revision()), PipelineDraftJson.write(json, draft));
     }
 
     private static Map<String, Object> summaryJson(PipelineDraftSummary draft) {

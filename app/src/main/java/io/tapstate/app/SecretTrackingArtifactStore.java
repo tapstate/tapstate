@@ -125,6 +125,10 @@ final class SecretTrackingArtifactStore implements ArtifactStore {
         return trackedRead(() -> delegate.get(id), Optional::stream);
     }
 
+    @Override public Map<String, Resource> getAll(java.util.Set<String> ids) {
+        return trackedRead(() -> delegate.getAll(ids), rows -> rows.values().stream());
+    }
+
     @Override public Optional<io.tapstate.spi.store.SourceBindingSnapshot> sourceBinding(String id) {
         return trackedRead(() -> delegate.sourceBinding(id), value -> value.stream().map(binding -> binding.source()));
     }

@@ -57,6 +57,8 @@ final class RelationalNestWindow {
             var samples = new ArrayList<Map<String, Object>>();
             var markerStarts = new LinkedHashMap<Integer, Long>();
             var commits = new HashMap<String, Long>();
+            var pressure = new BenchmarkCdcPressure(evidence, () -> frontiers(cache), rate, seconds);
+            pressure.begin("measurement");
             long start = System.nanoTime();
             long startWrites = watch.writesThrough(start);
             long deadline = start + seconds * SECOND;
@@ -82,12 +84,20 @@ final class RelationalNestWindow {
                     watch.assertHealthy();
                     var sample = frontiers(cache);
                     long total = committed + 2L * markerStarts.size();
+                    var inputs = new HashMap<>(commits);
+                    inputs.merge("cust_mst", (long) markerStarts.size(), Long::sum);
+                    inputs.merge("CARD_MST", (long) markerStarts.size(), Long::sum);
+                    pressure.record(System.nanoTime() - start, inputs, committed, sample);
                     samples.add(sampled(start, watch, startWrites, baseline, sample, total, committed));
                 }
             }
             pauseUntil(deadline);
             long stop = System.nanoTime();
             var stopFrontier = frontiers(cache);
+            var finalInputs = new HashMap<>(commits);
+            finalInputs.merge("cust_mst", (long) markerStarts.size(), Long::sum);
+            finalInputs.merge("CARD_MST", (long) markerStarts.size(), Long::sum);
+            pressure.record(deadline - start, finalInputs, committed, stopFrontier);
             long stopWrites = watch.writesThrough(deadline) - startWrites;
             long measuredInputs = committed + 2L * markerStarts.size();
             evidence.result.put("window_business_offered", offered);
@@ -207,28 +217,32 @@ final class RelationalNestWindow {
     private record Mutation(String table, String sql, boolean mysql) {}
 
     private static Frontiers frontiers(MongoDatabase cache) {
+        return frontiers(cache, TABLES);
+    }
+
+    static Frontiers frontiers(MongoDatabase cache, Set<String> tables) {
         var heads = new HashMap<String, Long>();
         var reads = new HashMap<String, Long>();
         var confirmations = new HashMap<String, Long>();
         for (var row : SRS_LOG_BOUNDS.on(cache).find().projection(new Document("largestSequence", 1))) {
             if (!(row.get("_id") instanceof String id)) continue;
             String table = id.substring(id.lastIndexOf('.') + 1);
-            if (TABLES.contains(table)) heads.put(table, seq(row, "largestSequence"));
+            if (tables.contains(table)) heads.put(table, seq(row, "largestSequence"));
         }
         for (var row : CACHE_SRS_CONSUMER_OFFSETS.on(cache).find()) {
             var progress = row.get("progress", Document.class);
             if (progress == null) continue;
-            readProgress(progress, "perTableSeq", reads, false);
-            readProgress(progress, "sinkAckedByTable", confirmations, true);
-            readProgress(row, "ringDoneThrough", confirmations, false);
+            readProgress(progress, "perTableSeq", reads, false, tables);
+            readProgress(progress, "sinkAckedByTable", confirmations, true, tables);
+            readProgress(row, "ringDoneThrough", confirmations, false, tables);
         }
         return new Frontiers(heads, reads, confirmations);
     }
 
-    private static void readProgress(Document doc, String field, Map<String, Long> target, boolean nested) {
+    private static void readProgress(Document doc, String field, Map<String, Long> target, boolean nested, Set<String> tables) {
         for (var entry : doc.getList(field, Document.class, List.of())) {
             String name = entry.getString("table");
-            if (TABLES.contains(name)) {
+            if (tables.contains(name)) {
                 Document place = nested ? entry.get("position", Document.class) : entry;
                 if (place != null) target.merge(name, seq(place, "sequence"), Math::max);
             }

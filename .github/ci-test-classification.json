@@ -1138,6 +1138,12 @@
     },
     {
       "module": "app",
+      "class": "io.tapstate.app.DraftModelSaveRefreshIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: L3 editable-model behavior spans a native save, background refresh, cache recovery, authenticated query and Jet preview. It asserts refreshed outputs and stable independent branches."
+    },
+    {
+      "module": "app",
       "class": "io.tapstate.app.DurableSinkAcknowledgementFenceIT",
       "nightly": "feature",
       "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. theSameExecutionKeepsAcknowledgingAfterItsTopologyRevisionChanges, anAcknowledgementAlreadyInFlightCannotAdvanceAfterItsRunIsSuperseded"
@@ -1885,6 +1891,12 @@
       "class": "io.tapstate.e2e.APositionSaysWhichPositionItIsIT",
       "nightly": "feature",
       "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. theRecordedPositionNamesItselfAndTheUnrecordedOnesAreNamedToo"
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.APublishedModelAgreesWithTheStartedMapIT",
+      "nightly": "basic",
+      "reason": "R-BASIC: B-CORE, L3 product gap. Published Map output, authenticated model query, start pin and written target must agree for the same captured source model."
     },
     {
       "module": "e2e",
@@ -2910,7 +2922,7 @@
       "module": "e2e",
       "class": "io.tapstate.e2e.OldBinaryRefusesNewStoreIT",
       "nightly": "feature",
-      "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. aBinaryFromTheReleaseLineWillNotOpenAStoreThisBuildHasMigrated"
+      "reason": "R-FEATURE: Extended integration contract; a published binary refuses CONFIG after a real maintenance activation and can read the restored backup. aBinaryFromTheReleaseLineWillNotOpenAStoreThisBuildHasMigrated"
     },
     {
       "module": "e2e",
@@ -3246,6 +3258,13 @@
       "example": "examples/a-large-recompute-finishes-after-the-input-stops/spec.e2e.yml",
       "nightly": "feature",
       "reason": "R-FEATURE: Extended combination, boundary or failure contract. - cdc: { shop_db.customers: { update: { where: { id: 1 }, set: { name: adelaide } } } }"
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.PublishedExamplesIT",
+      "example": "examples/a-map-renames-an-order-key/spec.e2e.yml",
+      "nightly": "basic",
+      "reason": "R-BASIC: The shared Map graph renames the order key and writes the final field values without leaving the original id field."
     },
     {
       "module": "e2e",
@@ -3953,7 +3972,13 @@
       "module": "e2e",
       "class": "io.tapstate.e2e.UpgradeFromPublishedImageIT",
       "nightly": "feature",
-      "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. aStoreTheReleasedBuildWroteBecomesWhatAFreshInstallOfThisBuildWouldHave"
+      "reason": "R-FEATURE: Extended integration contract; released native upgrade continues delivery, and the real legacy layout is refused without writes. aStoreTheReleasedBuildWroteBecomesWhatAFreshInstallOfThisBuildWouldHave, aRealLegacyStoreIsRefusedWithoutBeingChanged"
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.ValidationAdmissionKeepsPipelineObservationIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: Three real validation methods overlap one held CDC observation and exercise independent admission, monitoring, and delivery."
     },
     {
       "module": "e2e",

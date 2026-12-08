@@ -4,7 +4,7 @@ import io.tapstate.benchmarks.PerfCase;
 
 @PerfCase(
         id = "nest.snapshot.banking.deep",
-        version = 1,
+        version = 2,
         description = "Load twelve related PostgreSQL tables into customer documents with four levels of nesting.",
         group = "nest", operators = {"nest"},
         phase = "snapshot", mode = "snapshot", profile = "standard", profileVersion = 1,
@@ -15,7 +15,7 @@ import io.tapstate.benchmarks.PerfCase;
 )
 @PerfCase(
         id = "nest.live.customer360.sustained",
-        version = 1,
+        version = 2,
         description = "Measure sustained PostgreSQL and MySQL CDC across six customer tables, including backlog and drain.",
         group = "nest", operators = {"nest"},
         phase = "cdc", mode = "live-latency", profile = "standard", profileVersion = 1,

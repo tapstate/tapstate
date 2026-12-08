@@ -42,6 +42,17 @@ tags and manual dispatch always retain full CI, including documentation-only
 commits. The routing fixtures run in the planner; workflow shape controls retain
 the full suite and required check names.
 
+## Editable Pipeline models
+
+The app PR/main integration shard runs `DraftModelSaveRefreshIT` against MongoDB.
+The source-swap case counts actual column derivations after saving a draft. The
+affected Filter must run once and the independent Filter must run zero times.
+The HTTP case compares the selected model ID with a Jet sample preview and
+counts database commands for saved, cold and warm queries. It exercises cursor
+continuation on a 130-table source. The Mongo integration shard checks calculation
+lease takeover and retention of current and pending snapshots. Track longer
+running latency trends in Nightly. The PR assertions cover operation counts.
+
 ## Hundred-table verification
 
 `AHundredTablesShareTheSinksWritersIT` runs in the default verification inventory.
@@ -88,6 +99,14 @@ suite workflows still support individual diagnostics, including `reactor-only`
 and an earlier pinned `source-sha` with a split policy. For older source revisions,
 use the original full scope of the legacy, manual-only `nightly-test.yml`.
 Nightly stores Actions artifacts; publication and registration belong to release.
+
+An automated CI follow-up supplies a canonical UUID in `automation-key`,
+`scope=both` and an exact default-branch `source-sha`. The request cannot also
+select a daily slot or generation. Both source artifacts retain the same
+`automation_key` and actual tested source. Its title includes `Auto <UUID>`
+so a dispatcher can reconcile a request whose response was lost. These batches
+run Basic and Feature and produce no performance handoff or batch messages.
+The report consumer also excludes this explicit purpose during fallback recovery.
 
 Release requires complete first-attempt Basic and Feature evidence for the same
 pinned commit and the default upstream connector-input mode. It reuses eligible

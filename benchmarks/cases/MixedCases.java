@@ -4,7 +4,7 @@ import io.tapstate.benchmarks.PerfCase;
 
 @PerfCase(
         id = "mixed.snapshot.double-map.standard",
-        version = 1,
+        version = 2,
         description = "Run two separately identified Map nodes with a Filter and a script.",
         group = "mixed",
         operators = {"map", "filter", "js"},
