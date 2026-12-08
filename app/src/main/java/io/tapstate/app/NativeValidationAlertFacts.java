@@ -122,7 +122,8 @@ final class NativeValidationAlertFacts implements AutoCloseable {
             var reference = new ValidationReports.Reference(start.task().pipelineId(), start.task().taskId(),
                     start.run().mode(), start.run().runId(), start.task().generation(), start.sequence());
             var diagnosis = configuration.validationReports(active).find(reference).map(ValidationReports.Snapshot::failure).orElse(null);
-            return terminal(known, Source.SUCCESSOR, diagnosis);
+            terminal(known, Source.SUCCESSOR, diagnosis);
+            return true;
         });
     }
 
@@ -130,26 +131,32 @@ final class NativeValidationAlertFacts implements AutoCloseable {
         return known != null && known.retired() && known.state() == ValidationRunState.FAILED && known.endedAt() != null;
     }
 
-    private boolean terminal(ValidationControlStore.Status known, Source source, ValidationReportMetadata.Failure diagnosis) {
+    private void terminal(ValidationControlStore.Status known, Source source, ValidationReportMetadata.Failure diagnosis) {
         var start = known.run().admission();
         var attempt = Occurrence.command(start.task(), start.run().mode(), start.commandId());
-        return verify(new Failure(attempt, source, start.configurationRevision(), start.run().runId(), known.endedAt(), start,
+        verify(new Failure(attempt, source, start.configurationRevision(), start.run().runId(), known.endedAt(), start,
                 diagnosis == null ? null : diagnosis.code(), diagnosis, 0), null);
     }
 
-    private boolean verify(Failure fact, Long scheduleRevision) {
+    private void verify(Failure fact, Long scheduleRevision) {
         var floor = configuration.validationFullRecoveryFloor(fact.occurrence.task(), scheduleRevision, active);
-        if (floor.isEmpty()) return true;
+        if (floor.isEmpty()) return;
         synchronized (this) {
-            if (closed) return true;
+            if (closed) return;
             if (!failures.containsKey(fact.occurrence) && failures.size() == MAX_FAILURES) {
                 incomplete = true;
-                return true;
+                return;
             }
             failures.merge(fact.occurrence, new Failure(fact.occurrence, fact.source, fact.revision, fact.runId,
                     fact.occurredAt, fact.original, fact.originalCode, fact.localDiagnosis, floor.orElseThrow()), Failure::combine);
-            return true;
         }
+    }
+
+    private void submit(Runnable capture) {
+        submit(() -> {
+            capture.run();
+            return true;
+        });
     }
 
     private synchronized void submit(BooleanSupplier capture) {
