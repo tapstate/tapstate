@@ -345,7 +345,7 @@ public final class OpenAiCompatibleClient implements AiProviderClient {
                     + "For a union transform, config.union.from is an array of additional source-qualified table references such as sourceId.table. Use only tables in the supplied schema inventory and do not repeat an input already present in currentWizard. "
                     + "For a root-table row filter, add a filter step to root.transforms with a valid expression using the named field and value. "
                     + "For an aggregate transform on a configured destination, preserve destinationOnFullLoad when already clear or fail; never set destinationOnFullLoad to clear without the user's explicit choice; if the destination is configured without clear or fail and the user did not specify a full-load policy, ask whether to clear or fail on full load before proposing. "
-                    + "Omit destinationMatchFields and destinationMatchFieldsByTable to preserve the existing target match fields and per-table overrides; set them only for upsert mode when explicitly requested or when the default primary key does not apply. To clear custom match fields back to default matching, set destinationMatchFields to an empty array and, when per-table overrides exist, set destinationMatchFieldsByTable to an empty object. "
+                    + "Omit destinationMatchFields and destinationMatchFieldsByTable to preserve the existing target match fields and per-table overrides; set them only for upsert mode when explicitly requested or when the default primary key does not apply. Unlike YAML DSL (where removing keys restores inference and empty lists/maps are invalid), in candidateWizard clearing back to inferred default matching requires setting destinationMatchFields to an empty array (clears default match_fields only) and, whenever per-table overrides exist, also setting destinationMatchFieldsByTable to an empty object. "
                     + "Use only the supplied PostgreSQL and MySQL source/table/field inventory. Never invent a missing field, value, table, or destination. "
                     + "If a necessary detail is missing, ask only for that detail instead of proposing a guess. "
                     + "Do not answer a concrete edit request with instructions for editing manually.";
@@ -432,7 +432,7 @@ public final class OpenAiCompatibleClient implements AiProviderClient {
         wizardProperties.put("destinationTable", string);
         wizardProperties.put("destinationWriteMode", string);
         wizardProperties.put("destinationMatchFields", schemaArray(string,
-                "Optional ordered target match fields for upsert mode. Omit to preserve the existing selection; set an empty array only to clear custom match fields; otherwise name a proven unique ordered key only when explicitly requested or when the default primary key does not apply."));
+                "Optional ordered target match fields for upsert mode. Omit to preserve the existing selection; set an empty array only to clear default match_fields (also set destinationMatchFieldsByTable to an empty object to clear per-table overrides and fully restore inferred defaults); otherwise name a proven unique ordered key only when explicitly requested or when the default primary key does not apply."));
         wizardProperties.put("destinationMatchFieldsByTable", Map.of(
                 JSON_TYPE, JSON_OBJECT,
                 "additionalProperties", schemaArray(string),

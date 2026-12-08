@@ -805,7 +805,8 @@ class OpenAiCompatibleClientTest {
             List<Map<String, Object>> messages = (List<Map<String, Object>>) request.get("messages");
             assertThat(String.valueOf(messages.getFirst().get("content")))
                     .contains("destinationMatchFields", "destinationMatchFieldsByTable",
-                            "set destinationMatchFieldsByTable to an empty object",
+                            "Unlike YAML DSL", "clears default match_fields only",
+                            "setting destinationMatchFieldsByTable to an empty object",
                             "required on every relation", "empty array for flatten",
                             "Do not set legacy arrayKey for new relations");
             List<Map<String, Object>> tools = (List<Map<String, Object>>) request.get("tools");
@@ -820,7 +821,8 @@ class OpenAiCompatibleClientTest {
             assertThat(matchFields).containsEntry("type", "array")
                     .containsEntry("items", Map.of("type", "string"));
             assertThat(String.valueOf(matchFields.get("description")))
-                    .contains("upsert", "Omit to preserve");
+                    .contains("upsert", "Omit to preserve", "clear default match_fields",
+                            "destinationMatchFieldsByTable to an empty object");
             Map<String, Object> matchFieldsByTable = (Map<String, Object>) properties.get("destinationMatchFieldsByTable");
             assertThat(matchFieldsByTable).containsEntry("type", "object")
                     .containsEntry("additionalProperties", Map.of("type", "array", "items", Map.of("type", "string")));
