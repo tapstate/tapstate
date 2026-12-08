@@ -442,6 +442,11 @@ public final class PipelineConverger {
                 // Record first, then actuate: the store is the source of truth and Jet is subordinate, so the
                 // fenced write lands the intent durably before the job side is driven to match it.
                 try {
+                    // A new definition can require reassembly even after a completed keeping stop.
+                    if (requirePreparedState && !purgeState && from == PipelineState.STOPPED
+                            && target == PipelineState.RUNNING && state instanceof ScopedPipelineStateStore scoped) {
+                        scoped.recordStoppedStart(applied.next());
+                    }
                     if (stopBeforePublication) actuator.clearStopped(pipelineId);
                     else actuate(pipelineId, from, target, purgeState, rebuild);
                 } catch (TapstateException refused) {

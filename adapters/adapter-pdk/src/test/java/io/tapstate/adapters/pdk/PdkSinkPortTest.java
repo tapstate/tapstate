@@ -79,6 +79,96 @@ class PdkSinkPortTest {
     }
 
     @Test
+    void failedWriterOpenClosesWriterAndReleasesSharedLeaseOnce(@TempDir Path dir) throws Exception {
+        var failInitJar = Synthetic.lifecycleSinkThatFailsToStart(dir, dir.resolve("open-lifecycle.txt"));
+        var closedObservers = new AtomicInteger();
+        var observer = new io.tapstate.spi.capture.SourceOperationObserver() {
+            @Override public void completed(Capability capability, Throwable failure) {}
+            @Override public void close() { closedObservers.incrementAndGet(); }
+        };
+        var failInitPort = new PdkSinkPort(provisioner(failInitJar, "synthetic.FailingLifecycleSink"))
+                .withOperationObserver(observer);
+        assertThatThrownBy(() -> failInitPort.open(configWithTarget(target())))
+                .isInstanceOfSatisfying(TapstateException.class,
+                        failure -> assertThat(failure.code()).isEqualTo(ConnectorError.WRITE_FAILED));
+        assertThat(closedObservers).hasValue(1);
+
+        var countingJar = Synthetic.countingSink(dir);
+        var invalidDecimal = new TargetTable("t1", List.of(new TargetField("amount", "decimal", false,
+                io.tapstate.core.common.TapstateType.DECIMAL)));
+        var unsharedPort = new PdkSinkPort(provisioner(countingJar, "synthetic.CountingSink"))
+                .withOperationObserver(observer);
+        assertThatThrownBy(() -> unsharedPort.open(configWithTarget(invalidDecimal), Map.of("t1", invalidDecimal)))
+                .isInstanceOfSatisfying(TapstateException.class,
+                        failure -> assertThat(failure.code()).isEqualTo(ConnectorError.WRITE_FAILED));
+        assertThat(closedObservers).hasValue(2);
+
+        var shareSafeRef = new ConnectorRef(List.of(countingJar), "synthetic.CountingSink", "2.0.8", null, null,
+                "b".repeat(64), true);
+        var sharing = new SharedSinkConnectors();
+        var node = new io.tapstate.core.model.PipelineNode("flow", "sink");
+        var sharedPort = new PdkSinkPort(id -> shareSafeRef, null, sharing)
+                .withOperationObserver(observer);
+        var sharedConfig = new SinkConfig("demo", Map.of(), WriteMode.UPSERT, DdlPolicy.FAIL, null, node);
+        assertThatThrownBy(() -> sharedPort.openPrepared(sharedConfig, Map.of("t1", invalidDecimal)))
+                .isInstanceOfSatisfying(TapstateException.class,
+                        failure -> assertThat(failure.code()).isEqualTo(ConnectorError.WRITE_FAILED));
+        assertThat(sharing.holders(node, "demo", shareSafeRef)).isZero();
+        assertThat(closedObservers).hasValue(3);
+    }
+
+    @Test
+    void failedWriterOpenPreservesPrimaryFailureWhenWriterCloseAlsoThrows(@TempDir Path dir) throws Exception {
+        var countingJar = Synthetic.countingSink(dir);
+        var invalidDecimal = new TargetTable("t1", List.of(new TargetField("amount", "decimal", false,
+                io.tapstate.core.common.TapstateType.DECIMAL)));
+        var closeBoom = new IllegalStateException("observer close failed");
+        var throwingObserver = new io.tapstate.spi.capture.SourceOperationObserver() {
+            @Override public void completed(Capability capability, Throwable failure) {}
+            @Override public void close() { throw closeBoom; }
+        };
+
+        var unsharedPort = new PdkSinkPort(provisioner(countingJar, "synthetic.CountingSink"))
+                .withOperationObserver(throwingObserver);
+        assertThatThrownBy(() -> unsharedPort.open(configWithTarget(invalidDecimal), Map.of("t1", invalidDecimal)))
+                .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                    assertThat(failure.code()).isEqualTo(ConnectorError.WRITE_FAILED);
+                    assertThat(failure.getSuppressed()).containsExactly(closeBoom);
+                });
+
+        var shareSafeRef = new ConnectorRef(List.of(countingJar), "synthetic.CountingSink", "2.0.8", null, null,
+                "c".repeat(64), true);
+        var sharing = new SharedSinkConnectors();
+        var node = new io.tapstate.core.model.PipelineNode("flow", "sink");
+        var sharedPort = new PdkSinkPort(id -> shareSafeRef, null, sharing)
+                .withOperationObserver(throwingObserver);
+        var sharedConfig = new SinkConfig("demo", Map.of(), WriteMode.UPSERT, DdlPolicy.FAIL, null, node);
+        assertThatThrownBy(() -> sharedPort.openPrepared(sharedConfig, Map.of("t1", invalidDecimal)))
+                .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                    assertThat(failure.code()).isEqualTo(ConnectorError.WRITE_FAILED);
+                    assertThat(failure.getSuppressed()).containsExactly(closeBoom);
+                });
+        assertThat(sharing.holders(node, "demo", shareSafeRef)).isZero();
+
+        var codedFailure = new TapstateException(ConnectorError.TARGET_IDENTITY_CHECK_FAILED,
+                Map.of("connector", "demo", "table", "t1", "detail", "bad key"), null);
+        io.tapstate.spi.store.KeyedStateStore failingState = new io.tapstate.spi.store.KeyedStateStore() {
+            @Override public java.util.Optional<byte[]> load(String namespace, String key) { throw codedFailure; }
+            @Override public void save(String namespace, String key, byte[] state) { throw codedFailure; }
+            @Override public java.util.Optional<byte[]> saveIfAbsent(String namespace, String key, byte[] state) { throw codedFailure; }
+            @Override public void delete(String namespace, String key) { throw codedFailure; }
+            @Override public void dropNamespace(String namespace) { throw codedFailure; }
+            @Override public long count(String namespace) { throw codedFailure; }
+        };
+        var unsharedCoded = new PdkSinkPort(provisioner(countingJar, "synthetic.CountingSink"), failingState)
+                .withOperationObserver(throwingObserver);
+        var codedConfig = new SinkConfig("demo", Map.of(), WriteMode.UPSERT, DdlPolicy.FAIL, target(), node);
+        assertThatThrownBy(() -> unsharedCoded.open(codedConfig, Map.of("t1", target())))
+                .isSameAs(codedFailure)
+                .satisfies(failure -> assertThat(failure.getSuppressed()).containsExactly(closeBoom));
+    }
+
+    @Test
     void targetPreparationReportsItsActualInitializationFailure(@TempDir Path dir) throws Exception {
         var jar=Synthetic.lifecycleSinkThatFailsToStart(dir,dir.resolve("lifecycle.txt"));
         var observed=new java.util.ArrayList<Throwable>();
@@ -87,6 +177,96 @@ class PdkSinkPortTest {
         assertThatThrownBy(()->port.prepare(configWithTarget(target()),Map.of("t1",target())))
                 .isInstanceOf(TapstateException.class);
         assertThat(observed).hasSize(1);assertThat(observed.getFirst()).hasMessageContaining("the target refused the connection");
+    }
+
+    @Test
+    void refusesDocumentIdMutationsBeforeAnySelectedBatchWrite(@TempDir Path dir) throws Throwable {
+        var jar = Synthetic.countingSink(dir);
+        var ref = provisioner(jar, "synthetic.CountingSink").resolve("demo");
+        var target = new TargetTable("orders", List.of(new TargetField("number", "int", true)), List.of(), null, List.of("number"));
+        var calls = new java.util.concurrent.atomic.AtomicInteger();
+        var connection = PdkConnector.open("mongodb-atlas", ref, Map.of());
+        try (var writer = new PdkSinkWriter(connection, (context, events, table, result) -> {
+            calls.incrementAndGet();
+            result.accept(new io.tapdata.pdk.apis.entity.WriteListResult<>((long) events.size(), 0L, 0L));
+        }, WriteMode.UPSERT, DdlPolicy.FAIL, target)) {
+            var current = Map.<String,Object>of("number", 1, "_id", "old");
+            var ordinary = Envelope.update(1L, "orders", current, current, null);
+            var changed = Envelope.update(2L, "orders", current, Map.of("number", 1, "_id", "new"), null);
+            var components = new java.util.LinkedHashMap<String, Integer>();
+            components.put("a", 1);
+            components.put("b", 2);
+            var reversed = new java.util.LinkedHashMap<>(components.reversed());
+            var initialId = new io.tapstate.core.event.ConvertedValue(Map.of("parts", List.of(components)), "document");
+            var differentId = new io.tapstate.core.event.ConvertedValue(Map.of("parts", List.of(reversed)), "document");
+            var initial = Map.<String, Object>of("number", 1, "_id", initialId);
+            var reordered = Envelope.update(3L, "orders", initial, Map.of("number", 1, "_id", differentId), null);
+            for (var event : List.of(ordinary.withRemoved(java.util.Set.of("_id")),
+                    ordinary.withRemoved(java.util.Set.of("_id.child")), changed, reordered)) {
+                assertThatThrownBy(() -> await(writer, List.of(ordinary, event)))
+                        .hasStackTraceContaining("cannot change or remove immutable _id");
+                assertThat(calls).hasValue(0);
+            }
+            var equivalentId = Map.of("parts", List.of(new java.util.LinkedHashMap<>(components)));
+            var sameOrder = Envelope.update(4L, "orders", Map.of("number", 1, "_id", initialId.value()),
+                    Map.of("number", 1, "_id", equivalentId), null);
+            await(writer, List.of(ordinary.withRemoved(java.util.Set.of("profile._id", "_id_label")), sameOrder));
+            assertThat(calls).hasValue(1);
+        }
+    }
+
+    @Test
+    void onlyOnePositiveDatabaseReplyCanConfirmAnIsolatedMove(@TempDir Path dir) throws Exception {
+        var ref = provisioner(Synthetic.countingSink(dir), "synthetic.CountingSink").resolve("demo");
+        var connector = PdkConnector.open("mongodb-atlas", ref, Map.of());
+        var target = new TargetTable("live_orders", List.of(new TargetField("number", "int", true)), List.of(), null, List.of("number"));
+        var row = Map.<String, Object>of("number", 7);
+        var change = Envelope.update(1L, "orders", row, Map.of("number", 8), null);
+        var unchanged = Envelope.update(2L, "orders", row, row, null);
+        var batches = new java.util.ArrayList<Integer>();
+        try (var writer = new PdkSinkWriter(connector, (context, events, table, result) -> {
+            batches.add(events.size());
+            result.accept(new io.tapdata.pdk.apis.entity.WriteListResult<>((long) events.size(), 0L, 0L));
+        }, WriteMode.UPSERT, DdlPolicy.FAIL, Map.of("orders", target))) {
+            assertThatThrownBy(() -> await(writer, List.of(unchanged, change))).hasStackTraceContaining("isolated write");
+            for (var replies : List.of(List.<Long>of(), List.of(1L, 1L), List.of(2L), List.of(-1L))) {
+                connector.functions().supportExecuteCommandFunction((context, command, out) -> {
+                    assertThat(command.getParams()).containsEntry("collection", "live_orders")
+                            .containsEntry("filter", "{\"number\":7}").containsEntry("multi", false).containsEntry("upsert", false);
+                    for (Long reply : replies) out.accept(new io.tapdata.pdk.apis.entity.ExecuteResult<Long>().result(reply));
+                });
+                assertThatThrownBy(() -> await(writer, List.of(change))).hasStackTraceContaining("conditional update receipt");
+            }
+            assertThat(batches).isEmpty();
+            await(writer, List.of(unchanged, unchanged));
+            assertThat(batches).containsExactly(2);
+        }
+    }
+
+    @Test
+    void creationAndRepeatedWritesUseTheirOwnKeys(@TempDir Path dir) throws Throwable {
+        var jar = Synthetic.countingSink(dir);
+        var connector = PdkConnector.open("demo", provisioner(jar, "synthetic.CountingSink").resolve("demo"), Map.of());
+        var target = new TargetTable("orders", List.of(new TargetField("native_id", "int", true),
+                new TargetField("number", "int", false)), List.of(), null, List.of("number"));
+        var ddlKeys = new java.util.ArrayList<List<String>>();
+        var writeTables = new java.util.ArrayList<io.tapdata.entity.schema.TapTable>();
+        connector.functions().supportCreateTableV2((context, event) -> {
+            ddlKeys.add(List.copyOf(event.getTable().primaryKeys()));
+            return io.tapdata.pdk.apis.functions.connector.target.CreateTableOptions.create().tableExists(false);
+        });
+        try (var writer = new PdkSinkWriter(connector, (context, events, table, result) -> {
+            writeTables.add(table);
+            result.accept(new io.tapdata.pdk.apis.entity.WriteListResult<>(1L, 0L, 0L));
+        }, configWithTarget(target), Map.of("input", target), null)) {
+            var row = Map.<String, Object>of("native_id", 7, "number", 99);
+            await(writer, List.of(Envelope.insert(1L, "input", row, null)));
+            await(writer, List.of(Envelope.delete(2L, "input", row, null)));
+        }
+        assertThat(ddlKeys).containsExactly(List.of("native_id"));
+        assertThat(writeTables).hasSize(2);
+        assertThat(writeTables.get(0).primaryKeys()).containsExactly("number");
+        assertThat(writeTables.get(1)).isSameAs(writeTables.get(0));
     }
 
     @Test

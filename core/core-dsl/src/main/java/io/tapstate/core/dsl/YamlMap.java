@@ -171,6 +171,54 @@ final class YamlMap {
         return sn.getValue();
     }
 
+    /** A list whose members are YAML strings, without coercing numeric or null scalar tags to text. */
+    List<String> stringList(String key) {
+        List<Node> nodes = seq(key);
+        if (nodes == null) {
+            return null;
+        }
+        List<String> result = new ArrayList<>(nodes.size());
+        for (int index = 0; index < nodes.size(); index++) {
+            result.add(requireStringScalar(nodes.get(index), childPath(key) + "[" + index + "]"));
+        }
+        return result;
+    }
+
+    /** A table-to-string-list map whose keys and members are YAML strings, without scalar coercion. */
+    Map<String, List<String>> stringListMap(String key) {
+        Node node = values.get(key);
+        if (node == null) {
+            return null;
+        }
+        if (!(node instanceof MappingNode mapping)) {
+            throw errorAt(key, DslError.ILLEGAL_VALUE,
+                    Map.of("value", nodeTypeName(node), "expected", "a mapping of strings to lists of strings"));
+        }
+        Map<String, List<String>> result = new LinkedHashMap<>();
+        for (NodeTuple tuple : mapping.getValue()) {
+            String table = requireStringScalar(tuple.getKeyNode(), childPath(key));
+            if (!(tuple.getValueNode() instanceof SequenceNode sequence)) {
+                throw error(DslError.ILLEGAL_VALUE, childPath(key) + "." + table, tuple.getValueNode(),
+                        Map.of("value", nodeTypeName(tuple.getValueNode()), "expected", "a list of strings"));
+            }
+            List<String> fields = new ArrayList<>(sequence.getValue().size());
+            for (int index = 0; index < sequence.getValue().size(); index++) {
+                fields.add(requireStringScalar(sequence.getValue().get(index),
+                        childPath(key) + "." + table + "[" + index + "]"));
+            }
+            result.put(table, fields);
+        }
+        return result;
+    }
+
+    private static String requireStringScalar(Node node, String path) {
+        if (!(node instanceof ScalarNode scalar) || !Tag.STR.equals(scalar.getTag())) {
+            throw error(DslError.ILLEGAL_VALUE, path, node,
+                    Map.of("value", nodeTypeName(node), "expected", "a string"));
+        }
+        return scalar.getValue();
+    }
+
     Node node(String key) {
         return values.get(key);
     }

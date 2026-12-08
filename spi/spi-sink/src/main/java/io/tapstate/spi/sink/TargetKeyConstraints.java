@@ -12,11 +12,17 @@ import java.util.Map;
  * Generated document identity may be omitted only when both event images omit that field.
  */
 public record TargetKeyConstraints(List<List<String>> uniqueKeys, boolean exactScalarEquality,
-        boolean generatedDocumentIdentity, Map<String, TapstateType> fieldTypes) implements Serializable {
+        boolean generatedDocumentIdentity, Map<String, TapstateType> fieldTypes, boolean provesTableWideUniqueness) implements Serializable {
 
     public TargetKeyConstraints {
         fieldTypes = Map.copyOf(fieldTypes);
         uniqueKeys = uniqueKeys.stream().map(List::copyOf).toList();
+    }
+
+    /** An older provider reports equality for routing, without attesting uniqueness across the entire table. */
+    public TargetKeyConstraints(List<List<String>> uniqueKeys, boolean exactScalarEquality,
+            boolean generatedDocumentIdentity, Map<String, TapstateType> fieldTypes) {
+        this(uniqueKeys, exactScalarEquality, generatedDocumentIdentity, fieldTypes, false);
     }
 
     /** No claim can be made about the target's complete equality constraints. */

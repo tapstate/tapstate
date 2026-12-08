@@ -193,7 +193,7 @@ class DraftModelPlannerTest {
                 Map.of("id", "INT64 NOT NULL"), "source", "pg_main", "test");
 
         var dag = new StoreBackedDagSource(store, NestSettings.defaults());
-        dag.refreshStepSchemas("aliased_regex");
+        dag.refreshStepSchemas(dag.copySourceSchemas("aliased_regex"));
 
         assertThat(store.derivedSchemas().latest("aliased_regex", "by_binding")).isPresent()
                 .get().satisfies(schema -> assertThat(schema.schema()).containsKey("id"));

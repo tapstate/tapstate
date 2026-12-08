@@ -18,11 +18,9 @@ import java.util.Map;
  * bound climbs on without it. Nothing reports that: the job runs, every record is correct, and the only
  * trace is a restart replaying a table from further back every day.
  *
- * <p><b>It travels the same edge as the records it must not overtake, and that is the whole of its ordering
- * contract.</b> A position is only safe to ack once every record carrying a lower position on that chain
- * has settled, and the one thing that guarantees it is arriving behind them at a sink that settles its
- * batches in order. Whoever holds records back has to hold this back with them; sent ahead, it would ack
- * past a record that is still to be written and leave that change neither delivered nor replayable.
+ * <p>A position is safe to acknowledge once every record at a lower position on that chain has settled.
+ * For an ordered writer, send the word behind those records. With a settled floor, a router can forward
+ * the word while holding the bound below the pending records.
  *
  * <p>What it carries is the highest such position per chain rather than each of them, because nothing is
  * ever advanced to a position beneath one already proven: the frontier takes the highest at or below its

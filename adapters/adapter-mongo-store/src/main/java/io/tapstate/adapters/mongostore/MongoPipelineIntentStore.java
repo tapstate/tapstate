@@ -709,7 +709,7 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
             var artifact = raw.orElseThrow().stream().filter(row -> pipeline.equals(row.get("_id"))).findFirst();
             if (artifact.isEmpty()) return MongoConfigurationDomain.RetainedStart.VERSION_CONFLICT;
             var definition = artifacts.decode(artifact.orElseThrow());
-            if (!(definition instanceof io.tapstate.core.model.PipelineResource)
+            if (!(definition instanceof io.tapstate.core.model.PipelineResource authored)
                     || !desired.revision().equals(io.tapstate.core.model.canonical.CanonicalHash.of(definition)))
                 return MongoConfigurationDomain.RetainedStart.VERSION_CONFLICT;
 
@@ -727,6 +727,11 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
                     captured.put(source.id(), source);
                 }
             }
+            // The fast read starts with binding names. Aliases can refer to artifacts absent from
+            // that batch. Resolve those exact IDs in the same snapshot, before checking the hashes.
+            var missing = new java.util.LinkedHashSet<>(authored.sourceIds());
+            missing.removeAll(captured.keySet());
+            if (!missing.isEmpty()) captured.putAll(artifacts.preparationInputsInTransaction(session, missing));
             MongoPipelineStatePreparations.verifiedInputs(scope, inputs, captured, captured::get);
 
             var current = MongoStartConfigRead.row(snapshot, "intent", pipeline);

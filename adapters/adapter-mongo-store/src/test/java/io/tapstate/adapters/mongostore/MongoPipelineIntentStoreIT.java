@@ -969,14 +969,7 @@ class MongoPipelineIntentStoreIT {
     @Test
     void retainedStartReadsAndCommitsInFiveCommandsAndRefusesTheRacingRevision() {
         withConfiguration((domain, database, scope) -> {
-            var node = new io.tapstate.spi.store.WorkloadClaimFence(
-                    new io.tapstate.spi.store.WorkloadClaimKey(scope.clusterId(),
-                            io.tapstate.spi.store.WorkloadClaimType.NODE_SESSION, "node-a"),
-                    new io.tapstate.spi.store.WorkloadOwner("node-a", "boot-a"), 1, 0, 1);
-            var preparation = new io.tapstate.spi.store.PipelinePreparation(scope.pipelineId(), scope.stateGeneration(),
-                    io.tapstate.spi.store.PipelinePreparation.Phase.COMPLETE, scope, UUID.randomUUID().toString(), node);
-            SystemCollections.OPERATOR_GENERATIONS.on(database).updateOne(new Document("_id", scope.pipelineId()),
-                    new Document("$set", new Document("cachePreparation", MongoPipelinePreparationFacts.encode(preparation))));
+            completeCachePreparation(database, scope);
             var old = intent(PipelineState.STOPPED, false, false, null);
             assertThat(domain.intents().compareAndSet(scope, 0, old)).isTrue();
             var next = intent(PipelineState.RUNNING, false, true, 3L);
@@ -1011,6 +1004,46 @@ class MongoPipelineIntentStoreIT {
                 assertThat(revision(database)).isEqualTo(written);
                 assertThat(domain.intents().load(scope.pipelineId())).contains(new PipelineIntentSnapshot(scope, 2, next));
             }
+        });
+    }
+
+    private static void completeCachePreparation(MongoDatabase database, PipelineIntentScope scope) {
+        var node = new io.tapstate.spi.store.WorkloadClaimFence(
+                new io.tapstate.spi.store.WorkloadClaimKey(scope.clusterId(),
+                        io.tapstate.spi.store.WorkloadClaimType.NODE_SESSION, "node-a"),
+                new io.tapstate.spi.store.WorkloadOwner("node-a", "boot-a"), 1, 0, 1);
+        var preparation = new io.tapstate.spi.store.PipelinePreparation(scope.pipelineId(), scope.stateGeneration(),
+                io.tapstate.spi.store.PipelinePreparation.Phase.COMPLETE, scope, UUID.randomUUID().toString(), node);
+        SystemCollections.OPERATOR_GENERATIONS.on(database).updateOne(new Document("_id", scope.pipelineId()),
+                new Document("$set", new Document("cachePreparation", MongoPipelinePreparationFacts.encode(preparation))));
+    }
+
+    @Test
+    void retainedStartResolvesTheSourceArtifactBehindAnAliasInTheIntentTransaction() {
+        withConfiguration((domain, database, scope) -> {
+            var source = new SourceResource("physical", null, "mysql", Map.of("host", "example.invalid"),
+                    io.tapstate.core.model.SourceMode.CDC, List.of(io.tapstate.core.model.TableRef.literal("orders")), null, null);
+            domain.artifacts().create(source);
+            var pipeline = (io.tapstate.core.model.PipelineResource) new DslParser().parse("""
+                    version: tapstate/v1
+                    kind: pipeline
+                    id: flow
+                    source: [{id: physical, as: reader, srs: true}]
+                    """);
+            assertThat(domain.artifacts().replace("flow", HASH, pipeline)).isEqualTo(io.tapstate.spi.store.ArtifactMutation.REPLACED);
+            completeCachePreparation(database, scope);
+            var hash = CanonicalHash.of(pipeline);
+            assertThat(domain.intents().compareAndSet(scope, 0, new DesiredState("flow", PipelineState.STOPPED, hash))).isTrue();
+            var next = new DesiredState("flow", PipelineState.RUNNING, hash);
+            var inputs = io.tapstate.spi.store.PipelinePreparationInputs.of(scope, pipeline, Map.of(source.id(), source),
+                    Map.of("reader", java.util.Set.of("orders")));
+            var wrong = new io.tapstate.spi.store.PipelinePreparationInputs(hash, Map.of("reader", "0".repeat(64)),
+                    inputs.selectedTables(), inputs.directChannels());
+            assertThatThrownBy(() -> domain.commitRetainedStart(scope, 1, next, wrong, () -> {}, () -> {}))
+                    .satisfies(MongoPipelineIntentStoreIT::fenced);
+            assertThat(domain.commitRetainedStart(scope, 1, next, inputs, () -> {}, () -> {}))
+                    .isEqualTo(MongoConfigurationDomain.RetainedStart.SAVED);
+            assertThat(domain.intents().load(scope.pipelineId())).contains(new PipelineIntentSnapshot(scope, 2, next));
         });
     }
 

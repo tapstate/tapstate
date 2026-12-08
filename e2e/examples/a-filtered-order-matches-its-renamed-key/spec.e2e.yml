@@ -1,0 +1,24 @@
+name: a-filtered-order-matches-its-renamed-key
+setup:
+  databases:
+    src: { kind: mysql }
+    tgt: { kind: mongo }
+  connectors: [mysql, mongodb]
+  apply: [src_mysql.tap.yml, tgt_mongo.tap.yml, pipeline.tap.yml]
+  discover: [src_mysql]
+pipeline: pipeline.tap.yml
+seed:
+  src_mysql.orders:
+    values:
+      - { id: 7, qty: 2 }
+      - { id: 8, qty: 0 }
+steps:
+  - start
+  - await: { doc: { tgt_mongo.orders: { where: { order_no: 7 }, expect: { qty: 2 }, absent: [id] } } }
+  - cdc: { src_mysql.orders: { update: { where: { id: 8 }, set: { qty: 5 } } } }
+  - await: { count: { tgt_mongo.orders: 2 } }
+  - cdc: { src_mysql.orders: { update: { where: { id: 7 }, set: { qty: 0 } } } }
+  - await: { count: { tgt_mongo.orders: 1 } }
+  - assert: { doc: { tgt_mongo.orders: { where: { order_no: 8 }, expect: { qty: 5 } } } }
+  - cdc: { src_mysql.orders: { delete: { where: { id: 8 } } } }
+  - await: { count: { tgt_mongo.orders: 0 } }
