@@ -46,6 +46,16 @@ public final class ValidationErrorDefinitions {
     public static final ProductErrorDefinition CODEC_VALUE_UNAVAILABLE =
             DEFINITIONS.define(19, Severity.ERROR, Set.of("connector", "field"));
 
+    public static final ProductErrorDefinition FULL_WRITE_DISABLED =
+            DEFINITIONS.define(20, Severity.ERROR, Set.of("pipeline"));
+    public static final ProductErrorDefinition FULL_BINDING_UNVERIFIED =
+            DEFINITIONS.define(21, Severity.ERROR, Set.of("node", "field"));
+
+    public static final ProductErrorDefinition FULL_EXACT_COUNT_UNAVAILABLE =
+            DEFINITIONS.define(22, Severity.ERROR, Set.of("node", "table"));
+    public static final ProductErrorDefinition FULL_NATIVE_COUNT_REQUIRED =
+            DEFINITIONS.define(23, Severity.ERROR, Set.of("node", "table"));
+
     private ValidationErrorDefinitions() {}
 
     public static List<ProductErrorDefinition> registered() {

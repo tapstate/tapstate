@@ -228,10 +228,16 @@ final class MongoValidationAdmissionStore implements ValidationReportAdmission {
                 if(!current.task().equals(command.task()))return Write.CONFLICT;if(current.closed())return Write.CLOSED;
                 if(current.commandId().equals(command.commandId()))return current.revision()==command.expectedRevision()+1&&!current.settings().full().scheduleEnabled()?Write.DUPLICATE:Write.CONFLICT;
                 if(current.revision()!=command.expectedRevision())return Write.CONFLICT;
-                var full=current.settings().full();var settings=new Settings(new Full(full.method(),full.maxConcurrentTables(),full.schedule(),false,full.historyLimit()),current.settings().incremental());
-                var next=MongoValidationTaskCodec.update(previous,current,new Update(current.task(),current.revision(),current.comparison(),settings,command.commandId()));
+                var next=MongoValidationTaskCodec.disableSchedule(previous,current,command.commandId());
                 ConfigurationVersion.advance(session, SystemCollections.CONFIGURATION_VERSION.on(owner.database), owner.client);capacity(session,current.task().pipelineId(),previous,next);
-                if(owner.tasks.replaceOne(session,new Document("_id",previous.get("_id")).append("taskGeneration",previous.get("taskGeneration")).append("revision",current.revision()),next).getMatchedCount()!=1)throw unreadable("task-schedule-cas");
+                var fields = new Document("revision",next.get("revision")).append("lastMutationId",next.get("lastMutationId"))
+                        .append("definition.full.scheduleEnabled",false);
+                if(current.full().scheduledAdmission()!=null){
+                    var watermark=next.get("modes",Document.class).get("full",Document.class).get("scheduledAdmission");
+                    fields.append("modes.full.scheduledAdmission",watermark);
+                }
+                var filter=new Document("_id",previous.get("_id")).append("taskGeneration",previous.get("taskGeneration")).append("revision",current.revision());
+                if(owner.tasks.updateOne(session,filter,new Document("$set",fields)).getMatchedCount()!=1)throw unreadable("task-schedule-cas");
                 return Write.APPLIED;
             });
         }

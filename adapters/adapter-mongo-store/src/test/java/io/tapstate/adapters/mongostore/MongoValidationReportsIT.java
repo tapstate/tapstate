@@ -145,6 +145,12 @@ class MongoValidationReportsIT {
             assertThat(f.document(create.task())).isEqualTo(closedTask);
             assertThat(reports.countDocuments()).isEqualTo(2);
             assertThat(runs.countDocuments(new Document("_id.runId", next.runId()))).isZero();
+            var off = new ValidationTaskStore.DisableSchedule(create.task(), start.configurationRevision(), UUID.randomUUID());
+            assertThat(f.tasks.disableSchedule(off)).isEqualTo(ValidationTaskStore.Write.APPLIED);
+            assertThat(f.tasks.disableSchedule(off)).isEqualTo(ValidationTaskStore.Write.DUPLICATE);
+            assertThat(f.read(create.task()).settings().full().scheduleEnabled()).isFalse();
+            assertThat(f.document(create.task()).get("definition", Document.class).get("comparison"))
+                    .isEqualTo(closedTask.get("definition", Document.class).get("comparison"));
         }
     }
 

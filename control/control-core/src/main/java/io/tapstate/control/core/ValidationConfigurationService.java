@@ -27,7 +27,8 @@ public final class ValidationConfigurationService {
     public record Candidate(String origin,List<String> fields,List<String> issues) {}
     public record Side(String nodeId,String sourceId,String database,String schema,String table,String modelVersion,String codecBinding,
             String countOperation,List<Field> fields,List<Candidate> candidates,boolean pipelineWriteKeyUnknown) {}
-    public record Mapping(String id,Side source,Side target) {}
+    public record Finding(String code,Map<String,String> params) {}
+    public record Mapping(String id,Side source,Side target,String readiness,List<Finding> findings) {}
     public record View(String method,String configurationRevision,String mappingRevision,String fingerprint,String comparisonFingerprint,List<Mapping> mappings,
             String premise,String conclusionScope,ValidationExecutionService.Context context) {}
     /** Owns all projected metadata until HTTP serialization has completed or failed. */
@@ -35,13 +36,16 @@ public final class ValidationConfigurationService {
         private final ValidationEvaluation owner;private View view;
         private Evaluation(ValidationEvaluation owner){this.owner=owner;var value=owner.view();
             view=new View(value.method(),value.configurationRevision(),value.mappingRevision(),value.fingerprint(),owner.comparison().map(ValidationTaskSpec::fingerprint).orElse(null),value.mappings().stream()
-                    .map(mapping->new Mapping(mapping.id(),side(mapping.source()),side(mapping.target()))).toList(),value.premise(),value.conclusionScope(),ValidationExecutionService.Context.from(value.context()));}
+                    .map(mapping->new Mapping(mapping.id(),side(mapping.source()),side(mapping.target()),mapping.readiness().name(),
+                            mapping.findings().stream().map(finding->new Finding(finding.code(),finding.params())).toList())).toList(),value.premise(),value.conclusionScope(),ValidationExecutionService.Context.from(value.context()));}
         public View view(){owner.requireCurrent();return view;}
         @Override public void close(){view=null;owner.close();}
     }
     public record Schedule(String kind,String every,String unit,String anchor,String expression,String zoneId) {}
     public record Save(Input input,String fingerprint,String commandId,int historyLimit,Schedule schedule,boolean scheduleEnabled) {}
-    public record Saved(String outcome,String fingerprint,String taskGeneration) {}
+    public record Saved(String outcome,String fingerprint,String taskGeneration,Finding finding) {
+        public Saved(String outcome,String fingerprint,String taskGeneration) { this(outcome,fingerprint,taskGeneration,null); }
+    }
     public record SavedPair(List<String> source,List<String> target) {}
     public record Key(String confirmationId,List<SavedPair> fields) {}
     public record SavedMapping(String mappingId,String outputId,String sourceId,String sourceTable,String targetSourceId,String targetTable,Key keys) {}
@@ -90,8 +94,14 @@ public final class ValidationConfigurationService {
             if(configured!=null)schedules.preview(configured,clock.instant(),Math.max(1,checked.revision),ValidationSchedule.SearchBudget.DEFAULT);
             var settings=new ValidationTaskStore.Settings(new ValidationTaskStore.Full(checked.method,1,configured,command.scheduleEnabled(),command.historyLimit()),
                     previous==null?new ValidationTaskStore.Incremental(0,10):previous.settings().incremental());
-            try(var evaluated=evaluations.evaluate(request(checked,previous,false))){
-                if(evaluated.comparison().isEmpty())return new Saved("PRECHECK_REQUIRED",null,null);
+            boolean replay=previous!=null&&id.equals(previous.commandId());
+            try(var evaluated=evaluations.evaluate(request(checked,previous,!replay))){
+                if(evaluated.comparison().isEmpty()){
+                    var finding=evaluated.view().mappings().stream().flatMap(mapping->mapping.findings().stream())
+                            .filter(item->ValidationError.FULL_WRITE_DISABLED.code().equals(item.code())
+                                    ||ValidationError.FULL_EXACT_COUNT_UNAVAILABLE.code().equals(item.code())).findFirst();
+                    return new Saved("PRECHECK_REQUIRED",null,null,finding.map(item->new Finding(item.code(),item.params())).orElse(null));
+                }
                 var view=evaluated.view();if(!command.fingerprint().equals(view.fingerprint()))return new Saved("CONFLICT",view.fingerprint(),null);
                 evaluated.requireCurrent();
                 if(checked.revision==0){
@@ -177,7 +187,7 @@ public final class ValidationConfigurationService {
         return new ValidationEvaluation.Request(new ValidationTaskStore.Selection(checked.task.pipelineId(),checked.choices.stream().map(ValidationEvaluation.Choice::outputId).distinct().toList()),
                 checked.choices,checked.method,checked.confirmations,previous==null?null:previous.comparison(),clock.instant().plusSeconds(45),inspectMetadata,previous==null?null:previous.settings().full().method());
     }
-    private static Side side(ValidationEvaluation.Side side){return new Side(side.nodeId(),side.sourceId(),side.database(),side.schema(),side.table(),side.modelVersion(),side.codecBinding(),side.countOperation(),
+    private static Side side(ValidationEvaluation.Side side){if(side==null)return null;return new Side(side.nodeId(),side.sourceId(),side.database(),side.schema(),side.table(),side.modelVersion(),side.codecBinding(),side.countOperation(),
             side.fields().stream().map(field->new Field(field.name(),field.type(),field.keyDomain(),field.unavailableReason())).toList(),
             side.candidates().stream().map(candidate->new Candidate(candidate.origin(),candidate.fields(),candidate.issues())).toList(),side.pipelineWriteKeyUnknown());}
     private static ValidationSchedule requiredSchedule(Schedule value){if(value==null)throw invalid("schedule");return schedule(value);}

@@ -42,7 +42,8 @@ class NativeValidationStartupTest {
         final MongoCacheDomain cache=mock(MongoCacheDomain.class);final ValidationSavedDeclarations saved=mock(ValidationSavedDeclarations.class);
         final PipelineIntentScope scope=new PipelineIntentScope("cluster",1,"cache","flow",1);
         final ExecutionFence fence=new ExecutionFence(scope,new WorkloadClaimFence(new WorkloadClaimKey("cluster",WorkloadClaimType.PIPELINE_ACTUATION,"flow"),new WorkloadOwner("node","boot"),1,1,1));
-        final NativeValidationStartup startup=new NativeValidationStartup(engine,initials,configuration,cache,new CacheBusinessScope("cluster",1,"cache"),()->{});
+        final NativeValidationStartup startup=new NativeValidationStartup(engine,initials,configuration,cache,
+                new CacheBusinessScope("cluster",1,"cache"),()->{},mock(NativeValidationMetadata.class));
         volatile JobStatus status=JobStatus.RUNNING;
         volatile ValidationInitialLoadState.Status evidence=new ValidationInitialLoadState.Status(ValidationInitialLoadState.State.READY,null);
         Fixture() {

@@ -19,13 +19,24 @@ final class ValidationSelectedDeclarations {
     private final ReadOnlyArtifactSnapshot artifacts;
     private final List<ValidationDirectMappings.Declared> mappings;
     private final Map<String,ValidationDeclarations.Inspection> inspections;
+    private final List<ValidationTaskSpec.Mapping> operatorMappings;
     private ValidationSelectedDeclarations(ValidationTaskStore.DeclarationInputs original,ReadOnlyArtifactSnapshot artifacts,
-            List<ValidationDirectMappings.Declared> mappings,Map<String,ValidationDeclarations.Inspection> inspections){
+            List<ValidationDirectMappings.Declared> mappings,Map<String,ValidationDeclarations.Inspection> inspections,
+            List<ValidationTaskSpec.Mapping> operatorMappings){
         this.original=original;this.artifacts=artifacts;this.mappings=mappings;this.inspections=Map.copyOf(inspections);
+        this.operatorMappings=List.copyOf(operatorMappings);
     }
 
     /** The caller owns the admitted metadata frame until all returned declarations and models are released. */
     static ValidationSelectedDeclarations inspect(ValidationTaskStore.DeclarationInputs original,List<Choice> choices){
+        return inspect(original,choices,false);
+    }
+
+    static ValidationSelectedDeclarations preflight(ValidationTaskStore.DeclarationInputs original,List<Choice> choices){
+        return inspect(original,choices,true);
+    }
+
+    private static ValidationSelectedDeclarations inspect(ValidationTaskStore.DeclarationInputs original,List<Choice> choices,boolean allowOperatorScope){
         Objects.requireNonNull(original);
         if(choices==null||choices.isEmpty()||choices.size()>ValidationTaskSpec.MAX_MAPPINGS)throw invalid("choices");
         choices=List.copyOf(choices);
@@ -45,13 +56,18 @@ final class ValidationSelectedDeclarations {
         }
         if(!required.equals(original.dependencyHashes().keySet()))throw invalid("dependencyClosure");
         var draft=new ArrayList<ValidationTaskSpec.Mapping>();
+        var operators=new ArrayList<ValidationTaskSpec.Mapping>();
         for(var choice:choices){
             var inspection=inspections.get(choice.outputId());
             if(!inspection.upstreamSourceIds().contains(choice.sourceId()))throw invalid("sourceScope");
             var source=StoredArtifacts.requireSource(artifacts,choice.sourceId());
             var target=StoredArtifacts.requireSource(artifacts,inspection.sync().source());
-            draft.add(new ValidationTaskSpec.Mapping(choice.mappingId(),ValidationTaskSpec.OutputKind.SYNC,choice.outputId(),
-                    table(source.id(),source,choice.table()),table(choice.outputId(),target,TableRename.apply(choice.table(),inspection.sync().rename())),null));
+            var mapping=new ValidationTaskSpec.Mapping(choice.mappingId(),ValidationTaskSpec.OutputKind.SYNC,choice.outputId(),
+                    table(source.id(),source,choice.table()),table(choice.outputId(),target,TableRename.apply(choice.table(),inspection.sync().rename())),null);
+            if(allowOperatorScope&&(inspection.view()!=null||!inspection.steps().isEmpty())) {
+                if(!SourceTableSelection.selectsTableName(source,choice.table()))throw invalid("sourceTableScope");
+                operators.add(mapping);
+            } else draft.add(mapping);
         }
         var mappings=ValidationDirectMappings.declare(artifacts,draft,mapping->inspections.get(mapping.outputId()));
         for (var mapping : mappings) {
@@ -59,7 +75,7 @@ final class ValidationSelectedDeclarations {
                 throw invalid("sourceTableScope");
             }
         }
-        return new ValidationSelectedDeclarations(original,artifacts,mappings,inspections);
+        return new ValidationSelectedDeclarations(original,artifacts,mappings,inspections,operators);
     }
     private static ValidationTaskSpec.Table table(String node,SourceResource resource,String table){
         return new ValidationTaskSpec.Table(node,resource.id(),namespace(resource,"database"),namespace(resource,"schema"),table,null,null);
@@ -72,6 +88,7 @@ final class ValidationSelectedDeclarations {
     ArtifactStore artifacts(){return artifacts;}
     ValidationDeclarations.Inspection output(String id){var value=inspections.get(id);if(value==null)throw invalid("output");return value;}
     List<ValidationDirectMappings.Declared> mappings(){return mappings;}
+    List<ValidationTaskSpec.Mapping> operatorMappings(){return operatorMappings;}
     @Override public String toString(){return "ValidationSelectedDeclarations[mappings="+mappings.size()+"]";}
     private static void identifier(String value){if(value==null||value.isBlank())throw invalid("identity");ValidationError.fieldName(value,"selection.identity");}
     private static TapstateException invalid(String field){return new TapstateException(ValidationError.INVALID_CONTRACT,Map.of("field","selection."+field),null);}

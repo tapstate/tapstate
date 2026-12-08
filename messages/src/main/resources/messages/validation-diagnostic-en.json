@@ -74,5 +74,21 @@
   "TS0300019": {
     "message": "Connector {connector} did not provide a usable validation value for field {field}.",
     "solution": "Check the codec and logical type support. A missing result or raw driver value cannot establish equality."
+  },
+  "TS0300020": {
+    "message": "New full validation bindings cannot be saved or started for pipeline {pipeline} while versioned writes are disabled.",
+    "solution": "Wait until compatible runtimes are deployed and new writes are enabled. Existing direct validation remains available."
+  },
+  "TS0300021": {
+    "message": "Full validation has not verified the required binding at {node}, field {field}.",
+    "solution": "Check the selected output and its source, key, or connector metadata, then evaluate again."
+  },
+  "TS0300022": {
+    "message": "Node {node}, table {table}, registers neither native count nor a row reader for validation.",
+    "solution": "Choose a connector configuration that provides a complete read path for this table."
+  },
+  "TS0300023": {
+    "message": "The saved validation for node {node}, table {table}, requires native count.",
+    "solution": "Check native count support or evaluate and explicitly save a new comparison when versioned writes are enabled."
   }
 }

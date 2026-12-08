@@ -47,7 +47,14 @@ public abstract class ValidationEvaluation implements AutoCloseable {
             String codecBinding,String countOperation,List<Field> fields,List<Candidate> candidates,boolean pipelineWriteKeyUnknown) {
         public Side { fields=List.copyOf(fields);candidates=List.copyOf(candidates); }
     }
-    public record Mapping(String id,Side source,Side target) {}
+    public enum Readiness { AVAILABLE, KEY_CONFIRMATION_REQUIRED, NOT_CHECKED, UNAVAILABLE, WRITE_DISABLED }
+    public record Finding(String code,Map<String,String> params) {
+        public Finding { params=Map.copyOf(params); }
+    }
+    public record Mapping(String id,Side source,Side target,Readiness readiness,List<Finding> findings) {
+        public Mapping(String id,Side source,Side target) { this(id,source,target,Readiness.NOT_CHECKED,List.of()); }
+        public Mapping { findings=List.copyOf(findings); }
+    }
     public record View(String method,String configurationRevision,String mappingRevision,String fingerprint,List<Mapping> mappings,
             String premise,String conclusionScope,ValidationOperation.Context context) {
         public View { mappings=List.copyOf(mappings); }

@@ -35,6 +35,44 @@ class NativeValidationApiIT {
         verify(true);
     }
 
+    private void verifyOperatorGate(ArtifactStore artifacts,RestClient http,String write,
+            org.springframework.context.ConfigurableApplicationContext child){
+        var from=FromClause.list(FromRef.literal("validation_input.orders"));
+        var step=Step.inline("filtered",from,new TransformBody.Filter("after.id > 0"),null);
+        var flow=new PipelineResource("validation_operator_flow",null,List.of(SourceRef.spec("validation_input",false)),List.of(step),null,
+                new ServeBlock.Inline("serve",FromRef.literal("filtered"),
+                        List.of(new SyncElement("out","validation_target",null,new RenameSpec(null,null,"checked_",null),null)),null,null),null,null);
+        artifacts.create(flow);
+        var tasks=child.getBean(io.tapstate.control.core.ValidationConfigurationService.class);
+        var before=child.getBean(com.hazelcast.core.HazelcastInstance.class).getJet().getJobs().size();
+        for(var method:List.of("COUNT","UNIQUE_KEY","FULL_COLUMN")){
+            var task="operator_"+method.toLowerCase(Locale.ROOT);
+            var keys=method.equals("COUNT")?Map.of():Map.of("orders",Map.of("id",UUID.randomUUID().toString(),
+                    "fields",List.of(Map.of("source","id","target","id"))));
+            var input=Map.of("pipelineId",flow.id(),"taskId",task,"expectedRevision","0","method",method,
+                    "mappings",List.of(Map.of("mappingId","orders","outputId","out","sourceId","validation_input","table","orders")),
+                    "confirmations",keys);
+            var evaluated=http.post().uri("/api/validation:evaluate").header("Authorization","Bearer "+write)
+                    .contentType(MediaType.APPLICATION_JSON).body(input).retrieve().body(Map.class);
+            assertThat(evaluated).containsEntry("method",method).containsEntry("fingerprint",null)
+                    .containsEntry("comparisonFingerprint",null);
+            var mapping=(Map<?,?>)((List<?>)evaluated.get("mappings")).getFirst();
+            assertThat(mapping.get("readiness")).isEqualTo("WRITE_DISABLED");
+            assertThat(mapping.get("findings").toString()).contains("TS0300020");
+            var bypass=Map.of("input",input,"fingerprint","a".repeat(64),"commandId",UUID.randomUUID().toString(),
+                    "historyLimit",10,"scheduleEnabled",true,
+                    "schedule",Map.of("kind","CRON","expression","* * * * *","zoneId","UTC"));
+            var denied=http.post().uri("/api/validation:save").header("Authorization","Bearer "+write)
+                    .contentType(MediaType.APPLICATION_JSON).body(bypass).exchange((request,response)->new AbstractMap.SimpleImmutableEntry<>(
+                            response.getStatusCode().value(),response.bodyTo(Map.class)));
+            assertThat(denied.getKey()).isEqualTo(409);
+            assertThat(denied.getValue()).containsEntry("outcome","PRECHECK_REQUIRED");
+            assertThat(denied.getValue().get("finding").toString()).contains("TS0300020");
+            assertThat(tasks.read(flow.id(),task)).isEmpty();
+        }
+        assertThat(child.getBean(com.hazelcast.core.HazelcastInstance.class).getJet().getJobs()).hasSize(before);
+    }
+
     private void verify(boolean countOnly) throws Exception {
         var storage=NativeAppStorage.createOnPremWithAdmin(MONGO,"validation_http","admin","validation-password");
         try(var schema=io.tapstate.adapters.mongostore.MongoConfigurationDomain.prepareValidationSchema(
@@ -149,6 +187,7 @@ class NativeValidationApiIT {
                 assertThat(report).containsEntry("method","COUNT").containsEntry("result","COMPLETE_NO_ISSUES_OBSERVED").containsEntry("physicalDrain","UNKNOWN").containsEntry("premiseVerifiedBySystem",false);
                 var counts=(List<?>)report.get("counts");var count=(Map<?,?>)counts.getFirst();assertThat(count.get("source")).isEqualTo("1");assertThat(count.get("target")).isEqualTo("1");assertThat(count.get("difference")).isEqualTo("0");
                 if (countOnly) return;
+                verifyOperatorGate(artifacts,http,write,child);
                 var occupied=ValidationMetadataSlots.acquire(child.getBean(ValidationMemberResources.Member.class),4,Duration.ofSeconds(2));
                 try{
                     assertThat(http.post().uri("/api/validation:progress").header("Authorization","Bearer "+token).contentType(MediaType.APPLICATION_JSON).body(operation)

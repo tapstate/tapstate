@@ -28,7 +28,11 @@ public enum ValidationError implements TapstateErrorCode {
     READ_PROTOCOL_VIOLATION(ValidationErrorDefinitions.READ_PROTOCOL_VIOLATION),
     READ_CANCELLED(ValidationErrorDefinitions.READ_CANCELLED),
     CODEC_FAILED(ValidationErrorDefinitions.CODEC_FAILED),
-    CODEC_VALUE_UNAVAILABLE(ValidationErrorDefinitions.CODEC_VALUE_UNAVAILABLE);
+    CODEC_VALUE_UNAVAILABLE(ValidationErrorDefinitions.CODEC_VALUE_UNAVAILABLE),
+    FULL_WRITE_DISABLED(ValidationErrorDefinitions.FULL_WRITE_DISABLED),
+    FULL_BINDING_UNVERIFIED(ValidationErrorDefinitions.FULL_BINDING_UNVERIFIED),
+    FULL_EXACT_COUNT_UNAVAILABLE(ValidationErrorDefinitions.FULL_EXACT_COUNT_UNAVAILABLE),
+    FULL_NATIVE_COUNT_REQUIRED(ValidationErrorDefinitions.FULL_NATIVE_COUNT_REQUIRED);
 
     private final ProductErrorDefinition definition;
 

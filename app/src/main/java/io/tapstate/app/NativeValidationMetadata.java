@@ -22,8 +22,16 @@ final class NativeValidationMetadata {
             return List.copyOf(fields);
         }
     }
-    record Side(PdkValidationReads.Metadata model,PdkValidationCounts.Operation countOperation,String artifactHash){
-        Side{if((model==null)==(countOperation==null)||artifactHash==null||!artifactHash.matches("[a-f0-9]{64}"))throw invalid("side");}
+    record Side(PdkValidationReads.Metadata model,PdkValidationCounts.Operation countOperation,String artifactHash,
+                PdkValidationCounts.Capabilities countCapabilities){
+        Side(PdkValidationReads.Metadata model,PdkValidationCounts.Operation countOperation,String artifactHash){
+            this(model,countOperation,artifactHash,null);
+        }
+        Side {
+            if(model!=null&&(countOperation!=null||countCapabilities!=null)
+                    ||model==null&&countOperation==null&&countCapabilities==null
+                    ||artifactHash==null||!artifactHash.matches("[a-f0-9]{64}"))throw invalid("side");
+        }
     }
     record Mapping(String id,Side source,Side target){}
     private final MongoConfigurationDomain configuration;
@@ -49,20 +57,65 @@ final class NativeValidationMetadata {
             for(var entry:projections.entrySet())if(entry.getKey()==null||entry.getValue()==null)throw invalid("projectionMapping");
             projections=Map.copyOf(projections);scope.projections=projections;
             var inputs=configuration.validationTasks(scope::require).declarations(selection);
-            scope.selected=ValidationSelectedDeclarations.inspect(inputs,choices);
+            scope.selected=ValidationSelectedDeclarations.preflight(inputs,choices);
+            scope.artifactStore=scope.selected.artifacts();
             var known=new HashSet<String>();for(var mapping:scope.selected.mappings())known.add(mapping.mapping().mappingId());
+            for(var mapping:scope.selected.operatorMappings())known.add(mapping.mappingId());
             if(!known.containsAll(projections.keySet()))throw invalid("projectionMapping");
             for(var declared:scope.selected.mappings()){
                 scope.require();
                 if(method!=ValidationMethod.COUNT)NativeValidationPdkRows.requireStaticScope(scope.selected.output(declared.mapping().outputId()),declared);
                 if (!inspectMetadata) continue;
                 var projection=projections.get(declared.mapping().mappingId());
-                var source=scope.read(declared,true,projection==null?List.of():projection.source());
-                var target=scope.read(declared,false,projection==null?List.of():projection.target());
+                var source=scope.read(declared.mapping().source(),declared,projection==null?List.of():projection.source(),method==ValidationMethod.COUNT);
+                var target=scope.read(declared.mapping().target(),null,projection==null?List.of():projection.target(),method==ValidationMethod.COUNT);
                 scope.results.add(new Mapping(declared.mapping().mappingId(),source,target));
+            }
+            if(inspectMetadata)for(var mapping:scope.selected.operatorMappings()){
+                var output=scope.selected.output(mapping.outputId());
+                if(!linearPhysicalScope(output,mapping))continue;
+                // The verified route can use structural metadata without opening a business reader.
+                // A linear source with operators cannot use unqualified native count as its expected count.
+                var source=scope.read(mapping.source(),null,List.of(),false);
+                var target=scope.read(mapping.target(),null,List.of(),false);
+                scope.results.add(new Mapping(mapping.mappingId(),source,target));
             }
             scope.require();return scope;
         }catch(RuntimeException|Error failed){scope.record(failed);scope.close();throw failed;}
+    }
+
+    void requireSavedFull(ValidationSavedDeclarations saved,ValidationMethod method,ValidationMemberResources.Metadata retained){
+        var declarations=ValidationDirectMappings.declare(saved);
+        if(method!=ValidationMethod.COUNT){
+            for(var mapping:declarations)NativeValidationPdkRows.requireStaticScope(saved.mapping(mapping.mapping().mappingId()),mapping);
+            return;
+        }
+        // Share the reservation's retained definitions while the separate native probe is alive.
+        // An independent outer frame here would compete with the entry's progress response.
+        retained.requireRetained(member);
+        var borrowed=retained.retainIfAlive();
+        if(borrowed==null)throw new IllegalStateException("startup metadata retired");
+        try(var scope=new Scope(borrowed,clock.instant().plusSeconds(4),method)){
+            scope.artifactStore=saved.artifacts();
+            for(var declared:declarations){
+                var mapping=declared.mapping();
+                requireNativeCount(mapping.source(),scope.read(mapping.source(),declared,List.of(),true));
+                requireNativeCount(mapping.target(),scope.read(mapping.target(),null,List.of(),true));
+            }
+        }
+    }
+
+    private static void requireNativeCount(ValidationTaskSpec.Table table,Side observed){
+        if(observed.countOperation()==null)throw new TapstateException(ValidationError.FULL_NATIVE_COUNT_REQUIRED,
+                Map.of("node",table.nodeId(),"table",table.table()),null);
+    }
+
+    private static boolean linearPhysicalScope(io.tapstate.core.dsl.ValidationDeclarations.Inspection output,ValidationTaskSpec.Mapping mapping){
+        if(output.view()!=null||!output.pending().isEmpty()||output.routes().size()!=1)return false;
+        var route=output.routes().getFirst();
+        return route.source().equals(mapping.source().sourceId())&&mapping.source().table().equals(route.table())
+                &&route.steps().stream().allMatch(step->step.body() instanceof io.tapstate.core.model.TransformBody.Filter
+                    ||step.body() instanceof io.tapstate.core.model.TransformBody.MapProjection);
     }
 
     /** Borrowed definitions/models stay owned here until the consuming operation explicitly closes the scope. */
@@ -71,6 +124,7 @@ final class NativeValidationMetadata {
         private final Set<ValidationMemberResources.Probe> active=new HashSet<>();
         private final ValidationFailureLatch failure=new ValidationFailureLatch();private final CompletableFuture<Void> released=new CompletableFuture<>();
         private ValidationSelectedDeclarations selected;
+        private ArtifactStore artifactStore;
         private Map<String,Projection> projections=Map.of();
         private final Map<String,ConnectorRef> artifacts=new HashMap<>();private final List<Mapping> results=new ArrayList<>();
         private long artifactBytes,modelBytes;private boolean closed,returned;
@@ -97,22 +151,23 @@ final class NativeValidationMetadata {
         }
         // Probe takes each original handle and its retry/drain receipts before worker submission.
         @SuppressWarnings("java:S2095")
-        private Side read(ValidationDirectMappings.Declared declared,boolean source,List<String> fields){
-            require();var side=source?declared.mapping().source():declared.mapping().target();
-            var resource=StoredArtifacts.requireSource(selected.artifacts(),side.sourceId());var artifact=artifact(resource);
-            var connection=method==ValidationMethod.COUNT?new ConnectionConfig(resource.id(),resource.connector(),resource.config()):NativeValidationPdkRows.rowConnection(resource,artifact);
-            var probe=method==ValidationMethod.COUNT?member.admitProbe():member.admitProbeWithConsumer();
+        private Side read(ValidationTaskSpec.Table side,ValidationDirectMappings.Declared selectedSource,List<String> fields,boolean nativeCount){
+            require();
+            var resource=StoredArtifacts.requireSource(artifactStore,side.sourceId());var artifact=artifact(resource);
+            var connection=nativeCount?new ConnectionConfig(resource.id(),resource.connector(),resource.config()):NativeValidationPdkRows.rowConnection(resource,artifact);
+            var probe=nativeCount?member.admitProbe():member.admitProbeWithConsumer();
             synchronized(this){if(closed){probe.close();throw invalid("scopeClosed");}active.add(probe);}
             probe.released().whenComplete((ignored,failed)->{if(failed!=null)record(failed);synchronized(Scope.this){active.remove(probe);}releaseIfDone();});
             try{
-                if(method==ValidationMethod.COUNT){
+                if(nativeCount){
                     var reader=new PdkValidationCounts(connection,artifact,new PdkValidationCounts.Request(side.table()),
-                            ()->{require();probe.require();},name->{if(source)ValidationDirectMappings.requireObservedSourceTable(declared,name);});
+                            ()->{require();probe.require();},name->{if(selectedSource!=null)ValidationDirectMappings.requireObservedSourceTable(selectedSource,name);});
                     var drained=new CompletableFuture<Void>();
                     try{probe.retain(()->{try{reader.close();}finally{if(reader.drained())drained.complete(null);}},reader.callExited(),drained);}
                     catch(RuntimeException|Error refused){closeUnsubmitted(reader,refused);throw refused;}
-                    var future=probe.queryExecutor().submit(()->{try{return reader.inspect();}finally{if(reader.drained())drained.complete(null);}});
-                    var operation=await(future);require();return new Side(null,operation,artifact.contentHash());
+                    var future=probe.queryExecutor().submit(()->{try{return reader.inspectCapabilities();}finally{if(reader.drained())drained.complete(null);}});
+                    var capabilities=await(future);require();
+                    return new Side(null,capabilities.nativeOperation(),artifact.contentHash(),capabilities);
                 }
                 var projection=method==ValidationMethod.FULL_COLUMN?List.<String>of():fields;
                 var reader=PdkValidationReads.inspect(connection,artifact,CanonicalHash.of(resource),side.table(),projection,
@@ -121,7 +176,7 @@ final class NativeValidationMetadata {
                         reader.rowsReleased().toCompletableFuture(),reader.cleanupCompleted().toCompletableFuture()));}
                 catch(RuntimeException|Error refused){closeUnsubmitted(reader,refused);throw refused;}
                 var model=await(probe.consumerExecutor().submit(reader::result));require();
-                if(source)ValidationDirectMappings.requireSourceTable(declared,model.model());
+                if(selectedSource!=null)ValidationDirectMappings.requireSourceTable(selectedSource,model.model());
                 if(method==ValidationMethod.FULL_COLUMN)for(var field:model.model().fields()){
                     if(field.type()==io.tapstate.core.common.TapstateType.UNKNOWN)throw new TapstateException(ValidationError.RULE_UNSUPPORTED,
                             Map.of("node",side.nodeId(),"field",field.name(),"rule","field-model-unknown"),null);
@@ -163,7 +218,7 @@ final class NativeValidationMetadata {
             retiring.forEach(ValidationMemberResources.Probe::close);releaseIfDone();
         }
         private void releaseIfDone(){
-            boolean release;synchronized(this){release=closed&&!returned&&active.isEmpty();if(release){returned=true;selected=null;projections=Map.of();artifacts.clear();results.clear();}}
+            boolean release;synchronized(this){release=closed&&!returned&&active.isEmpty();if(release){returned=true;selected=null;artifactStore=null;projections=Map.of();artifacts.clear();results.clear();}}
             if(release){frame.close();var failed=failure.get();if(failed==null)released.complete(null);else released.completeExceptionally(failed);}
         }
     }

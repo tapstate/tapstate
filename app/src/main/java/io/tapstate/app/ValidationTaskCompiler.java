@@ -30,25 +30,7 @@ final class ValidationTaskCompiler {
                 if(actual.source().countOperation()==null||actual.target().countOperation()==null)throw invalid("countCapability");
                 mappings.add(draft);continue;
             }
-            var confirmed=Objects.requireNonNull(confirmations.get(draft.mappingId()));
-            if(method==ValidationMethod.UNIQUE_KEY){
-                var projected=metadata.projection(draft.mappingId());
-                if(projected==null||!projected.source().equals(confirmed.fields().stream().map(Pair::source).toList())
-                        ||!projected.target().equals(confirmed.fields().stream().map(Pair::target).toList()))
-                    throw unsupported(draft.mappingId(),"keys","key-confirmation-preflight-required");
-            }
-            var sourceRules=ValidationKeyMetadata.describe(actual.source().model().model());
-            var targetRules=ValidationKeyMetadata.describe(actual.target().model().model());
-            var source=new ArrayList<ValidationKeyBinding.Component>();var target=new ArrayList<ValidationKeyBinding.Component>();
-            for(var pair:confirmed.fields()){
-                var from=component(sourceRules,pair.source(),draft.mappingId());var to=component(targetRules,pair.target(),draft.mappingId());
-                if(from.domain()!=to.domain()||from.numericPolicy()!=to.numericPolicy())throw unsupported(draft.mappingId(),pair.source(),"key-domain-mismatch");
-                if((from.logicalTypes().contains("object-id")||to.logicalTypes().contains("object-id"))&&!from.logicalTypes().equals(to.logicalTypes()))
-                    throw unsupported(draft.mappingId(),pair.source(),"native-object-id-domain-mismatch");
-                source.add(from);target.add(to);
-            }
-            mappings.add(new ValidationTaskSpec.Mapping(draft.mappingId(),draft.outputKind(),draft.outputId(),
-                    bind(draft.source(),actual.source()),bind(draft.target(),actual.target()),new ValidationTaskSpec.Keys(confirmed.id().toString(),source,target)));
+            mappings.add(bindConfirmed(metadata,draft,actual,Objects.requireNonNull(confirmations.get(draft.mappingId()))));
         }
         if(previous!=null&&!previous.pipelineId().equals(selected.original().selection().pipelineId()))throw invalid("previousPipeline");
         long revision=previous==null?1:previous.mappingRevision();
@@ -56,6 +38,38 @@ final class ValidationTaskCompiler {
         var comparison=new ValidationTaskSpec(selected.original().selection().pipelineId(),selected.original().dependencyHashes(),revision,RULES_VERSION,mappings);
         comparison.requireFor(method,ValidationMode.FULL);metadata.require();return new Compiled(comparison,fingerprint(comparison,method,metadata.mappings(),selected.original().parentGeneration()),method);
     }
+    static void verifyConfirmedMappings(NativeValidationMetadata.Scope scope,Map<String,Confirmation> confirmations){
+        var drafts=new HashMap<String,ValidationTaskSpec.Mapping>();
+        scope.declarations().mappings().forEach(mapping->drafts.put(mapping.mapping().mappingId(),mapping.mapping()));
+        for(var observed:scope.mappings()){
+            var confirmed=confirmations.get(observed.id());
+            var draft=drafts.get(observed.id());
+            if(confirmed!=null&&draft!=null)bindConfirmed(scope,draft,observed,confirmed);
+        }
+    }
+
+    private static ValidationTaskSpec.Mapping bindConfirmed(NativeValidationMetadata.Scope metadata,ValidationTaskSpec.Mapping draft,
+            NativeValidationMetadata.Mapping actual,Confirmation confirmed){
+        if(metadata.method()==ValidationMethod.UNIQUE_KEY){
+            var projected=metadata.projection(draft.mappingId());
+            if(projected==null||!projected.source().equals(confirmed.fields().stream().map(Pair::source).toList())
+                    ||!projected.target().equals(confirmed.fields().stream().map(Pair::target).toList()))
+                throw unsupported(draft.mappingId(),"keys","key-confirmation-preflight-required");
+        }
+        var sourceRules=ValidationKeyMetadata.describe(actual.source().model().model());
+        var targetRules=ValidationKeyMetadata.describe(actual.target().model().model());
+        var source=new ArrayList<ValidationKeyBinding.Component>();var target=new ArrayList<ValidationKeyBinding.Component>();
+        for(var pair:confirmed.fields()){
+            var from=component(sourceRules,pair.source(),draft.mappingId());var to=component(targetRules,pair.target(),draft.mappingId());
+            if(from.domain()!=to.domain()||from.numericPolicy()!=to.numericPolicy())throw unsupported(draft.mappingId(),pair.source(),"key-domain-mismatch");
+            if((from.logicalTypes().contains("object-id")||to.logicalTypes().contains("object-id"))&&!from.logicalTypes().equals(to.logicalTypes()))
+                throw unsupported(draft.mappingId(),pair.source(),"native-object-id-domain-mismatch");
+            source.add(from);target.add(to);
+        }
+        return new ValidationTaskSpec.Mapping(draft.mappingId(),draft.outputKind(),draft.outputId(),
+                bind(draft.source(),actual.source()),bind(draft.target(),actual.target()),new ValidationTaskSpec.Keys(confirmed.id().toString(),source,target));
+    }
+
     static Compiled compileDeclaration(NativeValidationMetadata.Scope metadata, Map<String,Confirmation> confirmations,
             ValidationTaskSpec previous, ValidationMethod previousMethod) {
         var selected = metadata.declarations();

@@ -16,14 +16,24 @@ final class NativeValidationStartup implements NativeValidationOwnerReservations
     private final Engine engine;private final ValidationPipelineInitials initials;
     private final MongoConfigurationDomain configuration;private final MongoCacheDomain cache;
     private final CacheBusinessScope scope;private final Runnable active;
-    NativeValidationStartup(Engine engine,ValidationPipelineInitials initials,MongoConfigurationDomain configuration,MongoCacheDomain cache,CacheBusinessScope scope,Runnable active){
+    private final NativeValidationMetadata metadata;
+    NativeValidationStartup(Engine engine,ValidationPipelineInitials initials,MongoConfigurationDomain configuration,MongoCacheDomain cache,
+            CacheBusinessScope scope,Runnable active,NativeValidationMetadata metadata){
         this.engine=Objects.requireNonNull(engine);this.initials=Objects.requireNonNull(initials);this.configuration=Objects.requireNonNull(configuration);
         this.cache=Objects.requireNonNull(cache);this.scope=Objects.requireNonNull(scope);this.active=Objects.requireNonNull(active);
+        this.metadata=Objects.requireNonNull(metadata);
     }
     @Override public NativeValidationOwnerReservations.StartupGate inspect(ValidationSavedDeclarations saved,ValidationRunSpec spec){
+        return inspect(saved,spec,null);
+    }
+    @Override public NativeValidationOwnerReservations.StartupGate inspect(ValidationSavedDeclarations saved,ValidationRunSpec spec,
+            ValidationMemberResources.Metadata retained){
         active.run();
         // An independent full scan does not inherit a joint-start readiness barrier.
-        if(spec.mode()==ValidationMode.FULL)return NativeValidationOwnerReservations.StartupGate.ready();
+        if(spec.mode()==ValidationMode.FULL){
+            metadata.requireSavedFull(saved,spec.method(),retained);
+            return NativeValidationOwnerReservations.StartupGate.ready();
+        }
         return inspectJoint(saved,spec);
     }
     NativeValidationOwnerReservations.StartupGate inspectJoint(ValidationSavedDeclarations saved,ValidationRunSpec spec){

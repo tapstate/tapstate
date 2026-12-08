@@ -19,9 +19,15 @@ final class NativeValidationEvaluation implements ValidationEvaluationProbe {
         var scope=metadata.inspect(request.selection(),request.choices().stream().map(choice->new ValidationSelectedDeclarations.Choice(
                 choice.mappingId(),choice.outputId(),choice.sourceId(),choice.table())).toList(),request.method(),projections,request.deadline(),request.inspectMetadata());
         try{
-            if (request.inspectMetadata() && !confirmations.isEmpty())
-                ValidationTaskCompiler.compile(scope, confirmations, request.previous());
-            ValidationTaskCompiler.Compiled compiled=request.method()==ValidationMethod.COUNT||!confirmations.isEmpty()
+            boolean hasOperators=!scope.declarations().operatorMappings().isEmpty();
+            boolean countUnavailable=request.method()==ValidationMethod.COUNT&&scope.mappings().stream()
+                    .anyMatch(value->missingNativeCount(value.source())||missingNativeCount(value.target()));
+            boolean canCompile=!countUnavailable&&(request.method()==ValidationMethod.COUNT||!confirmations.isEmpty());
+            if(request.inspectMetadata()&&!confirmations.isEmpty()){
+                if(hasOperators)ValidationTaskCompiler.verifyConfirmedMappings(scope,confirmations);
+                else ValidationTaskCompiler.compile(scope,confirmations,request.previous());
+            }
+            ValidationTaskCompiler.Compiled compiled=!hasOperators&&canCompile
                     ?ValidationTaskCompiler.compileDeclaration(scope,confirmations,request.previous(),request.previousMethod()):null;
             var mappings=new ArrayList<ValidationEvaluation.Mapping>();long projected=0;
             var actual=new HashMap<String,NativeValidationMetadata.Mapping>();scope.mappings().forEach(value->actual.put(value.id(),value));
@@ -31,13 +37,53 @@ final class NativeValidationEvaluation implements ValidationEvaluationProbe {
                 var target=side(declared.mapping().target(),observed == null ? null : observed.target(),false);
                 projected+=projectionBytes(source)+projectionBytes(target);
                 if(projected>8L*1024*1024)throw new io.tapstate.core.common.TapstateException(ValidationError.VALUE_LIMIT_EXCEEDED,Map.of("limit","validation.evaluationProjection"),null);
-                mappings.add(new ValidationEvaluation.Mapping(declared.mapping().mappingId(),source,target));
+                var findings=new ArrayList<ValidationEvaluation.Finding>();
+                var readiness=observed==null?ValidationEvaluation.Readiness.NOT_CHECKED
+                        :request.method()==ValidationMethod.COUNT||!confirmations.isEmpty()?ValidationEvaluation.Readiness.AVAILABLE
+                        :ValidationEvaluation.Readiness.KEY_CONFIRMATION_REQUIRED;
+                if(observed!=null&&(missingNativeCount(observed.source())||missingNativeCount(observed.target()))){
+                    addCountFinding(findings,declared.mapping().source(),observed.source());
+                    addCountFinding(findings,declared.mapping().target(),observed.target());
+                    readiness=findings.stream().anyMatch(item->ValidationError.FULL_EXACT_COUNT_UNAVAILABLE.code().equals(item.code()))
+                            ?ValidationEvaluation.Readiness.UNAVAILABLE:ValidationEvaluation.Readiness.WRITE_DISABLED;
+                    if(readiness==ValidationEvaluation.Readiness.WRITE_DISABLED)
+                        findings.add(writesDisabled(request.selection().pipelineId()));
+                }
+                mappings.add(new ValidationEvaluation.Mapping(declared.mapping().mappingId(),source,target,readiness,findings));
             }
+            for(var mapping:scope.declarations().operatorMappings()){
+                var output=scope.declarations().output(mapping.outputId());
+                var findings=new ArrayList<ValidationEvaluation.Finding>();
+                findings.add(writesDisabled(request.selection().pipelineId()));
+                if(request.inspectMetadata())findings.add(new ValidationEvaluation.Finding(ValidationError.FULL_BINDING_UNVERIFIED.code(),
+                        Map.of("node",output.output().id(),"field","output")));
+                var observed=actual.get(mapping.mappingId());
+                mappings.add(new ValidationEvaluation.Mapping(mapping.mappingId(),
+                        side(mapping.source(),observed==null?null:observed.source(),true),
+                        side(mapping.target(),observed==null?null:observed.target(),false),
+                        ValidationEvaluation.Readiness.WRITE_DISABLED,findings));
+            }
+            var byId=new HashMap<String,ValidationEvaluation.Mapping>();mappings.forEach(mapping->byId.put(mapping.id(),mapping));
+            var ordered=request.choices().stream().map(choice->byId.get(choice.mappingId())).toList();
             var view=new ValidationEvaluation.View(request.method().name(),Long.toString(scope.declarations().original().configurationRevision()),
-                    compiled==null?null:Long.toString(compiled.comparison().mappingRevision()),compiled==null?null:compiled.fingerprint(),mappings,
+                    compiled==null?null:Long.toString(compiled.comparison().mappingRevision()),compiled==null?null:compiled.fingerprint(),ordered,
                     "INITIAL_SYNC_FINISHED_AND_BOTH_SIDES_STABLE","READ_OBSERVATIONS_NO_COMMON_TIME_SNAPSHOT",context.get());
             return new Evaluated(scope,view,compiled==null?null:compiled.comparison());
         }catch(RuntimeException|Error failed){scope.close();throw failed;}
+    }
+    private static ValidationEvaluation.Finding writesDisabled(String pipeline){
+        return new ValidationEvaluation.Finding(ValidationError.FULL_WRITE_DISABLED.code(),Map.of("pipeline",pipeline));
+    }
+    private static boolean missingNativeCount(NativeValidationMetadata.Side side){
+        return side.countCapabilities()!=null&&side.countOperation()==null;
+    }
+    private static void addCountFinding(List<ValidationEvaluation.Finding> findings,ValidationTaskSpec.Table table,NativeValidationMetadata.Side side){
+        if(!missingNativeCount(side))return;
+        if(side.countCapabilities().hasRowReader())
+            findings.add(new ValidationEvaluation.Finding(ValidationError.FULL_BINDING_UNVERIFIED.code(),
+                    Map.of("node",table.nodeId(),"field",table.table())));
+        else findings.add(new ValidationEvaluation.Finding(ValidationError.FULL_EXACT_COUNT_UNAVAILABLE.code(),
+                Map.of("node",table.nodeId(),"table",table.table())));
     }
     private static final class Evaluated extends ValidationEvaluation {
         private final NativeValidationMetadata.Scope scope;private View retained;private ValidationTaskSpec comparison;
@@ -52,7 +98,7 @@ final class NativeValidationEvaluation implements ValidationEvaluationProbe {
         if (observed == null) return new ValidationEvaluation.Side(table.nodeId(), table.sourceId(), table.database(), table.schema(),
                 table.table(), table.modelVersion(), table.codecBinding(), null, List.of(), List.of(), !source);
         if(observed.model()==null)return new ValidationEvaluation.Side(table.nodeId(),table.sourceId(),table.database(),table.schema(),table.table(),null,null,
-                observed.countOperation().name(),List.of(),List.of(),!source);
+                observed.countOperation()==null?null:observed.countOperation().name(),List.of(),List.of(),!source);
         var model=observed.model().model();var rules=ValidationKeyMetadata.describe(model);
         var fields=model.fields().stream().map(field->new ValidationEvaluation.Field(field.name(),field.type().name(),
                 rules.fields().containsKey(field.name())?rules.fields().get(field.name()).domain().name():null,rules.unavailable().get(field.name()))).toList();

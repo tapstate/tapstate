@@ -452,6 +452,8 @@ final class NativeValidationStartCoordinator implements AutoCloseable {
                 &&saved.full().nextStartSequence()==operation.sequence()
                 &&(saved.full().permission()==null||saved.full().permission().phase()==ValidationTaskStore.Phase.CLOSED
                 ||observePermissionOwner(saved)==OwnerLease.NOT_LIVE);
+        if(valid&&saved.comparison().hasOperatorBindings())
+            return new Lookup(null,false,status(operation,Outcome.REJECTED,ValidationError.FULL_WRITE_DISABLED.code()),fence(saved),false);
         boolean count = valid && saved.settings().full().method() == io.tapstate.core.validation.ValidationMethod.COUNT;
         return new Lookup(null, valid, status(operation, Outcome.REJECTED, null), fence(saved), count);
     }

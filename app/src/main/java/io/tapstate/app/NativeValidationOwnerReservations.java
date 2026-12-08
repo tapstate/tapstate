@@ -28,7 +28,12 @@ final class NativeValidationOwnerReservations implements ValidationOwnerRouter.L
     private static final int MAX_PIPELINES = 64, MAX_OPERATIONS = 128;
     private static final long HANDOFF_NANOS = Duration.ofSeconds(30).toNanos();
     private static final ValidationLocalBudget.Amount CONTROL_ENVELOPE=new ValidationLocalBudget.Amount(64L*1024,1,0,0);
-    @FunctionalInterface interface Startup {StartupGate inspect(ValidationSavedDeclarations saved,ValidationRunSpec spec);}
+    @FunctionalInterface interface Startup {
+        StartupGate inspect(ValidationSavedDeclarations saved,ValidationRunSpec spec);
+        default StartupGate inspect(ValidationSavedDeclarations saved,ValidationRunSpec spec,ValidationMemberResources.Metadata retained){
+            return inspect(saved,spec);
+        }
+    }
     record StartupGate(boolean controlOnly,Supplier<ValidationRunLifecycle.Readiness> current){
         StartupGate{Objects.requireNonNull(current);}
         static StartupGate ready(){return new StartupGate(false,()->ValidationRunLifecycle.Readiness.READY);}
@@ -195,13 +200,15 @@ final class NativeValidationOwnerReservations implements ValidationOwnerRouter.L
                             configuration.bindings().load().orElseThrow(() -> unauthorized(request.pipeline())).defaultSourceId());
                 }
                 var saved = operation.declarations.original().task();
+                if(request.mode().equals("FULL")&&saved.comparison().hasOperatorBindings())
+                    throw new TapstateException(ValidationError.FULL_WRITE_DISABLED,Map.of("pipeline",request.pipeline()),null);
                 operation.spec = new ValidationRunSpec(saved.comparison(), ValidationMode.valueOf(request.mode()),
                         request.mode().equals("FULL") ? saved.settings().full().method() : ValidationMethod.FULL_COLUMN);
                 if(needsQuota(operation.spec)!=(operation.quotaMetadata!=null))return operation.reject();
                 var selected = saved.mode(operation.spec.mode());
                 if (selected.permission() != null && selected.permission().start().sequence() == request.startSequence()) return operation.reject();
                 if (selected.nextStartSequence() != request.startSequence()) return operation.reject();
-                operation.startup=startup.inspect(operation.declarations,operation.spec);operation.dataEnvelope=envelope(saved,operation.spec);
+                operation.startup=startup.inspect(operation.declarations,operation.spec,operation.metadata);operation.dataEnvelope=envelope(saved,operation.spec);
                 operation.unbound = resources.reserve(operation.startup.controlOnly()?CONTROL_ENVELOPE:operation.dataEnvelope, operation.startup.controlOnly()?0:1);
                 operation.claimUncertain = true;
                 if (replacementGeneration != null && !access(local).generation().equals(replacementGeneration))

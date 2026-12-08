@@ -37,10 +37,21 @@ final class MongoValidationTaskCodec {
 
     static Document update(Document previous, ValidationTaskStore.Snapshot current, ValidationTaskStore.Update command) {
         requireWritable(command.comparison());
-        var next = new Document(previous).append("revision", current.revision() + 1).append("lastMutationId", command.commandId().toString())
-                .append("definition", definition(command.comparison(), command.settings()));
+        var next = revise(previous,current,command.commandId(),definition(command.comparison(),command.settings()));
         if (command.settings().incremental().firstCheckDelayMillis() != current.settings().incremental().firstCheckDelayMillis())
             next.append("schedulingRevision", current.schedulingRevision() + 1).append("schedulingCommandId", command.commandId().toString());
+        return next;
+    }
+
+    static Document disableSchedule(Document previous,ValidationTaskStore.Snapshot current,UUID commandId) {
+        var definition = new Document(previous.get("definition",Document.class));
+        definition.put("full",new Document(definition.get("full",Document.class)).append("scheduleEnabled",false));
+        return revise(previous,current,commandId,definition);
+    }
+
+    private static Document revise(Document previous,ValidationTaskStore.Snapshot current,UUID commandId,Document definition) {
+        var next = new Document(previous).append("revision",current.revision()+1).append("lastMutationId",commandId.toString())
+                .append("definition",definition);
         if (Integer.valueOf(2).equals(previous.get("formatVersion"))) {
             var modes = new Document(previous.get("modes", Document.class));
             modes.put("full", new Document(modes.get("full", Document.class)).append("scheduledAdmission", watermark(new ValidationTaskStore.ScheduledAdmission(current.revision() + 1, null, null, null))));

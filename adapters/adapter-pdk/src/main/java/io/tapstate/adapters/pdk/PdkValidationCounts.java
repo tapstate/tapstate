@@ -72,7 +72,14 @@ public final class PdkValidationCounts implements AutoCloseable {
      */
     public Operation inspect() { return attempt(true, false).operation(); }
 
-    private record Outcome(Operation operation,Long count) {}
+    public record Capabilities(Operation nativeOperation,boolean batchRead,boolean advancedQuery) {
+        public boolean hasRowReader() {return batchRead||advancedQuery;}
+    }
+
+    /** Inspect registered alternatives without starting a count, query or discovery of row values. */
+    public Capabilities inspectCapabilities() {return attempt(true,true).capabilities();}
+
+    private record Outcome(Operation operation,Long count,Capabilities capabilities) {}
     private Outcome attempt(boolean metadataOnly, boolean optional) {
         synchronized (state) {
             if(cancelled)throw new TapstateException(ValidationError.READ_CANCELLED,Map.of("table",request.table()),null);
@@ -91,18 +98,22 @@ public final class PdkValidationCounts implements AutoCloseable {
                 var table = new TapTable(request.table());
                 if (metadataOnly) requireTable(opened);
                 var function = opened.functions().getCountByPartitionFilterFunction();
-                if (function == null) {
-                    if (optional) return new Outcome(null, null);
-                    throw missing("count-by-partition-filter");
-                }
+                var operation=function==null?null:Operation.PARTITION_FILTER;
                 if (metadataOnly) {
+                    if(function==null&&!optional)throw missing("count-by-partition-filter");
                     check();
-                    return new Outcome(Operation.PARTITION_FILTER, null);
+                    return new Outcome(operation,null,new Capabilities(operation,
+                            opened.functions().getBatchReadFunction()!=null,
+                            opened.functions().getQueryByAdvanceFilterFunction()!=null));
+                }
+                if(function==null){
+                    if(optional)return new Outcome(null,null,null);
+                    throw missing("count-by-partition-filter");
                 }
                 long count = PdkValidationCounter.direct(request.table(),
                         () -> function.countByPartitionFilter(opened.context(), table, TapAdvanceFilter.create()), this::check);
                 check();
-                return new Outcome(Operation.PARTITION_FILTER, count);
+                return new Outcome(Operation.PARTITION_FILTER,count,null);
             });
         } catch (Throwable failed) {
             record(failed);
