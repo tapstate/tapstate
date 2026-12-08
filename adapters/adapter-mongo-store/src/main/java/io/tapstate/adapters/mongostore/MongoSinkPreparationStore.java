@@ -16,7 +16,9 @@ import io.tapstate.core.common.PreparedTargetModel;
 
 /** The original CACHE client owns both target preparation facts and their Pipeline claim competition. */
 final class MongoSinkPreparationStore implements SinkPreparationStore {
+    private static final String MATCH_LAYOUT = "matchLayout";
     private static final String TARGETS = "targets";
+    private static final String REPLACE = "requiresFullReplacement";
     private static final String FORMAT_VERSION = "formatVersion";
     private static final String PREPARATION_ID = "preparationId";
     private static final String SINK_PREPARATIONS = "sinkPreparations";
@@ -41,18 +43,69 @@ final class MongoSinkPreparationStore implements SinkPreparationStore {
         if (!initial(preparationId).equals(claim.get(SINK_PREPARATIONS))) throw rebuild(scope);
     }
 
+    // Reset discards the previous receipts. Keep the obligation to replace the target even
+    // if the next definition drops every explicit key, or reset is requested again before start.
+    Document resetInitial(ClientSession session, Document claim, String preparationId) {
+        var next = initial(preparationId);
+        var previous = marker(claim);
+        if (needsReplacement(session, previous)) next.append(REPLACE, true);
+        return next;
+    }
+
+    private boolean needsReplacement(ClientSession session, Document previous) {
+        boolean pending = previous.containsKey(REPLACE);
+        if (previous.get(TARGETS) == null) return pending;
+        var manifest = documents(previous.get(TARGETS));
+        if (manifest.stream().anyMatch(entry -> entry.containsKey("matchFields"))) return true;
+        if (!pending) return false;
+
+        // An interrupted clear can have a frozen roster but only a subset of READY receipts.
+        var rows = verifyClosure(session, manifest, previous.getString(PREPARATION_ID));
+        boolean replaced = false;
+        for (var raw : rows.values()) {
+            var receipt = decode(raw);
+            if (receipt.input().key().purpose() != PipelineNode.Purpose.SYNC) continue;
+            if (receipt.phase() != Phase.READY || !clearsTarget(receipt.input())) return true;
+            replaced = true;
+        }
+        return !replaced;
+    }
+
+    static void requireResetInitial(Document claim, String preparationId, PipelineIntentScope scope) {
+        var expected = initial(preparationId);
+        Object actual = claim.get(SINK_PREPARATIONS);
+        if (expected.equals(actual)) return;
+        if (!expected.append(REPLACE, true).equals(actual)) throw rebuild(scope);
+    }
+
+    @Override
+    public boolean requiresFullReplacement() {
+        return access.metadataTransaction(SystemCollections.CACHE_SINK_PREPARATIONS, false, session -> {
+            var control = marker(claim(session));
+            return control.get(TARGETS) == null && control.containsKey(REPLACE);
+        });
+    }
+
+    private static boolean clearsTarget(Input input) {
+        return input.fullLoad() && input.policy() == OnFullLoad.CLEAR;
+    }
+
+    private void requireReplacement(Document marker, List<Input> inputs) {
+        // A reset of an inferred-key task has no marker. Its first explicit selection
+        // still needs a clearing snapshot across the whole roster.
+        boolean selectedAfterReset = access.scope.stateGeneration() > 1
+                && inputs.stream().anyMatch(input -> !input.matchFields().isEmpty());
+        if (!selectedAfterReset && !marker.containsKey(REPLACE)) return;
+        for (var input : inputs) {
+            var key = input.key();
+            if (key.purpose() == PipelineNode.Purpose.SYNC && !clearsTarget(input)) throw unverified(key);
+        }
+    }
+
     @Override
     public void prepareTargets(List<Input> originalTargets) {
         var captured = List.copyOf(originalTargets);
-        var targets = new TreeMap<String, Document>();
-        for (var input : captured) {
-            requireScope(input);
-            var encoded = input(input);
-            if (targets.put(id(input.key()).toJson(), encoded) != null)
-                throw new IllegalArgumentException(
-                        "target preparation cannot repeat a physical target");
-        }
-        var manifest = List.copyOf(targets.values());
+        var manifest = sortedTargets(captured).values().stream().map(MongoSinkPreparationStore::input).toList();
         requireWriter();
         access.metadataTransaction(
                 SystemCollections.CACHE_SINK_PREPARATIONS,
@@ -62,10 +115,10 @@ final class MongoSinkPreparationStore implements SinkPreparationStore {
                     var before = marker(claim);
                     String operation = before.getString(PREPARATION_ID);
                     if (before.get(TARGETS) != null) {
-                        if (!manifest.equals(before.get(TARGETS))) throw rebuild(access.scope);
-                        verifyClosure(session, manifest, operation);
+                        verifyOriginalTargets(session, before, manifest, operation);
                         return null;
                     }
+                    requireReplacement(before, captured);
                     if (SystemCollections.CACHE_SINK_PREPARATIONS
                                     .on(access.database)
                                     .find(session, scopeFilter(access.scope))
@@ -112,46 +165,47 @@ final class MongoSinkPreparationStore implements SinkPreparationStore {
                 SystemCollections.CACHE_SINK_PREPARATIONS,
                 false,
                 session -> {
-                    var control = marker(claim(session));
+                    var originalClaim = claim(session);
+                    var control = marker(originalClaim);
                     if (control.get(TARGETS) == null) return captured;
                     var manifest = documents(control.get(TARGETS));
-                    verifyClosure(session, manifest, control.getString(PREPARATION_ID));
+                    var rows = verifyClosure(session, manifest, control.getString(PREPARATION_ID));
                     var answer = new ArrayList<Prepared>();
+                    boolean authoringVerified = false;
                     for (var candidate : captured) {
-                        answer.add(resolveModel(session, control, manifest, candidate, authoring));
+                        var key = candidate.input().key();
+                        var resolved = resolveModel(originalRow(session, key, rows.get(key)), candidate);
+                        if (!authoringVerified && !resolved.input().modelHash().equals(candidate.input().modelHash())) {
+                            var claims = SystemCollections.CACHE_WORKLOAD_CLAIMS.on(access.database);
+                            new MongoWorkloadClaimStore(claims).inStrictSession(session).decodeStored(originalClaim);
+                            var retained = MongoPipelineSourcePreparations.retained(originalClaim, access.scope);
+                            if (!retained.equals(authoring)) throw rebuild(access.scope);
+                            authoringVerified = true;
+                        }
+                        answer.add(resolved);
                     }
                     return List.copyOf(answer);
                 });
     }
 
-    private Prepared resolveModel(
-            ClientSession session,
-            Document control,
-            List<Document> manifest,
-            Prepared candidate,
-            PipelinePreparationInputs authoring) {
-        var raw =
-                SystemCollections.CACHE_SINK_PREPARATIONS
-                        .on(access.database)
-                        .find(session, new Document("_id", id(candidate.input().key())))
-                        .first();
-        var held = decode(raw);
-        var original = held.input();
-        if (!held.operationId().equals(control.getString(PREPARATION_ID))
-                || !manifest.contains(input(original))
-                || !original.key().equals(candidate.input().key())
+    private Document originalRow(ClientSession session, Key key, Document row) {
+        var expectedId = id(key);
+        if (row != null && sameBsonId(expectedId, row.get("_id", Document.class))) return row;
+        return SystemCollections.CACHE_SINK_PREPARATIONS.on(access.database)
+                .find(session, new Document("_id", expectedId)).first();
+    }
+
+    private Prepared resolveModel(Document raw, Prepared candidate) {
+        // verifyClosure checked every original input and preparation ID in this transaction.
+        var original = decode(raw).input();
+        if (!original.key().equals(candidate.input().key())
                 || original.policy() != candidate.input().policy()
                 || original.fullLoad() != candidate.input().fullLoad()) throw rebuild(access.scope);
+        requireOriginalMatchFields(original, candidate.input());
         var body = storedModel(raw);
         if (body.isEmpty()) {
             if (!original.equals(candidate.input())) throw rebuild(access.scope);
             return candidate;
-        }
-        if (!original.modelHash().equals(candidate.input().modelHash())) {
-            var retained =
-                    MongoPipelineSourcePreparations.retained(
-                            session, access.database, access.scope);
-            if (authoring == null || !retained.equals(authoring)) throw rebuild(access.scope);
         }
         return new Prepared(original, body.orElseThrow());
     }
@@ -159,29 +213,123 @@ final class MongoSinkPreparationStore implements SinkPreparationStore {
     @Override
     public boolean hasPreparedModels() {
         return access.metadataTransaction(SystemCollections.CACHE_SINK_PREPARATIONS, false,
-                session -> hasPreparedModels(session, claim(session), false));
+                session -> inspectSinks(session, claim(session), false).hasPreparedModels());
     }
 
-    boolean hasPreparedModels(ClientSession session, Document preparedClaim) {
-        return hasPreparedModels(session, requireClaimScope(preparedClaim), true);
+    // A stopped proof cannot finish an interrupted preparation or admit newly selected tables.
+    StoppedBatch stoppedTargets(PipelinePreparationInputs expected, List<Input> candidate, List<MatchLayout> layout) {
+        requireWriter();
+        var proposed = candidate == null ? null : sortedTargets(List.copyOf(candidate));
+        return access.metadataTransaction(SystemCollections.CACHE_SINK_PREPARATIONS, false, session -> {
+            var claim = requireClaimScope(access.verifyOriginalClaim(session, true));
+            var held = readyTargets(session, claim, expected);
+            if (proposed != null) requireReplacementFits(claim, held.control(), held.rows(), proposed, layout);
+            return held.batch();
+        });
     }
 
-    private boolean hasPreparedModels(ClientSession session, Document claim, boolean reuseRows) {
-        var control = marker(claim);
-        if (control.get(TARGETS) == null) return false;
-        var manifest = documents(control.get(TARGETS));
-        var rows = verifyClosure(session, manifest, control.getString(PREPARATION_ID));
-        for (var input : manifest) {
-            var key = decodeInput(input).key();
-            var expectedId = id(key);
-            var raw = rows.get(key);
-            if (!reuseRows || !sameBsonId(expectedId, raw.get("_id", Document.class))) {
-                raw = SystemCollections.CACHE_SINK_PREPARATIONS.on(access.database)
-                        .find(session, new Document("_id", expectedId)).first();
-            }
-            if (storedModel(raw).isPresent()) return true;
+    private record ReadyTargets(Document control, Map<Key, Document> rows, StoppedBatch batch) {}
+
+    private ReadyTargets readyTargets(ClientSession session, Document claim, PipelinePreparationInputs expected) {
+        var authoring = MongoPipelineSourcePreparations.retained(claim, access.scope);
+        if (expected != null && !authoring.equals(expected)) throw rebuild(access.scope);
+        var targets = new ArrayList<Input>();
+        var control = marker(claim, targets);
+        if (targets.isEmpty()) throw rebuild(access.scope);
+        var rows = verifyClosure(session, documents(control.get(TARGETS)), control.getString(PREPARATION_ID));
+        var result = new ArrayList<Snapshot>();
+        var modeled = new HashSet<Key>();
+        for (var target : targets) {
+            var raw = rows.get(target.key());
+            // Document.equals ignores the order of embedded _id fields. Point lookups do not.
+            if (!sameBsonId(id(target.key()), raw.get("_id", Document.class))) throw unreadable();
+            var held = decode(raw);
+            if (held.phase() != Phase.READY) throw rebuild(access.scope);
+            if (raw.containsKey("targetModel")) modeled.add(target.key());
+            result.add(held);
         }
-        return false;
+        return new ReadyTargets(control, rows, new StoppedBatch(authoring, result, modeled, readLayout(control)));
+    }
+
+    /** Called inside the successor capture transaction. A retry must observe the entire successor batch. */
+    void switchMatchFields(ClientSession session, MatchFieldChange change, boolean retry) {
+        var claim = access.verifyOriginalClaim(session, true);
+        var held = readyTargets(session, claim, retry ? change.candidate() : change.original());
+        var proposed = sortedTargets(change.targets());
+        requireReplacementFits(claim, held.control(), held.rows(), proposed, change.layout());
+        var before = change.baseline();
+        var expected = new ArrayList<Snapshot>();
+        var manifest = new ArrayList<Document>();
+        var originals = before.receipts().iterator();
+        for (var next : proposed.values()) {
+            var old = originals.next();
+            if (!old.input().key().equals(next.key())) throw unverified(next.key());
+            expected.add(new Snapshot(next, old.operationId(), old.revision(), old.phase(), old.originalClaim(), old.result()));
+            manifest.add(input(next));
+        }
+        if (before.receipts().equals(expected)
+                || !held.batch().equals(retry ? new StoppedBatch(change.candidate(), expected, before.modeled(), change.layout()) : before)) {
+            throw rebuild(access.scope);
+        }
+        if (retry) return;
+        if (change.nest() != null) MongoStoppedNest.replace(session, access, change.nest());
+
+        var table = SystemCollections.CACHE_SINK_PREPARATIONS.on(access.database);
+        for (var encoded : manifest) {
+            var key = encoded.get("key", Document.class);
+            if (table.updateOne(session, new Document("_id", key),
+                    new Document("$set", new Document(INPUT, encoded))).getMatchedCount() != 1) throw fenced();
+        }
+        var replacement = withLayout(held.control(), manifest, change.layout());
+        var update = new Document(SINK_PREPARATIONS, replacement)
+                .append("pipelineSources", MongoPipelineSourcePreparations.encode(change.candidate()));
+        if (SystemCollections.CACHE_WORKLOAD_CLAIMS.on(access.database)
+                .updateOne(session, new Document("_id", claim.get("_id")), new Document("$set", update))
+                .getMatchedCount() != 1) throw fenced();
+    }
+
+    /** Size the exact READY receipts and their common manifest without modifying either. */
+    private void requireReplacementFits(Document claim, Document control, Map<Key, Document> rows,
+            Map<String, Input> proposed, List<MatchLayout> layout) {
+        if (proposed.size() != rows.size()) throw rebuild(access.scope);
+        if (!layout.isEmpty()) requireLayout(layout, proposed.values());
+        var manifest = new ArrayList<Document>();
+        for (var next : proposed.values()) {
+            var raw = rows.get(next.key());
+            if (raw == null || next.key().purpose() != PipelineNode.Purpose.SYNC) throw unverified(next.key());
+            var original = decodeInput(raw.get(INPUT, Document.class));
+            if (!original.modelHash().equals(next.modelHash()) || original.policy() != next.policy()
+                    || original.fullLoad() != next.fullLoad()) throw unverified(next.key());
+            var encoded = input(next);
+            requireRowBudget(new Document(raw).append(INPUT, encoded), next.key().target());
+            manifest.add(encoded);
+        }
+        requireClaimBudget(claim, withLayout(control, manifest, layout));
+    }
+
+    private void requireClaimBudget(Document claim, Document replacement) {
+        int bytes = MongoConnectionDiagnostic.bsonSize(new Document(claim).append(SINK_PREPARATIONS, replacement));
+        int limit = 16 * 1024 * 1024;
+        if (bytes > limit) throw capacity("all-targets", bytes, limit);
+    }
+
+    PipelineCachePreparations.RetainedSinks retainedSinks(ClientSession session, Document preparedClaim) {
+        return inspectSinks(session, requireClaimScope(preparedClaim), true);
+    }
+
+    private PipelineCachePreparations.RetainedSinks inspectSinks(ClientSession session, Document claim, boolean retainedStartup) {
+        var targets = new ArrayList<Input>();
+        var control = marker(claim, targets);
+        if (control.get(TARGETS) == null) return new PipelineCachePreparations.RetainedSinks(false, targets);
+        // Opening capture can replace writer evidence before the final roster transaction.
+        var rows = verifyClosure(session, documents(control.get(TARGETS)), control.getString(PREPARATION_ID),
+                retainedStartup ? access.originalClaim() : null);
+        for (var input : targets) {
+            var key = input.key();
+            var raw = originalRow(session, key, retainedStartup ? rows.get(key) : null);
+            if (storedModel(raw).isPresent()) return new PipelineCachePreparations.RetainedSinks(true, targets, readLayout(control));
+        }
+        return new PipelineCachePreparations.RetainedSinks(false, targets, readLayout(control));
     }
 
     private static boolean sameBsonId(Document expected, Document actual) {
@@ -259,8 +407,15 @@ final class MongoSinkPreparationStore implements SinkPreparationStore {
 
     @Override
     public void prepareTargets(List<Input> originalTargets, List<Prepared> originalModels) {
+        prepareTargets(originalTargets, originalModels, List.of());
+    }
+
+    @Override
+    public void prepareTargets(List<Input> originalTargets, List<Prepared> originalModels, List<MatchLayout> layout) {
+        var authored = List.copyOf(layout);
         var captured = List.copyOf(originalTargets);
         var sorted = sortedTargets(captured);
+        if (!authored.isEmpty()) requireLayout(authored, sorted.values());
         var bodies = modelBodies(originalModels, sorted);
         requireWriter();
         var manifest = sorted.values().stream().map(MongoSinkPreparationStore::input).toList();
@@ -269,14 +424,15 @@ final class MongoSinkPreparationStore implements SinkPreparationStore {
                 true,
                 session -> {
                     var table = SystemCollections.CACHE_SINK_PREPARATIONS.on(access.database);
-                    var before = marker(claim(session));
+                    var claim = claim(session);
+                    var before = marker(claim);
                     String operation = before.getString(PREPARATION_ID);
                     if (before.get(TARGETS) != null) {
-                        if (!manifest.equals(before.get(TARGETS))) throw rebuild(access.scope);
-                        verifyClosure(session, manifest, operation);
-                        backfillModels(session, table, operation, sorted, bodies);
+                        var rows = verifyOriginalTargets(session, before, manifest, operation);
+                        backfillModels(session, table, operation, sorted, bodies, rows);
                         return null;
                     }
+                    requireReplacement(before, captured);
                     if (table.find(session, scopeFilter(access.scope)).first() != null)
                         throw rebuild(access.scope);
                     var replacements = new LinkedHashMap<Document, Document>();
@@ -290,7 +446,9 @@ final class MongoSinkPreparationStore implements SinkPreparationStore {
                     for (var encoded : replacements.values()) {
                         table.insertOne(session, encoded);
                     }
-                    publishManifest(session, before, manifest);
+                    var next = withLayout(before, manifest, authored);
+                    if (!authored.isEmpty()) requireClaimBudget(claim, next);
+                    publishManifest(session, before, next);
                     return null;
                 });
     }
@@ -299,6 +457,7 @@ final class MongoSinkPreparationStore implements SinkPreparationStore {
         var sorted = new TreeMap<String, Input>();
         for (var input : targets) {
             requireScope(input);
+            if (!input.matchFields().isEmpty() && input.matchOriginHash() == null) throw unverified(input.key());
             if (sorted.put(id(input.key()).toJson(), input) != null)
                 throw new IllegalArgumentException(
                         "target preparation cannot repeat a physical target");
@@ -328,13 +487,14 @@ final class MongoSinkPreparationStore implements SinkPreparationStore {
             MongoCollection<Document> table,
             String operation,
             Map<String, Input> sorted,
-            Map<String, byte[]> bodies) {
+            Map<String, byte[]> bodies,
+            Map<Key, Document> rows) {
         var originals = new LinkedHashMap<Document, Document>();
         var replacements = new LinkedHashMap<Document, Document>();
         long retainedTotal = 0;
         for (var entry : sorted.entrySet()) {
             var input = entry.getValue();
-            var raw = table.find(session, new Document("_id", id(input.key()))).first();
+            var raw = originalRow(session, input.key(), rows.get(input.key()));
             var held = decode(raw);
             if (!held.input().equals(input) || !held.operationId().equals(operation))
                 throw rebuild(access.scope);
@@ -362,8 +522,7 @@ final class MongoSinkPreparationStore implements SinkPreparationStore {
         return existing.isPresent() ? existing : Optional.ofNullable(proposed);
     }
 
-    private void publishManifest(ClientSession session, Document before, List<Document> manifest) {
-        var next = new Document(before).append(TARGETS, manifest);
+    private void publishManifest(ClientSession session, Document before, Document next) {
         if (SystemCollections.CACHE_WORKLOAD_CLAIMS
                         .on(access.database)
                         .updateOne(
@@ -599,8 +758,37 @@ final class MongoSinkPreparationStore implements SinkPreparationStore {
         return held;
     }
 
+    private Map<Key, Document> verifyOriginalTargets(ClientSession session, Document marker, List<Document> proposed, String operation) {
+        if (proposed.equals(marker.get(TARGETS))) {
+            return verifyClosure(session, proposed, operation, access.originalClaim());
+        }
+        var rows = verifyClosure(session, documents(marker.get(TARGETS)), operation);
+        for (var entry : proposed) {
+            var candidate = decodeInput(entry);
+            var row = rows.get(candidate.key());
+            if (row != null) requireOriginalMatchFields(decodeInput(row.get(INPUT, Document.class)), candidate);
+        }
+        throw rebuild(access.scope);
+    }
+
+    private static void requireOriginalMatchFields(Input original, Input proposed) {
+        if (original.matchFields().equals(proposed.matchFields())
+                && Objects.equals(original.matchOriginHash(), proposed.matchOriginHash())) return;
+        throw unverified(original.key());
+    }
+
+    private static TapstateException unverified(Key key) {
+        return new TapstateException(IoError.SYNC_MATCH_CHANGE_UNVERIFIED,
+                Map.of("pipeline", key.scope().pipelineId(), "node", key.nodeId(), "table", key.target()), null);
+    }
+
     private Map<Key, Document> verifyClosure(
             ClientSession session, List<Document> targets, String operation) {
+        return verifyClosure(session, targets, operation, null);
+    }
+
+    private Map<Key, Document> verifyClosure(
+            ClientSession session, List<Document> targets, String operation, WorkloadClaimFence startingClaim) {
         var expected = new HashSet<>(targets);
         long total = 0;
         var result = new LinkedHashMap<Key, Document>();
@@ -618,6 +806,11 @@ final class MongoSinkPreparationStore implements SinkPreparationStore {
                     total += bytes.length;
                 }
                 if (!held.operationId().equals(operation) || !expected.remove(input(held.input())))
+                    throw rebuild(access.scope);
+                // Reject the entire startup before a peer can clear. Only the issuing execution
+                // can still confirm an in-flight operation (including deferred preparation).
+                if (startingClaim != null && held.phase() == Phase.PREPARING
+                        && held.originalClaim() != null && !startingClaim.equals(held.originalClaim()))
                     throw rebuild(access.scope);
                 result.put(held.input().key(), raw);
             }
@@ -648,11 +841,76 @@ final class MongoSinkPreparationStore implements SinkPreparationStore {
         return claim;
     }
 
+    private void requireLayout(List<MatchLayout> layout, Collection<Input> targets) {
+        var byNode = new HashMap<String, Map<String, Input>>();
+        for (var target : targets) {
+            if (target.key().purpose() == PipelineNode.Purpose.SYNC) {
+                byNode.computeIfAbsent(target.key().nodeId(), ignored -> new HashMap<>()).put(target.key().target(), target);
+            }
+        }
+        for (var entry : layout) {
+            var tables = byNode.remove(entry.node());
+            if (tables == null || !tables.keySet().containsAll(entry.overrides())) throw rebuild(access.scope);
+            var overrides = Set.copyOf(entry.overrides());
+            for (var target : tables.values()) {
+                // Override tables require a non-empty selection; non-override tables must match defaults.
+                boolean invalid = overrides.contains(target.key().target())
+                        ? target.matchFields().isEmpty()
+                        : !target.matchFields().equals(entry.defaults());
+                if (invalid) throw unverified(target.key());
+            }
+        }
+    }
+
+    private static Document withLayout(Document control, List<Document> manifest, List<MatchLayout> layout) {
+        var replacement = new Document(control).append(TARGETS, manifest);
+        replacement.remove(MATCH_LAYOUT);
+        if (!layout.isEmpty()) replacement.append(MATCH_LAYOUT, layout.stream().map(MongoSinkPreparationStore::encodeLayout).toList());
+        return replacement;
+    }
+
+    private static Document encodeLayout(MatchLayout layout) {
+        return new Document("node", OperatorStateText.encode(layout.node()))
+                .append("defaults", layout.defaults().stream().map(OperatorStateText::encode).toList())
+                .append("overrides", layout.overrides().stream().map(OperatorStateText::encode).toList());
+    }
+
+    private static List<MatchLayout> readLayout(Document control) {
+        if (!control.containsKey(MATCH_LAYOUT)) return List.of();
+        var result = new ArrayList<MatchLayout>();
+        var nodes = new HashSet<String>();
+        for (var row : documents(control.get(MATCH_LAYOUT))) {
+            var layout = new MatchLayout(OperatorStateText.decode(row.getString("node")),
+                    row.getList("defaults", String.class).stream().map(OperatorStateText::decode).toList(),
+                    row.getList("overrides", String.class).stream().map(OperatorStateText::decode).toList());
+            if (!nodes.add(layout.node()) || !encodeLayout(layout).equals(row)) throw unreadable();
+            result.add(layout);
+        }
+        return List.copyOf(result);
+    }
+
+    private boolean validMarkerFields(Document marker) {
+        var expected = new HashSet<>(Set.of(FORMAT_VERSION, PREPARATION_ID, TARGETS));
+        if (marker.containsKey(REPLACE)) {
+            if (access.scope.stateGeneration() <= 1 || !Boolean.TRUE.equals(marker.get(REPLACE))) return false;
+            expected.add(REPLACE);
+        }
+        if (marker.containsKey(MATCH_LAYOUT)) {
+            if (marker.get(TARGETS) == null || readLayout(marker).isEmpty()) return false;
+            expected.add(MATCH_LAYOUT);
+        }
+        return marker.keySet().equals(expected);
+    }
+
     private Document marker(Document claim) {
+        return marker(claim, null);
+    }
+
+    private Document marker(Document claim, List<Input> targets) {
         try {
             if (!(claim.get("pipelinePreparation") instanceof Document prepared)
                     || !(claim.get(SINK_PREPARATIONS) instanceof Document marker)
-                    || !marker.keySet().equals(Set.of(FORMAT_VERSION, PREPARATION_ID, TARGETS))
+                    || !validMarkerFields(marker)
                     || !Integer.valueOf(1).equals(marker.get(FORMAT_VERSION))
                     || !prepared.getString(PREPARATION_ID).equals(marker.getString(PREPARATION_ID))
                     || !UUID.fromString(marker.getString(PREPARATION_ID))
@@ -666,6 +924,7 @@ final class MongoSinkPreparationStore implements SinkPreparationStore {
                     if (!(value instanceof Document encoded)) throw rebuild(access.scope);
                     var input = decodeInput(encoded);
                     requireScope(input);
+                    if (targets != null) targets.add(input);
                     String key = id(input.key()).toJson();
                     if (previous != null && previous.compareTo(key) >= 0)
                         throw rebuild(access.scope);
@@ -713,10 +972,15 @@ final class MongoSinkPreparationStore implements SinkPreparationStore {
     }
 
     private static Document input(Input value) {
-        return new Document("key", id(value.key()))
+        var encoded = new Document("key", id(value.key()))
                 .append("modelHash", value.modelHash())
                 .append("policy", value.policy().yaml())
                 .append("fullLoad", value.fullLoad());
+        if (!value.matchFields().isEmpty()) {
+            encoded.append("matchFields", value.matchFields().stream().map(OperatorStateText::encode).toList());
+        }
+        if (value.matchOriginHash() != null) encoded.append("matchOriginHash", value.matchOriginHash());
+        return encoded;
     }
 
     private static Input decodeInput(Document value) {
@@ -745,7 +1009,11 @@ final class MongoSinkPreparationStore implements SinkPreparationStore {
                                 OperatorStateText.decode(key.getString(TARGET))),
                         value.getString("modelHash"),
                         policy,
-                        full);
+                        full,
+                        value.containsKey("matchFields")
+                                ? value.getList("matchFields", String.class).stream().map(OperatorStateText::decode).toList()
+                                : List.of(),
+                        value.getString("matchOriginHash"));
         if (!input(result).equals(value)) throw unreadable();
         return result;
     }
@@ -780,6 +1048,7 @@ final class MongoSinkPreparationStore implements SinkPreparationStore {
     }
 
     private static Optional<byte[]> storedModel(Document row) {
+        if (row == null) throw unreadable();
         if (Integer.valueOf(1).equals(row.get(FORMAT_VERSION))) return Optional.empty();
         try {
             var body = row.get("targetModel", Document.class);
@@ -795,7 +1064,7 @@ final class MongoSinkPreparationStore implements SinkPreparationStore {
                     || !PreparedTargetModel.hash(bytes).equals(input.modelHash()))
                 throw unreadable();
             return Optional.of(bytes.clone());
-        } catch (IllegalArgumentException | ClassCastException invalid) {
+        } catch (IllegalArgumentException | ClassCastException | NullPointerException invalid) {
             throw unreadable();
         }
     }

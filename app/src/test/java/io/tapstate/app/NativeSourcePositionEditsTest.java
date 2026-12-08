@@ -58,7 +58,47 @@ class NativeSourcePositionEditsTest {
         verify(f.port, never()).scope("unmaterialized");
     }
 
+    @Test void aSharedPositionCannotDiscardAnotherReadersPendingMove() {
+        var f = new Fixture();
+        var inventory = new ArrayList<>(f.configuration.artifacts().list());
+        inventory.add(new PipelineResource("other", null, List.of(SourceRef.spec("source-a", true)),
+                null, null, null, null, null));
+        when(f.configuration.artifacts().list()).thenReturn(inventory);
+        when(f.port.scope("other")).thenReturn(new PipelineIntentScope("cluster", 1, "cache", "other", 1));
+        when(f.configuration.preparations().read("other")).thenReturn(Optional.of(
+                new PipelinePreparation("other", 1, PipelinePreparation.Phase.UNASSIGNED, null, null, null)));
+        f.pending("other", f.current.chains().getFirst().chainId());
+        assertThatThrownBy(() -> f.edits.prepare("flow", f.current, f.moves))
+                .isInstanceOfSatisfying(TapstateException.class,
+                        error -> assertThat(error.code()).isEqualTo(IoError.KEY_MOVE_RECOVERY_UNCERTAIN));
+        verifyNoInteractions(f.owners, f.writes, f.captures);
+    }
+
+    @Test void aMoveArmedWhileTheCommandWaitsForAuditPreventsWriteBack() {
+        var f = new Fixture();
+        var command = f.edits.prepare("flow", f.current, f.moves);
+        f.pending("flow", f.current.chains().getFirst().chainId());
+        assertThatThrownBy(command::run).isInstanceOfSatisfying(TapstateException.class,
+                error -> assertThat(error.code()).isEqualTo(IoError.KEY_MOVE_RECOVERY_UNCERTAIN));
+        verifyNoInteractions(f.writes);
+        verify(f.control).close();
+    }
+
+    @Test void anUnrelatedPendingMoveDoesNotBlockAnIndependentPosition() {
+        var f = new Fixture();
+        f.pending("flow", f.current.chains().getFirst().chainId());
+        f.edits.prepare("flow", f.current, Map.of(f.current.chains().getLast().chainId(), "requested-b")).run();
+        verify(f.writes).rewrite(any(), any(), any());
+    }
+
     private static final class Fixture {
+        final PipelineKeyMoveWindows windows = mock(PipelineKeyMoveWindows.class);
+        void pending(String pipeline, String chain) {
+            var stream = new PipelineKeyMoveWindows.Stream(chain, "source-a", "orders", null);
+            var window = new PipelineKeyMoveWindows.Window(port.scope(pipeline), 1, "original", UUID.randomUUID(),
+                    Map.of(stream, new PipelineKeyMoveWindows.Range(1, 1, 2)));
+            when(windows.read(pipeline)).thenReturn(Optional.of(window));
+        }
         final MongoConfigurationDomain configuration = mock(MongoConfigurationDomain.class);
         final ThreeLayerStorePort port = mock(ThreeLayerStorePort.class);
         final PipelineActuationOwnership owners = mock(PipelineActuationOwnership.class);
@@ -71,6 +111,7 @@ class NativeSourcePositionEditsTest {
         final NativeSourcePositionEdits edits;
         Fixture() { this(false); }
         Fixture(boolean localOverride) {
+            when(configuration.keyMoveWindows()).thenReturn(windows);
             var business = new CacheBusinessScope("cluster", 1, "cache"); var scope = new PipelineIntentScope("cluster", 1, "cache", "flow", 1);
             var cache = mock(MongoCacheDomain.class);
             var reading = mock(PipelinePositionService.class); var artifacts = mock(ArtifactStore.class);

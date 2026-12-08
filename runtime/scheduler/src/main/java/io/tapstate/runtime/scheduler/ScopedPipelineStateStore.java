@@ -27,6 +27,16 @@ public final class ScopedPipelineStateStore implements StateStore {
     private final AtomicReference<ResumeMetrics.Checkpoint> measured = new AtomicReference<>();
     private BiConsumer<CheckpointDoc, ObservationFailure> checkpointListener;
     private Consumer<CheckpointDoc> checkpointReadListener;
+    private CheckpointDoc stoppedStart;
+
+    // Only the pass which won the ordinary STOPPED -> RUNNING transition may replace retained keys.
+    void recordStoppedStart(CheckpointDoc applied) {
+        stoppedStart = applied;
+    }
+
+    public Optional<CheckpointDoc> stoppedStart() {
+        return Optional.ofNullable(stoppedStart);
+    }
 
     public void onCommittedCheckpoint(Consumer<CheckpointDoc> listener) {
         observeCheckpoints((checkpoint, failure) -> listener.accept(checkpoint), listener);

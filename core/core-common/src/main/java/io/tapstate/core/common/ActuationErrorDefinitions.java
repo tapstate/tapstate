@@ -82,6 +82,15 @@ public final class ActuationErrorDefinitions {
     public static final ProductErrorDefinition PREVIEW_ASSOCIATION_KEY_DROPPED =
             DEFINITIONS.define(36, Severity.ERROR, Set.of("relation", "field", "transform", "droppedField"));
 
+    public static final ProductErrorDefinition SYNC_MATCH_PLAN_UNVERIFIED =
+            DEFINITIONS.define(37, Severity.ERROR, Set.of("pipeline", "node"));
+
+    public static final ProductErrorDefinition SYNC_MATCH_TABLE_UNKNOWN =
+            DEFINITIONS.define(38, Severity.ERROR, Set.of("node", "table"));
+
+    public static final ProductErrorDefinition SYNC_MATCH_FIELD_UNKNOWN =
+            DEFINITIONS.define(39, Severity.ERROR, Set.of("node", "table", "field"));
+
     private ActuationErrorDefinitions() {}
 
     public static List<ProductErrorDefinition> registered() {
