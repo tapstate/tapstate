@@ -769,12 +769,11 @@ class MongoSinkPreparationStoreIT {
                 f.rows().deleteOne(new Document("_id", modelId));
                 f.rows().insertOne(new Document(original).append("_id", reordered));
                 assertThat(f.rows().find(new Document("_id", modelId)).first()).isNull();
-                Throwable previous = catchThrowable(sinks::hasPreparedModels);
-                assertThat(previous).isNotNull();
+                assertCode(sinks::hasPreparedModels, IoError.DOCUMENT_UNREADABLE);
                 assertCode(() -> sinks.resolveModels(List.of(model), inputs), IoError.DOCUMENT_UNREADABLE);
                 commands.clear();
-                assertThatThrownBy(() -> preparations.verifySourcesAndCheckSinkModels(f.scope, inputs, f.fence, ACTIVE))
-                        .isExactlyInstanceOf(previous.getClass());
+                assertCode(() -> preparations.verifySourcesAndCheckSinkModels(f.scope, inputs, f.fence, ACTIVE),
+                        IoError.DOCUMENT_UNREADABLE);
                 assertThat(commands.stream().filter(e -> finds(e, "sink_preparations"))).hasSize(2);
                 assertThat(commands.stream().filter(e -> finds(e, "sink_preparations"))
                         .map(e -> e.command().getDocument("filter")).toList().getLast()).containsKey("_id");

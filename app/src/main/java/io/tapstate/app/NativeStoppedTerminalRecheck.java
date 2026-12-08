@@ -54,7 +54,8 @@ final class NativeStoppedTerminalRecheck implements StoppedTerminalRecheck {
                 || !cache.stoppedCheckpointUnchanged(processed.scope(), checkpoint, original, tenure == Tenure.ENDED, active)) return false;
         if (!terminal(processed.scope(), original)) return false;
         return cache.stoppedCheckpointUnchanged(processed.scope(), checkpoint, original, tenure == Tenure.ENDED, active)
-                && configuration.intents().loadForActuation(processed.scope().pipelineId()).filter(processed::equals).isPresent();
+                && configuration.intents().loadForActuation(processed.scope().pipelineId()).filter(processed::equals).isPresent()
+                && !engine.isLost();
     }
 
     interface Scan {

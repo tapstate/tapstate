@@ -1677,6 +1677,10 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
         }
         ParkedSubtree held = parking.load(at);
         if (held != null && (transfer != null || held.transfer() != null)) {
+            // Explicit-key root handovers are bound to the original execution's handover ticket.
+            // A crash mid-handover is fenced by the source key-move recovery window; rejecting
+            // any mismatched ticket here prevents a restarted dispatcher from silently claiming
+            // an interrupted output-history transfer.
             if (transfer == null || !transfer.equals(held.transfer())) throw RootMoveAcks.unconfirmed(vertex);
             return;
         }
@@ -1739,6 +1743,8 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
     private void takeIn(RootAssembly assembly, ParkedSubtree.At at, ParkedSubtree waiting, ParkedSubtree.Move move) {
         var transfer = waiting.transfer();
         if (move != null || transfer != null) {
+            // Ticket equality is intentional: only the originating execution may claim a parked
+            // output-history transfer; interrupted handovers fail closed through recovery windows.
             if (move == null || transfer == null || !move.equals(transfer.move())
                     || !assembly.hasRootAt(move.order())
                     || !history(assembly).outputs().keySet().equals(transfer.history().outputs().keySet())) {

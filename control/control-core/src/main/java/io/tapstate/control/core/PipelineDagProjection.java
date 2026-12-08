@@ -302,19 +302,36 @@ final class PipelineDagProjection {
                 case TransformBody.Aggregate ignored -> tables.add(name);
                 case TransformBody.Nest nest -> {
                     FromRef root = aliasRef(inline.from(), nest.root().from());
-                    if (root == null) tables.add(name);
-                    else collectTablesForRef(root, stepsById, visiting, tables);
+                    tables.add(root == null ? name : nestRootTable(root, stepsById));
                 }
                 case TransformBody.Join join -> {
                     FromRef fact = joinFactRef(inline.from(), join.sql());
-                    if (fact == null) tables.add(name);
-                    else collectTablesForRef(fact, stepsById, visiting, tables);
+                    tables.add(fact == null ? name : tableForTerminal(fact));
                 }
                 default -> collectTablesForClause(inline.from(), stepsById, visiting, tables);
             }
         } finally {
             visiting.remove(name);
         }
+    }
+
+    private static String nestRootTable(FromRef root, Map<String, Step> stepsById) {
+        FromRef current = root;
+        Set<String> seen = new LinkedHashSet<>();
+        while (current instanceof FromRef.Literal literal) {
+            Step step = stepsById.get(literal.ref());
+            if (step == null) {
+                return tableForTerminal(current);
+            }
+            if (!seen.add(literal.ref()) || !(step instanceof Step.Inline inline)
+                    || !(inline.body() instanceof TransformBody.MapProjection
+                            || inline.body() instanceof TransformBody.Filter)
+                    || !(inline.from() instanceof FromClause.Flow flow) || flow.refs().size() != 1) {
+                return tableForTerminal(root);
+            }
+            current = flow.refs().getFirst();
+        }
+        return tableForTerminal(root);
     }
 
     private static FromRef aliasRef(FromClause from, String alias) {

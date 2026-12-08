@@ -80,7 +80,9 @@ final class PdkMongoKeyMove {
         }
         // This path runs only when a match_fields value actually changed with upsert disabled,
         // so count == 0 means no document matched the old key and nothing was written.
-        // Leave acknowledgedRows at 0 so the sink processor fails closed instead of dropping the row.
+        // Do not probe or infer success from the new key: an external writer may hold that key,
+        // and crash-after-commit recovery is gated fail-closed by the source key-move window
+        // before replay can reach this writer. Leave acknowledgedRows at 0 so the sink fails closed.
         return new WriteResult(count);
     }
 

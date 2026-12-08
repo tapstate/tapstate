@@ -214,6 +214,8 @@ class NativeStoppedTerminalRecheckTest {
         assertThat(f.check(StoppedTerminalRecheck.Tenure.HELD)).isFalse();
         f = new Fixture(); when(f.engine.isLost()).thenReturn(true);
         assertThat(f.check(StoppedTerminalRecheck.Tenure.HELD)).isFalse();
+        f = new Fixture(); when(f.engine.isLost()).thenReturn(false, false, true);
+        assertThat(f.check(StoppedTerminalRecheck.Tenure.HELD)).isFalse();
         f = new Fixture(); when(f.cache.stoppedCheckpointUnchanged(SCOPE, CHECKPOINT, FENCE, false, f.active)).thenReturn(false);
         assertThat(f.check(StoppedTerminalRecheck.Tenure.HELD)).isFalse();
     }

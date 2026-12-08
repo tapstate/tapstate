@@ -1048,6 +1048,7 @@ final class MongoSinkPreparationStore implements SinkPreparationStore {
     }
 
     private static Optional<byte[]> storedModel(Document row) {
+        if (row == null) throw unreadable();
         if (Integer.valueOf(1).equals(row.get(FORMAT_VERSION))) return Optional.empty();
         try {
             var body = row.get("targetModel", Document.class);
@@ -1063,7 +1064,7 @@ final class MongoSinkPreparationStore implements SinkPreparationStore {
                     || !PreparedTargetModel.hash(bytes).equals(input.modelHash()))
                 throw unreadable();
             return Optional.of(bytes.clone());
-        } catch (IllegalArgumentException | ClassCastException invalid) {
+        } catch (IllegalArgumentException | ClassCastException | NullPointerException invalid) {
             throw unreadable();
         }
     }
