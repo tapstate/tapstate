@@ -411,13 +411,18 @@ class AStreamedReadEndsSoTheSessionCanMoveTest {
             assertThat(JsonReader.parse(repl.out.toString())).isInstanceOf(Map.class);
             assertThat(repl.out.toString()).contains("\"clusterId\": \"east\"", second.url().toString());
 
+            int seedRequestsBeforeClose = first.protectedRequests.get();
             first.close();
             repl.out.getBuffer().setLength(0);
             repl.repl.dispatch("cluster status -o json");
             assertThat(repl.repl.lastExitCode()).isZero();
             assertThat(JsonReader.parse(repl.out.toString())).isInstanceOf(Map.class);
             assertThat(repl.out.toString()).contains("\"clusterId\": \"east\"", "FULL_CLUSTER_RESTART");
-            assertThat(repl.repl.session().landingNode()).isEqualTo(second.url());
+            assertThat(repl.repl.session().landingNode())
+                    .as("landing after closing %s, with %s protected requests on the closed seed and %s on the survivor",
+                            first.url(), first.protectedRequests.get() - seedRequestsBeforeClose,
+                            second.protectedRequests.get())
+                    .isEqualTo(second.url());
             assertThat(second.protectedRequests).hasValue(1);
         }
     }
