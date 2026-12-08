@@ -1,6 +1,14 @@
 {
   "schemaVersion": 1,
   "recoveryProfiles": {
+    "pipeline-key-move-recovery-evidence": {
+      "goal": "Retain the immutable operator evidence and exact private effect manifest across a crash, engine restart or compatible takeover.",
+      "entry": "Resolve the registered durable volume and exact file ID from the original operation, then verify permissions, canonical contents, length and SHA-256.",
+      "prerequisites": [
+        "The registered protected volume must provide cross-node publication and cleanup exclusion, atomic no-replace publication and durable file and directory sync.",
+        "Preparation, execution and cleanup require the matching CONFIG operation and original storage identity. An absent file or inaccessible volume cannot authorize reentry."
+      ]
+    },
     "cache-pipeline-run-progress-v1": {
       "goal": "Retain the current or most recent run within the same CACHE across member replacement and process restart. Recover only provable display facts after CACHE replacement.",
       "entry": "Read the admitted current Start intent and current engine and destination-confirmation evidence. Republish when the active runtime observes those facts. Absent projection and earlier event times remain unknown.",
@@ -1448,6 +1456,10 @@
     }
   },
   "consistencyProfiles": {
+    "pipeline-key-move-recovery-evidence": {
+      "atomicDomain": "An operation-owned immutable file on the registered persistent LOCAL volume.",
+      "fencing": "Hold the same durable publication and cleanup lock, then recheck the recorded CFG operation version, slot, volume and file ID. Persist the file and directory before making PREPARED visible in CFG. Cleanup requires a durable CLEANING slot in CFG first; release the slot only after the exact unlink and directory sync. A filesystem lock and a CONFIG transaction are separate boundaries."
+    },
     "cache-pipeline-run-progress-v1": {
       "atomicDomain": "CACHE",
       "fencing": "One document per cluster and Pipeline in the original CACHE. Its scope and Start revision identify the run. Mutate within the CACHE transaction that checks the current physical state and touches the original live command or execution claim. Same-run versions advance monotonically. CONFIG Start truth is read independently and rechecked around the CACHE read. Ignore mismatched projections. Pipeline retirement removes the original scoped document."
@@ -2584,15 +2596,15 @@
     },
     {
       "id": "mongo.config.schema_migrations",
-      "resourceVersion": 7,
-      "proposalVersion": 12,
+      "resourceVersion": 8,
+      "proposalVersion": 13,
       "kind": "COLLECTION",
       "layer": "CONFIG",
       "database": "CONFIG",
       "physicalNames": [
         "schema_migrations"
       ],
-      "responsibility": "Existing CONFIG composition 1/2/3 and original migration ownership. Validation marker format 2 positively records task-row-format 2 scheduled-admission coverage and one bounded controlled-upgrade operation while retaining original validation birth/scope facts. Ordinary open, startup and APIs never upgrade or repair the marker. Version two AI-only identity is explicitly recorded by one Boolean. Versions with positive Validation markers retain their established identity. Fresh CONFIG installations record pipelineKeyMoveWindowVersion=1 in the original config schema document in the same transaction as collection creation. Legacy installations without the marker remain read-only for this capability. CONFIG v4 publishes the version-1 first clearing Stop enablement and preserves the component composition in a separate effective version. Original writers must be stopped and isolated before the offline CONFIG activation; fresh authorized bootstrap publishes the gate with its schema. The original CONFIG preimage and cluster are verified in the activation transaction. Validation composition preserves the global fence and activation marker when its effective component version advances.",
+      "responsibility": "Existing CONFIG composition 1/2/3 and original migration ownership. Validation marker format 2 positively records task-row-format 2 scheduled-admission coverage and one bounded controlled-upgrade operation while retaining original validation birth/scope facts. Ordinary open, startup and APIs never upgrade or repair the marker. Version two AI-only identity is explicitly recorded by one Boolean. Versions with positive Validation markers retain their established identity. Fresh CONFIG installations record pipelineKeyMoveWindowVersion=1 in the original config schema document in the same transaction as collection creation. Legacy installations without the marker remain read-only for this capability. CONFIG v4 publishes the version-1 first clearing Stop enablement and preserves the component composition in a separate effective version. Original writers must be stopped and isolated before the offline CONFIG activation; fresh authorized bootstrap publishes the gate with its schema. The original CONFIG preimage and cluster are verified in the activation transaction. Validation composition preserves the global fence and activation marker when its effective component version advances. Installation v5 adds the one-time recovery activation boundary. Require separately verified original CACHE scope and fence incompatible CONFIG clients before enabling preparation. Activation does not rewrite all business documents. From the CONFIG v5 commit onward, including partial activation, rollback requires a compatible binary that preserves versioned intents, evidence and protection. Do not decrement the install marker.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoConfigurationDomain"
       ],
@@ -3143,15 +3155,15 @@
     },
     {
       "id": "mongo.cache.schema_migrations",
-      "resourceVersion": 3,
-      "proposalVersion": 3,
+      "resourceVersion": 4,
+      "proposalVersion": 4,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "schema_migrations"
       ],
-      "responsibility": "Storage-domain schema version and migration ownership. Explicit validation schema version 1-to-2 preparation records the original maintenance operation; normal access never adds missing validation resources. CONFIG/CACHE commit independently and both must be verified before validation starts; version 1 synchronization remains available. Controlled validation preparation also establishes independent CONFIG markers and same-key CACHE birth/cancellation semantics. Ordinary version-1 synchronization stays admitted; validation access requires its complete supported preparation and never fills missing version-2 facts.",
+      "responsibility": "Storage-domain schema version and migration ownership. Explicit validation schema version 1-to-2 preparation records the original maintenance operation; normal access never adds missing validation resources. CONFIG/CACHE commit independently and both must be verified before validation starts; version 1 synchronization remains available. Controlled validation preparation also establishes independent CONFIG markers and same-key CACHE birth/cancellation semantics. Ordinary version-1 synchronization stays admitted; validation access requires its complete supported preparation and never fills missing version-2 facts. Persist one-time key-move recovery capability version 1 for the original CACHE binding. It is a separate activation from CONFIG v5, and neither marker alone enables recovery. An absent or unverified capability refuses preparation. Migration and compatible rollback retain scope and recovery facts.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoCacheIdentity"
       ],
@@ -3240,15 +3252,15 @@
     },
     {
       "id": "mongo.config.pipeline_intents",
-      "resourceVersion": 1,
-      "proposalVersion": 3,
+      "resourceVersion": 2,
+      "proposalVersion": 4,
       "kind": "COLLECTION",
       "layer": "CONFIG",
       "database": "CONFIG",
       "physicalNames": [
         "pipeline_intents"
       ],
-      "responsibility": "Latest desired Pipeline intent and its current deferred first-start rejection. An optional pair of document identifier and field name for DOCUMENT_UNREADABLE is written with the rejection under the same CONFIG transaction and intent fence. Retry replaces the previous rejection. Existing records without the pair retain generic diagnostics. Upgrade requires all readers to support the optional pair before it is written. Older binaries reject intent records containing startFailureParams, so program-only rollback against retained CONFIG data containing such records is unsupported. To roll back, restore the pre-upgrade CONFIG backup together with the older binary. For a prepared active generation, an accepted clearing Stop protects its exact applied Pipeline revision and transitive authoring dependencies. The intent, scope and CONFIG authoring version authorize protection in the same transaction as artifact mutations. An old unregistered clearing intent whose root definition drifted cannot resume by applying its recorded root revision when the original dependency versions cannot be proven. The refusal leaves the original intent and generation intact and does not reserve writes to dependencies on the basis of the drifted definition. A same-revision Start may carry the clearing request until registration. Repeated clearing requests retain the current operation. The completion transaction consumes the clearing flag and lifts the authoring protection. The rule uses the existing intent fields without adding a record, field, or index.",
+      "responsibility": "Latest desired Pipeline intent and its current deferred first-start rejection. An optional pair of document identifier and field name for DOCUMENT_UNREADABLE is written with the rejection under the same CONFIG transaction and intent fence. Retry replaces the previous rejection. Existing records without the pair retain generic diagnostics. Upgrade requires all readers to support the optional pair before it is written. Older binaries reject intent records containing startFailureParams, so program-only rollback against retained CONFIG data containing such records is unsupported. To roll back, restore the pre-upgrade CONFIG backup together with the older binary. For a prepared active generation, an accepted clearing Stop protects its exact applied Pipeline revision and transitive authoring dependencies. The intent, scope and CONFIG authoring version authorize protection in the same transaction as artifact mutations. An old unregistered clearing intent whose root definition drifted cannot resume by applying its recorded root revision when the original dependency versions cannot be proven. The refusal leaves the original intent and generation intact and does not reserve writes to dependencies on the basis of the drifted definition. A same-revision Start may carry the clearing request until registration. Repeated clearing requests retain the current operation. The completion transaction consumes the clearing flag and lifts the authoring protection. The rule uses the existing intent fields without adding a record, field, or index. BSON v2 can retain a one-time recovery operation and the exact original key-move window. Existing v1 records keep their semantics. Preparation reserves one evidence slot under the stopped intent revision and original storage identity. Confirmation atomically records the authorized receipt, removes exactly the matched window and records a position-preserving Start in one majority CONFIG transaction. Physical replay and permission remain independently verified in CACHE. Cancellation, handover and acknowledgement of a CACHE terminal receipt are fenced on the same intent and operation. An unknown or consumed execution outcome remains protected. The existing rollback procedure for earlier intent formats does not apply after recovery activation. Compatible rollback preserves the full v2 receipt and history.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoPipelineIntentStore"
       ],
@@ -3257,7 +3269,7 @@
       ],
       "recovery": "configuration-backup",
       "consistency": "config",
-      "growth": "At most one pair of bounded identifiers per intent, up to 256 UTF-8 bytes each; retained and recovered with the CONFIG backup.",
+      "growth": "At most one pair of bounded identifiers per intent, up to 256 UTF-8 bytes each; retained and recovered with the CONFIG backup. At most one active or uncertain operation, eight evidence slots and eight terminal summaries per Pipeline. A slot is limited to 16 KiB and a recovery-bearing intent to 160 KiB. Safe terminal summaries are retained for at least 30 days.",
       "evidence": [
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoPipelineIntentStoreIT.java",
         "app/src/test/java/io/tapstate/app/PipelineFirstStatePreparerIT.java"
@@ -3266,14 +3278,14 @@
     {
       "id": "mongo.config.pipeline_key_move_windows",
       "resourceVersion": 1,
-      "proposalVersion": 2,
+      "proposalVersion": 3,
       "kind": "COLLECTION",
       "layer": "CONFIG",
       "database": "CONFIG",
       "physicalNames": [
         "pipeline_key_move_windows"
       ],
-      "responsibility": "Hold one unresolved key-move interval per pipeline with the original generation and source bounds. Stores no business images or target commit receipts. Verify the fresh-install capability before the first admission. A legacy installation can read an empty interval without creating the collection, and refuses moves before dispatch. A missing collection on an enabled installation stops recovery.",
+      "responsibility": "Hold one unresolved key-move interval per pipeline with the original generation and source bounds. Stores no business images or target commit receipts. Verify the fresh-install capability before the first admission. A legacy installation can read an empty interval without creating the collection, and refuses moves before dispatch. A missing collection on an enabled installation stops recovery. The v1 window format is retained. An authorized release matches the original CONFIG and CACHE binding, Pipeline generation, execution, activation, revision and complete ranges. It runs in the same CONFIG transaction as the recovery receipt and Start intent. Ordinary retirement still requires both coverage proofs. Restore an unconsumed original snapshot only after CACHE revocation and with no successor window in the same CONFIG transaction. Assign a fresh revision to the restored window. Recovery arm, retirement and cross-epoch handover contend on the active intent and window.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoKeyMoveWindowStore"
       ],
@@ -3290,14 +3302,14 @@
     {
       "id": "mongo.cache.srs_events",
       "resourceVersion": 1,
-      "proposalVersion": 2,
+      "proposalVersion": 3,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "srs_events"
       ],
-      "responsibility": "Durable ordered shared source events.",
+      "responsibility": "Durable ordered shared source events. The event BSON format is unchanged. The physical root recovery gate constrains append, replay visibility and trimming. Admit only the sealed physical prefix and verified complete callback tail. Ordinary readers cannot see a quarantined tail.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoSrsLogStore"
       ],
@@ -3315,14 +3327,14 @@
     {
       "id": "mongo.cache.srs_log_bounds",
       "resourceVersion": 1,
-      "proposalVersion": 2,
+      "proposalVersion": 3,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "srs_log_bounds"
       ],
-      "responsibility": "Monotonic event bounds and retained trim frontier.",
+      "responsibility": "Monotonic event bounds and retained trim frontier. The bounds format is unchanged. While the root holds a recovery prefix, limit trim to the first required physical sequence minus one. The trim decision competes with hold creation in the original root transaction. Track append, completion and physical deletion separately.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoSrsLogStore"
       ],
@@ -3340,14 +3352,14 @@
     {
       "id": "mongo.cache.workload_claims",
       "resourceVersion": 5,
-      "proposalVersion": 10,
+      "proposalVersion": 11,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "workload_claims"
       ],
-      "responsibility": "Runtime NODE/Pipeline/CAPTURE leases, epochs and write fences. Independent VALIDATION ownership per Cluster/Pipeline uses the existing complete lease/generation fence. Its original claim and validation control are born together under an independent CONFIG validation capability and a valid NODE_SESSION. Cancellation and closed-predecessor replacement preserve known counters; ordinary validation admission does not depend on production claims/state and refuses missing original state. A first manual COUNT validation claim may retain a server-timed initial owner and execution lease in the original CACHE birth transaction. Authority requires the same CONFIG preparation to be COMPLETE. For a newly prepared business scope, a reserved singleton record binds this collection to the original scope and preparation operation. Controlled new-scope preparation writes the record with the claim proof version and READY in the original CACHE transaction. Admission that can create claims uses the original session to verify the record before upsert on a protected scope. A legacy scope keeps its prior admission behavior without creating a preparation record. The original sink preparation roster binds optional ordered matchFields per target and checks all entries before admission. The same manifest includes a 64-hex origin digest per explicit selection. A reset after explicit matching carries a full replacement requirement in the same roster. It survives repeated resets and incomplete target preparation until all sync targets have confirmed a clearing snapshot preparation. A prepared explicit sync roster also records its node defaults and override table names. Rebuild the prior inline selections from that layout and ordered receipt fields, then require the original Pipeline hash before a stopped comparison. Missing layout permits legacy inferred keys only when the original hash agrees. A verified change replaces this layout, manifest, authoring hash, READY selections and private capture anchors together under the live Pipeline claim in CACHE.",
+      "responsibility": "Runtime NODE/Pipeline/CAPTURE leases, epochs and write fences. Independent VALIDATION ownership per Cluster/Pipeline uses the existing complete lease/generation fence. Its original claim and validation control are born together under an independent CONFIG validation capability and a valid NODE_SESSION. Cancellation and closed-predecessor replacement preserve known counters; ordinary validation admission does not depend on production claims/state and refuses missing original state. A first manual COUNT validation claim may retain a server-timed initial owner and execution lease in the original CACHE birth transaction. Authority requires the same CONFIG preparation to be COMPLETE. For a newly prepared business scope, a reserved singleton record binds this collection to the original scope and preparation operation. Controlled new-scope preparation writes the record with the claim proof version and READY in the original CACHE transaction. Admission that can create claims uses the original session to verify the record before upsert on a protected scope. A legacy scope keeps its prior admission behavior without creating a preparation record. The original sink preparation roster binds optional ordered matchFields per target and checks all entries before admission. The same manifest includes a 64-hex origin digest per explicit selection. A reset after explicit matching carries a full replacement requirement in the same roster. It survives repeated resets and incomplete target preparation until all sync targets have confirmed a clearing snapshot preparation. A prepared explicit sync roster also records its node defaults and override table names. Rebuild the prior inline selections from that layout and ordered receipt fields, then require the original Pipeline hash before a stopped comparison. Missing layout permits legacy inferred keys only when the original hash agrees. A verified change replaces this layout, manifest, authoring hash, READY selections and private capture anchors together under the live Pipeline claim in CACHE. In addition to existing workload fences, one-time recovery must verify the original CACHE scope, root and exact candidate when establishing or consuming an attachment, displacing a candidate, and settling a writer outcome. The root transaction serializes consume and revoke. Unknown or consumed effects cannot grant another execution from the old authorization. Ordinary workload claims and acknowledgement use their existing execution fences.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoCachePipelineRebuilds",
         "io.tapstate.adapters.mongostore.MongoSinkPreparationStore",
@@ -3383,15 +3395,15 @@
     },
     {
       "id": "mongo.cache.srs_chains",
-      "resourceVersion": 3,
-      "proposalVersion": 6,
+      "resourceVersion": 4,
+      "proposalVersion": 7,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "srs_chains"
       ],
-      "responsibility": "Capture chain membership, actual source checkpoints, one bounded pending explicit-full model baseline and its monotonic restriction against unproven source-position edits. A shared CDC handoff opens a versioned physical chain from the old consumer's acknowledged source position. A new chain uses its own sequence space and a first serving epoch above the transferred Pipeline order floor. For an original shared chain at epoch zero, the first serving epoch is published only after the same source session initializes and discovers the serving selection, with the live capture claim and current consumer revision still required. Source position sampling and stream delivery follow publication and model preparation. A failure before publication leaves the chain unopened. An opened chain without proof of prior progress continues to refuse automatic reopening.",
+      "responsibility": "Capture chain membership, actual source checkpoints, one bounded pending explicit-full model baseline and its monotonic restriction against unproven source-position edits. A shared CDC handoff opens a versioned physical chain from the old consumer's acknowledged source position. A new chain uses its own sequence space and a first serving epoch above the transferred Pipeline order floor. For an original shared chain at epoch zero, the first serving epoch is published only after the same source session initializes and discovers the serving selection, with the live capture claim and current consumer revision still required. Source position sampling and stream delivery follow publication and model preparation. A failure before publication leaves the chain unopened. An opened chain without proof of prior progress continues to refuse automatic reopening. BSON v3 active roots retain one original physical chain recovery hold or quarantine with immutable sealed facts and fenced candidate state. Existing v1 active and v2 cancelled or retired roots keep their meaning. Attach, consume, revoke, settle, expire, append and trim coordinate by exact root identity and revision in separate majority CACHE transactions. A cold tail is quarantined before opening a successor epoch. Ordinary reader visibility and producer source acknowledgement remain fenced until the exact complete physical tail is settled. A cancelled or unprovable tail remains isolated unless the original state can be proven without ever opening a successor epoch. Record an immutable SETTLED receipt in the transaction that releases the verified operation's extra pins and quarantine. Safe ordinary append can then continue even before CONFIG acknowledges the receipt.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoSrsChainStore",
         "io.tapstate.adapters.mongostore.MongoCaptureCachePreparations"
@@ -3402,7 +3414,7 @@
       ],
       "recovery": "versioned-srs-chains",
       "consistency": "versioned-srs-chains",
-      "growth": "Original retention remains; one chain-owned pending request with combined BSON size at most 262144 bytes, plus one new epoch model/context and existing consumer pin/floors. Models retain the original 1 MiB budget; one monotonic checkpoint boolean remains after consumption, without per-retry or permanent operation/model history. Capacity failure refuses rather than dropping required history. Partial shared recovery keeps the bounded current controls and quarantined old physical namespaces described by its recovery profile; no retry-generated identities or automatic old-data destruction. One normal chain root and model/log retention set per retained physical chain. A retry of the same handoff reuses the reserved physical identity.",
+      "growth": "Original retention remains; one chain-owned pending request with combined BSON size at most 262144 bytes, plus one new epoch model/context and existing consumer pin/floors. Models retain the original 1 MiB budget; one monotonic checkpoint boolean remains after consumption, without per-retry or permanent operation/model history. Capacity failure refuses rather than dropping required history. Partial shared recovery keeps the bounded current controls and quarantined old physical namespaces described by its recovery profile; no retry-generated identities or automatic old-data destruction. One normal chain root and model/log retention set per retained physical chain. A retry of the same handoff reuses the reserved physical identity. At most one recovery hold per physical chain, with up to 50,000 events and 64 MiB of extra log and model retention inclusive of the cold quarantine bytes. Preparation expires after 24 hours. An admitted execution adds at most 30 minutes of extra pin time. Expiry invalidates replay eligibility before releasing only the extra pins; an unverified cold tail remains quarantined.",
       "evidence": [
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSrsChainStoreIT.java",
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSrsConsumerStoreIT.java",
@@ -3414,14 +3426,14 @@
     {
       "id": "mongo.cache.srs_models",
       "resourceVersion": 1,
-      "proposalVersion": 4,
+      "proposalVersion": 5,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "srs_models"
       ],
-      "responsibility": "Immutable actual models used by original event versions.",
+      "responsibility": "Immutable actual models used by original event versions. The model format is unchanged. Cleanup must keep the exact model versions referenced by a held physical range and obey the associated root's quarantine and retention state.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoSrsModelStore"
       ],
@@ -3464,14 +3476,14 @@
     {
       "id": "mongo.cache.srs_model_contexts",
       "resourceVersion": 1,
-      "proposalVersion": 3,
+      "proposalVersion": 4,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "srs_model_contexts"
       ],
-      "responsibility": "Model publication ordering and context boundaries.",
+      "responsibility": "Model publication ordering and context boundaries. The context format is unchanged. Cleanup and visibility follow the same physical-root hold and quarantine that protect the model versions used by the sealed recovery prefix.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoSrsModelStore"
       ],
@@ -3489,14 +3501,14 @@
     {
       "id": "mongo.cache.srs_consumers",
       "resourceVersion": 1,
-      "proposalVersion": 4,
+      "proposalVersion": 5,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "srs_consumers"
       ],
-      "responsibility": "Original shared chain/Pipeline membership and revisions. Candidate membership protects the new retention window during a handoff. Until CONFIG commits the effective binding, the old membership remains authoritative. After commit release only the old membership of the switching Pipeline.",
+      "responsibility": "Original shared chain/Pipeline membership and revisions. Candidate membership protects the new retention window during a handoff. Until CONFIG commits the effective binding, the old membership remains authoritative. After commit release only the old membership of the switching Pipeline. The consumer format is unchanged. Original membership, physical range and writer confirmation bind the exact admitted candidate. Attachment, takeover and position edits compete with the root recovery gate. Cold quarantine is supported only when no other consumer can read the unverified tail. Rebinding never edits the durable consumer offset.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoSrsConsumerStore",
         "io.tapstate.adapters.mongostore.MongoCaptureCachePreparations"
@@ -5164,6 +5176,33 @@
       "growth": "At most one small document per original CONFIG cluster. One optional record per registered operation, each with at most three scalar overrides. No attempt history, active timers or execution state.",
       "evidence": [
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoConfigurationArtifactStoreIT.java"
+      ]
+    },
+    {
+      "id": "local.pipeline-key-move-recovery-evidence",
+      "resourceVersion": 1,
+      "proposalVersion": 1,
+      "kind": "FILE_SET",
+      "layer": "CONFIG",
+      "database": "LOCAL",
+      "physicalNames": [
+        "${recoveryEvidenceRoot}/volume-id",
+        "${recoveryEvidenceRoot}/publisher.lock",
+        "${recoveryEvidenceRoot}/<cluster-id>/<pipeline-identity>/<operation-id>.jsonl",
+        "${recoveryEvidenceRoot}/<cluster-id>/<pipeline-identity>/<exclusive-staging-id>.tmp"
+      ],
+      "responsibility": "Private immutable evidence of the physical replay interval and verified target effects. Operator access uses an authenticated field-filtered view. The authoritative file contains the sealed coordinates and effect digests; the application verifies the exact approved artifact before admission. Store file identity, length, digest and lifecycle in CONFIG, without storing business images in the intent or general logs.",
+      "writers": [
+        "io.tapstate.app.KeyMoveRecoveryEvidenceFiles"
+      ],
+      "readers": [
+        "io.tapstate.app.KeyMoveRecoveryEvidenceFiles"
+      ],
+      "recovery": "pipeline-key-move-recovery-evidence",
+      "consistency": "pipeline-key-move-recovery-evidence",
+      "growth": "Each file holds up to 10,000 entries and 16 MiB, with eight evidence slots per Pipeline and a dedicated volume hard cap of 1 GiB. Keep safe terminal files for seven days. Keep unresolved and active files until proven disposition. Undisposed orphan files and staging bytes count against the same cap.",
+      "evidence": [
+        "app/src/test/java/io/tapstate/app/KeyMoveRecoveryEvidenceFilesTest.java"
       ]
     }
   ]

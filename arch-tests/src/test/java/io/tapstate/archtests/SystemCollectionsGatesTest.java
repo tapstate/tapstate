@@ -64,6 +64,7 @@ class SystemCollectionsGatesTest {
         Set<String> expectedResources = new HashSet<>(
                 Arrays.stream(SystemCollections.values()).map(SystemCollections::resourceId).toList());
         expectedResources.addAll(Set.of("local.installation", "local.connector-cache", "local.connector-support-snapshot", "local.connector-install-record", "local.connector-installed-artifact", "local.op-controller-preferences",
+                "local.pipeline-key-move-recovery-evidence",
                 "temporary.connector-registration", "temporary.connector-trust", "temporary.connector-download", "temporary.validation-sort",
                 "temporary.nest-key-candidates",
                 "user.cli-context", "user.cli-auth", "user.workspace", "user.local-stack", "user.alias-links", "build.catalog"));
