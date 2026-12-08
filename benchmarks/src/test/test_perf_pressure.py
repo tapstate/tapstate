@@ -25,8 +25,14 @@ class FixedPressureTest(unittest.TestCase):
         self.assertEqual((1000, 2000, False), pressure.excursions(samples, 8))
 
     def test_transient_spike_and_unresolved_final_spike(self):
-        self.assertEqual("passed", self.assess([0, 0, 9, 12, 0, 0, 0, 0, 0])["status"])
-        self.assertEqual("pending-observation", self.assess([0, 0, 0, 0, 0, 0, 0, 10, 12])["status"])
+        recovered = self.assess([0, 0, 9, 12, 0, 0, 0, 0, 0])
+        self.assertEqual("passed", recovered["status"])
+        self.assertEqual(2000, recovered["longest_recovery_ms"])
+        self.assertFalse(recovered["recovery_pending"])
+        pending = self.assess([0, 0, 0, 0, 0, 0, 0, 10, 12])
+        self.assertEqual("pending-observation", pending["status"])
+        self.assertIsNone(pending["longest_recovery_ms"])
+        self.assertTrue(pending["recovery_pending"])
 
     def test_recovery_at_deadline_and_open_breach_at_deadline(self):
         self.assertEqual("passed", self.assess([0, 0, 9, 9, 9, 0, 0, 0, 0])["status"])
@@ -102,8 +108,16 @@ class FixedPressureTest(unittest.TestCase):
             "recovery_ms": 3000, "reference": {}
         } for name, arm in row["paired_arms"].items()}
 
+        row["paired_arms"]["uniform"]["pressure_windows"] = windows
         pressure.evaluate(row, entry, limits, "fixture")
-        self.assertEqual("failed", row["status"])
+        self.assertEqual("completed", row["status"])
+        self.assertEqual(["regression", "regression"], [check["status"] for check in row["pressure_checks"]])
+        self.assertTrue(all(check["recovery_pending"] for check in row["pressure_checks"]))
+
+        row["paired_arms"]["uniform"].pop("pressure_windows")
+        pressure.evaluate(row, entry, limits, "fixture")
+        self.assertEqual("measurement-incomplete", row["status"])
+        self.assertEqual("incomplete-window", row["reason"])
         row.pop("pressure_checks")
         pressure.evaluate(row, entry, limits, "fixture")
         cases = pressure.case_coverage([dict(row, repeat=i) for i in (1, 2, 3)], [entry])
