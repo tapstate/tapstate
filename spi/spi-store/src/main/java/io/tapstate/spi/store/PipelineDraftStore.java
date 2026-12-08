@@ -8,6 +8,11 @@ public interface PipelineDraftStore {
 
     Optional<PipelineDraft> get(String pipelineId);
 
+    /** Metadata-only point lookup; adapters should avoid reading or decrypting graph and Wizard payloads. */
+    default Optional<PipelineDraftSummary> findSummary(String pipelineId) {
+        return get(pipelineId).map(PipelineDraftStore::summary);
+    }
+
     /** A durable deletion at this revision. An absent draft alone cannot authorize cleanup. */
     default Optional<Long> deletedRevision(String pipelineId) { return Optional.empty(); }
 
@@ -67,6 +72,14 @@ public interface PipelineDraftStore {
     }
 
     PipelineDraftMutation create(PipelineDraft draft);
+
+    record Created(PipelineDraftMutation mutation, PipelineDraft draft) {}
+
+    /** Commits a new draft and returns the stored representation, including any tombstone-incremented revision. */
+    default Created createWithDraft(PipelineDraft draft) {
+        PipelineDraftMutation mutation = create(draft);
+        return new Created(mutation, mutation == PipelineDraftMutation.CREATED ? draft : null);
+    }
 
     PipelineDraftMutation replace(String pipelineId, long expectedRevision, PipelineDraft replacement);
 
