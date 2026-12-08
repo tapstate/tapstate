@@ -70,7 +70,7 @@ class ControlOperationsTest {
                         "pipeline-draft.create",
                         "pipeline-draft.replace",
                         "pipeline-draft.delete",
-                        "pipeline-draft.preview",
+                        "pipeline-draft.preview", "pipeline-draft.node-models",
                         "pipeline.preview",
                         "pipeline-draft.publish",
                         "pipeline-draft.rebase",
@@ -257,7 +257,7 @@ class ControlOperationsTest {
     void theRegistryOpensEveryUsableOperationOnCliAndKeepsTheRevealReservationClosed() {
         // Console-only operations stay out of CLI. The reveal reservation stays unpublished
         // until its dedicated authorizer exists.
-        assertThat(registry.exposedOn(Frontend.CLI)).hasSize(89);
+        assertThat(registry.exposedOn(Frontend.CLI)).hasSize(90);
         assertThat(registry.all()).filteredOn(op -> !"source.reveal-config".equals(op.id())
                 && !"state-store.connection-uri".equals(op.id())
                 && !"system.pdk-version".equals(op.id())
@@ -341,7 +341,7 @@ class ControlOperationsTest {
                         "configuration.export", "configuration.import.preflight", "configuration.import.commit", "configuration.import.status",
                         "cluster.context", "view.list",
                         "pipeline-draft.list", "pipeline-draft.get", "pipeline-draft.create",
-                        "pipeline-draft.replace", "pipeline-draft.delete", "pipeline-draft.preview",
+                        "pipeline-draft.replace", "pipeline-draft.delete", "pipeline-draft.preview", "pipeline-draft.node-models",
                         "pipeline.preview",
                         "pipeline-draft.publish", "pipeline-draft.rebase", "pipeline.catalog", "pipeline.delete",
                         "pipeline.id-availability", "pipeline.run-progress");

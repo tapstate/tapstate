@@ -109,7 +109,16 @@ class MongoPipelineDraftStoreIT {
             assertThat(store.get("orders").orElseThrow().revision()).isEqualTo(2);
 
             assertThat(store.delete("orders", 1)).isEqualTo(PipelineDraftMutation.REVISION_CONFLICT);
-            assertThat(store.delete("orders", 2)).isEqualTo(PipelineDraftMutation.DELETED);
+            try (var feed = store.watchRevisions()) {
+                assertThat(feed.poll()).hasSize(2);
+                assertThat(store.delete("orders", 2)).isEqualTo(PipelineDraftMutation.DELETED);
+                var notices = feed.poll();
+                for (int poll = 0; notices.isEmpty() && poll < 10; poll++) notices = feed.poll();
+                assertThat(notices).singleElement().satisfies(notice -> {
+                    assertThat(notice.pipelineId()).isEqualTo("orders");
+                    assertThat(notice.deleted()).isTrue();
+                });
+            }
             assertThat(store.delete("orders", 2)).isEqualTo(PipelineDraftMutation.NOT_FOUND);
             assertThat(store.list()).extracting(PipelineDraft::pipelineId).containsExactly("customers");
 
@@ -368,6 +377,42 @@ class MongoPipelineDraftStoreIT {
             }
             assertThat(drafts.find(new Document("_id", "fractional")).first().getDouble("revision"))
                     .isEqualTo(1.5);
+        }
+    }
+
+    @Test
+    void watchRevisionsSeesConcurrentCreateWithoutGap() throws Exception {
+        try (MongoClient client = MongoClients.create(REPLICA_SET.getReplicaSetUrl());
+             var pool = java.util.concurrent.Executors.newFixedThreadPool(2)) {
+            var database = client.getDatabase(REPLICA_SET.database("tapstate_draft_watch_race_it"));
+            var drafts = database.getCollection("pipeline_drafts");
+            var artifacts = database.getCollection("artifacts");
+            drafts.drop();
+            artifacts.drop();
+            var store = new MongoPipelineDraftStore(client, drafts, artifacts, new ModelWatchTiming(250, 0));
+            for (int i = 0; i < 60; i++) {
+                String id = "race-" + i;
+                var gate = new java.util.concurrent.CyclicBarrier(2);
+                var writer = pool.submit(() -> {
+                    gate.await();
+                    assertThat(store.create(draft(id, 1, PipelineDraft.Mode.DAG))).isEqualTo(PipelineDraftMutation.CREATED);
+                    return null;
+                });
+                var reader = pool.<Boolean>submit(() -> {
+                    gate.await();
+                    try (var feed = store.watchRevisions()) {
+                        long deadline = System.nanoTime() + java.time.Duration.ofSeconds(2).toNanos();
+                        while (System.nanoTime() < deadline) {
+                            for (var notice : feed.poll()) {
+                                if (id.equals(notice.pipelineId())) return true;
+                            }
+                        }
+                        return false;
+                    }
+                });
+                writer.get();
+                assertThat(reader.get()).as("missed concurrent create on iteration %d (%s)", i, id).isTrue();
+            }
         }
     }
 

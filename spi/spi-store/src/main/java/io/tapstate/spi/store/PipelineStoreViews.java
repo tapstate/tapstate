@@ -28,6 +28,21 @@ public interface PipelineStoreViews {
         return operatorState(placement, original, requireActive);
     }
 
+    @FunctionalInterface
+    interface NestVisitor {
+        void accept(OperatorPlacement placement, String key, byte[] state, boolean pendingRelease);
+    }
+
+    /**
+     * Visit every registered Nest placement at one stopped checkpoint, including empty placements
+     * in the returned counts. Results are provisional until the whole call succeeds. A visitor
+     * must not publish changes or persist acknowledgements. Failure invalidates all visited rows.
+     */
+    default java.util.Map<OperatorPlacement, Long> inspectStoppedNest(PipelineIntentScope scope,
+            WorkloadClaimFence original, long stoppedEpoch, Runnable requireActive, NestVisitor visitor) {
+        throw unsupported();
+    }
+
     default RateHistoryStore pipelineRateHistory(PipelineIntentScope scope) { throw unsupported(); }
 
     default RateHistoryStore pipelineRateHistory(PipelineIntentScope scope, WorkloadClaimFence original, Runnable requireActive) { throw unsupported(); }
@@ -43,6 +58,11 @@ public interface PipelineStoreViews {
     StateStore pipelineStates(PipelineIntentScope scope);
 
     StateStore pipelineStates(PipelineIntentScope scope, WorkloadClaimFence original, Runnable requireActive);
+
+    default StateStore pipelineStates(PipelineIntentScope scope, WorkloadClaimFence original, Runnable requireActive,
+            PipelineRunAttempt attempt) {
+        return pipelineStates(scope, original, requireActive);
+    }
 
     ObservationStore pipelineObservations(PipelineIntentScope scope);
 

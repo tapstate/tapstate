@@ -48,8 +48,16 @@ final class MongoConfigurationDraftStore implements PipelineDraftStore {
     private final MongoConfigurationArtifactStore artifacts;
     private final EncryptedDraftCodec codec;
 
+    private final ModelWatchTiming watchTiming;
+
     MongoConfigurationDraftStore(MongoClient client, MongoDatabase database, SourceConfigCipherProvider ciphers,
             MongoConfigurationArtifactStore artifacts) {
+        this(client, database, ciphers, artifacts, ModelWatchTiming.DEFAULT);
+    }
+
+    MongoConfigurationDraftStore(MongoClient client, MongoDatabase database, SourceConfigCipherProvider ciphers,
+            MongoConfigurationArtifactStore artifacts, ModelWatchTiming watchTiming) {
+        this.watchTiming = watchTiming;
         this.client = Objects.requireNonNull(client, "client");
         this.database = Objects.requireNonNull(database, "database");
         this.drafts = SystemCollections.CONFIG_PIPELINE_DRAFTS.on(database).withReadConcern(ReadConcern.MAJORITY)
@@ -75,11 +83,35 @@ final class MongoConfigurationDraftStore implements PipelineDraftStore {
         });
     }
 
+    @Override public io.tapstate.spi.store.SchemaStore.PublicationFeed watchSourceDefinitions() {
+        return MongoSchemaPublicationFeed.definitions(SystemCollections.SOURCES.on(database), watchTiming);
+    }
+
+    @Override public RevisionFeed watchRevisions() {
+        return new MongoDraftRevisionFeed(client, drafts, watchTiming);
+    }
+
+    @Override public Optional<Long> deletedRevision(String id) {
+        return transaction(session -> Optional.ofNullable(drafts.find(session,
+                new Document("_id", id).append(DELETED, true)).first()).map(codec::tombstoneRevision));
+    }
+
     @Override public Optional<PipelineDraft> get(String id) {
         Objects.requireNonNull(id, "id");
         return StoreIo.call(() -> {
             Document row = drafts.find(new Document("_id", id)).first();
             return row == null || deleted(row) ? Optional.empty() : Optional.of(codec.decode(row));
+        });
+    }
+
+    @Override public Optional<PipelineDraftSummary> findSummary(String id) {
+        Objects.requireNonNull(id, "id");
+        return StoreIo.call(() -> {
+            Document row = drafts.find(new Document("_id", id))
+                    .projection(new Document("_id", 1).append("formatVersion", 1).append("revision", 1)
+                            .append(DELETED, 1).append("updatedAt", 1).append("summary", 1))
+                    .first();
+            return row == null || deleted(row) ? Optional.empty() : Optional.of(codec.summaryProjection(row));
         });
     }
 
@@ -169,17 +201,21 @@ final class MongoConfigurationDraftStore implements PipelineDraftStore {
     }
 
     @Override public PipelineDraftMutation create(PipelineDraft draft) {
+        return createWithDraft(draft).mutation();
+    }
+
+    @Override public Created createWithDraft(PipelineDraft draft) {
         PipelineDraft captured = codec.capture(Objects.requireNonNull(draft, "draft"));
         return transaction(session -> {
             Document current = drafts.find(session, new Document("_id", captured.pipelineId())).first();
             PipelineDraft candidate = captured;
             if (current != null) {
-                if (!deleted(current)) { codec.summary(current); return PipelineDraftMutation.ALREADY_EXISTS; }
+                if (!deleted(current)) { codec.summary(current); return new Created(PipelineDraftMutation.ALREADY_EXISTS, null); }
                 candidate = withRevision(captured, codec.tombstoneRevision(current) + 1);
             }
             Document encoded = codec.encode(candidate, session);
             drafts.replaceOne(session, new Document("_id", candidate.pipelineId()), encoded, new ReplaceOptions().upsert(true));
-            return PipelineDraftMutation.CREATED;
+            return new Created(PipelineDraftMutation.CREATED, candidate);
         });
     }
 

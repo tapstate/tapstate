@@ -1,8 +1,20 @@
 package io.tapstate.app;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import io.tapstate.core.common.TapstateException;
+import io.tapstate.core.model.RenameSpec;
+import io.tapstate.core.common.TapstateType;
+import io.tapstate.core.dsl.NodeColumns;
+import io.tapstate.core.dsl.NodeModelDerivation;
+import io.tapstate.core.dsl.NodeModelEvidence;
+import io.tapstate.core.model.FromClause;
+import io.tapstate.core.model.FromRef;
+import io.tapstate.core.model.Step;
+import io.tapstate.core.model.TransformBody;
 import io.tapstate.core.model.SourceRef;
+import io.tapstate.core.model.SyncElement;
 import io.tapstate.core.model.PipelineResource;
 import io.tapstate.core.model.SourceMode;
 import io.tapstate.core.model.SourceResource;
@@ -11,6 +23,7 @@ import io.tapstate.spi.sink.TargetField;
 import io.tapstate.spi.sink.TargetTable;
 import io.tapstate.spi.store.DiscoveredSourceModel;
 import io.tapstate.spi.store.SourceField;
+import io.tapstate.spi.store.SourceIndex;
 import io.tapstate.spi.store.SourceModel;
 import io.tapstate.spi.store.SourceTable;
 import java.util.List;
@@ -23,6 +36,159 @@ import org.junit.jupiter.api.Test;
  * column list becomes per-field key flags whose order the sink keys an upsert on.
  */
 class TargetModelResolverTest {
+    @Test
+    void selectsTheOrderedKeyOnTheFinalTableAndValidatesOnlyItsEffectiveFields() {
+        var orders = new TargetTable("orders", List.of(new TargetField("id", "long", true),
+                new TargetField("order_no", "string", false), new TargetField("tenant", "string", false)));
+        var customers = new TargetTable("customers", List.of(new TargetField("id", "long", true),
+                new TargetField("customer_no", "string", false)));
+        var inputs = Map.of("orders", orders, "customers", customers);
+        var rename = new RenameSpec(null, null, "archive_", null);
+        var overrides = Map.of("archive_orders", List.of("tenant", "order_no"));
+        var sync = new SyncElement("sync_1", "dest", null, rename, null, null, null,
+                List.of("customer_no"), overrides);
+
+        var result = TargetModelResolver.syncTargets(inputs, inputs.keySet(), sync, Map.of());
+        assertThat(result.get("orders").name()).isEqualTo("archive_orders");
+        assertThat(result.get("orders").fields()).isEqualTo(orders.fields());
+        assertThat(result.get("orders").writeKey()).containsExactly("tenant", "order_no");
+        assertThat(result.get("orders").indexes()).isEmpty();
+        assertThat(result.get("customers").fields()).isEqualTo(customers.fields());
+        assertThat(result.get("customers").writeKey()).containsExactly("customer_no");
+
+        var perTableOnly = new SyncElement("sync_1", "dest", null, rename, null, null, null, null, overrides);
+        assertThat(TargetModelResolver.syncTargets(inputs, inputs.keySet(), perTableOnly, Map.of())
+                .get("customers").fields()).isEqualTo(customers.fields());
+    }
+
+    @Test
+    void restoringPhysicalPreparationKeepsTheBindingMatchKey() {
+        var physical = new TargetTable("orders", List.of(new TargetField("id", "bigint", true),
+                new TargetField("number", "bigint", false)));
+        var selected = new SyncElement("sync", "dest", null, null, null, null, null, List.of("number"), null);
+        var planned = TargetModelResolver.syncTargets(Map.of("input", physical), List.of("input"), selected, Map.of()).get("input");
+        var body = io.tapstate.adapters.pdk.PdkSinkPreparations.model(planned).canonical();
+        assertThat(body).isEqualTo(io.tapstate.adapters.pdk.PdkSinkPreparations.model(physical).canonical());
+
+        var restored = StoreBackedDagSource.PdkSinkWriterBinder.restoreLogical(planned, body);
+        assertThat(restored.fields()).isEqualTo(physical.fields());
+        assertThat(restored.writeKey()).containsExactly("number");
+    }
+
+    @Test
+    void refusesAnOverrideOnThePreRenameNameAndAnIncompleteCompositeSelection() {
+        var table = TargetModelResolver.toTargetTable(oneColumnTable("orders"));
+        var rename = new RenameSpec(null, null, "archive_", null);
+        var preRename = new SyncElement("sync_1", "dest", null, rename, null, null, null,
+                null, Map.of("orders", List.of("id")));
+        var inputs = Map.of("stream", table);
+        assertThatThrownBy(() -> TargetModelResolver.syncTargets(inputs, inputs.keySet(), preRename, Map.of()))
+                .isInstanceOfSatisfying(TapstateException.class, error -> {
+                    assertThat(error.code()).isEqualTo(ActuationError.SYNC_MATCH_TABLE_UNKNOWN);
+                    assertThat(error.args()).containsEntry("table", "orders");
+                });
+
+        var missing = new SyncElement("sync_1", "dest", null, rename, null, null, null,
+                List.of("id", "tenant"), null);
+        assertThatThrownBy(() -> TargetModelResolver.syncTargets(inputs, inputs.keySet(), missing, Map.of()))
+                .isInstanceOfSatisfying(TapstateException.class, error -> {
+                    assertThat(error.code()).isEqualTo(ActuationError.SYNC_MATCH_FIELD_UNKNOWN);
+                    assertThat(error.args()).containsEntry("field", "tenant").containsEntry("table", "archive_orders");
+                });
+    }
+
+
+    @Test
+    void selectedPhysicalTableLoadsItsOrderedKeysAndOnlyDerivesTheSelectedFilterOnce() {
+        var fields = List.of(new SourceField("tenant", "varchar", TapstateType.STRING),
+                new SourceField("id", "bigint", TapstateType.INT64), new SourceField("external", "varchar", TapstateType.STRING));
+        var physical = new SourceTable("orders", fields, List.of("tenant", "id"), List.of(
+                new SourceIndex("duplicate_pk", List.of("tenant", "id"), true),
+                new SourceIndex("ordinary", List.of("external"), false),
+                new SourceIndex("__t__{\"unique\":true}", List.of("tenant"), true),
+                new SourceIndex("__t__{\"unique\":true,\"sparse\":true}", List.of("external", "id"), true)));
+        var columns = NodeColumns.known(SourceSchemaCopy.columnsOf(physical));
+        var orders = new NodeModelDerivation.SourceNode("orders", "sales", "sales", "orders", "orders", columns);
+        var people = new NodeModelDerivation.SourceNode("people", "directory", "directory", "people", "people", columns);
+        var origin = TargetModelResolver.capturedSourceOutput(orders, physical);
+        var graph = new PipelineResource("sync", null, List.of(SourceRef.bare("sales"), SourceRef.bare("directory")), List.of(
+                Step.inline("order_filter", FromClause.list(FromRef.literal("sales")), new TransformBody.Filter("true"), null),
+                Step.inline("people_filter", FromClause.list(FromRef.literal("directory")), new TransformBody.Filter("true"), null)),
+                null, null, null, null);
+        var selected = NodeModelDerivation.prepareEvidenceStreams(graph, List.of(orders, people), java.util.Set.of("sales", "directory"));
+        var calls = new java.util.ArrayList<String>();
+        try (var counted = org.mockito.Mockito.mockStatic(NodeColumns.class, invocation -> {
+            if (invocation.getMethod().getName().equals("of") && invocation.getArguments().length == 4
+                    && invocation.getArgument(0) instanceof String step) calls.add(step);
+            return invocation.callRealMethod();
+        })) {
+            var answer = selected.inputs("orders", origin, FromClause.list(FromRef.literal("order_filter"), FromRef.literal("people_filter"))).merged();
+            assertThat(calls).containsExactly("order_filter");
+            assertThat(answer.evidence().identities()).hasSize(3);
+            var keys = answer.evidence().identities();
+            assertThat(keys.getFirst().matches(List.of("tenant", "id"))).isTrue();
+            assertThat(keys.get(1).unavailable()).isEqualTo(NodeModelEvidence.Reason.PARTIAL_OR_UNVERIFIED_INDEX);
+            assertThat(keys.get(2).unavailable()).isEqualTo(NodeModelEvidence.Reason.PARTIAL_OR_UNVERIFIED_INDEX);
+        }
+    }
+
+    @Test
+    void restoringAnEditKeepsInterleavedUnavailableAndCompositeKeysInDiscoveryOrder() {
+        var ordered = List.of("tenant", "external");
+        var table = new SourceTable("orders", List.of(new SourceField("tenant", "int", TapstateType.INT64),
+                new SourceField("external", "varchar", TapstateType.STRING)), List.of(), List.of(
+                new SourceIndex("unknown_tenant", List.of("tenant"), true),
+                new SourceIndex("verified", ordered, true),
+                new SourceIndex("unknown_external", List.of("external"), true)), null, List.of(ordered));
+        var input = new NodeModelDerivation.SourceNode("orders", "sales", "sales", "orders", "orders",
+                NodeColumns.known(SourceSchemaCopy.columnsOf(table)));
+        var output = TargetModelResolver.capturedSourceOutput(input, table);
+        var model = DraftModelInputs.render(TargetModelResolver.toTargetTable(table), output.evidence(), "shape", List.of("sales.orders"));
+        var saved = new io.tapstate.spi.store.DraftModelStore.SavedStage(model, DraftStreamState.encode(output, null));
+        var restored = DraftStreamState.restore(saved);
+        assertThat(restored.evidence()).isEqualTo(output.evidence());
+        assertThat(restored.evidence().identities()).extracting(key -> key.matches(ordered)).containsExactly(false, true, false);
+        assertThat(restored.columns()).isEqualTo(output.columns());
+    }
+
+    @Test
+    void aSecondaryIdentityRequiresAnObservationOnTheCurrentDiscovery() {
+        var ordered = List.of("tenant", "external");
+        var fields = List.of(new SourceField("tenant", "int", TapstateType.INT64),
+                new SourceField("external", "varchar", TapstateType.STRING));
+        var indexes = List.of(new SourceIndex("uq_tenant_external", ordered, true));
+        var old = new SourceTable("orders", fields, List.of(), indexes);
+        var observed = new SourceTable("orders", fields, List.of(), indexes, null, List.of(ordered));
+        var input = new NodeModelDerivation.SourceNode("orders", "sales", "sales", "orders", "orders",
+                NodeColumns.known(SourceSchemaCopy.columnsOf(old)));
+
+        var fresh = TargetModelResolver.capturedSourceOutput(input, observed).evidence();
+        assertThat(fresh.identities()).singleElement().satisfies(key -> {
+            assertThat(key.matches(ordered)).isTrue();
+            assertThat(key.matches(List.of("external", "tenant"))).isFalse();
+        });
+        assertThat(TargetModelResolver.capturedSourceOutput(input, old).evidence().identities())
+                .singleElement().satisfies(key -> assertThat(key.unavailable())
+                        .isEqualTo(NodeModelEvidence.Reason.PARTIAL_OR_UNVERIFIED_INDEX));
+    }
+
+    @Test
+    void sourceConstraintsDeduplicatesDuplicateUniqueIndexesAndGuardsDuplicatePrimaryKeyColumns() {
+        var fields = List.of(new SourceField("id", "bigint", TapstateType.INT64),
+                new SourceField("email", "varchar", TapstateType.STRING));
+        var dupIndexes = new SourceTable("orders", fields, List.of("id"), List.of(
+                new SourceIndex("uq_email_a", List.of("email"), true),
+                new SourceIndex("uq_email_b", List.of("email"), true)), null, List.of(List.of("email")));
+        var constraints = TargetModelResolver.sourceConstraints(dupIndexes);
+        assertThat(constraints).hasSize(2);
+        assertThat(constraints.get(0).fields()).containsExactly("id");
+        assertThat(constraints.get(1).fields()).containsExactly("email");
+
+        var malformedPk = new SourceTable("orders", fields, List.of("id", "id"), List.of(
+                new SourceIndex("uq_email", List.of("email"), true)), null, List.of(List.of("email")));
+        assertThat(TargetModelResolver.sourceConstraints(malformedPk)).singleElement()
+                .satisfies(identity -> assertThat(identity.fields()).containsExactly("email"));
+    }
 
     @Test
     void legacy_qualified_rename_follows_the_source_model_name_for_an_assembled_stream() {

@@ -19,7 +19,6 @@ import java.util.Objects;
 class PipelineDeletionController {
 
     private static final String NO_DRAFT_ETAG = "\"none\"";
-    private static final String QUOTED_REVISION = "\"[1-9]\\d*\"";
 
     private final ObjectProvider<PipelineDeletionService> deletion;
 
@@ -46,13 +45,6 @@ class PipelineDeletionController {
         if (NO_DRAFT_ETAG.equals(ifDraftMatch)) {
             return null;
         }
-        if (!ifDraftMatch.matches(QUOTED_REVISION)) {
-            throw new TapstateException(PipelineDraftError.PRECONDITION_REQUIRED, Map.of("id", id), null);
-        }
-        try {
-            return Long.parseLong(ifDraftMatch.substring(1, ifDraftMatch.length() - 1));
-        } catch (NumberFormatException error) {
-            throw new TapstateException(PipelineDraftError.PRECONDITION_REQUIRED, Map.of("id", id), error);
-        }
+        return DraftEntityTag.parsePrecondition(id, ifDraftMatch).revision();
     }
 }

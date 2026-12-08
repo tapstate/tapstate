@@ -74,18 +74,26 @@ class SingleWritePathRulesTest {
                 @Override
                 public boolean test(JavaMethodCall call) {
                     return call.getTargetOwner().isAssignableTo(DesiredStore.class)
-                            && (call.getName().equals("save") || call.getName().equals("saveStart"))
+                            && (call.getName().equals("save") || call.getName().equals("saveStart")
+                                || call.getName().equals("saveExplicitStart"))
                             && !isDesiredStoreOverloadDelegation(call);
                 }
             };
 
     private static boolean isDesiredStoreOverloadDelegation(JavaMethodCall call) {
         var owner = call.getOriginOwner();
-        if (!owner.equals(call.getTargetOwner()) || !call.getOrigin().getName().equals("saveStart")) {
+        if (!owner.equals(call.getTargetOwner())) {
             return false;
         }
         int originArguments = call.getOrigin().getRawParameterTypes().size();
         int targetArguments = call.getTarget().getRawParameterTypes().size();
+        String origin = call.getOrigin().getName();
+        if (owner.isEquivalentTo(DesiredStore.class) && origin.equals("saveExplicitStart")) {
+            return originArguments == 1 && call.getName().equals("save") && targetArguments == 1;
+        }
+        if (!origin.equals("saveStart")) {
+            return false;
+        }
         if (owner.isEquivalentTo(DesiredStore.class)) {
             return originArguments == 2 && call.getName().equals("save") && targetArguments == 1
                     || originArguments == 3 && call.getName().equals("saveStart") && targetArguments == 2;

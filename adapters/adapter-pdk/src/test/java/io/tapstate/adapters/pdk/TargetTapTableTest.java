@@ -21,6 +21,16 @@ import org.junit.jupiter.api.Test;
 class TargetTapTableTest {
 
     @Test
+    void writeMatchOrderIsIndependentOfTheDeclaredPrimaryKeyAndIndexCreation() {
+        var model = new TargetTable("orders", List.of(new TargetField("native_id", "bigint", true),
+                new TargetField("number", "bigint", false), new TargetField("tenant", "varchar", false)),
+                List.of(new TargetIndex(List.of("native_id"), true)), null, List.of("tenant", "number"));
+        assertThat(TargetTapTable.build(model).primaryKeys(true)).containsExactly("native_id");
+        assertThat(TargetTapTable.buildForWrite(model).primaryKeys(true)).containsExactly("tenant", "number");
+        assertThat(TargetTapTable.createIndexEvent(model, true)).isNull();
+    }
+
+    @Test
     void conflictingNumericAttributesCannotChangeAnExactDecimalToFloatingPoint() {
         var approximate = new io.tapstate.core.common.NumericType(64, false, false, null,
                 java.math.BigDecimal.ZERO, java.math.BigDecimal.TEN, 10, 2);

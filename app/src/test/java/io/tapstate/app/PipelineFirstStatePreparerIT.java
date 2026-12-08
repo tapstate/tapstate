@@ -594,7 +594,7 @@ class PipelineFirstStatePreparerIT {
                     (notes, config, purpose, cluster, guard) -> { throw new AssertionError("Unexpected connector release"); });
             var rebuilds = new PipelineRebuildCoordinator(new PipelineRebuildCoordinator.Stores(
                     f.configuration.artifacts(), f.cache.schemas(f.business(), ACTIVE), f.cache,
-                    f.cache.srs(f.business(), ACTIVE).consumers(), rebuildStore, f.cache.pipelineRebuilds(f.business(), ACTIVE)),
+                    f.cache.srs(f.business(), ACTIVE).consumers(), rebuildStore, f.cache.pipelineRebuilds(f.business(), ACTIVE), f.configuration.keyMoveWindows()),
                     noteRetirement, () -> f.node, ACTIVE, (request, manifest) -> {}, TTL, CLOCK);
             var resumeResults = new ArrayList<Boolean>();
             var membership = mock(ClusterMembershipGate.class);
@@ -1029,7 +1029,7 @@ class PipelineFirstStatePreparerIT {
                         };
                         var changes = f.configuration.rebuilds();
                         var rebuilds = new PipelineRebuildCoordinator(new PipelineRebuildCoordinator.Stores(f.configuration.artifacts(), f.cache.schemas(f.business(), ACTIVE),
-                                f.cache, f.cache.srs(f.business(), ACTIVE).consumers(), changes, recording),
+                                f.cache, f.cache.srs(f.business(), ACTIVE).consumers(), changes, recording, f.configuration.keyMoveWindows()),
                                 new PipelinePrivateNoteRetirement(f.configuration.requiredNotes(), changes,
                                         (notes, capture, purpose, cluster, guard) -> { throw new AssertionError("no external source exists"); }),
                                 () -> f.node, ACTIVE, (request, captured) -> {
@@ -1117,7 +1117,7 @@ class PipelineFirstStatePreparerIT {
                 };
                 var changes = f.configuration.rebuilds();
                 var rebuilds = new PipelineRebuildCoordinator(new PipelineRebuildCoordinator.Stores(f.configuration.artifacts(),
-                        f.cache.schemas(f.business(), ACTIVE), f.cache, f.cache.srs(f.business(), ACTIVE).consumers(), changes, recording),
+                        f.cache.schemas(f.business(), ACTIVE), f.cache, f.cache.srs(f.business(), ACTIVE).consumers(), changes, recording, f.configuration.keyMoveWindows()),
                         new PipelinePrivateNoteRetirement(f.configuration.requiredNotes(), changes,
                                 (notes, capture, purpose, cluster, guard) -> { throw new AssertionError("no external source exists"); }),
                         () -> f.node, ACTIVE, (request, captured) -> {
@@ -1317,14 +1317,14 @@ class PipelineFirstStatePreparerIT {
             var noteRetirement=new PipelinePrivateNoteRetirement(f.configuration.requiredNotes(),f.configuration.rebuilds(),
                     (notes,config,purpose,cluster,guard) -> {throw new AssertionError("no connector was opened");});
             var consumerStore=f.cache.srs(f.business(),ACTIVE).consumers();
-            var faulty=new PipelineRebuildCoordinator(new PipelineRebuildCoordinator.Stores(f.configuration.artifacts(),f.cache.schemas(f.business(),ACTIVE),f.cache,consumerStore,f.configuration.rebuilds(),fault),
+            var faulty=new PipelineRebuildCoordinator(new PipelineRebuildCoordinator.Stores(f.configuration.artifacts(),f.cache.schemas(f.business(),ACTIVE),f.cache,consumerStore,f.configuration.rebuilds(),fault, f.configuration.keyMoveWindows()),
                     noteRetirement,() -> f.node,ACTIVE,retired,TTL,CLOCK);
             var ports=new ScopedEngineLifecycleActuator.Ports((m,c,n,g) -> {},m -> {assertThat(m).isEqualTo(manifest);hotRetired.set(true);},faulty::rebuild,(r,c) -> ExecutionPlanRecorder.NONE);
             var actor=new ScopedEngineLifecycleActuator(pass,engine,org.mockito.Mockito.mock(DagSource.class),captures,ownership,f.cacheDatabase.getName(),ConnectorReadiness.NONE,CLOCK,ports,new ScopedEngineLifecycleActuator.Submissions());
             assertThatThrownBy(() -> actor.stop("flow",true)).isSameAs(lost);
             var pending=f.configuration.pipelineStates().read("flow").orElseThrow();assertThat(pending.phase()).isEqualTo(io.tapstate.spi.store.PipelineStateMapping.Phase.REBUILDING);assertThat(pending.stateGeneration()).isOne();
             var committed=f.cacheDatabase.getCollection("workload_claims").find(new Document("_id.resourceId","flow")).first();
-            var resumed=new PipelineRebuildCoordinator(new PipelineRebuildCoordinator.Stores(f.configuration.artifacts(),f.cache.schemas(f.business(),ACTIVE),f.cache,consumerStore,f.configuration.rebuilds(),actual),
+            var resumed=new PipelineRebuildCoordinator(new PipelineRebuildCoordinator.Stores(f.configuration.artifacts(),f.cache.schemas(f.business(),ACTIVE),f.cache,consumerStore,f.configuration.rebuilds(),actual, f.configuration.keyMoveWindows()),
                     noteRetirement,() -> f.node,ACTIVE,retired,TTL,CLOCK);
             var result=resumed.resume(f.scope,Optional.of(manifest)).orElseThrow();assertThat(result.stateGeneration()).isEqualTo(2);
             assertThat(f.configuration.pipelineStates().read("flow").orElseThrow().operationId()).isEqualTo(pending.operationId());

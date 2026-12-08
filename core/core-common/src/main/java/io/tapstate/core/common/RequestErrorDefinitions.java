@@ -83,6 +83,9 @@ public final class RequestErrorDefinitions {
     public static final ProductErrorDefinition CLOUD_SIGN_IN_LINK_INVALID =
             DEFINITIONS.define(35, Severity.ERROR, Set.of());
 
+    public static final ProductErrorDefinition STORAGE_SETUP_REQUIRED =
+            DEFINITIONS.define(36, Severity.ERROR, Set.of());
+
     private RequestErrorDefinitions() {}
 
     public static List<ProductErrorDefinition> registered() {

@@ -140,7 +140,7 @@ public final class MongoConfigurationDomain implements AutoCloseable {
         this.layouts = new MongoPipelineLayoutStore(connection.client(),
                 SystemCollections.CONFIG_PIPELINE_LAYOUTS.on(database),
                 SystemCollections.CONFIGURATION_VERSION.on(database));
-        this.drafts = new MongoConfigurationDraftStore(connection.client(), database, key, artifacts);
+        this.drafts = new MongoConfigurationDraftStore(connection.client(), database, key, artifacts, connection.modelWatchTiming());
         drafts.verify();
     }
 
@@ -1823,11 +1823,18 @@ public final class MongoConfigurationDomain implements AutoCloseable {
     public RetainedStart commitRetainedStart(io.tapstate.spi.store.PipelineIntentScope scope, long expected,
             io.tapstate.core.lifecycle.DesiredState desired, io.tapstate.spi.store.PipelinePreparationInputs inputs,
             Runnable active, Runnable verifyRetainedSources) {
+        return commitRetainedStart(scope, expected, desired, inputs, active, verifyRetainedSources,
+                io.tapstate.spi.store.PipelineIntentStore.RunAnalytics.NONE);
+    }
+
+    public RetainedStart commitRetainedStart(io.tapstate.spi.store.PipelineIntentScope scope, long expected,
+            io.tapstate.core.lifecycle.DesiredState desired, io.tapstate.spi.store.PipelinePreparationInputs inputs,
+            Runnable active, Runnable verifyRetainedSources, io.tapstate.spi.store.PipelineIntentStore.RunAnalytics analytics) {
         requireOpen();
         if (MongoValidationClaimObservation.lacksSnapshotRead(connection.client())) return RetainedStart.FALLBACK;
         var store = new MongoPipelineIntentStore(connection.client(), connection.database(), clusterId, bindings);
         return ((MongoPipelineIntentStore) store.guardedBy(() -> { requireOpen(); active.run(); }))
-                .commitRetainedStart(scope, expected, desired, inputs, artifacts, verifyRetainedSources);
+                .commitRetainedStart(scope, expected, desired, inputs, artifacts, verifyRetainedSources, analytics);
     }
 
     public record ObservationCapture(String sourceId, String captureId) {

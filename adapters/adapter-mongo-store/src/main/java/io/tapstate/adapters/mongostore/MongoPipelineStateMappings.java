@@ -291,6 +291,11 @@ public final class MongoPipelineStateMappings implements PipelineStateMappings {
     }
 
     static void writeConnectorBindings(ClientSession session, MongoDatabase database, Document mapping, ConnectorRunBindings value) {
+        writeConnectorBindings(session, database, mapping, value, new Document());
+    }
+
+    static void writeConnectorBindings(ClientSession session, MongoDatabase database, Document mapping,
+            ConnectorRunBindings value, Document otherFields) {
         if (mapping.getLong("noteWriteFence") >= Long.MAX_VALUE - 1)
             throw new TapstateException(IoError.PIPELINE_INTENT_FENCED, Map.of(), null);
         var before = mapping.get("connectorBindings");
@@ -298,7 +303,7 @@ public final class MongoPipelineStateMappings implements PipelineStateMappings {
                 .append("phase", "ACTIVE").append("noteWriteFence", mapping.get("noteWriteFence"));
         filter.append("connectorBindings", before == null ? new Document("$exists", false) : before);
         if (SystemCollections.OPERATOR_GENERATIONS.on(database).updateOne(session, filter,
-                new Document("$set", new Document("connectorBindings", connectorBindings(value)))
+                new Document("$set", new Document(otherFields).append("connectorBindings", connectorBindings(value)))
                         .append("$inc", new Document("noteWriteFence", 1L))).getMatchedCount() != 1)
             throw new TapstateException(IoError.PIPELINE_INTENT_FENCED, Map.of(), null);
     }
