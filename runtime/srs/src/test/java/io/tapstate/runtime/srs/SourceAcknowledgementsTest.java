@@ -102,11 +102,48 @@ class SourceAcknowledgementsTest {
             reads.incrementAndGet();
             return Optional.of(nativeState(3, "first"));
         });
-        followed = acknowledgements.follow(chains, CHAIN, 3, tail, health, () -> {}, true);
+        followed = acknowledgements.follow(chains, CHAIN, 3, tail, health, () -> {}, opening(3, null));
         assertThat(reads).hasValue(0);
         assertThat(tail.told).isEmpty();
         handOver();
         assertThat(tail.told).containsExactly("first");
+    }
+
+    @Test void aScheduledReadBeforeTheFirstFlushKeepsTheSourceLogWithoutReportingALostCheckpoint() {
+        var initial = opening(1, null);
+        var current = new java.util.concurrent.atomic.AtomicReference<>(initial);
+        var chains = new NativeChains(() -> Optional.of(current.get()));
+        followed = acknowledgements.follow(chains, CHAIN, 1, tail, health, () -> {}, initial);
+        handOver();
+        handOver();
+        assertThat(health.consecutiveAcknowledgeFailures()).isZero();
+        assertThat(tail.told).isEmpty();
+        current.set(nativeState(1, "first"));
+        handOver();
+        assertThat(tail.told).containsExactly("first");
+        current.set(initial);
+        handOver();
+        assertThat(health.consecutiveAcknowledgeFailures()).isOne();
+        assertThat(tail.told).containsExactly("first");
+    }
+
+    @Test void onlyTheExactPriorEpochCheckpointMayWaitForItsSuccessor() {
+        var initial = opening(3, nativeState(2, "previous").checkpoint());
+        var current = new java.util.concurrent.atomic.AtomicReference<>(initial);
+        var chains = new NativeChains(() -> Optional.of(current.get()));
+        followed = acknowledgements.follow(chains, CHAIN, 3, tail, health, () -> {}, initial);
+        handOver();
+        assertThat(health.consecutiveAcknowledgeFailures()).isZero();
+        current.set(opening(3, nativeState(2, "different").checkpoint()));
+        handOver();
+        assertThat(health.consecutiveAcknowledgeFailures()).isOne();
+        assertThat(tail.told).isEmpty();
+    }
+
+    private static io.tapstate.spi.store.SrsChainState opening(long epoch, io.tapstate.spi.store.SrsCaptureCheckpoint previous) {
+        return new io.tapstate.spi.store.SrsChainState(CHAIN, "capture", null, epoch, java.util.Set.of("table"),
+                java.util.Set.of("table"), previous == null ? 0 : 1, previous,
+                previous == null ? null : java.time.Instant.EPOCH, 0, 0);
     }
 
     private record NativeChains(java.util.function.Supplier<Optional<io.tapstate.spi.store.SrsChainState>> read) implements io.tapstate.spi.store.SrsChainStore {

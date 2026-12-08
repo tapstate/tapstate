@@ -11,10 +11,13 @@ import io.tapstate.core.model.FieldRule;
 import io.tapstate.core.model.FromClause;
 import io.tapstate.core.model.FromRef;
 import io.tapstate.core.model.PipelineResource;
+import io.tapstate.core.model.ServeBlock;
 import io.tapstate.core.model.SourceRef;
 import io.tapstate.core.model.Step;
+import io.tapstate.core.model.SyncElement;
 import io.tapstate.core.model.TransformBody;
 import io.tapstate.runtime.engine.ExecutionShape;
+import io.tapstate.runtime.engine.SinkTarget;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -61,6 +64,31 @@ class AStepRunsWideOnlyWhereItsRowsCarryAKeyTest {
     private static ExecutionShape shape(Map<String, List<String>> tableKeys, Step... steps) {
         return ExecutionShapes.of("p", pipeline(steps), 2, ParallelismBudget.DEFAULTS,
                 graph(tableKeys, java.util.Arrays.stream(steps).map(Step::id).toList()), List.of());
+    }
+
+    @Test
+    void onlyTheSelectedInputPathPreservesOrderBeforeParallelWriters() {
+        var four = new ExecutionSpec(4, null);
+        var filter = Step.inline("visible", FromClause.list(FromRef.literal("orders")),
+                new TransformBody.Filter("after.active"), four, null);
+        var map = Step.inline("rename", FromClause.list(FromRef.literal("visible")),
+                new TransformBody.MapProjection(Map.of("number", FieldRule.rename("order_no"))), four, null);
+        var sync = new SyncElement("s", "dest", null, null, null, null, null, List.of("number"), null);
+        var pipeline = new PipelineResource("p", null, List.of(SourceRef.bare("src")),
+                List.of(filter, map, wide("independent", "orders")), null,
+                new ServeBlock.Inline(null, FromClause.list(FromRef.literal("rename")), List.of(sync), null, null),
+                null, null);
+        var sink = new ExecutionShapes.Sink("serve.s", four, Map.of("orders",
+                new SinkTarget("orders", List.of("number"), true)));
+        var shape = ExecutionShapes.of("p", pipeline, 2, ParallelismBudget.DEFAULTS,
+                graph(Map.of("orders", List.of("id")), List.of("visible", "rename", "independent")), List.of(sink));
+        for (String step : List.of("visible", "rename")) {
+            assertThat(shape.nodes().get(step).requested()).isEqualTo(4);
+            assertThat(shape.nodes().get(step).effective()).isOne();
+            assertThat(shape.nodes().get(step).reasons()).containsExactly("match-key-order");
+        }
+        assertThat(shape.effectiveOf("independent")).isEqualTo(4);
+        assertThat(shape.effectiveOf("serve.s")).isEqualTo(4);
     }
 
     @Test

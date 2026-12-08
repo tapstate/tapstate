@@ -127,7 +127,7 @@ final class NestStateMapStore implements MapStore<Object, Object>, MapLoaderLife
         long began = System.nanoTime();
         String name = NestStateKeys.nameOf(key);
         byte[] bytes = stateIo.load(name);
-        Object state = bytes == null ? null : fromBytes(bytes);
+        Object state = bytes == null ? null : decodeState(namespace, bytes);
         if (stats != null) {
             stats.backfill(namespace, System.nanoTime() - began);
             stats.coldKeys(namespace, 1);
@@ -164,7 +164,7 @@ final class NestStateMapStore implements MapStore<Object, Object>, MapLoaderLife
             stats.coldKeys(namespace, byName.size());
         }
         Map<Object, Object> loaded = new LinkedHashMap<>();
-        found.forEach((name, state) -> loaded.put(byName.get(name), fromBytes(state)));
+        found.forEach((name, state) -> loaded.put(byName.get(name), decodeState(namespace, state)));
         return loaded;
     }
 
@@ -258,7 +258,7 @@ final class NestStateMapStore implements MapStore<Object, Object>, MapLoaderLife
                 Map.of("id", pending.stateKey(), "field", "operator-release-key"), null);
     }
 
-    private Object fromBytes(byte[] bytes) {
+    static Object decodeState(String namespace, byte[] bytes) {
         try { return readObject(bytes); }
         catch (IOException | ClassNotFoundException malformed) {
             throw new io.tapstate.core.common.TapstateException(io.tapstate.spi.store.IoError.DOCUMENT_UNREADABLE,

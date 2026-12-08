@@ -1,8 +1,10 @@
 package io.tapstate.app;
 
+import io.tapstate.core.dsl.NodeModelEvidence;
 import io.tapstate.core.model.FromClause;
 import io.tapstate.core.model.FromRef;
 import io.tapstate.core.model.Step;
+import io.tapstate.core.model.SyncElement;
 import io.tapstate.core.sql.JoinTree;
 import io.tapstate.runtime.engine.nest.NestTopology;
 import io.tapstate.spi.sink.TargetTable;
@@ -19,12 +21,37 @@ import java.util.function.Function;
 final class SourceMoveColumns {
     private SourceMoveColumns() {}
 
-    /** Source-known unique values can move independently of the row's primary identity. */
-    static Set<String> uniqueColumns(TargetTable source) {
+    /** On a direct copy, selected output fields and source unique columns name the input values themselves. */
+    static Set<String> directCopyColumns(String stream, TargetTable source, List<SyncElement> selectedSinks,
+            Map<String, String> sourceIdByTable) {
         var columns = new LinkedHashSet<String>();
         source.indexes().stream().filter(io.tapstate.spi.sink.TargetIndex::unique)
                 .forEach(index -> columns.addAll(index.fields()));
+        for (var sink : selectedSinks) {
+            String table = TargetModelResolver.renameForStream(stream, source, sink.rename(), sourceIdByTable).name();
+            sink.matchFieldsForTable(table).ifPresent(columns::addAll);
+        }
         return Set.copyOf(columns);
+    }
+
+    static List<String> writeConflictColumns(TargetTable table) {
+        var fields = new LinkedHashSet<>(table.writeKey());
+        table.indexes().stream().filter(io.tapstate.spi.sink.TargetIndex::unique)
+                .forEach(index -> fields.addAll(index.fields()));
+        return List.copyOf(fields);
+    }
+
+    /** The capture guard sees the original root row, before any post-assembly renames. */
+    static Set<String> nestRootColumns(TargetTable table, List<String> selected, NodeModelEvidence evidence) {
+        var fields = new LinkedHashSet<>(writeConflictColumns(table));
+        fields.addAll(selected);
+        var columns = new LinkedHashSet<String>();
+        for (var field : fields) {
+            var model = evidence.fields().get(field);
+            // An unproven unique projection still needs conservative admission on every update.
+            columns.add(model == null || model.origin() == null ? field : model.origin().field());
+        }
+        return columns;
     }
 
     static Map<String, Set<String>> forDirectInputs(Map<String, Step.Inline> steps,

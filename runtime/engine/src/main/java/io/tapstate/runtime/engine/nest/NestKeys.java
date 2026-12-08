@@ -183,6 +183,10 @@ final class NestKeys {
         if (!edge.tracksKeyChanges() || event.op() != Op.UPDATE) {
             return;
         }
+        requireEarlierColumns(edge, event, compared);
+    }
+
+    static void requireEarlierColumns(NestInbound edge, Envelope event, List<String> compared) {
         List<String> missing = absentFrom(event.before(), compared);
         if (missing.isEmpty()) {
             return;

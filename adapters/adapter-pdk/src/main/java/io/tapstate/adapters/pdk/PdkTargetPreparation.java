@@ -121,14 +121,18 @@ final class PdkTargetPreparation {
     }
 
     void prepareAtOpen(TargetTable target, TapTable table) throws Throwable {
-        prepare(target, table, true);
+        prepare(target, table, true, false);
     }
 
     void prepare(TargetTable target, TapTable table) throws Throwable {
-        prepare(target, table, false);
+        prepare(target, table, false, false);
     }
 
-    private void prepare(TargetTable target, TapTable table, boolean opening) throws Throwable {
+    void prepareMissing(TargetTable target, TapTable table) throws Throwable {
+        prepare(target, table, false, true);
+    }
+
+    private void prepare(TargetTable target, TapTable table, boolean opening, boolean wasMissing) throws Throwable {
         requireActive.run();
         if (receipts != null) {
             if (target == null || (preparedAhead && !target.hasDeferredDecimal()) || prepared.contains(target.name())) {
@@ -142,7 +146,7 @@ final class PdkTargetPreparation {
                 if (preparedAhead) verifiedReady.add(target);
                 return;
             }
-            prepareScoped(target, table);
+            prepareScoped(target, table, wasMissing);
             if (preparedAhead) verifiedReady.add(target);
             return;
         }
@@ -161,13 +165,13 @@ final class PdkTargetPreparation {
         if (mongoTarget && receipt == null && fullLoad) {
             // MongoDB create-table always reports new, and can already create indexes. Count or
             // clear first; both operations also accept a missing collection without creating it.
-            prepareExisting(table);
+            prepareExisting(table, wasMissing);
         }
         boolean created = create(table);
         boolean primaryKeyAlreadyCreated = created || (receipt != null && receipt[0] == 2);
         if (receipt == null) {
             if (!mongoTarget && !created && fullLoad) {
-                prepareExisting(table);
+                prepareExisting(table, wasMissing);
             }
             if (namespace != null && stateStore != null) {
                 // Before any row can land, and only after a successful clear/check. Rerun teardown owns
@@ -242,7 +246,7 @@ final class PdkTargetPreparation {
         return null;
     }
 
-    private void prepareScoped(TargetTable target,TapTable table)throws Throwable {
+    private void prepareScoped(TargetTable target,TapTable table,boolean wasMissing)throws Throwable {
         var held=PdkSinkPreparations.host(() -> receipts.load(target));boolean created;
         if(held.phase()==SinkPreparationStore.Phase.READY)created=held.result().created();
         else {
@@ -252,9 +256,9 @@ final class PdkTargetPreparation {
                 created = PdkSinkPreparations.host(() -> receipts.load(target)).result().created();
             } else {
                 requireActive.run();
-                if(mongoTarget && fullLoad)prepareExisting(table);
+                if(mongoTarget && fullLoad)prepareExisting(table, wasMissing);
                 created=create(table);
-                if(!mongoTarget && !created && fullLoad)prepareExisting(table);
+                if(!mongoTarget && !created && fullLoad)prepareExisting(table, wasMissing);
                 requireActive.run();boolean confirmedCreated=created;PdkSinkPreparations.host(() -> {receipts.complete(original,confirmedCreated);return null;});
             }
         }
@@ -280,8 +284,10 @@ final class PdkTargetPreparation {
         });
     }
 
-    private void prepareExisting(TapTable table) throws Throwable {
-        switch (onFullLoad) {
+    private void prepareExisting(TapTable table, boolean wasMissing) throws Throwable {
+        // A collection may have appeared since discovery. Never clear it while another selected
+        // table is still awaiting physical verification.
+        switch (wasMissing && onFullLoad == OnFullLoad.CLEAR ? OnFullLoad.FAIL : onFullLoad) {
             case APPEND -> { }
             case CLEAR -> {
                 if (functions.getClearTableFunction() == null) {
@@ -310,7 +316,7 @@ final class PdkTargetPreparation {
                 });
                 if (rows > 0) {
                     throw new IllegalStateException("target table " + table.getId()
-                            + " is not empty; on_full_load is fail");
+                            + (wasMissing ? " appeared with rows during target verification" : " is not empty; on_full_load is fail"));
                 }
             }
         }

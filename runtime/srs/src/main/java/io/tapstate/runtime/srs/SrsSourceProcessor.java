@@ -88,11 +88,13 @@ public final class SrsSourceProcessor extends AbstractProcessor implements Stage
     private final SourceChangeGuard.Factory changeGuardFactory;
     private SourceChangeGuard changeGuard;
     private SourceKeyMovePreflight.Check preflight;
+    private SourceKeyMovePreflight.Check sourceImages;
     private SourceKeyMovePreflight.PreparedRows preparedRows;
     private Object pendingEmission;
 
     @Override public void withKeyMovePreflight(SourceKeyMovePreflight.Check check) {
         preflight = Objects.requireNonNull(check);
+        sourceImages = check.sourceImages();
         if (check instanceof SourceKeyMovePreflight.PreparedRows rows) preparedRows = rows;
     }
     private int admittedRows;
@@ -625,7 +627,7 @@ public final class SrsSourceProcessor extends AbstractProcessor implements Stage
         // already names the last of them, so intermediate bounds must come from emitted rows.
         boolean directCdc = ringTail == null && !bounded && stamp != null && !awaitingSnapshot && !snapshotBoundDue;
         if (!pending.isEmpty() && admittedRows == 0) {
-            admittedRows = changeGuard == null ? pending.size() : admitEpoch();
+            admittedRows = changeGuard == null && sourceImages == null ? pending.size() : admitEpoch();
         }
         while (admittedRows > 0) {
             Envelope row = pending.peek();
@@ -654,7 +656,7 @@ public final class SrsSourceProcessor extends AbstractProcessor implements Stage
         var last = pending.getLast().position();
         if (first != null && last != null && first.order() != null && last.order() != null
                 && first.order().epoch() == last.order().epoch()) {
-            changeGuard.beforeBatch(pending);
+            validateBeforeAdmission(pending);
             return pending.size();
         }
         var prefix = new java.util.ArrayList<Envelope>();
@@ -667,8 +669,13 @@ public final class SrsSourceProcessor extends AbstractProcessor implements Stage
             }
             prefix.add(row);
         }
-        changeGuard.beforeBatch(prefix);
+        validateBeforeAdmission(prefix);
         return prefix.size();
+    }
+
+    private void validateBeforeAdmission(Iterable<Envelope> rows) {
+        if (sourceImages != null) rows.forEach(sourceImages::validate);
+        if (changeGuard != null) changeGuard.beforeBatch(rows);
     }
 
     /**

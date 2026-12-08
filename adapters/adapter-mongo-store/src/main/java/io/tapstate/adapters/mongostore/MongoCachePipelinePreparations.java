@@ -201,7 +201,7 @@ final class MongoCachePipelinePreparations implements PipelineCachePreparations 
         });
     }
 
-    @Override public boolean verifySourcesAndCheckSinkModels(PipelineIntentScope scope,
+    @Override public RetainedSinks verifySourcesAndInspectSinks(PipelineIntentScope scope,
             PipelinePreparationInputs expected, WorkloadClaimFence original, Runnable requireSinkActive) {
         Objects.requireNonNull(expected, "expected");
         Objects.requireNonNull(requireSinkActive, "requireSinkActive");
@@ -210,14 +210,14 @@ final class MongoCachePipelinePreparations implements PipelineCachePreparations 
                 requireActive);
         var sinks = new MongoSinkPreparationStore(access);
         boolean[] checkingSink = {false};
-        boolean prepared;
+        RetainedSinks prepared;
         try {
             prepared = access.retainedStartRead((session, claim) -> {
                 checkingSink[0] = false;
                 verifyRetainedSources(session, scope, expected, MongoPipelineSourcePreparations.retained(claim, scope));
                 checkingSink[0] = true;
                 requireSinkActive.run();
-                boolean present = sinks.hasPreparedModels(session, claim);
+                var present = sinks.retainedSinks(session, claim);
                 requireSinkActive.run();
                 return present;
             });
