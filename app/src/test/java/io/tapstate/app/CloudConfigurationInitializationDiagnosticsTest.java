@@ -17,12 +17,9 @@ import io.tapstate.spi.store.StorageSetupStateStore;
 import java.time.Duration;
 import java.util.Map;
 import java.util.Optional;
-import java.util.stream.Stream;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.EnumSource;
-import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.slf4j.LoggerFactory;
 
@@ -143,9 +140,24 @@ class CloudConfigurationInitializationDiagnosticsTest {
         }
     }
 
-    @ParameterizedTest
-    @MethodSource("retryableCreationFailures")
-    void aRetryableCreationFailureRetriesTheSameAuthorization(TapstateException failure, String code) {
+    @Test
+    void aRejectedAuthenticationKeepsTheCreationGrantForTheNextEntry() {
+        assertCreationIsRetried(new TapstateException(IoError.STORE_UNAUTHORIZED, Map.of(), null));
+    }
+
+    @Test
+    void aTransientDriverFailureKeepsTheCreationGrantForTheNextEntry() {
+        assertCreationIsRetried(new TapstateException(IoError.STORE_UNAVAILABLE,
+                Map.of("detail", "MongoSocketException code=91"), null));
+    }
+
+    @Test
+    void anUnreachableStoreKeepsTheCreationGrantForTheNextEntry() {
+        assertCreationIsRetried(new TapstateException(StoreError.UNREACHABLE,
+                Map.of("target", "cluster0.example.invalid:27017"), null));
+    }
+
+    private void assertCreationIsRetried(TapstateException failure) {
         var settings = new MongoConnectionSettings("mongodb://fixture/config", null, Duration.ofSeconds(1));
         var properties = new CloudProperties();
         properties.setBaseUrl("https://cloud.example"); properties.setToken("token-secret-sentinel");
@@ -177,7 +189,7 @@ class CloudConfigurationInitializationDiagnosticsTest {
             assertThat(initialization.open()).isSameAs(created);
 
             assertThat(logs.events.list).singleElement().satisfies(event ->
-                    assertThat(event.getFormattedMessage()).contains("stage=prepare", code,
+                    assertThat(event.getFormattedMessage()).contains("stage=prepare", failure.code().code(),
                             "creationGranted=true", "creationInvoked=true"));
             assertSafe(logs);
             verify(bridge, times(1)).claimConfiguration(anyString(), anyString());
@@ -186,15 +198,6 @@ class CloudConfigurationInitializationDiagnosticsTest {
                     alertScope, io.tapstate.core.alerting.AlertChannelPolicy.Deployment.CLOUD_MANAGED), times(2));
             bootstrap.verify(() -> MongoConfigurationBootstrap.resume(settings, "cluster", "cloud-cluster", OPERATION, 1), never());
         }
-    }
-
-    private static Stream<Arguments> retryableCreationFailures() {
-        return Stream.of(
-                Arguments.of(new TapstateException(IoError.STORE_UNAUTHORIZED, Map.of(), null), "TS0480003"),
-                Arguments.of(new TapstateException(IoError.STORE_UNAVAILABLE,
-                        Map.of("detail", "MongoSocketException code=91"), null), "TS0480001"),
-                Arguments.of(new TapstateException(StoreError.UNREACHABLE,
-                        Map.of("target", "cluster0.example.invalid:27017"), null), "TS0470001"));
     }
 
     @Test
