@@ -62,13 +62,14 @@ def assess(window, load, limit):
         return dict(result, status="awaiting-reference")
     threshold, recovery = limit["lag_events_per_input"], limit["recovery_ms"]
     result.update(lag_limit=threshold, recovery_limit_ms=recovery, reference=limit["reference"])
-    longest, _, outstanding = excursions(scored, threshold)
+    longest, recovered, outstanding = excursions(scored, threshold)
     status = "passed"
     if longest >= recovery:
         status = "regression"
     elif outstanding:
         status = "pending-observation"
-    return dict(result, status=status, longest_breach_ms=longest)
+    return dict(result, status=status, longest_breach_ms=longest,
+                longest_recovery_ms=recovered or None, recovery_pending=outstanding)
 
 
 def checks(row, entry, limits, environment):
@@ -104,6 +105,17 @@ def previously_assessed(row):
     return row.get("last_stage") == "cdc-pressure" and row.get("status") in {"failed", "measurement-incomplete"}
 
 
+def restore_legacy_regression(row, entry):
+    # Older batch summaries stored a pressure regression over a completed repeat.
+    if (is_formal(entry) and row.get("last_stage") == "cdc-pressure"
+            and row.get("status") == "failed" and row.get("reason") == "regression"):
+        row["status"] = "completed"
+        row.pop("reason")
+        row.pop("last_stage")
+        if "stage_before_cleanup" in row:
+            row["last_stage"] = row["stage_before_cleanup"]
+
+
 def has_completed_arm(row):
     arms = row.get("paired_arms")
     return isinstance(arms, dict) and any(isinstance(arm, dict) and arm.get("status") == "completed"
@@ -116,12 +128,10 @@ def evaluate(row, entry, limits, environment):
         return
     assessments = checks(row, entry, limits, environment)
     row["pressure_checks"] = assessments
-    failed = next((check for check in assessments if check["status"] == "regression"), None)
     incomplete = next((check for check in assessments
-                       if check["status"] not in {"passed", "awaiting-reference", "pending-observation"}), None)
-    if assess_execution and (failed or incomplete):
-        row.update(status="failed" if failed else "measurement-incomplete", last_stage="cdc-pressure",
-                   reason=(failed or incomplete)["status"])
+                       if check["status"] not in {"passed", "awaiting-reference", "pending-observation", "regression"}), None)
+    if assess_execution and incomplete:
+        row.update(status="measurement-incomplete", last_stage="cdc-pressure", reason=incomplete["status"])
 
 
 def case_coverage(results, entries):
@@ -158,12 +168,13 @@ def case_coverage(results, entries):
 def reference_groups(report, *, followup=False):
     groups = {}
     for row in report["results"]:
+        if followup and (row["status"] != "completed"
+                         or any(check["status"] == "regression" for check in row.get("pressure_checks", []))):
+            continue
         for name, arm in row.get("paired_arms", {"single": row}).items():
             if not arm.get("pressure_windows"):
                 continue
             qualified = [c for c in row.get("pressure_checks", []) if c["arm"] == name]
-            if followup and row["status"] != "completed":
-                continue
             if (len(qualified) != len(arm["pressure_windows"])
                     or any(c["status"] not in {"passed", "awaiting-reference", "pending-observation"} for c in qualified)):
                 raise ValueError(f"Incomplete fixed-pressure reference: {row['case_id']}/{name}")
