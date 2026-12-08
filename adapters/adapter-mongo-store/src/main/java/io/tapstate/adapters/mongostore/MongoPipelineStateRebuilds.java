@@ -82,6 +82,7 @@ final class MongoPipelineStateRebuilds implements PipelineStateRebuilds {
                 return winner;
             }
             if (state.phase() != PipelineStateMapping.Phase.ACTIVE) throw fenced();
+            intents.requirePermitFreeIntent(session, state.pipelineId(), null);
             var previous = MongoPipelinePreparationFacts.decode(state.pipelineId(), mapping, clusterId);
             if (previous.phase() != PipelinePreparation.Phase.COMPLETE || !original.originalScope().equals(previous.scope())) throw fenced();
             requireCompletedPrior(mapping, previous);

@@ -12,6 +12,7 @@ import io.tapstate.core.common.TapstateException;
 import io.tapstate.runtime.engine.OperatorMapCapacity;
 import io.tapstate.runtime.engine.OperatorMapConfigurations;
 import io.tapstate.runtime.engine.OperatorRunManifest;
+import io.tapstate.runtime.srs.CaptureError;
 import io.tapstate.spi.store.IoError;
 import io.tapstate.spi.store.PipelineIntentScope;
 import io.tapstate.spi.store.WorkloadClaimFence;
@@ -193,22 +194,62 @@ final class HazelcastOperatorReadiness {
         }
     }
     private List<OperatorMapBinding> collect(PipelineIntentScope scope, WorkloadClaimFence ceiling, boolean stop, Runnable active) {
-        try { return collectAvailable(scope,ceiling,stop,active); }
+        return collect(scope, active, expected -> new Collect(scope, ceiling, stop, expected), false);
+    }
+
+    void closeOriginalCapture(ExecutionFence original, WorkloadClaimFence ceiling, Runnable active) {
+        closeOriginalCapture(original.scope(), original, ceiling, active);
+    }
+
+    void closeOriginalCapture(PipelineIntentScope scope, ExecutionFence original, WorkloadClaimFence ceiling, Runnable active) {
+        if (original != null) ScopedPipelineCaptureCoordinator.requireNotLater(original, ceiling);
+        else if (!scope.clusterId().equals(ceiling.key().clusterId())
+                || !scope.pipelineId().equals(ceiling.key().resourceId())) throw fenced();
+        var coordinates = Ceiling.from(ceiling);
+        collect(scope, active, expected -> new CloseOriginalCapture(scope, original, coordinates, expected), true);
+    }
+
+    static final class OriginalCapturePendingException extends RuntimeException {
+        private final String pipeline;
+        private final String member;
+
+        private OriginalCapturePendingException(String pipeline, String member) {
+            this.pipeline = pipeline;
+            this.member = member;
+        }
+
+        TapstateException asRefusal() {
+            return refused(pipeline, member, CaptureError.STILL_ENDING.code());
+        }
+    }
+
+    private List<OperatorMapBinding> collect(PipelineIntentScope scope, Runnable active,
+            Function<Map<String, Identity>, Callable<Collected>> task, boolean captureClose) {
+        try { return collectAvailable(scope, active, task, captureClose); }
         catch (HazelcastInstanceNotActiveException | TargetDisconnectedException | TargetNotMemberException | OperationTimeoutException unavailable) {
             throw refused(scope.pipelineId(),"cluster","member-unavailable");
         }
     }
-    private List<OperatorMapBinding> collectAvailable(PipelineIntentScope scope, WorkloadClaimFence ceiling, boolean stop, Runnable active) {
+    private List<OperatorMapBinding> collectAvailable(PipelineIntentScope scope, Runnable active,
+            Function<Map<String, Identity>, Callable<Collected>> task, boolean captureClose) {
         active.run(); var before = snapshot(scope.pipelineId()); long deadline = System.nanoTime() + timeout.toNanos();
-        var replies = member.getExecutorService(EXECUTOR).submitToMembers(new Collect(scope, ceiling, stop, before.identities()), before.members().values());
+        var replies = member.getExecutorService(EXECUTOR).submitToMembers(task.apply(before.identities()), before.members().values());
         var result = new java.util.ArrayList<OperatorMapBinding>();
+        String pendingMember = null;
         for (var target : before.members().entrySet()) {
             active.run(); var reply = answer(scope.pipelineId(), target.getKey(), replies.get(target.getValue()), deadline);
             if (reply == null || !before.identities().get(target.getKey()).equals(reply.identity())) throw fenced();
-            if (reply.refusalCode() != null) throw refused(scope.pipelineId(), target.getKey(), reply.refusalCode());
+            if (captureClose && CaptureError.STILL_ENDING.code().equals(reply.refusalCode())) {
+                pendingMember = target.getKey();
+            } else if (reply.refusalCode() != null) {
+                throw refused(scope.pipelineId(), target.getKey(), reply.refusalCode());
+            }
             result.addAll(reply.bindings());
         }
-        active.run(); if (!before.identities().equals(snapshot(scope.pipelineId()).identities())) throw fenced(); return List.copyOf(result);
+        active.run();
+        if (!before.identities().equals(snapshot(scope.pipelineId()).identities())) throw fenced();
+        if (pendingMember != null) throw new OriginalCapturePendingException(scope.pipelineId(), pendingMember);
+        return List.copyOf(result);
     }
     void requireTerminal(PipelineIntentScope scope, WorkloadClaimFence original, Runnable active) {
         requireTerminal(scope, original, active, null);
@@ -387,6 +428,39 @@ final class HazelcastOperatorReadiness {
                 var bindings=io.tapstate.runtime.engine.OperatorMapBindings.resolve(member,true).originals(scope); local.active().run();
                 return new Collected(actual,bindings,null);
             } catch (TapstateException refused) { return new Collected(actual,List.of(),refused.code().code()); }
+        }
+    }
+    static final class CloseOriginalCapture implements Callable<Collected>, Serializable, HazelcastInstanceAware {
+        private final PipelineIntentScope scope;
+        private final ExecutionFence original;
+        private final Ceiling ceiling;
+        private final Map<String, Identity> expected;
+        private transient HazelcastInstance member;
+
+        CloseOriginalCapture(PipelineIntentScope scope, ExecutionFence original, Ceiling ceiling, Map<String, Identity> expected) {
+            this.scope = scope;
+            this.original = original;
+            this.ceiling = ceiling;
+            this.expected = Map.copyOf(expected);
+        }
+
+        @Override public void setHazelcastInstance(HazelcastInstance member) { this.member = member; }
+
+        @Override public Collected call() {
+            Identity actual = null;
+            try {
+                actual = identity(member.getCluster().getLocalMember());
+                if (!actual.equals(expected.get(actual.nodeId()))
+                        || !(member.getUserContext().get(RETIREMENT_CONTEXT) instanceof LocalRetirement local)) throw fenced();
+                local.active().run();
+                var command = ceiling.local();
+                boolean closed = original == null ? local.captures().retireScopeForStop(scope, command)
+                        : local.captures().retireExact(original, command);
+                local.active().run();
+                return new Collected(actual, List.of(), closed ? null : CaptureError.STILL_ENDING.code());
+            } catch (TapstateException refused) {
+                return new Collected(actual, List.of(), refused.code().code());
+            }
         }
     }
     /** A distinct task requires every member to support the complete read-only terminal check. */

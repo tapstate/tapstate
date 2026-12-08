@@ -3,12 +3,12 @@ package io.tapstate.e2e;
 import io.tapstate.app.Bootstrap;
 import io.tapstate.app.IsolatedConnectionDiagnostics;
 import io.tapstate.app.ObservationWorkerFixture;
+import io.tapstate.runtime.engine.nest.NestOutputReplay;
 import io.tapstate.runtime.scheduler.LifecycleActuator;
 import io.tapstate.spi.store.OperatorPlacement;
 import io.tapstate.spi.store.PipelineIntentScope;
 import io.tapstate.spi.store.PipelineIntentSnapshot;
-import io.tapstate.runtime.engine.nest.NestOutputReplay;
-import java.util.function.BiConsumer;
+import io.tapstate.spi.store.PipelineIntentStore;
 import io.tapstate.spi.store.WorkloadClaimFence;
 import io.tapstate.testsupport.MongoRenewedTopology;
 import org.springframework.boot.builder.SpringApplicationBuilder;
@@ -26,6 +26,7 @@ import java.net.URI;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
+import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.Function;
 
@@ -287,6 +288,104 @@ final class InProcessServer implements ServerHandle {
                 .findFirst().orElseThrow().getBean("lifecycleActuator");
     }
 
+    boolean hasLocalCapture(String pipeline) throws ReflectiveOperationException {
+        var captures = field(nativeLifecycleActuator(), "captureCoordinator");
+        var hasWork = captures.getClass().getDeclaredMethod("hasPipelineWork", String.class);
+        hasWork.setAccessible(true);
+        return (boolean) hasWork.invoke(captures, pipeline);
+    }
+
+    URI advertisedControlUrl() throws ReflectiveOperationException {
+        var engine = field(nativeLifecycleActuator(), "engine");
+        var member = (com.hazelcast.core.HazelcastInstance) field(engine, "member");
+        return URI.create(member.getCluster().getLocalMember().getAttribute("tapstate.control-url"));
+    }
+
+    void withOriginalCaptureClosing(String pipeline, boolean expireJetResult, Runnable requestStop, Runnable whileClosing)
+            throws Exception {
+        var actuator = nativeLifecycleActuator();
+        var engine = (io.tapstate.runtime.engine.Engine) field(actuator, "engine");
+        var run = engine.captureRun(pipeline).orElseThrow();
+        var original = run.operatorManifest().executionIdentity();
+        if (expireJetResult) forgetJetResult(pipeline, engine, run);
+        var scopeMethod = original.getClass().getDeclaredMethod("scope");
+        scopeMethod.setAccessible(true);
+        var scope = (PipelineIntentScope) scopeMethod.invoke(original);
+        var captures = field(actuator, "captureCoordinator");
+        var receipts = field(field(captures, "stores"), "boundedLoads");
+        var retire = captures.getClass().getDeclaredMethod("retireExact", original.getClass(), WorkloadClaimFence.class);
+        retire.setAccessible(true);
+        var ownership = field(actuator, "actuation");
+        var control = ownership.getClass().getDeclaredMethod("control", PipelineIntentScope.class);
+        control.setAccessible(true);
+        try (var held = (AutoCloseable) control.invoke(ownership, scope);
+                var worker = java.util.concurrent.Executors.newSingleThreadExecutor()) {
+            var claim = held.getClass().getDeclaredMethod("claim");
+            claim.setAccessible(true);
+            var fence = (WorkloadClaimFence) claim.invoke(held);
+            var endTenure = held.getClass().getDeclaredMethod("endTenure");
+            endTenure.setAccessible(true);
+            var started = new java.util.concurrent.CompletableFuture<Thread>();
+            var close = new java.util.concurrent.FutureTask<Void>(() -> {
+                started.complete(Thread.currentThread());
+                retire.invoke(captures, original, fence);
+                return null;
+            });
+            try {
+                // Retirement marks the session as stopping before taking the receipt monitor to close its IO.
+                synchronized (receipts) {
+                    worker.execute(close);
+                    var thread = started.get(5, java.util.concurrent.TimeUnit.SECONDS);
+                    var threads = java.lang.management.ManagementFactory.getThreadMXBean();
+                    Await.until("the original capture to enter retirement before closing its IO",
+                            java.time.Duration.ofSeconds(10), () -> {
+                                var info = threads.getThreadInfo(thread.threadId());
+                                return info != null && info.getLockInfo() != null
+                                        && info.getLockInfo().getIdentityHashCode() == System.identityHashCode(receipts);
+                            }, () -> "original retirement thread=" + threads.getThreadInfo(thread.threadId()));
+                    requestStop.run();
+                    endTenure.invoke(held);
+                    whileClosing.run();
+                }
+                close.get(15, java.util.concurrent.TimeUnit.SECONDS);
+            } finally {
+                close.cancel(true);
+            }
+        }
+    }
+
+    void endJetRunAndClaim(String pipeline) throws Exception {
+        awaitPublishingIdle(convergenceDriver());
+        var actuator = nativeLifecycleActuator();
+        var engine = (io.tapstate.runtime.engine.Engine) field(actuator, "engine");
+        var run = engine.captureRun(pipeline).orElseThrow();
+        var execution = run.operatorManifest().executionIdentity();
+        var scopeAccessor = execution.getClass().getDeclaredMethod("scope");
+        scopeAccessor.setAccessible(true);
+        var scope = (io.tapstate.spi.store.PipelineIntentScope) scopeAccessor.invoke(execution);
+
+        forgetJetResult(pipeline, engine, run);
+
+        var ownership = field(actuator, "actuation");
+        var control = ownership.getClass().getDeclaredMethod("control", io.tapstate.spi.store.PipelineIntentScope.class);
+        control.setAccessible(true);
+        try (var held = (AutoCloseable) control.invoke(ownership, scope)) {
+            var endTenure = held.getClass().getDeclaredMethod("endTenure");
+            endTenure.setAccessible(true);
+            endTenure.invoke(held);
+        }
+    }
+
+    private static void forgetJetResult(String pipeline, io.tapstate.runtime.engine.Engine engine,
+            io.tapstate.runtime.engine.Engine.Run run) throws Exception {
+        run.cancel();
+        if (!run.awaitTerminal(java.time.Duration.ofSeconds(30))) throw new AssertionError("Jet job did not end");
+        var member = (com.hazelcast.core.HazelcastInstance) field(engine, "member");
+        // Simulate expiry of the terminal Jet result without letting convergence close the local capture.
+        member.getMap(com.hazelcast.jet.impl.JobRepository.JOB_RESULTS_MAP_NAME).delete(run.jobId());
+        if (engine.captureRun(pipeline).isPresent()) throw new AssertionError("Jet still has a handle for " + pipeline);
+    }
+
     /**
      * Stops this server publishing observations, while leaving everything that answers a read alone.
      *
@@ -361,6 +460,10 @@ final class InProcessServer implements ServerHandle {
         return synchronousPublishingPass(convergenceDriver());
     }
 
+    void awaitConvergenceIdle() {
+        awaitPublishingIdle(convergenceDriver());
+    }
+
     private Object convergenceDriver() {
         var passes = new java.util.ArrayList<Object>();
         for (var owner : refreshedContexts) {
@@ -390,8 +493,39 @@ final class InProcessServer implements ServerHandle {
         });
     }
 
+    AutoCloseable beforeClosingForStop(String pipeline, Runnable before) throws ReflectiveOperationException {
+        return beforeActuation(pipeline, "closeForStop", ignored -> before.run());
+    }
+
+    /** Fails only the worker's CONFIG release after it has committed the CACHE checkpoint. */
+    AutoCloseable interruptStopBeforePermitRelease() throws ReflectiveOperationException {
+        return replaceScopedPort("intents", original -> interruptedPermitRelease((PipelineIntentStore) original));
+    }
+
+    private static PipelineIntentStore interruptedPermitRelease(PipelineIntentStore original) {
+        return (PipelineIntentStore) java.lang.reflect.Proxy.newProxyInstance(PipelineIntentStore.class.getClassLoader(),
+                new Class<?>[]{PipelineIntentStore.class}, (proxy, method, args) -> {
+                    if (method.getName().equals("releaseStopCompletion")) {
+                        throw new IllegalStateException("Stop interrupted before releasing its completion permit");
+                    }
+                    try {
+                        Object result = method.invoke(original, args);
+                        return method.getName().equals("guardedBy")
+                                ? interruptedPermitRelease((PipelineIntentStore) result) : result;
+                    } catch (java.lang.reflect.InvocationTargetException failure) {
+                        throw failure.getCause();
+                    }
+                });
+    }
+
     @SuppressWarnings("unchecked")
     private AutoCloseable beforeActuation(String pipeline, String operation, Consumer<LifecycleActuator> before)
+            throws ReflectiveOperationException {
+        return replaceScopedPort("actuators", original ->
+                observedActuators((Function<Object, LifecycleActuator>) original, pipeline, operation, before));
+    }
+
+    private AutoCloseable replaceScopedPort(String port, Function<Object, ?> replacement)
             throws ReflectiveOperationException {
         Object driver = convergenceDriver();
         awaitPublishingIdle(driver);
@@ -407,9 +541,7 @@ final class InProcessServer implements ServerHandle {
             var accessor = component.getAccessor();
             accessor.setAccessible(true);
             Object value = accessor.invoke(original);
-            arguments[index] = "actuators".equals(component.getName())
-                    ? observedActuators((Function<Object, LifecycleActuator>) value, pipeline, operation, before)
-                    : value;
+            arguments[index] = port.equals(component.getName()) ? replacement.apply(value) : value;
         }
         var constructor = original.getClass().getDeclaredConstructor(types);
         constructor.setAccessible(true);
@@ -514,6 +646,28 @@ final class InProcessServer implements ServerHandle {
         for (org.springframework.context.ApplicationContext owner = candidate; owner != null; owner = owner.getParent())
             if (owner == context) return true;
         return false;
+    }
+
+    AutoCloseable afterExplainObservation(Runnable action) throws ReflectiveOperationException {
+        var service = refreshedContexts.stream().filter(owner -> owner.isActive() && belongsToThisServer(owner))
+                .filter(owner -> owner.getBeanFactory().containsLocalBean("pipelineExplainService"))
+                .findFirst().orElseThrow().getBean("pipelineExplainService");
+        var selected = service.getClass().getDeclaredField("observations");
+        selected.setAccessible(true);
+        var original = selected.get(service);
+        var port = io.tapstate.spi.store.ObservationStore.class;
+        var observed = java.lang.reflect.Proxy.newProxyInstance(port.getClassLoader(), new Class<?>[]{port},
+                (proxy, method, args) -> {
+                    try {
+                        Object result = method.invoke(original, args);
+                        if (method.getName().equals("read")) action.run();
+                        return result;
+                    } catch (java.lang.reflect.InvocationTargetException failure) {
+                        throw failure.getCause();
+                    }
+                });
+        selected.set(service, observed);
+        return () -> selected.set(service, original);
     }
 
     /** Injects an owned fault after HTTP admission and before the real atomic authoring write. */
