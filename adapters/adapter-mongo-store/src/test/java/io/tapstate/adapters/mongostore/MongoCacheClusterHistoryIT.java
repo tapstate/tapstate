@@ -14,6 +14,7 @@ import io.tapstate.spi.store.CachePreparation;
 import io.tapstate.spi.store.ClusterCapacity;
 import io.tapstate.spi.store.ClusterCapacityStore;
 import io.tapstate.spi.store.ClusterExecutionProfile;
+import io.tapstate.spi.store.ClusterMembershipStore;
 import io.tapstate.spi.store.ClusterRecoveryStore;
 import io.tapstate.spi.store.PipelineIntentSnapshot;
 import io.tapstate.spi.store.IoError;
@@ -31,6 +32,7 @@ import org.bson.Document;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.testcontainers.containers.MongoDBContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.utility.DockerImageName;
@@ -110,6 +112,65 @@ class MongoCacheClusterHistoryIT {
         return new Document("_id", table == SystemCollections.CACHE_CLUSTER_EXECUTION_PROFILES
                 || table == SystemCollections.CACHE_CLUSTER_NODE_REGISTRY
                 ? business.clusterId() : MongoPipelinePreparationFacts.scope(pipeline));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"format", "scope", "preparation", "revision", "generation", "sequence", "bootstrap",
+            "phase", "authorization", "input-type", "input-name", "input-value", "empty-input", "hash"})
+    void aCorruptProfileCannotBecomeAnOrdinaryNewCluster(String damage) {
+        try (var client = MongoClients.create(MONGO.getReplicaSetUrl()); var session = client.startSession()) {
+            var db = client.getDatabase("cluster_profile_" + UUID.randomUUID().toString().replace("-", ""));
+            assertThat(db.listCollectionNames()).isEmpty();
+            try {
+                var history = new MongoCacheClusterHistory(db);
+                var business = new CacheBusinessScope("cluster", 1, "cache");
+                var namespaces = new MongoCacheMetadataStructure(db, Duration.ofDays(15));
+                session.withTransaction(() -> {
+                    namespaces.prepareClusterHistoryInTransaction(session, () -> {});
+                    history.seedCluster(session, business, "original-business");
+                    return null;
+                }, PREPARATION);
+                var profiles = SystemCollections.CACHE_CLUSTER_EXECUTION_PROFILES.on(db);
+                var key = new Document("_id", business.clusterId());
+                var inputs = Map.of("deployment", "PROCESS_FAILURE_ONLY");
+                var valid = profiles.find(key).first().append("profileGeneration", 1L).append("phase", "ACTIVE")
+                        .append("authorizationUntil", new Date(10_000)).append("inputs", new Document(inputs))
+                        .append("profileHash", new ClusterExecutionProfile(inputs).hash()).append("bootstrapReadyGeneration", 1L);
+                profiles.replaceOne(key, valid);
+                assertThat(session.withTransaction(() -> history.profile(session, business, "original-business"), TRANSACTION))
+                        .isEqualTo(valid);
+
+                var invalid = damageProfile(valid, damage);
+                profiles.replaceOne(key, invalid);
+                assertThatThrownBy(() -> session.withTransaction(() -> history.profile(session, business, "original-business"), TRANSACTION))
+                        .isInstanceOfSatisfying(TapstateException.class,
+                                failure -> assertThat(failure.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE));
+                assertThat(profiles.find(key).first()).isEqualTo(invalid);
+            } finally {
+                db.drop();
+            }
+        }
+    }
+
+    private static Document damageProfile(Document valid, String damage) {
+        var invalid = new Document(valid);
+        return switch (damage) {
+            case "format" -> invalid.append("formatVersion", 1L);
+            case "scope" -> invalid.append("scope", new Document(valid.get("scope", Document.class)).append("cacheIncarnation", "other-cache"));
+            case "preparation" -> invalid.append("preparationId", "other-preparation");
+            case "revision" -> invalid.append("revision", -1L);
+            case "generation" -> invalid.append("profileGeneration", 0L);
+            case "sequence" -> invalid.append("enqueueSequence", -1L);
+            case "bootstrap" -> invalid.append("bootstrapReadyGeneration", 2L);
+            case "phase" -> invalid.append("phase", "GENESIS");
+            case "authorization" -> invalid.append("authorizationUntil", "unknown");
+            case "input-type" -> invalid.append("inputs", new Document("deployment", 1));
+            case "input-name" -> invalid.append("inputs", new Document(" ", "PROCESS_FAILURE_ONLY"));
+            case "input-value" -> invalid.append("inputs", new Document("deployment", " "));
+            case "empty-input" -> invalid.append("inputs", new Document());
+            case "hash" -> invalid.append("profileHash", "a".repeat(64));
+            default -> throw new AssertionError(damage);
+        };
     }
 
     @Test void versionsOneAndTwoResumeTheSameCommittedBatchAndKeepTheOriginalPipelineFacts() throws Exception {
@@ -496,6 +557,14 @@ class MongoCacheClusterHistoryIT {
                 var lastMembership = cache.clusterMembership(business, WorkloadClaimFence.from(lastSession), active);
                 var committed = membership.createIfAbsent("cluster", nodes);
                 var observed = List.of(nativeMember(node, 18001), nativeMember(peer, 18002), nativeMember(last, 18003));
+                assertThatThrownBy(() -> membership.publishNativeView(committed, observed.subList(1, 3), Duration.ofSeconds(40)))
+                        .isInstanceOfSatisfying(TapstateException.class,
+                                failure -> assertThat(failure.code()).isEqualTo(IoError.WORKLOAD_CLAIM_FENCED));
+                var stale = nativeMember(new WorkloadOwner(node.nodeId(), "retired-boot"), 18001);
+                assertThatThrownBy(() -> membership.publishNativeView(committed,
+                        List.of(stale, observed.get(1), observed.get(2)), Duration.ofSeconds(40)))
+                        .isInstanceOfSatisfying(TapstateException.class,
+                                failure -> assertThat(failure.code()).isEqualTo(IoError.WORKLOAD_CLAIM_FENCED));
                 var queue = cache.clusterRecovery(business, active);
                 var a = claims.acquirePipeline(first.scope(), node, 1, ttl).claim();
                 var b = claims.acquirePipeline(second.scope(), node, 1, ttl).claim();
@@ -560,6 +629,7 @@ class MongoCacheClusterHistoryIT {
                 assertThat(membership.observe("cluster", observed, true).nativeView().qualified()).isTrue();
                 assertThat(profileRows.find().first()).containsEntry("profileGeneration", 1L)
                         .containsEntry("bootstrapReadyGeneration", 1L);
+                verifyMalformedNativeEvidenceCannotPublishAQualifiedView(db, membership, node, observed);
                 var joining = new java.util.ArrayList<>(observed);
                 joining.add(nativeMember(new WorkloadOwner("joining", "new-boot"), 18004));
                 var fullButUncommitted = membership.observe("cluster", joining, true).nativeView();
@@ -696,6 +766,30 @@ class MongoCacheClusterHistoryIT {
         return capacity.transaction(session -> store.authorizesUnpositionedSuccessor(session, intent.scope(), original, successor));
     }
 
+    private static void verifyMalformedNativeEvidenceCannotPublishAQualifiedView(com.mongodb.client.MongoDatabase db,
+            ClusterMembershipStore membership, WorkloadOwner node, List<ClusterMembershipStore.NativeMember> observed) {
+        var registry = SystemCollections.CACHE_CLUSTER_NODE_REGISTRY.on(db);
+        var key = new Document("_id.nodeId", node.nodeId());
+        var original = registry.find(key).first();
+        var nativeView = original.get("nativeView", Document.class);
+        try {
+            for (var corruption : List.of(new Document("schema", 2), new Document("revision", 0L),
+                    new Document("at", "unrecorded"), new Document("validUntil", "unrecorded"),
+                    new Document("hash", "inconsistent"))) {
+                var brokenView = new Document(nativeView);
+                brokenView.putAll(corruption);
+                var broken = new Document(original).append("nativeView", brokenView);
+                registry.replaceOne(key, broken);
+                assertThatThrownBy(() -> membership.observe("cluster", observed, true))
+                        .isInstanceOfSatisfying(TapstateException.class,
+                                failure -> assertThat(failure.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE));
+                assertThat(registry.find(key).first()).isEqualTo(broken);
+            }
+        } finally {
+            registry.replaceOne(key, original);
+        }
+    }
+
     private static void verifyStopRetiresAnUnusedPermit(ClusterRecoveryStore queue, ClusterCapacityStore capacity,
             PipelineIntentSnapshot original, WorkloadClaimFence command, WorkloadClaimFence coordinator,
             List<String> members, Optional<ClusterCapacity> demand) {
@@ -797,6 +891,8 @@ class MongoCacheClusterHistoryIT {
         assertThat(claims.release(renewed)).isTrue();
         var takeover = WorkloadClaimFence.from(claims.acquirePipeline(scope, replacementOwner, 1, ttl).claim());
         assertThat(takeover.executionGeneration()).isEqualTo(execution.executionGeneration());
+        assertThat(capacity.prepareResumeSuccessor(scope, takeover, advanced, members.subList(0, 1))).isFalse();
+        assertThat(capacity.issueResumeSubmission(scope, takeover, advanced)).isFalse();
         assertThat(capacity.prepareResumeSuccessor(scope, takeover, advanced, members))
                 .as("the issued lease remains a promise until its original Mongo deadline").isFalse();
         long deadline = System.nanoTime() + Duration.ofSeconds(8).toNanos();
@@ -811,6 +907,7 @@ class MongoCacheClusterHistoryIT {
                         failure -> assertThat(failure.code()).isEqualTo(IoError.WORKLOAD_CLAIM_FENCED));
         assertThat(capacity.issueResumeSubmission(scope, takeover, advanced)).isTrue();
         assertThat(capacity.resumeSuccessorUnissued(scope, takeover, advanced)).isFalse();
+        assertThat(capacity.prepareResumeSuccessor(scope, takeover, advanced, members)).isFalse();
         assertThat(capacity.issueResumeSubmission(scope, takeover, advanced)).isFalse();
         assertThat(capacity.repairResumeSubmission(scope, takeover, advanced, execution, 124)).isFalse();
         assertThat(capacity.repairResumeSubmission(scope, takeover, advanced, takeover, 124)).isTrue();

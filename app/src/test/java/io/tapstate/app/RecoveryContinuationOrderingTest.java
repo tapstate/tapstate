@@ -99,6 +99,7 @@ class RecoveryContinuationOrderingTest {
         var cache = mock(MongoCacheDomain.class);
         when(runtime.requireConfiguration()).thenReturn(config);
         when(runtime.current()).thenReturn(Optional.of(bound));
+        when(runtime.boundForObservation()).thenReturn(Optional.of(bound));
         when(bound.preparation()).thenReturn(original);
         when(bound.cache()).thenReturn(cache);
         var observed = new AtomicReference<>(manifest);
@@ -113,6 +114,11 @@ class RecoveryContinuationOrderingTest {
         var service = root.recoveryService(java.time.Clock.systemUTC());
         Runnable active = () -> {};
         assertThat(service.plan("admin", scope, active, selection, null, null)).isEqualTo(planned);
+        when(config.configurationRevision()).thenReturn(planned.controlRevision());
+        assertThat(service.presentation(planned).current()).isTrue();
+        when(config.configurationRevision()).thenReturn(planned.controlRevision() + 1);
+        assertThat(service.presentation(planned).current()).isFalse();
+        assertThat(service.presentation(confirmed).current()).isFalse();
 
         var changedInventory = new ClusterHistoryResetInventory(inventory.namespaces(), inventory.missingResources(), "d".repeat(64));
         observed.set(new StorageRecoveryCommands.Manifest(selection, Set.of(), Map.of(), manifest.dependencyHash(),
