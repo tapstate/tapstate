@@ -58,4 +58,350 @@ class ThreeLayerClearingStartTest {
         }
         verify(intents, times(2)).load("pipeline");
     }
+
+    @org.junit.jupiter.api.Test
+    void retainedTransitionDuringClearingStopRebuildReportsConflictInsteadOfFenced() {
+        var configuration = mock(MongoConfigurationDomain.class);
+        var bound = mock(StorageRuntime.Bound.class);
+        var mappings = mock(PipelineStateMappings.class);
+        var intents = mock(PipelineIntentStore.class);
+        var scope = new PipelineIntentScope("cluster", 1, "cache", "pipeline", 2);
+        when(bound.preparation()).thenReturn(new CachePreparation("setup",
+                new CacheAuthScope("cluster", 1, StorageBinding.Mode.OP, "cache", 1)));
+        when(configuration.pipelineStates()).thenReturn(mappings);
+        when(mappings.read("pipeline")).thenReturn(Optional.of(
+                new PipelineStateMapping("pipeline", 2, PipelineStateMapping.Phase.REBUILDING, "full-pending")));
+        when(configuration.intents()).thenReturn(intents);
+        String hash = "b".repeat(64);
+        when(intents.load("pipeline")).thenReturn(Optional.of(new PipelineIntentSnapshot(scope, 7,
+                new DesiredState("pipeline", PipelineState.STOPPED, hash, true))));
+        var port = new ThreeLayerStorePort(configuration, bound, original -> {});
+        var store = port.desired();
+
+        assertThatThrownBy(() -> store.readForRetainedTransition("pipeline"))
+                .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                    assertThat(failure.code()).isEqualTo(IoError.CLEARING_PIPELINE_INPUT_CONFLICT);
+                    assertThat(failure.args()).containsEntry("pipeline", "pipeline").containsEntry("id", "pipeline");
+                });
+        assertThatThrownBy(() -> store.readForStart("pipeline"))
+                .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                    assertThat(failure.code()).isEqualTo(IoError.CLEARING_PIPELINE_INPUT_CONFLICT);
+                    assertThat(failure.args()).containsEntry("pipeline", "pipeline").containsEntry("id", "pipeline");
+                });
+        assertThatThrownBy(() -> port.state().read("pipeline"))
+                .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                    assertThat(failure.code()).isEqualTo(IoError.CLEARING_PIPELINE_INPUT_CONFLICT);
+                    assertThat(failure.args()).containsEntry("pipeline", "pipeline").containsEntry("id", "pipeline");
+                });
+        assertThatThrownBy(() -> port.state().readForArtifactChange("pipeline", "source"))
+                .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                    assertThat(failure.code()).isEqualTo(IoError.CLEARING_PIPELINE_INPUT_CONFLICT);
+                    assertThat(failure.args()).containsEntry("pipeline", "pipeline").containsEntry("id", "source");
+                });
+    }
+
+    @org.junit.jupiter.api.Test
+    void staleRetainedCommitDuringClearingRebuildReportsConflictAndPreservesOtherFences() {
+        var configuration = mock(MongoConfigurationDomain.class);
+        var bound = mock(StorageRuntime.Bound.class);
+        var mappings = mock(PipelineStateMappings.class);
+        var intents = mock(PipelineIntentStore.class);
+        var scope = new PipelineIntentScope("cluster", 1, "cache", "pipeline", 2);
+        when(bound.preparation()).thenReturn(new CachePreparation("setup",
+                new CacheAuthScope("cluster", 1, StorageBinding.Mode.OP, "cache", 1)));
+        when(configuration.pipelineStates()).thenReturn(mappings);
+        when(configuration.intents()).thenReturn(intents);
+        when(intents.guardedBy(any())).thenReturn(intents);
+        String hash = "b".repeat(64);
+        var running = new DesiredState("pipeline", PipelineState.RUNNING, hash, false);
+        var paused = new DesiredState("pipeline", PipelineState.PAUSED, hash, false);
+        var keepingStop = new DesiredState("pipeline", PipelineState.STOPPED, hash, false);
+        var clearingStop = new DesiredState("pipeline", PipelineState.STOPPED, hash, true);
+
+        // Read while ACTIVE, then a concurrent clearing stop advances intent revision and enters REBUILDING.
+        when(mappings.read("pipeline")).thenReturn(Optional.of(
+                new PipelineStateMapping("pipeline", 2, PipelineStateMapping.Phase.ACTIVE, null)));
+        when(intents.load("pipeline")).thenReturn(Optional.of(new PipelineIntentSnapshot(scope, 7, running)));
+        var port = new ThreeLayerStorePort(configuration, bound, original -> {});
+        var store = port.desired();
+        var stale = store.readForRetainedTransition("pipeline");
+
+        when(intents.compareAndSet(scope, 7L, paused)).thenReturn(false);
+        when(intents.compareAndSet(scope, 7L, keepingStop)).thenReturn(false);
+        when(mappings.read("pipeline")).thenReturn(Optional.of(
+                new PipelineStateMapping("pipeline", 2, PipelineStateMapping.Phase.REBUILDING, "full-pending")));
+        when(intents.load("pipeline")).thenReturn(Optional.of(new PipelineIntentSnapshot(scope, 8, clearingStop)));
+
+        assertThatThrownBy(() -> store.commitRetainedTransition(paused, stale))
+                .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                    assertThat(failure.code()).isEqualTo(IoError.CLEARING_PIPELINE_INPUT_CONFLICT);
+                    assertThat(failure.args()).containsEntry("pipeline", "pipeline").containsEntry("id", "pipeline");
+                });
+        assertThatThrownBy(() -> store.commitRetainedTransition(keepingStop, stale))
+                .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                    assertThat(failure.code()).isEqualTo(IoError.CLEARING_PIPELINE_INPUT_CONFLICT);
+                    assertThat(failure.args()).containsEntry("pipeline", "pipeline").containsEntry("id", "pipeline");
+                });
+
+        // Unrelated revision fence while ACTIVE or REBUILDING without a clearing intent stays WORKLOAD_CLAIM_FENCED.
+        when(mappings.read("pipeline")).thenReturn(Optional.of(
+                new PipelineStateMapping("pipeline", 2, PipelineStateMapping.Phase.ACTIVE, null)));
+        assertFenced(() -> store.commitRetainedTransition(paused, stale));
+
+        when(mappings.read("pipeline")).thenReturn(Optional.of(
+                new PipelineStateMapping("pipeline", 2, PipelineStateMapping.Phase.REBUILDING, "full-pending")));
+        when(intents.load("pipeline")).thenReturn(Optional.of(new PipelineIntentSnapshot(scope, 8, keepingStop)));
+        assertFenced(() -> store.commitRetainedTransition(paused, stale));
+
+        // Different-generation clearing rebuild preserves WORKLOAD_CLAIM_FENCED instead of 409 conflict.
+        var nextScope = new PipelineIntentScope("cluster", 1, "cache", "pipeline", 3);
+        when(mappings.read("pipeline")).thenReturn(Optional.of(
+                new PipelineStateMapping("pipeline", 3, PipelineStateMapping.Phase.REBUILDING, "full-next")));
+        when(intents.load("pipeline")).thenReturn(Optional.of(new PipelineIntentSnapshot(nextScope, 9, clearingStop)));
+        assertFenced(() -> store.commitRetainedTransition(paused, stale));
+
+        // Recheck failure preserves WORKLOAD_CLAIM_FENCED with the recheck error attached as suppressed.
+        var configDown = new IllegalStateException("config unavailable");
+        when(mappings.read("pipeline")).thenThrow(configDown);
+        assertThatThrownBy(() -> store.commitRetainedTransition(paused, stale))
+                .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                    assertThat(failure.code()).isEqualTo(IoError.WORKLOAD_CLAIM_FENCED);
+                    assertThat(failure.getSuppressed()).containsExactly(configDown);
+                });
+    }
+
+    @org.junit.jupiter.api.Test
+    void stateReadFenceDuringClearingRebuildReportsConflictAndRethrowsOtherFailures() {
+        var configuration = mock(MongoConfigurationDomain.class);
+        var bound = mock(StorageRuntime.Bound.class);
+        var cache = mock(io.tapstate.adapters.mongostore.MongoCacheDomain.class);
+        var mappings = mock(PipelineStateMappings.class);
+        var preparations = mock(PipelineStatePreparations.class);
+        var intents = mock(PipelineIntentStore.class);
+        var states = mock(StateStore.class);
+        var scope = new PipelineIntentScope("cluster", 1, "cache", "pipeline", 2);
+        var activeMapping = new PipelineStateMapping("pipeline", 2, PipelineStateMapping.Phase.ACTIVE, null);
+        var rebuildingMapping = new PipelineStateMapping("pipeline", 2, PipelineStateMapping.Phase.REBUILDING, "full-pending");
+        var clearingStop = new DesiredState("pipeline", PipelineState.STOPPED, "c".repeat(64), true);
+
+        when(bound.preparation()).thenReturn(new CachePreparation("setup",
+                new CacheAuthScope("cluster", 1, StorageBinding.Mode.OP, "cache", 1)));
+        when(bound.cache()).thenReturn(cache);
+        when(cache.pipelineStates(scope)).thenReturn(states);
+        when(configuration.pipelineStates()).thenReturn(mappings);
+        when(configuration.preparations()).thenReturn(preparations);
+        when(configuration.intents()).thenReturn(intents);
+        var issuerNode = new WorkloadClaimFence(
+                new WorkloadClaimKey("cluster", WorkloadClaimType.NODE_SESSION, "node-1"),
+                new WorkloadOwner("node-1", "boot-1"), 1, 1, 1);
+        when(preparations.read("pipeline")).thenReturn(Optional.of(new PipelinePreparation(
+                "pipeline", 2L, PipelinePreparation.Phase.COMPLETE, scope,
+                java.util.UUID.fromString("00000000-0000-0000-0000-000000000001").toString(), issuerNode)));
+        when(intents.load("pipeline")).thenReturn(Optional.of(new PipelineIntentSnapshot(scope, 8, clearingStop)));
+
+        var port = new ThreeLayerStorePort(configuration, bound, original -> {});
+        var cacheFenced = new TapstateException(IoError.CACHE_BUSINESS_FENCED, Map.of(), null);
+        var claimFenced = new TapstateException(IoError.WORKLOAD_CLAIM_FENCED, Map.of(), null);
+        var unreadable = new TapstateException(IoError.DOCUMENT_UNREADABLE, Map.of("id", "pipeline", "field", "state"), null);
+
+        // Scope resolved while ACTIVE, then CACHE read fences because a clearing rebuild committed.
+        when(mappings.read("pipeline")).thenReturn(Optional.of(activeMapping), Optional.of(rebuildingMapping));
+        doThrow(cacheFenced).when(states).read("pipeline");
+        assertThatThrownBy(() -> port.state().read("pipeline"))
+                .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                    assertThat(failure.code()).isEqualTo(IoError.CLEARING_PIPELINE_INPUT_CONFLICT);
+                    assertThat(failure.args()).containsEntry("pipeline", "pipeline").containsEntry("id", "pipeline");
+                });
+
+        when(mappings.read("pipeline")).thenReturn(Optional.of(activeMapping), Optional.of(rebuildingMapping));
+        doThrow(claimFenced).when(states).read("pipeline");
+        assertThatThrownBy(() -> port.state().readForArtifactChange("pipeline", "source"))
+                .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                    assertThat(failure.code()).isEqualTo(IoError.CLEARING_PIPELINE_INPUT_CONFLICT);
+                    assertThat(failure.args()).containsEntry("pipeline", "pipeline").containsEntry("id", "source");
+                });
+
+        // No clearing rebuild active on recheck (ACTIVE or missing mapping) rethrows original fence unchanged.
+        when(mappings.read("pipeline")).thenReturn(Optional.of(activeMapping), Optional.of(activeMapping));
+        doThrow(cacheFenced).when(states).read("pipeline");
+        assertThatThrownBy(() -> port.state().read("pipeline")).isSameAs(cacheFenced);
+
+        when(mappings.read("pipeline")).thenReturn(Optional.of(activeMapping), Optional.empty());
+        doThrow(cacheFenced).when(states).read("pipeline");
+        assertThatThrownBy(() -> port.state().read("pipeline")).isSameAs(cacheFenced);
+
+        // Different-generation clearing rebuild preserves original fence instead of reporting 409 conflict.
+        var nextScope = new PipelineIntentScope("cluster", 1, "cache", "pipeline", 3);
+        var nextRebuilding = new PipelineStateMapping("pipeline", 3, PipelineStateMapping.Phase.REBUILDING, "full-next");
+        when(mappings.read("pipeline")).thenReturn(Optional.of(activeMapping), Optional.of(nextRebuilding));
+        when(intents.load("pipeline")).thenReturn(Optional.of(new PipelineIntentSnapshot(nextScope, 9, clearingStop)));
+        doThrow(cacheFenced).when(states).read("pipeline");
+        assertThatThrownBy(() -> port.state().read("pipeline")).isSameAs(cacheFenced);
+
+        // Recheck failure preserves original checkpoint fence with suppressed recheck context.
+        var recheckFailed = new IllegalStateException("config unavailable");
+        var freshCacheFenced = new TapstateException(IoError.CACHE_BUSINESS_FENCED, Map.of(), null);
+        when(mappings.read("pipeline")).thenReturn(Optional.of(activeMapping)).thenThrow(recheckFailed);
+        doThrow(freshCacheFenced).when(states).read("pipeline");
+        assertThatThrownBy(() -> port.state().read("pipeline")).isSameAs(freshCacheFenced)
+                .satisfies(failure -> assertThat(failure.getSuppressed()).containsExactly(recheckFailed));
+
+        // Non-fence failures pass through unchanged without rechecking REBUILDING.
+        doReturn(Optional.of(activeMapping)).when(mappings).read("pipeline");
+        doThrow(unreadable).when(states).read("pipeline");
+        assertThatThrownBy(() -> port.state().read("pipeline")).isSameAs(unreadable);
+    }
+
+    @org.junit.jupiter.api.Test
+    void rebuildingWithoutClearingIntentFallsThroughToFencedRefusal() {
+        var configuration = mock(MongoConfigurationDomain.class);
+        var bound = mock(StorageRuntime.Bound.class);
+        var mappings = mock(PipelineStateMappings.class);
+        var intents = mock(PipelineIntentStore.class);
+        var scope = new PipelineIntentScope("cluster", 1, "cache", "pipeline", 2);
+        var otherScope = new PipelineIntentScope("cluster", 1, "cache", "pipeline", 1);
+        when(bound.preparation()).thenReturn(new CachePreparation("setup",
+                new CacheAuthScope("cluster", 1, StorageBinding.Mode.OP, "cache", 1)));
+        when(configuration.pipelineStates()).thenReturn(mappings);
+        when(mappings.read("pipeline")).thenReturn(Optional.of(
+                new PipelineStateMapping("pipeline", 2, PipelineStateMapping.Phase.REBUILDING, "full-pending")));
+        when(configuration.intents()).thenReturn(intents);
+        String hash = "c".repeat(64);
+        var store = new ThreeLayerStorePort(configuration, bound, original -> {}).desired();
+
+        // Deleted intent, non-clearing intent, and mismatched scope all fall through to WORKLOAD_CLAIM_FENCED.
+        when(intents.load("pipeline")).thenReturn(Optional.of(new PipelineIntentSnapshot(scope, 1, null)));
+        assertFenced(() -> store.readForStart("pipeline"));
+
+        when(intents.load("pipeline")).thenReturn(Optional.of(new PipelineIntentSnapshot(scope, 1,
+                new DesiredState("pipeline", PipelineState.STOPPED, hash, false))));
+        assertFenced(() -> store.readForStart("pipeline"));
+
+        when(intents.load("pipeline")).thenReturn(Optional.of(new PipelineIntentSnapshot(otherScope, 1,
+                new DesiredState("pipeline", PipelineState.STOPPED, hash, true))));
+        assertFenced(() -> store.readForStart("pipeline"));
+    }
+
+    @org.junit.jupiter.api.Test
+    void retainedTransitionsAndExplicitStartsEnforceScopeContracts() {
+        var configuration = mock(MongoConfigurationDomain.class);
+        var bound = mock(StorageRuntime.Bound.class);
+        var mappings = mock(PipelineStateMappings.class);
+        var intents = mock(PipelineIntentStore.class);
+        var scope = new PipelineIntentScope("cluster", 1, "cache", "pipeline", 1);
+        var otherScope = new PipelineIntentScope("cluster", 1, "cache", "pipeline", 2);
+        when(bound.preparation()).thenReturn(new CachePreparation("setup",
+                new CacheAuthScope("cluster", 1, StorageBinding.Mode.OP, "cache", 1)));
+        when(configuration.pipelineStates()).thenReturn(mappings);
+        when(mappings.read("pipeline")).thenReturn(Optional.of(
+                new PipelineStateMapping("pipeline", 1, PipelineStateMapping.Phase.ACTIVE, null)));
+        when(configuration.intents()).thenReturn(intents);
+        when(intents.guardedBy(any())).thenReturn(intents);
+        String hash = "d".repeat(64);
+        var stopped = new DesiredState("pipeline", PipelineState.STOPPED, hash, false);
+        var running = new DesiredState("pipeline", PipelineState.RUNNING, hash, false);
+        var snapshot = new PipelineIntentSnapshot(scope, 3, stopped);
+        when(intents.load("pipeline")).thenReturn(Optional.of(snapshot));
+        when(intents.pipelineIds()).thenReturn(java.util.List.of("pipeline"));
+        when(intents.compareAndSet(scope, 3L, stopped)).thenReturn(true);
+        when(intents.compareAndSet(scope, 3L, running)).thenReturn(true);
+        when(intents.compareAndSetExplicitStart(scope, 3L, running)).thenReturn(true);
+
+        var prepared = new java.util.concurrent.atomic.AtomicInteger();
+        var port = new ThreeLayerStorePort(configuration, bound, (s, rev, in) -> prepared.incrementAndGet());
+        var store = port.desired();
+
+        assertThat(store.read("pipeline")).contains(stopped);
+        assertThat(store.pipelineIds()).containsExactly("pipeline");
+        assertFenced(() -> store.delete("pipeline"));
+
+        // Save of RUNNING runs prepareForStart(empty) and commits the intent.
+        store.save(running);
+        assertThat(prepared.get()).isEqualTo(1);
+
+        // Retained transition validates pipelineId before committing.
+        var startIntent = store.readForStart("pipeline");
+        assertThat(store.commitRetainedTransition(stopped, startIntent)).isTrue();
+        var otherPipeline = new DesiredState("other", PipelineState.STOPPED, hash, false);
+        assertFenced(() -> store.commitRetainedTransition(otherPipeline, startIntent));
+
+        // Explicit saveStart with captured inputs validates scope and hash before preparing and committing.
+        var inputs = new PipelinePreparationInputs(hash, Map.of(), Map.of(), java.util.List.of());
+        var validPrep = new DesiredStore.StartPreparation(scope, inputs);
+        store.saveStart(running, startIntent, Optional.of(validPrep));
+        assertThat(prepared.get()).isEqualTo(2);
+
+        var wrongScopePrep = Optional.of(new DesiredStore.StartPreparation(otherScope, inputs));
+        assertFenced(() -> store.saveStart(running, startIntent, wrongScopePrep));
+        var wrongHashInputs = new PipelinePreparationInputs("e".repeat(64), Map.of(), Map.of(), java.util.List.of());
+        var wrongHashPrep = Optional.of(new DesiredStore.StartPreparation(scope, wrongHashInputs));
+        assertFenced(() -> store.saveStart(running, startIntent, wrongHashPrep));
+
+        // Deferred start entry returns empty when deferFirstStart is disabled.
+        var nonDeferring = new ThreeLayerStorePort(configuration, bound, original -> {}).desired();
+        assertThat(nonDeferring.startEntry("pipeline")).isEmpty();
+        assertThat(nonDeferring.commitRetainedStart(running, startIntent, validPrep)).isFalse();
+
+        // Scope mismatch on load refuses readForStart and save.
+        when(intents.load("pipeline")).thenReturn(Optional.of(new PipelineIntentSnapshot(otherScope, 4, stopped)));
+        assertFenced(() -> store.readForStart("pipeline"));
+        assertFenced(() -> store.save(running));
+    }
+
+    @org.junit.jupiter.api.Test
+    void retainedStartAndClearingStopGuardDeferredTransitions() {
+        var configuration = mock(MongoConfigurationDomain.class);
+        var bound = mock(StorageRuntime.Bound.class);
+        var intents = mock(PipelineIntentStore.class);
+        var scope = new PipelineIntentScope("cluster", 1, "cache", "pipeline", 2);
+        var otherScope = new PipelineIntentScope("cluster", 1, "cache", "pipeline", 3);
+        when(bound.preparation()).thenReturn(new CachePreparation("setup",
+                new CacheAuthScope("cluster", 1, StorageBinding.Mode.OP, "cache", 1)));
+        when(configuration.intents()).thenReturn(intents);
+        when(intents.guardedBy(any())).thenReturn(intents);
+        String hash = "f".repeat(64);
+        var running = new DesiredState("pipeline", PipelineState.RUNNING, hash, false);
+        var clearingRunning = new DesiredState("pipeline", PipelineState.RUNNING, hash, true);
+        var clearingStop = new DesiredState("pipeline", PipelineState.STOPPED, hash, true);
+        var inputs = new PipelinePreparationInputs(hash, Map.of(), Map.of(), java.util.List.of());
+        var prep = new DesiredStore.StartPreparation(scope, inputs);
+        var zeroRev = new DesiredStore.StartIntent(Optional.empty(), Optional.of(scope), 0L);
+        var retained = new DesiredStore.StartIntent(Optional.of(clearingStop), Optional.of(scope), 4L);
+
+        var store = new ThreeLayerStorePort(configuration, bound, (s, rev, in) -> {}).desired();
+        assertThat(store.commitRetainedStart(running, zeroRev, prep)).isFalse();
+        assertThat(store.commitRetainedStart(clearingRunning, retained, prep)).isFalse();
+        var otherScopePrep = new DesiredStore.StartPreparation(otherScope, inputs);
+        assertFenced(() -> store.commitRetainedStart(running, retained, otherScopePrep));
+        var wrongHashRetainedPrep = new DesiredStore.StartPreparation(scope,
+                new PipelinePreparationInputs("0".repeat(64), Map.of(), Map.of(), java.util.List.of()));
+        assertFenced(() -> store.commitRetainedStart(running, retained, wrongHashRetainedPrep));
+
+        when(configuration.commitRetainedStart(eq(scope), eq(4L), eq(running), eq(inputs), any(), any()))
+                .thenReturn(MongoConfigurationDomain.RetainedStart.SAVED,
+                        MongoConfigurationDomain.RetainedStart.FALLBACK,
+                        MongoConfigurationDomain.RetainedStart.VERSION_CONFLICT);
+        assertThat(store.commitRetainedStart(running, retained, prep)).isTrue();
+        assertThat(store.commitRetainedStart(running, retained, prep)).isFalse();
+        assertThatThrownBy(() -> store.commitRetainedStart(running, retained, prep))
+                .isInstanceOfSatisfying(TapstateException.class, failure ->
+                        assertThat(failure.code()).isEqualTo(io.tapstate.control.core.PipelineError.VERSION_CONFLICT));
+
+        // Clearing stop outcomes: SAVED, VERSION_CONFLICT, FENCED.
+        var clearingIntent = new DesiredStore.ClearingStopIntent(retained, true);
+        when(intents.compareAndSetClearingStop(scope, 4L, clearingStop))
+                .thenReturn(PipelineIntentStore.ClearingStopWrite.SAVED,
+                        PipelineIntentStore.ClearingStopWrite.VERSION_CONFLICT,
+                        PipelineIntentStore.ClearingStopWrite.FENCED);
+        assertThat(store.commitClearingStop(clearingStop, clearingIntent)).isTrue();
+        assertThatThrownBy(() -> store.commitClearingStop(clearingStop, clearingIntent))
+                .isInstanceOfSatisfying(TapstateException.class, failure ->
+                        assertThat(failure.code()).isEqualTo(io.tapstate.control.core.PipelineError.VERSION_CONFLICT));
+        assertFenced(() -> store.commitClearingStop(clearingStop, clearingIntent));
+    }
+
+    private static void assertFenced(org.assertj.core.api.ThrowableAssert.ThrowingCallable action) {
+        assertThatThrownBy(action).isInstanceOfSatisfying(TapstateException.class,
+                failure -> assertThat(failure.code()).isEqualTo(IoError.WORKLOAD_CLAIM_FENCED));
+    }
 }
