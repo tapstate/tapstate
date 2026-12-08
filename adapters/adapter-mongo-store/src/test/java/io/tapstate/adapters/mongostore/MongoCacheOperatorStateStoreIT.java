@@ -819,6 +819,16 @@ class MongoCacheOperatorStateStoreIT {
                     UUID.randomUUID().toString(), 2));
             assertThat(bound.retireClusterHistoryReset(original, operation, inventory, pipelines, ACTIVE)).isZero();
             long sealed = bound.sealClusterHistoryReset(original, operation, inventory, ACTIVE);
+            assertThat(bound.sealClusterHistoryReset(original, operation, inventory, ACTIVE)).isEqualTo(sealed);
+            var operatorIdentity = SystemCollections.CACHE_IDENTITY.on(target).find(new Document("_id", "operator")).first();
+            var cacheIdentity = SystemCollections.CACHE_IDENTITY.on(f.database).find(new Document("_id", "cluster")).first();
+            assertThatThrownBy(() -> bound.replaceClusterHistoryReset(original, replacement, operation, inventory,
+                    sealed + 1, ACTIVE)).isInstanceOfSatisfying(TapstateException.class,
+                            failure -> assertThat(failure.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE));
+            assertThat(SystemCollections.CACHE_IDENTITY.on(target).find(new Document("_id", "operator")).first())
+                    .isEqualTo(operatorIdentity);
+            assertThat(SystemCollections.CACHE_IDENTITY.on(f.database).find(new Document("_id", "cluster")).first())
+                    .isEqualTo(cacheIdentity);
             assertThat(bound.replaceClusterHistoryReset(original, replacement, operation, inventory, sealed, ACTIVE))
                     .isEqualTo(replacement);
             assertThat(bound.replaceClusterHistoryReset(original, replacement, operation, inventory, sealed, ACTIVE))

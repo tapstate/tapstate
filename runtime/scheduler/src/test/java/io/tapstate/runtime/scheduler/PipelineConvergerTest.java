@@ -15,8 +15,16 @@ import io.tapstate.core.lifecycle.CheckpointDoc;
 import io.tapstate.core.lifecycle.DesiredState;
 import io.tapstate.core.lifecycle.LifecycleError;
 import io.tapstate.core.lifecycle.StateJson;
+import io.tapstate.spi.store.ClusterMembershipStore;
+import io.tapstate.spi.store.IoError;
+import io.tapstate.spi.store.PendingPipelineResume;
+import io.tapstate.spi.store.PipelineIntentScope;
+import io.tapstate.spi.store.PipelineIntentSnapshot;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.EnumSource;
 
 import java.time.Clock;
 import java.time.Instant;
@@ -35,6 +43,7 @@ import static io.tapstate.core.lifecycle.PipelineState.RUNNING;
 import static io.tapstate.core.lifecycle.PipelineState.STOPPED;
 import static io.tapstate.runtime.scheduler.ConvergeStatus.CONVERGED;
 import static io.tapstate.runtime.scheduler.ConvergeStatus.NOTHING_TO_DO;
+import static io.tapstate.runtime.scheduler.ConvergeStatus.RECOVERING;
 import static io.tapstate.runtime.scheduler.ConvergeStatus.SUPERSEDED;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -125,6 +134,141 @@ class PipelineConvergerTest {
         var next = driver.convergeScoped(intent, state, nativeEngine, recovery, ignored -> {}, () -> true);
         assertThat(next.checkpoint().orElseThrow().stateJson()).isEqualTo(StateJson.of(RUNNING));
         assertThat(actuator.calls()).containsExactly("start:p1");
+    }
+
+    @Test void aResumeCheckpointIsPublishedBeforeItsOriginalJobCanContinue() {
+        var intent = pausedIntent();
+        var resume = pendingResume(intent);
+        actuator.resumeWith(resume, captured -> {
+            var checkpoint = state.read("p1").orElseThrow();
+            assertThat(checkpoint.epoch()).isEqualTo(resume.acceptedEpoch());
+            assertThat(checkpoint.stateJson()).isEqualTo(StateJson.of(RUNNING));
+            assertThat(state.pendingResume(checkpoint)).contains(captured);
+            return LifecycleActuator.ResumeProgress.WAITING;
+        });
+
+        assertThat(convergeResume(intent, () -> true).status()).isEqualTo(RECOVERING);
+        var accepted = state.read("p1").orElseThrow();
+        actuator.resumeWith(resume, captured -> {
+            assertThat(captured).isEqualTo(resume);
+            return LifecycleActuator.ResumeProgress.PROVED;
+        });
+
+        assertThat(convergeResume(intent, () -> true).status()).isEqualTo(CONVERGED);
+        assertThat(state.read("p1")).contains(accepted);
+        assertThat(state.pendingResume(accepted)).isEmpty();
+        assertThat(actuator.calls()).isEmpty();
+    }
+
+    @Test void aDifferentIntentCannotAcknowledgeTheOldResumeProof() {
+        var intent = pausedIntent();
+        var resume = pendingResume(intent);
+        var current = new AtomicBoolean(true);
+        actuator.resumeWith(resume, ignored -> {
+            current.set(false);
+            return LifecycleActuator.ResumeProgress.PROVED;
+        });
+
+        assertThat(convergeResume(intent, current::get).status()).isEqualTo(SUPERSEDED);
+        assertThat(state.pendingResume(state.read("p1").orElseThrow())).contains(resume);
+        assertThat(actuator.calls()).isEmpty();
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = IoError.class, names = {"WORKLOAD_CLAIM_FENCED", "STORE_UNAVAILABLE", "PIPELINE_INTENT_FENCED"})
+    void aTemporaryAuthorityFailureLeavesTheAcceptedResumeForTheCurrentOwner(IoError error) {
+        var intent = pausedIntent();
+        var resume = pendingResume(intent);
+        actuator.resumeWith(resume, ignored -> { throw new TapstateException(error, Map.of(), null); });
+
+        assertThat(convergeResume(intent, () -> true).status()).isEqualTo(RECOVERING);
+        assertThat(state.pendingResume(state.read("p1").orElseThrow())).contains(resume);
+        assertThat(actuator.calls()).isEmpty();
+    }
+
+    private PipelineIntentSnapshot pausedIntent() {
+        state.create("p1", StateJson.of(PAUSED), T0);
+        var scope = new PipelineIntentScope("cluster", 1, "cache", "p1", 1);
+        return new PipelineIntentSnapshot(scope, 2, new DesiredState("p1", RUNNING, REV));
+    }
+
+    private PendingPipelineResume pendingResume(PipelineIntentSnapshot intent) {
+        var original = new WorkloadClaimFence(new WorkloadClaimKey("cluster", WorkloadClaimType.PIPELINE_ACTUATION, "p1"),
+                new WorkloadOwner("node", "boot"), 1, 1, 1);
+        var cohort = List.of(new ClusterMembershipStore.NativeMember("node", "boot", "native", "host:5711"));
+        return new PendingPipelineResume(state.read("p1").orElseThrow().epoch() + 1, intent.intentRevision(),
+                intent.desired(), original, REV, 1, 100, 101, cohort, false, 0);
+    }
+
+    private ConvergeResult convergeResume(PipelineIntentSnapshot intent, java.util.function.BooleanSupplier current) {
+        return converger.convergeScoped(intent, state, actuator, RebuildAdmission.never(), ignored -> {}, current);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"WAIT, RECOVERING", "REBUILD, CONVERGED"})
+    void anAbsentDurableRunUsesTheRecoveryQueueBeforeTryingToStart(RebuildAdmission.Orphan orphan, ConvergeStatus expected) {
+        var intent = new PipelineIntentSnapshot(new PipelineIntentScope("cluster", 1, "cache", "p1", 1),
+                2, new DesiredState("p1", RUNNING, REV));
+        state.create("p1", StateJson.of(RUNNING), T0);
+        var checkpoint = state.read("p1").orElseThrow();
+        actuator.carryingNothing();
+        var recovery = new RebuildAdmission() {
+            @Override public boolean durable() { return true; }
+            @Override public boolean admits(String id) { return false; }
+            @Override public Orphan orphan(String id, CheckpointDoc current) {
+                assertThat(current).isEqualTo(checkpoint);
+                return orphan;
+            }
+        };
+
+        assertThat(converger.convergeScoped(intent, state, actuator, recovery, ignored -> {}, () -> true).status())
+                .isEqualTo(expected);
+        assertThat(actuator.calls()).isEqualTo(orphan == RebuildAdmission.Orphan.REBUILD ? List.of("start:p1") : List.of());
+        assertThat(state.read("p1")).contains(checkpoint);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"PIPELINE_INTENT_FENCED, SUPERSEDED", "WORKLOAD_CLAIM_FENCED, RECOVERING", "STORE_UNAVAILABLE, RECOVERING"})
+    void aRefusedDurableStartKeepsTheOriginalCheckpoint(IoError error, ConvergeStatus expected) {
+        var intent = new PipelineIntentSnapshot(new PipelineIntentScope("cluster", 1, "cache", "p1", 1),
+                2, new DesiredState("p1", RUNNING, REV));
+        state.create("p1", StateJson.of(RUNNING), T0);
+        var checkpoint = state.read("p1").orElseThrow();
+        actuator.carryingNothing();
+        actuator.refuseStartWith(new TapstateException(error, Map.of(), null));
+        var recovery = new RebuildAdmission() {
+            @Override public boolean durable() { return true; }
+            @Override public boolean admits(String id) { return false; }
+            @Override public Orphan orphan(String id, CheckpointDoc current) { return Orphan.REBUILD; }
+        };
+
+        assertThat(converger.convergeScoped(intent, state, actuator, recovery, ignored -> {}, () -> true).status())
+                .isEqualTo(expected);
+        assertThat(actuator.calls()).containsExactly("start:p1");
+        assertThat(state.read("p1")).contains(checkpoint);
+    }
+
+    @Test void failureOfAnIssuedSuccessorKeepsTheCurrentFailedCheckpoint() {
+        var intent = new PipelineIntentSnapshot(new PipelineIntentScope("cluster", 1, "cache", "p1", 1),
+                2, new DesiredState("p1", RUNNING, REV));
+        state.create("p1", StateJson.of(FAILED), T0);
+        var checkpoint = state.read("p1").orElseThrow();
+        var failure = new TapstateException(new StubCode("test.successor-failed"), Map.of(), null);
+        actuator.failWith(failure);
+        var recorded = new java.util.ArrayList<Throwable>();
+        var recovery = new RebuildAdmission() {
+            @Override public boolean durable() { return true; }
+            @Override public boolean observingSuccessor(String id) { return true; }
+            @Override public boolean admits(String id) { throw new AssertionError("successor already issued"); }
+            @Override public void recordFailure(String id, Throwable cause) { recorded.add(cause); }
+        };
+
+        var result = converger.convergeScoped(intent, state, actuator, recovery, ignored -> {}, () -> true);
+
+        assertThat(result.failure()).containsSame(failure);
+        assertThat(recorded).containsExactly(failure);
+        assertThat(actuator.calls()).containsExactly("stop:p1:keep");
+        assertThat(state.read("p1")).contains(checkpoint);
     }
 
     @Test void sinkVerifiedBoundedCompletionStopsTheRunAndNeverRestartsIt() {

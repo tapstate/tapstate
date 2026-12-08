@@ -11,12 +11,11 @@ import io.tapstate.spi.store.StorageRecoveryCommands;
 import org.bson.Document;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
@@ -56,21 +55,25 @@ class MongoClusterHistoryResetControlTest {
     }
 
     @ParameterizedTest
-    @MethodSource("unrelatedOrReplayedPreparation")
-    void completedReceiptRejectsTheOriginalOrAnUnrelatedAuthenticationScope(CachePreparation current) {
+    @ValueSource(strings = {"original", "another-operation", "reused-incarnation", "another-cluster", "another-binding", "another-mode"})
+    void completedReceiptRejectsTheOriginalOrAnUnrelatedAuthenticationScope(String scenario) {
+        var current = switch (scenario) {
+            case "original" -> ORIGINAL;
+            case "another-operation" -> new CachePreparation("another-operation", TARGET.authScope());
+            case "reused-incarnation" -> new CachePreparation("later-recovery", scope(REPLACEMENT, 3));
+            case "another-cluster" -> new CachePreparation("later-recovery",
+                    new CacheAuthScope("another-cluster", 1, StorageBinding.Mode.OP, LATER, 3));
+            case "another-binding" -> new CachePreparation("later-recovery",
+                    new CacheAuthScope("cluster", 2, StorageBinding.Mode.OP, LATER, 3));
+            case "another-mode" -> new CachePreparation("later-recovery",
+                    new CacheAuthScope("cluster", 1, StorageBinding.Mode.CLOUD, LATER, 3));
+            default -> throw new AssertionError(scenario);
+        };
         var completed = state(Step.COMPLETE, 0L, 3L, TARGET);
         var ready = new Document("phase", MongoStorageRecoveryStore.AUTH_READY);
 
         assertThatThrownBy(() -> MongoClusterHistoryResetControl.requireScope(ready, completed, current))
                 .satisfies(MongoClusterHistoryResetControlTest::unreadable);
-    }
-
-    private static Stream<CachePreparation> unrelatedOrReplayedPreparation() {
-        return Stream.of(ORIGINAL, new CachePreparation("another-operation", TARGET.authScope()),
-                new CachePreparation("later-recovery", scope(REPLACEMENT, 3)),
-                new CachePreparation("later-recovery", new CacheAuthScope("another-cluster", 1, StorageBinding.Mode.OP, LATER, 3)),
-                new CachePreparation("later-recovery", new CacheAuthScope("cluster", 2, StorageBinding.Mode.OP, LATER, 3)),
-                new CachePreparation("later-recovery", new CacheAuthScope("cluster", 1, StorageBinding.Mode.CLOUD, LATER, 3)));
     }
 
     @Test void allocationRefusesToReuseTheOldCacheIncarnation() {

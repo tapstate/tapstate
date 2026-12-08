@@ -466,7 +466,8 @@ class MongoCacheClusterHistoryIT {
                 var poisoned = preparedPipeline(original, "e-poisoned");
                 var ordinary = preparedPipeline(original, "f-ordinary");
                 var sourceProof = preparedPipeline(original, "g-source-proof");
-                var entries = List.of(first, second, waiting, completed, poisoned, ordinary, sourceProof);
+                var stopped = preparedPipeline(original, "h-stopped-while-permitted");
+                var entries = List.of(first, second, waiting, completed, poisoned, ordinary, sourceProof, stopped);
                 entries.forEach(item -> insertLegacyPipeline(db, item));
                 SystemCollections.CACHE_PIPELINE_STATE.on(db).updateOne(new Document("_id", completed.pipelineId()),
                         new Document("$set", new Document("stateJson", "COMPLETED")));
@@ -675,6 +676,13 @@ class MongoCacheClusterHistoryIT {
                 cache.clusterCapacity(business).recordSubmitted(proofIntent, proofExecution, 120);
                 verifySourceProofRequiresTheSameNativeExecution(queue, proofIntent, proofExecution);
                 assertThat(authorizesUnpositionedSuccessor(startupCapacity, queue, proofIntent, proofFence, proofExecution)).isFalse();
+
+                var stoppedClaim = claims.acquirePipeline(stopped.scope(), node, 1, ttl).claim();
+                var stoppedDemand = Optional.of(new ClusterCapacity(1, 1, 1, 1, 1, 1));
+                verifyStopRetiresAnUnusedPermit(queue, startupCapacity, running(stopped), WorkloadClaimFence.from(stoppedClaim),
+                        recovery, partialMembers, stoppedDemand);
+                assertThat(claims.read(stoppedClaim.key()).orElseThrow().claim().executionGeneration())
+                        .isEqualTo(stoppedClaim.executionGeneration());
             } finally {
                 db.drop();
                 assertThat(client.listDatabaseNames().into(new ArrayList<>())).doesNotContain(db.getName());
@@ -686,6 +694,27 @@ class MongoCacheClusterHistoryIT {
             PipelineIntentSnapshot intent, WorkloadClaimFence original, WorkloadClaimFence successor) {
         var store = (MongoCacheClusterRecoveryStore) queue;
         return capacity.transaction(session -> store.authorizesUnpositionedSuccessor(session, intent.scope(), original, successor));
+    }
+
+    private static void verifyStopRetiresAnUnusedPermit(ClusterRecoveryStore queue, ClusterCapacityStore capacity,
+            PipelineIntentSnapshot original, WorkloadClaimFence command, WorkloadClaimFence coordinator,
+            List<String> members, Optional<ClusterCapacity> demand) {
+        var before = capacity.view().orElseThrow().used();
+        queue.discover(original, command, ClusterRecoveryStore.Cause.FULL_CLUSTER_RESTART).orElseThrow();
+        assertThat(queue.ready(original, command, members, demand)).isFalse();
+        queue.coordinate(coordinator, Set.copyOf(members), 1, Duration.ZERO);
+        assertThat(queue.ready(original, command, members, demand)).isTrue();
+
+        var stopped = new PipelineIntentSnapshot(original.scope(), original.intentRevision() + 1,
+                new DesiredState(original.scope().pipelineId(), PipelineState.STOPPED, original.desired().revision()));
+        queue.cancelObsolete(stopped, command);
+
+        var cancelled = queue.read(original.scope()).orElseThrow();
+        assertThat(cancelled.state()).isEqualTo(ClusterRecoveryStore.State.CANCELLED);
+        assertThat(cancelled.reason()).isEqualTo("intent-replaced");
+        assertThat(cancelled.attempts()).isZero();
+        assertThat(cancelled.successor()).isZero();
+        assertThat(capacity.view().orElseThrow().used()).isEqualTo(before);
     }
 
     private static void verifySourceProofRequiresTheSameNativeExecution(ClusterRecoveryStore queue,

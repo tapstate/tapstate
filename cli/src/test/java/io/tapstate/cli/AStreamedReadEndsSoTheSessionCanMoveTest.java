@@ -1,5 +1,6 @@
 package io.tapstate.cli;
 
+import io.tapstate.core.common.BootErrorDefinitions;
 import io.tapstate.core.common.JsonReader;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -436,6 +437,14 @@ class AStreamedReadEndsSoTheSessionCanMoveTest {
             var repl = new SocketRepl(transport, seed);
             var cluster = repl.json("cluster", "status", "-o", "json");
             assertThat(repl.json("cluster", "members", "-o", "json")).isEqualTo(cluster);
+            assertThat(cluster.get("observation")).isEqualTo(Map.of("revision", "frozen-7", "quorumPresent", true,
+                    "qualified", false, "source", "HAZELCAST"));
+            assertThat(cluster.get("lastProfileRejection")).isEqualTo(Map.of("nodeId", "new-node", "bootId", "new-boot",
+                    "candidateProfileHash", "different-profile", "state", "INCOMPATIBLE",
+                    "code", BootErrorDefinitions.CLUSTER_PROFILE_INVALID.code()));
+            var capacity = (Map<?, ?>) cluster.get("capacity");
+            assertThat(capacity.get("lastRefusal")).isEqualTo(Map.of("pipeline", "queued", "member", "member-one",
+                    "dimension", "processors"));
             var running = ((List<?>) cluster.get("pipelines")).getFirst();
             var backoff = ((List<?>) cluster.get("pipelines")).getLast();
             for (String verb : List.of("status", "explain")) {
@@ -452,7 +461,12 @@ class AStreamedReadEndsSoTheSessionCanMoveTest {
             repl.out.getBuffer().setLength(0);
             repl.repl.dispatch(List.of("cluster", "status"), true);
             assertThat(repl.out.toString()).contains("RECOVERING", "FULL_CLUSTER_RESTART", "RETRY_BACKOFF",
-                    "CAPACITY_REFUSED", "queuePosition=1", "attempt=2", "appliedRecords");
+                    "CAPACITY_REFUSED", "queuePosition=1", "attempt=2", "appliedRecords", "qualified=false",
+                    "capacity used", "capacity refusal", "profile rejection", "INCOMPATIBLE");
+            repl.out.getBuffer().setLength(0);
+            repl.repl.dispatch("cluster status -o yaml");
+            assertThat(repl.repl.lastExitCode()).isZero();
+            assertThat(repl.out.toString()).contains("qualified: false", "lastProfileRejection:", "lastRefusal:");
             repl.out.getBuffer().setLength(0);
             repl.repl.dispatch(List.of("status", "queued"), true);
             assertThat(repl.out.toString()).contains("RETRY_BACKOFF", "CAPACITY_REFUSED", "attempt=2");
@@ -535,7 +549,15 @@ class AStreamedReadEndsSoTheSessionCanMoveTest {
                         }
                         reply(connection, "200 OK", Map.of("clusterId", cluster, "topologyRevision", 7,
                                 "recovery", Map.of("status", "RECOVERING", "cause", "FULL_CLUSTER_RESTART"),
-                                "capacity", Map.of("limits", Map.of("appliedRecords", 1000)),
+                                "profileGeneration", 2, "profileHash", "committed-profile",
+                                "observation", Map.of("revision", "frozen-7", "quorumPresent", true,
+                                        "qualified", false, "source", "HAZELCAST"),
+                                "lastProfileRejection", Map.of("nodeId", "new-node", "bootId", "new-boot",
+                                        "candidateProfileHash", "different-profile", "state", "INCOMPATIBLE",
+                                        "code", BootErrorDefinitions.CLUSTER_PROFILE_INVALID.code()),
+                                "capacity", Map.of("limits", Map.of("appliedRecords", 1000),
+                                        "used", Map.of("member-one", Map.of("appliedRecords", 100)),
+                                        "lastRefusal", Map.of("pipeline", "queued", "member", "member-one", "dimension", "processors")),
                                 "pipelines", List.of(Map.of("pipelineId", "pl1", "executionGeneration", 3,
                                                 "participating", List.of("member-one")),
                                         Map.of("pipelineId", "queued", "recovery",
