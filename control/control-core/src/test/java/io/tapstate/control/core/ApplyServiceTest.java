@@ -104,6 +104,39 @@ class ApplyServiceTest {
     private static final String CDC_MG = TGT_MG + "mode: cdc\ntables: [orders]\n";
 
     @Test
+    void publishingAnOlderNestEnablesArrayTrackingWithoutRewritingItOnUnrelatedApply() {
+        String pipeline = nestPipeline(null);
+        store.saveAll(List.of(new DslParser().parse(pipeline)));
+        service.apply("author", List.of(draft(NEST_SOURCE), draft(TGT_MG)));
+        assertThat(stored("nested_orders")).doesNotContain("trackKeyChanges:");
+
+        service.apply("author", nestBatch(null));
+
+        assertThat(stored("nested_orders")).contains("trackKeyChanges: true");
+    }
+
+    @Test
+    void publishingARollupTracksKeysAndKeepsAnExplicitOptOut() {
+        String rollup = nestPipeline(null).replace("as: array", "as: rollup")
+                .replace("path: orders", "rollup: { order_count: { count: true } }");
+        service.apply("author", List.of(draft(NEST_SOURCE), draft(TGT_MG), draft(rollup)));
+        assertThat(stored("nested_orders")).contains("trackKeyChanges: true");
+
+        String optedOut = rollup.replace("as: rollup", "as: rollup\n          trackKeyChanges: false");
+        service.apply("author", List.of(draft(NEST_SOURCE), draft(TGT_MG), draft(optedOut)));
+
+        assertThat(stored("nested_orders")).contains("trackKeyChanges: false");
+    }
+
+    @Test
+    void publishingAnAppendNestLeavesAnOmittedTrackingSwitchOff() {
+        String append = nestPipeline(null).replace("key: [id]", "key: [id]\n      mode: append");
+        service.apply("author", List.of(draft(NEST_SOURCE), draft(TGT_MG), draft(append)));
+
+        assertThat(stored("nested_orders")).contains("mode: append").doesNotContain("trackKeyChanges:");
+    }
+
+    @Test
     void countsOnlyNewlyCommittedPipelinesAcrossRepeatedWorkspaceApplies() {
         var creations = new ArrayList<PipelineResource>();
         service.onPipelineCreatedWithDefinition(creations::add);
