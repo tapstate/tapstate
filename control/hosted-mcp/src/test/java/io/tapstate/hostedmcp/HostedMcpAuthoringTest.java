@@ -443,6 +443,22 @@ class HostedMcpAuthoringTest {
         assertThat(structured(stalledSkewed).path("code").asText())
                 .isEqualTo(ControlError.UNAUTHENTICATED.code());
         assertThat(artifacts.get("stalled_skewed_source")).isEmpty();
+
+        // A past-exp skewed token stalled beyond its 20s TTL is also refused before durable dispatch.
+        clock.set(BASE_TIME);
+        beforeWriteHook.set(() -> clock.set(BASE_TIME.plusSeconds(21)));
+        byte[] stalledPastBody = requestBody("source_create",
+                Map.of("id", "stalled_past_skewed_source", "profileId", "pilot-mysql"));
+        String stalledPastToken = credential(stalledPastBody, "tools/call", "source_create",
+                List.of("workload:read", "workload:write"), CLUSTER_A,
+                claims -> claims.issueTime(Date.from(clock.instant().minusSeconds(40)))
+                        .expirationTime(Date.from(clock.instant().minusSeconds(20))));
+        HttpResponse<String> stalledPast = post(stalledPastBody, stalledPastToken);
+        assertThat(stalledPast.statusCode()).isEqualTo(200);
+        assertThat(isToolError(stalledPast)).isTrue();
+        assertThat(structured(stalledPast).path("code").asText())
+                .isEqualTo(ControlError.UNAUTHENTICATED.code());
+        assertThat(artifacts.get("stalled_past_skewed_source")).isEmpty();
     }
 
     @Test
@@ -481,6 +497,7 @@ class HostedMcpAuthoringTest {
         assertThat(isToolError(fetched)).isFalse();
         JsonNode wizardWire = structured(fetched).path("wizard");
         assertThat(wizardWire.path("related").get(0).path("relation").path("shape").asText()).isEqualTo("object");
+        assertThat(wizardWire.path("related").get(0).path("relation").has("orOn")).isFalse();
         assertThat(wizardWire.path("root").path("preTransforms").get(0).path("softDelete").isNull()).isTrue();
 
         HttpResponse<String> replaced = callTool("pipeline_draft_replace",
@@ -576,6 +593,28 @@ class HostedMcpAuthoringTest {
                         "transforms", List.of(Map.of("id", "t1", "type", "map",
                                 "fields", Map.of("id", "id"), "softDelte", "is_deleted")))),
                 ControlError.MALFORMED_REQUEST);
+        assertRefused(directAccess, writeReq, io.tapstate.control.core.ControlOperations.PIPELINE_DRAFT_CREATE,
+                Map.of("pipelineId", "numeric_or_on", "mode", "wizard", "wizard", Map.of(
+                        "related", List.of(Map.of("id", "rel-1", "parentId", "root-1",
+                                "sourceId", "existing_orders", "table", "customers",
+                                "relation", Map.of("on", List.of(Map.of("childField", "id", "parentField", "cid")),
+                                        "orOn", List.of(Map.of("childId", 123)),
+                                        "shape", "object", "path", "customer"))))),
+                ControlError.MALFORMED_REQUEST);
+        assertThat(drafts.get("numeric_or_on")).isEmpty();
+
+        @SuppressWarnings("unchecked")
+        Map<String, Object> validOrOn = (Map<String, Object>) directAccess.execute(
+                writeReq, io.tapstate.control.core.ControlOperations.PIPELINE_DRAFT_CREATE,
+                Map.of("pipelineId", "valid_or_on", "mode", "wizard", "wizard", Map.of(
+                        "related", List.of(Map.of("id", "rel-1", "parentId", "root-1",
+                                "sourceId", "existing_orders", "table", "customers",
+                                "relation", Map.of("on", List.of(Map.of("childField", "id", "parentField", "cid")),
+                                        "orOn", List.of(Map.of("childId", "parentId")),
+                                        "shape", "object", "path", "customer"))))));
+        assertThat(validOrOn).containsEntry("revision", 1L);
+        assertThat(drafts.get("valid_or_on").orElseThrow().wizard().related().getFirst().relation().orOn())
+                .containsExactly(Map.of("childId", "parentId"));
 
         var nestedProfile = new HostedMcpSourceProfile("nested-db", "mysql",
                 Map.of("nested", Map.of("k", "v"), "items", List.of("a", "b")), "   ");
@@ -755,6 +794,26 @@ class HostedMcpAuthoringTest {
         SourceResource unchangedSupplier = (SourceResource) artifacts.get("connection_only").orElseThrow();
         assertThat(unchangedSupplier.mode()).isNull();
         assertThat(CanonicalHash.of(unchangedSupplier)).isEqualTo(connectionOnlyHash);
+
+        // If sources.get stalls past request.expiresAt(), updateSource refuses before calling sources.replace.
+        MutableClock stallClock = new MutableClock(BASE_TIME);
+        SourceProjectionService slowSources = org.mockito.Mockito.mock(SourceProjectionService.class);
+        org.mockito.Mockito.when(slowSources.get("stalled_src")).thenAnswer(inv -> {
+            stallClock.set(BASE_TIME.plusSeconds(25));
+            return new io.tapstate.control.core.SourceView("stalled_src", null, "mysql",
+                    Map.of("host", SECRET_HOST), List.of(), "snapshot", null, Map.of(), null, null, "hash-1");
+        });
+        HostedMcpOperations slowOps = new HostedMcpOperations(slowSources, null, null,
+                new AuditGate(record -> { }, stallClock), HostedMcpSourceProfiles.empty(), stallClock);
+        var stallReq = new HostedMcpCredentialVerifier.VerifiedRequest(
+                "user-a", "org-a", CLUSTER_A, "call-src-stall",
+                java.util.Set.of("workload:read", "workload:write"), BASE_TIME.plusSeconds(20));
+        assertRefused(slowOps, stallReq, io.tapstate.control.core.ControlOperations.SOURCE_UPDATE,
+                Map.of("id", "stalled_src", "expectedContentHash", "hash-1", "description", "late"),
+                ControlError.UNAUTHENTICATED);
+        org.mockito.Mockito.verify(slowSources, org.mockito.Mockito.never())
+                .replace(org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any(),
+                        org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any());
     }
 
     @Test

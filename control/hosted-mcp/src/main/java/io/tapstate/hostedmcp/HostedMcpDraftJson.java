@@ -30,6 +30,7 @@ final class HostedMcpDraftJson {
     private static final String RELATED = "related";
     private static final String RELATION = "relation";
     private static final String SHAPE = "shape";
+    private static final String OR_ON = "orOn";
     private static final Pattern EMPTY_MARKER = Pattern.compile("[\\p{Zs}\\u0009-\\u000D\\u2028\\u2029\\uFEFF]*");
     private static final Set<String> CREATE_KEYS = Set.of(
             PIPELINE_ID, SCHEMA_VERSION, MODE, NAME, DESCRIPTION, GRAPH, WIZARD, BASE_ARTIFACT_HASH);
@@ -159,11 +160,27 @@ final class HostedMcpDraftJson {
                 if (shape instanceof String value) {
                     nextRelation.put(SHAPE, value.toUpperCase(Locale.ROOT));
                 }
+                requireAlternativeMappings(nextRelation.get(OR_ON));
                 nextEntry.put(RELATION, nextRelation);
             }
             return nextEntry;
         }).toList());
         return normalized;
+    }
+
+    private static void requireAlternativeMappings(Object value) {
+        if (value == null) {
+            return;
+        }
+        if (!(value instanceof List<?> alternatives)) {
+            throw new IllegalArgumentException("relation orOn must be a list of field mappings");
+        }
+        for (Object alternative : alternatives) {
+            if (!(alternative instanceof Map<?, ?> mapping) || mapping.values().stream()
+                    .anyMatch(field -> !(field instanceof String))) {
+                throw new IllegalArgumentException("relation orOn mappings must name parent fields as strings");
+            }
+        }
     }
 
     private static void normalizeTransformMarkers(Map<String, Object> owner, String key) {
@@ -221,6 +238,9 @@ final class HostedMcpDraftJson {
                 Object shape = nextRelation.get(SHAPE);
                 if (shape instanceof String value) {
                     nextRelation.put(SHAPE, value.toLowerCase(Locale.ROOT));
+                }
+                if (nextRelation.get(OR_ON) == null) {
+                    nextRelation.remove(OR_ON);
                 }
                 nextEntry.put(RELATION, nextRelation);
             }

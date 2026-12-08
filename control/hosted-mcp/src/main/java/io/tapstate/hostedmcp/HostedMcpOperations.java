@@ -261,6 +261,7 @@ public final class HostedMcpOperations implements HostedMcpAccess {
                 throw new TapstateException(SourceError.VERSION_CONFLICT, Map.of("id", id), null);
             }
             SourceInput input = buildUpdatedSourceInput(id, args, current, profile, requestedTables);
+            checkWriteDeadline(request);
             SourceView updated = sources.replace(request.subject(), id, expectedContentHash, input);
             auditLog(request, ControlOperations.SOURCE_UPDATE, updated.id(), "updated");
             return sourceMutationBody(updated, profileId, request.callId());
@@ -388,6 +389,10 @@ public final class HostedMcpOperations implements HostedMcpAccess {
 
     private void enforceWriteDeadline(HostedMcpCredentialVerifier.VerifiedRequest request) {
         beforeWriteDispatch.run();
+        checkWriteDeadline(request);
+    }
+
+    private void checkWriteDeadline(HostedMcpCredentialVerifier.VerifiedRequest request) {
         if (!clock.instant().isBefore(request.expiresAt())) {
             throw new TapstateException(ControlError.UNAUTHENTICATED, Map.of(), null);
         }

@@ -183,18 +183,32 @@ class HostedMcpHttpTest {
     @Test
     void refusesExpiredOverlongWrongAudienceAndUnsignedClaims() throws Exception {
         assertThat(post(LIST, credential(LIST, "tools/list", null, CLUSTER,
-                claims -> claims.issueTime(Date.from(Instant.now().minusSeconds(85)))
-                        .expirationTime(Date.from(Instant.now().minusSeconds(65)))),
+                claims -> {
+                    Instant sampled = Instant.now();
+                    claims.issueTime(Date.from(sampled.minusSeconds(85)))
+                            .expirationTime(Date.from(sampled.minusSeconds(65)));
+                }),
                 "2025-11-25").statusCode()).isEqualTo(401);
         assertThat(post(LIST, credential(LIST, "tools/list", null, CLUSTER,
-                claims -> claims.issueTime(Date.from(Instant.now().plusSeconds(65)))
-                        .expirationTime(Date.from(Instant.now().plusSeconds(85)))),
+                claims -> {
+                    Instant sampled = Instant.now();
+                    claims.issueTime(Date.from(sampled.plusSeconds(65)))
+                            .expirationTime(Date.from(sampled.plusSeconds(85)));
+                }),
                 "2025-11-25").statusCode()).isEqualTo(401);
         assertThat(post(LIST, credential(LIST, "tools/list", null, CLUSTER,
-                claims -> claims.expirationTime(Date.from(Instant.now().minusSeconds(1)))),
+                claims -> {
+                    Instant sampled = Instant.now();
+                    claims.issueTime(Date.from(sampled))
+                            .expirationTime(Date.from(sampled.minusSeconds(1)));
+                }),
                 "2025-11-25").statusCode()).isEqualTo(401);
         assertThat(post(LIST, credential(LIST, "tools/list", null, CLUSTER,
-                claims -> claims.expirationTime(Date.from(Instant.now().plusSeconds(90)))),
+                claims -> {
+                    Instant sampled = Instant.now();
+                    claims.issueTime(Date.from(sampled))
+                            .expirationTime(Date.from(sampled.plusSeconds(90)));
+                }),
                 "2025-11-25").statusCode()).isEqualTo(401);
         assertThat(post(LIST, credential(LIST, "tools/list", null, CLUSTER,
                 claims -> claims.audience("browser-console")), "2025-11-25").statusCode()).isEqualTo(401);
@@ -209,13 +223,19 @@ class HostedMcpHttpTest {
     void toleratesGatewayAndClusterClockSkewWithinLeeway() throws Exception {
         // Gateway clock slightly ahead of the Cluster clock (iat in the near future).
         assertThat(post(LIST, credential(LIST, "tools/list", null, CLUSTER,
-                claims -> claims.issueTime(Date.from(Instant.now().plusSeconds(5)))
-                        .expirationTime(Date.from(Instant.now().plusSeconds(25)))),
+                claims -> {
+                    Instant sampled = Instant.now();
+                    claims.issueTime(Date.from(sampled.plusSeconds(5)))
+                            .expirationTime(Date.from(sampled.plusSeconds(25)));
+                }),
                 "2025-11-25").statusCode()).isEqualTo(200);
         // Cluster clock ahead of the gateway clock by more than the 20s token lifetime, within 60s skew.
         assertThat(post(LIST, credential(LIST, "tools/list", null, CLUSTER,
-                claims -> claims.issueTime(Date.from(Instant.now().minusSeconds(40)))
-                        .expirationTime(Date.from(Instant.now().minusSeconds(20)))),
+                claims -> {
+                    Instant sampled = Instant.now();
+                    claims.issueTime(Date.from(sampled.minusSeconds(40)))
+                            .expirationTime(Date.from(sampled.minusSeconds(20)));
+                }),
                 "2025-11-25").statusCode()).isEqualTo(200);
         var trust = new HostedMcpTrust(CLUSTER, ISSUER, URI.create(ISSUER + "/v1/api/jwks.json"));
         org.assertj.core.api.Assertions.assertThatThrownBy(() -> new HostedMcpCredentialVerifier(
