@@ -19,6 +19,7 @@ import io.tapstate.spi.store.ConnectorRunBindings;
 import io.tapstate.spi.store.ConnectorBindingStore;
 import io.tapstate.spi.store.PipelineIntentScope;
 import io.tapstate.spi.store.PipelineIntentSnapshot;
+import io.tapstate.spi.store.PipelineRunAttempt;
 import io.tapstate.spi.store.PipelineIntentStore;
 import io.tapstate.spi.store.PipelinePreparation;
 import io.tapstate.spi.store.PipelinePreparationInputs;
@@ -297,7 +298,8 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
         var shared = MongoPipelineSharedRecoveryFacts.read(mapping);
         var revision = facts.version() == null ? java.util.OptionalLong.empty()
                 : java.util.OptionalLong.of(ConfigurationVersion.revision(facts.version()));
-        var attempt = new ActuationAttempt(new ActuationReading(snapshot, revision), false,
+        var attempt = new ActuationAttempt(
+                new ActuationReading(MongoPipelineRunAttempt.attach(mapping, snapshot), revision), false,
                 row.containsKey(MongoStopReservation.PERMIT));
         if (shared.isPresent()) {
             if (snapshot.desired().targetState() == PipelineState.STOPPED && !snapshot.desired().purgeState()) return attempt;
@@ -365,14 +367,21 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
     }
 
     @Override public boolean compareAndSet(PipelineIntentScope scope, long expected, DesiredState desired) {
+        return compareAndSet(scope, expected, desired, RunAnalytics.NONE);
+    }
+    @Override public boolean compareAndSet(PipelineIntentScope scope, long expected, DesiredState desired, RunAnalytics analytics) {
         requireValidDesired(scope, desired);
-        return change(scope, expected, desired);
+        return changeOutcome(scope, expected, desired, null, null, false, analytics) == ClearingStopWrite.SAVED;
     }
     @Override public ClearingStopWrite compareAndSetClearingStop(PipelineIntentScope scope, long expected, DesiredState desired) {
+        return compareAndSetClearingStop(scope, expected, desired, RunAnalytics.NONE);
+    }
+    @Override public ClearingStopWrite compareAndSetClearingStop(PipelineIntentScope scope, long expected, DesiredState desired,
+            RunAnalytics analytics) {
         requireValidDesired(scope, desired);
         if (desired.targetState() != PipelineState.STOPPED || !desired.purgeState())
             throw new IllegalArgumentException("expected a clearing Stop");
-        return changeOutcome(scope, expected, desired, null, null, false);
+        return changeOutcome(scope, expected, desired, null, null, false, analytics);
     }
 
     private static void requireValidDesired(PipelineIntentScope scope, DesiredState desired) {
@@ -384,16 +393,24 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
     }
     @Override public boolean compareAndSetStart(PipelineIntentScope scope, long expected, DesiredState desired,
             PipelinePreparationInputs inputs) {
+        return compareAndSetStart(scope, expected, desired, inputs, RunAnalytics.NONE);
+    }
+    @Override public boolean compareAndSetStart(PipelineIntentScope scope, long expected, DesiredState desired,
+            PipelinePreparationInputs inputs, RunAnalytics analytics) {
         Objects.requireNonNull(inputs);
         if (!scope.pipelineId().equals(desired.pipelineId()) || desired.targetState() != PipelineState.RUNNING
                 || !desired.revision().equals(inputs.pipelineHash()) || desired.purgeState()
                 || inputs.directChannels().stream().anyMatch(channel -> !scope.equals(channel.context().scope()))) throw fenced();
-        return change(scope, expected, desired, null, inputs, true);
+        return changeOutcome(scope, expected, desired, null, inputs, true, analytics) == ClearingStopWrite.SAVED;
     }
 
     @Override public boolean compareAndSetExplicitStart(PipelineIntentScope scope, long expected, DesiredState desired) {
+        return compareAndSetExplicitStart(scope, expected, desired, RunAnalytics.NONE);
+    }
+    @Override public boolean compareAndSetExplicitStart(PipelineIntentScope scope, long expected, DesiredState desired,
+            RunAnalytics analytics) {
         if (desired.targetState() != PipelineState.RUNNING || desired.purgeState()) throw fenced();
-        return change(scope, expected, desired, null, null, true);
+        return changeOutcome(scope, expected, desired, null, null, true, analytics) == ClearingStopWrite.SAVED;
     }
 
     static void addRetainedArtifactHashes(ClientSession session, MongoDatabase database, java.util.Set<String> retained) {
@@ -633,6 +650,12 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
     MongoConfigurationDomain.RetainedStart commitRetainedStart(PipelineIntentScope scope, long expected,
             DesiredState desired, PipelinePreparationInputs inputs, MongoConfigurationArtifactStore artifacts,
             Runnable verifyRetainedSources) {
+        return commitRetainedStart(scope, expected, desired, inputs, artifacts, verifyRetainedSources, RunAnalytics.NONE);
+    }
+
+    MongoConfigurationDomain.RetainedStart commitRetainedStart(PipelineIntentScope scope, long expected,
+            DesiredState desired, PipelinePreparationInputs inputs, MongoConfigurationArtifactStore artifacts,
+            Runnable verifyRetainedSources, RunAnalytics analytics) {
         var fallback = MongoConfigurationDomain.RetainedStart.FALLBACK;
         if (!artifacts.belongsTo(client, database.getName()) || expected < 1 || expected >= Long.MAX_VALUE - 1
                 || !scope.pipelineId().equals(desired.pipelineId()) || desired.targetState() != PipelineState.RUNNING
@@ -703,20 +726,42 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
             // Read the original CACHE generation before committing the guarded CONFIG intent.
             verifyRetainedSources.run();
             ConfigurationVersion.advanceStart(session, versions, database, version.orElseThrow(), schema.orElse(null), snapshot);
-            writeIntent(session, scope, expected, desired, null, current.orElseThrow(), generation, true);
+            writeIntent(session, scope, expected, desired, null, current.orElseThrow(), generation, true, analytics);
             return MongoConfigurationDomain.RetainedStart.SAVED;
         });
     }
 
     @Override public Optional<PendingStart> pendingStart(String pipelineId) {
+        return pendingStart(pipelineId, false);
+    }
+
+    @Override public Optional<PendingStart> pendingStartForActuation(String pipelineId) {
+        return pendingStart(pipelineId, true);
+    }
+
+    private Optional<PendingStart> pendingStart(String pipelineId, boolean includeTrackedRejection) {
         requireId(pipelineId);
         return readSnapshot(session -> {
-            var row = intents.find(session, new Document("_id", pipelineId)
-                    .append(PREPARATION, new Document("$exists", true))
-                    .append(FAILURE, new Document("$exists", false))).first();
+            var query = new Document("_id", pipelineId).append(PREPARATION, new Document("$exists", true));
+            if (!includeTrackedRejection) query.append(FAILURE, new Document("$exists", false));
+            var row = intents.find(session, query).first();
             if (row == null) return Optional.empty();
             var snapshot = decode(row);
-            return Optional.of(new PendingStart(snapshot, MongoPipelineSourcePreparations.decode(row.get(PREPARATION), snapshot.scope())));
+            StartRejection rejection = null;
+            if (includeTrackedRejection) {
+                var mapping = mappings.find(session, new Document("_id", pipelineId)).first();
+                var analytics = MongoPipelineRunAttempt.mappingFor(mapping, snapshot);
+                snapshot = MongoPipelineRunAttempt.attach(mapping, snapshot);
+                if (row.containsKey(FAILURE) && analytics != null && snapshot.runAttempt() != null
+                        && analytics.get("rejectedAt") instanceof Long rejected) {
+                    rejection = new StartRejection(startFailure(row).orElseThrow(), java.time.Instant.ofEpochMilli(rejected));
+                }
+            }
+            if (row.containsKey(FAILURE)) {
+                if (rejection == null) return Optional.empty();
+            }
+            return Optional.of(new PendingStart(snapshot,
+                    MongoPipelineSourcePreparations.decode(row.get(PREPARATION), snapshot.scope()), rejection));
         });
     }
 
@@ -756,8 +801,12 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
             var receipt = new Document("formatVersion", 1).append("scope", MongoPipelinePreparationFacts.scope(scope))
                     .append("stopRevision", live.intentRevision()).append("intentRevision", revision)
                     .append("result", (cleared ? FirstClearResult.CLEARED : FirstClearResult.UNPROVEN).name());
+            var recorded = new Document(FIRST_CLEAR, receipt);
+            if (cleared && MongoPipelineRunAttempt.mappingFor(mapping, live) != null) {
+                recorded.append(MongoPipelineRunAttempt.FIELD + ".intentRevision", revision);
+            }
             ConfigurationVersion.advance(session, versions, client);
-            if (mappings.updateOne(session, mapping, new Document("$set", new Document(FIRST_CLEAR, receipt))
+            if (mappings.updateOne(session, mapping, new Document("$set", recorded)
                     .append("$inc", new Document("noteWriteFence", 1L))).getMatchedCount() != 1) throw fenced();
             if (cleared && intents.replaceOne(session, withoutStopPermit(scope.pipelineId(), live.intentRevision()), new Document(current)
                     .append("purgeState", false).append("intentRevision", revision)).getMatchedCount() != 1) throw fenced();
@@ -858,25 +907,33 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
     }
 
     @Override public void failStart(PendingStart pending, IoError error, Map<String, Object> params) {
+        recordStartFailure(pending, error, params);
+    }
+
+    @Override public Optional<StartRejection> recordStartFailure(PendingStart pending, IoError error, Map<String, Object> params) {
         var rejection = new Document(FAILURE, error.name());
+        long rejectedAt = java.time.Instant.now().toEpochMilli();
         if (error == IoError.DOCUMENT_UNREADABLE && validDocumentParams(params)) {
             rejection.append(FAILURE_PARAMS, new Document(DOCUMENT_ID_PARAM, params.get(DOCUMENT_ID_PARAM))
                     .append(DOCUMENT_FIELD_PARAM, params.get(DOCUMENT_FIELD_PARAM)));
         }
-        transaction(session -> {
+        return transaction(session -> {
             var generation = mappings.find(session, new Document("_id", pending.intent().scope().pipelineId())).first();
             var scope = pending.intent().scope();
             if (generation == null || !Long.valueOf(scope.stateGeneration()).equals(generation.get("stateGeneration"))
                     || !PipelineStateMapping.Phase.ACTIVE.name().equals(generation.get("phase"))
                     || MongoPipelinePreparationFacts.decode(scope.pipelineId(), generation, clusterId)
-                            .phase() == io.tapstate.spi.store.PipelinePreparation.Phase.COMPLETE) return null;
+                            .phase() == io.tapstate.spi.store.PipelinePreparation.Phase.COMPLETE) return Optional.empty();
             if (intents.updateOne(session, pendingFilter(pending), new Document("$set", rejection)).getMatchedCount() != 1)
-                return null;
+                return Optional.empty();
             // Serialize reporting this failure with issuance/completion on the same state generation.
+            var update = new Document("$inc", new Document("noteWriteFence", 1L));
+            if (MongoPipelineRunAttempt.mappingFor(generation, pending.intent()) != null) {
+                update.append("$set", new Document(MongoPipelineRunAttempt.FIELD + ".rejectedAt", rejectedAt));
+            }
             if (mappings.updateOne(session, new Document("_id", scope.pipelineId())
-                    .append("noteWriteFence", generation.getLong("noteWriteFence")),
-                    new Document("$inc", new Document("noteWriteFence", 1L))).getMatchedCount() != 1) throw fenced();
-            return null;
+                    .append("noteWriteFence", generation.getLong("noteWriteFence")), update).getMatchedCount() != 1) throw fenced();
+            return Optional.of(new StartRejection(error, java.time.Instant.ofEpochMilli(rejectedAt)));
         });
     }
 
@@ -931,11 +988,12 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
 
     private boolean change(PipelineIntentScope scope, long expected, DesiredState desired,
             MongoCacheRecoveryStore.Permission permission, PipelinePreparationInputs pending, boolean explicitStart) {
-        return changeOutcome(scope, expected, desired, permission, pending, explicitStart) == ClearingStopWrite.SAVED;
+        return changeOutcome(scope, expected, desired, permission, pending, explicitStart, RunAnalytics.NONE) == ClearingStopWrite.SAVED;
     }
 
     private ClearingStopWrite changeOutcome(PipelineIntentScope scope, long expected, DesiredState desired,
-            MongoCacheRecoveryStore.Permission permission, PipelinePreparationInputs pending, boolean explicitStart) {
+            MongoCacheRecoveryStore.Permission permission, PipelinePreparationInputs pending, boolean explicitStart,
+            RunAnalytics analytics) {
         Objects.requireNonNull(scope, "scope");
         if (expected < 0 || expected >= Long.MAX_VALUE - 1) throw new IllegalArgumentException("invalid expected intent revision");
         return transaction(session -> {
@@ -993,7 +1051,7 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
                     && preparationPhase(scope, generation) == PipelinePreparation.Phase.COMPLETE) {
                 bindings.configurationArtifacts().requireClearingDependencies(session, artifact);
             }
-            writeIntent(session, scope, revision, desired, pending, current, generation, explicitStart);
+            writeIntent(session, scope, revision, desired, pending, current, generation, explicitStart, analytics);
             return ClearingStopWrite.SAVED;
         });
     }
@@ -1044,13 +1102,19 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
     }
 
     private void writeIntent(ClientSession session, PipelineIntentScope scope, long revision, DesiredState desired,
-            PipelinePreparationInputs pending, Document current, Document generation, boolean explicitStart) {
+            PipelinePreparationInputs pending, Document current, Document generation, boolean explicitStart, RunAnalytics analytics) {
         requireNoStopPermit(current);
         Document replacement = header(scope, revision + 1, desired == null);
         if (desired != null) replacement.append("targetState", desired.targetState().name()).append("revision", desired.revision())
                 .append("purgeState", desired.purgeState()).append("assemblyRevision", desired.assemblyRevision())
                 .append("reassemble", desired.reassemble()).append("rebuiltAtStateEpoch", desired.rebuiltAtStateEpoch());
         if (pending != null) replacement.append(PREPARATION, MongoPipelineSourcePreparations.encode(pending));
+        var attempt = nextRunAttempt(desired, current, generation, analytics);
+        var telemetry = new Document();
+        if (attempt != null || generation.containsKey(MongoPipelineRunAttempt.FIELD)) {
+            telemetry.append(MongoPipelineRunAttempt.FIELD, attempt == null ? null
+                    : MongoPipelineRunAttempt.mapping(attempt, scope.stateGeneration(), revision + 1));
+        }
         if (explicitStart) {
             var heldBindings = currentConnectorBindings(generation, scope)
                     .orElse(new ConnectorRunBindings(scope, 0, List.of(), null));
@@ -1064,17 +1128,35 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
             }
             var nextBindings = new ConnectorRunBindings(scope, heldBindings.effectiveIntentRevision(), heldBindings.effective(),
                     new ConnectorRunBindings.Handoff(revision + 1, ConnectorRunBindings.Phase.REQUESTED, List.of(), List.of()));
-            MongoPipelineStateMappings.writeConnectorBindings(session, database, generation, nextBindings);
-        } else if (mappings.updateOne(session, new Document("_id", scope.pipelineId()).append("stateGeneration", scope.stateGeneration())
+            MongoPipelineStateMappings.writeConnectorBindings(session, database, generation, nextBindings, telemetry);
+        } else {
+            var update = new Document("$inc", new Document("noteWriteFence", 1L));
+            if (!telemetry.isEmpty()) update.append("$set", telemetry);
+            if (mappings.updateOne(session, new Document("_id", scope.pipelineId()).append("stateGeneration", scope.stateGeneration())
                         .append("phase", PipelineStateMapping.Phase.ACTIVE.name()).append("noteWriteFence", generation.getLong("noteWriteFence")),
-                new Document("$inc", new Document("noteWriteFence", 1L))).getMatchedCount() != 1) {
-            throw new IllegalStateException("Pipeline state mapping changed within one transaction snapshot");
+                    update).getMatchedCount() != 1) {
+                throw new IllegalStateException("Pipeline state mapping changed within one transaction snapshot");
+            }
         }
         if (current == null) intents.insertOne(session, replacement);
         else if (intents.replaceOne(session, withoutStopPermit(scope.pipelineId(), revision), replacement,
                 new ReplaceOptions().upsert(false)).getMatchedCount() != 1) {
             throw new IllegalStateException("Pipeline intent changed within one transaction snapshot");
         }
+    }
+
+    private PipelineRunAttempt nextRunAttempt(DesiredState desired, Document current, Document mapping, RunAnalytics analytics) {
+        if (desired == null) return null;
+        var previous = current == null || !mapping.containsKey(MongoPipelineRunAttempt.FIELD) ? null
+                : MongoPipelineRunAttempt.attach(mapping, decode(current)).runAttempt();
+        if (analytics.startingAt() != null) {
+            boolean retry = previous != null && (previous.stoppedAfterFailure() || startFailure(current).isPresent());
+            return PipelineRunAttempt.started(analytics.startingAt(), retry ? previous : null, analytics.dimensions());
+        }
+        if (desired.targetState() == PipelineState.STOPPED && previous != null) {
+            return analytics.stoppedAfterFailure() || startFailure(current).isPresent() ? previous.afterFailedStop() : null;
+        }
+        return previous;
     }
     static void recreate(ClientSession session,MongoDatabase database,PipelineIntentScope old,PipelineIntentScope next) {
         var table=SystemCollections.PIPELINE_INTENTS.on(database);var row=table.find(session,new Document("_id",old.pipelineId())).first();if(row==null)return;

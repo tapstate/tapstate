@@ -31,16 +31,29 @@ final class AssistantWizardJson {
     private static final String FIELDS = "fields";
     private static final String SOFT_DELETE = "softDelete";
     private static final String OR_ON = "orOn";
+    private static final String UNION = "union";
+    private static final String DESTINATION_ON_FULL_LOAD = "destinationOnFullLoad";
+    private static final String ON_FULL_LOAD = "onFullLoad";
+    private static final String ON_FULL_LOAD_SNAKE = "on_full_load";
     private AssistantWizardJson() { }
     static void validateViewShape(Map<String, Object> view) {
         requireList(view, "relations");
         requireList(view, TRANSFORMS);
+        validateDestinationOnFullLoad(view);
         Map<String, Object> root = requireObject(view.get("root"));
         requireList(root, "keys");
         requireList(root, "columns");
         validateTransforms(requireList(root, TRANSFORMS));
         validateRelations(requireList(view, "relations"), 0, new int[1]);
         validateTransforms(requireList(view, TRANSFORMS));
+    }
+
+    private static void validateDestinationOnFullLoad(Map<String, Object> view) {
+        Object raw = view.get(DESTINATION_ON_FULL_LOAD);
+        if (raw == null) return;
+        if (!(raw instanceof String policy) || !List.of("", "append", "clear", "fail").contains(policy)) {
+            throw new IllegalArgumentException("invalid destinationOnFullLoad");
+        }
     }
     private static void validateRelations(List<?> relations, int depth, int[] count) {
         if (depth > PipelineDraftCompiler.MAX_WIZARD_RELATION_DEPTH && !relations.isEmpty()) {
@@ -60,9 +73,9 @@ final class AssistantWizardJson {
     private static void validateTransforms(List<?> transforms) {
         for (Object raw : transforms) {
             Map<String, Object> transform = requireObject(raw);
-            if ("union".equals(transform.get("type"))) {
+            if (UNION.equals(transform.get("type"))) {
                 Map<String, Object> config = requireObject(transform.get(CONFIG));
-                requireList(requireObject(config.get("union")), "from");
+                requireList(requireObject(config.get(UNION)), "from");
                 continue;
             }
             if (!"map".equals(transform.get("type"))) continue;
@@ -99,6 +112,10 @@ final class AssistantWizardJson {
         value.put("destinationSourceId", text(config.get(SOURCE_ID)));
         value.put("destinationTable", text(config.get(TABLE)));
         value.put("destinationWriteMode", text(config.getOrDefault("writeMode", "upsert")));
+        String onFullLoad = text(config.getOrDefault(ON_FULL_LOAD, config.get(ON_FULL_LOAD_SNAKE)));
+        if (!onFullLoad.isBlank()) {
+            value.put(DESTINATION_ON_FULL_LOAD, onFullLoad);
+        }
         return value;
     }
     static Map<String, Object> candidateView(Map<String, Object> wire) {
@@ -171,6 +188,11 @@ final class AssistantWizardJson {
         Map<String, Object> output = new LinkedHashMap<>(object(oldOutput.get(CONFIG)));
         output.put(SOURCE_ID, text(view.get("destinationSourceId"))); output.put(TABLE, text(view.get("destinationTable")));
         output.put("inputTable", text(root.get(TABLE))); output.put("writeMode", text(view.get("destinationWriteMode")));
+        String onFullLoad = text(view.get(DESTINATION_ON_FULL_LOAD));
+        if (!onFullLoad.isBlank()) {
+            output.remove(ON_FULL_LOAD_SNAKE);
+            output.put(ON_FULL_LOAD, onFullLoad);
+        }
         var nextRoot = Map.<String, Object>of("id", rootId, SOURCE_ID, text(root.get(SOURCE)),
                 TABLE, text(root.get(TABLE)), "key", list(root.get("keys")),
                 PRE_TRANSFORMS, writeTransforms(root.get(TRANSFORMS)));
@@ -300,7 +322,7 @@ final class AssistantWizardJson {
     }
     private static Map<String, Object> writeTransform(Map<String, Object> step) {
         String type = text(step.get("type"));
-        if (!List.of("filter", "map", "unwind", "js", "union").contains(type)) throw new IllegalArgumentException("unsupported transform kind");
+        if (!List.of("filter", "map", "unwind", "js", UNION, "aggregate").contains(type)) throw new IllegalArgumentException("unsupported transform kind");
         Map<String, Object> config = object(object(step.get(CONFIG)).get(type));
         var wire = Map.<String, Object>of("id", candidateId(step.get("id")), "type", type,
                 FIELDS, writeTransformFields(type, config));

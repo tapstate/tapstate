@@ -10,6 +10,7 @@ import io.tapstate.core.lifecycle.ObservationFailure;
 import io.tapstate.core.lifecycle.PipelineState;
 import io.tapstate.core.lifecycle.StateJson;
 import io.tapstate.spi.store.IoError;
+import io.tapstate.spi.store.PipelineRunAttempt;
 import io.tapstate.spi.store.StateStore;
 import io.tapstate.spi.store.StopReservation;
 import io.tapstate.spi.store.StopReservation.StopPermit;
@@ -124,10 +125,16 @@ final class MongoCachePipelineStateStore implements StateStore, StateStore.Metri
 
     private final MongoCachePipelineAccess access;
     private final MongoStructureProof structures;
+    private final PipelineRunAttempt runAttempt;
 
     MongoCachePipelineStateStore(MongoCachePipelineAccess access, MongoStructureProof structures) {
+        this(access, structures, null);
+    }
+
+    MongoCachePipelineStateStore(MongoCachePipelineAccess access, MongoStructureProof structures, PipelineRunAttempt runAttempt) {
         this.access = access;
         this.structures = structures;
+        this.runAttempt = runAttempt;
     }
 
     static void advanceFence(MongoDatabase database, ClientSession session, Document current,
@@ -293,6 +300,13 @@ final class MongoCachePipelineStateStore implements StateStore, StateStore.Metri
             }
             var previous = MongoStateStore.leaseRecovery(current);
             boolean failed = StateJson.of(PipelineState.FAILED).equals(nextStateJson);
+            boolean completed = StateJson.of(PipelineState.COMPLETED).equals(nextStateJson);
+            if ((failed || completed) && runAttempt != null && !runAttempt.stoppedAfterFailure()) {
+                values.append(MongoPipelineRunAttempt.TERMINAL_FIELD,
+                        MongoPipelineRunAttempt.terminal(runAttempt, epoch + 1, access.originalClaim()));
+            } else if (current.get(MongoPipelineRunAttempt.TERMINAL_FIELD) != null) {
+                values.append(MongoPipelineRunAttempt.TERMINAL_FIELD, null);
+            }
             if (previous != null && !failed) values.append("leaseRecovery", null);
             MongoResumeMetrics.transition(access, session, current, values, transition);
             access.updateState(session, current, values, true);

@@ -104,7 +104,8 @@ final class StoreBackedPipelineWriteTargets implements PipelineWriteTargets {
                                 discovery.apply(sourceDefinition))));
                     }
                     return Optional.of(new DesiredStore.StartPreparation(scope.scope(),
-                            PipelinePreparationInputs.of(scope.scope(), pipeline, sources, tables)));
+                            PipelinePreparationInputs.of(scope.scope(), pipeline, sources, tables),
+                            CloudProductOutcomes.plannedTaskDimensions(pipeline, sources.values())));
                 }, id -> captured.get(id).filter(SourceResource.class::isInstance).map(SourceResource.class::cast)
                         .filter(resolved -> id.equals(resolved.id())));
     }

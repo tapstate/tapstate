@@ -27,6 +27,10 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class PipelinePreviewControllerTest {
 
+    private static PipelinePreviewCommand parse(Map<?, ?> body) {
+        return PipelinePreviewController.parse(body, new ObjectMapper());
+    }
+
     @Test
     void readsARequestWithinTheByteLimit() throws IOException {
         byte[] body = {1, 2, 3, 4};
@@ -62,8 +66,25 @@ class PipelinePreviewControllerTest {
     }
 
     @Test
+    void previewAcceptsAnUnsavedViewRenameAndChecksTheSelectedNode() {
+        var view = Map.of("type", "view", "id", "newNode", "metadata", Map.of("viewId", "newView"));
+        var graph = Map.of("nodes", List.of(view), "edges", List.of(), "viewport", Map.of("x", 0, "y", 0, "zoom", 1));
+        var candidate = Map.of("pipelineId", "orders", "mode", "dag", "name", "orders", "graph", graph);
+        var selection = Map.of("nodeId", "newNode", "revision", 3, "candidate", candidate);
+        var request = Map.of("pipelineId", "orders", "outputId", "newView", "drafts", List.of(), "draftModel", selection);
+        var command = parse(request);
+        assertThat(command.draftModel().nodeId()).isEqualTo("newNode");
+        assertThat(command.draftModel().revision()).isEqualTo(3);
+        assertThat(command.draftModel().candidateViewId()).isEqualTo("newView");
+        var wrong = Map.of("nodeId", "oldNode", "revision", 3, "candidate", candidate);
+        assertThatThrownBy(() -> parse(
+                Map.of("pipelineId", "orders", "outputId", "newView", "drafts", List.of(), "draftModel", wrong)))
+                .isInstanceOf(TapstateException.class);
+    }
+
+    @Test
     void parsesOptionalPreviewFieldsAndDraftPreconditions() {
-        PipelinePreviewCommand command = PipelinePreviewController.parse(Map.of(
+        PipelinePreviewCommand command = parse(Map.of(
                 "pipelineId", "orders", "outputId", "mongo", "rootLimit", 20, "sampleId", "sample-a",
                 "drafts", List.of(Map.of("source", "editor", "content", "candidate",
                         "expectedContentHash", "abc123"))));
@@ -73,28 +94,28 @@ class PipelinePreviewControllerTest {
         assertThat(command.rootLimit()).isEqualTo(20);
         assertThat(command.sampleId()).isEqualTo("sample-a");
         assertThat(command.drafts()).containsExactly(new ArtifactDraft("editor", "candidate", "abc123"));
-        assertThat(PipelinePreviewController.parse(Map.of("pipelineId", "orders", "drafts", List.of()))
+        assertThat(parse(Map.of("pipelineId", "orders", "drafts", List.of()))
                 .outputId()).isNull();
     }
 
     @Test
     void refusesMalformedPreviewShapesUnknownFieldsAndInvalidIntegerValues() {
-        assertThatThrownBy(() -> PipelinePreviewController.parse(null)).isInstanceOf(TapstateException.class);
-        assertThatThrownBy(() -> PipelinePreviewController.parse(Map.of("pipelineId", "orders", "extra", true)))
+        assertThatThrownBy(() -> parse(null)).isInstanceOf(TapstateException.class);
+        assertThatThrownBy(() -> parse(Map.of("pipelineId", "orders", "extra", true)))
                 .isInstanceOf(TapstateException.class);
-        assertThatThrownBy(() -> PipelinePreviewController.parse(Map.of("pipelineId", " ")))
+        assertThatThrownBy(() -> parse(Map.of("pipelineId", " ")))
                 .isInstanceOf(TapstateException.class);
-        assertThatThrownBy(() -> PipelinePreviewController.parse(Map.of("pipelineId", "orders", "rootLimit", 1.5)))
+        assertThatThrownBy(() -> parse(Map.of("pipelineId", "orders", "rootLimit", 1.5)))
                 .isInstanceOf(TapstateException.class);
-        assertThatThrownBy(() -> PipelinePreviewController.parse(Map.of("pipelineId", "orders", "rootLimit", "2")))
+        assertThatThrownBy(() -> parse(Map.of("pipelineId", "orders", "rootLimit", "2")))
                 .isInstanceOf(TapstateException.class);
-        assertThatThrownBy(() -> PipelinePreviewController.parse(Map.of("pipelineId", "orders", "outputId", 3)))
+        assertThatThrownBy(() -> parse(Map.of("pipelineId", "orders", "outputId", 3)))
                 .isInstanceOf(TapstateException.class);
-        assertThatThrownBy(() -> PipelinePreviewController.parse(Map.of("pipelineId", "orders", "drafts", "bad")))
+        assertThatThrownBy(() -> parse(Map.of("pipelineId", "orders", "drafts", "bad")))
                 .isInstanceOf(TapstateException.class);
-        assertThatThrownBy(() -> PipelinePreviewController.parse(Map.of("pipelineId", "orders", "drafts",
+        assertThatThrownBy(() -> parse(Map.of("pipelineId", "orders", "drafts",
                 List.of("bad")))).isInstanceOf(TapstateException.class);
-        assertThatThrownBy(() -> PipelinePreviewController.parse(Map.of("pipelineId", "orders", "drafts",
+        assertThatThrownBy(() -> parse(Map.of("pipelineId", "orders", "drafts",
                 List.of(Map.of("content", "ok", "unexpected", true))))).isInstanceOf(TapstateException.class);
     }
 
@@ -149,6 +170,19 @@ class PipelinePreviewControllerTest {
             assertThat(payload.get("params")).isEqualTo(json.valueToTree(parameters));
             assertThat(payload.get("reason").asText()).isEqualTo(
                     io.tapstate.messages.MessageCatalog.bundled().render(definition.code(), parameters, locale).message());
+        }
+        var conflictDef = io.tapstate.core.common.PipelineDraftErrorDefinitions.REVISION_CONFLICT;
+        var conflictParams = Map.<String, Object>of("id", "orders");
+        var conflictFailure = new PipelinePreviewEvent("run", "candidate", 1, "run.failed", Instant.EPOCH,
+                Map.of("code", conflictDef.code(), "reason", "Original conflict", "params", conflictParams));
+        for (var locale : List.of(Locale.ENGLISH, Locale.SIMPLIFIED_CHINESE, Locale.TRADITIONAL_CHINESE)) {
+            var output = new ByteArrayOutputStream();
+            PipelinePreviewController.writeEvents(json, output, new TestSession(conflictFailure), locale);
+            var payload = json.readTree(output.toByteArray()).get("payload");
+            assertThat(payload.get("code").asText()).isEqualTo(conflictDef.code());
+            assertThat(payload.get("params")).isEqualTo(json.valueToTree(conflictParams));
+            assertThat(payload.get("reason").asText()).isEqualTo(
+                    io.tapstate.messages.MessageCatalog.bundled().render(conflictDef.code(), conflictParams, locale).message());
         }
     }
 
