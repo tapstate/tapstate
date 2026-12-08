@@ -455,7 +455,7 @@ public final class OpenAiCompatibleClient implements AiProviderClient {
         properties.put(WIZARD_PRIMARY_KEY, schemaArray(string,
                 "Canonical child row key fields (compiles to embed[].key). Required on every relation; provide the child table's key fields for new sub_array and sub_doc relations, or an empty array for flatten. Preserve existing relations' primaryKey (including [] on flatten, sub_rollup, or legacy arrayKey-only relations) unless editing that relation."));
         properties.put("arrayKey", schemaArray(string,
-                "Deprecated legacy array identity fields. Omit for new relations and use primaryKey instead."));
+                "Deprecated legacy array identity fields. Omit for new relations and use primaryKey instead; preserve existing arrayKey on unchanged relations."));
         properties.put("targetField", string);
         properties.put("key", string);
         properties.put(WIZARD_PARENT_KEY, string);

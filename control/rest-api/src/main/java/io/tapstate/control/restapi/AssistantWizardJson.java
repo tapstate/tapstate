@@ -333,10 +333,12 @@ final class AssistantWizardJson {
                 && text(current.get(PATH)).isBlank()) {
             current.put(SHAPE, ROLLUP);
             current.put(PATH, null);
-            current.put(ARRAY_KEY, list(previous.get(ARRAY_KEY)));
         }
-        if (previous.get(ROLLUP) != null && holdsRows(text(current.get(SHAPE)))) {
-            current.put(ROLLUP, previous.get(ROLLUP));
+        if (holdsRows(text(previous.get(SHAPE))) && holdsRows(text(current.get(SHAPE)))) {
+            if (previous.get(ROLLUP) != null) current.put(ROLLUP, previous.get(ROLLUP));
+            if (list(current.get(ARRAY_KEY)).isEmpty() && !list(previous.get(ARRAY_KEY)).isEmpty()) {
+                current.put(ARRAY_KEY, list(previous.get(ARRAY_KEY)));
+            }
         }
     }
 

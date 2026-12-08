@@ -351,6 +351,42 @@ class AssistantWizardJsonTest {
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("invalid relation kind");
     }
+
+    @Test void preservesExistingArrayKeyOnRowHoldingRelationsWhenCandidateOmitsIt() {
+        for (List<String> relationKey : List.of(List.of("order_id"), List.<String>of())) {
+            Map<String, Object> arrayRelation = Map.of("shape", "array", "path", "items",
+                    "key", relationKey, "arrayKey", List.of("item_id"),
+                    "on", List.of(Map.of("childField", "order_id", "parentField", "id")));
+            Map<String, Object> original = Map.of(
+                    "root", Map.of("id", "root", "sourceId", "src", "table", "orders", "key", List.of("id"), "preTransforms", List.of()),
+                    "related", List.of(Map.of("id", "items", "parentId", "root", "sourceId", "src", "table", "order_items",
+                            "relation", arrayRelation, "preTransforms", List.of())),
+                    "transforms", List.of(),
+                    "output", Map.of("kind", "atlas", "config", Map.of(
+                            "sourceId", "dst", "table", "orders", "inputTable", "orders", "writeMode", "upsert")));
+
+            Map<String, Object> proposal = AssistantWizardJson.view(original);
+            Map<String, Object> itemView = new LinkedHashMap<>(AssistantWizardJson.object(
+                    AssistantWizardJson.list(proposal.get("relations")).getFirst()));
+            itemView.remove("arrayKey");
+            proposal.put("relations", List.of(itemView));
+
+            Map<String, Object> wired = AssistantWizardJson.wire(proposal, original);
+            Map<String, Object> wiredRelation = AssistantWizardJson.object(
+                    AssistantWizardJson.object(AssistantWizardJson.list(wired.get("related")).getFirst()).get("relation"));
+            assertThat(wiredRelation).containsEntry("key", relationKey)
+                    .containsEntry("arrayKey", List.of("item_id"));
+
+            Map<String, Object> replaced = new LinkedHashMap<>(itemView);
+            replaced.put("arrayKey", List.of("line_no"));
+            Map<String, Object> replacedProposal = new LinkedHashMap<>(proposal);
+            replacedProposal.put("relations", List.of(replaced));
+            Map<String, Object> replacedRelation = AssistantWizardJson.object(AssistantWizardJson.object(
+                    AssistantWizardJson.list(AssistantWizardJson.wire(replacedProposal, original).get("related"))
+                            .getFirst()).get("relation"));
+            assertThat(replacedRelation).containsEntry("arrayKey", List.of("line_no"));
+        }
+    }
     @Test void mapTransformsRoundTripLiteralRenameComputeAndDeleteValues() {
         Map<String, Object> wizard = Map.of("root", Map.of("id", "root", "sourceId", "orders", "table", "orders", "key", List.of("id"), "preTransforms", List.of()),
                 "related", List.of(),
