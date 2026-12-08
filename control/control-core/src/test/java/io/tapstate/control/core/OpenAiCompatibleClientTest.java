@@ -804,19 +804,28 @@ class OpenAiCompatibleClientTest {
             Map<String, Object> request = captured.get();
             List<Map<String, Object>> messages = (List<Map<String, Object>>) request.get("messages");
             assertThat(String.valueOf(messages.getFirst().get("content")))
-                    .contains("destinationMatchFields", "Do not set legacy arrayKey for new relations");
+                    .contains("destinationMatchFields", "destinationMatchFieldsByTable",
+                            "set destinationMatchFieldsByTable to an empty object",
+                            "required on every relation", "empty array for flatten",
+                            "Do not set legacy arrayKey for new relations");
             List<Map<String, Object>> tools = (List<Map<String, Object>>) request.get("tools");
             Map<String, Object> function = (Map<String, Object>) tools.getFirst().get("function");
             Map<String, Object> parameters = (Map<String, Object>) function.get("parameters");
             Map<String, Object> candidateWizard = (Map<String, Object>)
                     ((Map<String, Object>) parameters.get("properties")).get("candidateWizard");
             Map<String, Object> properties = (Map<String, Object>) candidateWizard.get("properties");
-            assertThat((List<String>) candidateWizard.get("required")).doesNotContain("destinationMatchFields");
+            assertThat((List<String>) candidateWizard.get("required"))
+                    .doesNotContain("destinationMatchFields", "destinationMatchFieldsByTable");
             Map<String, Object> matchFields = (Map<String, Object>) properties.get("destinationMatchFields");
             assertThat(matchFields).containsEntry("type", "array")
                     .containsEntry("items", Map.of("type", "string"));
             assertThat(String.valueOf(matchFields.get("description")))
                     .contains("upsert", "Omit to preserve");
+            Map<String, Object> matchFieldsByTable = (Map<String, Object>) properties.get("destinationMatchFieldsByTable");
+            assertThat(matchFieldsByTable).containsEntry("type", "object")
+                    .containsEntry("additionalProperties", Map.of("type", "array", "items", Map.of("type", "string")));
+            assertThat(String.valueOf(matchFieldsByTable.get("description")))
+                    .contains("Omit to preserve", "empty object");
 
             Map<String, Object> relation = (Map<String, Object>)
                     ((Map<String, Object>) properties.get("relations")).get("items");
@@ -829,7 +838,7 @@ class OpenAiCompatibleClientTest {
                 assertThat(primaryKey).containsEntry("type", "array")
                         .containsEntry("items", Map.of("type", "string"));
                 assertThat(String.valueOf(primaryKey.get("description")))
-                        .contains("embed[].key", "sub_array");
+                        .contains("embed[].key", "Required on every relation", "sub_array", "flatten");
                 Map<String, Object> arrayKey = (Map<String, Object>) relationProperties.get("arrayKey");
                 assertThat(arrayKey).containsEntry("type", "array")
                         .containsEntry("items", Map.of("type", "string"));

@@ -198,10 +198,10 @@ class AssistantWizardJsonTest {
         Map<String, Object> clearedCandidate = AssistantWizardJson.candidateView(clearedWire);
         assertThat(clearedCandidate)
                 .containsEntry("destinationMatchFields", List.of())
-                .doesNotContainKey("destinationMatchFieldsByTable");
+                .containsEntry("destinationMatchFieldsByTable", Map.of());
         assertThat(AssistantWizardJson.object(AssistantWizardJson.object(
                 AssistantWizardJson.wire(clearedCandidate, baseWizard).get("output")).get("config")))
-                .doesNotContainKeys("matchFields", "match_fields");
+                .doesNotContainKeys("matchFields", "match_fields", "matchFieldsByTable", "match_fields_by_table");
 
         for (Object invalidFields : List.of("tenant_id", List.of(123), List.of("  "), List.of("id", "id"))) {
             Map<String, Object> badView = new LinkedHashMap<>(readView);

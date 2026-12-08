@@ -338,14 +338,14 @@ public final class OpenAiCompatibleClient implements AiProviderClient {
                     + "For a concrete request to create or change the pipeline, return a proposal by calling propose_pipeline. "
                     + "Copy the complete currentWizard and change only the requested fields. Preserve existing IDs, root source, table, keys, relations, transforms, and an unfinished destination unless the user asks to change them. "
                     + "candidateWizard must use the complete Builder view shape: root, relations, transforms, destinationSourceId, destinationTable, and destinationWriteMode. "
-                    + "Each relation is a nested Builder relation node with id, source, table, type (flatten, sub_array, or sub_doc), primaryKey (the canonical child row key fields; required for sub_array and sub_doc relations), conditions (one childKey/parentKey pair per join key), transforms, and children. Do not set legacy arrayKey for new relations. "
+                    + "Each relation is a nested Builder relation node with id, source, table, type (flatten, sub_array, or sub_doc), primaryKey (the canonical child row key fields; required on every relation, non-empty for sub_array and sub_doc, and may be an empty array for flatten), conditions (one childKey/parentKey pair per join key), transforms, and children. Do not set legacy arrayKey for new relations. "
                     + "Use type sub_array for one-to-many relationships; put the complete composite relationship in conditions, pairing every child field with its parent field. Put further related tables in children under their actual parent relation. "
                     + "For a map transform, config.map.fields is an array of {id, outputField, ruleType, value}; use ruleType rename and value $<sourceField> to copy a source field, and set passthroughUnlisted to true to keep every other field. "
                     + "Preserve config.map.softDelete exactly when present, including when fields is empty, unless the user asks to change or remove it. Use no leading or trailing whitespace for a new marker name. Remove the property to clear the soft-delete marker. "
                     + "For a union transform, config.union.from is an array of additional source-qualified table references such as sourceId.table. Use only tables in the supplied schema inventory and do not repeat an input already present in currentWizard. "
                     + "For a root-table row filter, add a filter step to root.transforms with a valid expression using the named field and value. "
                     + "For an aggregate transform on a configured destination, preserve destinationOnFullLoad when already clear or fail; never set destinationOnFullLoad to clear without the user's explicit choice; if the destination is configured without clear or fail and the user did not specify a full-load policy, ask whether to clear or fail on full load before proposing. "
-                    + "Omit destinationMatchFields to preserve the existing target match fields; set destinationMatchFields only for upsert mode when explicitly requested or when the default primary key does not apply, and set an empty array only to clear custom match fields. "
+                    + "Omit destinationMatchFields and destinationMatchFieldsByTable to preserve the existing target match fields and per-table overrides; set them only for upsert mode when explicitly requested or when the default primary key does not apply. To clear custom match fields back to default matching, set destinationMatchFields to an empty array and, when per-table overrides exist, set destinationMatchFieldsByTable to an empty object. "
                     + "Use only the supplied PostgreSQL and MySQL source/table/field inventory. Never invent a missing field, value, table, or destination. "
                     + "If a necessary detail is missing, ask only for that detail instead of proposing a guess. "
                     + "Do not answer a concrete edit request with instructions for editing manually.";
@@ -433,6 +433,10 @@ public final class OpenAiCompatibleClient implements AiProviderClient {
         wizardProperties.put("destinationWriteMode", string);
         wizardProperties.put("destinationMatchFields", schemaArray(string,
                 "Optional ordered target match fields for upsert mode. Omit to preserve the existing selection; set an empty array only to clear custom match fields; otherwise name a proven unique ordered key only when explicitly requested or when the default primary key does not apply."));
+        wizardProperties.put("destinationMatchFieldsByTable", Map.of(
+                JSON_TYPE, JSON_OBJECT,
+                "additionalProperties", schemaArray(string),
+                JSON_DESCRIPTION, "Optional per-table ordered target match fields for upsert mode, keyed by final destination table name. Omit to preserve existing table overrides; set an empty object only to clear all table overrides."));
         wizardProperties.put("destinationOnFullLoad", Map.of(JSON_TYPE, JSON_STRING,
                 "enum", List.of("append", "clear", "fail"),
                 JSON_DESCRIPTION, "Optional destination full-load policy. Omit to preserve the existing policy; never set clear unless explicitly requested by the user."));
@@ -449,7 +453,7 @@ public final class OpenAiCompatibleClient implements AiProviderClient {
         properties.put("type", Map.of(JSON_TYPE, JSON_STRING, "enum", List.of("flatten", "sub_array", "sub_doc"),
                 JSON_DESCRIPTION, "Use sub_array for one-to-many relationships."));
         properties.put(WIZARD_PRIMARY_KEY, schemaArray(string,
-                "Canonical child row key fields (compiles to embed[].key). Provide the child table's key fields for sub_array and sub_doc relations."));
+                "Canonical child row key fields (compiles to embed[].key). Required on every relation; provide the child table's key fields for sub_array and sub_doc relations, or an empty array for flatten when no key is needed."));
         properties.put("arrayKey", schemaArray(string,
                 "Deprecated legacy array identity fields. Omit for new relations and use primaryKey instead."));
         properties.put("targetField", string);

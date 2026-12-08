@@ -306,8 +306,9 @@ class OnPremAiProviderSettingsIT {
                 var candidateSchema = (Map<?, ?>) ((Map<?, ?>) toolParams.get("properties")).get("candidateWizard");
                 var candidateProps = (Map<?, ?>) candidateSchema.get("properties");
                 assertThat(candidateProps.containsKey("destinationMatchFields")).isTrue();
+                assertThat(candidateProps.containsKey("destinationMatchFieldsByTable")).isTrue();
                 assertThat(((List<?>) candidateSchema.get("required")).stream().map(String::valueOf).toList())
-                        .doesNotContain("destinationMatchFields");
+                        .doesNotContain("destinationMatchFields", "destinationMatchFieldsByTable");
                 var relationSchema = (Map<?, ?>) ((Map<?, ?>) candidateProps.get("relations")).get("items");
                 assertThat(((List<?>) relationSchema.get("required")).stream().map(String::valueOf).toList())
                         .contains("primaryKey").doesNotContain("arrayKey");

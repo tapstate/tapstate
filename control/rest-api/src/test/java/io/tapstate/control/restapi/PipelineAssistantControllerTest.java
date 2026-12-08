@@ -1184,9 +1184,19 @@ class PipelineAssistantControllerTest {
         assertThat(clearedResult).containsEntry("valid", true);
         assertThat(AssistantWizardJson.object(clearedResult.get("candidateWizard")))
                 .containsEntry("destinationMatchFields", List.of())
-                .doesNotContainKey("destinationMatchFieldsByTable");
+                .containsEntry("destinationMatchFieldsByTable", Map.of());
         assertThat(String.valueOf(AssistantWizardJson.object(clearedResult.get("diff")).get("after")))
                 .doesNotContain("match_fields");
+
+        Map<String, Object> flattenProposal = new java.util.LinkedHashMap<>(cleared);
+        flattenProposal.put("relations", List.of(Map.ofEntries(
+                Map.entry("id", "item_flat"), Map.entry("source", "src"), Map.entry("table", "order_items"),
+                Map.entry("type", "flatten"), Map.entry("primaryKey", List.of()),
+                Map.entry("targetField", ""), Map.entry("key", "order_id"), Map.entry("parentKey", "id"),
+                Map.entry("parentTable", "orders"),
+                Map.entry("conditions", List.of(Map.of("childKey", "order_id", "parentKey", "id"))),
+                Map.entry("transforms", List.of()), Map.entry("children", List.of()))));
+        assertThat(controller.validate("orders", 1, flattenProposal)).containsEntry("valid", true);
 
         Map<String, Object> invalidMode = new java.util.LinkedHashMap<>(proposal);
         invalidMode.put("destinationWriteMode", "append");
