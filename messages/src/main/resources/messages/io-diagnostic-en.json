@@ -172,8 +172,8 @@
     "solution": "Read the current pipeline definition and draft to verify whether the original change took effect before retrying."
   },
   "TS0480043": {
-    "message": "Pipeline '{pipeline}' stopped because a target key change may have committed before its acknowledgement was saved.",
-    "solution": "Keep the pipeline stopped with its state retained. Restart can proceed when the saved source position and all original writers cover the change. If that evidence is missing, rebuild from the source into an independent target, verify it has caught up, then switch consumers."
+    "message": "Tapstate cannot safely retry updates for pipeline '{pipeline}'. The original key may be missing, and the target may already contain changes from the update.",
+    "solution": "Stop the pipeline and keep its saved progress. Do not reset the pipeline or clear the target. Ask your deployment administrator to check the saved source position and target write confirmations. If they cannot verify a safe restart, rebuild from the source into an independent target, verify it has caught up, then switch consumers."
   },
   "TS0480044": {
     "message": "Pipeline '{pipeline}' stopped before dispatch because its installation does not support key moves.",

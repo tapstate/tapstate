@@ -575,12 +575,15 @@ snapshot and select **clear** for every sync target (`on_full_load: clear`).
 CDC-only mode and mixed clear/append policies cannot establish a fresh copy.
 After the rebuild, use `stop <pipeline-id> --keep-state` for a normal restart.
 
-### Recover after a target key change loses its acknowledgement
+### A possible key change blocks safe recovery
 
-`TS0480043` means a target row may already have moved to its new key. A later
-row can reuse the old key. Replaying the update against that key could then
-change the later row. Keep the pipeline's state and target available for
-inspection. To stop it explicitly in the CLI, use `stop <pipeline-id> --keep-state`.
+`TS0480043` means Tapstate could not verify that replay is safe. An ordinary
+update can trigger this protection if the source did not supply the original
+key. The target may contain none, some, or all of the affected changes.
+An actual key change can also trigger the protection. A later row can reuse
+the old key, and replaying the update could then change that later row.
+Keep the pipeline's saved progress and target available for inspection. To
+stop it in the CLI, use `stop <pipeline-id> --keep-state`.
 If a reset of that stopped pipeline returns HTTP 409 with `TS0480043`, the
 original stop remains in effect. Tapstate retains the source cursor and pending
 batches so it can check the original write on restart.

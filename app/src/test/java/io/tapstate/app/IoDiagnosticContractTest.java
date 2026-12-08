@@ -8,6 +8,13 @@ import java.util.*;
 import static org.assertj.core.api.Assertions.*;
 
 class IoDiagnosticContractTest {
+    @Test void keyMoveRecoveryRefusalExplainsMissingOldKeysAndHowToPreserveProgress() {
+        var text = MessageCatalog.bundled().render(IoError.KEY_MOVE_RECOVERY_UNCERTAIN.code(),
+                Map.of("pipeline", "orders"), Locale.ENGLISH);
+        assertThat(text.message()).contains("orders", "original key", "may already");
+        assertThat(text.solution()).contains("keep its saved progress", "Do not reset", "independent target");
+    }
+
     @Test void definitionsKeepParametersSeverityAndHistoricalRecovery() {
         var commitOutcomeUnknown = IoError.PIPELINE_COMMIT_OUTCOME_UNKNOWN;
         assertThat(commitOutcomeUnknown.code()).isEqualTo("TS0480042");
