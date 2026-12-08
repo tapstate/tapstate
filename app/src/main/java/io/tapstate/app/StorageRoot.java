@@ -610,9 +610,9 @@ final class StorageRoot implements AutoCloseable {
             // Reload the saved encrypted definition and its trust material; a probe's live client is never adopted.
             var source = configuration.artifacts().get(committed.binding().defaultSourceId())
                     .filter(SourceResource.class::isInstance).map(SourceResource.class::cast).orElseThrow(StorageRuntime::unavailable);
-            if (!Set.of("mongodb", "mongodb-atlas").contains(source.connector()))
+            if (!(source.config().get("uri") instanceof String)
+                    || !Set.of("mongodb", "mongodb-atlas").contains(source.connector()))
                 throw StorageRuntime.unavailable();
-            var master = master(source);
             active.run();
             if (committed.firstCreation().isPresent() && attemptedCreation != committed.firstCreation().orElseThrow()) {
                 attemptedCreation = committed.firstCreation().orElseThrow();

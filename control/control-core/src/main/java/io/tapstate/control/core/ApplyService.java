@@ -359,13 +359,13 @@ public final class ApplyService {
     private record PublicationReads(ArtifactStore.ReadableInventory inventory, Resource previous,
             Optional<String> managedSource, Map<String, Optional<DiscoveredSourceModel>> models) {}
 
-    private CandidateWorkspacePlan planResourcesAndWorkspace( // NOSONAR java:S3776 — method predates this PR; one-line connector-condition edit did not change its structure.
+    private CandidateWorkspacePlan planResourcesAndWorkspace(
             List<Resource> submitted, Map<String, String> preconditions, ValidationScope validationScope,
             PublicationReads publication) {
         return planResourcesAndWorkspace(submitted, preconditions, validationScope, publication, true);
     }
 
-    private CandidateWorkspacePlan planResourcesAndWorkspace(
+    private CandidateWorkspacePlan planResourcesAndWorkspace( // NOSONAR java:S3776 — method predates this PR; one-line connector-condition edit did not change its structure.
             List<Resource> requested, Map<String, String> preconditions, ValidationScope validationScope,
             PublicationReads publication, boolean verifyMatchFields) {
         Objects.requireNonNull(requested, "submitted");
