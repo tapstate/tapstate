@@ -29,10 +29,22 @@ import java.util.function.Function;
 public final class ConnectionTestService {
 
     private java.util.function.Consumer<ConnectionTestResult> publishedResult = ignored -> {};
+    private java.util.function.BiFunction<String, AnalyticsRetry, RequestedTest> requestedTest;
 
     public ConnectionTestService onPublishedResult(java.util.function.Consumer<ConnectionTestResult> listener) {
         publishedResult = Objects.requireNonNull(listener);
         return this;
+    }
+
+    public ConnectionTestService onRequestedTest(java.util.function.BiFunction<String, AnalyticsRetry, RequestedTest> observer) {
+        requestedTest = Objects.requireNonNull(observer);
+        return this;
+    }
+
+    public interface RequestedTest {
+        void completed(ConnectionTestResult result);
+        void refused(TapstateException failure);
+        default void failedUnexpectedly() {}
     }
 
     /** Optional runtime-local observation; it never adds fields to the persisted test report. */
@@ -113,21 +125,33 @@ public final class ConnectionTestService {
      */
     public ConnectionTestReport test(
             String connectionId, String connectorId, Map<String, Object> settings, String principal) {
-        return test(connectionId, connectorId, settings, principal, false);
+        return test(connectionId, connectorId, settings, principal, false, null);
     }
 
     /** The explicit connection-test verb counts a published result once, including when it joins an internal probe. */
     public ConnectionTestReport testDataSource(String connectionId, String connectorId, Map<String, Object> settings, String principal) {
-        return test(connectionId, connectorId, settings, principal, true);
+        return testDataSource(connectionId, connectorId, settings, principal, null);
+    }
+
+    public ConnectionTestReport testDataSource(String connectionId, String connectorId, Map<String, Object> settings,
+            String principal, AnalyticsRetry retry) {
+        return test(connectionId, connectorId, settings, principal, true, retry);
     }
 
     private ConnectionTestReport test(String connectionId, String connectorId, Map<String, Object> settings,
-            String principal, boolean userRequested) {
+            String principal, boolean userRequested, AnalyticsRetry retry) {
         var resolved = sourceConnections.resolveWithSecrets(connectionId, connectorId, settings);
         var config = resolved.config();
         if (!observer.manages(config)) {
-            var result = execute(resolved, principal);
-            if (userRequested) publishedResult.accept(result);
+            var requested = userRequested && requestedTest != null ? requestedTest.apply(config.connectorId(), retry) : null;
+            ConnectionTestResult result;
+            try {
+                result = execute(resolved, principal);
+            } catch (RuntimeException failure) {
+                reportRequestedTest(requested, null, failure);
+                throw failure;
+            }
+            if (userRequested) reportRequestedTest(requested, result, null);
             return ConnectionTestReport.from(result);
         }
         Flight captured;
@@ -139,15 +163,17 @@ public final class ConnectionTestService {
             if (!captured.connection().equals(config)) throw new TapstateException(ControlError.MALFORMED_REQUEST,
                     Map.of("reason", "another connection test is using different settings"), null);
         }
-        if (owner) {
-            try {
-                captured.result().complete(execute(resolved, principal));
-            } catch (RuntimeException | Error failure) {
-                captured.result().completeExceptionally(failure);
-                throw failure;
-            } finally {
-                synchronized (this) { if (defaultFlight == captured) defaultFlight = null; }
+        try {
+            if (userRequested && requestedTest != null && captured.counted().compareAndSet(false, true)) {
+                var requested = requestedTest.apply(config.connectorId(), retry);
+                captured.result().whenComplete((result, failure) -> reportRequestedTest(requested, result, failure));
             }
+            if (owner) captured.result().complete(execute(resolved, principal));
+        } catch (RuntimeException | Error failure) {
+            if (owner) captured.result().completeExceptionally(failure);
+            throw failure;
+        } finally {
+            if (owner) synchronized (this) { if (defaultFlight == captured) defaultFlight = null; }
         }
         try {
             var result = captured.result().join();
@@ -157,6 +183,16 @@ public final class ConnectionTestService {
             if (failed.getCause() instanceof RuntimeException runtime) throw runtime;
             if (failed.getCause() instanceof Error error) throw error;
             throw failed;
+        }
+    }
+
+    private void reportRequestedTest(RequestedTest attempt, ConnectionTestResult result, Throwable failure) {
+        if (result != null) {
+            if (attempt == null) publishedResult.accept(result);
+            else attempt.completed(result);
+        } else if (attempt != null) {
+            if (failure instanceof TapstateException refused) attempt.refused(refused);
+            else if (failure instanceof RuntimeException) attempt.failedUnexpectedly();
         }
     }
 

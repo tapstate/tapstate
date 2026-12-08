@@ -78,6 +78,22 @@ class MongoCacheSchemaStoreIT {
         });
     }
 
+    @Test void discoveryFeedOnlyEmitsPublishedEnvelopesForTheCurrentCacheOwner() {
+        withFixture(f -> {
+            var store = f.store();
+            try (var publications = store.watchPublications()) {
+                store.save(discovery("ours", "initial", 1));
+                assertThat(publications.poll()).containsExactly("ours");
+                var foreign = new Document(f.envelope("ours")).append("_id", "foreign");
+                foreign.get("cacheScope", Document.class).put("cacheIncarnation", "another-owner");
+                f.rows().insertOne(new Document("_id", "foreign"));
+                f.rows().replaceOne(new Document("_id", "foreign"), foreign);
+                store.save(discovery("other-source", "current", 2));
+                assertThat(publications.poll()).containsExactly("other-source");
+            }
+        });
+    }
+
     @Test void anEmptyCompleteDiscoveryIsDistinctFromAnUnpublishedPendingEnvelope() {
         withFixture(f -> {
             var empty = new DiscoveredSourceModel("source-a", "example", 1L, new SourceModel(List.of()));
