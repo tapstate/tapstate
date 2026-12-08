@@ -107,6 +107,19 @@ class MysqlResumeOffsetTest {
     }
 
     @Test
+    void aCapabilityProbeCanRebindAnExistingReaderWithoutAllocatingOne() throws Exception {
+        Object offset = offset("recorded", Map.of("{\"server\":\"recorded\"}", "coordinate"));
+        var state = new InMemoryStateMap();
+        var notes = new PdkCdcCapabilityProbe.ReadOnlyNotes(state);
+
+        assertThat(MysqlResumeOffset.forReader("mysql", offset, notes, () -> PARSER, false)).isNull();
+        assertThat(state.get("SERVER_NAME")).isNull();
+        state.put("SERVER_NAME", "existing-reader");
+        var prepared = MysqlResumeOffset.forReader("mysql", offset, notes, () -> PARSER, false);
+        assertThat(document(prepared)).isEqualTo(document(adapt(offset, state)));
+    }
+
+    @Test
     void anOffsetWhosePartitionDisagreesWithItsNameIsRefusedInsteadOfGuessed() throws Exception {
         Object offset = offset("recorded", Map.of("{\"server\":\"someone-else\"}", "coordinate"));
         InMemoryStateMap state = new InMemoryStateMap();

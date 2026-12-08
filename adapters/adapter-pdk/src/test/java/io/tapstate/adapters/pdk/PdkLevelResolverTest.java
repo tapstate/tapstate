@@ -75,6 +75,17 @@ class PdkLevelResolverTest {
         assertThat(PdkApiLevels.baseVersion("2.0.8-20260609.043233-3")).isEqualTo("2.0.8");
     }
 
+    @Test
+    void thePublishedProbeContractRaisesTheHostLevelWithoutRenumberingOlderConnectors() {
+        assertThat(ENGINE).isEqualTo(3);
+        for (String version : new String[] {"2.0.12", "2.0.12-SNAPSHOT", "2.0.12-20261208.095750-5"}) {
+            assertThat(PdkApiLevels.allows("2.0.11", version)).isFalse();
+            assertThat(PdkLevelResolver.resolve(version, null).requiredLevel()).as(version).isEqualTo(3);
+            assertThat(PdkLevelResolver.resolve(version, null).outcome()).as(version).isEqualTo(LevelOutcome.COMPATIBLE);
+        }
+        assertThat(PdkApiLevels.allows("2.0.12", "2.0.11")).isTrue();
+    }
+
     // ---- precedence: an explicit level wins over the version ----
 
     @Test

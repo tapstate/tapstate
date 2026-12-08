@@ -9,7 +9,9 @@ import io.tapstate.core.common.RetryWindow;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.spi.store.RetrySettingsStore;
 import io.tapdata.pdk.apis.functions.PDKMethod;
+import io.tapstate.core.event.CdcEventCapability;
 import io.tapstate.core.event.Envelope;
+import io.tapstate.core.event.Op;
 import io.tapstate.spi.capture.CaptureBatch;
 import io.tapstate.core.model.PipelineNode;
 import io.tapstate.spi.capture.CaptureConfig;
@@ -560,6 +562,39 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
 
     }
 
+    @Override
+    public Map<String, Map<Op, CdcEventCapability>> cdcCapabilities(CaptureConfig config, CaptureStart start) {
+        if (config.streams().isEmpty()) return Map.of();
+        try (var connector = openConfigured(config, config.node(), config.sharedNotes())) {
+            var callback = connector.functions().getCdcEventCapabilitiesFunction();
+            if (callback == null || connector.functions().getStreamReadFunction() == null
+                    || (startAt(start) != null && connector.functions().getTimestampToStreamOffsetFunction() == null)) {
+                return Map.of();
+            }
+            var context = connector.context();
+            context.setStateMap(new PdkCdcCapabilityProbe.ReadOnlyNotes(context.getStateMap()));
+            context.setGlobalStateMap(new PdkCdcCapabilityProbe.ReadOnlyNotes(context.getGlobalStateMap()));
+            return connector.underLoader(() -> {
+                boolean resumed = start instanceof CaptureStart.Resume;
+                var resume = resumed ? ((CaptureStart.Resume) start).position() : null;
+                var offset = readerOffset(connector, resumeOffset(connector, resume), resumed, false);
+                if (resumed && offset == null) return Map.of();
+                var request = PdkCdcCapabilityProbe.request(config.streams(), start, offset, cutoff(start), BATCH_SIZE);
+                return PdkCdcCapabilityProbe.resolve(config.streams(), callback.probe(context, request));
+            });
+        } catch (TapstateException | io.tapdata.exception.TapCodeException unavailable) {
+            return Map.of();
+        } catch (InterruptedException cancelled) {
+            Thread.currentThread().interrupt();
+            return Map.of();
+        } catch (RuntimeException | Error failure) {
+            throw failure;
+        } catch (Throwable failure) {
+            throw new TapstateException(ConnectorError.CAPTURE_FAILED,
+                    Map.of(CONNECTOR, config.connectorId(), DETAIL, "the CDC capability probe failed"), null);
+        }
+    }
+
     /**
      * {@inheritDoc}
      *
@@ -602,10 +637,7 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
             // loop: the loop's catch-all delivers everything it catches as a coded connector read failure,
             // which would report "the source failed" for what is really a position this build cannot read.
             // It needs the connector's loader, not an inited connector, so this is the earliest point.
-            resumeAt = resumePosition != null
-                    ? ConnectorOffsetCodec.fromToken(connector.connectorId(), resumePosition.token(),
-                            connector.connector().getClass().getClassLoader())
-                    : null;
+            resumeAt = resumeOffset(connector, resumePosition);
         } catch (RuntimeException e) {
             openingFailed(connector, e);
             connector.close();closeObserver(connector);
@@ -618,11 +650,7 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
         CompletableFuture<Void> preflight = OracleLogMinerIdentifiers.appliesTo(config) || streamPreparer != null
                 ? new CompletableFuture<>() : null;
         CdcDelivery delivery = new CdcDelivery();
-        Instant cutoff = switch (start) {
-            case CaptureStart.At at -> at.instant();
-            case CaptureStart.Resume resume -> resume.pendingStartAt();
-            default -> null;
-        };
+        Instant cutoff = cutoff(start);
         var boundary = cutoff == null ? null : new InitialCdcBoundary(cutoff);
         var recovery = new StreamRecovery();
         Acknowledgements acknowledgements = new Acknowledgements(connector, listener,
@@ -1162,6 +1190,10 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
 
     private PdkConnector open(CaptureConfig config, PipelineNode node, SharedNotes notes) {
         retryFailedOpenCleanup();
+        return openConfigured(config, node, notes);
+    }
+
+    private PdkConnector openConfigured(CaptureConfig config, PipelineNode node, SharedNotes notes) {
         if (node != null || notes != null) {
             return PdkConnector.openPipelineSource(config.connectorId(), provisioner.resolve(config.connectorId()),
                     config.settings(), config.nodeConfig(), node, stateStore, notes, noteScopes);
@@ -1393,7 +1425,7 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
                 var callbackFailure = new AtomicReference<Throwable>();
                 StreamReadConsumer consumer = streamConsumer(connector, declared, listener,
                         acknowledgements, delivery, recovery, boundary, callbackFailure);
-                Object readerOffset = readerOffset(connector, startOffset, resumeAt != null);
+                Object readerOffset = readerOffset(connector, startOffset, resumeAt != null, true);
                 if (delivery.closed || !recovery.beginInvocation()) return null;
                 try { stream.streamRead(connector.context(), config.streams(), readerOffset, BATCH_SIZE, consumer); }
                 catch (Throwable failure) {
@@ -1619,9 +1651,22 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
                 && PdkReadRetry.prepare(connector, PDKMethod.SOURCE_STREAM_READ, failure).isPresent();
     }
 
-    private static Object readerOffset(PdkConnector connector, Object startOffset, boolean resumed) {
+    private static Object resumeOffset(PdkConnector connector, SourcePosition position) {
+        return position == null ? null : ConnectorOffsetCodec.fromToken(connector.connectorId(), position.token(),
+                connector.connector().getClass().getClassLoader());
+    }
+
+    private static Instant cutoff(CaptureStart start) {
+        return switch (start) {
+            case CaptureStart.At at -> at.instant();
+            case CaptureStart.Resume resume -> resume.pendingStartAt();
+            default -> null;
+        };
+    }
+
+    private static Object readerOffset(PdkConnector connector, Object startOffset, boolean resumed, boolean allocateIdentity) {
         Object reader = MysqlResumeOffset.forReader(connector.connectorId(), startOffset,
-                connector.context().getStateMap(), PdkJsonProvider::parser);
+                connector.context().getStateMap(), PdkJsonProvider::parser, allocateIdentity);
         return resumed ? PostgresResumeOffset.forReader(connector.connectorId(), reader,
                 PdkJsonProvider::parser) : reader;
     }

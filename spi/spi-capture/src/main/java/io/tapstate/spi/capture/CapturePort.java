@@ -1,7 +1,10 @@
 package io.tapstate.spi.capture;
 
 import io.tapstate.core.common.TapstateException;
+import io.tapstate.core.event.CdcEventCapability;
+import io.tapstate.core.event.Op;
 
+import java.util.Map;
 import java.util.Optional;
 
 /**
@@ -39,6 +42,13 @@ public interface CapturePort {
      * The returned subscription stops the stream when closed.
      */
     Subscription cdc(CaptureConfig config, CaptureStart start, CaptureListener listener);
+
+    /** Reads optional CDC evidence for the effective binding without opening or advancing the reader.
+     * A missing table or operation has unknown evidence. The caller owns the probe deadline.
+     */
+    default Map<String, Map<Op, CdcEventCapability>> cdcCapabilities(CaptureConfig config, CaptureStart start) {
+        return Map.of();
+    }
 
     /**
      * Tests the connection and returns what it found: the schema the source exposes and a small

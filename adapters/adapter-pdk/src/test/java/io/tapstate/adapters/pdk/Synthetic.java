@@ -283,6 +283,62 @@ final class Synthetic {
         return SyntheticJar.compileToJar(dir, "synthetic.TimestampEchoingSource", source);
     }
 
+    static Path cdcCapabilityProbeSource(Path dir, String channel) {
+        return SyntheticJar.compileToJar(dir, "synthetic.CapabilityProbe", """
+                package synthetic;
+                import io.tapdata.pdk.apis.TapConnector;
+                import io.tapdata.pdk.apis.context.TapConnectionContext;
+                import io.tapdata.pdk.apis.entity.ConnectionOptions;
+                import io.tapdata.pdk.apis.entity.TestItem;
+                import io.tapdata.pdk.apis.entity.cdc.*;
+                import io.tapdata.pdk.apis.functions.ConnectorFunctions;
+                import io.tapdata.entity.codec.TapCodecsRegistry;
+                import io.tapdata.entity.schema.TapTable;
+                import java.util.HashMap;
+                import java.util.List;
+                import java.util.Map;
+                import java.util.function.Consumer;
+
+                public class CapabilityProbe implements TapConnector {
+                    public void registerCapabilities(ConnectorFunctions functions, TapCodecsRegistry codecs) {
+                        functions.supportTimestampToStreamOffset((context, timestamp) -> { throw noEffects(); });
+                        functions.supportStreamRead((context, tables, offset, size, consumer) -> { throw noEffects(); });
+                        functions.supportCdcEventCapabilities((context, request) -> {
+                            if (!CdcEventCapabilitiesRequest.STREAM_READ.equals(request.getReadVariant())) {
+                                throw new AssertionError("Unexpected reader variant");
+                            }
+                            var start = request.getStartPosition();
+                            var options = request.getReadOptions();
+                            System.setProperty("%s", start.getKind() + ":" + start.getTimestampEpochMillis()
+                                    + ":" + start.getReaderOffset() + ":" + options.get("cutoffEpochMillis")
+                                    + ":" + options.get("batchSize") + ":" + request.getTableIds());
+                            if (request.getTableIds().contains("with-write")) context.getStateMap().put("test", 1);
+                            var full = new CdcEventCapability(CdcEventEmission.SUPPORTED, CdcBeforeImage.FULL);
+                            var malformed = new CdcEventCapability(CdcEventEmission.UNSUPPORTED, CdcBeforeImage.FULL);
+                            var overrides = new HashMap<String, Map<String, CdcEventCapability>>();
+                            overrides.put("t2", Map.of("UPDATE", malformed, "DELETE", full));
+                            overrides.put("t3", null);
+                            int version = request.getTableIds().contains("future-schema") ? 2 : 1;
+                            return new CdcEventCapabilitiesResult(version,
+                                    Map.of("UPDATE", full, "DELETE", full, "FUTURE_EVENT", full), overrides);
+                        });
+                    }
+
+                    private static AssertionError noEffects() {
+                        return new AssertionError("A capability probe started a source operation");
+                    }
+
+                    public void init(TapConnectionContext context) { throw noEffects(); }
+                    public void stop(TapConnectionContext context) { throw noEffects(); }
+                    public void discoverSchema(TapConnectionContext context, List<String> tables,
+                            int size, Consumer<List<TapTable>> consumer) { throw noEffects(); }
+                    public ConnectionOptions connectionTest(TapConnectionContext context,
+                            Consumer<TestItem> consumer) { throw noEffects(); }
+                    public int tableCount(TapConnectionContext context) { throw noEffects(); }
+                }
+                """.formatted(channel));
+    }
+
     /**
      * A source with no {@code timestampToStreamOffset} at all, but a working stream read: the shape a
      * connector has when it can follow changes yet cannot say which position an instant corresponds to.
