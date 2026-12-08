@@ -29,6 +29,8 @@ import io.tapstate.spi.store.WorkloadOwner;
 import io.tapstate.testsupport.RequiresDocker;
 import org.bson.Document;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.testcontainers.containers.MongoDBContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.utility.DockerImageName;
@@ -58,7 +60,10 @@ class MongoCacheClusterHistoryIT {
     private static final TransactionOptions PREPARATION = TransactionOptions.builder().readConcern(ReadConcern.LOCAL)
             .writeConcern(WriteConcern.MAJORITY.withJournal(true)).build();
 
-    @Test void aMissingQueueRootCannotBeRecreatedByReadingPreparedHistory() {
+    @ParameterizedTest
+    @EnumSource(value = SystemCollections.class, names = {"CACHE_CLUSTER_EXECUTION_PROFILES", "CACHE_CLUSTER_NODE_REGISTRY",
+            "CACHE_CLUSTER_CAPACITY_OCCUPANCY", "CACHE_CLUSTER_RECOVERY_QUEUE"})
+    void aMissingRootCannotBeRecreatedByReadingPreparedHistory(SystemCollections missing) {
         try (var client = MongoClients.create(MONGO.getReplicaSetUrl())) {
             var db = client.getDatabase("cluster_history_" + UUID.randomUUID().toString().replace("-", ""));
             assertThat(db.listCollectionNames().into(new ArrayList<>())).isEmpty();
@@ -82,19 +87,29 @@ class MongoCacheClusterHistoryIT {
                     return null;
                 }, TRANSACTION);
 
-                var key = new Document("_id", MongoPipelinePreparationFacts.scope(pipeline));
-                var queue = SystemCollections.CACHE_CLUSTER_RECOVERY_QUEUE.on(db);
-                assertThat(queue.deleteOne(key).getDeletedCount()).isEqualTo(1);
-                assertThatThrownBy(() -> session.withTransaction(
-                        () -> history.requirePipeline(session, pipeline, "original-pipeline"), TRANSACTION))
+                var root = missing.on(db);
+                assertThat(root.deleteOne(historyRootKey(missing, business, pipeline)).getDeletedCount()).isEqualTo(1);
+                assertThatThrownBy(() -> session.withTransaction(() -> {
+                    history.requireCluster(session, business, "original-business");
+                    return history.requirePipeline(session, pipeline, "original-pipeline");
+                }, TRANSACTION))
                         .isInstanceOfSatisfying(TapstateException.class, failure -> assertThat(failure.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE));
-                assertThat(queue.find(key).first()).isNull();
-                assertThat(SystemCollections.CACHE_CLUSTER_CAPACITY_OCCUPANCY.on(db).countDocuments(key)).isEqualTo(1);
+                for (var table : MongoCacheClusterHistory.TABLES) {
+                    assertThat(table.on(db).countDocuments(historyRootKey(table, business, pipeline)))
+                            .as("retained history root in %s", table.collectionName())
+                            .isEqualTo(table == missing ? 0L : 1L);
+                }
             } finally {
                 db.drop();
                 assertThat(client.listDatabaseNames().into(new ArrayList<>())).doesNotContain(db.getName());
             }
         }
+    }
+
+    private static Document historyRootKey(SystemCollections table, CacheBusinessScope business, PipelineIntentScope pipeline) {
+        return new Document("_id", table == SystemCollections.CACHE_CLUSTER_EXECUTION_PROFILES
+                || table == SystemCollections.CACHE_CLUSTER_NODE_REGISTRY
+                ? business.clusterId() : MongoPipelinePreparationFacts.scope(pipeline));
     }
 
     @Test void versionsOneAndTwoResumeTheSameCommittedBatchAndKeepTheOriginalPipelineFacts() throws Exception {
