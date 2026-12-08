@@ -28,7 +28,8 @@ public final class ValidationConfigurationService {
     public record Side(String nodeId,String sourceId,String database,String schema,String table,String modelVersion,String codecBinding,
             String countOperation,List<Field> fields,List<Candidate> candidates,boolean pipelineWriteKeyUnknown) {}
     public record Finding(String code,Map<String,String> params) {}
-    public record Mapping(String id,Side source,Side target,String readiness,List<Finding> findings) {}
+    public record Mapping(String id,Side source,Side target,String readiness,List<Finding> findings,
+                          List<ValidationEvaluation.Relation> relations,List<ValidationEvaluation.ReplayRule> replayRules) {}
     public record View(String method,String configurationRevision,String mappingRevision,String fingerprint,String comparisonFingerprint,List<Mapping> mappings,
             String premise,String conclusionScope,ValidationExecutionService.Context context) {}
     /** Owns all projected metadata until HTTP serialization has completed or failed. */
@@ -37,7 +38,8 @@ public final class ValidationConfigurationService {
         private Evaluation(ValidationEvaluation owner){this.owner=owner;var value=owner.view();
             view=new View(value.method(),value.configurationRevision(),value.mappingRevision(),value.fingerprint(),owner.comparison().map(ValidationTaskSpec::fingerprint).orElse(null),value.mappings().stream()
                     .map(mapping->new Mapping(mapping.id(),side(mapping.source()),side(mapping.target()),mapping.readiness().name(),
-                            mapping.findings().stream().map(finding->new Finding(finding.code(),finding.params())).toList())).toList(),value.premise(),value.conclusionScope(),ValidationExecutionService.Context.from(value.context()));}
+                            mapping.findings().stream().map(finding->new Finding(finding.code(),finding.params())).toList(),
+                            mapping.relations(),mapping.replayRules())).toList(),value.premise(),value.conclusionScope(),ValidationExecutionService.Context.from(value.context()));}
         public View view(){owner.requireCurrent();return view;}
         @Override public void close(){view=null;owner.close();}
     }

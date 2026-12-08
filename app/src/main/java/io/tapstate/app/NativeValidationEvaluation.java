@@ -58,10 +58,20 @@ final class NativeValidationEvaluation implements ValidationEvaluationProbe {
                 if(request.inspectMetadata())findings.add(new ValidationEvaluation.Finding(ValidationError.FULL_BINDING_UNVERIFIED.code(),
                         Map.of("node",output.output().id(),"field","output")));
                 var observed=actual.get(mapping.mappingId());
-                mappings.add(new ValidationEvaluation.Mapping(mapping.mappingId(),
-                        side(mapping.source(),observed==null?null:observed.source(),true),
-                        side(mapping.target(),observed==null?null:observed.target(),false),
-                        ValidationEvaluation.Readiness.WRITE_DISABLED,findings));
+                var source=side(mapping.source(),observed==null?null:observed.source(),true);
+                var target=side(mapping.target(),observed==null?null:observed.target(),false);
+                var evidence=scope.relations(mapping.mappingId());
+                var relations=evidence==null?List.<ValidationEvaluation.Relation>of():evidence.relations();
+                var replayRules=request.inspectMetadata()?replayRules(output,findings):List.<ValidationEvaluation.ReplayRule>of();
+                projected+=replayRules.stream().mapToLong(rule->256L+2L*(rule.node().length()+rule.kind().length()+rule.digest().length())).sum();
+                projected+=projectionBytes(source)+projectionBytes(target);
+                if(evidence!=null)projected+=evidence.retainedBytes();
+                projected+=findings.stream().flatMap(finding->finding.params().values().stream()).mapToLong(value->96L+2L*value.length()).sum();
+                if(evidence!=null)findings.addAll(evidence.findings());
+                if(projected>8L*1024*1024)throw new io.tapstate.core.common.TapstateException(ValidationError.VALUE_LIMIT_EXCEEDED,
+                        Map.of("limit","validation.evaluationProjection"),null);
+                mappings.add(new ValidationEvaluation.Mapping(mapping.mappingId(),source,target,
+                        ValidationEvaluation.Readiness.WRITE_DISABLED,findings,relations,replayRules));
             }
             var byId=new HashMap<String,ValidationEvaluation.Mapping>();mappings.forEach(mapping->byId.put(mapping.id(),mapping));
             var ordered=request.choices().stream().map(choice->byId.get(choice.mappingId())).toList();
@@ -70,6 +80,18 @@ final class NativeValidationEvaluation implements ValidationEvaluationProbe {
                     "INITIAL_SYNC_FINISHED_AND_BOTH_SIDES_STABLE","READ_OBSERVATIONS_NO_COMMON_TIME_SNAPSHOT",context.get());
             return new Evaluated(scope,view,compiled==null?null:compiled.comparison());
         }catch(RuntimeException|Error failed){scope.close();throw failed;}
+    }
+    private static List<ValidationEvaluation.ReplayRule> replayRules(io.tapstate.core.dsl.ValidationDeclarations.Inspection output,
+                                                                    List<ValidationEvaluation.Finding> findings){
+        var evidence=new ArrayList<ValidationEvaluation.ReplayRule>();
+        output.steps().values().stream().sorted(Comparator.comparing(io.tapstate.core.model.Step.Inline::id)).forEach(step->{
+            if(step.body() instanceof io.tapstate.core.model.TransformBody.Js script){
+                evidence.add(new ValidationEvaluation.ReplayRule(step.id(),"JS",
+                        io.tapstate.core.model.canonical.CanonicalHash.ofText(script.script())));
+                findings.add(new ValidationEvaluation.Finding(ValidationError.FULL_REPLAY_UNAVAILABLE.code(),Map.of("node",step.id())));
+            }
+        });
+        return evidence;
     }
     private static ValidationEvaluation.Finding writesDisabled(String pipeline){
         return new ValidationEvaluation.Finding(ValidationError.FULL_WRITE_DISABLED.code(),Map.of("pipeline",pipeline));

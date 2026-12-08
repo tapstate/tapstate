@@ -21,7 +21,15 @@ public final class ValidationReportService {
     public record Table(String node,String source,String database,String schema,String table,String modelVersion,String codecBinding) {}
     public record Component(List<String> path,String domain,List<String> logicalTypes,String numericPolicy) {}
     public record Keys(String confirmation,List<Component> source,List<Component> target) {}
-    public record Mapping(String id,String outputKind,String output,Table source,Table target,Keys keys) {}
+    public record ReadStrategy(String strategy,List<Component> physicalKey,String artifactHash,String capabilityHash) {}
+    public record DerivedComponent(String origin,String stepId,Component binding) {}
+    public record Relation(String id,String parentId,List<String> path,String shape,Table source,
+            List<Component> parentKey,List<Component> lookupKey,List<Component> sourceMemberKey,List<Component> targetMemberKey,
+            String artifactHash,String capabilityHash) {}
+    public record Rule(String stepId,String kind,String version,String digest) {}
+    public record Operator(ReadStrategy source,ReadStrategy target,List<DerivedComponent> comparisonKey,
+            List<Relation> relations,List<Rule> rules) {}
+    public record Mapping(String id,String outputKind,String output,Table source,Table target,Keys keys,Operator operator) {}
     public record Boundary(String readId,String contractVersion,String startedAt,String finishedAt) {}
     public record Count(String mapping,String output,String source,String target,String difference,Boundary sourceRead,Boundary targetRead) {}
     public record TableFailure(String mapping,String side,Failure failure) {}
@@ -99,7 +107,22 @@ public final class ValidationReportService {
                     :new Keys(keys.confirmationId(),keys.source().stream().map(ValidationReportService::component).toList(),
                             keys.target().stream().map(ValidationReportService::component).toList());
         }
-        return new Mapping(value.mappingId(),value.outputKind().name(),value.outputId(),table(value.source()),table(value.target()),projected);
+        return new Mapping(value.mappingId(),value.outputKind().name(),value.outputId(),table(value.source()),table(value.target()),projected,
+                value.operator()==null?null:operator(value.operator()));
+    }
+    private static Operator operator(ValidationOperatorBinding value){
+        var key=value.comparisonKey().stream().map(c->new DerivedComponent(c.origin().name(),c.stepId(),component(c.binding()))).toList();
+        var relations=value.relations().stream().map(r->new Relation(r.id(),r.parentId(),r.path(),r.shape().name(),table(r.source()),
+                components(r.parentKey()),components(r.lookupKey()),components(r.sourceMemberKey()),components(r.targetMemberKey()),
+                r.artifactHash(),r.capabilityHash())).toList();
+        var rules=value.rules().stream().map(r->new Rule(r.stepId(),r.kind(),r.version(),r.digest())).toList();
+        return new Operator(strategy(value.source()),strategy(value.target()),key,relations,rules);
+    }
+    private static ReadStrategy strategy(ValidationOperatorBinding.Side value){
+        return new ReadStrategy(value.strategy().name(),components(value.physicalKey()),value.artifactHash(),value.capabilityHash());
+    }
+    private static List<Component> components(List<ValidationKeyBinding.Component> values){
+        return values.stream().map(ValidationReportService::component).toList();
     }
     private static Table table(ValidationTaskSpec.Table value){return new Table(value.nodeId(),value.sourceId(),value.database(),value.schema(),value.table(),value.modelVersion(),value.codecBinding());}
     private static Component component(ValidationKeyBinding.Component value){return new Component(value.path(),value.domain().name(),value.logicalTypes().stream().sorted().toList(),value.numericPolicy().name());}

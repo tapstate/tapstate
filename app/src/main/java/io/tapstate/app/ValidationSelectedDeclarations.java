@@ -57,6 +57,7 @@ final class ValidationSelectedDeclarations {
         if(!required.equals(original.dependencyHashes().keySet()))throw invalid("dependencyClosure");
         var draft=new ArrayList<ValidationTaskSpec.Mapping>();
         var operators=new ArrayList<ValidationTaskSpec.Mapping>();
+        var operatorScopes=new HashSet<List<String>>();
         for(var choice:choices){
             var inspection=inspections.get(choice.outputId());
             if(!inspection.upstreamSourceIds().contains(choice.sourceId()))throw invalid("sourceScope");
@@ -66,6 +67,7 @@ final class ValidationSelectedDeclarations {
                     table(source.id(),source,choice.table()),table(choice.outputId(),target,TableRename.apply(choice.table(),inspection.sync().rename())),null);
             if(allowOperatorScope&&(inspection.view()!=null||!inspection.steps().isEmpty())) {
                 if(!SourceTableSelection.selectsTableName(source,choice.table()))throw invalid("sourceTableScope");
+                if(!operatorScopes.add(List.of(choice.outputId(),choice.sourceId(),choice.table())))throw invalid("duplicateOperatorScope");
                 operators.add(mapping);
             } else draft.add(mapping);
         }
@@ -77,7 +79,28 @@ final class ValidationSelectedDeclarations {
         }
         return new ValidationSelectedDeclarations(original,artifacts,mappings,inspections,operators);
     }
-    private static ValidationTaskSpec.Table table(String node,SourceResource resource,String table){
+    static Optional<Step.Inline> singleOperator(ValidationDeclarations.Inspection output) {
+        if(output.view()!=null||!output.pending().isEmpty()||output.steps().size()!=1)return Optional.empty();
+        return output.steps().values().stream().findFirst();
+    }
+
+    static Optional<Map<String,ValidationTaskSpec.Table>> physicalAliases(ValidationDeclarations.Inspection output,Step.Inline step,ArtifactStore artifacts) {
+        if(!(step.from() instanceof FromClause.Aliases aliases))return Optional.empty();
+        if(aliases.aliases().size()>io.tapstate.core.validation.ValidationOperatorBinding.MAX_RELATIONS+1)throw limit();
+        var inputs=new LinkedHashMap<String,ValidationTaskSpec.Table>();
+        for(var entry:aliases.aliases().entrySet()){
+            var routes=output.routes().stream()
+                    .filter(route->route.selector().equals(entry.getValue())&&route.steps().equals(List.of(step))).distinct().toList();
+            if(routes.size()!=1||routes.getFirst().table()==null)return Optional.empty();
+            var route=routes.getFirst();
+            var source=StoredArtifacts.requireSource(artifacts,route.source());
+            if(!SourceTableSelection.selectsTableName(source,route.table()))return Optional.empty();
+            inputs.put(entry.getKey(),table(entry.getKey(),source,route.table()));
+        }
+        return Optional.of(Collections.unmodifiableMap(inputs));
+    }
+
+    static ValidationTaskSpec.Table table(String node,SourceResource resource,String table){
         return new ValidationTaskSpec.Table(node,resource.id(),namespace(resource,"database"),namespace(resource,"schema"),table,null,null);
     }
     private static String namespace(SourceResource source,String field){

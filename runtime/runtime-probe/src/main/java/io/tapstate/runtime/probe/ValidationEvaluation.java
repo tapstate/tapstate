@@ -51,9 +51,26 @@ public abstract class ValidationEvaluation implements AutoCloseable {
     public record Finding(String code,Map<String,String> params) {
         public Finding { params=Map.copyOf(params); }
     }
-    public record Mapping(String id,Side source,Side target,Readiness readiness,List<Finding> findings) {
+    public record RelationInput(String sourceId,String database,String schema,String table,String modelVersion,
+                                String codecBinding,String artifactHash) {}
+    public record RelationKey(String parentField,String sourceField,String domain) {}
+    /** A null source model version marks declared inputs rather than independently observed metadata. */
+    public record Relation(String node,String alias,String parentAlias,List<String> path,String shape,String direction,
+                           RelationInput source,List<RelationKey> lookup,List<String> physicalIdentity,List<String> memberIdentity) {
+        public Relation {
+            path=List.copyOf(path);lookup=List.copyOf(lookup);
+            physicalIdentity=List.copyOf(physicalIdentity);memberIdentity=List.copyOf(memberIdentity);
+        }
+    }
+    /** Definition provenance for a replay that still requires its own execution gate. */
+    public record ReplayRule(String node,String kind,String digest) {}
+    public record Mapping(String id,Side source,Side target,Readiness readiness,List<Finding> findings,List<Relation> relations,
+                          List<ReplayRule> replayRules) {
         public Mapping(String id,Side source,Side target) { this(id,source,target,Readiness.NOT_CHECKED,List.of()); }
-        public Mapping { findings=List.copyOf(findings); }
+        public Mapping(String id,Side source,Side target,Readiness readiness,List<Finding> findings) {
+            this(id,source,target,readiness,findings,List.of(),List.of());
+        }
+        public Mapping { findings=List.copyOf(findings);relations=List.copyOf(relations);replayRules=List.copyOf(replayRules); }
     }
     public record View(String method,String configurationRevision,String mappingRevision,String fingerprint,List<Mapping> mappings,
             String premise,String conclusionScope,ValidationOperation.Context context) {

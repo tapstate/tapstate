@@ -32,7 +32,8 @@ public enum ValidationError implements TapstateErrorCode {
     FULL_WRITE_DISABLED(ValidationErrorDefinitions.FULL_WRITE_DISABLED),
     FULL_BINDING_UNVERIFIED(ValidationErrorDefinitions.FULL_BINDING_UNVERIFIED),
     FULL_EXACT_COUNT_UNAVAILABLE(ValidationErrorDefinitions.FULL_EXACT_COUNT_UNAVAILABLE),
-    FULL_NATIVE_COUNT_REQUIRED(ValidationErrorDefinitions.FULL_NATIVE_COUNT_REQUIRED);
+    FULL_NATIVE_COUNT_REQUIRED(ValidationErrorDefinitions.FULL_NATIVE_COUNT_REQUIRED),
+    FULL_REPLAY_UNAVAILABLE(ValidationErrorDefinitions.FULL_REPLAY_UNAVAILABLE);
 
     private final ProductErrorDefinition definition;
 

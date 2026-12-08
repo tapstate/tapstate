@@ -62,6 +62,7 @@ final class NativeValidationMetadata {
             var known=new HashSet<String>();for(var mapping:scope.selected.mappings())known.add(mapping.mapping().mappingId());
             for(var mapping:scope.selected.operatorMappings())known.add(mapping.mappingId());
             if(!known.containsAll(projections.keySet()))throw invalid("projectionMapping");
+            var sharedModels=new HashMap<ValidationTaskSpec.Table,Side>();
             for(var declared:scope.selected.mappings()){
                 scope.require();
                 if(method!=ValidationMethod.COUNT)NativeValidationPdkRows.requireStaticScope(scope.selected.output(declared.mapping().outputId()),declared);
@@ -70,16 +71,12 @@ final class NativeValidationMetadata {
                 var source=scope.read(declared.mapping().source(),declared,projection==null?List.of():projection.source(),method==ValidationMethod.COUNT);
                 var target=scope.read(declared.mapping().target(),null,projection==null?List.of():projection.target(),method==ValidationMethod.COUNT);
                 scope.results.add(new Mapping(declared.mapping().mappingId(),source,target));
+                if(method==ValidationMethod.FULL_COLUMN||projection==null){
+                    if(source.model()!=null)sharedModels.put(physical(declared.mapping().source()),source);
+                    if(target.model()!=null)sharedModels.put(physical(declared.mapping().target()),target);
+                }
             }
-            if(inspectMetadata)for(var mapping:scope.selected.operatorMappings()){
-                var output=scope.selected.output(mapping.outputId());
-                if(!linearPhysicalScope(output,mapping))continue;
-                // The verified route can use structural metadata without opening a business reader.
-                // A linear source with operators cannot use unqualified native count as its expected count.
-                var source=scope.read(mapping.source(),null,List.of(),false);
-                var target=scope.read(mapping.target(),null,List.of(),false);
-                scope.results.add(new Mapping(mapping.mappingId(),source,target));
-            }
+            if(inspectMetadata)scope.inspectOperators(sharedModels);
             scope.require();return scope;
         }catch(RuntimeException|Error failed){scope.record(failed);scope.close();throw failed;}
     }
@@ -110,12 +107,8 @@ final class NativeValidationMetadata {
                 Map.of("node",table.nodeId(),"table",table.table()),null);
     }
 
-    private static boolean linearPhysicalScope(io.tapstate.core.dsl.ValidationDeclarations.Inspection output,ValidationTaskSpec.Mapping mapping){
-        if(output.view()!=null||!output.pending().isEmpty()||output.routes().size()!=1)return false;
-        var route=output.routes().getFirst();
-        return route.source().equals(mapping.source().sourceId())&&mapping.source().table().equals(route.table())
-                &&route.steps().stream().allMatch(step->step.body() instanceof io.tapstate.core.model.TransformBody.Filter
-                    ||step.body() instanceof io.tapstate.core.model.TransformBody.MapProjection);
+    private static ValidationTaskSpec.Table physical(ValidationTaskSpec.Table table){
+        return new ValidationTaskSpec.Table(table.sourceId(),table.sourceId(),table.database(),table.schema(),table.table(),null,null);
     }
 
     /** Borrowed definitions/models stay owned here until the consuming operation explicitly closes the scope. */
@@ -127,7 +120,8 @@ final class NativeValidationMetadata {
         private ArtifactStore artifactStore;
         private Map<String,Projection> projections=Map.of();
         private final Map<String,ConnectorRef> artifacts=new HashMap<>();private final List<Mapping> results=new ArrayList<>();
-        private long artifactBytes,modelBytes;private boolean closed,returned;
+        private final Map<String,ValidationRelationEvidence> relations=new HashMap<>();
+        private long artifactBytes,modelBytes,relationshipBytes;private boolean closed,returned;
         private Scope(ValidationMemberResources.Metadata frame,Instant deadline,ValidationMethod method){this.frame=frame;this.deadline=deadline;this.method=method;}
         void require(){
             frame.requireRetained(member);synchronized(this){if(closed)throw invalid("scopeClosed");}
@@ -137,6 +131,46 @@ final class NativeValidationMetadata {
         ValidationMethod method(){require();return method;}
         Projection projection(String mapping){require();return projections.get(mapping);}
         List<Mapping> mappings(){require();return List.copyOf(results);}
+        ValidationRelationEvidence relations(String mapping){require();return relations.get(mapping);}
+        private void retainRelations(String mapping,ValidationRelationEvidence evidence){
+            long bytes=evidence.retainedBytes();
+            if(bytes>8L*1024*1024-relationshipBytes)throw limit("operatorRelationships");
+            relationshipBytes+=bytes;
+            relations.put(mapping,evidence);
+        }
+        private void inspectOperators(Map<ValidationTaskSpec.Table,Side> shared){
+            // Structural discovery may sample rows. No operator input triggers a connector probe here.
+            for(var mapping:selected.operatorMappings()){
+                require();
+                var output=selected.output(mapping.outputId());
+                var nest=ValidationNestPreflight.declare(output,mapping,artifactStore);
+                if(nest.isPresent()){
+                    var declared=nest.orElseThrow();
+                    var inputs=observations(declared.inputs(),shared);
+                    var evidence=inputs.size()==declared.inputs().size()
+                            ?ValidationNestPreflight.inspect(declared,inputs):ValidationNestPreflight.declarations(declared);
+                    retainRelations(mapping.mappingId(),evidence);
+                    continue;
+                }
+                var step=ValidationSelectedDeclarations.singleOperator(output).orElse(null);
+                if(step==null||!(step.body() instanceof io.tapstate.core.model.TransformBody.Join))continue;
+                var aliases=ValidationSelectedDeclarations.physicalAliases(output,step,artifactStore);
+                if(aliases.isEmpty())continue;
+                var tables=aliases.orElseThrow();
+                var inputs=observations(tables,shared);
+                var evidence=inputs.size()==tables.size()?ValidationJoinPreflight.inspect(step,mapping,tables,inputs)
+                        :ValidationJoinPreflight.declarations(step,tables);
+                retainRelations(mapping.mappingId(),evidence);
+            }
+        }
+        private Map<String,Side> observations(Map<String,ValidationTaskSpec.Table> inputs,Map<ValidationTaskSpec.Table,Side> shared){
+            var observed=new LinkedHashMap<String,Side>();
+            inputs.forEach((alias,table)->{
+                var model=shared.get(physical(table));
+                if(model!=null)observed.put(alias,model);
+            });
+            return observed;
+        }
         CompletionStage<Void> released(){return released.minimalCompletionStage();}
         private ConnectorRef artifact(SourceResource source){
             require();var found=artifacts.get(source.connector());if(found!=null)return found;
@@ -218,7 +252,7 @@ final class NativeValidationMetadata {
             retiring.forEach(ValidationMemberResources.Probe::close);releaseIfDone();
         }
         private void releaseIfDone(){
-            boolean release;synchronized(this){release=closed&&!returned&&active.isEmpty();if(release){returned=true;selected=null;artifactStore=null;projections=Map.of();artifacts.clear();results.clear();}}
+            boolean release;synchronized(this){release=closed&&!returned&&active.isEmpty();if(release){returned=true;selected=null;artifactStore=null;projections=Map.of();artifacts.clear();results.clear();relations.clear();}}
             if(release){frame.close();var failed=failure.get();if(failed==null)released.complete(null);else released.completeExceptionally(failed);}
         }
     }

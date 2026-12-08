@@ -90,5 +90,9 @@
   "TS0300023": {
     "message": "The saved validation for node {node}, table {table}, requires native count.",
     "solution": "Check native count support or evaluate and explicitly save a new comparison when versioned writes are enabled."
+  },
+  "TS0300024": {
+    "message": "Full validation cannot replay the script at {node} with bounded execution and emissions.",
+    "solution": "Use a reproducible rule supported by validation, or wait until bounded script replay is available."
   }
 }

@@ -56,6 +56,9 @@ public final class ValidationErrorDefinitions {
     public static final ProductErrorDefinition FULL_NATIVE_COUNT_REQUIRED =
             DEFINITIONS.define(23, Severity.ERROR, Set.of("node", "table"));
 
+    public static final ProductErrorDefinition FULL_REPLAY_UNAVAILABLE =
+            DEFINITIONS.define(24, Severity.ERROR, Set.of("node"));
+
     private ValidationErrorDefinitions() {}
 
     public static List<ProductErrorDefinition> registered() {
