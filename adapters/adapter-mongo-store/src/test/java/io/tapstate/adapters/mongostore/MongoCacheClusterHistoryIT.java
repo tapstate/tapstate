@@ -12,6 +12,7 @@ import io.tapstate.spi.store.CacheAuthScope;
 import io.tapstate.spi.store.CacheBusinessScope;
 import io.tapstate.spi.store.CachePreparation;
 import io.tapstate.spi.store.ClusterCapacity;
+import io.tapstate.spi.store.ClusterCapacityStore;
 import io.tapstate.spi.store.ClusterExecutionProfile;
 import io.tapstate.spi.store.ClusterRecoveryStore;
 import io.tapstate.spi.store.PipelineIntentSnapshot;
@@ -422,7 +423,8 @@ class MongoCacheClusterHistoryIT {
                 var completed = preparedPipeline(original, "d-completed");
                 var poisoned = preparedPipeline(original, "e-poisoned");
                 var ordinary = preparedPipeline(original, "f-ordinary");
-                var entries = List.of(first, second, waiting, completed, poisoned, ordinary);
+                var sourceProof = preparedPipeline(original, "g-source-proof");
+                var entries = List.of(first, second, waiting, completed, poisoned, ordinary, sourceProof);
                 entries.forEach(item -> insertLegacyPipeline(db, item));
                 SystemCollections.CACHE_PIPELINE_STATE.on(db).updateOne(new Document("_id", completed.pipelineId()),
                         new Document("$set", new Document("stateJson", "COMPLETED")));
@@ -602,8 +604,10 @@ class MongoCacheClusterHistoryIT {
                 assertThat(cache.clusterCapacity(business).view().orElseThrow().used())
                         .containsOnlyKeys(node.nodeId(), peer.nodeId());
                 var next = claims.advanceExecution(b, 1, partialNodes).orElseThrow();
+                var startupCapacity = (MongoCacheClusterCapacityStore) cache.clusterCapacity(business);
                 assertThat(queue.result(secondIntent, WorkloadClaimFence.from(next), false, "original-failure", Duration.ZERO)).isFalse();
                 assertThat(queue.read(second.scope()).orElseThrow().state()).isEqualTo(ClusterRecoveryStore.State.STARTING);
+                assertThat(authorizesUnpositionedSuccessor(startupCapacity, queue, secondIntent, bFence, WorkloadClaimFence.from(next))).isFalse();
                 cache.clusterCapacity(business).release(second.scope(), WorkloadClaimFence.from(next), next.executionGeneration());
                 queue.coordinate(recovery, partialNodes, 1, Duration.ZERO);
                 assertThat(queue.read(second.scope()).orElseThrow()).satisfies(item -> {
@@ -615,11 +619,59 @@ class MongoCacheClusterHistoryIT {
                     assertThat(item.attempts()).isEqualTo(3);
                     assertThat(item.state()).isEqualTo(ClusterRecoveryStore.State.REBUILD_FAILED);
                 });
+                var proofIntent = running(sourceProof);
+                var proofClaim = claims.acquirePipeline(sourceProof.scope(), node, 1, ttl).claim();
+                var proofFence = WorkloadClaimFence.from(proofClaim);
+                queue.discover(proofIntent, proofFence, cold).orElseThrow();
+                assertThat(queue.ready(proofIntent, proofFence, partialMembers, demand)).isFalse();
+                queue.coordinate(recovery, partialNodes, 1, Duration.ZERO);
+                assertThat(queue.ready(proofIntent, proofFence, partialMembers, demand)).isTrue();
+                var proofSuccessor = claims.advanceExecution(proofClaim, 1, partialNodes).orElseThrow();
+                var proofExecution = WorkloadClaimFence.from(proofSuccessor);
+                assertThat(authorizesUnpositionedSuccessor(startupCapacity, queue, proofIntent, proofFence, proofExecution)).isTrue();
+                assertThat(authorizesUnpositionedSuccessor(startupCapacity, queue, proofIntent, proofExecution, proofExecution)).isFalse();
+                cache.clusterCapacity(business).recordSubmitted(proofIntent, proofExecution, 120);
+                verifySourceProofRequiresTheSameNativeExecution(queue, proofIntent, proofExecution);
+                assertThat(authorizesUnpositionedSuccessor(startupCapacity, queue, proofIntent, proofFence, proofExecution)).isFalse();
             } finally {
                 db.drop();
                 assertThat(client.listDatabaseNames().into(new ArrayList<>())).doesNotContain(db.getName());
             }
         }
+    }
+
+    private static boolean authorizesUnpositionedSuccessor(MongoCacheClusterCapacityStore capacity, ClusterRecoveryStore queue,
+            PipelineIntentSnapshot intent, WorkloadClaimFence original, WorkloadClaimFence successor) {
+        var store = (MongoCacheClusterRecoveryStore) queue;
+        return capacity.transaction(session -> store.authorizesUnpositionedSuccessor(session, intent.scope(), original, successor));
+    }
+
+    private static void verifySourceProofRequiresTheSameNativeExecution(ClusterRecoveryStore queue,
+            PipelineIntentSnapshot intent, WorkloadClaimFence execution) {
+        var expected = Set.of("source-a", "source-b");
+        assertThat(queue.sourceReady(intent, execution, 120, 121, "source-a")).isFalse();
+        queue.expectSources(intent, execution, expected);
+        queue.expectSources(intent, execution, expected);
+        assertThatThrownBy(() -> queue.expectSources(intent, execution, Set.of("source-a")))
+                .isInstanceOfSatisfying(TapstateException.class,
+                        failure -> assertThat(failure.code()).isEqualTo(IoError.WORKLOAD_CLAIM_FENCED));
+
+        assertThat(queue.sourceReady(intent, execution, 120, 121, "unknown-source")).isFalse();
+        assertThat(queue.sourceReady(intent, execution, 120, 121, "source-a")).isTrue();
+        assertThat(queue.sourceReady(intent, execution, 120, 121, "source-a")).isTrue();
+        assertThat(queue.sourceReady(intent, execution, 220, 221, "source-b")).isFalse();
+        assertThat(queue.sourceReady(intent, execution, 120, 122, "source-b")).isTrue();
+        assertThat(queue.result(intent, execution, true, null, Duration.ZERO)).isFalse();
+
+        var pending = queue.readAll(Set.of(intent.scope())).get(intent.scope()).item();
+        assertThat(pending.state()).isEqualTo(ClusterRecoveryStore.State.STARTING);
+        assertThat(pending.attempts()).isEqualTo(1);
+        assertThat(queue.sourceReady(intent, execution, 120, 122, "source-a")).isTrue();
+        assertThat(queue.result(intent, execution, true, null, Duration.ZERO)).isTrue();
+        var finished = queue.readAll(Set.of(intent.scope())).get(intent.scope()).item();
+        assertThat(finished.state()).isEqualTo(ClusterRecoveryStore.State.RECOVERED);
+        assertThat(finished.successor()).isEqualTo(execution.executionGeneration());
+        assertThat(finished.attempts()).isEqualTo(1);
     }
 
     private static void verifyOrdinarySubmissionAndResume(MongoCacheDomain cache, CacheBusinessScope business,
@@ -641,6 +693,7 @@ class MongoCacheClusterHistoryIT {
         assertThat(saved.intent()).isEqualTo(first.desired());
         assertThat(saved.members()).containsExactlyInAnyOrderElementsOf(cohort);
         assertThat(saved.authorizationRetired()).isFalse();
+        verifySubmittedJobReceiptCannotBeReplaced(capacity, first, original, saved);
 
         var state = cache.pipelineStates(scope, original, () -> {});
         assertThat(state.compareAndSwap(scope.pipelineId(), 3, "PAUSED", java.time.Instant.now()))
@@ -682,6 +735,9 @@ class MongoCacheClusterHistoryIT {
         }
         var nextState = cache.pipelineStates(scope, takeover, () -> {});
         assertThat(nextState.acknowledgeResume(scope.pipelineId(), accepted)).isFalse();
+        assertThatThrownBy(() -> capacity.recordSubmitted(resumed, takeover, 124))
+                .isInstanceOfSatisfying(TapstateException.class,
+                        failure -> assertThat(failure.code()).isEqualTo(IoError.WORKLOAD_CLAIM_FENCED));
         assertThat(capacity.issueResumeSubmission(scope, takeover, advanced)).isTrue();
         assertThat(capacity.resumeSuccessorUnissued(scope, takeover, advanced)).isFalse();
         assertThat(capacity.issueResumeSubmission(scope, takeover, advanced)).isFalse();
@@ -691,6 +747,19 @@ class MongoCacheClusterHistoryIT {
         assertThat(nextState.acknowledgeResume(scope.pipelineId(), advanced)).isTrue();
         assertThat(nextState.read(scope.pipelineId()).orElseThrow().epoch()).isEqualTo(5);
         capacity.release(scope, takeover, takeover.executionGeneration());
+    }
+
+    private static void verifySubmittedJobReceiptCannotBeReplaced(ClusterCapacityStore capacity,
+            PipelineIntentSnapshot intent, WorkloadClaimFence execution, ClusterCapacityStore.Submitted saved) {
+        capacity.recordSubmitted(intent, execution, saved.jobId());
+        capacity.recordRunning(intent.scope(), execution, saved.jobId());
+        assertThatThrownBy(() -> capacity.recordSubmitted(intent, execution, saved.jobId() + 1))
+                .isInstanceOfSatisfying(TapstateException.class,
+                        failure -> assertThat(failure.code()).isEqualTo(IoError.WORKLOAD_CLAIM_FENCED));
+        assertThatThrownBy(() -> capacity.recordRunning(intent.scope(), execution, saved.jobId() + 1))
+                .isInstanceOfSatisfying(TapstateException.class,
+                        failure -> assertThat(failure.code()).isEqualTo(IoError.WORKLOAD_CLAIM_FENCED));
+        assertThat(capacity.submitted(intent.scope(), execution)).contains(saved);
     }
 
     private static void assertExpiredCohortIsRefused(com.mongodb.client.MongoClient clock, com.mongodb.client.MongoDatabase db,

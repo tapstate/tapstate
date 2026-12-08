@@ -145,6 +145,29 @@ class StoreBackedDagSourceScopedModelTest {
                 .isInstanceOfSatisfying(SourceResource.class, target -> assertThat(target.connector()).isEqualTo("mongodb"));
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
+    void aScopedJoinPlansCapacityBeforeAllocatingExecutionOrWritingModels(boolean captureBoundKnown) {
+        var f = fixture(true);
+        var pass = f.pass(() -> {});
+        var bound = captureBoundKnown ? java.util.OptionalLong.of(1000) : java.util.OptionalLong.empty();
+        var source = f.source.withCapacitySizing(new DagCapacityInspection.Sizing(4, 16, 32, bound));
+
+        var planned = source.prepareStart(pass, "default").plan();
+
+        if (captureBoundKnown) {
+            assertThat(planned.capacityDemand()).hasValueSatisfying(demand -> {
+                assertThat(demand.processors()).isGreaterThan(0);
+                assertThat(demand.connectorInstances()).isGreaterThan(0);
+                assertThat(demand.edgeQueueRecords()).isGreaterThan(0);
+            });
+        } else {
+            assertThat(planned.capacityDemand()).isEmpty();
+        }
+        assertThat(pass.claim()).isEqualTo(advance(0));
+        assertThat(f.views.writes).isEmpty();
+    }
+
     @Test void aReplacedDefinitionCannotDispatchConnectorReadiness() {
         var f = fixture(false);
         var pass = f.pass(() -> {});
