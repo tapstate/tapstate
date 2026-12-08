@@ -1979,18 +1979,19 @@
     {
       "id": "mongo.store.source_schemas",
       "resourceVersion": 1,
-      "proposalVersion": 1,
+      "proposalVersion": 2,
       "kind": "COLLECTION",
       "layer": "LEGACY",
       "database": "STORE",
       "physicalNames": [
         "source_schemas"
       ],
-      "responsibility": "Discovered source schemas for authoring.",
+      "responsibility": "Discovered source schemas for authoring. Draft model workers observe newly published discovery envelopes and refresh the saved Pipelines that depend on that Source.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoSchemaStore"
       ],
       "readers": [
+        "io.tapstate.adapters.mongostore.MongoSchemaPublicationFeed",
         "io.tapstate.adapters.mongostore.MongoSchemaStore"
       ],
       "recovery": "legacy-preserve",
@@ -2298,18 +2299,19 @@
     {
       "id": "mongo.store.pipeline_drafts",
       "resourceVersion": 1,
-      "proposalVersion": 3,
+      "proposalVersion": 4,
       "kind": "COLLECTION",
       "layer": "LEGACY",
       "database": "STORE",
       "physicalNames": [
         "pipeline_drafts"
       ],
-      "responsibility": "Unpublished authored Pipeline drafts and publication revisions. Wizard Map transforms may carry an optional softDelete column beside their field rules. Wizard Nest relations may carry ordered alternative groups of child-to-parent field pairs. Drafts without these options retain their existing shape.",
+      "responsibility": "Unpublished authored Pipeline drafts and publication revisions. Wizard Map transforms may carry an optional softDelete column beside their field rules. Wizard Nest relations may carry ordered alternative groups of child-to-parent field pairs. Drafts without these options retain their existing shape. The model worker subscribes to committed draft changes before reading bounded revision-only pages for restart recovery.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoPipelineDraftStore"
       ],
       "readers": [
+        "io.tapstate.adapters.mongostore.MongoDraftRevisionFeed",
         "io.tapstate.adapters.mongostore.MongoPipelineDraftStore"
       ],
       "recovery": "legacy-preserve",
@@ -2347,25 +2349,29 @@
     {
       "id": "mongo.store.derived_schemas",
       "resourceVersion": 1,
-      "proposalVersion": 1,
+      "proposalVersion": 7,
       "kind": "COLLECTION",
       "layer": "LEGACY",
       "database": "STORE",
       "physicalNames": [
         "derived_schemas"
       ],
-      "responsibility": "Derived model versions and required pins.",
+      "responsibility": "Published model history and execution pins keep string keys. Editable Pipelines also retain immutable model snapshots and per-revision model progress under distinct BSON document keys. An unready snapshot slot may hold an expiring, token-fenced calculation lease shared by candidate queries, previews and saved refreshes. A deleted draft retains a small revision barrier in its edit head. A recreated draft must advance the revision. Superseded progress is reclaimed in bounded Pipeline- and owner-scoped batches. A snapshot records the draft revision that acquired it and its completion time. Saved publication touches the snapshot in the same transaction as its ready progress. Once all outputs for a generation are registered, its head marks the manifest complete. The scheduled sweep checks up to 128 edit headers per page and protects both published references and inputs queued for reuse. Unreferenced snapshots have a seven-day retention period. Undated snapshots receive a full period from the first sweep. Deletion is fenced against a newer revision. Readers return completed models only. Edit rows carry the authoring Pipeline identity and never use the runtime scope.pipelineId selector. Completing a row transform may attach its reconstructible typed output. An assembly may retain the base table that downstream operators use when preparing a target in the same lease-fenced write. A saved refresh can restore the nearest matching upstream output by immutable model ID. Earlier snapshots without this optional state remain readable and their output can be calculated from the captured sources and transform definitions.",
       "writers": [
-        "io.tapstate.adapters.mongostore.MongoDerivedSchemaStore"
+        "io.tapstate.adapters.mongostore.MongoDerivedSchemaStore",
+        "io.tapstate.adapters.mongostore.MongoDraftModelStore"
       ],
       "readers": [
-        "io.tapstate.adapters.mongostore.MongoDerivedSchemaStore"
+        "io.tapstate.adapters.mongostore.MongoDerivedSchemaStore",
+        "io.tapstate.adapters.mongostore.MongoDraftModelStore"
       ],
       "recovery": "legacy-preserve",
       "consistency": "legacy",
-      "growth": "Scales with the resource population; retain necessary history/references, reject unsupported loss instead of discarding required facts for budget.",
+      "growth": "One immutable model per Pipeline, logical output and dependency fingerprint, shared by saved drafts, unsaved candidates and preview. Keep models referenced by the current manifest. Collect superseded unreferenced edit models separately from published versions and pins. Producer checkpoints share the snapshot lifetime and add at most one typed intermediate model per retained producer snapshot. An assembly checkpoint includes the original field and index descriptors. Oversize checkpoints are omitted.",
       "evidence": [
-        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/SystemCollectionsReconciliationIT.java"
+        "app/src/test/java/io/tapstate/app/DraftModelSaveRefreshIT.java",
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/SystemCollectionsReconciliationIT.java",
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoDerivedSchemaStoreIT.java"
       ]
     },
     {
@@ -3104,18 +3110,19 @@
     {
       "id": "mongo.config.pipeline_drafts",
       "resourceVersion": 1,
-      "proposalVersion": 3,
+      "proposalVersion": 4,
       "kind": "COLLECTION",
       "layer": "CONFIG",
       "database": "CONFIG",
       "physicalNames": [
         "pipeline_drafts"
       ],
-      "responsibility": "Unpublished authored Pipeline drafts and publication revisions. Wizard Map transforms may carry an optional softDelete column beside their field rules. Wizard Nest relations may carry ordered alternative groups of child-to-parent field pairs. Drafts without these options retain their existing shape.",
+      "responsibility": "Unpublished authored Pipeline drafts and publication revisions. Wizard Map transforms may carry an optional softDelete column beside their field rules. Wizard Nest relations may carry ordered alternative groups of child-to-parent field pairs. Drafts without these options retain their existing shape. The model worker subscribes to committed draft changes before reading bounded revision-only pages for restart recovery.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoConfigurationDraftStore"
       ],
       "readers": [
+        "io.tapstate.adapters.mongostore.MongoDraftRevisionFeed",
         "io.tapstate.adapters.mongostore.MongoConfigurationDraftStore"
       ],
       "recovery": "configuration-backup",
@@ -3798,18 +3805,19 @@
     {
       "id": "mongo.cache.source_schemas",
       "resourceVersion": 1,
-      "proposalVersion": 1,
+      "proposalVersion": 2,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "source_schemas"
       ],
-      "responsibility": "Discovered source schemas for authoring.",
+      "responsibility": "Discovered source schemas for authoring. Draft model workers observe newly published discovery envelopes and refresh the saved Pipelines that depend on that Source.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoCacheSchemaStore"
       ],
       "readers": [
+        "io.tapstate.adapters.mongostore.MongoSchemaPublicationFeed",
         "io.tapstate.adapters.mongostore.MongoCacheSchemaStore"
       ],
       "recovery": "derived-cache",
@@ -3947,24 +3955,27 @@
     {
       "id": "mongo.cache.derived_schemas",
       "resourceVersion": 1,
-      "proposalVersion": 1,
+      "proposalVersion": 7,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "derived_schemas"
       ],
-      "responsibility": "Derived model versions and required pins.",
+      "responsibility": "Published model history and execution pins keep string keys. Editable Pipelines also retain immutable model snapshots and per-revision model progress under distinct BSON document keys. An unready snapshot slot may hold an expiring, token-fenced calculation lease shared by candidate queries, previews and saved refreshes. A deleted draft retains a small revision barrier in its edit head. A recreated draft must advance the revision. Superseded progress is reclaimed in bounded Pipeline- and owner-scoped batches. A snapshot records the draft revision that acquired it and its completion time. Saved publication touches the snapshot in the same transaction as its ready progress. Once all outputs for a generation are registered, its head marks the manifest complete. The scheduled sweep checks up to 128 edit headers per page and protects both published references and inputs queued for reuse. Unreferenced snapshots have a seven-day retention period. Undated snapshots receive a full period from the first sweep. Deletion is fenced against a newer revision. Readers return completed models only. Edit rows carry the authoring Pipeline identity and never use the runtime scope.pipelineId selector. Completing a row transform may attach its reconstructible typed output. An assembly may retain the base table that downstream operators use when preparing a target in the same lease-fenced write. A saved refresh can restore the nearest matching upstream output by immutable model ID. Earlier snapshots without this optional state remain readable and their output can be calculated from the captured sources and transform definitions.",
       "writers": [
-        "io.tapstate.adapters.mongostore.MongoCacheDerivedSchemaStore"
+        "io.tapstate.adapters.mongostore.MongoCacheDerivedSchemaStore",
+        "io.tapstate.adapters.mongostore.MongoDraftModelStore"
       ],
       "readers": [
-        "io.tapstate.adapters.mongostore.MongoCacheDerivedSchemaStore"
+        "io.tapstate.adapters.mongostore.MongoCacheDerivedSchemaStore",
+        "io.tapstate.adapters.mongostore.MongoDraftModelStore"
       ],
       "recovery": "runtime-state",
       "consistency": "cache",
-      "growth": "Scales with the resource population; retain necessary history/references, reject unsupported loss instead of discarding required facts for budget.",
+      "growth": "One immutable model per Pipeline, logical output and dependency fingerprint, shared by saved drafts, unsaved candidates and preview. Keep models referenced by the current manifest. Collect superseded unreferenced edit models separately from published versions and pins. Producer checkpoints share the snapshot lifetime and add at most one typed intermediate model per retained producer snapshot. An assembly checkpoint includes the original field and index descriptors. Oversize checkpoints are omitted.",
       "evidence": [
+        "app/src/test/java/io/tapstate/app/DraftModelSaveRefreshIT.java",
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoCacheDerivedSchemaStoreIT.java"
       ]
     },

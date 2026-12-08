@@ -141,7 +141,7 @@ public final class MongoConfigurationDomain implements AutoCloseable {
         this.layouts = new MongoPipelineLayoutStore(connection.client(),
                 SystemCollections.CONFIG_PIPELINE_LAYOUTS.on(database),
                 SystemCollections.CONFIGURATION_VERSION.on(database));
-        this.drafts = new MongoConfigurationDraftStore(connection.client(), database, key, artifacts);
+        this.drafts = new MongoConfigurationDraftStore(connection.client(), database, key, artifacts, connection.modelWatchTiming());
         drafts.verify();
     }
 

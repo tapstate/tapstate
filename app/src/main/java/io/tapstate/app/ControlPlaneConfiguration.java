@@ -840,6 +840,21 @@ class ControlPlaneConfiguration {
     }
 
     @Bean
+    DraftModelPlanner draftModelPlanner(StorePort store) {
+        return new DraftModelPlanner(store);
+    }
+
+    @Bean
+    io.tapstate.control.core.DraftNodeModels draftNodeModels(StorePort store, DraftModelPlanner planner) {
+        return new io.tapstate.control.core.DraftNodeModels(store::draftModels, planner::plan);
+    }
+
+    @Bean(initMethod = "start", destroyMethod = "close")
+    DraftModelWorker draftModelWorker(StorePort store, DraftModelPlanner planner, Clock clock) {
+        return new DraftModelWorker(store, draft -> planner.plan(draft, null), clock);
+    }
+
+    @Bean
     PipelineDraftService pipelineDraftService(
             StorePort storePort, ArtifactQueryService artifacts, AuditGate auditGate, ApplyService applyService) {
         return new PipelineDraftService(storePort.drafts(), artifacts, auditGate, applyService);

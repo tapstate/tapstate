@@ -1024,6 +1024,71 @@ class PipelineAssistantControllerTest {
 
         assertThat(controller.validate("unfinished", 1, view)).containsEntry("valid", true)
                 .containsKey("candidateWizard");
+
+        Map<String, Object> aggregateProposal = new java.util.LinkedHashMap<>(view);
+        aggregateProposal.put("transforms", List.of(Map.of(
+                "id", "totals",
+                "name", "aggregate",
+                "type", "aggregate",
+                "enabled", true,
+                "config", Map.of("aggregate", Map.of(
+                        "key", List.of("id"),
+                        "fields", Map.of("order_count", Map.of("count", true)))))));
+        Map<String, Object> unfinishedAggregateResult = controller.validate("unfinished", 1, aggregateProposal);
+        assertThat(unfinishedAggregateResult).containsEntry("valid", true).containsKey("candidateWizard");
+        assertThat(AssistantWizardJson.object(unfinishedAggregateResult.get("candidateWizard")))
+                .containsEntry("destinationSourceId", "")
+                .doesNotContainKey("destinationOnFullLoad");
+    }
+
+    @Test void configuredDestinationRequiresExplicitDestinationOnFullLoadForAggregateProposal() {
+        var store = new PipelineApiTest.FakePipelineDraftStore();
+        PipelineDraft base = draft();
+        store.create(base);
+        var artifacts = new PipelineApiTest.FakeArtifactStore();
+        artifacts.seed("version: tapstate/v1\nkind: source\nid: src\nconnector: mysql\nmode: cdc\nconfig: {}\n");
+        artifacts.seed("version: tapstate/v1\nkind: source\nid: dst\nconnector: mongodb\nconfig: {}\n");
+        var schema = new DiscoveredSourceModel("src", "mysql", 1,
+                new io.tapstate.spi.store.SourceModel(List.of(new io.tapstate.spi.store.SourceTable("orders",
+                        List.of(new io.tapstate.spi.store.SourceField("id", "integer")), List.of("id"), List.of()))));
+        SchemaStore schemaStore = new SchemaStore() {
+            public void save(DiscoveredSourceModel ignored) { throw new AssertionError("must not write schema"); }
+            public Optional<DiscoveredSourceModel> get(String id) { return "src".equals(id) ? Optional.of(schema) : Optional.empty(); }
+        };
+        var audit = new AuditGate(new PipelineApiTest.RecordingAuditStore(), Clock.systemUTC());
+        var services = new PipelineApiTest.TestApp();
+        var apply = new ApplyService(TapstateCatalog::load, artifacts, audit, schemaStore,
+                PlanAdvisories.none(), SchemaDerivation.none());
+        var beans = new DefaultListableBeanFactory();
+        beans.registerSingleton("drafts", new PipelineDraftService(store, services.artifactQueryService(artifacts), audit, apply));
+        beans.registerSingleton("schemas", new io.tapstate.control.core.SourceSchemaQueryService(artifacts, schemaStore));
+        var mapper = JsonMapper.builder().build();
+        var controller = new PipelineAssistantController(beans.getBeanProvider(PipelineDraftService.class),
+                beans.getBeanProvider(io.tapstate.control.core.SourceProjectionService.class),
+                beans.getBeanProvider(io.tapstate.control.core.SourceSchemaQueryService.class), null,
+                new OpenAiCompatibleClient(), mapper);
+
+        Map<String, Object> proposal = new java.util.LinkedHashMap<>(AssistantWizardJson.view(
+                AssistantWizardJson.object(PipelineDraftJson.write(mapper, base).get("wizard"))));
+        proposal.put("relations", List.of());
+        proposal.put("transforms", List.of(Map.of(
+                "id", "totals",
+                "name", "aggregate",
+                "type", "aggregate",
+                "enabled", true,
+                "config", Map.of("aggregate", Map.of(
+                        "key", List.of("id"),
+                        "fields", Map.of("order_count", Map.of("count", true)))))));
+
+        Map<String, Object> rejected = controller.validate("orders", 1, proposal);
+        assertThat(rejected).containsEntry("valid", false);
+        assertThat(String.valueOf(rejected.get("validation"))).contains("TS0500012");
+
+        proposal.put("destinationOnFullLoad", "clear");
+        Map<String, Object> accepted = controller.validate("orders", 1, proposal);
+        assertThat(accepted).containsEntry("valid", true);
+        assertThat(AssistantWizardJson.object(accepted.get("candidateWizard")))
+                .containsEntry("destinationOnFullLoad", "clear");
     }
     @Test void unfinishedDestinationStillAllowsAFilterProposalWithoutSaving() {
         var store = new PipelineApiTest.FakePipelineDraftStore();

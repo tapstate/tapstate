@@ -8,6 +8,7 @@ import io.tapstate.core.model.TransformBody;
 import io.tapstate.core.model.ViewBlock;
 import io.tapstate.core.sql.JoinPlan;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -101,14 +102,276 @@ public final class NodeModelDerivation {
      */
     public static Result derive(PipelineResource pipeline, List<SourceNode> sourceNodes,
             Set<String> sourceIds, Map<String, JoinPlan> compiledJoins, boolean incompleteSources) {
-        Objects.requireNonNull(pipeline, "pipeline");
-        Objects.requireNonNull(sourceNodes, "sourceNodes");
-        Objects.requireNonNull(sourceIds, "sourceIds");
+        return derive(pipeline, references(pipeline, sourceNodes, sourceIds), compiledJoins, incompleteSources, null, Map.of());
+    }
+
+    /** The input snapshot and producer references for one edit revision. */
+    public static final class EditGraph {
+        private final PipelineResource pipeline;
+        private final ReferenceGraph graph;
+        private final Map<String, Set<String>> consumers = new LinkedHashMap<>();
+        private final Map<String, Set<String>> parents = new LinkedHashMap<>();
+        private final Map<String, String> sourceByStream = new LinkedHashMap<>();
+        private final Set<String> assemblies = new LinkedHashSet<>();
+        private final Map<FromRef, List<String>> resolvedReferences = new java.util.concurrent.ConcurrentHashMap<>();
+
+        private EditGraph(PipelineResource pipeline, ReferenceGraph graph) {
+            this.pipeline = pipeline;
+            this.graph = graph;
+            graph.vertices().forEach((key, source) -> sourceByStream.put(source.stream(), key));
+            if (pipeline.transforms() != null) {
+                for (Step step : pipeline.transforms()) {
+                    if (step instanceof Step.Inline inline) {
+                        index(inline.id(), inputsOf(inline.from()));
+                        if (inline.body() instanceof TransformBody.Nest || inline.body() instanceof TransformBody.Join
+                                || inline.body() instanceof TransformBody.Aggregate) assemblies.add(inline.id());
+                    }
+                }
+            }
+            if (pipeline.view() instanceof ViewBlock.Inline view) index(view.id(), List.of(flowInput(view.from())));
+        }
+
+        private boolean unresolved;
+
+        private List<String> producers(FromRef ref) {
+            return resolvedReferences.computeIfAbsent(ref, key -> {
+                var failures = new ArrayList<ResolutionFailure>();
+                var result = graph.upstreams(key, failures);
+                if (!failures.isEmpty() || result.isEmpty()) unresolved = true;
+                return result;
+            });
+        }
+
+        /** Stop each incoming path at its nearest retained row model. Never hide a resolution diagnostic. */
+        public boolean visitUpstreamStages(List<FromRef> outputs, StreamPath path, java.util.function.Predicate<String> restored) {
+            if (unresolved) return false;
+            // A target also needs the assembly's original table descriptors, even when a later row stage is available.
+            boolean assemblyRestored = path.assembly() != null && restored.test(path.assembly());
+            var pending = new ArrayDeque<String>();
+            outputs.forEach(ref -> pending.addAll(producers(ref)));
+            var seen = new HashSet<String>();
+            while (!pending.isEmpty()) {
+                String id = pending.removeFirst();
+                if (!seen.add(id) || !path.carriers().contains(id) || assemblies.contains(id)) continue;
+                if (parents.containsKey(id) && !restored.test(id)) pending.addAll(parents.get(id));
+            }
+            return assemblyRestored;
+        }
+
+        /** A row-wise prefix with one physical input has the same complete model in both graph walks. */
+        public Map<String, String> assemblyRowInputs(String assembly) {
+            if (unresolved) return Map.of();
+            var found = new LinkedHashMap<String, String>();
+            var pending = new ArrayDeque<>(parents.getOrDefault(assembly, Set.of()));
+            var seen = new HashSet<String>();
+            while (!pending.isEmpty()) {
+                String id = pending.removeFirst();
+                if (!seen.add(id) || graph.vertices().containsKey(id)) continue;
+                String origin = linearSource(id);
+                if (origin != null) found.put(id, origin);
+                else pending.addAll(parents.getOrDefault(id, Set.of()));
+            }
+            return found;
+        }
+
+        private Map<String, String> linearParents;
+        private final Map<String, String> linearOrigins = new HashMap<>();
+
+        private String linearSource(String id) {
+            if (linearParents == null) {
+                linearParents = new HashMap<>();
+                for (var step : pipeline.transforms()) {
+                    if (!(step instanceof Step.Inline row) || !(row.body() instanceof TransformBody.MapProjection
+                            || row.body() instanceof TransformBody.Filter || row.body() instanceof TransformBody.Unwind
+                            || row.body() instanceof TransformBody.Union)) continue;
+                    var inputs = parents.getOrDefault(row.id(), Set.of());
+                    if (inputs.size() == 1 && inputsOf(row.from()).size() == 1) linearParents.put(row.id(), inputs.iterator().next());
+                }
+            }
+
+            var seen = new HashSet<String>();
+            while (id != null && !graph.vertices().containsKey(id)) {
+                if (linearOrigins.containsKey(id)) {
+                    id = linearOrigins.get(id);
+                    break;
+                }
+                id = seen.add(id) ? linearParents.get(id) : null;
+            }
+            for (String row : seen) linearOrigins.put(row, id);
+            return id;
+        }
+
+        /** Select every input needed for this assembly, stopping at verified complete row models. */
+        public Set<String> neededFor(String assembly, Set<String> supplied) {
+            var selected = new LinkedHashSet<String>();
+            var pending = new ArrayDeque<>(List.of(assembly));
+            while (!pending.isEmpty()) {
+                String id = pending.removeFirst();
+                if (supplied.contains(id) || !selected.add(id)) continue;
+                pending.addAll(parents.getOrDefault(id, Set.of()));
+            }
+            return selected;
+        }
+
+        private void index(String node, List<InputRef> inputs) {
+            for (InputRef input : inputs) {
+                // Resolution diagnostics are returned by derive for the selected branch.
+                for (String key : producers(input.reference())) {
+                    consumers.computeIfAbsent(key, ignored -> new LinkedHashSet<>()).add(node);
+                    parents.computeIfAbsent(node, ignored -> new LinkedHashSet<>()).add(key);
+                }
+            }
+        }
+
+        public record StreamPath(Set<String> dependencies, Set<String> carriers, String assembly) {
+            /** Assembly inputs build the stream; downstream row operators see only nodes carrying it. */
+            public Set<String> inputsTo(String node) {
+                return carriers.contains(node) && !node.equals(assembly) ? carriers : dependencies;
+            }
+        }
+
+        /**
+         * Prepare the dependencies of each arriving stream without deriving columns. A stream created by
+         * Nest, Join or Aggregate depends on every input to that assembly. Row-wise operators after it
+         * depend on the branch carrying that stream. Resolve regex terminals once for the whole selection.
+         */
+        public java.util.function.Function<String, StreamPath> streamPaths(List<FromRef> terminals) {
+            var roots = new LinkedHashSet<String>();
+            for (var ref : terminals) roots.addAll(producers(ref));
+            var upstream = ancestors(roots);
+            return stream -> {
+                String origin = assemblies.contains(stream) ? stream : sourceByStream.get(stream);
+                if (origin == null || !upstream.contains(origin)) return new StreamPath(Set.of(), Set.of(), null);
+                var carriers = new LinkedHashSet<>(Set.of(origin));
+                var walk = new ArrayDeque<String>();
+                walk.add(origin);
+                while (!walk.isEmpty()) {
+                    for (String next : consumers.getOrDefault(walk.removeFirst(), Set.of())) {
+                        if (upstream.contains(next) && !assemblies.contains(next) && carriers.add(next)) walk.addLast(next);
+                    }
+                }
+                var path = Collections.unmodifiableSet(carriers);
+                if (!assemblies.contains(origin)) return new StreamPath(path, path, null);
+                var dependencies = ancestors(Set.of(origin));
+                dependencies.addAll(carriers);
+                return new StreamPath(Collections.unmodifiableSet(dependencies), path, origin);
+            };
+        }
+
+        public java.util.function.Function<String, Set<String>> streamDependencies(List<FromRef> terminals) {
+            var paths = streamPaths(terminals);
+            return stream -> paths.apply(stream).dependencies();
+        }
+
+        /**
+         * Index a flow's resolved producers once. A stream fingerprint needs their order and grouping
+         * (one regex may merge several producers), but only for producers on that stream's dependency path.
+         */
+        public List<FromRef> activeReferences(List<FromRef> references, Set<String> active) {
+            List<FromRef> matched = references.stream()
+                    .filter(ref -> producers(ref).stream().anyMatch(active::contains))
+                    .toList();
+            return matched.isEmpty() ? List.copyOf(references) : matched;
+        }
+
+        public java.util.function.Function<Set<String>, List<List<String>>> projectedInputs(List<FromRef> references) {
+            return projectedInputs(references, java.util.function.Function.identity());
+        }
+
+        public java.util.function.Function<Set<String>, List<List<String>>> projectedInputs(List<FromRef> references,
+                java.util.function.Function<String, String> producerName) {
+            record Input(int group, int order, String producer) {}
+            var byProducer = new HashMap<String, List<Input>>();
+            int order = 0;
+            for (int group = 0; group < references.size(); group++) {
+                for (String key : producers(references.get(group))) {
+                    byProducer.computeIfAbsent(key, ignored -> new ArrayList<>()).add(new Input(group, order++, producerName.apply(key)));
+                }
+            }
+            return dependencies -> {
+                var active = new ArrayList<Input>();
+                if (dependencies.size() < byProducer.size()) {
+                    for (String key : dependencies) active.addAll(byProducer.getOrDefault(key, List.of()));
+                } else {
+                    byProducer.forEach((key, positions) -> { if (dependencies.contains(key)) active.addAll(positions); });
+                }
+                active.sort(java.util.Comparator.comparingInt(Input::order));
+                var result = new ArrayList<List<String>>();
+                int previous = -1;
+                for (var input : active) {
+                    if (input.group() != previous) result.add(new ArrayList<>());
+                    result.getLast().add(input.producer());
+                    previous = input.group();
+                }
+                return result;
+            };
+        }
+
+        private LinkedHashSet<String> ancestors(Set<String> roots) {
+            var found = new LinkedHashSet<>(roots);
+            var walk = new ArrayDeque<>(roots);
+            while (!walk.isEmpty()) {
+                for (String parent : parents.getOrDefault(walk.removeFirst(), Set.of())) {
+                    if (found.add(parent)) walk.addLast(parent);
+                }
+            }
+            return found;
+        }
+
+        public Set<String> assemblyInputs(String assembly) {
+            if (!assemblies.contains(assembly)) throw new IllegalArgumentException("unknown assembly: " + assembly);
+            return Collections.unmodifiableSet(ancestors(Set.of(assembly)));
+        }
+
+        public StreamModels streamModels() {
+            return streams(pipeline, graph);
+        }
+
+        /** Share identical rule invocations across the separately compiled branches of this edit. */
+        public StreamModels streamModels(EditStreamCache<NodeColumns> cache, String originFingerprint,
+                Map<String, String> statements, Map<String, NodeColumns> restored) {
+            return (stream, origin, terminal) -> {
+                var walk = new StreamDerivation(pipeline, graph, stream, cache.origin(stream, originFingerprint, origin),
+                        cache, statements);
+                walk.completed.putAll(restored);
+                return new StreamResult(walk.inputs(terminal), distinctFailures(walk.failures));
+            };
+        }
+
+        /** Includes the changed source/step itself. Use both revisions when an edge or producer disappears. */
+        public Set<String> affectedBy(Set<String> changed) {
+            var affected = new LinkedHashSet<>(changed);
+            var pending = new ArrayDeque<>(changed);
+            while (!pending.isEmpty()) {
+                for (String next : consumers.getOrDefault(pending.removeFirst(), Set.of())) {
+                    if (affected.add(next)) pending.addLast(next);
+                }
+            }
+            return Collections.unmodifiableSet(affected);
+        }
+
+        /**
+         * Derives only selected nodes, using verified models at unchanged incoming edges.
+         * Missing boundary inputs stay unresolved. Results contain only newly evaluated nodes.
+         */
+        public Result derive(Set<String> selected, Map<String, NodeDerivation> unchangedInputs,
+                Map<String, JoinPlan> compiledJoins, boolean incompleteSources) {
+            Objects.requireNonNull(selected, "selected");
+            if (!Collections.disjoint(selected, unchangedInputs.keySet())) {
+                throw new IllegalArgumentException("a selected node cannot supply its previous output as input");
+            }
+            return NodeModelDerivation.derive(pipeline, graph, compiledJoins, incompleteSources, selected, unchangedInputs);
+        }
+    }
+
+    public static EditGraph prepareEdit(PipelineResource pipeline, List<SourceNode> sources, Set<String> sourceIds) {
+        return new EditGraph(pipeline, references(pipeline, sources, sourceIds));
+    }
+
+    private static Result derive(PipelineResource pipeline, ReferenceGraph graph, Map<String, JoinPlan> compiledJoins,
+            boolean incompleteSources, Set<String> selectedNodes, Map<String, NodeDerivation> unchangedInputs) {
         Objects.requireNonNull(compiledJoins, "compiledJoins");
-
-        ReferenceGraph graph = references(pipeline, sourceNodes, sourceIds);
-
-        Map<String, NodeDerivation> derived = new LinkedHashMap<>();
+        Map<String, NodeDerivation> derived = new LinkedHashMap<>(unchangedInputs);
         Map<String, Map<String, NodeColumns>> resolvedInputs = new LinkedHashMap<>();
         Map<String, List<Diagnostic>> unresolved = new LinkedHashMap<>();
         List<ResolutionFailure> failures = new ArrayList<>();
@@ -116,7 +379,9 @@ public final class NodeModelDerivation {
         List<Step.Inline> steps = new ArrayList<>();
         if (pipeline.transforms() != null) {
             for (Step step : pipeline.transforms()) {
-                if (step instanceof Step.Inline inline) steps.add(inline);
+                if (step instanceof Step.Inline inline && (selectedNodes == null || selectedNodes.contains(inline.id()))) {
+                    steps.add(inline);
+                }
             }
         }
         boolean progressed;
@@ -129,17 +394,17 @@ public final class NodeModelDerivation {
                     if (!resolved.diagnostics().isEmpty()) unresolved.put(step.id(), resolved.diagnostics());
                     continue;
                 }
-                unresolved.remove(step.id());
-                resolvedInputs.put(step.id(), resolved.inputs());
-                JoinPlan join = compiledJoins.get(step.id());
-                // The publication pass also asks for join inputs before it has compiled plans.
-                if (step.body() instanceof TransformBody.Join && join == null) continue;
                 if (step.body() instanceof TransformBody.Nest nest
                         && !resolved.inputs().containsKey(nest.root().from())) {
                     unresolved.put(step.id(), List.of(diagnostic(step.id(), nest.root().from(),
                             DiagnosticKind.UNRESOLVED_PRODUCER, "nest root is not among the resolved inputs", step.id(), null)));
                     continue;
                 }
+                unresolved.remove(step.id());
+                resolvedInputs.put(step.id(), resolved.inputs());
+                JoinPlan join = compiledJoins.get(step.id());
+                // The publication pass also asks for join inputs before it has compiled plans.
+                if (step.body() instanceof TransformBody.Join && join == null) continue;
                 NodeColumns authored = NodeColumns.of(step.id(), step.body(), resolved.inputs(), join);
                 boolean inherited = !authored.known();
                 NodeColumns output = inherited ? NodeColumns.merged(resolved.inputs().values()) : authored;
@@ -155,7 +420,7 @@ public final class NodeModelDerivation {
             }
         } while (progressed);
 
-        if (pipeline.view() instanceof ViewBlock.Inline view) {
+        if (pipeline.view() instanceof ViewBlock.Inline view && (selectedNodes == null || selectedNodes.contains(view.id()))) {
             InputResolution resolved = inputs(view.id(), List.of(flowInput(view.from())), graph, derived,
                     incompleteSources, failures);
             if (resolved.complete()) {
@@ -166,6 +431,7 @@ public final class NodeModelDerivation {
                 unresolved.put(view.id(), resolved.diagnostics());
             }
         }
+        unchangedInputs.keySet().forEach(derived::remove);
         return new Result(derived, resolvedInputs, unresolved, distinctFailures(failures));
     }
 
@@ -183,19 +449,38 @@ public final class NodeModelDerivation {
      */
     public static StreamResult streamInputs(PipelineResource pipeline, List<SourceNode> sourceNodes,
             Set<String> sourceIds, String stream, NodeColumns origin, FromClause terminal) {
-        var derivation = new StreamDerivation(pipeline, references(pipeline, sourceNodes, sourceIds), stream, origin);
-        return new StreamResult(derivation.inputs(terminal), distinctFailures(derivation.failures));
+        return prepareStreams(pipeline, sourceNodes, sourceIds).inputs(stream, origin, terminal);
+    }
+
+    /** One source index for all terminal streams of a captured graph. Each stream gets its own walk. */
+    @FunctionalInterface
+    public interface StreamModels {
+        StreamResult inputs(String stream, NodeColumns origin, FromClause terminal);
+    }
+
+    public static StreamModels prepareStreams(PipelineResource pipeline, List<SourceNode> sources,
+            Set<String> sourceIds) {
+        return streams(pipeline, references(pipeline, sources, sourceIds));
+    }
+
+    private static StreamModels streams(PipelineResource pipeline, ReferenceGraph graph) {
+        return (stream, origin, terminal) -> {
+            var walk = new StreamDerivation(pipeline, graph, stream, origin, null, Map.of());
+            return new StreamResult(walk.inputs(terminal), distinctFailures(walk.failures));
+        };
     }
 
     private static ReferenceGraph references(PipelineResource pipeline, List<SourceNode> sources, Set<String> sourceIds) {
         Map<String, SourceNode> vertices = new LinkedHashMap<>();
         Map<String, List<String>> keysBySource = new LinkedHashMap<>();
         Map<String, List<String>> keysByTable = new LinkedHashMap<>();
+        Map<String, List<String>> keysByBinding = new LinkedHashMap<>();
         for (SourceNode source : sources) {
             if (vertices.putIfAbsent(source.key(), source) != null) {
                 throw new IllegalArgumentException("duplicate captured source vertex: " + source.key());
             }
             keysBySource.computeIfAbsent(source.sourceId(), ignored -> new ArrayList<>()).add(source.key());
+            keysByBinding.computeIfAbsent(source.binding(), ignored -> new ArrayList<>()).add(source.key());
             keysByTable.computeIfAbsent(source.table(), ignored -> new ArrayList<>()).add(source.key());
         }
         Set<String> declared = new LinkedHashSet<>(sourceIds);
@@ -203,7 +488,7 @@ public final class NodeModelDerivation {
             declared.add(source.id());
             declared.add(source.binding());
         });
-        return new ReferenceGraph(vertices, keysBySource, keysByTable, sourceKeysByBinding(sources), declared, stepIds(pipeline));
+        return new ReferenceGraph(vertices, keysBySource, keysByTable, keysByBinding, declared, stepIds(pipeline));
     }
 
     private record ReferenceGraph(Map<String, SourceNode> vertices, Map<String, List<String>> keysBySource,
@@ -229,11 +514,16 @@ public final class NodeModelDerivation {
         private final ReferenceGraph graph;
         private final String stream;
         private final NodeColumns origin;
+        private final EditStreamCache<NodeColumns> cache;
+        private final Map<String, String> statements;
         private final Set<String> visiting = new HashSet<>();
         private final Map<String, NodeColumns> completed = new HashMap<>();
         private final List<ResolutionFailure> failures = new ArrayList<>();
 
-        private StreamDerivation(PipelineResource pipeline, ReferenceGraph graph, String stream, NodeColumns origin) {
+        private StreamDerivation(PipelineResource pipeline, ReferenceGraph graph, String stream, NodeColumns origin,
+                EditStreamCache<NodeColumns> cache, Map<String, String> statements) {
+            this.cache = cache;
+            this.statements = statements;
             this.pipeline = pipeline;
             this.graph = graph;
             this.stream = stream;
@@ -251,7 +541,9 @@ public final class NodeModelDerivation {
                 NodeColumns columns = atKey(key);
                 if (columns != null) reached.add(columns);
             }
-            return reached.isEmpty() ? null : NodeColumns.merged(reached);
+            if (reached.isEmpty()) return null;
+            if (cache == null || reached.size() == 1) return NodeColumns.merged(reached);
+            return cache.apply("merge", reached, () -> NodeColumns.merged(reached));
         }
 
         private NodeColumns atKey(String key) {
@@ -275,7 +567,10 @@ public final class NodeModelDerivation {
                 return inline.id().equals(stream) ? origin : null;
             }
             Map<String, NodeColumns> upstream = inputs(inline.from());
-            return upstream.isEmpty() ? null : NodeColumns.of(inline.id(), inline.body(), upstream, null);
+            if (upstream.isEmpty()) return null;
+            if (cache == null) return NodeColumns.of(inline.id(), inline.body(), upstream, null);
+            return cache.apply(Objects.requireNonNull(statements.get(key)), upstream.values(),
+                    () -> NodeColumns.of(inline.id(), inline.body(), upstream, null));
         }
 
         private Map<String, NodeColumns> inputs(FromClause from) {
@@ -286,15 +581,6 @@ public final class NodeModelDerivation {
             }
             return inputs;
         }
-    }
-
-    /** Resolved source ids and aliases remain bound to their own source vertices. */
-    private static Map<String, List<String>> sourceKeysByBinding(List<SourceNode> vertices) {
-        Map<String, List<String>> keys = new LinkedHashMap<>();
-        for (SourceNode source : vertices) {
-            keys.computeIfAbsent(source.binding(), ignored -> new ArrayList<>()).add(source.key());
-        }
-        return keys;
     }
 
     private static InputResolution inputs(String nodeId, List<InputRef> refs,
@@ -381,9 +667,18 @@ public final class NodeModelDerivation {
                 String sourceId = name.substring(0, dot);
                 String table = name.substring(dot + 1);
                 if (keysByBinding.containsKey(sourceId) || keysBySource.containsKey(sourceId)) {
-                    List<String> qualified = keysByBinding.getOrDefault(sourceId,
-                            keysBySource.getOrDefault(sourceId, List.of()));
-                    List<String> matches = qualified.stream().filter(key -> vertices.get(key).table().equals(table)).toList();
+                    boolean binding = keysByBinding.containsKey(sourceId);
+                    var scope = binding ? keysByBinding.get(sourceId) : keysBySource.get(sourceId);
+                    var sameTable = keysByTable.getOrDefault(table, List.of());
+                    List<String> matches;
+                    if (scope.size() <= sameTable.size()) {
+                        matches = scope.stream().filter(key -> table.equals(vertices.get(key).table())).toList();
+                    } else {
+                        matches = sameTable.stream().filter(key -> {
+                            var vertex = vertices.get(key);
+                            return sourceId.equals(binding ? vertex.binding() : vertex.sourceId());
+                        }).toList();
+                    }
                     if (matches.isEmpty()) {
                         failures.add(new ResolutionFailure(ResolutionFailureKind.SOURCE_TABLE_NOT_DISCOVERED,
                                 name, sourceId, table, List.of(), null));
@@ -419,6 +714,8 @@ public final class NodeModelDerivation {
         for (SourceNode vertex : vertices.values()) {
             if (pattern.matcher(vertex.table()).matches()
                     || pattern.matcher(vertex.key()).matches()
+                    || pattern.matcher(vertex.binding()).matches()
+                    || pattern.matcher(vertex.binding() + "." + vertex.table()).matches()
                     || pattern.matcher(vertex.sourceId()).matches()
                     || pattern.matcher(vertex.sourceId() + "." + vertex.table()).matches()) {
                 matches.add(vertex.key());

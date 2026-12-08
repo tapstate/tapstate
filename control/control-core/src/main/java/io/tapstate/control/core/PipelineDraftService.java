@@ -2,6 +2,9 @@ package io.tapstate.control.core;
 
 import io.tapstate.core.model.PipelineResource;
 import io.tapstate.core.model.FromRef;
+import io.tapstate.core.model.OnFullLoad;
+import io.tapstate.core.model.Step;
+import io.tapstate.core.model.TransformBody;
 import io.tapstate.core.model.ViewBlock;
 import io.tapstate.core.model.canonical.CanonicalHash;
 import io.tapstate.core.model.canonical.CanonicalWriter;
@@ -279,6 +282,22 @@ public final class PipelineDraftService {
         return validateAndPrepare(pipelineId, candidate);
     }
 
+    /** Reads the saved authoring revision once and applies the same candidate-mode and marker checks as preview. */
+    public PipelineDraft modelCandidate(String id, long revision, PipelineDraft candidate) {
+        var saved = find(id).orElseThrow(() -> new TapstateException(PipelineDraftError.NOT_FOUND, Map.of("id", id), null));
+        if (saved.revision() != revision || candidate != null && candidate.revision() != revision) {
+            throw new TapstateException(PipelineDraftError.REVISION_CONFLICT, Map.of("id", id), null);
+        }
+        if (candidate == null) return saved;
+        if (!id.equals(candidate.pipelineId()) || candidate.mode() != saved.mode()) {
+            throw new TapstateException(PipelineDraftError.MODE_CONFLICT, Map.of("id", id), null);
+        }
+        validateNewWizardMarkers(saved.wizard(), candidate.wizard());
+        return new PipelineDraft(id, saved.schemaVersion(), revision, saved.mode(), candidate.name(), candidate.description(),
+                candidate.graph(), candidate.wizard(), saved.baseArtifactHash(), saved.publishedDraftRevision(),
+                saved.publishedArtifactHash(), saved.createdAt(), saved.updatedAt(), saved.updatedBy());
+    }
+
     /** Compiles an editor candidate in memory without saving a draft revision. */
     public PipelineResource previewCandidate(String pipelineId, PipelineDraft candidate) {
         Objects.requireNonNull(candidate, "candidate");
@@ -323,10 +342,15 @@ public final class PipelineDraftService {
         String upstream = candidate.transforms() == null || candidate.transforms().isEmpty()
                 ? draft.wizard().root().sourceId() + "." + draft.wizard().root().table()
                 : candidate.transforms().getLast().id();
-        // The DSL requires a view or serve block. This disposable view exists only on the validation copy.
+        boolean hasAggregate = candidate.transforms() != null && candidate.transforms().stream()
+                .anyMatch(step -> step instanceof Step.Inline inline
+                        && inline.body() instanceof TransformBody.Aggregate);
+        // The DSL requires a view or serve block. This disposable view exists only on the validation copy;
+        // unfinished drafts have not configured a destination policy yet, so aggregate candidates validate with clear.
         String validationViewId = "assistant_validation_" + UUID.randomUUID().toString().replace("-", "");
         ViewBlock view = new ViewBlock.Inline(validationViewId,
-                FromRef.literal(upstream), "assistant_validation_key", null);
+                FromRef.literal(upstream), "assistant_validation_key", null,
+                null, hasAggregate ? OnFullLoad.CLEAR : null);
         return new PipelineResource(candidate.id(), candidate.metadata(), candidate.sources(),
                 candidate.transforms(), view, candidate.serve(), candidate.settings(), candidate.experimental());
     }

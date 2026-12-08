@@ -1,6 +1,7 @@
 package io.tapstate.control.core;
 
 import io.tapstate.core.common.TapstateException;
+import io.tapstate.core.dsl.aggregate.AggregateStepSpec;
 import io.tapstate.core.model.Embed;
 import io.tapstate.core.model.FieldRule;
 import io.tapstate.core.model.PipelineResource;
@@ -41,6 +42,7 @@ public final class PipelinePreviewService {
     private static final String KIND_KEY = "kind";
     private static final String ORIGIN_KEY = "origin";
     private static final String ANNOTATION_KEY = "annotation";
+    private static final String COUNT_EFFECT_KEY = "countEffect";
     private static final String COMPUTED = "computed";
     private static final String UNKNOWN = "unknown";
 
@@ -110,7 +112,7 @@ public final class PipelinePreviewService {
                     .toList();
             request = new PipelinePreviewRequest(
                     runId, principal, pipelineId, output.id(), rootLimit, sampleId, candidateHash,
-                    canonical, deadline);
+                    canonical, deadline, command.draftModel());
             spec = new PipelinePreviewExecutionSpec(
                     pipelineId, candidateHash, publicPipeline(pipeline, output), output.id(), output.kind(),
                     rootLimit, "best-effort", contexts(pipeline, resources));
@@ -329,34 +331,77 @@ public final class PipelinePreviewService {
         context.put("type", type);
         List<Map<String, Object>> effects = new ArrayList<>();
         List<String> pointers = new ArrayList<>();
-        boolean pointerPatternsComplete = true;
-        if (body instanceof TransformBody.MapProjection map) {
-            addMapEffects(map, effects, pointers);
-        } else if (body instanceof TransformBody.Unwind unwind) {
-            pointers.add(pointerPath(unwind.path()));
-            if (unwind.includeArrayIndex() != null && !unwind.includeArrayIndex().isBlank()) {
-                pointers.add(pointerField(unwind.includeArrayIndex()));
-            }
-            context.put("countEffect", "fan-out");
-        } else if (body instanceof TransformBody.Filter) {
-            context.put("countEffect", "drop");
-        } else if (body instanceof TransformBody.Js) {
-            context.put(ORIGIN_KEY, UNKNOWN);
-            context.put("lastChangedBy", step.id());
-            context.put("determinism", UNKNOWN);
-            pointerPatternsComplete = false;
-        } else if (body instanceof TransformBody.Union) {
-            context.put("countEffect", "merge");
-        } else if (body instanceof TransformBody.Nest) {
-            context.put("countEffect", "assemble");
-        } else if (body instanceof TransformBody.Join) {
-            context.put("countEffect", "join");
-            pointerPatternsComplete = false;
-        }
+        boolean pointerPatternsComplete = applyTransformDetails(step, body, context, effects, pointers);
         context.put("pointerPatterns", List.copyOf(pointers));
         context.put("pointerPatternsComplete", pointerPatternsComplete);
         context.put("effects", List.copyOf(effects));
         return Map.copyOf(context);
+    }
+
+    private static boolean applyTransformDetails(
+            Step step,
+            TransformBody body,
+            Map<String, Object> context,
+            List<Map<String, Object>> effects,
+            List<String> pointers) {
+        if (body instanceof TransformBody.MapProjection map) {
+            addMapEffects(map, effects, pointers);
+            return true;
+        }
+        if (body instanceof TransformBody.Unwind unwind) {
+            addUnwindPointers(unwind, pointers);
+            context.put(COUNT_EFFECT_KEY, "fan-out");
+            return true;
+        }
+        if (body instanceof TransformBody.Js) {
+            context.put(ORIGIN_KEY, UNKNOWN);
+            context.put("lastChangedBy", step.id());
+            context.put("determinism", UNKNOWN);
+            return false;
+        }
+        if (body instanceof TransformBody.Aggregate aggregate) {
+            addAggregatePointers(aggregate, pointers);
+            context.put(COUNT_EFFECT_KEY, "aggregate");
+            return true;
+        }
+        if (body instanceof TransformBody.Join) {
+            context.put(COUNT_EFFECT_KEY, "join");
+            return false;
+        }
+        String countEffect = simpleCountEffect(body);
+        if (countEffect != null) {
+            context.put(COUNT_EFFECT_KEY, countEffect);
+        }
+        return true;
+    }
+
+    private static String simpleCountEffect(TransformBody body) {
+        if (body instanceof TransformBody.Filter) {
+            return "drop";
+        }
+        if (body instanceof TransformBody.Union) {
+            return "merge";
+        }
+        if (body instanceof TransformBody.Nest) {
+            return "assemble";
+        }
+        return null;
+    }
+
+    private static void addUnwindPointers(TransformBody.Unwind unwind, List<String> pointers) {
+        pointers.add(pointerPath(unwind.path()));
+        if (unwind.includeArrayIndex() != null && !unwind.includeArrayIndex().isBlank()) {
+            pointers.add(pointerField(unwind.includeArrayIndex()));
+        }
+    }
+
+    private static void addAggregatePointers(TransformBody.Aggregate aggregate, List<String> pointers) {
+        if (aggregate.groupBy().isEmpty()) {
+            pointers.add(pointerField(AggregateStepSpec.GLOBAL_KEY));
+        } else {
+            aggregate.groupBy().keySet().forEach(groupName -> pointers.add(pointerField(groupName)));
+        }
+        aggregate.fields().keySet().forEach(fieldName -> pointers.add(pointerField(fieldName)));
     }
 
     private static TransformBody body(Step step, Map<String, Resource> resources) {

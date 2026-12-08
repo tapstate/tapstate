@@ -1144,6 +1144,12 @@
     },
     {
       "module": "app",
+      "class": "io.tapstate.app.DraftModelSaveRefreshIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: L3 editable-model behavior spans a native save, background refresh, cache recovery, authenticated query and Jet preview. It asserts refreshed outputs and stable independent branches."
+    },
+    {
+      "module": "app",
       "class": "io.tapstate.app.DurableSinkAcknowledgementFenceIT",
       "nightly": "feature",
       "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. theSameExecutionKeepsAcknowledgingAfterItsTopologyRevisionChanges, anAcknowledgementAlreadyInFlightCannotAdvanceAfterItsRunIsSuperseded"

@@ -75,7 +75,7 @@ final class MongoCacheMetadataAccess {
             return scope.equals(found);
         } catch (IllegalArgumentException | NullPointerException | ClassCastException invalid) { throw unreadable(id, "cache-scope"); }
     }
-    private Document scopeDocument() { return new Document("clusterId", scope.clusterId()).append("bindingVersion", scope.bindingVersion()).append("cacheIncarnation", scope.cacheIncarnation()); }
+    Document scopeDocument() { return new Document("clusterId", scope.clusterId()).append("bindingVersion", scope.bindingVersion()).append("cacheIncarnation", scope.cacheIncarnation()); }
     static TapstateException unreadable(String id, String field) { return new TapstateException(IoError.DOCUMENT_UNREADABLE, Map.of("id", id, "field", field), null); }
 
     private <T> T transaction(boolean mutation, TransactionOptions options, MongoReadBudget budget, Function<ClientSession, T> action) {
