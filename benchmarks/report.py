@@ -75,6 +75,7 @@ def reconcile(manifest, summaries, baseline=None, *, baseline_status=None, batch
         fallback = {"case_id": key[0], "case_version": entry["case"]["case_version"],
                     "repeat": key[1], "status": "missing"}
         row = {**fallback, **rows.get(key, {})}
+        pressure.restore_legacy_regression(row, entry)
         observed = row if key in rows else None
         if observed and batch_conditions and baseline and baseline.get("schema_version") == baseline_schema.SOURCE_SCHEMA:
             observed = {**row, "runner": runner_identity(

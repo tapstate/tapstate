@@ -162,17 +162,18 @@ The JSON report records those rates as `offered_per_second` and
 `achieved_per_second` in `pressure_checks`. Peak lag is the largest per-input
 count of source changes awaiting target confirmation.
 A source below 98% of the requested rate leaves the pressure measurement incomplete.
-A lag above its reference limit must recover under continued input within the
-reference recovery time. For COPY slow-target, the target limit is released
-one third of the way through the scored injection. The remaining interval
+The report records the longest observed recovery under continued input and
+whether a breach remains open when observation ends. For COPY slow-target,
+the target limit is released one third of the way through the scored injection. The remaining interval
 observes recovery. Each lifecycle cycle has an independent window.
 
 The pressure registry contains the formal thresholds for all 29 CDC cases.
 After the source reaches its tier, each input has its own breach timer. A
-sample still above the limit at or beyond the recovery allowance establishes a
-regression. A new or shorter breach still open at the final sample is
-`pending-observation`: execution can complete, and the arm/window keeps its
-pending verdict. A missing matching calibration is `awaiting-reference`.
+sample still above the limit at or beyond the historical recovery reference
+produces a regression verdict in the report and daily alerts. A repeat that
+ran to completion and passed data checks remains completed. A new or shorter
+breach still open at the final sample is `pending-observation`. A missing
+matching calibration is `awaiting-reference`.
 
 Generate limits with `python3 -B benchmarks/pressure.py reference.json`.
 Append `--followup extended-report.json` for each same-tier recovery run.
