@@ -160,6 +160,66 @@ class ValidationEventPlannerTest {
         assertThatThrownBy(() -> freeze(op(definitions), EVENT)).isInstanceOf(io.tapstate.core.common.TapstateException.class);
     }
 
+    @Test void aPlanningProfileCannotApplyAnotherDeploymentsRetentionPolicy() {
+        var view = op(List.of());
+        var foreign = AlertRetentionPolicy.defaults(AlertChannelPolicy.Deployment.CLOUD_MANAGED);
+        assertThatThrownBy(() -> ValidationEventPlanner.freeze(view, EVENT, null, CLOCK, foreign))
+                .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class,
+                        failure -> assertThat(failure.args()).containsEntry("field", "validation-event-profile"));
+    }
+
+    @Test void managedSuccessRequiresAnAddressableOriginAndBothManagedBindings() {
+        var retention = AlertRetentionPolicy.defaults(AlertChannelPolicy.Deployment.CLOUD_MANAGED);
+        var unaddressable = URI.create("https:/without-a-host");
+        assertThat(ValidationEventPlanner.freeze(view(cloud(Set.of(AlertChannelPolicy.CLOUD_EVENTS)), List.of()),
+                EVENT, unaddressable, CLOCK, retention)).isEmpty();
+        var noTarget = new AlertStore.Host(SCOPE, setup(), AlertChannelPolicy.Deployment.CLOUD_MANAGED, () -> {},
+                new AlertIntent.SystemRoute("managed-route", "binding", 1), null,
+                ignored -> java.util.Optional.empty(), Set.of(AlertChannelPolicy.CLOUD_EVENTS));
+        assertThat(ValidationEventPlanner.freeze(view(noTarget, List.of()), EVENT,
+                URI.create("https://cloud.example.test"), CLOCK, retention)).isEmpty();
+    }
+
+    @Test void retiredDisabledAndForeignReceiversCannotReceiveAnOldCompletion() {
+        var original = receiver("inactive-receiver", "https://hooks.example.test/events");
+        var route = subscription("route", original, Set.of("validation.succeeded"), Set.of(), EVENT.resource());
+        var disabled = original.edit(original.name(), false, original.transport(), original.credentials(), ACCEPTED, "operator");
+        assertThat(freeze(op(List.of(disabled, route)), EVENT)).isEmpty();
+        assertThat(freeze(op(List.of(original.retire(ACCEPTED, "operator"), route)), EVENT)).isEmpty();
+        var foreignScope = new AlarmKey.Scope("another-installation", "cluster");
+        var identity = AlertConfiguration.Identity.create(AlertConfiguration.Kind.RECEIVER, foreignScope, "foreign");
+        var foreign = new AlertReceiver(AlertConfiguration.Header.create(identity, AlertChannelPolicy.Deployment.ON_PREM,
+                COMPLETED, "operator"), "Foreign", true, 1, original.transport(),
+                AlertReceiver.CredentialReference.create(identity, AlertReceiver.authenticationIdentity(original.transport())));
+        assertThat(freeze(op(List.of(foreign, route)), EVENT)).isEmpty();
+    }
+
+    @Test void anUnpublishedOrForeignSubscriptionCannotClaimTheOriginalReceiver() {
+        var receiver = receiver("receiver", "https://hooks.example.test/events");
+        var saved = subscription("route", receiver, Set.of("validation.succeeded"), Set.of(), EVENT.resource());
+        var unpublished = new AlertConfiguration.Subscription(saved.header(), saved.name(), saved.match(), saved.enabled(),
+                saved.channels(), saved.groupBy(), saved.grouping(), saved.inhibition(), 0);
+        assertThat(freeze(op(List.of(receiver, unpublished)), EVENT)).isEmpty();
+        var identity = AlertConfiguration.Identity.create(AlertConfiguration.Kind.SUBSCRIPTION,
+                new AlarmKey.Scope("other-installation", "cluster"), "foreign-route");
+        var foreignReceiver = AlertConfiguration.Identity.create(AlertConfiguration.Kind.RECEIVER, identity.scope(), "receiver");
+        var foreign = new AlertConfiguration.Subscription(AlertConfiguration.Header.create(identity,
+                AlertChannelPolicy.Deployment.ON_PREM, COMPLETED, "operator"), saved.name(), saved.match(), true,
+                List.of(new AlertConfiguration.RouteChannel("webhook", List.of(foreignReceiver), MessageSettings.empty())),
+                saved.groupBy(), saved.grouping(), saved.inhibition());
+        assertThat(freeze(op(List.of(receiver, foreign)), EVENT)).isEmpty();
+    }
+
+    @Test void aMissingReceiverOrChangedChannelCannotRedirectTheOriginalSubscription() {
+        var receiver = receiver("receiver", "https://hooks.example.test/events");
+        var saved = subscription("route", receiver, Set.of("validation.succeeded"), Set.of(), EVENT.resource());
+        assertThat(freeze(op(List.of(saved)), EVENT)).isEmpty();
+        var wrongChannel = new AlertConfiguration.Subscription(saved.header(), saved.name(), saved.match(), true,
+                List.of(new AlertConfiguration.RouteChannel("email", List.of(receiver.header().identity()), MessageSettings.empty())),
+                saved.groupBy(), saved.grouping(), saved.inhibition());
+        assertThat(freeze(op(List.of(receiver, wrongChannel)), EVENT)).isEmpty();
+    }
+
     private static List<AlertIntent.Record> freeze(AlertStore.Planning view, AlertIntent.ValidationSuccess event) {
         return ValidationEventPlanner.freeze(view, event, null, CLOCK, AlertRetentionPolicy.defaults(AlertChannelPolicy.Deployment.ON_PREM));
     }

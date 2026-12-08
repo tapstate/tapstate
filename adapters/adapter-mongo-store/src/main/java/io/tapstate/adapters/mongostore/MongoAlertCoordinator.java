@@ -600,12 +600,7 @@ final class MongoAlertCoordinator implements AlertStore {
         var encoded=new ArrayList<Document>();
         for(var item:deliveries){
             var frozen=item.frozen();
-            var event=frozen.validationSuccess();
-            var original=start.task();
-            if(event==null||!event.originalKey().equals(MongoValidationSuccessHandoffStore.key(start))
-                    ||!event.completedAt().equals(completedAt)||!event.taskGeneration().equals(original.generation())
-                    ||!event.fields().values().equals(Map.of("pipelineId",original.pipelineId(),"taskId",original.taskId(),"runId",start.run().runId()))
-                    ||item.state().attemptsConsumed()!=0||!ids.add(frozen.identity()))throw stale("validation-event-original");
+            requireValidationEvent(start, completedAt, item, ids);
             validateIntent(s,frozen,false,null);
             encoded.add(MongoAlertDeliveryCodec.write(item,1));
         }
@@ -614,6 +609,19 @@ final class MongoAlertCoordinator implements AlertStore {
             throw stale("validation-recovery-original");
         handoffs.freeze(s,row,start,encoded,recovery.stream()
                 .map(value->new Document("alarm",MongoAlertStateCodec.key(value.alarm())).append("episode",value.episode())).toList());
+    }
+
+    static void requireValidationEvent(ValidationReportAdmission.Start start, Instant completedAt,
+            AlertIntent.Record item, Set<AlertIntent.Identity> ids) {
+        var frozen = item.frozen();
+        var event = frozen.validationSuccess();
+        var original = start.task();
+        if (event == null || !event.originalKey().equals(MongoValidationSuccessHandoffStore.key(start))
+                || !event.completedAt().equals(completedAt) || !event.taskGeneration().equals(original.generation())
+                || !event.fields().values().equals(Map.of("pipelineId", original.pipelineId(),
+                        "taskId", original.taskId(), "runId", start.run().runId()))
+                || item.state().attemptsConsumed() != 0 || !ids.add(frozen.identity()))
+            throw stale("validation-event-original");
     }
 
     @Override public void advanceValidationDeliveries(ValidationReportAdmission.Start start,Instant completedAt){
@@ -908,20 +916,13 @@ final class MongoAlertCoordinator implements AlertStore {
     }
     private void validateValidationChange(ClientSession session,StateChange change){
         var after=change.after().validationFault();
-        var before=change.before()==null?null:change.before().validationFault();
         var proof=change.proof()==null?null:change.proof().validation();
         if(after==null)throw stale("missing-validation-fault");
         var handoffs=new MongoValidationSuccessHandoffStore(db,host.scope().clusterId());
         if(!handoffs.enabled(session))throw stale("validation-handoff-not-prepared");
+        requireValidationSignal(change);
         var signal=change.diagnosticSignal();
-        if(signal==null){
-            if(!after.equals(before))throw stale("validation-fault-substitution");
-            return;
-        }
-        if(proof==null || !after.equals(proof.input().apply(before))
-                || signal.condition()!=(proof.input().completed()?AlertSignal.Condition.GOOD:AlertSignal.Condition.BAD)
-                || !signal.observedAt().equals(proof.input().observedAt()))throw stale("validation-evidence-mismatch");
-        if(!proof.input().completed())return;
+        if(signal==null || !proof.input().completed())return;
         var original=proof.completion();
         if(proof.episode()!=null){
             var recovery=new ValidationRecovery(change.after().snapshot().rule().key(),proof.episode());
@@ -930,13 +931,36 @@ final class MongoAlertCoordinator implements AlertStore {
             if(progress==null||!recovery.equals(recoveryTarget(handoffs.recoveryTarget(session,original,progress)))
                     ||!eligibleRecovery(session,original,recovery))throw stale("validation-recovery-round");
         }
-        var task=after.task();
-        if(!original.task().clusterId().equals(host.scope().clusterId()) || !original.task().pipelineId().equals(task.pipelineId())
-                || !original.task().taskId().equals(task.taskId()) || !original.task().generation().equals(task.generation())
-                || original.run().mode()!=io.tapstate.core.validation.ValidationMode.FULL || original.sequence()!=proof.input().sequence()
-                || !original.run().runId().equals(proof.input().runId()) || !proof.completedAt().equals(proof.input().originalAt())
+        if(!sameValidationCompletion(host.scope(), original, after.task(), proof.input(), proof.completedAt())
                 || !handoffs.confirmsCompletion(session,original,proof.completedAt()))
             throw stale("unproven-validation-completion");
+    }
+
+    static void requireValidationSignal(StateChange change) {
+        var after = change.after().validationFault();
+        var before = change.before() == null ? null : change.before().validationFault();
+        var proof = change.proof() == null ? null : change.proof().validation();
+        var signal = change.diagnosticSignal();
+        if (signal == null) {
+            if (!after.equals(before)) throw stale("validation-fault-substitution");
+            return;
+        }
+        if (proof == null || !after.equals(proof.input().apply(before))
+                || signal.condition() != (proof.input().completed() ? AlertSignal.Condition.GOOD : AlertSignal.Condition.BAD)
+                || !signal.observedAt().equals(proof.input().observedAt()))
+            throw stale("validation-evidence-mismatch");
+    }
+
+    static boolean sameValidationCompletion(AlarmKey.Scope scope, ValidationReportAdmission.Start original,
+            ValidationFaultEvidence.Task task, AlertInput.Validation input, Instant completedAt) {
+        return original.task().clusterId().equals(scope.clusterId())
+                && original.task().pipelineId().equals(task.pipelineId())
+                && original.task().taskId().equals(task.taskId())
+                && original.task().generation().equals(task.generation())
+                && original.run().mode() == io.tapstate.core.validation.ValidationMode.FULL
+                && original.sequence() == input.sequence()
+                && original.run().runId().equals(input.runId())
+                && completedAt.equals(input.originalAt());
     }
     private void requireCloudNotificationSeverity(AlarmSeverity severity){
         if(host.deployment()==AlertChannelPolicy.Deployment.CLOUD_MANAGED&&severity==AlarmSeverity.WARNING)
