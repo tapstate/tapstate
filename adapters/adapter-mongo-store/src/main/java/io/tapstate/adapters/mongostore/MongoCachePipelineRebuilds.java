@@ -39,6 +39,20 @@ final class MongoCachePipelineRebuilds implements PipelineCacheRebuilds {
     private static final List<SystemCollections> COLD = List.of(SystemCollections.CACHE_NEST_STATE, SystemCollections.CACHE_JOIN_FACTS,
             SystemCollections.CACHE_JOIN_DIMENSIONS, SystemCollections.CACHE_JOIN_INDEXES, SystemCollections.CACHE_JOIN_WRITERS,
             SystemCollections.CACHE_AGGREGATE_STATE);
+    private static final List<SystemCollections> METADATA_FACETS = List.of(
+            SystemCollections.CACHE_NEST_SHAPES, SystemCollections.CACHE_OPERATOR_CLEANUP,
+            SystemCollections.CACHE_DERIVED_SCHEMAS, SystemCollections.CACHE_PIPELINE_RATE_HISTORY,
+            SystemCollections.CACHE_SINK_PREPARATIONS, SystemCollections.CACHE_SNAPSHOT_ORDERS,
+            SystemCollections.CACHE_SNAPSHOT_COUNTS);
+    private static final String PIPELINE_SCOPE = "pipelineScope";
+    private static final String SCOPE = "scope";
+    private static final String OWNER_NODE_ID = "ownerNodeId";
+    private static final String OWNER_BOOT_ID = "ownerBootId";
+    private static final String CLAIM_GENERATION = "claimGeneration";
+    private static final String EXECUTION_GENERATION = "executionGeneration";
+    private static final String STATE_JSON = "stateJson";
+    private static final List<String> LEASE_EXPECTATION_FIELDS = List.of(
+            OWNER_NODE_ID, OWNER_BOOT_ID, CLAIM_GENERATION, EXECUTION_GENERATION, "topologyRevision");
     private final MongoClient client;
     private final MongoDatabase database;
     private final CacheBusinessScope business;
@@ -116,84 +130,149 @@ final class MongoCachePipelineRebuilds implements PipelineCacheRebuilds {
                 .map(DirectChannelPreparation::context).collect(java.util.stream.Collectors.toSet());
     }
 
+    private record PrepareContext(ClientSession session, PipelineRebuildPreparation original,
+            WorkloadClaimFence currentNode, Duration ttl, Instant touchTime) {}
+
+    private record PrepareStores(MongoCacheBusinessIdentity identity, MongoCachePipelineAccess access,
+            MongoCacheMetadataStructure structure, MongoWorkloadClaimStore claimWriter) {}
+
+    private record OriginalSnapshot(Document filter, Document row, WorkloadClaim claim, Document state) {}
+
     @Override public PipelineRebuildReceipt prepare(PipelineRebuildPreparation original, WorkloadClaimFence currentNode, Duration ttl, Instant touchTime) {
         // Verify the adapter-issued original before calling any accessor supplied across the boundary.
         MongoPipelineStateRebuilds.requireOriginalPending(original);
-        var request = original.request(); var old = request.originalScope(); var target = request.targetScope();
+        var old = original.request().originalScope();
         if (!business.equals(new CacheBusinessScope(old.clusterId(), old.bindingVersion(), old.cacheIncarnation()))) throw MongoCacheBusinessIdentity.businessFenced();
-        Objects.requireNonNull(currentNode, "currentNode"); Objects.requireNonNull(ttl, "ttl"); Objects.requireNonNull(touchTime, "touchTime");
+        Objects.requireNonNull(currentNode, "currentNode");
+        Objects.requireNonNull(ttl, "ttl");
+        Objects.requireNonNull(touchTime, "touchTime");
         if (ttl.isZero() || ttl.isNegative() || ttl.toMillis() < 1) throw new IllegalArgumentException("rebuild ttl must be at least one millisecond");
         var result = MongoCachePipelineStateStore.writeTransaction(client, old.pipelineId(), () -> StoreIo.call(() -> {
             try {
                 active(original);
                 try (var session = client.startSession()) {
-                    return session.withTransaction(() -> {
-                        active(original);
-                        var identity = new MongoCacheBusinessIdentity(database, business); identity.requireAdmissionState(session);
-                        var access = new MongoCachePipelineAccess(client, database, old, null, () -> active(original), retention);
-                        access.verifyStructures();
-                        var structure = new MongoCacheMetadataStructure(database, retention);
-                        structure.verifyDirect(); structure.verifySrs();
-                        for (var table : COLD) structure.verifyFacet(table);
-                        for (var table : List.of(SystemCollections.CACHE_NEST_SHAPES, SystemCollections.CACHE_OPERATOR_CLEANUP,
-                                SystemCollections.CACHE_DERIVED_SCHEMAS, SystemCollections.CACHE_PIPELINE_RATE_HISTORY, SystemCollections.CACHE_SINK_PREPARATIONS,
-                SystemCollections.CACHE_SNAPSHOT_ORDERS,SystemCollections.CACHE_SNAPSHOT_COUNTS)) structure.verifyFacet(table);
-                        var claims = SystemCollections.CACHE_WORKLOAD_CLAIMS.on(database);
-                        var filter = new Document("_id", MongoWorkloadClaimStore.id(request.originalClaim().key()));
-                        Document row = claims.find(session, filter).first();
-                        if (row == null) throw rebuild(old);
-                        var claimWriter = new MongoWorkloadClaimStore(claims).inStrictSession(session);
-                        WorkloadClaim claim = claimWriter.decodeStored(row);
-                        var scope = storedScope(row, old);
-                        if (scope.equals(target)) {
-                            var receipt = retained(session, original, row, claim);
-                            MongoCachePipelinePreparations.proveNode(session, database, business, currentNode);
-                            active(original); return receipt;
-                        }
-                        if (!scope.equals(old) || !request.originalClaim().equals(WorkloadClaimFence.from(claim))) throw fenced();
-                        if (MongoCachePipelinePreparations.phase(row, old) != PipelineCachePreparations.Phase.PREPARED
-                                || !original.previousPreparationId().equals(row.get(PIPELINE_PREPARATION, Document.class).getString(PREPARATION_ID))) throw rebuild(old);
-                        var state = access.state(session);
-                        requirePriorMarker(row, old, original.previousPreparationId(), state);
-                        if (state.getLong(EPOCH) != request.originalStateEpoch() || state.getLong(EPOCH) >= Long.MAX_VALUE - 1
-                                || state.getLong(RUNTIME_WRITE_FENCE) >= Long.MAX_VALUE - 1 || claim.claimGeneration() >= Long.MAX_VALUE - 1
-                                || claim.executionGeneration() >= Long.MAX_VALUE - 1 || claim.topologyRevision() >= Long.MAX_VALUE - 1) throw rebuild(old);
-                        MongoPipelineSourcePreparations.retained(session, database, old);
-                        var consumers = new MongoSrsConsumerStore(client, database, business, () -> active(original), structure::verifySrs);
-                        consumers.requireDetachedPipeline(session, old);
-                        requireTargetEmpty(session, target);
-                        identity.admitClaim(session);
-                        var now = MongoCachePipelinePreparations.proveNode(session, database, business, currentNode);
-                        var nextClaim = new WorkloadClaimFence(claim.key(), currentNode.owner(), claim.claimGeneration() + 1,
-                                claim.executionGeneration(), claim.topologyRevision());
-                        long epoch = state.getLong(EPOCH) + 1, writeFence = state.getLong(RUNTIME_WRITE_FENCE) + 1;
-                        var receipt = new Receipt(this, original, currentNode, nextClaim, epoch, writeFence);
-                        new MongoCacheDerivedSchemaStore(access).retireInTransaction(session, false);
-                        MongoOperatorInventory.retire(session, database, original);
-                        Document expected = new Document(filter).append("pipelineScope", MongoPipelinePreparationFacts.scope(old))
-                                .append(PIPELINE_PREPARATION, row.get(PIPELINE_PREPARATION));
-                        for (String field : List.of("ownerNodeId", "ownerBootId", "claimGeneration", "executionGeneration", "topologyRevision")) expected.append(field, row.get(field));
-                        var values = new Document("ownerNodeId", nextClaim.owner().nodeId()).append("ownerBootId", nextClaim.owner().bootId())
-                                .append("claimGeneration", nextClaim.claimGeneration())
-                                .append("pipelineScope", MongoPipelinePreparationFacts.scope(target))
-                                .append(PIPELINE_PREPARATION, MongoCachePipelinePreparations.marker(original.preparationId(), PipelineCachePreparations.Phase.PREPARED))
-                                .append("pipelineSources", MongoPipelineSourcePreparations.encode(request.inputs()))
-                                .append("sinkPreparations",MongoSinkPreparationStore.initial(original.preparationId())).append(PIPELINE_REBUILD, marker(receipt));
-                        if (!claimWriter.issuePipelineLease(expected, values, now, ttl)) throw fenced();
-                        var checkpoint = new Document("scope", MongoPipelinePreparationFacts.scope(target))
-                                .append("stateJson", StateJson.of(PipelineState.STOPPED)).append(EPOCH, epoch)
-                                .append(RUNTIME_WRITE_FENCE, writeFence).append("touchMillis", touchTime.toEpochMilli());
-                        if (!MongoCachePipelineStateStore.update(database, session, state, new Document("$set", checkpoint))) throw fenced();
-                        MongoOperatorInventory.prepareInitial(session, database, target, original.preparationId());
-                        MongoPipelineSourcePreparations.seedInitial(session, database, target, request.inputs());
-                        MongoSnapshotStateStore.seedInitial(session,database,target);
-                        active(original); return receipt;
-                    }, TRANSACTION);
+                    var ctx = new PrepareContext(session, original, currentNode, ttl, touchTime);
+                    return session.withTransaction(() -> prepareInTransaction(ctx), TRANSACTION);
                 }
-            } catch (RuntimeException failure) { active(original); throw failure; }
+            } catch (RuntimeException failure) {
+                active(original);
+                throw failure;
+            }
         }));
         MongoCachePipelineObservationStore.reap(database, MongoCachePipelineObservationStore.scopeFilter(old));
         return result;
+    }
+
+    private Receipt prepareInTransaction(PrepareContext ctx) {
+        var original = ctx.original();
+        var request = original.request();
+        var old = request.originalScope();
+        var target = request.targetScope();
+        active(original);
+        var claims = SystemCollections.CACHE_WORKLOAD_CLAIMS.on(database);
+        var stores = new PrepareStores(
+                new MongoCacheBusinessIdentity(database, business),
+                new MongoCachePipelineAccess(client, database, old, null, () -> active(original), retention),
+                new MongoCacheMetadataStructure(database, retention),
+                new MongoWorkloadClaimStore(claims).inStrictSession(ctx.session()));
+        verifyPrepareStructures(ctx.session(), stores);
+        var filter = new Document("_id", MongoWorkloadClaimStore.id(request.originalClaim().key()));
+        Document row = claims.find(ctx.session(), filter).first();
+        if (row == null) throw rebuild(old);
+        WorkloadClaim claim = stores.claimWriter().decodeStored(row);
+        var scope = storedScope(row, old);
+        if (scope.equals(target)) {
+            return replayRetainedReceipt(ctx, row, claim);
+        }
+        var state = loadValidatedOriginalState(ctx, stores, row, claim, scope);
+        return commitPreparedGeneration(ctx, stores, new OriginalSnapshot(filter, row, claim, state));
+    }
+
+    private void verifyPrepareStructures(ClientSession session, PrepareStores stores) {
+        stores.identity().requireAdmissionState(session);
+        stores.access().verifyStructures();
+        stores.structure().verifyDirect();
+        stores.structure().verifySrs();
+        for (var table : COLD) stores.structure().verifyFacet(table);
+        for (var table : METADATA_FACETS) stores.structure().verifyFacet(table);
+    }
+
+    private Receipt replayRetainedReceipt(PrepareContext ctx, Document row, WorkloadClaim claim) {
+        var receipt = retained(ctx.session(), ctx.original(), row, claim);
+        MongoCachePipelinePreparations.proveNode(ctx.session(), database, business, ctx.currentNode());
+        active(ctx.original());
+        return receipt;
+    }
+
+    private Document loadValidatedOriginalState(PrepareContext ctx, PrepareStores stores,
+            Document row, WorkloadClaim claim, PipelineIntentScope scope) {
+        var original = ctx.original();
+        var request = original.request();
+        var old = request.originalScope();
+        if (!scope.equals(old) || !request.originalClaim().equals(WorkloadClaimFence.from(claim))) throw fenced();
+        if (MongoCachePipelinePreparations.phase(row, old) != PipelineCachePreparations.Phase.PREPARED
+                || !original.previousPreparationId().equals(row.get(PIPELINE_PREPARATION, Document.class).getString(PREPARATION_ID))) {
+            throw rebuild(old);
+        }
+        var state = stores.access().state(ctx.session());
+        requirePriorMarker(row, old, original.previousPreparationId(), state);
+        requireAdvanceableCounters(request, state, claim);
+        MongoPipelineSourcePreparations.retained(ctx.session(), database, old);
+        var consumers = new MongoSrsConsumerStore(client, database, business, () -> active(original), stores.structure()::verifySrs);
+        consumers.requireDetachedPipeline(ctx.session(), old);
+        requireTargetEmpty(ctx.session(), request.targetScope());
+        return state;
+    }
+
+    private static void requireAdvanceableCounters(PipelineRebuildRequest request, Document state, WorkloadClaim claim) {
+        if (state.getLong(EPOCH) != request.originalStateEpoch()
+                || state.getLong(EPOCH) >= Long.MAX_VALUE - 1
+                || state.getLong(RUNTIME_WRITE_FENCE) >= Long.MAX_VALUE - 1
+                || claim.claimGeneration() >= Long.MAX_VALUE - 1
+                || claim.executionGeneration() >= Long.MAX_VALUE - 1
+                || claim.topologyRevision() >= Long.MAX_VALUE - 1) {
+            throw rebuild(request.originalScope());
+        }
+    }
+
+    private Receipt commitPreparedGeneration(PrepareContext ctx, PrepareStores stores, OriginalSnapshot snapshot) {
+        var session = ctx.session();
+        var original = ctx.original();
+        var request = original.request();
+        var old = request.originalScope();
+        var target = request.targetScope();
+        var claim = snapshot.claim();
+        var state = snapshot.state();
+        stores.identity().admitClaim(session);
+        var now = MongoCachePipelinePreparations.proveNode(session, database, business, ctx.currentNode());
+        var nextClaim = new WorkloadClaimFence(claim.key(), ctx.currentNode().owner(), claim.claimGeneration() + 1,
+                claim.executionGeneration(), claim.topologyRevision());
+        long epoch = state.getLong(EPOCH) + 1;
+        long writeFence = state.getLong(RUNTIME_WRITE_FENCE) + 1;
+        var receipt = new Receipt(this, original, ctx.currentNode(), nextClaim, epoch, writeFence);
+        new MongoCacheDerivedSchemaStore(stores.access()).retireInTransaction(session, false);
+        MongoOperatorInventory.retire(session, database, original);
+        Document expected = new Document(snapshot.filter()).append(PIPELINE_SCOPE, MongoPipelinePreparationFacts.scope(old))
+                .append(PIPELINE_PREPARATION, snapshot.row().get(PIPELINE_PREPARATION));
+        for (String field : LEASE_EXPECTATION_FIELDS) expected.append(field, snapshot.row().get(field));
+        var values = new Document(OWNER_NODE_ID, nextClaim.owner().nodeId())
+                .append(OWNER_BOOT_ID, nextClaim.owner().bootId())
+                .append(CLAIM_GENERATION, nextClaim.claimGeneration())
+                .append(PIPELINE_SCOPE, MongoPipelinePreparationFacts.scope(target))
+                .append(PIPELINE_PREPARATION, MongoCachePipelinePreparations.marker(original.preparationId(), PipelineCachePreparations.Phase.PREPARED))
+                .append("pipelineSources", MongoPipelineSourcePreparations.encode(request.inputs()))
+                .append("sinkPreparations", MongoSinkPreparationStore.initial(original.preparationId()))
+                .append(PIPELINE_REBUILD, marker(receipt));
+        if (!stores.claimWriter().issuePipelineLease(expected, values, now, ctx.ttl())) throw fenced();
+        var checkpoint = new Document(SCOPE, MongoPipelinePreparationFacts.scope(target))
+                .append(STATE_JSON, StateJson.of(PipelineState.STOPPED)).append(EPOCH, epoch)
+                .append(RUNTIME_WRITE_FENCE, writeFence).append("touchMillis", ctx.touchTime().toEpochMilli());
+        if (!MongoCachePipelineStateStore.update(database, session, state, new Document("$set", checkpoint))) throw fenced();
+        MongoOperatorInventory.prepareInitial(session, database, target, original.preparationId());
+        MongoPipelineSourcePreparations.seedInitial(session, database, target, request.inputs());
+        MongoSnapshotStateStore.seedInitial(session, database, target);
+        active(original);
+        return receipt;
     }
 
     private Receipt retained(ClientSession session, PipelineRebuildPreparation original, Document row, WorkloadClaim claim) {
@@ -245,14 +324,14 @@ final class MongoCachePipelineRebuilds implements PipelineCacheRebuilds {
                 SystemCollections.CACHE_SNAPSHOT_ORDERS,SystemCollections.CACHE_SNAPSHOT_COUNTS)) structure.verifyFacet(table);
         MongoSinkPreparationStore.requireEmpty(session,database,target);
         absent(session, SystemCollections.CACHE_NEST_SHAPES, new Document("_id.scope", encoded), target);
-        absent(session, SystemCollections.CACHE_DERIVED_SCHEMAS, new Document("scope", encoded), target);
-        absent(session, SystemCollections.CACHE_PIPELINE_RATE_HISTORY, new Document("scope", encoded), target);
+        absent(session, SystemCollections.CACHE_DERIVED_SCHEMAS, new Document(SCOPE, encoded), target);
+        absent(session, SystemCollections.CACHE_PIPELINE_RATE_HISTORY, new Document(SCOPE, encoded), target);
     }
     private void absent(ClientSession session, SystemCollections table, Document filter, PipelineIntentScope target) {
         if (table.on(database).find(session, filter).projection(new Document("_id", 1)).first() != null) throw rebuild(target);
     }
     private static PipelineIntentScope storedScope(Document row, PipelineIntentScope expected) {
-        try { return MongoPipelinePreparationFacts.scope(row.get("pipelineScope", Document.class)); }
+        try { return MongoPipelinePreparationFacts.scope(row.get(PIPELINE_SCOPE, Document.class)); }
         catch (IllegalArgumentException | NullPointerException | ClassCastException invalid) { throw rebuild(expected); }
     }
     /** Checks historical birth facts without requiring the birth owner's lease or adopting another generation. */
@@ -260,8 +339,8 @@ final class MongoCachePipelineRebuilds implements PipelineCacheRebuilds {
                                        CompletedPipelineFull full, Document row, Document state) {
         var original = MongoPipelineStateRebuilds.originalFullCoordinates(full);
         if (row == null || state == null || !target.equals(original.targetScope()) || !row.containsKey(PIPELINE_REBUILD)
-                || !target.equals(MongoPipelinePreparationFacts.scope(row.get("pipelineScope", Document.class)))
-                || !target.equals(MongoPipelinePreparationFacts.scope(state.get("scope", Document.class)))
+                || !target.equals(MongoPipelinePreparationFacts.scope(row.get(PIPELINE_SCOPE, Document.class)))
+                || !target.equals(MongoPipelinePreparationFacts.scope(state.get(SCOPE, Document.class)))
                 || MongoCachePipelinePreparations.phase(row, target) != PipelineCachePreparations.Phase.PREPARED
                 || !original.preparationId().equals(row.get(PIPELINE_PREPARATION, Document.class).get(PREPARATION_ID))) throw fenced();
         if (!requirePriorMarker(row, target, original.preparationId(), state)) throw fenced();
@@ -308,7 +387,7 @@ final class MongoCachePipelineRebuilds implements PipelineCacheRebuilds {
             var claim = WorkloadClaimDocuments.readPipeline(marker.get(CLAIM, Document.class));
             if (!issuer.key().clusterId().equals(scope.clusterId()) || !claim.key().clusterId().equals(scope.clusterId())
                     || !claim.key().resourceId().equals(scope.pipelineId()) || !claim.owner().equals(issuer.owner()) || claim.claimGeneration() < 2
-                    || claim.claimGeneration() > row.getLong("claimGeneration") || claim.executionGeneration() > row.getLong("executionGeneration")) throw unreadable(scope);
+                    || claim.claimGeneration() > row.getLong(CLAIM_GENERATION) || claim.executionGeneration() > row.getLong(EXECUTION_GENERATION)) throw unreadable(scope);
             if (target.equals(scope)) {
                 if (!preparationId.equals(marker.get(PREPARATION_ID))) throw unreadable(scope);
                 return true;
@@ -317,6 +396,12 @@ final class MongoCachePipelineRebuilds implements PipelineCacheRebuilds {
             throw unreadable(scope);
         } catch (IllegalArgumentException | NullPointerException | ClassCastException invalid) { throw unreadable(scope); }
     }
+    /**
+     * Tolerates only a pre-retirement marker carried into the immediate post-retirement generation
+     * (g + 1) by earlier releases. Keeping the generation check strictly equal to g + 1 prevents a
+     * rolled-back pre-retirement marker from bypassing fresh-full pin guards on a later generation
+     * (g + 2+) that still retains the same pipelineRetirement fact.
+     */
     private static boolean isPreRetirementRebuildMarker(Document row, PipelineIntentScope scope, Document marker,
             PipelineIntentScope target, long epoch, long writeFence, WorkloadClaimFence claim) {
         if (!(row.get("pipelineRetirement") instanceof Document retiredDoc)) return false;

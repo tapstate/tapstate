@@ -614,7 +614,6 @@ final class ConvergenceDriver implements AutoCloseable {
 
     private void resumeRebuildIfConfigured(String pipelineId) {
         if (scoped.resumeRebuild() != null) scoped.resumeRebuild().accept(pipelineId);
-        reconcileFailures.remove(pipelineId);
     }
 
     private Optional<PipelineIntentStore.PendingStart> loadPendingStart(String pipelineId) {
