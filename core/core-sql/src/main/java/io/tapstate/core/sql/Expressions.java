@@ -82,6 +82,15 @@ public final class Expressions {
         };
     }
 
+    /** Whether SQL projection of this declared column leaves every possible runtime value carrier intact. */
+    public static boolean preservesColumnCarrier(TapstateType input, TapstateType output) {
+        if (input != output) return false;
+        return switch (output) {
+            case INT64, DECIMAL, DOUBLE, STRING, UNKNOWN -> false;
+            case BOOLEAN, DATE, TIME, DATETIME, YEAR, BINARY, JSON, ARRAY, MAP -> true;
+        };
+    }
+
     private static Object call(Expr.Call call, Map<String, Map<String, Object>> sources) {
         List<Expr> args = call.arguments();
         switch (call.operator()) {

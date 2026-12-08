@@ -3,6 +3,7 @@ package io.tapstate.app;
 import com.hazelcast.function.SupplierEx;
 import io.tapstate.adapters.pdk.ConnectorProvisioner;
 import io.tapstate.core.common.TapstateException;
+import io.tapstate.core.dsl.NodeModelDerivation;
 import io.tapstate.core.lifecycle.DesiredState;
 import io.tapstate.core.lifecycle.ParallelismBudget;
 import io.tapstate.core.lifecycle.PipelineState;
@@ -37,6 +38,55 @@ class StoreBackedDagSourceScopedModelTest {
     private static final PipelineIntentScope SCOPE = new PipelineIntentScope("cluster-a", 1, "cache-a", "p", 7);
     private static final WorkloadClaimFence ORIGINAL = new WorkloadClaimFence(
             new WorkloadClaimKey("cluster-a", WorkloadClaimType.PIPELINE_ACTUATION, "p"), new WorkloadOwner("node-a", "boot-a"), 3, 0, 1);
+
+    @Test
+    void stoppedInferredRosterCanPlanFirstSelectionOnlyWithEveryOriginalReceipt() {
+        var f = fixture(false);
+        var parser = new io.tapstate.core.dsl.DslParser();
+        var text = """
+                version: tapstate/v1
+                kind: pipeline
+                id: p
+                source: [{id: src, srs: true}]
+                serve:
+                  from: orders
+                  sync:
+                    - {id: first, source: dest}
+                    - {id: peer, source: dest, rename: {prefix: copy_}}
+                """;
+        f.store.artifacts().save(parser.parse(text));
+        var id = new SourceField("id", "BIGINT", io.tapstate.core.common.TapstateType.INT64);
+        var model = new SourceModel(List.of(new SourceTable("orders", List.of(id), List.of("id"), List.of())));
+        f.store.schemas().save(new DiscoveredSourceModel("src", "mysql", 1, model));
+        var source = StoredArtifacts.requireSource(f.store.artifacts(), "src");
+        var snapshot = SourceModelSnapshot.capture("p", List.of(source), f.store.schemas());
+        var scope = new PipelineIntentScope("cluster-a", 1, "cache-a", "p", 1);
+        var physical = TargetModelResolver.resolveAll(source, model).get("orders");
+        var old = new ArrayList<SinkPreparationStore.Input>();
+        for (var node : List.of("first", "peer")) {
+            var table = node.equals("first") ? "orders" : "copy_orders";
+            var target = new io.tapstate.spi.sink.TargetTable(table, physical.fields(), physical.indexes());
+            old.add(new SinkPreparationStore.Input(new SinkPreparationStore.Key(scope,
+                    io.tapstate.core.model.PipelineNode.Purpose.SYNC, node, table),
+                    io.tapstate.adapters.pdk.PdkSinkPreparations.modelHash(target),
+                    io.tapstate.core.model.OnFullLoad.APPEND, true));
+        }
+        var proposal = (PipelineResource) parser.parse(text.replace("id: first,", "id: first, match_fields: [id],"));
+        var plan = f.source.stoppedSyncPlan(scope, snapshot, old.reversed(), proposal);
+        assertThat(plan.streams()).singleElement().satisfies(stream -> {
+            assertThat(stream.destinations()).hasSize(2);
+            assertThat(stream.destinations()).allSatisfy(d -> assertThat(d.previous().key()).containsExactly("id"));
+        });
+        var result = plan.preparations();
+        assertThat(result.getFirst()).isEqualTo(old.getLast());
+        assertThat(result.getLast().matchFields()).containsExactly("id");
+        assertThat(result.getLast().matchOriginHash()).isNotBlank();
+        for (var partial : List.of(List.of(old.getFirst()), List.of(old.getFirst(), old.getFirst()))) {
+            assertThatThrownBy(() -> f.source.stoppedSyncPlan(scope, snapshot, partial, proposal))
+                    .isInstanceOf(TapstateException.class);
+        }
+        assertThat(f.views.models.latest("p", "orders")).isEmpty();
+    }
 
     @Test
     void publicationUsesCapturedModelsAndLeavesOnlyTheMissingBranchUnresolved() {
@@ -192,6 +242,107 @@ class StoreBackedDagSourceScopedModelTest {
             assertThat(hashes).isEqualTo(prepared.connectorHashes());
         })).isSameAs(prepared);
         assertThat(calls).hasValue(1);
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({
+            "1, snapshot_and_cdc, append, append, true",
+            "2, snapshot_and_cdc, clear, clear, true",
+            "3, snapshot_only, clear, clear, true",
+            "2, snapshot_and_cdc, clear, append, false",
+            "2, snapshot_and_cdc, append, clear, false",
+            "2, cdc_only, clear, clear, false"
+    })
+    void twoRenamedTargetsUseTheValidatedStreamWithoutASecondTerminalWalk(
+            long generation, String mode, String firstPolicy, String secondPolicy, boolean admitted) {
+        var f = fixture(false);
+        var id = new SourceField("id", "BIGINT", io.tapstate.core.common.TapstateType.INT64);
+        f.store.schemas().save(new DiscoveredSourceModel("src", "mysql", 1,
+                new SourceModel(List.of(new SourceTable("orders", List.of(id), List.of("id"), List.of())))));
+        var pipeline = (PipelineResource) new io.tapstate.core.dsl.DslParser().parse("""
+                version: tapstate/v1
+                kind: pipeline
+                id: p
+                source: [{id: src, srs: true}]
+                settings: {read_mode: %s}
+                transforms:
+                  - {id: projected, from: orders, type: map, fields: {number: "$id"}}
+                serve:
+                  from: projected
+                  sync:
+                    - {id: first, source: dest, rename: {prefix: live_}, match_fields: [number], on_full_load: %s}
+                    - {id: second, source: dest, rename: {prefix: copy_}, match_fields_by_table: {copy_orders: [number]}, on_full_load: %s}
+                """.formatted(mode, firstPolicy, secondPolicy));
+        f.store.artifacts().save(pipeline);
+        var pass = mock(PipelineConvergencePass.class);
+        var scope = new PipelineIntentScope("cluster-a", 1, "cache-a", "p", generation);
+        when(pass.scope()).thenReturn(scope);
+        when(pass.intent()).thenReturn(new PipelineIntentSnapshot(scope, 1,
+                new DesiredState("p", PipelineState.RUNNING, CanonicalHash.of(pipeline))));
+        when(pass.derivedSchemas()).thenReturn(f.views.models);
+        if (!admitted) {
+            assertThatThrownBy(() -> f.source.prepareStart(pass, "default"))
+                    .isInstanceOfSatisfying(TapstateException.class,
+                            failure -> assertThat(failure.code()).isEqualTo(ActuationError.SYNC_MATCH_PLAN_UNVERIFIED));
+            assertThat(f.views.models.latest("p", "projected")).isEmpty();
+            return;
+        }
+        try (var models = org.mockito.Mockito.mockStatic(NodeModelDerivation.class, org.mockito.Mockito.CALLS_REAL_METHODS)) {
+            f.source.prepareStart(pass, "default").plan();
+            models.verify(() -> NodeModelDerivation.prepareEdit(org.mockito.ArgumentMatchers.any(),
+                    org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any()), org.mockito.Mockito.times(1));
+            models.verify(() -> NodeModelDerivation.prepareStreams(org.mockito.ArgumentMatchers.any(),
+                    org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any()), org.mockito.Mockito.never());
+        }
+        assertThat(f.views.models.pinned("p", "projected")).isPresent();
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({
+            "old_orders, new_orders",
+            "new_orders, unchanged",
+            "new_orders+retired_orders, retired_orders"
+    })
+    void renamedPhysicalTargetCannotInheritAnUnverifiedDefault(String originalTables, String outcome) {
+        var f = fixture(false);
+        var id = new SourceField("id", "BIGINT", io.tapstate.core.common.TapstateType.INT64);
+        f.store.schemas().save(new DiscoveredSourceModel("src", "mysql", 1,
+                new SourceModel(List.of(new SourceTable("orders", List.of(id), List.of("id"), List.of())))));
+        var pipeline = (PipelineResource) new io.tapstate.core.dsl.DslParser().parse("""
+                version: tapstate/v1
+                kind: pipeline
+                id: p
+                source: [{id: src, srs: true}]
+                serve:
+                  from: orders
+                  sync:
+                    - {id: first, source: dest, rename: {prefix: new_}, match_fields: [id], on_full_load: clear}
+                """);
+        f.store.artifacts().save(pipeline);
+        var pass = new Fixture(f.store, pipeline, f.source, f.views).pass(() -> {});
+        var old = java.util.Arrays.stream(originalTables.split("[+]"))
+                .map(table -> new SinkPreparationStore.Key(SCOPE, io.tapstate.core.model.PipelineNode.Purpose.SYNC, "first", table))
+                .map(key -> new SinkPreparationStore.Input(key, "a".repeat(64), io.tapstate.core.model.OnFullLoad.CLEAR, true, List.of("id"),
+                        CanonicalHash.ofText(io.tapstate.core.common.JsonWriter.write(
+                                List.of("match-origin-v1", List.of(List.of("src", "src", "orders", "id")))))))
+                .toList();
+        var source = StoreBackedDagSource.scopedRoot(f.store, NestSettings.defaults(), StoreReachability.assumingReachable(),
+                SourcePlacement.anyMember(), false, () -> List.of(ORIGINAL.owner().nodeId()), ParallelismBudget.DEFAULTS,
+                mock(RequiredNoteStore.class), mock(ConnectorProvisioner.class), f.store.artifacts(), ignored -> false,
+                (fence, epochs) -> SinkAckFactory.NONE, (scopePass, snapshot, models) -> {
+                    NativePipelineRecovery.requireOriginalMatchFields(pipeline, old);
+                    return new StoreBackedDagSource.CapturedStartGuard.Inspection(Map.of(), models, old);
+                });
+        if (outcome.equals("unchanged")) {
+            source.prepareStart(pass, "default");
+            return;
+        }
+        assertThatThrownBy(() -> source.prepareStart(pass, "default"))
+                .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                    assertThat(failure.code()).as("%s", failure.args()).isEqualTo(IoError.SYNC_MATCH_CHANGE_UNVERIFIED);
+                    assertThat(failure.args()).containsEntry("table", outcome);
+                });
+        assertThat(f.views.writes).isEmpty();
     }
 
     @Test void startRetainsTheDefinitionCapturedBeforeAnotherApply() {
@@ -513,6 +664,78 @@ class StoreBackedDagSourceScopedModelTest {
         f.store.artifacts().save(pipeline); return new Fixture(f.store,pipeline,f.source,f.views);
     }
 
+    private static DagSource.StartPreparation prepareNativeRoster(Fixture f, PipelineResource pipeline, RequiredNoteStore notes) {
+        org.mockito.Mockito.when(notes.guardedBy(org.mockito.ArgumentMatchers.any())).thenReturn(notes);
+        org.mockito.Mockito.when(notes.open(org.mockito.ArgumentMatchers.any())).thenAnswer(call -> new RequiredNoteScope(call.getArgument(0),5));
+        org.mockito.Mockito.when(notes.openPipelineScopes(org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any())).thenCallRealMethod();
+        org.mockito.Mockito.when(notes.prepareOrigin(org.mockito.ArgumentMatchers.any(),org.mockito.ArgumentMatchers.any())).thenAnswer(call -> call.getArgument(1));
+        var ref=new io.tapstate.adapters.pdk.ConnectorRef(List.of(),"synthetic.NotLoaded","2.0.8",null,null,"a".repeat(64),false);
+        var source=new StoreBackedDagSource(f.store,new StoreBackedDagSource.PdkSinkWriterBinder(notes,id -> ref));
+        var pass=new PipelineConvergencePass(new PipelineIntentSnapshot(SCOPE,1,new DesiredState("p",PipelineState.RUNNING,CanonicalHash.of(pipeline))),ORIGINAL,f.views,() -> {});
+        var prepared=source.prepareStart(pass,"default");f.views.current.set(advance(1));pass.advanced(advance(1));bindCapturedSources(prepared,pass);
+        prepared.plan().build(new ExecutionFence(SCOPE,advance(1)));
+        return prepared;
+    }
+
+    @Test void stoppedNestRequiresOneOriginalReceiptPerDestinationAndBothSourcePositions() {
+        var f = fixture(false);
+        var parser = new io.tapstate.core.dsl.DslParser();
+        var text = """
+                version: tapstate/v1
+                kind: pipeline
+                id: p
+                source: [{id: src, srs: true}, {id: customers_src, srs: true}]
+                transforms:
+                  - id: doc
+                    type: nest
+                    from: {o: orders, c: customers}
+                    root:
+                      from: o
+                      key: [id]
+                      embed:
+                        - from: c
+                          on: {id: customer_ref}
+                          as: object
+                          path: customer
+                serve:
+                  from: doc
+                  sync:
+                    - {id: first, source: dest}
+                    - {id: peer, source: dest, rename: {prefix: copy_}}
+                """;
+        var pipeline = (PipelineResource) parser.parse(text);
+        f.store.artifacts().save(pipeline);
+        var id = new SourceField("id", "BIGINT", io.tapstate.core.common.TapstateType.INT64);
+        var ref = new SourceField("customer_ref", "BIGINT", io.tapstate.core.common.TapstateType.INT64);
+        f.store.schemas().save(new DiscoveredSourceModel("src", "mysql", 1,
+                new SourceModel(List.of(new SourceTable("orders", List.of(id, ref), List.of("id"), List.of())))));
+        f.store.schemas().save(new DiscoveredSourceModel("customers_src", "mysql", 1,
+                new SourceModel(List.of(new SourceTable("customers", List.of(id), List.of("id"), List.of())))));
+        var models = prepareNativeRoster(f, pipeline, mock(RequiredNoteStore.class)).sourceModels().orElseThrow();
+        var receipts = f.views.targetRosters.getFirst();
+        assertThat(receipts).hasSize(2);
+        var positions = mock(StoppedWriterCoverage.class);
+        var point = new io.tapstate.core.event.ChainPosition(new io.tapstate.core.event.SourceOrder(1, 8), "cut");
+        when(positions.confirmed("src", "orders")).thenReturn(point);
+        assertThatThrownBy(() -> f.source.stoppedNestOutputs(SCOPE, pipeline, models, receipts, "default", positions))
+                .isInstanceOf(TapstateException.class);
+        when(positions.confirmed("customers_src", "customers")).thenReturn(point);
+        var original = f.source.stoppedNestOutputs(SCOPE, pipeline, models, receipts.reversed(), "default", positions);
+        assertThat(original.confirmations()).containsOnlyKeys("orders", "customers");
+        var counts = Map.of(original.root(), 0L);
+        assertThat(original.candidates(visitor -> counts, (key, row) -> { throw new AssertionError(key); })).isEqualTo(counts);
+        assertThatThrownBy(() -> original.candidates(visitor -> Map.of(), (key, row) -> {}))
+                .isInstanceOf(TapstateException.class);
+        var selected = (PipelineResource) parser.parse(text.replace("id: first,", "id: first, match_fields: [id],"));
+        var next = f.source.stoppedNestCandidate(original, models, selected);
+        assertThat(next.inferred()).isFalse();
+        assertThat(next.tables().get("first").preparation().matchFields()).containsExactly("id");
+        assertThat(next.outputs()).extracting(output -> output.table()).containsExactlyInAnyOrder("orders", "copy_orders");
+        var duplicate = List.of(receipts.getFirst(), receipts.getFirst());
+        assertThatThrownBy(() -> f.source.stoppedNestOutputs(SCOPE, pipeline, models, duplicate, "default", positions))
+                .isInstanceOf(TapstateException.class);
+    }
+
     @Test void actualNativeDagFreezesAllTerminalModelsOnceUnderTheOriginalPass() {
         var f=fixture(false);
         var pipeline=(PipelineResource)new io.tapstate.core.dsl.DslParser().parse("""
@@ -528,15 +751,7 @@ class StoreBackedDagSourceScopedModelTest {
                 """);
         f.store.artifacts().save(pipeline);
         var notes=org.mockito.Mockito.mock(RequiredNoteStore.class);
-        org.mockito.Mockito.when(notes.guardedBy(org.mockito.ArgumentMatchers.any())).thenReturn(notes);
-        org.mockito.Mockito.when(notes.open(org.mockito.ArgumentMatchers.any())).thenAnswer(call -> new RequiredNoteScope(call.getArgument(0),5));
-        org.mockito.Mockito.when(notes.openPipelineScopes(org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any())).thenCallRealMethod();
-        org.mockito.Mockito.when(notes.prepareOrigin(org.mockito.ArgumentMatchers.any(),org.mockito.ArgumentMatchers.any())).thenAnswer(call -> call.getArgument(1));
-        var ref=new io.tapstate.adapters.pdk.ConnectorRef(List.of(),"synthetic.NotLoaded","2.0.8",null,null,"a".repeat(64),false);
-        var source=new StoreBackedDagSource(f.store,new StoreBackedDagSource.PdkSinkWriterBinder(notes,id -> ref));
-        var pass=new PipelineConvergencePass(new PipelineIntentSnapshot(SCOPE,1,new DesiredState("p",PipelineState.RUNNING,CanonicalHash.of(pipeline))),ORIGINAL,f.views,() -> {});
-        var prepared=source.prepareStart(pass,"default");f.views.current.set(advance(1));pass.advanced(advance(1));bindCapturedSources(prepared,pass);
-        prepared.plan().build(new ExecutionFence(SCOPE,advance(1)));
+        prepareNativeRoster(f, pipeline, notes);
         assertThat(f.views.targetRosters).hasSize(1);var roster=f.views.targetRosters.getFirst();assertThat(roster).hasSize(2);
         assertThat(roster).extracting(input -> input.key().nodeId()).containsExactlyInAnyOrder("first","second");
         assertThat(roster).allSatisfy(input -> {assertThat(input.key().scope()).isEqualTo(SCOPE);assertThat(input.key().purpose()).isEqualTo(io.tapstate.core.model.PipelineNode.Purpose.SYNC);assertThat(input.key().target()).isEqualTo("orders");assertThat(input.modelHash()).matches("[a-f0-9]{64}");});

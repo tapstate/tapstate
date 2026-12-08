@@ -341,10 +341,15 @@ final class BoundedPipelinePreviewExecutor implements PipelinePreviewProbe, Auto
                 List<StoreBackedTargetIdentities.Resolved> identities = assessIdentities(selected, snapshot);
                 var pruned = pruneToOutput(selected);
                 StoreBackedDagSource dagSource = new StoreBackedDagSource(storePort, nestSettings, snapshot);
-                if (request.draftModel() != null) {
+                boolean explicitMatch = pruned.serve() instanceof ServeBlock.Inline serve
+                        && serve.sync() != null && serve.sync().stream().anyMatch(SyncElement::hasMatchFields);
+                if (request.draftModel() != null || explicitMatch) {
                     var inputs = new DraftModelInputs(snapshot, storePort.schemas());
                     dagSource = dagSource.forDraftModels(inputs);
-                    editModels = DraftPreviewModels.capture(storePort, dagSource, inputs, pruned, request.outputId(), request.draftModel(), this::checkActive);
+                    if (request.draftModel() != null) {
+                        editModels = DraftPreviewModels.capture(storePort, dagSource, inputs, pruned, request.outputId(),
+                                request.draftModel(), this::checkActive);
+                    }
                 }
                 executionPipeline = isolatedPipeline(pruned);
                 String sampleId = request.sampleId() == null ? request.runId() : request.sampleId();

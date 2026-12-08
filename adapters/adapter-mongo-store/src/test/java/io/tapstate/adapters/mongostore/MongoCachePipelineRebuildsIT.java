@@ -10,6 +10,8 @@ import io.tapstate.core.dsl.DslParser;
 import io.tapstate.core.lifecycle.DesiredState;
 import io.tapstate.core.lifecycle.Observation;
 import io.tapstate.core.lifecycle.PipelineState;
+import io.tapstate.core.model.OnFullLoad;
+import io.tapstate.core.model.PipelineNode;
 import io.tapstate.core.model.SourceResource;
 import io.tapstate.core.model.canonical.CanonicalHash;
 import io.tapstate.spi.store.*;
@@ -606,6 +608,88 @@ class MongoCachePipelineRebuildsIT {
         });
     }
 
+    @Test void firstSelectionAfterAnInferredKeyResetRequiresEveryTargetToClear() {
+        withFixture(f -> {
+            var original = f.domain.sinkPreparations(f.scope, f.advance("flow"), ACTIVE);
+            var inferred = target(f.scope, "orders", OnFullLoad.APPEND, true, List.of());
+            original.prepareTargets(List.of(inferred));
+            original.complete(original.begin(inferred), new SinkPreparationStore.Result(false));
+
+            var reset = resetMatchingTargets(f);
+            var scope = reset.preparation().request().targetScope();
+            var store = f.domain.sinkPreparations(scope, reset.claim(), ACTIVE);
+            assertThat(store.requiresFullReplacement()).isFalse();
+            var selected = target(scope, "orders", OnFullLoad.CLEAR, true, List.of("number"));
+            var append = target(scope, "returns", OnFullLoad.APPEND, true, List.of());
+            var cdc = target(scope, "orders", OnFullLoad.CLEAR, false, List.of("number"));
+            var before = f.snapshot();
+            assertCode(() -> store.prepareTargets(List.of(append, selected)), IoError.SYNC_MATCH_CHANGE_UNVERIFIED);
+            assertCode(() -> store.prepareTargets(List.of(cdc), List.of()), IoError.SYNC_MATCH_CHANGE_UNVERIFIED);
+            assertThat(f.snapshot()).isEqualTo(before);
+
+            var clear = target(scope, "returns", OnFullLoad.CLEAR, true, List.of());
+            store.prepareTargets(List.of(selected, clear));
+            assertThat(store.load(selected).phase()).isEqualTo(SinkPreparationStore.Phase.PREPARING);
+        });
+    }
+
+    @Test void droppingMatchFieldsRequiresACompletedReplacementEvenAcrossRepeatedResets() {
+        withFixture(f -> {
+            var original = f.domain.sinkPreparations(f.scope, f.advance("flow"), ACTIVE);
+            var selected = target(f.scope, "orders", OnFullLoad.APPEND, true, List.of("number"));
+            original.prepareTargets(List.of(selected));
+            original.complete(original.begin(selected), new SinkPreparationStore.Result(false));
+            resetMatchingTargets(f);
+            var interrupted = resetMatchingTargets(f);
+            var scope = interrupted.preparation().request().targetScope();
+            var store = f.domain.sinkPreparations(scope, interrupted.claim(), ACTIVE);
+            var orders = target(scope, "orders", OnFullLoad.CLEAR, true, List.of());
+            var returns = target(scope, "returns", OnFullLoad.CLEAR, true, List.of());
+            var before = f.snapshot();
+            for (var unsafe : List.of(target(scope, "returns", OnFullLoad.APPEND, true, List.of()),
+                    target(scope, "returns", OnFullLoad.CLEAR, false, List.of()))) {
+                assertCode(() -> store.prepareTargets(List.of(orders, unsafe)), IoError.SYNC_MATCH_CHANGE_UNVERIFIED);
+                assertThat(f.snapshot()).isEqualTo(before);
+            }
+            store.prepareTargets(List.of(orders, returns));
+            store.complete(store.begin(orders), new SinkPreparationStore.Result(false));
+            store.begin(returns);
+
+            var retry = resetMatchingTargets(f);
+            var next = retry.preparation().request().targetScope();
+            var replacement = f.domain.sinkPreparations(next, retry.claim(), ACTIVE);
+            var keep = target(next, "orders", OnFullLoad.APPEND, true, List.of());
+            assertCode(() -> replacement.prepareTargets(List.of(keep)), IoError.SYNC_MATCH_CHANGE_UNVERIFIED);
+            var clear = target(next, "orders", OnFullLoad.CLEAR, true, List.of());
+            replacement.prepareTargets(List.of(clear));
+            replacement.complete(replacement.begin(clear), new SinkPreparationStore.Result(false));
+
+            var settled = resetMatchingTargets(f);
+            var last = settled.preparation().request().targetScope();
+            f.domain.sinkPreparations(last, settled.claim(), ACTIVE)
+                    .prepareTargets(List.of(target(last, "orders", OnFullLoad.APPEND, true, List.of())));
+        });
+    }
+
+    private static SinkPreparationStore.Input target(PipelineIntentScope scope, String table, OnFullLoad policy,
+            boolean fullLoad, List<String> matchFields) {
+        var key = new SinkPreparationStore.Key(scope, PipelineNode.Purpose.SYNC, "sink", table);
+        return new SinkPreparationStore.Input(key, "a".repeat(64), policy, fullLoad, matchFields,
+                matchFields.isEmpty() ? null : "c".repeat(64));
+    }
+
+    private static PipelineRebuildReceipt resetMatchingTargets(Fixture f) {
+        var current = f.configuration.intents().load("flow").orElseThrow();
+        assertThat(f.configuration.intents().compareAndSet(current.scope(), current.intentRevision(),
+                new DesiredState("flow", PipelineState.STOPPED, current.desired().revision(), true))).isTrue();
+        var pending = f.pending(f.state().getLong("epoch"));
+        var receipt = f.rebuilds().prepare(pending, f.node, TTL, AT);
+        var recovered = f.rebuilds().prepare(pending, f.node, TTL, AT);
+        assertThat(recovered.claim()).isEqualTo(receipt.claim());
+        f.configuration.rebuilds().complete(recovered);
+        return recovered;
+    }
+
     @Test void onlyTheWinningClearFullConsumesItsOldGateAndAReplyReplayCannotClearANewerGate() {
         withFixture(f -> {
             var first=modelFullRequest(f);var pending=f.configuration.rebuilds().begin(first);
@@ -1056,6 +1140,103 @@ class MongoCachePipelineRebuildsIT {
             assertThat(f.state().getLong("epoch")).isEqualTo(retiredEpoch+1);assertThat(f.state().get("scope")).isEqualTo(MongoPipelinePreparationFacts.scope(scope));
             assertThat(f.configuration.retirements().complete(receipt)).isEqualTo(result);assertThat(f.configuration.artifacts().get("flow")).contains(pipeline);
             assertCode(() -> f.configuration.requiredNotes().read(token,"late"),IoError.NOTE_SCOPE_UNAVAILABLE);
+        });
+    }
+
+    @Test void clearingRebuildAfterDeleteAndRecreateSucceedsWithoutStaleRebuildMarker() {
+        withFixture(f -> {
+            // Generation 1 -> 2: first rebuild writes pipelineRebuild onto workload_claims.
+            var firstRebuild = f.pending(0);
+            var firstReceipt = f.rebuilds().prepare(firstRebuild, f.node, TTL, AT);
+            f.configuration.rebuilds().complete(firstReceipt);
+            assertThat(f.claim()).containsKey("pipelineRebuild");
+            var gen2Scope = firstRebuild.request().targetScope();
+            var gen2Acquired = f.domain.workloadClaims(f.business).acquirePipeline(gen2Scope, OWNER, 1, TTL).claim();
+            var gen2Claim = f.domain.workloadClaims(f.business).advanceExecution(
+                    gen2Acquired, 1, java.util.Set.of(OWNER.nodeId())).orElseThrow();
+
+            // Delete (retire) generation 2.
+            var pipeline = f.configuration.artifacts().get("flow").orElseThrow();
+            var deleteReq = new PipelineRetirementRequest("delete-after-rebuild", gen2Scope, CanonicalHash.of(pipeline),
+                    java.util.Optional.of(new PipelineRetirementRequest.CacheOriginal(
+                            WorkloadClaimFence.from(gen2Claim), f.state().getLong("epoch"))));
+            var pendingDelete = f.configuration.retirements().begin(deleteReq);
+            var retiredReceipt = f.domain.pipelineRetirements(f.business, ACTIVE).retire(pendingDelete, f.node);
+            f.configuration.retirements().complete(retiredReceipt);
+
+            // Recreate with the same pipeline ID (generation 3).
+            f.configuration.artifacts().create(pipeline);
+            var gen3Scope = new PipelineIntentScope(f.scope.clusterId(), 1, f.scope.cacheIncarnation(), "flow", 3);
+            var authority = ((FirstPipelineCreationResult.Issued)
+                    f.configuration.preparations().issueFirstCreate(gen3Scope, f.node)).creation();
+            var reservation = f.domain.pipelinePreparations(f.business, ACTIVE).reserveFirst(authority, TTL);
+            var prepared = f.domain.pipelinePreparations(f.business, ACTIVE).seed(reservation, f.configuration.preparations(), AT);
+            f.configuration.preparations().complete(prepared);
+
+            // Start and then perform a clearing stop rebuild (generation 3 -> 4).
+            var tombstone = f.configuration.intents().load("flow").orElseThrow();
+            assertThat(f.configuration.intents().compareAndSet(gen3Scope, tombstone.intentRevision(),
+                    new DesiredState("flow", PipelineState.STOPPED, CanonicalHash.of(pipeline), true))).isTrue();
+            var secondRebuild = f.pending(f.state().getLong("epoch"));
+            assertThat(f.claim()).doesNotContainKey("pipelineRebuild");
+            var secondReceipt = f.rebuilds().prepare(secondRebuild, f.node, TTL, AT);
+            var completed = f.configuration.rebuilds().complete(secondReceipt);
+            assertThat(completed.scope().stateGeneration()).isEqualTo(4);
+            assertThat(f.claim().get("pipelineRebuild", Document.class).getString("preparationId"))
+                    .isEqualTo(secondRebuild.preparationId());
+        });
+    }
+
+    @Test void clearingRebuildRecoversLegacyPreRetirementRebuildMarkerAndRejectsCorruption() {
+        withFixture(f -> {
+            // Generation 1 -> 2: capture the valid gen-2 pipelineRebuild marker.
+            var firstRebuild = f.pending(0);
+            var firstReceipt = f.rebuilds().prepare(firstRebuild, f.node, TTL, AT);
+            f.configuration.rebuilds().complete(firstReceipt);
+            Document legacyMarker = f.claim().get("pipelineRebuild", Document.class);
+            var gen2Scope = firstRebuild.request().targetScope();
+            var gen2Acquired = f.domain.workloadClaims(f.business).acquirePipeline(gen2Scope, OWNER, 1, TTL).claim();
+            var gen2Claim = f.domain.workloadClaims(f.business).advanceExecution(
+                    gen2Acquired, 1, java.util.Set.of(OWNER.nodeId())).orElseThrow();
+
+            // Delete gen 2 and recreate as gen 3.
+            var pipeline = f.configuration.artifacts().get("flow").orElseThrow();
+            var deleteReq = new PipelineRetirementRequest("delete-legacy", gen2Scope, CanonicalHash.of(pipeline),
+                    java.util.Optional.of(new PipelineRetirementRequest.CacheOriginal(
+                            WorkloadClaimFence.from(gen2Claim), f.state().getLong("epoch"))));
+            var pendingDelete = f.configuration.retirements().begin(deleteReq);
+            var retiredReceipt = f.domain.pipelineRetirements(f.business, ACTIVE).retire(pendingDelete, f.node);
+            f.configuration.retirements().complete(retiredReceipt);
+
+            f.configuration.artifacts().create(pipeline);
+            var gen3Scope = new PipelineIntentScope(f.scope.clusterId(), 1, f.scope.cacheIncarnation(), "flow", 3);
+            var authority = ((FirstPipelineCreationResult.Issued)
+                    f.configuration.preparations().issueFirstCreate(gen3Scope, f.node)).creation();
+            var reservation = f.domain.pipelinePreparations(f.business, ACTIVE).reserveFirst(authority, TTL);
+            var prepared = f.domain.pipelinePreparations(f.business, ACTIVE).seed(reservation, f.configuration.preparations(), AT);
+            f.configuration.preparations().complete(prepared);
+
+            var tombstone = f.configuration.intents().load("flow").orElseThrow();
+            assertThat(f.configuration.intents().compareAndSet(gen3Scope, tombstone.intentRevision(),
+                    new DesiredState("flow", PipelineState.STOPPED, CanonicalHash.of(pipeline), true))).isTrue();
+            var secondRebuild = f.pending(f.state().getLong("epoch"));
+
+            // Corrupted pre-retirement markers must still be rejected with DOCUMENT_UNREADABLE.
+            Document badPrep = new Document(legacyMarker).append("preparationId", java.util.UUID.randomUUID().toString());
+            f.claims().updateOne(new Document("_id.resourceId", "flow"), new Document("$set", new Document("pipelineRebuild", badPrep)));
+            assertCode(() -> f.rebuilds().prepare(secondRebuild, f.node, TTL, AT), IoError.DOCUMENT_UNREADABLE);
+
+            Document badExtra = new Document(legacyMarker).append("unexpected", true);
+            f.claims().updateOne(new Document("_id.resourceId", "flow"), new Document("$set", new Document("pipelineRebuild", badExtra)));
+            assertCode(() -> f.rebuilds().prepare(secondRebuild, f.node, TTL, AT), IoError.DOCUMENT_UNREADABLE);
+
+            // Re-inject the exact genuine pre-retirement legacy marker written before deletion.
+            f.claims().updateOne(new Document("_id.resourceId", "flow"), new Document("$set", new Document("pipelineRebuild", legacyMarker)));
+            var secondReceipt = f.rebuilds().prepare(secondRebuild, f.node, TTL, AT);
+            var completed = f.configuration.rebuilds().complete(secondReceipt);
+            assertThat(completed.scope().stateGeneration()).isEqualTo(4);
+            assertThat(f.claim().get("pipelineRebuild", Document.class).getString("preparationId"))
+                    .isEqualTo(secondRebuild.preparationId());
         });
     }
     @Test void currentConnectorVersionsReuseOneFullBindingAuditInTheirReadSnapshot() {

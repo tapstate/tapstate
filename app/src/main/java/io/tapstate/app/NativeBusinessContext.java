@@ -3,6 +3,8 @@ package io.tapstate.app;
 import com.hazelcast.core.HazelcastInstance;
 import io.tapstate.adapters.mongostore.MongoConfigurationDomain;
 import io.tapstate.adapters.pdk.ConnectorProvisioner;
+import io.tapstate.adapters.pdk.PdkMysqlRetention;
+import io.tapstate.runtime.engine.validation.ValidationLocalBudget;
 import io.tapstate.control.core.*;
 import io.tapstate.control.restapi.OperationRequestMappingHandlerMapping;
 import io.tapstate.control.restapi.RuntimeHttpHandlers;
@@ -200,6 +202,21 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
     Optional<org.springframework.boot.availability.ApplicationAvailability> availability() {
         return active.get() ? Optional.ofNullable(availability) : Optional.empty();
     }
+
+    Object hostedMcpCall(io.tapstate.hostedmcp.HostedMcpCredentialVerifier.VerifiedRequest request,
+            io.tapstate.control.core.Operation operation, java.util.Map<String, Object> arguments,
+            io.tapstate.hostedmcp.HostedMcpSourceProfiles profiles, java.time.Clock clock) {
+        if (!available()) throw StorageRuntime.unavailable();
+        original.requireBusiness();
+        return new io.tapstate.hostedmcp.HostedMcpOperations(
+                context.getBean(io.tapstate.control.core.SourceProjectionService.class),
+                context.getBean(io.tapstate.control.core.PipelineViewService.class),
+                context.getBean(io.tapstate.control.core.PipelineDraftService.class),
+                context.getBean(io.tapstate.control.core.AuditGate.class),
+                profiles,
+                clock)
+                .execute(request, operation, arguments);
+    }
     /** CONFIG-backed monitoring remains available while an expired data-member lease fences business IO. */
     private void requireAlertHost() {if(!active.get())throw StorageRuntime.unavailable();original.requireBusiness();}
     Optional<PipelineAlertRuntime.Health> alertHealth() {
@@ -227,16 +244,362 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
             preparer.prepareForStartIntent(scope, captured, intentRevision);
             return;
         }
-        var snapshot = ReadOnlyArtifactSnapshot.capture(context.getBean(ArtifactStore.class));
-        var authored = StoredArtifacts.requirePipeline(snapshot, scope.pipelineId());
-        var expanded = PipelineInlining.inline(authored, snapshot);
-        var sources = new LinkedHashMap<String,SourceResource>();
-        expanded.sourceIds().forEach(id -> sources.put(id, StoredArtifacts.requireSource(snapshot, id)));
-        var models = SourceModelSnapshot.capture(scope.pipelineId(), sources.values(), port.schemas());
-        var inputs = models.preparationInputs(scope, authored, expanded, sources);
+        var inputs = capturePreparation(scope).inputs();
         preparer.prepareForStartIntent(scope, inputs, intentRevision);
         preparer.verifyRetainedSources(scope, inputs);
     }
+
+    private record CapturedPreparation(ArtifactStore snapshot, PipelineResource expanded,
+            SourceModelSnapshot models, PipelinePreparationInputs inputs) {}
+
+    private CapturedPreparation capturePreparation(PipelineIntentScope scope) {
+        return capturePreparation(scope, null);
+    }
+
+    private CapturedPreparation capturePreparation(PipelineIntentScope scope, SinkPreparationStore.StoppedBatch stopped) {
+        var snapshot = ReadOnlyArtifactSnapshot.capture(context.getBean(ArtifactStore.class));
+        var saved = StoredArtifacts.requirePipeline(snapshot, scope.pipelineId());
+        var authored = stopped == null ? saved : StoreBackedDagSource.retainedMatchDefinition(saved, stopped);
+        if (authored != saved) snapshot = ReadOnlyArtifactSnapshot.overlay(snapshot, List.of(authored));
+        var expanded = PipelineInlining.inline(authored, snapshot);
+        var sources = new LinkedHashMap<String,SourceResource>();
+        for (var id : expanded.sourceIds()) sources.put(id, StoredArtifacts.requireSource(snapshot, id));
+        var models = SourceModelSnapshot.capture(scope.pipelineId(), sources.values(), port.schemas());
+        var inputs = models.preparationInputs(scope, authored, expanded, sources);
+        if (stopped != null && !inputs.equals(stopped.authoring())) throw ThreeLayerStorePort.refused();
+        return new CapturedPreparation(snapshot, expanded, models, inputs);
+    }
+
+    Map<OperatorPlacement, Long> inspectStoppedNest(PipelineIntentSnapshot intent, long epoch,
+            java.util.function.BiConsumer<String, io.tapstate.runtime.engine.nest.NestOutputReplay> visitor) {
+        return inspectStoppedNest(intent, epoch, null, (dag, plan, captured, scan, guard) ->
+                plan.inspect(scan, (key, stored) -> visitor.accept(key, stored.replay())), null);
+    }
+
+    /** Read-only pairing check. A successful comparison cannot authorize a source handoff. */
+    String verifyStoppedNestRows(PipelineIntentSnapshot intent, long epoch, PipelineResource candidate) {
+        return prepareStoppedNestRows(intent, epoch, candidate, null);
+    }
+
+    /**
+     * Deliver only after pairing, source coverage and the stopped boundary have all passed. The receiver
+     * must discard its private copy on failure. Delivery grants no authority to activate a writer.
+     */
+    String prepareStoppedNestRows(PipelineIntentSnapshot intent, long epoch, PipelineResource candidate,
+            java.util.function.BiConsumer<String, byte[]> receiver) {
+        var version = io.tapstate.core.model.canonical.CanonicalHash.of(candidate);
+        Runnable requireVersion = () -> {
+            if (!version.equals(io.tapstate.core.model.canonical.CanonicalHash.of(candidate))) {
+                throw ThreeLayerStorePort.refused();
+            }
+        };
+        try (var stage = receiver == null ? null : StoppedNestStaging.open()) {
+            var checks = new StoppedChecks(candidate);
+            inspectStoppedNest(intent, epoch, checks, (dag, plan, captured, scan, guard) -> {
+                var tables = dag.stoppedNestCandidate(plan, captured.models(), candidate);
+                for (var table : tables.tables().values()) checks.candidate.add(table.preparation());
+                return StoppedSyncTargets.verify(plan, captured.expanded(), captured.snapshot(),
+                        checks.connectors, context.getBean(ValidationMemberResources.Member.class),
+                        tables, scan, guard, checks.targets, stage == null ? null : stage::append);
+            }, stage == null ? null : guard -> {
+                requireVersion.run();
+                stage.deliver(guard, receiver);
+            });
+            requireVersion.run();
+            return version;
+        }
+    }
+
+    private interface StoppedInspection {
+        Map<OperatorPlacement, Long> inspect(StoreBackedDagSource dag, StoppedNestOutputs plan, CapturedPreparation captured,
+                NativeStoppedTerminalRecheck.Scan scan, Runnable guard);
+    }
+
+    private Map<OperatorPlacement, Long> inspectStoppedNest(PipelineIntentSnapshot intent, long epoch,
+            StoppedChecks checks, StoppedInspection inspection, java.util.function.Consumer<Runnable> afterChecks) {
+        return inspectStoppedSync(intent, epoch, checks, (dag, captured, targets, coverage, scan, guard) -> {
+            var plan = dag.stoppedNestOutputs(intent.scope(), captured.expanded(), captured.models(),
+                    targets, port.operatorStateStores().defaultDatabase(), coverage);
+            return inspection.inspect(dag, plan, captured, scan, guard);
+        }, afterChecks);
+    }
+
+    /** The roster is a planning result. A source snapshot and target pairing are still required. */
+    List<SinkPreparationStore.Input> stoppedSyncPreparations(PipelineIntentSnapshot intent, long epoch,
+            PipelineResource candidate) {
+        return inspectOrdinary(intent, epoch, candidate, null, (plan, captured, guard) -> plan.preparations());
+    }
+
+    Map<String, Long> compareStoppedSyncRows(PipelineIntentSnapshot intent, long epoch, PipelineResource candidate) {
+        var checks = new StoppedChecks(candidate);
+        return inspectOrdinary(intent, epoch, candidate, checks,
+                (plan, captured, guard) -> compareOrdinary(plan, captured, checks, guard));
+    }
+
+    private Map<String, Long> compareOrdinary(StoreBackedDagSource.StoppedSyncPlan plan,
+            CapturedPreparation captured, StoppedChecks checks, Runnable guard) {
+        checks.candidate.addAll(plan.preparations());
+        var counts = new java.util.LinkedHashMap<String, Long>();
+        var connectors = checks.connectors;
+        var resources = context.getBean(ValidationMemberResources.Member.class);
+        for (var stream : plan.streams()) {
+            long count = StoppedSyncTargets.compare(captured.expanded(), captured.snapshot(), connectors,
+                    resources, stream.destinations(), guard, checks.targets, accept -> stream.read(connectors, resources, guard, accept));
+            counts.put(stream.stream(), count);
+        }
+        return Map.copyOf(counts);
+    }
+
+    private NativeStoppedTerminalRecheck terminalRecheck() {
+        return new NativeStoppedTerminalRecheck(configuration, original.cache(), context.getBean(Engine.class),
+                context.getBean(HazelcastExecutionPlans.class),
+                new HazelcastOperatorReadiness(context.getBean(HazelcastInstance.class), Duration.ofSeconds(30)),
+                memberStorage::requireNode);
+    }
+
+    private java.util.function.BiConsumer<String, String> stoppedSourceCheck(CapturedPreparation captured,
+            StoppedChecks checks, Runnable guard, SinkPreparationStore.Key key) {
+        return (binding, token) -> {
+            if (checks == null) return;
+            guard.run();
+            var reference = captured.expanded().sourceReference(binding);
+            var source = PipelineSourceConfig.effective(reference, StoredArtifacts.requireSource(captured.snapshot(), reference.id()));
+            var connector = checks.connectors.source(binding);
+            var budget = new ValidationLocalBudget.Amount(NativeValidationPdkRows.rowReadBytes(connector), 0, 1, 1);
+            try (var reservation = context.getBean(ValidationMemberResources.Member.class).reserve(budget, 0)) {
+                if (!PdkMysqlRetention.retained(NativeValidationPdkRows.rowConnection(source, connector), connector, token)) {
+                    throw StoreBackedDagSource.unverifiedSelection(key.scope().pipelineId(), key.nodeId(), key.target());
+                }
+            }
+            guard.run();
+        };
+    }
+
+    private List<SinkPreparationStore.Input> prepareRetainedSwitch(PipelineConvergencePass pass,
+            ReadOnlyArtifactSnapshot snapshot, SourceModelSnapshot models, PipelinePreparationInputs inputs,
+            List<SinkPreparationStore.Input> targets, SinkPreparationStore.Key changed) {
+        var scope = pass.scope();
+        var id = scope.pipelineId();
+        var prior = pass.claim();
+        var applied = pass.metricState().stoppedStart().orElseThrow(ThreeLayerStorePort::refused);
+        var cache = original.cache();
+        var terminal = terminalRecheck();
+        Runnable guard = () -> {
+            pass.requirePipeline(id);
+            memberStorage.requireNode();
+            if (Thread.currentThread().isInterrupted()) throw ThreeLayerStorePort.refused();
+        };
+        Runnable requireBoundary = () -> {
+            guard.run();
+            configuration.keyMoveWindows().requireClear(id);
+            if (configuration.intents().loadForActuation(id).filter(pass.intent()::equals).isEmpty()
+                    || cache.pipelineStates(scope).read(id).filter(applied::equals).isEmpty()
+                    || !terminal.terminal(scope, prior, prior.equals(pass.claim()) ? null : pass.claim())
+                    || !snapshot.sameInventory(ReadOnlyArtifactSnapshot.captureForStart(context.getBean(ArtifactStore.class), id))) {
+                throw ThreeLayerStorePort.refused();
+            }
+        };
+        requireBoundary.run();
+        var baseline = cache.stoppedTargetBatch(scope, prior, null, guard, null, List.of());
+        if (!baseline.receipts().stream().map(SinkPreparationStore.Snapshot::input).toList().equals(targets)) {
+            throw ThreeLayerStorePort.refused();
+        }
+        requireMatchSwitchAuthoring(id, changed, baseline, inputs);
+        var candidate = StoredArtifacts.requirePipeline(snapshot, id);
+        var previous = StoreBackedDagSource.retainedMatchDefinitionOrNull(candidate, baseline);
+        if (previous == null) {
+            throw StoreBackedDagSource.unverifiedSelection(id, changed.nodeId(), changed.target());
+        }
+        var definitions = ReadOnlyArtifactSnapshot.overlay(snapshot, List.of(previous));
+        var expanded = PipelineInlining.inline(previous, definitions);
+        if (!(expanded.serve() instanceof ServeBlock.Inline serve) || serve.sync() == null) throw ThreeLayerStorePort.refused();
+        var captured = new CapturedPreparation(definitions, expanded, models, baseline.authoring());
+        var coverage = StoppedWriterCoverage.retainedSwitch(cache, scope, prior, captured.inputs(), serve, guard);
+        var dag = new StoreBackedDagSource(port, context.getBean(NestSettings.class), definitions);
+        var checks = new StoppedChecks(candidate);
+        var executions = context.getBean(PipelineConnectorExecutions.class);
+        var nodes = dag.connectorNodes(expanded, models);
+        var chains = new LinkedHashMap<String, String>();
+        coverage.shared().forEach((binding, progress) -> chains.put(binding, progress.context().key().miningChainId()));
+        checks.connectors = executions.stopped(new ExecutionFence(scope, prior), nodes, chains, guard);
+        java.util.function.Supplier<PipelineConvergencePass.PreparedNest> prepareNest = null;
+        if (StoreBackedDagSource.startsWithNest(expanded)) {
+            var plan = dag.stoppedNestOutputs(scope, expanded, models, targets,
+                    port.operatorStateStores().defaultDatabase(), coverage);
+            var tables = dag.stoppedNestCandidate(plan, models, candidate);
+            for (var table : tables.tables().values()) checks.candidate.add(table.preparation());
+            prepareNest = () -> {
+                requireBoundary.run();
+                return prepareOpeningNest(pass, applied.epoch(), plan, tables, captured, checks, guard);
+            };
+        } else {
+            var plan = dag.stoppedSyncPlan(scope, models, targets, candidate);
+            compareOrdinary(plan, captured, checks, guard);
+        }
+        var change = verifiedMatchFieldChange(id, changed, baseline, inputs, checks.candidate, checks.layout);
+        var business = new CacheBusinessScope(scope.clusterId(), scope.bindingVersion(), scope.cacheIncarnation());
+        var logs = coverage.shared().isEmpty() ? null : KeyMoveRecovery.requireStoppedLogs(cache.srs(business, guard),
+                coverage.shared().values(), guard, stoppedSourceCheck(captured, checks, guard, targets.getFirst().key()));
+        checks.connectors.requireCurrent().run();
+        if (!baseline.equals(cache.stoppedTargetBatch(scope, prior, captured.inputs(), guard, change.targets(), checks.layout))) {
+            throw ThreeLayerStorePort.refused();
+        }
+        pass.guardOriginal(prior).run();
+        Runnable requireCurrent = () -> {
+            requireBoundary.run();
+            checks.connectors.requireCurrent().run();
+            var selected = executions.selection(scope, guard);
+            for (var node : nodes) {
+                var binding = selected.binding(node.id(), node.purpose());
+                var ref = node.purpose() == PipelineNode.Purpose.CAPTURE
+                        ? checks.connectors.source(node.id()) : checks.connectors.target(node.id());
+                if (binding == null ? !selected.current().isEmpty() : !binding.sha256().equals(ref.contentHash())
+                        || node.purpose() == PipelineNode.Purpose.CAPTURE && !Objects.equals(chains.get(node.id()), binding.chainId())) {
+                    throw ThreeLayerStorePort.refused();
+                }
+            }
+        };
+        pass.stageRetainedSwitch(new PipelineConvergencePass.RetainedSwitch(prior, change, coverage,
+                requireCurrent, () -> {
+                    checks.targets.forEach(Runnable::run);
+                    return logs == null ? Map.of() : logs.verify();
+                }, prepareNest));
+        return change.targets();
+    }
+
+    static void requireMatchSwitchAuthoring(String pipelineId, SinkPreparationStore.Key changed,
+            SinkPreparationStore.StoppedBatch baseline, PipelinePreparationInputs candidate) {
+        var original = baseline.authoring();
+        if (baseline.receipts().isEmpty()
+                || original.pipelineHash().equals(candidate.pipelineHash())
+                || !original.sourceHashes().equals(candidate.sourceHashes())
+                || !original.selectedTables().equals(candidate.selectedTables())
+                || !original.directChannels().equals(candidate.directChannels())) {
+            throw StoreBackedDagSource.unverifiedSelection(pipelineId, changed.nodeId(), changed.target());
+        }
+    }
+
+    static SinkPreparationStore.MatchFieldChange verifiedMatchFieldChange(String pipelineId,
+            SinkPreparationStore.Key changed, SinkPreparationStore.StoppedBatch baseline,
+            PipelinePreparationInputs candidate, List<SinkPreparationStore.Input> targets,
+            List<SinkPreparationStore.MatchLayout> layout) {
+        requireMatchSwitchAuthoring(pipelineId, changed, baseline, candidate);
+        if (targets.size() != baseline.receipts().size()) {
+            throw StoreBackedDagSource.unverifiedSelection(pipelineId, changed.nodeId(), changed.target());
+        }
+        return new SinkPreparationStore.MatchFieldChange(baseline, candidate, targets, layout);
+    }
+
+    private PipelineConvergencePass.PreparedNest prepareOpeningNest(PipelineConvergencePass pass, long epoch,
+            StoppedNestOutputs plan, StoreBackedDagSource.StoppedNestCandidate tables,
+            CapturedPreparation captured, StoppedChecks checks, Runnable guard) {
+        var stage = StoppedNestStaging.open();
+        try {
+            var proof = new java.util.concurrent.atomic.AtomicReference<SinkPreparationStore.NestReplacement>();
+            NativeStoppedTerminalRecheck.Scan scan = visitor -> {
+                var reading = original.cache().readStartingNest(pass.scope(), pass.claim(), epoch, guard,
+                        (placement, key, state, pending) -> {
+                            if (pending) throw PipelineKeyMoveWindows.unresolved(pass.scope().pipelineId());
+                            visitor.accept(placement, key, state, false);
+                        }, plan.root(), receiver -> stage.replay(guard, receiver));
+                if (!proof.compareAndSet(null, reading.replacement())) throw ThreeLayerStorePort.refused();
+                checks.targets.add(reading.reading().requireCurrent());
+                return reading.reading().counts();
+            };
+            StoppedSyncTargets.verify(plan, captured.expanded(), captured.snapshot(), checks.connectors,
+                    context.getBean(ValidationMemberResources.Member.class), tables, scan, guard, checks.targets, stage::append);
+            stage.seal();
+            return new PipelineConvergencePass.PreparedNest(stage, Objects.requireNonNull(proof.get()));
+        } catch (RuntimeException | Error failure) {
+            stage.close();
+            throw failure;
+        }
+    }
+
+    private interface OrdinaryInspection<T> {
+        T inspect(StoreBackedDagSource.StoppedSyncPlan plan, CapturedPreparation captured, Runnable guard);
+    }
+
+    private <T> T inspectOrdinary(PipelineIntentSnapshot intent, long epoch, PipelineResource candidate,
+            StoppedChecks checks, OrdinaryInspection<T> inspection) {
+        var version = io.tapstate.core.model.canonical.CanonicalHash.of(candidate);
+        var result = inspectStoppedSync(intent, epoch, checks, (dag, captured, targets, coverage, scan, guard) ->
+                inspection.inspect(dag.stoppedSyncPlan(intent.scope(), captured.models(), targets, candidate), captured, guard), null);
+        if (!version.equals(io.tapstate.core.model.canonical.CanonicalHash.of(candidate))) throw ThreeLayerStorePort.refused();
+        return result;
+    }
+
+    private static final class StoppedChecks {
+        final List<SinkPreparationStore.MatchLayout> layout;
+        StoppedChecks(PipelineResource candidate) {
+            layout = SinkPreparationStore.MatchLayout.of(candidate.serve());
+        }
+        PipelineConnectorExecutions.StoppedArtifacts connectors;
+        final List<SinkPreparationStore.Input> candidate = new java.util.ArrayList<>();
+        final List<Runnable> targets = new java.util.ArrayList<>();
+    }
+
+    private interface SyncInspection<T> {
+        T inspect(StoreBackedDagSource dag, CapturedPreparation captured, List<SinkPreparationStore.Input> targets,
+                StoppedWriterCoverage coverage, NativeStoppedTerminalRecheck.Scan scan, Runnable guard);
+    }
+
+    private <T> T inspectStoppedSync(PipelineIntentSnapshot intent, long epoch, StoppedChecks checks, SyncInspection<T> inspection,
+            java.util.function.Consumer<Runnable> afterChecks) {
+        if (!available()) throw StorageRuntime.unavailable();
+        var recheck = terminalRecheck();
+        return recheck.inspectStopped(context.getBean(PipelineActuationOwnership.class), intent, epoch, (claim, guard, scan, requireStopped) -> {
+            var scope = intent.scope();
+            var cache = original.cache();
+            var baseline = cache.stoppedTargetBatch(scope, claim, null, guard, null, List.of());
+            var captured = capturePreparation(scope, baseline);
+            var targets = baseline.receipts();
+            if (!(captured.expanded().serve() instanceof ServeBlock.Inline serve) || serve.sync() == null) {
+                throw ThreeLayerStorePort.refused();
+            }
+            var coverage = StoppedWriterCoverage.capture(cache, scope, claim, captured.inputs(), serve, guard);
+            var dag = new StoreBackedDagSource(port, context.getBean(NestSettings.class), captured.snapshot());
+            if (checks != null) {
+                var chains = new LinkedHashMap<String, String>();
+                coverage.shared().forEach((binding, progress) -> chains.put(binding, progress.context().key().miningChainId()));
+                checks.connectors = context.getBean(PipelineConnectorExecutions.class).stopped(new ExecutionFence(scope, claim),
+                        dag.connectorNodes(captured.expanded(), captured.models()), chains, guard);
+            }
+            var result = inspection.inspect(dag, captured, targets.stream().map(SinkPreparationStore.Snapshot::input).toList(),
+                    coverage, scan, guard);
+            var checkSource = stoppedSourceCheck(captured, checks, guard, targets.getFirst().input().key());
+            // Without a delivery step, complete the comparison before the sole source and receipt check.
+            if (afterChecks == null && checks != null) checks.targets.forEach(Runnable::run);
+            Runnable checkDirect = () -> coverage.direct().forEach((binding, state) -> checkSource.accept(binding, state.resumeToken()));
+            checkDirect.run();
+            Runnable requireRetained = null;
+            if (!coverage.shared().isEmpty()) {
+                var business = new CacheBusinessScope(scope.clusterId(), scope.bindingVersion(), scope.cacheIncarnation());
+                requireRetained = KeyMoveRecovery.requireStoppedLogs(cache.srs(business, guard), coverage.shared().values(), guard, checkSource);
+            }
+            Runnable requireReceipts = () -> {
+                if (checks != null) checks.connectors.requireCurrent().run();
+                if (!coverage.equals(StoppedWriterCoverage.capture(cache, scope, claim, captured.inputs(), serve, guard))
+                        || !baseline.equals(cache.stoppedTargetBatch(scope, claim, captured.inputs(), guard,
+                                checks == null ? null : checks.candidate, checks == null ? List.of() : checks.layout))) {
+                    throw ThreeLayerStorePort.refused();
+                }
+            };
+            requireReceipts.run();
+            if (afterChecks != null) {
+                requireStopped.run();
+                afterChecks.accept(guard);
+                // Root delivery can outlive the first target scan.
+                // This detects changed mappings, but cannot exclude writers after the final read.
+                checks.targets.forEach(Runnable::run);
+                checkDirect.run();
+                if (requireRetained != null) requireRetained.run();
+                requireReceipts.run();
+            }
+            return result;
+        });
+    }
+
     private StoreBackedDerivedSchemas.Command modelCommand(String pipeline, PipelineActuationOwnership ownership) {
         return modelCommand(pipeline, ownership, false);
     }
@@ -728,7 +1091,7 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
                 CloudRuntimeSettings cloud, ParallelismBudget budget, ConnectorProvisioner connectors, ArtifactStore artifacts, SnapshotLoadReceipts boundedLoads,NativePipelineRecovery recovery, ValidationPipelineInitials initialLoads, PipelineConnectorExecutions connectorExecutions) {
             return StoreBackedDagSource.scopedRoot(owner.port, nests, StoreReachability.probing(tester, Duration.ofSeconds(10)),
                     SourcePlacement.on(member.getCluster().getLocalMember().getAddress()), cloud.cloud(),
-                    () -> ClusterMembershipGate.dataMembers(member), budget, owner.configuration.requiredNotes(), connectors, artifacts,owner::captureRecoveryPinned,boundedLoads::forRun,recovery.capturedStartGuard()).observedInitialLoads(initialLoads::decorate).withRuntimeBindings(connectorExecutions, owner.original.binding().defaultSourceId());
+                    () -> ClusterMembershipGate.dataMembers(member), budget, owner.configuration.requiredNotes(), connectors, artifacts,owner::captureRecoveryPinned,boundedLoads::forRun,recovery.capturedStartGuard(owner::prepareRetainedSwitch)).observedInitialLoads(initialLoads::decorate).withRuntimeBindings(connectorExecutions, owner.original.binding().defaultSourceId());
         }
         @Bean(destroyMethod = "close") BoundedPipelinePreviewExecutor boundedPipelinePreviewExecutor(StorePort store, ConnectorProvisioner connectors,
                 HazelcastInstance member, NestSettings nests, Clock clock) {
@@ -927,7 +1290,7 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
             if (!(captures instanceof ScopedPipelineCaptureCoordinator scopedCaptures)) throw ThreeLayerStorePort.refused();
             var rebuilds = new PipelineRebuildCoordinator(new PipelineRebuildCoordinator.Stores(owner.port.artifacts(), owner.port.schemas(),
                     owner.original.cache(), owner.context.getBean(SrsStores.class).consumers(), changes,
-                    owner.original.cache().pipelineRebuilds(scope, owner.memberStorage::requireNode)),
+                    owner.original.cache().pipelineRebuilds(scope, owner.memberStorage::requireNode), owner.configuration.keyMoveWindows()),
                     new PipelinePrivateNoteRetirement(owner.configuration.requiredNotes(), changes, connectors),
                     () -> node.currentFence().orElseThrow(ThreeLayerStorePort::refused), owner.memberStorage::requireNode,
                     (request, manifest) -> {
@@ -995,7 +1358,7 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
             if (owner.payloadCleanup != null) throw new IllegalStateException("retired payload cleanup already owned");
             owner.payloadCleanup = new RetiredPipelinePayloadCleanup(guard -> owner.original.cache().retiredPipelinePayloads(scope, () -> {
                 guard.run(); owner.memberStorage.requireNode();
-            }), node::currentFence, () -> owner.active.get() && node.active());
+            }), owner.configuration.keyMoveWindows(), node::currentFence, () -> owner.active.get() && node.active());
             return owner.payloadCleanup;
         }
         @Bean RequestMappingHandlerMapping runtimeRequestMappingHandlerMapping() {

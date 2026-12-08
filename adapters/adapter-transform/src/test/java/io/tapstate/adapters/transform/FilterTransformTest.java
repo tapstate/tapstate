@@ -295,6 +295,16 @@ class FilterTransformTest {
     }
 
     @Test
+    void selectedKeyVisibilityEvaluatesTheDeletedRowWithoutChangingLegacyDeleteBindings() {
+        var filter = (io.tapstate.spi.transform.RowFilter) StatelessTransforms.filter("after.amount > 0");
+        var visible = Envelope.delete(2L, "orders", Map.of("amount", 7L), null);
+        var hidden = Envelope.delete(3L, "orders", Map.of("amount", -1L), null);
+        assertThat(filter.visible(visible, true)).isTrue();
+        assertThat(filter.visible(hidden, true)).isFalse();
+        assertThatThrownBy(() -> filter.transform(visible)).isInstanceOf(TapstateException.class);
+    }
+
+    @Test
     void sourceDeletesKeepTheirAbsentAfterImageDuringPredicateEvaluation() {
         TransformPort filter = StatelessTransforms.filter("op != 'd' || !has(after.id)");
         Envelope insert = Envelope.insert(1L, "shipments", Map.of("id", 2, "status", "in_transit"), null);

@@ -29,7 +29,12 @@ import java.util.function.Supplier;
 
 /** Materializes saved outputs; a valid immutable model can be shared even after an edit is undone. */
 public final class DraftModelRefresh {
-    private static final int RULE_VERSION = 1;
+    public enum ModelRule {
+        ORDERED_KEYS(3), JAVASCRIPT(4);
+
+        private final int version;
+        ModelRule(int version) { this.version = version; }
+    }
     private final Duration lease;
     private final DraftModelStore store;
     private final Function<PipelineDraft, List<PlannedOutput>> planner;
@@ -54,18 +59,24 @@ public final class DraftModelRefresh {
 
     /** The fingerprint covers the model's logical dependencies and physical key evidence for this one stream. */
     public record PlannedOutput(Output output, String inputFingerprint, String diagnostic, Supplier<String> deriveJson,
-            List<String> members, StageCheckpoint checkpoint) {
+            List<String> members, ModelRule rule, StageCheckpoint checkpoint) {
         public PlannedOutput(Output output, String inputFingerprint, String diagnostic, Supplier<String> deriveJson,
-                List<String> members) {
-            this(output, inputFingerprint, diagnostic, deriveJson, members, null);
+                List<String> members, ModelRule rule) {
+            this(output, inputFingerprint, diagnostic, deriveJson, members, rule, null);
         }
 
         public PlannedOutput(Output output, String inputFingerprint, String diagnostic, Supplier<String> deriveJson) {
-            this(output, inputFingerprint, diagnostic, deriveJson, List.of());
+            this(output, inputFingerprint, diagnostic, deriveJson, List.of(), ModelRule.ORDERED_KEYS);
+        }
+
+        public PlannedOutput(Output output, String inputFingerprint, String diagnostic, Supplier<String> deriveJson,
+                List<String> members) {
+            this(output, inputFingerprint, diagnostic, deriveJson, members, ModelRule.ORDERED_KEYS);
         }
 
         public PlannedOutput {
             Objects.requireNonNull(output);
+            Objects.requireNonNull(rule);
             Objects.requireNonNull(inputFingerprint);
             members = List.copyOf(members);
             if (members.isEmpty() ? (diagnostic == null) == (deriveJson == null) : diagnostic != null || deriveJson != null) {
@@ -74,11 +85,11 @@ public final class DraftModelRefresh {
         }
 
         public Snapshot snapshot(String modelId, String json) {
-            return new Snapshot(modelId, output.node(), output.stream(), output.table(), inputFingerprint, RULE_VERSION, json);
+            return new Snapshot(modelId, output.node(), output.stream(), output.table(), inputFingerprint, rule.version, json);
         }
 
         public String modelId() {
-            return CanonicalHash.ofText(JsonWriter.write(Arrays.asList(RULE_VERSION, output.node(), output.table(),
+            return CanonicalHash.ofText(JsonWriter.write(Arrays.asList(rule.version, output.node(), output.table(),
                     output.stream(), inputFingerprint)));
         }
     }

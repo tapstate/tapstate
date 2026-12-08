@@ -16,6 +16,9 @@ import io.tapstate.spi.store.PipelineIntentScope;
 import io.tapstate.spi.store.ConsumerOffset;
 import io.tapstate.spi.store.IoError;
 import io.tapstate.spi.store.SrsChainState;
+import io.tapstate.spi.store.DirectChannelProgress;
+import io.tapstate.spi.store.SrsCaptureCheckpoint;
+import io.tapstate.spi.store.SinkPreparationStore;
 import io.tapstate.spi.store.SrsLogBounds;
 import io.tapstate.spi.store.SrsChainStore;
 import io.tapstate.spi.store.SrsConsumerContext;
@@ -2142,6 +2145,87 @@ public final class MongoSrsConsumerStore implements SrsConsumerStore {
         new MongoSrsModelStore(client, database, scope, requireActive, requireStructure)
                 .requireSnapshotReferences(session, Set.copyOf(snapshot.models().values()), facts);
     }
+    @Override public void attachRetained(PipelineIntentScope original, WorkloadClaimFence command,
+            Map<String, SrsConsumerProgress> stopped, Map<String, SrsCaptureCheckpoint> checked,
+            Map<String, DirectChannelProgress> direct, Map<String, WorkloadClaimFence> captures,
+            SinkPreparationStore.MatchFieldChange change) {
+        var expected = Map.copyOf(stopped);
+        var checkpoints = Map.copyOf(checked);
+        var channels = Map.copyOf(direct);
+        var owners = Map.copyOf(captures);
+        var inputs = change.original();
+        var bindings = new java.util.HashSet<>(expected.keySet());
+        bindings.addAll(channels.keySet());
+        if (expected.isEmpty() || bindings.size() != expected.size() + channels.size()
+                || !channels.keySet().equals(owners.keySet()) || inputs.directChannels().size() != channels.size()
+                || !bindings.equals(inputs.sourceHashes().keySet()) || !bindings.equals(inputs.selectedTables().keySet())
+                || inputs.directChannels().stream().anyMatch(channel -> !original.equals(channel.context().scope()))
+                || !scope.equals(new CacheBusinessScope(original.clusterId(), original.bindingVersion(), original.cacheIncarnation()))) {
+            throw fenced();
+        }
+        var access = new MongoCachePipelineAccess(client, database, original, command, requireActive);
+        changingTheConsumer(() -> access.stateTransaction(true, session -> {
+            requireStructure.run();
+            Boolean replay = null;
+            for (var entry : expected.entrySet()) {
+                var before = entry.getValue();
+                var context = before.context();
+                var key = context.key();
+                var tables = inputs.selectedTables().get(entry.getKey());
+                if (!entry.getKey().equals(key.sourceId()) || !original.pipelineId().equals(key.pipelineId())
+                        || original.stateGeneration() != context.stateGeneration() || before.writerRun() == null
+                        || before.writerRun().membershipRevision() != before.membershipRevision()
+                        || !before.cursor().sinkAckedByTable().keySet().equals(tables)) throw fenced();
+                requireReplacementClaim(before.writerRun().commandFence(), command);
+                var view = view(session, key.miningChainId());
+                var member = view.members().get(key.consumerId());
+                if (member == null || member.detached() || !member.context().equals(context)
+                        || !member.tables().equals(tables)) throw fenced();
+                var held = view.cursors().get(key.consumerId());
+                if (held == null || held.revision() != before.revision() || !held.value().equals(before.cursor())
+                        || !Objects.equals(held.snapshot(), before.snapshot()) || !Objects.equals(held.writerRun(), before.writerRun())
+                        || !held.ringDoneThrough().equals(before.ringDoneThrough())) throw fenced();
+                boolean applied = replayed(member, context, before.membershipRevision(), false, tables, command);
+                if (replay != null && replay != applied) throw fenced();
+                replay = applied;
+                if (applied) continue;
+                if (member.revision() != before.membershipRevision()
+                        || !member.commandFence().equals(before.writerRun().commandFence())) throw fenced();
+                requireRetainedLog(session, view.state(), checkpoints.get(key.miningChainId()), before);
+                attachInSnapshot(session, context, tables, command, view, member, member.revision());
+            }
+            if (!channels.isEmpty()) {
+                boolean directReplay = new MongoDirectChannelStore(client, database, scope, requireActive)
+                        .stageRetained(session, channels, owners, command, change);
+                if (directReplay != Boolean.TRUE.equals(replay)) throw fenced();
+            }
+            new MongoSinkPreparationStore(access).switchMatchFields(session, change, Boolean.TRUE.equals(replay));
+            return null;
+        }));
+    }
+
+    private void requireRetainedLog(ClientSession session, SrsChainState chain, SrsCaptureCheckpoint checked,
+            SrsConsumerProgress original) {
+        var current = chain.checkpoint();
+        var confirmed = original.cursor().sinkAckedByTable();
+        if (checked == null || current == null || chain.resumeOverride() != null || chain.pendingFreshFull() != null
+                || current.position().order().epoch() != chain.epoch() || !current.continues(checked, confirmed.keySet())) {
+            throw unavailable(chain.miningChainId());
+        }
+        var models = new MongoSrsModelStore(client, database, scope, requireActive, requireStructure);
+        var log = physicalLog();
+        for (var item : confirmed.entrySet()) {
+            var end = current.tables().get(item.getKey());
+            var order = item.getValue().order();
+            if (end == null || !chain.miningChainId().equals(end.model().miningChainId())
+                    || order.epoch() != end.model().captureEpoch() || order.seq() > end.sequence()) throw fenced();
+            var ring = models.requireSnapshotReference(session, end.model()).ringName();
+            var bounds = log.boundsInSession(session, ring);
+            long floor = order.seq() == SourceOrder.SNAPSHOT_SEQ ? -1 : order.seq();
+            if (bounds.trimmedThrough() > floor || bounds.largestSequence() < end.sequence()) throw unavailable(chain.miningChainId());
+        }
+    }
+
     @Override public Optional<SrsConsumerMembership> attach(SrsConsumerContext context, long expectedRevision, Set<String> tables, WorkloadClaimFence fence) {
         Objects.requireNonNull(context, "context"); requireRevision(expectedRevision); Set<String> selected = Set.copyOf(Objects.requireNonNull(tables, "tables"));
         if (selected.isEmpty() || selected.stream().anyMatch(String::isBlank)) throw new IllegalArgumentException("an attached consumer requires tables");
@@ -2341,14 +2425,19 @@ public final class MongoSrsConsumerStore implements SrsConsumerStore {
                         new Document("_id", MongoWorkloadClaimStore.id(fence.key()))).first();
                 if (row != null && row.containsKey("pipelineRebuild")) {
                     var access = new MongoCachePipelineAccess(client, database, physical, fence, requireActive);
-                    MongoCachePipelineRebuilds.requirePriorMarker(row, physical,
-                            row.get("pipelinePreparation", Document.class).getString("preparationId"), access.state(session, runtimeStructure));
-                    // Only the original explicit rebuild/retirement paths may discard this full's fixed pin.
-                    throw fullUnproven(context.key().miningChainId());
+                    requireDetachWithoutActiveRebuild(row, physical, access.state(session, runtimeStructure), context.key().miningChainId());
                 }
             }
             return detachInTransaction(session, context, expectedRevision, fence);
         }));
+    }
+    static void requireDetachWithoutActiveRebuild(Document row, io.tapstate.spi.store.PipelineIntentScope physical,
+            Document state, String miningChainId) {
+        if (MongoCachePipelineRebuilds.requirePriorMarker(row, physical,
+                row.get("pipelinePreparation", Document.class).getString("preparationId"), state)) {
+            // Only the original explicit rebuild/retirement paths may discard this full's fixed pin.
+            throw fullUnproven(miningChainId);
+        }
     }
     @Override public Optional<SrsConsumerMembership> detachForRebuild(io.tapstate.spi.store.PipelineRebuildPreparation original,
             SrsConsumerMembership membership,WorkloadClaimFence currentNode) {
