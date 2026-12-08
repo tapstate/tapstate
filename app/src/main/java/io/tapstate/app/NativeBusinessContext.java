@@ -46,7 +46,7 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
     private NativeMemberStorage memberStorage;
     private RetiredPipelinePayloadCleanup payloadCleanup;
     private ManagedStorageInspection storageInspection;
-    private volatile CacheRttMonitor cacheRttMonitor;
+    private final java.util.concurrent.atomic.AtomicReference<CacheRttMonitor> cacheRttMonitor = new java.util.concurrent.atomic.AtomicReference<>();
     private final java.util.concurrent.atomic.AtomicReference<PipelineAlertRuntime> alertRuntime = new java.util.concurrent.atomic.AtomicReference<>();
     private final ShutdownAwait shutdown = new ShutdownAwait();
     private ShutdownOwners shutdownOwners;
@@ -152,9 +152,10 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
         var alerts = alertRuntime.get();
         java.util.function.Supplier<WorkloadClaimFence> selected = () -> selectedStoragePublisher(member, membership, node);
         alerts.cacheRttOwner(() -> selected.get() != null);
-        cacheRttMonitor = new CacheRttMonitor(context.getBean(Clock.class), selected, probe::measure, probe::close,
+        var monitor = new CacheRttMonitor(context.getBean(Clock.class), selected, probe::measure, probe::close,
                 binding, context.getBean(MetricsExport.class), (sample, proof) -> alerts.cacheRttInput(resource, proof, sample));
-        cacheRttMonitor.start();
+        cacheRttMonitor.set(monitor);
+        monitor.start();
     }
 
     private void startStorageInspection() {
@@ -454,7 +455,7 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
             drain.add(storageInspection::close);
             drain.add(() -> storageInspection.awaitStopped(deadline));
         }
-        var rtt = cacheRttMonitor;
+        var rtt = cacheRttMonitor.get();
         if (rtt != null) {
             drain.add(rtt::close);
             drain.add(() -> rtt.awaitStopped(deadline));
@@ -917,7 +918,7 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
                             owner.original.requireBusiness(); if (!owner.active.get()) throw ThreeLayerStorePort.refused();
                         });
                     }, runtime::health, scope, deployment, clock, audit, () -> {
-                        var monitor = owner.cacheRttMonitor;
+                        var monitor = owner.cacheRttMonitor.get();
                         return monitor == null ? Map.of("source", "BACKGROUND", "status", "DISABLED") : monitor.diagnostics();
                     }).dispatch(operation, caller, input, locale);
                 }

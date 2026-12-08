@@ -144,9 +144,9 @@ final class PipelineAlertRuntime implements PipelineAlertFeed, AutoCloseable {
                 : cached.isPresent() ? evaluator.tick(binding, cached.orElseThrow().row()) : evaluator.tick(binding));
     }
     private final String runtimeId = UUID.randomUUID().toString();
-    private volatile java.util.function.BooleanSupplier cacheRttOwner = () -> false;
+    private final AtomicReference<BooleanSupplier> cacheRttOwner = new AtomicReference<>(() -> false);
 
-    void cacheRttOwner(java.util.function.BooleanSupplier selected) { cacheRttOwner = selected; }
+    void cacheRttOwner(BooleanSupplier selected) { cacheRttOwner.set(selected); }
 
     PipelineAlertRuntime(Supplier<Services> open, PipelineIntentStore intents,
             BiFunction<PipelineIntentScope, WorkloadClaimFence, Optional<Runnable>> claimProof, Runnable active, Clock clock) {
@@ -472,7 +472,7 @@ final class PipelineAlertRuntime implements PipelineAlertFeed, AutoCloseable {
                 for (var entry : slot.bindings.entrySet()) {
                     var previous = entry.getValue();
                     boolean cacheRtt = CacheRtt.TYPE.equals(previous.definition().typeId());
-                    if (cacheRtt && !cacheRttOwner.getAsBoolean()) continue;
+                    if (cacheRtt && !cacheRttOwner.get().getAsBoolean()) continue;
                     var current = rules.get().definitions().stream().filter(rule -> rule.header().identity().equals(previous.definition().header().identity())
                             && rule.matches(entry.getKey())).findFirst();
                     if (current.isEmpty()) continue;
@@ -581,7 +581,7 @@ final class PipelineAlertRuntime implements PipelineAlertFeed, AutoCloseable {
             var definition=all.stream().filter(rule->rule.header().identity().equals(head.binding().ruleIdentity()) && rule.matches(key)).findFirst();
             if(definition.isEmpty())continue;
             boolean cacheRtt = CacheRtt.TYPE.equals(key.typeId());
-            if (cacheRtt && !cacheRttOwner.getAsBoolean()) continue;
+            if (cacheRtt && !cacheRttOwner.get().getAsBoolean()) continue;
             var binding=new AlertEvaluationHost.Binding(definition.orElseThrow(),key.resource(),head.snapshot().rule().producerIncarnation(),
                     head.binding().sourceBindingRevision(),cacheRtt ? this::requireCacheRttOwner : active,
                     cacheRtt ? () -> AlertStore.EvaluationProof.operation(this::requireCacheRttOwner) : () -> null,
@@ -677,7 +677,7 @@ final class PipelineAlertRuntime implements PipelineAlertFeed, AutoCloseable {
 
     private void requireCacheRttOwner() {
         active.run();
-        if (!cacheRttOwner.getAsBoolean()) throw StorageRuntime.unavailable();
+        if (!cacheRttOwner.get().getAsBoolean()) throw StorageRuntime.unavailable();
     }
     private void resourceInput(AlarmKey.Resource resource,String typeId,long sourceRevision,String producer,
             Runnable originalGuard,Runnable localProof,AlertInput input,Runnable settled,boolean shared) {
