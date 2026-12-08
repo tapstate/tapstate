@@ -501,9 +501,11 @@ class NativeValidationReportHistoryIT {
                         success3.key(),success3.original(),success3.completedAt().plusMillis(1));
                 assertThatThrownBy(()->faultRule.success(invented)).isInstanceOf(io.tapstate.core.common.TapstateException.class);
                 var originalRound=new AlertStore.ValidationRecovery(faultRule.last.key(),faultRule.head().snapshot().episodeSequence());
-                var view=faultRule.store.planning();
-                assertThat(faultRule.store.freezeValidationHandoff(success3.original(),success3.completedAt(),
-                        view.version(),List.of(),List.of(originalRound))).isTrue();
+                assertThatThrownBy(() -> faultRule.store.freezeValidationHandoff(success2.original(), success2.completedAt(),
+                        view -> Optional.of(new AlertStore.ValidationHandoffTargets(List.of(), List.of(originalRound)))))
+                        .isInstanceOf(io.tapstate.core.common.TapstateException.class);
+                assertThat(faultRule.store.freezeValidationHandoff(success3.original(), success3.completedAt(),
+                        view -> Optional.of(new AlertStore.ValidationHandoffTargets(List.of(), List.of(originalRound))))).isTrue();
                 f.configuration.releaseValidationSuccessHandoff(f.cache,f.scope,success3,()->{});
                 assertThat(faultRule.store.validationHandoff(success3.original(),success3.completedAt())).hasValueSatisfying(progress->{
                     assertThat(progress.deliveriesPending()).isFalse();
@@ -581,8 +583,11 @@ class NativeValidationReportHistoryIT {
                     AlertRetentionPolicy.defaults(deployment));
             assertThat(targets).hasSize(1);
             var deliveryId = targets.getFirst().frozen().identity();
-            assertThat(store.freezeValidationHandoff(completion.original(), completion.completedAt(), view.version(),
-                    targets, List.of(originalRound))).isTrue();
+            assertThat(store.freezeValidationHandoff(completion.original(), completion.completedAt(), current ->
+                    Optional.of(new AlertStore.ValidationHandoffTargets(
+                            ValidationEventPlanner.freeze(current, successEvent(completion), null, clock,
+                                    AlertRetentionPolicy.defaults(deployment)),
+                            List.of(originalRound))))).isTrue();
             crashAfter(f, "batch", original.identity().runId());
             assertThat(store.validationHandoff(completion.original(), completion.completedAt())).hasValueSatisfying(progress -> {
                 assertThat(progress.deliveriesPending()).isFalse();
