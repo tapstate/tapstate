@@ -17,6 +17,7 @@ import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.security.MessageDigest;
+import java.time.Duration;
 import java.util.Base64;
 import java.util.List;
 import java.util.Map;
@@ -413,6 +414,7 @@ class AStreamedReadEndsSoTheSessionCanMoveTest {
 
             int seedRequestsBeforeClose = first.protectedRequests.get();
             first.close();
+            first.awaitStopped();
             repl.out.getBuffer().setLength(0);
             repl.repl.dispatch("cluster status -o json");
             assertThat(repl.repl.lastExitCode()).isZero();
@@ -423,6 +425,7 @@ class AStreamedReadEndsSoTheSessionCanMoveTest {
                             first.url(), first.protectedRequests.get() - seedRequestsBeforeClose,
                             second.protectedRequests.get())
                     .isEqualTo(second.url());
+            assertThat(first.protectedRequests).hasValue(seedRequestsBeforeClose);
             assertThat(second.protectedRequests).hasValue(1);
         }
     }
@@ -579,6 +582,12 @@ class AStreamedReadEndsSoTheSessionCanMoveTest {
         @Override
         public void close() throws IOException {
             listener.close();
+        }
+
+        void awaitStopped() throws InterruptedException {
+            assertThat(listener.accepting.join(Duration.ofSeconds(10)))
+                    .as("the member has stopped accepting and serving requests")
+                    .isTrue();
         }
     }
 
