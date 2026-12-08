@@ -95,6 +95,7 @@ final class BenchmarkCdcPressure implements MongoWorkloadGenerator.PressureObser
         });
         samples.add(Map.of("elapsed_ms", TimeUnit.NANOSECONDS.toMillis(elapsed),
                 "business_committed", business, "lag", lag, "confirmed", confirmed,
+                "source_persisted", progress.persistedByTable(), "source_read", progress.readByTable(),
                 "scored", !throttled || frontierTask != null && frontierTask.isDone() && !frontierTask.isCompletedExceptionally()));
     }
 }

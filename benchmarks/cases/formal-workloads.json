@@ -152,6 +152,7 @@
         "timeout_seconds": 600,
         "warmup_seconds": 30
       },
+      "op_heap_limit_mib": 1536,
       "version": 2
     },
     "copy.snapshot.basic.small@2": {
@@ -432,6 +433,7 @@
         "timeout_seconds": 600,
         "warmup_seconds": 30
       },
+      "op_heap_limit_mib": 1536,
       "version": 2
     },
     "join.snapshot.basic.small@2": {
@@ -516,6 +518,7 @@
         "timeout_seconds": 600,
         "warmup_seconds": 30
       },
+      "op_heap_limit_mib": 1536,
       "version": 2
     },
     "js.snapshot.basic.small@2": {
@@ -740,6 +743,7 @@
         "timeout_seconds": 600,
         "warmup_seconds": 30
       },
+      "op_heap_limit_mib": 1536,
       "version": 2
     },
     "nest.snapshot.basic.small@2": {
@@ -796,6 +800,7 @@
         "timeout_seconds": 600,
         "warmup_seconds": 30
       },
+      "op_heap_limit_mib": 1536,
       "version": 2
     },
     "union.backlog.basic.standard@2": {
@@ -838,6 +843,7 @@
         "timeout_seconds": 600,
         "warmup_seconds": 30
       },
+      "op_heap_limit_mib": 1536,
       "version": 2
     },
     "union.snapshot.basic.small@2": {
@@ -922,6 +928,7 @@
         "timeout_seconds": 600,
         "warmup_seconds": 30
       },
+      "op_heap_limit_mib": 1536,
       "version": 2
     },
     "unwind.snapshot.basic.small@2": {
