@@ -119,7 +119,8 @@ class NativeValidationOwnerReservationsIT {
                 var before = f.configuration.configurationRevision();
                 var future = worker.submit(() -> {
                     commands.set((command, collection) -> {
-                        if (command.equals("update") && collection.equals("configuration_version") && attempts.incrementAndGet() == 1) {
+                        if (command.equals("findAndModify") && collection.equals("configuration_version") && attempts.incrementAndGet() == 1) {
+                            // Pause before Mongo acquires the version so the competing write commits first.
                             writeReached.countDown();
                             try {
                                 assertThat(release.await(10, TimeUnit.SECONDS)).isTrue();
@@ -148,7 +149,7 @@ class NativeValidationOwnerReservationsIT {
                         ? ValidationReportAdmission.Reservation.STALE : ValidationReportAdmission.Reservation.RESERVED);
                 assertThat(f.configuration.configurationRevision()).isEqualTo(before + (changeDependency ? 1 : 2));
                 assertThat(f.tasks.read("flow", "task").orElseThrow().full().nextStartSequence()).isEqualTo(changeDependency ? 1 : 2);
-                assertThat(attempts.get()).isEqualTo(changeDependency ? 1 : 2);
+                assertThat(attempts.get()).isOne();
             }
         }
     }

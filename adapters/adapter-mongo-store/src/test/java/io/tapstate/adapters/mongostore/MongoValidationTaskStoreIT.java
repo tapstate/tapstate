@@ -219,6 +219,118 @@ class MongoValidationTaskStoreIT {
         }
     }
 
+    @Test void taskSaveClaimsConfigurationBeforeAnOverlappingAlertCanAgeTheSnapshot() {
+        try (var f = new Fixture()) {
+            prepareAlertFence(f);
+            var versions = SystemCollections.CONFIGURATION_VERSION.on(f.configDb);
+            var id = new Document("_id", ConfigurationVersion.ID);
+            var inputs = f.tasks.declarations(new Selection("flow", List.of("out")));
+            var command = new FreshCreate("flow", "contended", inputs.parentGeneration(), f.comparison("flow"),
+                    Settings.defaults(ValidationMethod.COUNT, 10), UUID.randomUUID());
+            var before = versions.find(id).first();
+            assertThat(overlapAlertBeforeVersionWrite(f, () -> assertThat(f.tasks.createFresh(command).outcome()).isEqualTo(Write.APPLIED)))
+                    .as("fresh task save version-write attempts").isOne();
+            var afterSave = versions.find(id).first();
+            assertThat(afterSave.getLong("revision")).isEqualTo(before.getLong("revision") + 1);
+            assertThat(afterSave.getLong(ConfigurationVersion.ALERT_FENCE)).isEqualTo(before.getLong(ConfigurationVersion.ALERT_FENCE) + 1);
+            assertThat(f.tasks.createFresh(command).outcome()).isEqualTo(Write.DUPLICATE);
+            assertThat(versions.find(id).first()).isEqualTo(afterSave);
+        }
+    }
+
+    @Test void fullAdmissionClaimsConfigurationBeforeAnOverlappingAlertCanAgeTheSnapshot() {
+        try (var f = new Fixture()) {
+            var owner = handoffOwner(f);
+            prepareAlertFence(f);
+            var versions = SystemCollections.CONFIGURATION_VERSION.on(f.configDb);
+            var id = new Document("_id", ConfigurationVersion.ID);
+            var saved = handoffTask(f, null);
+            var run = owner.run(saved, "contended-run");
+            var open = new ValidationReportAdmission.Open(run.admission(), run.snapshot());
+            var admissions = owner.access().admissions();
+            var before = versions.find(id).first();
+            assertThat(overlapAlertBeforeVersionWrite(f, () ->
+                    assertThat(admissions.reserveAndOpen(open)).contains(ValidationReportAdmission.Reservation.RESERVED)))
+                    .as("fresh FULL admission version-write attempts").isOne();
+            var afterAdmission = versions.find(id).first();
+            assertThat(afterAdmission.getLong("revision")).isEqualTo(before.getLong("revision") + 1);
+            assertThat(afterAdmission.getLong(ConfigurationVersion.ALERT_FENCE)).isEqualTo(before.getLong(ConfigurationVersion.ALERT_FENCE) + 1);
+            assertThat(admissions.reserveAndOpen(open)).contains(ValidationReportAdmission.Reservation.DUPLICATE);
+            assertThat(versions.find(id).first()).isEqualTo(afterAdmission);
+            assertThat(SystemCollections.VALIDATION_REPORTS.on(f.configDb).countDocuments()).isOne();
+
+            var stagedTask = handoffTask(f, null);
+            var staged = owner.run(stagedTask, "staged-run");
+            assertThat(admissions.reserve(staged.admission())).isEqualTo(ValidationReportAdmission.Reservation.RESERVED);
+            var afterReservation = versions.find(id).first();
+            var stagedOpen = new ValidationReportAdmission.Open(staged.admission(), staged.snapshot());
+            assertThat(admissions.reserveAndOpen(stagedOpen)).contains(ValidationReportAdmission.Reservation.DUPLICATE);
+            assertThat(f.read(stagedTask.task()).full().permission().phase()).isEqualTo(Phase.BORN);
+            assertThat(SystemCollections.VALIDATION_REPORTS.on(f.configDb).countDocuments()).isEqualTo(2);
+            assertThat(versions.find(id).first()).isEqualTo(afterReservation);
+        }
+    }
+
+    @Test void atomicFullStartStillOpensTheReportWhenAnotherAttemptWinsTheReservation() throws Exception {
+        try (var f = new Fixture(); var worker = Executors.newSingleThreadExecutor()) {
+            var owner = handoffOwner(f);
+            var task = handoffTask(f, null);
+            var run = owner.run(task, "racing-open");
+            var admissions = owner.access().admissions();
+            var open = new ValidationReportAdmission.Open(run.admission(), run.snapshot());
+            var once = new java.util.concurrent.atomic.AtomicBoolean(true);
+            long before = f.configuration.configurationRevision();
+            MongoCommandObservation.COLLECTIONS.set((command, collection) -> {
+                if (!command.equals("findAndModify") || !collection.equals(SystemCollections.CONFIGURATION_VERSION.collectionName())
+                        || !once.compareAndSet(true, false)) return;
+                try {
+                    assertThat(worker.submit(() -> admissions.reserve(run.admission())).get(10, TimeUnit.SECONDS))
+                            .isEqualTo(ValidationReportAdmission.Reservation.RESERVED);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new AssertionError(interrupted);
+                } catch (java.util.concurrent.ExecutionException | java.util.concurrent.TimeoutException failed) {
+                    throw new AssertionError(failed);
+                }
+            });
+            try {
+                assertThat(admissions.reserveAndOpen(open)).contains(ValidationReportAdmission.Reservation.DUPLICATE);
+            } finally {
+                MongoCommandObservation.COLLECTIONS.remove();
+            }
+            assertThat(f.configuration.configurationRevision()).isEqualTo(before + 1);
+            assertThat(f.read(task.task()).full().permission().phase()).isEqualTo(Phase.BORN);
+            assertThat(SystemCollections.VALIDATION_REPORTS.on(f.configDb).countDocuments()).isOne();
+        }
+    }
+
+    private static void prepareAlertFence(Fixture f) {
+        var versions = SystemCollections.CONFIGURATION_VERSION.on(f.configDb);
+        if (!versions.find(new Document("_id", ConfigurationVersion.ID)).first().containsKey(ConfigurationVersion.ALERT_FENCE)) {
+            try (var session = f.configClient.startSession()) {
+                session.withTransaction(() -> { ConfigurationVersion.prepareAlertFence(session, versions); return null; });
+            }
+        }
+    }
+
+    private static int overlapAlertBeforeVersionWrite(Fixture f, Runnable operation) {
+        var attempts = new java.util.concurrent.atomic.AtomicInteger();
+        MongoCommandObservation.COLLECTIONS.set((command, collection) -> {
+            if (collection.equals(SystemCollections.CONFIGURATION_VERSION.collectionName())
+                    && (command.equals("update") || command.equals("findAndModify")) && attempts.incrementAndGet() == 1) {
+                try (var session = f.configClient.startSession()) {
+                    session.withTransaction(() -> ConfigurationVersion.advanceAlert(session, SystemCollections.CONFIGURATION_VERSION.on(f.configDb)));
+                }
+            }
+        });
+        try {
+            operation.run();
+            return attempts.get();
+        } finally {
+            MongoCommandObservation.COLLECTIONS.remove();
+        }
+    }
+
     @Test void selectedDependencyChangeRejectsSavingTheEarlierEvaluationWithoutCreatingATask() {
         try(var f=new Fixture()){
             var original=f.tasks.declarations(new Selection("flow",List.of("out")));var base=f.comparison("flow");
@@ -345,21 +457,21 @@ class MongoValidationTaskStoreIT {
         }
     }
 
-    @Test void aConcurrentSourceEditForcesFreshAdmissionToRetryWithoutConsumingItsSequence() throws Exception {
+    @Test void aSourceEditWinningTheVersionReservationRejectsFreshAdmissionWithoutConsumingItsSequence() throws Exception {
         try (var f = new Fixture(); var workers = Executors.newSingleThreadExecutor()) {
             var create = f.create("flow"); f.tasks.create(create); var reserved = f.reserve(f.read(create.task()), "closed-first");
             reserved.access().admissions().close(reserved.start()); long revision = f.configuration.configurationRevision();
             var sampled = new CountDownLatch(1); var resume = new CountDownLatch(1); var once = new java.util.concurrent.atomic.AtomicBoolean(true);
-            var pending = java.util.concurrent.ConcurrentHashMap.<Integer>newKeySet();
             var listener = new com.mongodb.event.CommandListener() {
                 @Override public void commandStarted(com.mongodb.event.CommandStartedEvent event) {
-                    if (!event.getCommandName().equals("find") || !event.getDatabaseName().equals(f.configDb.getName())) return;
-                    var command = event.getCommand(); var projection = command.getDocument("projection", new org.bson.BsonDocument());
-                    if (command.getString("find").getValue().equals(SystemCollections.SOURCES.collectionName()) && projection.containsKey("contentHash")
-                            && once.compareAndSet(true, false)) pending.add(event.getRequestId());
-                }
-                @Override public void commandSucceeded(com.mongodb.event.CommandSucceededEvent event) {
-                    if (!pending.remove(event.getRequestId())) return; sampled.countDown();
+                    if (!event.getCommandName().equals("findAndModify") || !event.getDatabaseName().equals(f.configDb.getName())) return;
+                    var command = event.getCommand();
+                    if (!command.getString("findAndModify").getValue().equals(SystemCollections.CONFIGURATION_VERSION.collectionName())
+                            || !command.getBoolean("startTransaction", org.bson.BsonBoolean.FALSE).getValue()
+                            || !once.compareAndSet(true, false)) return;
+                    // The caller already selected the fresh path. The competing edit wins
+                    // just before the transaction takes its first write on CONFIG.
+                    sampled.countDown();
                     try { if (!resume.await(15, TimeUnit.SECONDS)) throw new AssertionError("start admission gate timed out"); }
                     catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); throw new AssertionError(interrupted); }
                 }
