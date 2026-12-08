@@ -374,7 +374,7 @@ class PipelineDraftCompilerTest {
 
         assertThat(embeds).extracting(Embed::from).containsExactly("rolled", "listed", "profile");
         assertThat(embeds.get(0).trackKeyChanges()).isTrue();
-        assertThat(embeds.get(1).trackKeyChanges()).isNull();
+        assertThat(embeds.get(1).trackKeyChanges()).isFalse();
         assertThat(embeds.get(2).trackKeyChanges()).isNull();
     }
 
