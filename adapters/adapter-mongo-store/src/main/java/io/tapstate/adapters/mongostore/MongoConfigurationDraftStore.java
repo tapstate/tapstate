@@ -104,6 +104,17 @@ final class MongoConfigurationDraftStore implements PipelineDraftStore {
         });
     }
 
+    @Override public Optional<PipelineDraftSummary> findSummary(String id) {
+        Objects.requireNonNull(id, "id");
+        return StoreIo.call(() -> {
+            Document row = drafts.find(new Document("_id", id))
+                    .projection(new Document("_id", 1).append("formatVersion", 1).append("revision", 1)
+                            .append(DELETED, 1).append("updatedAt", 1).append("summary", 1))
+                    .first();
+            return row == null || deleted(row) ? Optional.empty() : Optional.of(codec.summaryProjection(row));
+        });
+    }
+
     @Override public Optional<Boolean> idOccupied(String id) {
         Objects.requireNonNull(id, "id");
         return Optional.of(StoreIo.call(() -> {
@@ -190,17 +201,21 @@ final class MongoConfigurationDraftStore implements PipelineDraftStore {
     }
 
     @Override public PipelineDraftMutation create(PipelineDraft draft) {
+        return createWithDraft(draft).mutation();
+    }
+
+    @Override public Created createWithDraft(PipelineDraft draft) {
         PipelineDraft captured = codec.capture(Objects.requireNonNull(draft, "draft"));
         return transaction(session -> {
             Document current = drafts.find(session, new Document("_id", captured.pipelineId())).first();
             PipelineDraft candidate = captured;
             if (current != null) {
-                if (!deleted(current)) { codec.summary(current); return PipelineDraftMutation.ALREADY_EXISTS; }
+                if (!deleted(current)) { codec.summary(current); return new Created(PipelineDraftMutation.ALREADY_EXISTS, null); }
                 candidate = withRevision(captured, codec.tombstoneRevision(current) + 1);
             }
             Document encoded = codec.encode(candidate, session);
             drafts.replaceOne(session, new Document("_id", candidate.pipelineId()), encoded, new ReplaceOptions().upsert(true));
-            return PipelineDraftMutation.CREATED;
+            return new Created(PipelineDraftMutation.CREATED, candidate);
         });
     }
 
