@@ -57,8 +57,8 @@ final class MongoPipelineRetirements implements PipelineRetirements {
             if(state.phase()!=PipelineStateMapping.Phase.ACTIVE || state.stateGeneration()!=original.scope().stateGeneration())throw fenced();
             MongoPipelineSharedRecoveryFacts.requireReady(session,database,row,original.scope());
             if(row.containsKey("retirement") && MongoPipelineRetirementFacts.read(row).request().operationId().equals(original.operationId()))throw fenced();
-            if (expectedIntent != null && new MongoPipelineIntentStore(client,database,cluster,bindings)
-                    .loadInTransaction(session,original.scope().pipelineId()).filter(expectedIntent::equals).isEmpty()) throw fenced();
+            new MongoPipelineIntentStore(client, database, cluster, bindings)
+                    .requirePermitFreeIntent(session, original.scope().pipelineId(), expectedIntent);
             requireDefinition(session,original);var preparation=MongoPipelinePreparationFacts.decode(state.pipelineId(),row,cluster);
             if (clearingStop != null && (preparation.phase() != PipelinePreparation.Phase.UNASSIGNED
                     || !MongoFirstClearingStopSchema.enabled(session, database, cluster)
