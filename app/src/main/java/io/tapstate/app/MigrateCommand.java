@@ -42,6 +42,11 @@ final class MigrateCommand {
     private static final String LIST = "--list";
     private static final String PREPARE_COMPONENT_IDENTITY = "--prepare-config-component-identity";
     private static final String ENABLE_FIRST_CLEAR = "--enable-first-clearing-stop";
+    private static final String ENABLE_STOP_COMPLETION = "--enable-stop-completion";
+
+    private enum Maintenance {
+        COMPONENT_IDENTITY, FIRST_CLEAR, STOP_COMPLETION
+    }
 
     /** Exit code when a coded diagnostic was reported, matching the rest of the binary. */
     private static final int EXIT_CODED_DIAGNOSTIC = 1;
@@ -76,15 +81,23 @@ final class MigrateCommand {
             CloudRuntimeSettings cloud = CloudRuntimeSettings.resolve(
                     context.getBean(CloudProperties.class), context.getEnvironment().getProperty("CLUSTER_ID"));
             var given = Arrays.asList(args);
-            boolean enableFirstClear = given.contains(ENABLE_FIRST_CLEAR);
-            if (given.contains(PREPARE_COMPONENT_IDENTITY) || enableFirstClear) {
-                if (given.contains(STATUS) || given.contains(DRY_RUN) || given.contains(LIST)
-                        || enableFirstClear && given.contains(PREPARE_COMPONENT_IDENTITY)) {
+            var maintenance = List.of(PREPARE_COMPONENT_IDENTITY, ENABLE_FIRST_CLEAR, ENABLE_STOP_COMPLETION)
+                    .stream().filter(given::contains).toList();
+            if (!maintenance.isEmpty()) {
+                if (given.contains(STATUS) || given.contains(DRY_RUN) || given.contains(LIST) || maintenance.size() != 1) {
                     throw new TapstateException(BootError.MIGRATION_MODE_CONFLICT, java.util.Map.of(), null);
                 }
-                boolean recorded = prepareConfiguration(properties, cloud, context.getEnvironment(), enableFirstClear);
-                if (enableFirstClear) out.println(recorded ? "First clearing Stop enabled." : "First clearing Stop is already enabled.");
-                else out.println(recorded ? "CONFIG component identity recorded." : "CONFIG component identity requires no update.");
+                var mode = switch (maintenance.getFirst()) {
+                    case ENABLE_FIRST_CLEAR -> Maintenance.FIRST_CLEAR;
+                    case ENABLE_STOP_COMPLETION -> Maintenance.STOP_COMPLETION;
+                    default -> Maintenance.COMPONENT_IDENTITY;
+                };
+                boolean recorded = prepareConfiguration(properties, cloud, context.getEnvironment(), mode);
+                out.println(switch (mode) {
+                    case FIRST_CLEAR -> recorded ? "First clearing Stop enabled." : "First clearing Stop is already enabled.";
+                    case STOP_COMPLETION -> recorded ? "Durable Stop completion enabled." : "Durable Stop completion is already enabled.";
+                    case COMPONENT_IDENTITY -> recorded ? "CONFIG component identity recorded." : "CONFIG component identity requires no update.";
+                });
             } else {
                 report(args, properties, cloud, out);
             }
@@ -100,7 +113,7 @@ final class MigrateCommand {
     }
 
     private static boolean prepareConfiguration(MongoProperties properties, CloudRuntimeSettings cloud,
-            ConfigurableEnvironment environment, boolean enableFirstClear) {
+            ConfigurableEnvironment environment, Maintenance mode) {
         String directory = environment.getProperty(OnPremInstallation.DIRECTORY_PROPERTY);
         if (!cloud.cloud() && directory != null && !directory.isBlank()) {
             InstallationFiles files;
@@ -110,17 +123,20 @@ final class MigrateCommand {
                 var stage = files.stage();
                 if (!OnPremInstallation.configurationHash(OnPremInstallation.connection(files)).equals(stage.configurationHash()))
                     throw InstallationFiles.refused();
-                return prepareConfiguration(OnPremInstallation.settings(files, properties), stage.scope().clusterId(), enableFirstClear);
+                return prepareConfiguration(OnPremInstallation.settings(files, properties), stage.scope().clusterId(), mode);
             });
         }
         return prepareConfiguration(new MongoConnectionSettings(
                 cloud.metadataUri(properties.getUri()), properties.getTlsCaFile(), properties.getServerSelectionTimeout()),
-                cloud.cloud() ? cloud.clusterId() : null, enableFirstClear);
+                cloud.cloud() ? cloud.clusterId() : null, mode);
     }
 
-    private static boolean prepareConfiguration(MongoConnectionSettings settings, String clusterId, boolean enableFirstClear) {
-        return enableFirstClear ? MongoConfigurationDomain.enableFirstClearingStop(settings, clusterId)
-                : MongoConfigurationDomain.prepareConfigComponentIdentity(settings, clusterId);
+    private static boolean prepareConfiguration(MongoConnectionSettings settings, String clusterId, Maintenance mode) {
+        return switch (mode) {
+            case COMPONENT_IDENTITY -> MongoConfigurationDomain.prepareConfigComponentIdentity(settings, clusterId);
+            case FIRST_CLEAR -> MongoConfigurationDomain.enableFirstClearingStop(settings, clusterId);
+            case STOP_COMPLETION -> MongoConfigurationDomain.enableStopCompletion(settings, clusterId);
+        };
     }
 
     private static void report(
