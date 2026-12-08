@@ -971,6 +971,13 @@ public final class ObservationPublisher {
                 Objects.requireNonNull(scopedObservations, "scopedObservations"), scope, allowTerminalReuse, stoppedDelivery);
     }
 
+    /** Publishes a retryable Stop diagnosis using the checkpoint observed by the refused pass. */
+    public Optional<Publication> publishStopRefusalScoped(PipelineIntentScope scope, CheckpointDoc checkpoint,
+            StateStore state, ObservationStore observations, ObservationFailure refusal) {
+        return publishCheckpoint(Optional.of(checkpoint), refusal, observations, true, () -> true, scope, null,
+                state instanceof ScopedPipelineStateStore scoped ? scoped : null, null, false);
+    }
+
     /**
      * Publishes a periodic RUNNING reading for the checkpoint and claim captured by convergence.
      * A stale request never measures the successor by pipeline ID or refreshes its last observation.
@@ -986,7 +993,7 @@ public final class ObservationPublisher {
                 || StateJson.parse(checkpoint.stateJson()) != PipelineState.RUNNING) {
             throw new IllegalArgumentException("periodic observations require the original running checkpoint");
         }
-        return publishCheckpoint(Optional.of(checkpoint), null, observations, true, stillCurrent, scope, null, state, null);
+        return publishCheckpoint(Optional.of(checkpoint), null, observations, true, stillCurrent, scope, null, state, null, true);
     }
 
     /** Capture facts obtained together for the current execution and checked against its checkpoint. */
@@ -1007,7 +1014,7 @@ public final class ObservationPublisher {
         if (!scope.pipelineId().equals(checkpoint.pipelineId()) || StateJson.parse(checkpoint.stateJson()) != PipelineState.RUNNING)
             throw new IllegalArgumentException("a combined observation requires its running checkpoint");
         return publishCheckpoint(Optional.of(checkpoint), null, store, true, stillCurrent, scope,
-                Objects.requireNonNull(capture), state, null);
+                Objects.requireNonNull(capture), state, null, true);
     }
 
     private Optional<Publication> publish(String pipelineId, ObservationFailure failure, StateStore state,
@@ -1033,12 +1040,13 @@ public final class ObservationPublisher {
         var current = state.read(pipelineId);
         if (requirePreparedState && current.isEmpty()) throw missingCheckpoint(pipelineId);
         return publishCheckpoint(current, failure, observations, requirePreparedState, () -> true, scope, null,
-                state instanceof ScopedPipelineStateStore scoped ? scoped : null, stoppedDelivery);
+                state instanceof ScopedPipelineStateStore scoped ? scoped : null, stoppedDelivery, true);
     }
 
     private Optional<Publication> publishCheckpoint(Optional<CheckpointDoc> expected, ObservationFailure failure,
             ObservationStore observations, boolean requirePreparedState, BooleanSupplier stillCurrent,
-            PipelineIntentScope scope, CaptureSample capture, ScopedPipelineStateStore state, DeliveryReading stoppedDelivery) {
+            PipelineIntentScope scope, CaptureSample capture, ScopedPipelineStateStore state, DeliveryReading stoppedDelivery,
+            boolean countExecutionFailure) {
         return expected.flatMap(checkpoint -> {
             if (!stillCurrent.getAsBoolean()) {
                 return Optional.empty();
@@ -1059,7 +1067,8 @@ public final class ObservationPublisher {
                     retainedMetrics.remove(RECONCILE_STREAK_FLAT);
                     Observation terminal = new Observation(pipelineId, actual,
                             retainedMetrics, last.snapshot(),
-                            last.positions(), null, observedNow(), retained, terminalLoad(pipelineId, last));
+                            last.positions(), countExecutionFailure ? null : failure,
+                            observedNow(), retained, terminalLoad(pipelineId, last));
                     save(observations, terminal, requirePreparedState ? checkpoint.epoch() : null, scope);
                     return Optional.of(new Publication(terminal, true));
                 }
@@ -1070,7 +1079,7 @@ public final class ObservationPublisher {
             }
             // Counted on the pass that witnesses it, which is the only pass handed a cause. A later pass
             // over a pipeline still FAILED is handed null and adds nothing, so one death is one count.
-            if (failure != null) {
+            if (countExecutionFailure && failure != null) {
                 failuresByPipelineAndCode
                         .computeIfAbsent(pipelineId, id -> new ConcurrentHashMap<>())
                         .merge(failure.code(), 1L, Long::sum);
@@ -1126,6 +1135,11 @@ public final class ObservationPublisher {
                     startupEvidence = nativeDelivery.startupEvidence();
                 }
             } catch (TapstateException unavailable) {
+                if (!countExecutionFailure && unavailable.code() == IoError.PIPELINE_INTENT_FENCED) {
+                    var retained = retainStopRefusal(pipelineId, actual, carried, observations, at);
+                    save(observations, retained, checkpoint.epoch(), scope);
+                    return Optional.of(new Publication(retained, false));
+                }
                 if (actual != PipelineState.FAILED) throw unavailable;
                 // A durable failure must remain visible when its own damaged recovery data cannot be
                 // measured. Retain only the previous positions/load and the locally witnessed failures;
@@ -1166,6 +1180,17 @@ public final class ObservationPublisher {
             // at the time it was published, rather than reading it back or measuring it again.
             return Optional.of(new Publication(published, true, startupEvidence));
         });
+    }
+
+    private static Observation retainStopRefusal(String pipelineId, PipelineState actual, ObservationFailure refusal,
+            ObservationStore observations, Instant at) {
+        var previous = observations.read(pipelineId).orElse(null);
+        if (previous == null) return new Observation(pipelineId, actual, Map.of(), Map.of(), Map.of(), refusal, at);
+        var metrics = new LinkedHashMap<>(previous.metrics());
+        metrics.remove(RECONCILE_STREAK_FLAT);
+        var facts = previous.facts().stream().filter(fact -> !fact.name().equals(RECONCILE_STREAK_METRIC)).toList();
+        return new Observation(pipelineId, actual, metrics, previous.snapshot(), previous.positions(),
+                refusal, at, facts, previous.initialLoad());
     }
 
     private record Movement(List<MetricFact> facts, DeliveryReading nativeDelivery, ResumeMetrics.Publication continuation) {}

@@ -28,7 +28,6 @@ class NativeStoppedTerminalRecheckTest {
 
     private static final class Fixture {
         final MongoConfigurationDomain config = mock(MongoConfigurationDomain.class);
-        final PipelineIntentStore intents = mock(PipelineIntentStore.class);
         final MongoCacheDomain cache = mock(MongoCacheDomain.class);
         final Engine engine = mock(Engine.class);
         final HazelcastExecutionPlans plans = mock(HazelcastExecutionPlans.class);
@@ -36,8 +35,7 @@ class NativeStoppedTerminalRecheckTest {
         final Runnable active = () -> {};
         final NativeStoppedTerminalRecheck recheck = new NativeStoppedTerminalRecheck(config, cache, engine, plans, operators, active);
         Fixture() {
-            when(config.intents()).thenReturn(intents);
-            when(intents.loadForActuation("p")).thenReturn(Optional.of(PROCESSED));
+            when(config.loadForStoppedRecheck("p")).thenReturn(Optional.of(PROCESSED));
             when(cache.stoppedCheckpointUnchanged(eq(SCOPE), eq(CHECKPOINT), eq(FENCE), anyBoolean(), same(active))).thenReturn(true);
             when(engine.captureRun("p")).thenReturn(Optional.empty());
             when(plans.terminalAt(SCOPE, FENCE)).thenReturn(true);
@@ -56,9 +54,9 @@ class NativeStoppedTerminalRecheckTest {
         var f = new Fixture();
         assertThat(f.check(ended ? StoppedTerminalRecheck.Tenure.ENDED : StoppedTerminalRecheck.Tenure.HELD)).isTrue();
         verify(f.cache, times(2)).stoppedCheckpointUnchanged(SCOPE, CHECKPOINT, FENCE, ended, f.active);
-        verify(f.intents, times(2)).loadForActuation("p");
+        verify(f.config, times(2)).loadForStoppedRecheck("p");
         verify(f.operators).requireTerminal(SCOPE, FENCE, f.active);
-        verifyNoMoreInteractions(f.cache, f.intents, f.operators);
+        verifyNoMoreInteractions(f.cache, f.config, f.operators);
     }
 
     private static final class Inspection {
@@ -66,8 +64,11 @@ class NativeStoppedTerminalRecheckTest {
         final PipelineActuationOwnership ownership = mock(PipelineActuationOwnership.class);
         final PipelineActuationOwnership.Control command = mock(PipelineActuationOwnership.Control.class);
         final StateStore states = mock(StateStore.class);
+        final PipelineIntentStore intents = mock(PipelineIntentStore.class);
 
         Inspection() {
+            when(f.config.intents()).thenReturn(intents);
+            when(intents.loadForActuation("p")).thenReturn(Optional.of(PROCESSED));
             when(ownership.controlAfterPass(eq(SCOPE), eq(false), any())).thenReturn(command);
             when(command.claim()).thenReturn(FENCE);
             when(f.cache.pipelineStates(SCOPE)).thenReturn(states);
@@ -86,7 +87,7 @@ class NativeStoppedTerminalRecheckTest {
                 case "edit" -> when(f.config.configurationRevision()).thenReturn(2L);
                 case "checkpoint" -> when(states.read("p")).thenReturn(Optional.of(
                         new CheckpointDoc("p", "STOPPED", 8, Instant.EPOCH)));
-                case "restart" -> when(f.intents.loadForActuation("p")).thenReturn(Optional.of(
+                case "restart" -> when(intents.loadForActuation("p")).thenReturn(Optional.of(
                         new PipelineIntentSnapshot(SCOPE, 13, new DesiredState("p", PipelineState.RUNNING, "revision", false))));
                 case "new-plan" -> when(f.plans.terminalAt(SCOPE, FENCE)).thenReturn(false);
             }
@@ -184,7 +185,7 @@ class NativeStoppedTerminalRecheckTest {
     @Test void aNewRunOrSameTargetNewStopRevisionCannotReuseTheProcessedStop() {
         for (var state : List.of(PipelineState.RUNNING, PipelineState.STOPPED)) {
             var f = new Fixture();
-            when(f.intents.loadForActuation("p")).thenReturn(Optional.of(new PipelineIntentSnapshot(SCOPE, 13,
+            when(f.config.loadForStoppedRecheck("p")).thenReturn(Optional.of(new PipelineIntentSnapshot(SCOPE, 13,
                     new DesiredState("p", state, "revision", false))));
             assertThat(f.check(StoppedTerminalRecheck.Tenure.HELD)).isFalse();
             verifyNoInteractions(f.cache, f.engine, f.plans, f.operators);
@@ -193,7 +194,7 @@ class NativeStoppedTerminalRecheckTest {
 
     @Test void aChangeDuringClusterReadsDoesNotBecomeAnOwnerFreeHint() {
         var f = new Fixture();
-        when(f.intents.loadForActuation("p")).thenReturn(Optional.of(PROCESSED), Optional.empty());
+        when(f.config.loadForStoppedRecheck("p")).thenReturn(Optional.of(PROCESSED), Optional.empty());
         assertThat(f.check(StoppedTerminalRecheck.Tenure.ENDED)).isFalse();
     }
 

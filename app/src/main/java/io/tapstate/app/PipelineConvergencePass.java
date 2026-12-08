@@ -119,6 +119,7 @@ final class PipelineConvergencePass {
     };
 
     private long displacedExecution;
+    private long displacedExecutionClaimGeneration;
     private TapstateException renewalFailure;
 
     void renewalFailed(TapstateException failure) { renewalFailure = Objects.requireNonNull(failure); }
@@ -133,10 +134,17 @@ final class PipelineConvergencePass {
                 && persisted.executionClaimGeneration() > 0
                 && persisted.executionClaimGeneration() < persisted.claimGeneration()) {
             displacedExecution = persisted.executionGeneration();
+            displacedExecutionClaimGeneration = persisted.executionClaimGeneration();
         }
     }
 
     long displacedExecution() { return displacedExecution; }
+
+    boolean displacedCaptureFenceUnknown(ExecutionFence original) {
+        return displacedExecution > 0 && (original == null || scope().equals(original.scope())
+                && original.executionGeneration() == displacedExecution
+                && original.claimGeneration() > displacedExecutionClaimGeneration);
+    }
 
     PipelineConvergencePass(PipelineIntentSnapshot intent, WorkloadClaimFence original,
             PipelineStoreViews views, Runnable requireActive) {

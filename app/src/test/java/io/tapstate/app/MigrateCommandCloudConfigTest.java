@@ -99,6 +99,22 @@ class MigrateCommandCloudConfigTest {
     }
 
     @Test
+    void stopCompletionActivationUsesSeparateOfflineMode() {
+        try (var configuration = mockStatic(MongoConfigurationDomain.class)) {
+            configuration.when(() -> MongoConfigurationDomain.enableStopCompletion(
+                    any(MongoConnectionSettings.class), org.mockito.ArgumentMatchers.isNull())).thenReturn(true);
+            var conflict = run("migrate", "--enable-stop-completion", "--enable-first-clearing-stop");
+            assertThat(conflict.exitCode()).isEqualTo(1);
+            configuration.verifyNoInteractions();
+            var enabled = run("migrate", "--enable-stop-completion");
+            assertThat(enabled.exitCode()).isZero();
+            assertThat(enabled.out()).contains("Durable Stop completion enabled.");
+            configuration.verify(() -> MongoConfigurationDomain.enableStopCompletion(
+                    any(MongoConnectionSettings.class), org.mockito.ArgumentMatchers.isNull()));
+        }
+    }
+
+    @Test
     void firstClearingStopActivationRefusesEveryOtherMigrationModeBeforeOpeningConfig() {
         try (var configuration = mockStatic(MongoConfigurationDomain.class)) {
             for (String mode : java.util.List.of("--status", "--dry-run", "--list",
