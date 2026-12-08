@@ -1210,7 +1210,7 @@ class MongoValidationTaskStoreIT {
         return new ValidationReportAdmission.Start(task, snapshot.revision(), sequence, command.toString(),
                 new ValidationRunIdentity(owner, task.taskId(), "cycle-" + sequence, ValidationMode.FULL, spec.fingerprint(), snapshot.comparison().mappingRevision(), snapshot.comparison().comparisonRulesVersion()));
     }
-    private static ValidationSchedule.Calculator intervalCalculator() {
+    static ValidationSchedule.Calculator intervalCalculator() {
         return new ValidationSchedule.Calculator() {
             public ValidationSchedule.Preview preview(ValidationSchedule schedule, java.time.Instant base, long revision, ValidationSchedule.SearchBudget budget) { throw new UnsupportedOperationException(); }
             public java.time.Instant nextAfter(ValidationSchedule schedule, java.time.Instant after, ValidationSchedule.SearchBudget budget) {

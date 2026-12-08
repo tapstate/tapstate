@@ -371,6 +371,9 @@ final class MongoValidationAdmissionStore implements ValidationReportAdmission {
             if (mode.getLong("nextStartSequence") != start.sequence()
                     || task.getLong("revision") != start.configurationRevision()) return Reservation.STALE;
             if (held != null && !phase(held).equals("CLOSED")) return Reservation.MODE_BUSY;
+            if (task.get("definition") instanceof Document definition
+                    && Integer.valueOf(MongoValidationTaskCodec.OPERATOR_FORMAT).equals(
+                            definition.get("comparison", Document.class).get("formatVersion"))) return Reservation.STALE;
             if (!matchingDefinition(task, start)) return Reservation.STALE;
             if (validation != null && task.containsKey("definition")) {
                 var saved = MongoValidationTaskCodec.snapshot(definitionDocument(session, start.task().pipelineId(), start.task().taskId()), clusterId);
@@ -424,7 +427,10 @@ final class MongoValidationAdmissionStore implements ValidationReportAdmission {
         var report = new Document("_id", reportId(start.run())).append("formatVersion", 1)
                 .append("admission", identity(start)).append("openVersion", start.sequence()).append("closed", false)
                 .append("publicationRevision", 0L).append("rootCount", 0L).append("resultBytes", 0L);
-        if (snapshot != null) report.append("specSnapshot", MongoValidationTaskCodec.run(snapshot));
+        if (snapshot != null) {
+            MongoValidationTaskCodec.requireWritable(snapshot.task());
+            report.append("specSnapshot", MongoValidationTaskCodec.run(snapshot));
+        }
         bounded(report, 512 * 1024);
         reports.insertOne(session, report);
     }

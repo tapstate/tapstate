@@ -90,10 +90,15 @@ public record ValidationTaskSpec(String pipelineId, Map<String, String> dependen
         }
     }
 
-    public record Mapping(String mappingId, OutputKind outputKind, String outputId, Table source, Table target, Keys keys) {
+    public record Mapping(String mappingId, OutputKind outputKind, String outputId, Table source, Table target,
+                          Keys keys, ValidationOperatorBinding operator) {
+        public Mapping(String mappingId, OutputKind outputKind, String outputId, Table source, Table target, Keys keys) {
+            this(mappingId, outputKind, outputId, source, target, keys, null);
+        }
         public Mapping {
             mappingId = id(mappingId, "spec.mapping"); outputId = id(outputId, "spec.output");
             Objects.requireNonNull(outputKind); Objects.requireNonNull(source); Objects.requireNonNull(target);
+            if (keys != null && operator != null) throw ValidationError.invalid("spec.operator.keys");
         }
     }
 
@@ -129,18 +134,33 @@ public record ValidationTaskSpec(String pipelineId, Map<String, String> dependen
                     for (var type : field.logicalTypes()) bytes += textBytes(type);
                 }
             }
+            if (mapping.operator() != null) {
+                for (var relation : mapping.operator().relations()) {
+                    if (!dependencyHashes.containsKey(relation.source().sourceId()))
+                        throw ValidationError.invalid("spec.operator.unpinnedSource");
+                }
+                bytes += operatorBytes(mapping.operator());
+            }
             if (bytes > MAX_METADATA_BYTES) throw limit();
         }
         if (bytes > MAX_METADATA_BYTES) throw limit();
         dependencyHashes = Collections.unmodifiableMap(new TreeMap<>(dependencyHashes)); mappings = List.copyOf(mappings);
     }
 
-    /** COUNT uses a registered PDK count function and requires no row keys, value models or codecs. */
+    public boolean hasOperatorBindings() {
+        return mappings.stream().anyMatch(mapping -> mapping.operator() != null);
+    }
+
+    /** Direct COUNT requires neither row keys nor value models or codecs. */
     public void requireFor(ValidationMethod method, ValidationMode mode) {
         Objects.requireNonNull(method); Objects.requireNonNull(mode);
         if (!method.supports(mode)) throw ValidationError.invalid("spec.methodMode");
-        if (method == ValidationMethod.COUNT) return;
         for (var mapping : mappings) {
+            if (mapping.operator() != null) {
+                mapping.operator().requireFor(method, mode);
+                continue;
+            }
+            if (method == ValidationMethod.COUNT) continue;
             if (mode == ValidationMode.FULL && mapping.keys() != null && mapping.keys().deferred()) continue;
             if (mapping.keys() == null || mapping.source().modelVersion() == null || mapping.target().modelVersion() == null
                     || mapping.source().codecBinding() == null || mapping.target().codecBinding() == null)
@@ -154,7 +174,9 @@ public record ValidationTaskSpec(String pipelineId, Map<String, String> dependen
             var digest = MessageDigest.getInstance("SHA-256");
             try (var data = new DataOutputStream(new DigestOutputStream(OutputStream.nullOutputStream(), digest))) {
                 boolean deferred = mappings.stream().anyMatch(mapping -> mapping.keys() != null && mapping.keys().deferred());
-                text(data, deferred ? "validation-task-spec-v2" : "validation-task-spec-v1"); text(data, pipelineId); data.writeLong(mappingRevision); text(data, comparisonRulesVersion);
+                boolean operator = hasOperatorBindings();
+                text(data, operator ? "validation-task-spec-v3" : deferred ? "validation-task-spec-v2" : "validation-task-spec-v1");
+                text(data, pipelineId); data.writeLong(mappingRevision); text(data, comparisonRulesVersion);
                 data.writeInt(dependencyHashes.size());
                 for (var entry : new TreeMap<>(dependencyHashes).entrySet()) { text(data, entry.getKey()); text(data, entry.getValue()); }
                 data.writeInt(mappings.size());
@@ -164,7 +186,7 @@ public record ValidationTaskSpec(String pipelineId, Map<String, String> dependen
                     if (mapping.keys() != null) {
                         var key = mapping.keys();
                         text(data, key.confirmationId());
-                        if (deferred) data.writeBoolean(key.deferred());
+                        if (operator || deferred) data.writeBoolean(key.deferred());
                         if (key.deferred()) {
                             paths(data, key.sourcePaths());
                             paths(data, key.targetPaths());
@@ -173,13 +195,17 @@ public record ValidationTaskSpec(String pipelineId, Map<String, String> dependen
                             keys(data, key.target());
                         }
                     }
+                    if (operator) {
+                        data.writeBoolean(mapping.operator() != null);
+                        if (mapping.operator() != null) mapping.operator().write(data);
+                    }
                 }
             }
             return HexFormat.of().formatHex(digest.digest());
         } catch (NoSuchAlgorithmException | IOException impossible) { throw new IllegalStateException("validation fingerprint could not be encoded", impossible); }
     }
 
-    private static void table(DataOutputStream data, Table table) throws IOException {
+    static void table(DataOutputStream data, Table table) throws IOException {
         text(data, table.nodeId()); text(data, table.sourceId()); text(data, table.database()); text(data, table.schema());
         text(data, table.table()); text(data, table.modelVersion()); text(data, table.codecBinding());
     }
@@ -187,7 +213,7 @@ public record ValidationTaskSpec(String pipelineId, Map<String, String> dependen
         data.writeInt(paths.size());
         for (var path : paths) text(data, path.getFirst());
     }
-    private static void keys(DataOutputStream data, List<ValidationKeyBinding.Component> keys) throws IOException {
+    static void keys(DataOutputStream data, List<ValidationKeyBinding.Component> keys) throws IOException {
         data.writeInt(keys.size());
         for (var key : keys) {
             data.writeInt(key.path().size()); for (var field : key.path()) text(data, field);
@@ -195,10 +221,24 @@ public record ValidationTaskSpec(String pipelineId, Map<String, String> dependen
             for (var type : key.logicalTypes().stream().sorted().toList()) text(data, type);
         }
     }
-    private static void text(DataOutputStream data, String value) throws IOException {
+    static void text(DataOutputStream data, String value) throws IOException {
         if (value == null) { data.writeInt(-1); return; }
         var bytes = value.getBytes(StandardCharsets.UTF_8); data.writeInt(bytes.length); data.write(bytes);
     }
+    private static long operatorBytes(ValidationOperatorBinding binding) {
+        var counter = new OutputStream() {
+            long bytes;
+            @Override public void write(int value) { bytes++; }
+            @Override public void write(byte[] value, int offset, int length) { bytes += length; }
+        };
+        try (var data = new DataOutputStream(counter)) {
+            binding.write(data);
+            return counter.bytes;
+        } catch (IOException impossible) {
+            throw new IllegalStateException("validation binding could not be counted", impossible);
+        }
+    }
+
     private static List<Object> tableIdentity(Table table) { return java.util.Arrays.asList(table.database(), table.schema(), table.table()); }
     private static long tableBytes(Table table) {
         return 128 + textBytes(table.nodeId()) + textBytes(table.sourceId()) + textBytes(table.database()) + textBytes(table.schema())

@@ -55,6 +55,99 @@ class MongoValidationReportsIT {
         }
     }
 
+    @Test void mixedHistoryReadsOperatorEvidenceAndRefusesNewOperatorAdmission() {
+        try (var f = new MongoValidationTaskStoreIT.Fixture()) {
+            var oldComparison = rowComparison(f);
+            var proposal = f.create(oldComparison);
+            var settings = ValidationTaskStore.Settings.defaults(ValidationMethod.FULL_COLUMN, 1000);
+            var create = new ValidationTaskStore.Create(proposal.task(), oldComparison, settings, proposal.commandId());
+            assertThat(f.tasks.create(create)).isEqualTo(ValidationTaskStore.Write.APPLIED);
+            var old = open(f, create.task(), "old");
+            retire(old, ValidationRunState.COMPLETED);
+            var historical = open(f, create.task(), "operator");
+            var access = historical.reservation().access();
+            var original = historical.reservation().start();
+            var oldRoot = rowCheck(original.run(), 7, 1, null);
+            assertThat(access.results().publish(new ValidationResultStore.RootWrite(original.report(), oldRoot)))
+                    .isEqualTo(ValidationResultStore.Publication.APPLIED);
+            // Install the retained rows a different writer would have produced.
+            var comparison = MongoValidationOperatorEvidenceTest.comparison(oldComparison, ValidationOperatorBinding.Origin.DECLARATION);
+            var spec = new ValidationRunSpec(comparison, ValidationMode.FULL, ValidationMethod.FULL_COLUMN);
+            var identity = new ValidationRunIdentity(original.run().owner(), original.task().taskId(), original.run().runId(),
+                    ValidationMode.FULL, spec.fingerprint(), comparison.mappingRevision(), comparison.comparisonRulesVersion());
+            var start = new ValidationReportAdmission.Start(original.task(), original.configurationRevision(), original.sequence(), original.commandId(), identity);
+            var run = new ValidationControlStore.Run(identity, historical.run().countingGeneration(), start, spec);
+            var admission = MongoValidationAdmissionStore.identity(start);
+
+            var task = f.document(create.task());
+            var modes = task.get("modes", Document.class);
+            modes.get("full", Document.class).get("permission", Document.class).put("identity", admission);
+            var due = Instant.EPOCH.plusSeconds(3600);
+            var schedule = new ValidationSchedule.Interval(60, ValidationSchedule.Unit.MINUTES, Instant.EPOCH, "UTC");
+            var scheduledSettings = new ValidationTaskStore.Settings(new ValidationTaskStore.Full(
+                    ValidationMethod.FULL_COLUMN, 1, schedule, true, 10), settings.incremental());
+            task.put("definition", MongoValidationTaskCodec.definition(comparison, scheduledSettings));
+            f.collection().replaceOne(new Document("_id", task.get("_id")), task);
+
+            var runs = SystemCollections.VALIDATION_RUNS.on(f.cacheDb);
+            runs.updateOne(new Document("_id.runId", identity.runId()), new Document("$set", new Document("admission", admission)
+                    .append("identity", MongoValidationControlStore.identity(run)).append("specSnapshot", MongoValidationTaskCodec.run(spec))));
+            var reference = reference(start);
+            var reports = SystemCollections.VALIDATION_REPORTS.on(f.configDb);
+            var reportId = MongoValidationAdmissionStore.reportId(identity);
+            var differences = SystemCollections.VALIDATION_DIFFERENCES.on(f.configDb);
+            var root = differences.find(new Document("_id.report", reportId)).first();
+            var payload = root.get("payload", Document.class);
+            var finding = new Document(payload.getList("findings", Document.class).getFirst());
+            finding.remove("count");
+            var source = new Document("state", "NO_PHYSICAL_ROW").append("logicalType", null).append("value", null);
+            var target = new Document("state", "VALUE").append("logicalType", "integer")
+                    .append("value", new Document("kind", "LONG").append("value", 9007199254740993L));
+            payload.append("evidenceVersion", 2).append("noSourceRow", true).append("sourceExhausted", true)
+                    .append("operands", List.of(new Document("finding", finding).append("ruleStepId", "transform")
+                            .append("source", source).append("target", target))).append("unboundMembers", List.of());
+            root.put("bytes", (long) MongoValidationTaskCodec.bsonBytes(root));
+            differences.replaceOne(new Document("_id", root.get("_id")), root);
+            reports.updateOne(new Document("_id", reportId), new Document("$set", new Document("admission", admission)
+                    .append("specSnapshot", MongoValidationTaskCodec.run(spec)).append("resultBytes", root.getLong("bytes"))));
+
+            assertThat(f.read(create.task()).comparison()).isEqualTo(comparison);
+            var denied = new ValidationResultStore.RootWrite(start.report(), rowCheck(identity, 8, 1, null));
+            assertThatThrownBy(() -> access.results().publish(denied))
+                    .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class,
+                            failure -> assertThat(failure.code()).isEqualTo(ValidationError.RULE_UNSUPPORTED));
+            assertThat(differences.countDocuments(new Document("_id.report", reportId))).isOne();
+            var status = retire(new Run(historical.reservation(), run), ValidationRunState.COMPLETED);
+            assertThat(status.state()).isEqualTo(ValidationRunState.COMPLETED);
+            assertThat(access.reports().mirror(new ValidationReports.TerminalMirror(status, due, null, null)))
+                    .isEqualTo(ValidationReports.Mirror.APPLIED);
+            var read = f.configuration.validationReports(() -> {});
+            assertThat(read.find(reference(old.reservation().start())).orElseThrow().specification().task()).isEqualTo(oldComparison);
+            assertThat(read.find(reference).orElseThrow().specification()).isEqualTo(spec);
+            var page = read.roots(reference, new ValidationReports.Paging(0, 10));
+            assertThat(page.items()).singleElement().satisfies(item -> {
+                assertThat(item.summary()).containsEntry("evidenceVersion", 2);
+                assertThat(read.root(reference, item.id()).orElseThrow().observation().toString())
+                        .contains("NO_PHYSICAL_ROW", "9007199254740993");
+            });
+
+            var closedTask = f.document(create.task());
+            var next = new ValidationRunIdentity(identity.owner(), identity.taskId(), "refused", ValidationMode.FULL,
+                    spec.fingerprint(), comparison.mappingRevision(), comparison.comparisonRulesVersion());
+            var scheduled = ValidationScheduleIdentity.command("cluster", create.task().pipelineId(), create.task().taskId(),
+                    create.task().generation(), start.configurationRevision(), due);
+            var nextStart = new ValidationReportAdmission.Start(create.task(), start.configurationRevision(),
+                    start.sequence() + 1, scheduled.toString(), next);
+            assertThat(access.admissions().reserveAndOpen(new ValidationReportAdmission.Open(nextStart, spec)))
+                    .contains(ValidationReportAdmission.Reservation.STALE);
+            assertThat(access.admissions().reserveScheduled(nextStart, due, MongoValidationTaskStoreIT.intervalCalculator()))
+                    .isEqualTo(ValidationReportAdmission.Reservation.STALE);
+            assertThat(f.document(create.task())).isEqualTo(closedTask);
+            assertThat(reports.countDocuments()).isEqualTo(2);
+            assertThat(runs.countDocuments(new Document("_id.runId", next.runId()))).isZero();
+        }
+    }
+
     @Test void countHistoryDoesNotTurnZeroProblemRootsIntoAnAgreement(){
         try(var f=new MongoValidationTaskStoreIT.Fixture()){
             var create=f.create("flow");f.tasks.create(create);var original=open(f,create.task(),"counts");

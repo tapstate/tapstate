@@ -18,7 +18,20 @@ final class MongoValidationStoredObservation {
     private static ValidationRoot validateBody(Document rawRoot,Document payload,ValidationRunSpec spec){
         var root=root(rawRoot);if(!root.ancestors().isEmpty())throw unreadable();
         var mapping=spec.task().mappings().stream().filter(item->item.mappingId().equals(root.mappingId())&&item.outputId().equals(root.outputId())).findFirst().orElseThrow(MongoValidationStoredObservation::unreadable);
-        fields(payload,"method","participation","targetPresence","checks","counts","findings","notCompared","notApplicableScopes","reads","samples","samplesTruncated","confirmation");
+        var binding=mapping.operator();
+        if (binding == null) {
+            fields(payload,"method","participation","targetPresence","checks","counts","findings","notCompared","notApplicableScopes","reads","samples","samplesTruncated","confirmation");
+        } else {
+            fields(payload,"method","participation","targetPresence","checks","counts","findings","notCompared","notApplicableScopes","reads","samples","samplesTruncated","confirmation",
+                    "evidenceVersion","noSourceRow","sourceExhausted","operands","unboundMembers");
+            if (!Integer.valueOf(2).equals(payload.get("evidenceVersion"))
+                    || !(payload.get("noSourceRow") instanceof Boolean noSourceRow)
+                    || !(payload.get("sourceExhausted") instanceof Boolean sourceExhausted)
+                    || noSourceRow && (!sourceExhausted || binding.comparisonKey().stream()
+                            .noneMatch(component -> component.origin() == ValidationOperatorBinding.Origin.DECLARATION)))
+                throw unreadable();
+            requireKeyDomains(root.rootKey(), binding.comparisonKey().stream().map(ValidationOperatorBinding.Component::binding).toList());
+        }
         var method=ValidationMethod.valueOf(string(payload,"method"));
         if(method!=spec.method()||method==ValidationMethod.COUNT||!"LOCAL_OBSERVATION".equals(payload.get("confirmation")))throw unreadable();
         var participation=ValidationCheckEvent.Participation.valueOf(string(payload,"participation"));
@@ -39,6 +52,7 @@ final class MongoValidationStoredObservation {
         for(var item:list(payload,"findings",1024)){
             var row=(Document)item;fields(row,"kind","location","multiplicity","count");
             var finding=finding(row,root);long count=positive(row,"count");if(!findings.add(finding))throw unreadable();
+            if (binding != null) relation(finding.location().scope(), binding);
             totals.merge(finding.kind(),count,Math::addExact);
             if(method==ValidationMethod.UNIQUE_KEY&&(finding.kind()==ValidationRootCheck.Kind.TARGET_TYPE||finding.kind()==ValidationRootCheck.Kind.TARGET_VALUE))throw unreadable();
         }
@@ -53,24 +67,122 @@ final class MongoValidationStoredObservation {
         for(var item:list(payload,"samples",256)){
             var row=(Document)item;fields(row,"finding","source","target");var finding=finding(document(row,"finding"),root);if(!findings.contains(finding))throw unreadable();
             if(row.get("source")==null&&row.get("target")==null)throw unreadable();
-            if(row.get("source")!=null)sample(document(row,"source"),ValidationRootCheck.Side.SOURCE,reads,mapping.source());
-            if(row.get("target")!=null)sample(document(row,"target"),ValidationRootCheck.Side.TARGET,reads,mapping.target());
+            if (binding == null) {
+                if(row.get("source")!=null)sample(document(row,"source"),ValidationRootCheck.Side.SOURCE,reads,mapping.source(),List.of());
+                if(row.get("target")!=null)sample(document(row,"target"),ValidationRootCheck.Side.TARGET,reads,mapping.target(),List.of());
+            } else {
+                var scope = finding.location().scope();
+                var relation = relation(scope, binding);
+                if (row.get("source") != null) {
+                    if (relation == null && Boolean.TRUE.equals(payload.get("noSourceRow"))) throw unreadable();
+                    var identity = sample(document(row, "source"), ValidationRootCheck.Side.SOURCE, reads,
+                            relation == null ? mapping.source() : relation.source(),
+                            relation == null ? binding.source().physicalKey() : relation.sourceMemberKey());
+                    if (relation != null && !identity.actualKey().equals(scope.ancestors().getLast().key())) throw unreadable();
+                }
+                if (row.get("target") != null) {
+                    var identity = sample(document(row, "target"), ValidationRootCheck.Side.TARGET, reads, mapping.target(), binding.target().physicalKey());
+                    if (!identity.actualKey().equals(scope.rootKey())) throw unreadable();
+                }
+            }
         }
+        if (binding != null) validateEvidence(payload, root, mapping, findings, reads);
         if(!(payload.get("samplesTruncated") instanceof Boolean))throw unreadable();
         if(participation==ValidationCheckEvent.Participation.UNKNOWN&&presence==ValidationRootCheck.TargetPresence.NOT_READ
                 &&statuses.get(ValidationRootCheck.Check.STRUCTURE)!=ValidationRootCheck.Status.BLOCKED)throw unreadable();
         return root;
     }
-    private static void sample(Document row,ValidationRootCheck.Side side,Set<String> reads,ValidationTaskSpec.Table expected){
+    private static ValidationOperatorBinding.Relation relation(ValidationRoot scope, ValidationOperatorBinding binding) {
+        String parent = null;
+        ValidationOperatorBinding.Relation found = null;
+        for (var ancestor : scope.ancestors()) {
+            String expectedParent = parent;
+            var matches = binding.relations().stream().filter(candidate -> Objects.equals(expectedParent, candidate.parentId())
+                    && candidate.path().equals(ancestor.fieldPath())).toList();
+            if (matches.size() != 1) throw unreadable();
+            found = matches.getFirst();
+            requireKeyDomains(ancestor.key(), found.targetMemberKey());
+            parent = found.id();
+        }
+        return found;
+    }
+
+    private static void requireKeyDomains(ValidationKey key, List<ValidationKeyBinding.Component> fields) {
+        if (key.parts().size() != fields.size()) throw unreadable();
+        for (int i = 0; i < fields.size(); i++) {
+            if (key.parts().get(i).kind() != fields.get(i).domain()) throw unreadable();
+        }
+    }
+
+    private enum OperandState { VALUE, NULL, MISSING_FIELD, MISSING_ROW, NO_PHYSICAL_ROW, NOT_COMPARED, SAMPLE_NOT_RETAINED }
+
+    private static void validateEvidence(Document payload, ValidationRoot root, ValidationTaskSpec.Mapping mapping,
+                                         Set<ValidationRootCheck.Finding> findings, Set<String> reads) {
+        var binding = mapping.operator();
+        var operandFindings = new HashSet<ValidationRootCheck.Finding>();
+        for (var item : list(payload, "operands", 1024)) {
+            var row = (Document) item;
+            fields(row, "finding", "ruleStepId", "source", "target");
+            var finding = finding(document(row, "finding"), root);
+            if (!findings.contains(finding) || !operandFindings.add(finding)
+                    || binding.rules().stream().noneMatch(rule -> rule.stepId().equals(string(row, "ruleStepId"))))
+                throw unreadable();
+            boolean noSourceRow = Boolean.TRUE.equals(payload.get("noSourceRow")) && finding.location().scope().ancestors().isEmpty();
+            operand(document(row, "source"), noSourceRow);
+            operand(document(row, "target"), false);
+        }
+        for (var finding : findings) {
+            if ((finding.kind() == ValidationRootCheck.Kind.TARGET_VALUE || finding.kind() == ValidationRootCheck.Kind.TARGET_TYPE)
+                    && !operandFindings.contains(finding)) throw unreadable();
+        }
+        for (var item : list(payload, "unboundMembers", 1024)) {
+            var row = (Document) item;
+            fields(row, "finding", "relationId", "position", "side", "identity", "readId");
+            var finding = finding(document(row, "finding"), root);
+            if (!findings.contains(finding) || !(row.get("position") instanceof Integer position) || position < 0) throw unreadable();
+            var scope = relation(finding.location().scope(), binding);
+            var parentId = scope == null ? null : scope.id();
+            var relation = binding.relations().stream().filter(candidate -> candidate.id().equals(string(row, "relationId"))
+                    && Objects.equals(candidate.parentId(), parentId)).findFirst().orElseThrow(MongoValidationStoredObservation::unreadable);
+            var side = ValidationRootCheck.Side.valueOf(string(row, "side"));
+            if (!reads.contains(side.name() + ":" + string(row, "readId"))) throw unreadable();
+            var expectedTable = side == ValidationRootCheck.Side.SOURCE ? relation.source() : mapping.target();
+            var expectedKey = side == ValidationRootCheck.Side.SOURCE ? relation.sourceMemberKey() : binding.target().physicalKey();
+            var identity = physical(document(row, "identity"), expectedTable, expectedKey);
+            if (side == ValidationRootCheck.Side.TARGET && !identity.actualKey().equals(root.rootKey())) throw unreadable();
+        }
+    }
+
+    private static void operand(Document row, boolean noPhysicalRow) {
+        fields(row, "state", "logicalType", "value");
+        var state = OperandState.valueOf(string(row, "state"));
+        if (state == OperandState.NO_PHYSICAL_ROW && !noPhysicalRow) throw unreadable();
+        if (state == OperandState.VALUE) {
+            if (string(row, "logicalType").isBlank() || value(document(row, "value"), 0) == null) throw unreadable();
+        } else if (row.get("logicalType") != null || row.get("value") != null) throw unreadable();
+    }
+
+    private static ValidationPhysicalIdentity sample(Document row,ValidationRootCheck.Side side,Set<String> reads,ValidationTaskSpec.Table expected,
+                               List<ValidationKeyBinding.Component> expectedKey){
         fields(row,"identity","readId","row");if(!reads.contains(side.name()+":"+string(row,"readId")))throw unreadable();
-        var id=document(row,"identity");fields(id,"sourceId","database","schema","table","keyFields","actualKey");
+        var identity = physical(document(row, "identity"), expected, expectedKey);
+        var value=value(document(row,"row"),0);if(!(value instanceof Map<?,?>))throw unreadable();
+        return identity;
+    }
+
+    private static ValidationPhysicalIdentity physical(Document id, ValidationTaskSpec.Table expected, List<ValidationKeyBinding.Component> expectedKey) {
+        fields(id,"sourceId","database","schema","table","keyFields","actualKey");
         var keyFields=new ArrayList<List<String>>();for(var path:list(id,"keyFields",32)){
             if(!(path instanceof List<?> parts))throw unreadable();var names=new ArrayList<String>();for(var name:parts)names.add((String)name);keyFields.add(names);
         }
         var identity=new ValidationPhysicalIdentity(string(id,"sourceId"),(String)id.get("database"),(String)id.get("schema"),string(id,"table"),keyFields,key(list(id,"actualKey",32)));
         if(!expected.sourceId().equals(identity.sourceId())||!Objects.equals(expected.database(),identity.database())
                 ||!Objects.equals(expected.schema(),identity.schema())||!expected.table().equals(identity.table()))throw unreadable();
-        var value=value(document(row,"row"),0);if(!(value instanceof Map<?,?>))throw unreadable();
+        if (!expectedKey.isEmpty()) {
+            if (!keyFields.equals(expectedKey.stream().map(ValidationKeyBinding.Component::path).toList())) throw unreadable();
+            requireKeyDomains(identity.actualKey(), expectedKey);
+        }
+        return identity;
     }
     private static ValidationRootCheck.Finding finding(Document row,ValidationRoot expected){
         var allowed=new HashSet<>(row.keySet());allowed.remove("count");if(!allowed.equals(Set.of("kind","location","multiplicity")))throw unreadable();

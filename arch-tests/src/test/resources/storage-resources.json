@@ -4938,24 +4938,26 @@
     },
     {
       "id": "mongo.config.validation_tasks",
-      "resourceVersion": 2,
-      "proposalVersion": 4,
+      "resourceVersion": 3,
+      "proposalVersion": 5,
       "kind": "COLLECTION",
       "layer": "CONFIG",
       "database": "CONFIG",
       "physicalNames": [
         "validation_tasks"
       ],
-      "responsibility": "Pipeline-bound validation configuration and bounded report-birth permissions. Task row format 2 additionally retains one FULL scheduled-admission high-watermark for the current configuration revision; manual FULL starts preserve it. No request history or per-occurrence rows. Comparison format 2 retains ordered source and target key paths for runtime binding; format 1 remains readable.",
+      "responsibility": "Pipeline-bound validation configuration and bounded report-birth permissions. Task row format 2 additionally retains one FULL scheduled-admission high-watermark for the current configuration revision; manual FULL starts preserve it. No request history or per-occurrence rows. Comparison formats 1 and 2 retain their original direct bindings and fingerprints. A separate bounded format 3 holds method-specific ordered physical and derived keys, relationship scopes, and comparison and connector evidence. Compatible readers precede admission of newly authored format 3 records.",
       "writers": [
-        "io.tapstate.adapters.mongostore.MongoValidationAdmissionStore"
+        "io.tapstate.adapters.mongostore.MongoValidationAdmissionStore",
+        "io.tapstate.adapters.mongostore.MongoValidationAdmissionStore$Definitions"
       ],
       "readers": [
-        "io.tapstate.adapters.mongostore.MongoValidationAdmissionStore"
+        "io.tapstate.adapters.mongostore.MongoValidationAdmissionStore",
+        "io.tapstate.adapters.mongostore.MongoValidationAdmissionStore$Definitions"
       ],
       "recovery": "validation-scheduled-watermark-v2",
       "consistency": "validation-config-scheduled-watermark-v4",
-      "growth": "Two current permissions/counters per task and one FULL watermark <=1 KiB actual BSON, counted inside the existing <=16 KiB admission-metadata allowance. No new collection, index, TTL, event history, lease or per-run tombstone. Existing task/CONFIG total budgets remain unchanged; capacity rejects before mutation. Paths use the existing task comparison and configuration byte bounds.",
+      "growth": "Two current permissions/counters per task and one FULL watermark <=1 KiB actual BSON, counted inside the existing <=16 KiB admission-metadata allowance. No new collection, index, TTL, event history, lease or per-run tombstone. Existing task/CONFIG total budgets remain unchanged; capacity rejects before mutation. Paths use the existing task comparison and configuration byte bounds. A task is limited to 256 KiB, with 16 MiB per Pipeline and 64 MiB per Cluster; these actual BSON limits also cover the new comparison format.",
       "evidence": [
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoValidationAdmissionStoreIT.java",
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoValidationSchemaIT.java"
@@ -4963,15 +4965,15 @@
     },
     {
       "id": "mongo.config.validation_reports",
-      "resourceVersion": 1,
-      "proposalVersion": 4,
+      "resourceVersion": 2,
+      "proposalVersion": 5,
       "kind": "COLLECTION",
       "layer": "CONFIG",
       "database": "CONFIG",
       "physicalNames": [
         "validation_reports"
       ],
-      "responsibility": "Original validation report identity, publication epoch, known terminal mirror and retained bounded scope/diagnostic summaries. Only the exact OPEN task permission may create a report; publish never creates one. Report snapshots accept comparison formats 1 and 2. Per-pair failures are published to the original report and open epoch in the same CONFIG transaction. Stored per-pair diagnostic codes accept both legacy lowercase identifiers and canonical TS product codes with nonzero module and serial components. New product failures retain their canonical code; historical records are neither rewritten nor assigned guessed codes.",
+      "responsibility": "Original validation report identity, publication epoch, known terminal mirror and retained bounded scope/diagnostic summaries. Only the exact OPEN task permission may create a report; publish never creates one. Per-pair failures are published to the original report and open epoch in the same CONFIG transaction. Stored per-pair diagnostic codes accept both legacy lowercase identifiers and canonical TS product codes with nonzero module and serial components. New product failures retain their canonical code; historical records are neither rewritten nor assigned guessed codes. Report snapshots read comparison formats 1 through 3 with their original fingerprints. The original report snapshot supplies the scope and version for interpreting roots even after the authored definition changes. No new snapshot is admitted for writing during the compatibility phase.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoValidationResultStore",
         "io.tapstate.adapters.mongostore.MongoValidationAdmissionStore"
@@ -4982,7 +4984,7 @@
       ],
       "recovery": "validation-report-product-codes",
       "consistency": "validation-config-r3",
-      "growth": "One bounded report per actual run, with pending-history mirrors counted in the same per-task/per-mode retention (default 10, range 1..100). Admission identity <=8 KiB per report. Actual total bytes and active/unknown records remain accounted; cleanup cannot reopen birth rights. At most one failure per mapping ordinal, up to 1024, with a bounded error code, side, and reason of at most 256 UTF-8 bytes. Failures count toward the existing header and report byte caps.",
+      "growth": "One bounded report per actual run, with pending-history mirrors counted in the same per-task/per-mode retention (default 10, range 1..100). Admission identity <=8 KiB per report. Actual total bytes and active/unknown records remain accounted; cleanup cannot reopen birth rights. At most one failure per mapping ordinal, up to 1024, with a bounded error code, side, and reason of at most 256 UTF-8 bytes. Failures count toward the existing header and report byte caps. The initial report row is limited to 512 KiB, the retained header to 2 MiB and each complete report to 64 MiB, including root results.",
       "evidence": [
         "spi/spi-store/src/test/java/io/tapstate/spi/store/ValidationResultStoreContractTest.java",
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoValidationAdmissionStoreIT.java",
@@ -4992,15 +4994,15 @@
     },
     {
       "id": "mongo.config.validation_differences",
-      "resourceVersion": 1,
-      "proposalVersion": 2,
+      "resourceVersion": 2,
+      "proposalVersion": 3,
       "kind": "COLLECTION",
       "layer": "CONFIG",
       "database": "CONFIG",
       "physicalNames": [
         "validation_differences"
       ],
-      "responsibility": "Complete atomic root observations for an original report, including typed physical identity, bounded findings/samples and latest repair or read-only annotations.",
+      "responsibility": "Complete atomic root observations for an original report, including typed physical identity, bounded findings/samples and latest repair or read-only annotations. Root payload format 2 records scoped ancestor and member evidence, typed comparison operands and explicit availability states. A declared derived root may lack a physical source row; this is distinct from an omitted optional sample. Existing format 1 retains its original interpretation. Compatible readers recognize both payload versions before new-format publication is enabled.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoValidationResultStore"
       ],
@@ -5009,7 +5011,7 @@
       ],
       "recovery": "validation-configuration",
       "consistency": "validation-config-r3",
-      "growth": "Bounded root payload and total bytes; active Pipeline problem roots share the 1000 limit. Same root is replaced by a newer complete observation, never appended per field/probe. Original report retention and seven-day consistent/repaired detail retention bound payloads; late writes do not recreate reports.",
+      "growth": "Bounded root payload and total bytes; active Pipeline problem roots share the 1000 limit. Same root is replaced by a newer complete observation, never appended per field/probe. Original report retention and seven-day consistent/repaired detail retention bound payloads; late writes do not recreate reports. Each root is limited to 1 MiB of actual BSON within its report byte limit. Identity and required evidence cannot be dropped to fit the limit.",
       "evidence": [
         "spi/spi-store/src/test/java/io/tapstate/spi/store/ValidationResultStoreContractTest.java",
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoValidationResultStoreIT.java",
@@ -5018,15 +5020,15 @@
     },
     {
       "id": "mongo.cache.validation_runs",
-      "resourceVersion": 2,
-      "proposalVersion": 3,
+      "resourceVersion": 3,
+      "proposalVersion": 4,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "validation_runs"
       ],
-      "responsibility": "Original validation runs and Pipeline owner/counting control, task-mode slots and problem-limit latch, with separate immutable run identities and six execution states. No business rows, pending keys or resumable checkpoints. Birth/control/run identities retain independent CONFIG generation/preparation. One current Pipeline root also arbitrates PREPARED/CANCELLED/RETIRED first-birth outcomes and the closing gate; no production pipelineScope authorizes it. Immutable run snapshots accept comparison formats 1 and 2; original retirement and recovery retain the same fenced run identity.",
+      "responsibility": "Original validation runs and Pipeline owner/counting control, task-mode slots and problem-limit latch, with separate immutable run identities and six execution states. No business rows, pending keys or resumable checkpoints. Birth/control/run identities retain independent CONFIG generation/preparation. One current Pipeline root also arbitrates PREPARED/CANCELLED/RETIRED first-birth outcomes and the closing gate; no production pipelineScope authorizes it. Immutable run snapshots read bounded comparison formats 1 through 3. Retirement and recovery retain the original fenced run identity and fingerprint. The compatibility phase does not create runs with a new-format snapshot.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoValidationControlStore",
         "io.tapstate.adapters.mongostore.MongoValidationCachePreparations"
@@ -5037,7 +5039,7 @@
       ],
       "recovery": "validation-control-r3",
       "consistency": "validation-cache-r3",
-      "growth": "One current Pipeline control with <=8 KiB preparation metadata and bounded active-run references. Ended and pending-history controls count toward original retention and byte budgets. No lease/event history; exhausted storage refuses new validation without stopping synchronization. Deferred key paths use the existing bounded immutable snapshot; pair failures are retained in CONFIG reports.",
+      "growth": "One current Pipeline control with <=8 KiB preparation metadata and bounded active-run references. Ended and pending-history controls count toward original retention and byte budgets. No lease/event history; exhausted storage refuses new validation without stopping synchronization. Deferred key paths use the existing bounded immutable snapshot; pair failures are retained in CONFIG reports. Each run row is limited to 512 KiB of actual BSON. The Pipeline control is limited to 1 MiB and each Pipeline may retain at most 4096 run rows.",
       "evidence": [
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoValidationControlStoreIT.java",
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoValidationSchemaIT.java",
