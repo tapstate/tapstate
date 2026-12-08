@@ -25,6 +25,9 @@ class NativeCloudAlertManagementIT {
     @Test void originalCloudSessionSeesLocalAlertsAndCannotAuthorDirectOutboundChannels() throws Exception {
         var storage=NativeAppStorage.create(MONGO,"native_cloud_alert",StorageBinding.Mode.CLOUD,CLUSTER);
         try(var observer=com.mongodb.client.MongoClients.create(storage.configurationUri())){
+            var rttRule = new org.bson.Document("_id.id", "builtin-cluster.cache-rtt-high");
+            var rules = observer.getDatabase(storage.configurationDatabase()).getCollection("alert_rules");
+            assertThat(rules.find(rttRule).first()).isNull();
             try(var application=new SpringApplicationBuilder(Bootstrap.class,ControlledSdk.class).environment(CloudFixtureEnvironment.isolated()).run(
                     "--server.address=127.0.0.1","--server.port="+Integer.getInteger("tapstate.alert.cloud-browser-port",0),"--logging.level.root=ERROR",
                     "--tapstate.store.mongo.uri="+storage.configurationUri(),"--tapstate.cloud.atlas-uri="+storage.configurationUri(),
@@ -42,7 +45,14 @@ class NativeCloudAlertManagementIT {
                 assertThat(post.apply("center",Map.of()).statusCode()).isEqualTo(200);
                 org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(30)).untilAsserted(()->{
                     var read=post.apply("health",Map.of());assertThat(read.statusCode()).isEqualTo(200);
-                    assertThat(AlertHttpModel.object(AlertHttpModel.object(io.tapstate.core.common.JsonReader.parse(read.body())).get("maintenance"))).containsEntry("capacitySampleStale",false);
+                    var diagnostics = AlertHttpModel.object(io.tapstate.core.common.JsonReader.parse(read.body()));
+                    assertThat(AlertHttpModel.object(diagnostics.get("maintenance"))).containsEntry("capacitySampleStale",false);
+                    assertThat(AlertHttpModel.object(diagnostics.get("cacheRtt"))).containsEntry("status", "COMPLETE")
+                            .containsEntry("samples", 5L).containsKey("p50Millis");
+                    var stored = rules.find(rttRule).first();
+                    assertThat(stored).isNotNull();
+                    assertThat(stored.get("_id", org.bson.Document.class)).containsEntry("authorityId", ORG);
+                    assertThat(read.body()).doesNotContain(storage.cacheUri(), "controlled-cloud-machine-token");
                 });
                 var saved=post.apply("configuration/save",Map.of("kind","RULE","id","managed-rule","etag","0","form",Map.of("name","Managed rule","typeId","pipeline.failed","resourceKinds",List.of("pipeline"),"allResources",true,"resources",List.of(),"parameters",Map.of(),"enabled",true)));
                 assertThat(saved.statusCode()).as(saved.body()).isEqualTo(200);
