@@ -4,6 +4,7 @@ import com.hazelcast.core.Hazelcast;
 import com.hazelcast.jet.core.JobStatus;
 import com.mongodb.client.MongoClients;
 import io.tapstate.adapters.mongostore.SystemCollections;
+import io.tapstate.core.common.JsonReader;
 import io.tapstate.core.lifecycle.LifecycleVerb;
 import io.tapstate.core.lifecycle.PipelineState;
 import io.tapstate.testsupport.RequiresDocker;
@@ -63,7 +64,10 @@ class ARebuiltBoundedRunStaysCompletedIT {
             resources.put(PIPELINE_FILE, edited);
             control.apply(resources);
             assertThat(server.stopPublishingObservations()).isOne();
-            control.lifecycle(PIPELINE, LifecycleVerb.RESUME);
+            var resume = control.sourceRequest("POST", "/api/pipelines/" + PIPELINE + ":resume", null, null, 200);
+            var resumedIntent = (Map<?, ?>) JsonReader.parse(resume.body());
+            assertThat(resumedIntent.get("reassemble"))
+                    .as("Resume requests reassembly for the edited definition").isEqualTo(true);
             holds.releaseRead(TABLE);
 
             var checkpoints = SystemCollections.CACHE_PIPELINE_STATE.on(cache.getDatabase(storage.cacheDatabase()));
