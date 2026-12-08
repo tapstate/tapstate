@@ -154,5 +154,15 @@ class HostedMcpAdmissionTest {
         assertThat(trust.clusterId()).isEqualTo("cluster-1");
         assertThat(trust.issuer()).isEqualTo("https://cloud.example.test");
         assertThat(trust.jwksUri().toString()).isEqualTo("https://cloud.example.test/v1/api/jwks.json");
+
+        var upperHttpsProps = new CloudProperties();
+        upperHttpsProps.setBaseUrl("HTTPS://cloud.example.test");
+        upperHttpsProps.setToken("tok");
+        upperHttpsProps.setAtlasUri("mongodb://127.0.0.1:27017/cfg");
+        upperHttpsProps.setClusterId("cluster-1");
+        var upperTrust = config.hostedMcpTrust(CloudRuntimeSettings.resolve(upperHttpsProps));
+        assertThat(upperTrust.clusterId()).isEqualTo("cluster-1");
+        assertThat(upperTrust.issuer()).isEqualTo("HTTPS://cloud.example.test");
+        assertThat(upperTrust.jwksUri().toString()).isEqualTo("HTTPS://cloud.example.test/v1/api/jwks.json");
     }
 }

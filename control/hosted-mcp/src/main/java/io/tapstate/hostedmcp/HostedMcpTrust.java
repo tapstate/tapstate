@@ -9,7 +9,7 @@ public record HostedMcpTrust(String clusterId, String issuer, URI jwksUri) {
         Objects.requireNonNull(clusterId, "clusterId");
         Objects.requireNonNull(issuer, "issuer");
         Objects.requireNonNull(jwksUri, "jwksUri");
-        if (clusterId.isBlank() || issuer.isBlank() || !"https".equals(jwksUri.getScheme())
+        if (clusterId.isBlank() || issuer.isBlank() || !"https".equalsIgnoreCase(jwksUri.getScheme())
                 || jwksUri.getHost() == null || jwksUri.getUserInfo() != null
                 || jwksUri.getQuery() != null || jwksUri.getFragment() != null) {
             throw new IllegalArgumentException("Hosted MCP requires a Cluster identity and trusted HTTPS issuer");

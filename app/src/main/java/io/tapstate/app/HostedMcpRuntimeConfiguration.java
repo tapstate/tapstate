@@ -46,7 +46,7 @@ class HostedMcpRuntimeConfiguration {
 
     @Bean
     HostedMcpTrust hostedMcpTrust(CloudRuntimeSettings settings) {
-        if (!settings.cloud() || !"https".equals(settings.baseUrl().getScheme())) {
+        if (!settings.cloud() || !"https".equalsIgnoreCase(settings.baseUrl().getScheme())) {
             throw new TapstateException(ControlError.MALFORMED_REQUEST,
                     Map.of("reason", "hosted MCP requires a managed HTTPS Cloud deployment"), null);
         }
