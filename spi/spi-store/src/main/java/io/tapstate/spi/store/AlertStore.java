@@ -4,6 +4,7 @@ import io.tapstate.core.alerting.*;
 import java.net.URI;
 import java.time.*;
 import java.util.*;
+import java.util.function.Function;
 import java.util.function.Supplier;
 
 /** CONFIG-only alert persistence. No callback exposes a driver session or performs external delivery. */
@@ -67,6 +68,17 @@ public interface AlertStore {
     default Optional<ValidationHandoff> validationHandoff(ValidationReportAdmission.Start start,Instant completedAt){return Optional.empty();}
     default boolean freezeValidationHandoff(ValidationReportAdmission.Start start,Instant completedAt,PlanVersion version,
             List<AlertIntent.Record> targets,List<ValidationRecovery> recovery){throw new UnsupportedOperationException();}
+    record ValidationHandoffTargets(List<AlertIntent.Record> deliveries, List<ValidationRecovery> recovery) {
+        public ValidationHandoffTargets {
+            deliveries = List.copyOf(deliveries);
+            recovery = List.copyOf(recovery);
+        }
+    }
+    /** Plan from the CONFIG transaction snapshot. The pure callback may be retried, or return empty to defer. */
+    default boolean freezeValidationHandoff(ValidationReportAdmission.Start start, Instant completedAt,
+            Function<Planning, Optional<ValidationHandoffTargets>> planner) {
+        throw new UnsupportedOperationException();
+    }
     default void advanceValidationDeliveries(ValidationReportAdmission.Start start,Instant completedAt){throw new UnsupportedOperationException();}
     default void advanceValidationRecovery(ValidationReportAdmission.Start start,Instant completedAt,ValidationRecovery recovery){throw new UnsupportedOperationException();}
     record StateChange(long revision,AlertStateRecord.Head before,AlertStateRecord.Head after,List<AlertStateRecord.Transition> transitions,AlertSignal diagnosticSignal,EvaluationProof proof,Long expectedRuleRevision) {

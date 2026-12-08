@@ -676,6 +676,11 @@ class NativeValidationReportHistoryIT {
             for(int i=0;i<4;i++)targets.add(eventReceiver(store,scope,management,clock,"receiver-"+i,i<3?32:5));
             var route=eventRoute(store,scope,management,clock,"original-route",targets);
             assertThat(store.freezeValidationHandoff(completion.original(),completion.completedAt(),oldView.version(),List.of(),List.of())).isFalse();
+            var beforeDefer = store.planning().version();
+            assertThat(store.freezeValidationHandoff(completion.original(), completion.completedAt(), view -> Optional.empty())).isFalse();
+            assertThat(store.planning().version()).isEqualTo(beforeDefer);
+            assertThat(store.validationHandoff(completion.original(), completion.completedAt()))
+                    .hasValueSatisfying(progress -> assertThat(progress.frozen()).isFalse());
             var view=store.planning();
             var planned=ValidationEventPlanner.freeze(view,event,null,clock,AlertRetentionPolicy.defaults(deployment));
             assertThat(planned).hasSize(101);
@@ -697,7 +702,10 @@ class NativeValidationReportHistoryIT {
                 var latest=restarted.planning();
                 var late=ValidationEventPlanner.freeze(latest,event,null,clock,AlertRetentionPolicy.defaults(deployment));
                 assertThat(late).hasSize(1);
-                assertThat(restarted.freezeValidationHandoff(completion.original(),completion.completedAt(),latest.version(),late,List.of())).isTrue();
+                assertThat(restarted.freezeValidationHandoff(completion.original(), completion.completedAt(), viewOnReplay -> {
+                    throw new AssertionError("A frozen completion must not plan against changed subscriptions");
+                })).isTrue();
+                assertThat(restarted.planning().version()).isEqualTo(latest.version());
                 restarted.advanceValidationDeliveries(completion.original(),completion.completedAt());
                 restarted.advanceValidationDeliveries(completion.original(),completion.completedAt());
                 assertThat(intents.countDocuments()).isEqualTo(101);
@@ -791,12 +799,20 @@ class NativeValidationReportHistoryIT {
                         var completion = configuration.validationSuccessCompletions(null, 8).stream()
                                 .filter(value -> value.original().run().runId().equals(runId)).findFirst().orElseThrow();
                         if (args[8].equals("freeze")) {
-                            var view = store.planning();
-                            var targets = ValidationEventPlanner.freeze(view, successEvent(completion), null, clock,
-                                    AlertRetentionPolicy.defaults(deployment));
-                            assertThat(targets).hasSize(101);
-                            assertThat(store.freezeValidationHandoff(completion.original(), completion.completedAt(),
-                                    view.version(), targets, List.of())).isTrue();
+                            assertThat(store.freezeValidationHandoff(completion.original(), completion.completedAt(), view -> {
+                                try (var other = com.mongodb.client.MongoClients.create(args[0]); var competing = other.startSession()) {
+                                    var versions = other.getDatabase(new com.mongodb.ConnectionString(args[0]).getDatabase())
+                                            .getCollection("configuration_version");
+                                    competing.startTransaction();
+                                    assertThatThrownBy(() -> versions.updateOne(competing, new Document("_id", "configuration"),
+                                            new Document("$inc", new Document("alertWriteFence", 1L))))
+                                            .isInstanceOfSatisfying(com.mongodb.MongoException.class, error -> assertThat(error.getCode()).isEqualTo(112));
+                                }
+                                var targets = ValidationEventPlanner.freeze(view, successEvent(completion), null, clock,
+                                        AlertRetentionPolicy.defaults(deployment));
+                                assertThat(targets).hasSize(101);
+                                return Optional.of(new AlertStore.ValidationHandoffTargets(targets, List.of()));
+                            })).isTrue();
                         } else {
                             store.advanceValidationDeliveries(completion.original(), completion.completedAt());
                         }

@@ -685,26 +685,27 @@ final class PipelineAlertRuntime implements PipelineAlertFeed, AutoCloseable {
         var status=store.validationHandoff(start,endedAt).orElse(null);
         if(status==null)return;
         if(!status.frozen()){
-            var view=store.planning();
-            if(view.isolatedRecords())throw refused("validation-incomplete-planning-snapshot");
-            var task=start.task();
-            if(pendingValidationFailure(task,view.definitions(),view.states()))return;
-            var event=new AlertIntent.ValidationSuccess(completion.key(),endedAt,new AlertIntent.BusinessFields(
-                    BuiltinAlarmTypes.VALIDATION_SUCCEEDED,Map.of("pipelineId",task.pipelineId(),"taskId",task.taskId(),"runId",start.run().runId())),task.generation());
-            var recovery=view.states().stream().map(AlertStore.Stored::value)
-                    .filter(head->head.retiredAt()==null&&head.binding()!=null&&head.validationFault()!=null
-                            &&head.snapshot().status()==AlertSnapshot.Status.FIRING
-                            &&head.validationFault().task().pipelineId().equals(task.pipelineId())
-                            &&head.validationFault().task().taskId().equals(task.taskId())
-                            &&head.validationFault().task().generation().equals(task.generation())
-                            &&head.validationFault().canRecover(start.sequence())
-                            &&view.definitions().stream().anyMatch(def->def instanceof AlertConfiguration.Rule rule
-                                    &&rule.header().identity().equals(head.binding().ruleIdentity())
-                                    &&rule.evaluationRevision()==head.binding().evaluation().revision()
-                                    &&rule.matches(head.snapshot().rule().key())))
-                    .map(head->new AlertStore.ValidationRecovery(head.snapshot().rule().key(),head.snapshot().episodeSequence())).toList();
-            var targets=ValidationEventPlanner.freeze(view,event,validationCloudOrigin,clock,resolved.evaluator().retentionPolicy());
-            if(!store.freezeValidationHandoff(start,endedAt,view.version(),targets,recovery))return;
+            if (!store.freezeValidationHandoff(start, endedAt, view -> {
+                if(view.isolatedRecords())throw refused("validation-incomplete-planning-snapshot");
+                var task=start.task();
+                if(pendingValidationFailure(task,view.definitions(),view.states()))return Optional.empty();
+                var event=new AlertIntent.ValidationSuccess(completion.key(),endedAt,new AlertIntent.BusinessFields(
+                        BuiltinAlarmTypes.VALIDATION_SUCCEEDED,Map.of("pipelineId",task.pipelineId(),"taskId",task.taskId(),"runId",start.run().runId())),task.generation());
+                var recovery=view.states().stream().map(AlertStore.Stored::value)
+                        .filter(head->head.retiredAt()==null&&head.binding()!=null&&head.validationFault()!=null
+                                &&head.snapshot().status()==AlertSnapshot.Status.FIRING
+                                &&head.validationFault().task().pipelineId().equals(task.pipelineId())
+                                &&head.validationFault().task().taskId().equals(task.taskId())
+                                &&head.validationFault().task().generation().equals(task.generation())
+                                &&head.validationFault().canRecover(start.sequence())
+                                &&view.definitions().stream().anyMatch(def->def instanceof AlertConfiguration.Rule rule
+                                        &&rule.header().identity().equals(head.binding().ruleIdentity())
+                                        &&rule.evaluationRevision()==head.binding().evaluation().revision()
+                                        &&rule.matches(head.snapshot().rule().key())))
+                        .map(head->new AlertStore.ValidationRecovery(head.snapshot().rule().key(),head.snapshot().episodeSequence())).toList();
+                var targets=ValidationEventPlanner.freeze(view,event,validationCloudOrigin,clock,resolved.evaluator().retentionPolicy());
+                return Optional.of(new AlertStore.ValidationHandoffTargets(targets, recovery));
+            })) return;
             status=store.validationHandoff(start,endedAt).orElse(null);
             if(status==null)return;
         }

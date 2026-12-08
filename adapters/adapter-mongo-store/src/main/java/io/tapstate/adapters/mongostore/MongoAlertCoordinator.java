@@ -533,32 +533,64 @@ final class MongoAlertCoordinator implements AlertStore {
 
     @Override public boolean freezeValidationHandoff(ValidationReportAdmission.Start start,Instant completedAt,PlanVersion version,
             List<AlertIntent.Record> deliveries,List<ValidationRecovery> recovery){
-        if(deliveries.size()>1000||recovery.size()>1000)throw stale("validation-handoff-target-limit");
+        requireValidationTargetLimit(deliveries, recovery);
         try{return txWithHost(null,true,false,Objects.requireNonNull(version),false,null,(s,ignored)->{
             var handoffs=validationHandoffs();
             var row=handoffs.completedRow(s,start,completedAt);
             if(row==null)return false;
             if(handoffs.progress(row)!=null)return true;
-            var ids=new HashSet<AlertIntent.Identity>();
-            var encoded=new ArrayList<Document>();
-            for(var item:deliveries){
-                var frozen=item.frozen();
-                var event=frozen.validationSuccess();
-                var original=start.task();
-                if(event==null||!event.originalKey().equals(MongoValidationSuccessHandoffStore.key(start))
-                        ||!event.completedAt().equals(completedAt)||!event.taskGeneration().equals(original.generation())
-                        ||!event.fields().values().equals(Map.of("pipelineId",original.pipelineId(),"taskId",original.taskId(),"runId",start.run().runId()))
-                        ||item.state().attemptsConsumed()!=0||!ids.add(frozen.identity()))throw stale("validation-event-original");
-                validateIntent(s,frozen,false,null);
-                encoded.add(MongoAlertDeliveryCodec.write(item,1));
-            }
-            var originalRounds=new HashSet<ValidationRecovery>();
-            for(var target:recovery)if(!originalRounds.add(target)||!eligibleRecovery(s,start,target))
-                throw stale("validation-recovery-original");
-            handoffs.freeze(s,row,start,encoded,recovery.stream()
-                    .map(value->new Document("alarm",MongoAlertStateCodec.key(value.alarm())).append("episode",value.episode())).toList());
+            freezeValidationTargets(s,handoffs,row,start,completedAt,deliveries,recovery);
             return true;
         });}catch(Conflict retry){return false;}
+    }
+
+    @Override public boolean freezeValidationHandoff(ValidationReportAdmission.Start start, Instant completedAt,
+            Function<Planning, Optional<ValidationHandoffTargets>> planner) {
+        Objects.requireNonNull(planner);
+        return txWithHost(null,true,false,null,false,null,(session,reading)->{
+            var handoffs = validationHandoffs();
+            var row = handoffs.completedRow(session, start, completedAt);
+            if (row == null || handoffs.progress(row) != null) {
+                session.abortTransaction();
+                return row != null;
+            }
+            var planned = planner.apply(planning(session, reading.version()));
+            if (planned.isEmpty()) {
+                session.abortTransaction();
+                return false;
+            }
+            var targets = planned.orElseThrow();
+            requireValidationTargetLimit(targets.deliveries(), targets.recovery());
+            freezeValidationTargets(session, handoffs, row, start, completedAt, targets.deliveries(), targets.recovery());
+            return true;
+        });
+    }
+
+    private static void requireValidationTargetLimit(List<AlertIntent.Record> deliveries, List<ValidationRecovery> recovery) {
+        if(deliveries.size()>1000||recovery.size()>1000)throw stale("validation-handoff-target-limit");
+    }
+
+    private void freezeValidationTargets(ClientSession s, MongoValidationSuccessHandoffStore handoffs, Document row,
+            ValidationReportAdmission.Start start, Instant completedAt, List<AlertIntent.Record> deliveries,
+            List<ValidationRecovery> recovery) {
+        var ids=new HashSet<AlertIntent.Identity>();
+        var encoded=new ArrayList<Document>();
+        for(var item:deliveries){
+            var frozen=item.frozen();
+            var event=frozen.validationSuccess();
+            var original=start.task();
+            if(event==null||!event.originalKey().equals(MongoValidationSuccessHandoffStore.key(start))
+                    ||!event.completedAt().equals(completedAt)||!event.taskGeneration().equals(original.generation())
+                    ||!event.fields().values().equals(Map.of("pipelineId",original.pipelineId(),"taskId",original.taskId(),"runId",start.run().runId()))
+                    ||item.state().attemptsConsumed()!=0||!ids.add(frozen.identity()))throw stale("validation-event-original");
+            validateIntent(s,frozen,false,null);
+            encoded.add(MongoAlertDeliveryCodec.write(item,1));
+        }
+        var originalRounds=new HashSet<ValidationRecovery>();
+        for(var target:recovery)if(!originalRounds.add(target)||!eligibleRecovery(s,start,target))
+            throw stale("validation-recovery-original");
+        handoffs.freeze(s,row,start,encoded,recovery.stream()
+                .map(value->new Document("alarm",MongoAlertStateCodec.key(value.alarm())).append("episode",value.episode())).toList());
     }
 
     @Override public void advanceValidationDeliveries(ValidationReportAdmission.Start start,Instant completedAt){
