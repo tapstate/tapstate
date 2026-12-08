@@ -43,7 +43,8 @@ public class HostedMcpConfiguration {
                 .restOperations(new RestTemplate(requestFactory))
                 .validateType(false).build();
         decoder.setJwtValidator(new DelegatingOAuth2TokenValidator<>(
-                new JwtTimestampValidator(), new JwtIssuerValidator(trust.issuer())));
+                new JwtTimestampValidator(HostedMcpCredentialVerifier.DEFAULT_CLOCK_SKEW),
+                new JwtIssuerValidator(trust.issuer())));
         return new HostedMcpCredentialVerifier(trust, decoder, Clock.systemUTC());
     }
 

@@ -413,6 +413,36 @@ class HostedMcpAuthoringTest {
                 .isEqualTo(ControlError.UNAUTHENTICATED.code());
         assertThat(artifacts.get("late_source")).isEmpty();
         assertThat(audits).isEmpty();
+
+        // Cluster clock ahead of gateway within skew leeway still allows immediate write,
+        // while keeping the local dispatch deadline bounded to the token TTL.
+        clock.set(BASE_TIME);
+        beforeWriteHook.set(() -> { });
+        byte[] skewedBody = requestBody("source_create", Map.of("id", "skewed_source", "profileId", "pilot-mysql"));
+        String skewedToken = credential(skewedBody, "tools/call", "source_create",
+                List.of("workload:read", "workload:write"), CLUSTER_A,
+                claims -> claims.issueTime(Date.from(clock.instant().minusSeconds(40)))
+                        .expirationTime(Date.from(clock.instant().minusSeconds(20))));
+        HttpResponse<String> skewedOk = post(skewedBody, skewedToken);
+        assertThat(skewedOk.statusCode()).isEqualTo(200);
+        assertThat(isToolError(skewedOk)).as(skewedOk.body()).isFalse();
+        assertThat(artifacts.get("skewed_source")).isPresent();
+
+        // A skewed token stalled beyond its 20s TTL is still refused before durable dispatch.
+        clock.set(BASE_TIME);
+        beforeWriteHook.set(() -> clock.set(BASE_TIME.plusSeconds(21)));
+        byte[] stalledSkewedBody = requestBody("source_create",
+                Map.of("id", "stalled_skewed_source", "profileId", "pilot-mysql"));
+        String stalledSkewedToken = credential(stalledSkewedBody, "tools/call", "source_create",
+                List.of("workload:read", "workload:write"), CLUSTER_A,
+                claims -> claims.issueTime(Date.from(clock.instant().plusSeconds(5)))
+                        .expirationTime(Date.from(clock.instant().plusSeconds(25))));
+        HttpResponse<String> stalledSkewed = post(stalledSkewedBody, stalledSkewedToken);
+        assertThat(stalledSkewed.statusCode()).isEqualTo(200);
+        assertThat(isToolError(stalledSkewed)).isTrue();
+        assertThat(structured(stalledSkewed).path("code").asText())
+                .isEqualTo(ControlError.UNAUTHENTICATED.code());
+        assertThat(artifacts.get("stalled_skewed_source")).isEmpty();
     }
 
     @Test
@@ -533,6 +563,18 @@ class HostedMcpAuthoringTest {
                 Map.of("pipelineId", "dup_soft_delete", "mode", "wizard", "wizard", Map.of(
                         "transforms", List.of(Map.of("id", "t1", "type", "map",
                                 "fields", Map.of("del", "del"), "softDelete", "del")))),
+                ControlError.MALFORMED_REQUEST);
+        assertRefused(directAccess, writeReq, io.tapstate.control.core.ControlOperations.PIPELINE_DRAFT_CREATE,
+                Map.of("pipelineId", "typo_graph_key", "mode", "dag", "graph", Map.of("nods", List.of())),
+                ControlError.MALFORMED_REQUEST);
+        assertRefused(directAccess, writeReq, io.tapstate.control.core.ControlOperations.PIPELINE_DRAFT_CREATE,
+                Map.of("pipelineId", "typo_node_key", "mode", "dag", "graph", Map.of(
+                        "nodes", List.of(Map.of("id", "s1", "type", "source", "sourceID", "existing_orders")))),
+                ControlError.MALFORMED_REQUEST);
+        assertRefused(directAccess, writeReq, io.tapstate.control.core.ControlOperations.PIPELINE_DRAFT_CREATE,
+                Map.of("pipelineId", "typo_wizard_key", "mode", "wizard", "wizard", Map.of(
+                        "transforms", List.of(Map.of("id", "t1", "type", "map",
+                                "fields", Map.of("id", "id"), "softDelte", "is_deleted")))),
                 ControlError.MALFORMED_REQUEST);
 
         var nestedProfile = new HostedMcpSourceProfile("nested-db", "mysql",
@@ -794,6 +836,12 @@ class HostedMcpAuthoringTest {
 
     private static String credential(byte[] body, String method, String tool, List<String> scopes, String cluster)
             throws Exception {
+        return credential(body, method, tool, scopes, cluster, ignored -> { });
+    }
+
+    private static String credential(byte[] body, String method, String tool, List<String> scopes, String cluster,
+            java.util.function.Consumer<JWTClaimsSet.Builder> changes)
+            throws Exception {
         Instant now = clock.instant();
         JWTClaimsSet.Builder claimsBuilder = new JWTClaimsSet.Builder()
                 .issuer(ISSUER)
@@ -811,6 +859,7 @@ class HostedMcpAuthoringTest {
         if (tool != null) {
             claimsBuilder.claim("mcp_tool", tool);
         }
+        changes.accept(claimsBuilder);
         JWTClaimsSet claims = claimsBuilder.build();
         SignedJWT jwt = new SignedJWT(new JWSHeader.Builder(JWSAlgorithm.RS256)
                 .type(new JOSEObjectType("tapstate-mcp+jwt")).keyID("test-key").build(), claims);
@@ -871,7 +920,7 @@ class HostedMcpAuthoringTest {
                                     "username", "pilot", "password", SECRET_PASSWORD),
                             "Replica MySQL database")));
             return new HostedMcpOperations(sources, pipelines, draftService, auditGate, profiles,
-                    clock, JsonMapper.builder().build(), () -> beforeWriteHook.get().run());
+                    clock, () -> beforeWriteHook.get().run());
         }
     }
 

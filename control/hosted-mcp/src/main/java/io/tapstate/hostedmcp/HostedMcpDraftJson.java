@@ -11,6 +11,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.regex.Pattern;
+import tools.jackson.databind.DeserializationFeature;
 import tools.jackson.databind.json.JsonMapper;
 
 /** Maps the structured hosted MCP draft tool arguments to and from {@link PipelineDraft}. */
@@ -37,6 +38,12 @@ final class HostedMcpDraftJson {
             BASE_ARTIFACT_HASH);
 
     private HostedMcpDraftJson() {
+    }
+
+    static JsonMapper strictMapper() {
+        return JsonMapper.builder()
+                .enable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
+                .build();
     }
 
     static PipelineDraft readForCreate(JsonMapper json, Map<String, Object> arguments, String updatedBy) {

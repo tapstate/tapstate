@@ -183,6 +183,14 @@ class HostedMcpHttpTest {
     @Test
     void refusesExpiredOverlongWrongAudienceAndUnsignedClaims() throws Exception {
         assertThat(post(LIST, credential(LIST, "tools/list", null, CLUSTER,
+                claims -> claims.issueTime(Date.from(Instant.now().minusSeconds(85)))
+                        .expirationTime(Date.from(Instant.now().minusSeconds(65)))),
+                "2025-11-25").statusCode()).isEqualTo(401);
+        assertThat(post(LIST, credential(LIST, "tools/list", null, CLUSTER,
+                claims -> claims.issueTime(Date.from(Instant.now().plusSeconds(65)))
+                        .expirationTime(Date.from(Instant.now().plusSeconds(85)))),
+                "2025-11-25").statusCode()).isEqualTo(401);
+        assertThat(post(LIST, credential(LIST, "tools/list", null, CLUSTER,
                 claims -> claims.expirationTime(Date.from(Instant.now().minusSeconds(1)))),
                 "2025-11-25").statusCode()).isEqualTo(401);
         assertThat(post(LIST, credential(LIST, "tools/list", null, CLUSTER,
@@ -195,6 +203,25 @@ class HostedMcpHttpTest {
         String corrupt = valid.substring(0, signature) + (valid.charAt(signature) == 'A' ? "B" : "A")
                 + valid.substring(signature + 1);
         assertThat(post(LIST, corrupt, "2025-11-25").statusCode()).isEqualTo(401);
+    }
+
+    @Test
+    void toleratesGatewayAndClusterClockSkewWithinLeeway() throws Exception {
+        // Gateway clock slightly ahead of the Cluster clock (iat in the near future).
+        assertThat(post(LIST, credential(LIST, "tools/list", null, CLUSTER,
+                claims -> claims.issueTime(Date.from(Instant.now().plusSeconds(5)))
+                        .expirationTime(Date.from(Instant.now().plusSeconds(25)))),
+                "2025-11-25").statusCode()).isEqualTo(200);
+        // Cluster clock ahead of the gateway clock by more than the 20s token lifetime, within 60s skew.
+        assertThat(post(LIST, credential(LIST, "tools/list", null, CLUSTER,
+                claims -> claims.issueTime(Date.from(Instant.now().minusSeconds(40)))
+                        .expirationTime(Date.from(Instant.now().minusSeconds(20)))),
+                "2025-11-25").statusCode()).isEqualTo(200);
+        var trust = new HostedMcpTrust(CLUSTER, ISSUER, URI.create(ISSUER + "/v1/api/jwks.json"));
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> new HostedMcpCredentialVerifier(
+                trust, NimbusJwtDecoder.withPublicKey((RSAPublicKey) KEYS.getPublic()).build(),
+                Clock.systemUTC(), java.time.Duration.ofSeconds(-1)))
+                .isInstanceOf(IllegalArgumentException.class);
     }
 
     @org.junit.jupiter.params.ParameterizedTest

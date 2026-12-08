@@ -19,16 +19,26 @@ public final class HostedMcpCredentialVerifier {
     public static final String PROFILE = "tapstate-hosted-v1";
     public static final String READ_SCOPE = "workload:read";
     public static final String WRITE_SCOPE = "workload:write";
+    public static final Duration DEFAULT_CLOCK_SKEW = Duration.ofSeconds(60);
     private static final Set<String> SUPPORTED_SCOPES = Set.of(READ_SCOPE, WRITE_SCOPE);
     private static final String INVALID_CREDENTIAL = "Invalid hosted MCP credential";
     private final HostedMcpTrust trust;
     private final JwtDecoder decoder;
     private final Clock clock;
+    private final Duration clockSkew;
 
     public HostedMcpCredentialVerifier(HostedMcpTrust trust, JwtDecoder decoder, Clock clock) {
+        this(trust, decoder, clock, DEFAULT_CLOCK_SKEW);
+    }
+
+    public HostedMcpCredentialVerifier(HostedMcpTrust trust, JwtDecoder decoder, Clock clock, Duration clockSkew) {
         this.trust = Objects.requireNonNull(trust, "trust");
         this.decoder = Objects.requireNonNull(decoder, "decoder");
         this.clock = Objects.requireNonNull(clock, "clock");
+        this.clockSkew = Objects.requireNonNull(clockSkew, "clockSkew");
+        if (clockSkew.isNegative()) {
+            throw new IllegalArgumentException("clockSkew must not be negative");
+        }
     }
 
     public VerifiedRequest verify(String token, byte[] body, String method, String tool) {
@@ -46,8 +56,9 @@ public final class HostedMcpCredentialVerifier {
                 || !method.equals(jwt.getClaimAsString("mcp_method"))
                 || !Objects.equals(tool, jwt.getClaimAsString("mcp_tool"))
                 || !digest(body).equals(jwt.getClaimAsString("body_sha256"))
-                || issued == null || expiry == null || issued.isAfter(now)
-                || !expiry.isAfter(now) || Duration.between(issued, expiry).compareTo(Duration.ofSeconds(30)) > 0
+                || issued == null || expiry == null || issued.isAfter(now.plus(clockSkew))
+                || !expiry.isAfter(now.minus(clockSkew))
+                || Duration.between(issued, expiry).compareTo(Duration.ofSeconds(30)) > 0
                 || !expiry.isAfter(issued) || blank(jwt.getSubject()) || blank(jwt.getId())
                 || blank(jwt.getClaimAsString("org_id"))
                 || !(jwt.getClaims().get("scope") instanceof List<?> rawScopes)) {
@@ -64,7 +75,14 @@ public final class HostedMcpCredentialVerifier {
             throw new JwtException(INVALID_CREDENTIAL);
         }
         return new VerifiedRequest(jwt.getSubject(), jwt.getClaimAsString("org_id"), trust.clusterId(),
-                jwt.getId(), verifiedScopes, expiry);
+                jwt.getId(), verifiedScopes, effectiveDeadline(now, issued, expiry));
+    }
+
+    private Instant effectiveDeadline(Instant now, Instant issued, Instant expiry) {
+        Duration ttl = Duration.between(issued, expiry);
+        Instant upperBound = expiry.isAfter(now) ? expiry : expiry.plus(clockSkew);
+        Instant localTtlBound = now.plus(ttl);
+        return upperBound.isBefore(localTtlBound) ? upperBound : localTtlBound;
     }
 
     private static boolean blank(String text) {

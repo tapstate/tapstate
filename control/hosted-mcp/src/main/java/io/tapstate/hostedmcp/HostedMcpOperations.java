@@ -77,19 +77,19 @@ public final class HostedMcpOperations implements HostedMcpAccess {
 
     public HostedMcpOperations(SourceProjectionService sources, PipelineViewService pipelines,
             PipelineDraftService drafts, AuditGate audit, HostedMcpSourceProfiles profiles, Clock clock) {
-        this(sources, pipelines, drafts, audit, profiles, clock, JsonMapper.builder().build(), () -> { });
+        this(sources, pipelines, drafts, audit, profiles, clock, () -> { });
     }
 
     HostedMcpOperations(SourceProjectionService sources, PipelineViewService pipelines,
             PipelineDraftService drafts, AuditGate audit, HostedMcpSourceProfiles profiles, Clock clock,
-            JsonMapper json, Runnable beforeWriteDispatch) {
+            Runnable beforeWriteDispatch) {
         this.sources = sources;
         this.pipelines = pipelines;
         this.drafts = drafts;
         this.audit = Objects.requireNonNull(audit, "audit");
         this.profiles = Objects.requireNonNull(profiles, "profiles");
         this.clock = Objects.requireNonNull(clock, "clock");
-        this.json = Objects.requireNonNull(json, "json");
+        this.json = HostedMcpDraftJson.strictMapper();
         this.beforeWriteDispatch = Objects.requireNonNull(beforeWriteDispatch, "beforeWriteDispatch");
     }
 
