@@ -349,6 +349,48 @@ class PipelineApiTest {
         assertThat(replaced.getHeaders().getCacheControl()).contains("no-store", "no-transform");
         assertThat(replaced.getBody()).containsEntry("revision", 2);
 
+        ResponseEntity<Void> unchanged = client().get().uri("/api/pipelines/draft-p1/draft")
+                .header(HttpHeaders.AUTHORIZATION, "Bearer " + token)
+                .header(HttpHeaders.IF_NONE_MATCH, "\"2\"")
+                .retrieve().toBodilessEntity();
+        assertThat(unchanged.getStatusCode()).isEqualTo(HttpStatus.NOT_MODIFIED);
+        assertThat(unchanged.getHeaders().getETag()).isEqualTo("\"2\"");
+        assertThat(unchanged.getHeaders().getCacheControl()).contains("no-store");
+
+        ResponseEntity<Void> weakListMatch = client().get().uri("/api/pipelines/draft-p1/draft")
+                .header(HttpHeaders.AUTHORIZATION, "Bearer " + token)
+                .header(HttpHeaders.IF_NONE_MATCH, "\"1\", W/\"2\"")
+                .retrieve().toBodilessEntity();
+        assertThat(weakListMatch.getStatusCode()).isEqualTo(HttpStatus.NOT_MODIFIED);
+
+        ResponseEntity<Void> literalBackslashListMatch = client().get().uri("/api/pipelines/draft-p1/draft")
+                .header(HttpHeaders.AUTHORIZATION, "Bearer " + token)
+                .header(HttpHeaders.IF_NONE_MATCH, "\"old\\\", \"2\"")
+                .retrieve().toBodilessEntity();
+        assertThat(literalBackslashListMatch.getStatusCode()).isEqualTo(HttpStatus.NOT_MODIFIED);
+
+        ResponseEntity<Map> quotedCommaWildcard = client().get().uri("/api/pipelines/draft-p1/draft")
+                .header(HttpHeaders.AUTHORIZATION, "Bearer " + token)
+                .header(HttpHeaders.IF_NONE_MATCH, "\"a,*,b\"")
+                .retrieve().toEntity(Map.class);
+        assertThat(quotedCommaWildcard.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(quotedCommaWildcard.getBody()).containsEntry("revision", 2);
+
+        ResponseEntity<Map> refreshed = client().get().uri("/api/pipelines/draft-p1/draft")
+                .header(HttpHeaders.AUTHORIZATION, "Bearer " + token)
+                .header(HttpHeaders.IF_NONE_MATCH, "\"1\"")
+                .retrieve().toEntity(Map.class);
+        assertThat(refreshed.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(refreshed.getHeaders().getETag()).isEqualTo("\"2\"");
+        assertThat(refreshed.getHeaders().getCacheControl()).contains("no-store");
+        assertThat(refreshed.getBody()).containsEntry("revision", 2);
+
+        int missingStatus = client().get().uri("/api/pipelines/missing-draft/draft")
+                .header(HttpHeaders.AUTHORIZATION, "Bearer " + token)
+                .header(HttpHeaders.IF_NONE_MATCH, "\"1\"")
+                .exchange((req, res) -> res.getStatusCode().value());
+        assertThat(missingStatus).isEqualTo(404);
+
         String overlayDraft = """
                 {"pipelineId":"pl1","mode":"wizard","name":"Orders pipeline","description":"Updated definition",
                  "baseArtifactHash":"%s",
@@ -444,10 +486,43 @@ class PipelineApiTest {
         assertThat(context.getBean(PipelineCatalogService.class).find("draft-p1").orElseThrow().hasArtifact())
                 .isTrue();
 
+        String publishedHash = String.valueOf(published.getBody().get("artifactHash"));
+        String publishedEtag = "\"2:2:" + publishedHash + "\"";
+        ResponseEntity<Map> postPublishRevalidated = client().get().uri("/api/pipelines/draft-p1/draft")
+                .header(HttpHeaders.AUTHORIZATION, "Bearer " + token)
+                .header(HttpHeaders.IF_NONE_MATCH, "\"2\"")
+                .retrieve().toEntity(Map.class);
+        assertThat(postPublishRevalidated.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(postPublishRevalidated.getHeaders().getETag()).isEqualTo(publishedEtag);
+        assertThat(postPublishRevalidated.getBody())
+                .containsEntry("revision", 2)
+                .containsEntry("publishedDraftRevision", 2)
+                .containsEntry("publishedArtifactHash", publishedHash)
+                .containsEntry("baseArtifactHash", publishedHash);
+
+        ResponseEntity<Void> postPublishUnchanged = client().get().uri("/api/pipelines/draft-p1/draft")
+                .header(HttpHeaders.AUTHORIZATION, "Bearer " + token)
+                .header(HttpHeaders.IF_NONE_MATCH, publishedEtag)
+                .retrieve().toBodilessEntity();
+        assertThat(postPublishUnchanged.getStatusCode()).isEqualTo(HttpStatus.NOT_MODIFIED);
+        assertThat(postPublishUnchanged.getHeaders().getETag()).isEqualTo(publishedEtag);
+
+        int emptyMarkerStatus = client().method(HttpMethod.DELETE).uri("/api/pipelines/draft-p1/draft")
+                .header(HttpHeaders.AUTHORIZATION, "Bearer " + token)
+                .header(HttpHeaders.IF_MATCH, "\"2::\"")
+                .exchange((req, res) -> res.getStatusCode().value());
+        assertThat(emptyMarkerStatus).isEqualTo(428);
+
+        int staleMarkerStatus = client().method(HttpMethod.DELETE).uri("/api/pipelines/draft-p1/draft")
+                .header(HttpHeaders.AUTHORIZATION, "Bearer " + token)
+                .header(HttpHeaders.IF_MATCH, "\"2:1:" + publishedHash + "\"")
+                .exchange((req, res) -> res.getStatusCode().value());
+        assertThat(staleMarkerStatus).isEqualTo(412);
+
         ResponseEntity<Void> deleted = client().method(HttpMethod.DELETE)
                 .uri("/api/pipelines/draft-p1/draft")
                 .header(HttpHeaders.AUTHORIZATION, "Bearer " + token)
-                .header(HttpHeaders.IF_MATCH, "\"2\"")
+                .header(HttpHeaders.IF_MATCH, publishedEtag)
                 .retrieve().toBodilessEntity();
         assertThat(deleted.getStatusCode()).isEqualTo(HttpStatus.NO_CONTENT);
         assertThat(context.getBean(FakePipelineDraftStore.class).get("draft-p1")).isEmpty();
