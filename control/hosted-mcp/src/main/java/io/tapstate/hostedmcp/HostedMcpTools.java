@@ -25,7 +25,7 @@ final class HostedMcpTools {
             "List Cluster-local snapshot Source connection profiles configured by the operator without disclosing credentials.",
             Map.of());
 
-    private static final List<Operation> OPERATIONS = List.of(
+    private static final List<Operation> FULL_OPERATIONS = List.of(
             ControlOperations.SOURCE_LIST,
             ControlOperations.SOURCE_GET,
             SOURCE_PROFILE_LIST,
@@ -40,6 +40,11 @@ final class HostedMcpTools {
             ControlOperations.PIPELINE_DRAFT_PREVIEW,
             ControlOperations.PIPELINE_DRAFT_PUBLISH);
 
+    private static final List<Operation> READ_ONLY_OPERATIONS = List.of(
+            ControlOperations.SOURCE_LIST,
+            ControlOperations.PIPELINE_LIST,
+            ControlOperations.PIPELINE_DRAFT_LIST);
+
     private static final System.Logger LOG = System.getLogger(HostedMcpTools.class.getName());
     private static final String TYPE = "type";
     private static final String TYPE_STRING = "string";
@@ -51,7 +56,7 @@ final class HostedMcpTools {
     private static final String PIPELINE_DRAFT_ID_DESC = "Pipeline draft identifier";
     private static final Map<Operation, String> DESCRIPTIONS = Map.of(
             ControlOperations.SOURCE_GET,
-            "Read one Source's connector, mode, optional description, table selectors, and contentHash "
+            "Read one Source's connector, optional mode, optional description, table selectors, and contentHash "
                     + "without disclosing connection settings or credentials.",
             ControlOperations.SOURCE_CREATE,
             "Create one snapshot Source from an operator-configured Cluster connection profile, optionally "
@@ -81,17 +86,27 @@ final class HostedMcpTools {
                     + "Requires workload:write. Refuses republishing over an existing Pipeline and never starts "
                     + "execution or contacts connectors.");
     private final HostedMcpAccess access;
+    private final List<Operation> operations;
 
     HostedMcpTools(HostedMcpAccess access) {
+        this(access, FULL_OPERATIONS);
+    }
+
+    private HostedMcpTools(HostedMcpAccess access, List<Operation> operations) {
         this.access = Objects.requireNonNull(access, "access");
+        this.operations = List.copyOf(Objects.requireNonNull(operations, "operations"));
     }
 
-    static boolean supports(String tool) {
-        return OPERATIONS.stream().anyMatch(operation -> name(operation).equals(tool));
+    static HostedMcpTools readOnly(HostedMcpAccess access) {
+        return new HostedMcpTools(access, READ_ONLY_OPERATIONS);
     }
 
-    static boolean requiresWrite(String tool) {
-        return OPERATIONS.stream()
+    boolean supports(String tool) {
+        return operations.stream().anyMatch(operation -> name(operation).equals(tool));
+    }
+
+    boolean requiresWrite(String tool) {
+        return operations.stream()
                 .filter(operation -> name(operation).equals(tool))
                 .findFirst()
                 .map(operation -> operation.scope() == Scope.WRITE)
@@ -99,7 +114,7 @@ final class HostedMcpTools {
     }
 
     List<SyncToolSpecification> specifications() {
-        return OPERATIONS.stream().map(operation -> {
+        return operations.stream().map(operation -> {
             McpSchema.Tool tool = McpSchema.Tool.builder(name(operation))
                     .description(description(operation))
                     .inputSchema(inputSchema(operation))

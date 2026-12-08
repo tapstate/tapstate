@@ -22,10 +22,12 @@ import tools.jackson.databind.json.JsonMapper;
 final class HostedMcpRequestFilter extends OncePerRequestFilter {
     private static final int MAX_BODY_BYTES = 262_144;
     private final HostedMcpCredentialVerifier credentials;
+    private final HostedMcpTools tools;
     private final JsonMapper json;
 
-    HostedMcpRequestFilter(HostedMcpCredentialVerifier credentials, JsonMapper json) {
+    HostedMcpRequestFilter(HostedMcpCredentialVerifier credentials, HostedMcpTools tools, JsonMapper json) {
         this.credentials = credentials;
+        this.tools = tools;
         this.json = json;
     }
 
@@ -64,7 +66,7 @@ final class HostedMcpRequestFilter extends OncePerRequestFilter {
             method = message.get("method").asString();
             if ("tools/call".equals(method)) {
                 tool = message.path("params").path("name").asString(null);
-                if (!HostedMcpTools.supports(tool)) {
+                if (!tools.supports(tool)) {
                     response.sendError(400);
                     return;
                 }
@@ -83,7 +85,7 @@ final class HostedMcpRequestFilter extends OncePerRequestFilter {
             refuse(response);
             return;
         }
-        if ("tools/call".equals(method) && HostedMcpTools.requiresWrite(tool)
+        if ("tools/call".equals(method) && tools.requiresWrite(tool)
                 && !verified.hasScope(HostedMcpCredentialVerifier.WRITE_SCOPE)) {
             response.setStatus(403);
             response.setHeader("WWW-Authenticate",

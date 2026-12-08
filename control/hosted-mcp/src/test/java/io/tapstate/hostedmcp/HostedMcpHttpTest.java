@@ -65,34 +65,39 @@ class HostedMcpHttpTest {
     }
 
     @Test
-    void discoversOnlyHostedCatalogWithoutBackendHandshake() throws Exception {
+    void discoversOnlyReadOnlyListCatalogForReadAccessFallback() throws Exception {
         HttpResponse<String> response = post(LIST, credential(LIST, "tools/list", null, CLUSTER), "2025-11-25");
         assertThat(response.statusCode()).isEqualTo(200);
-        assertThat(response.body())
-                .contains("source_list", "source_get", "source_profile_list",
-                        "source_create", "source_update",
-                        "pipeline_list", "pipeline_get",
-                        "pipeline_draft_list", "pipeline_draft_get",
-                        "pipeline_draft_create", "pipeline_draft_replace",
-                        "pipeline_draft_preview", "pipeline_draft_publish")
-                .doesNotContain("artifact_apply", "artifact_delete", "pipeline_start",
-                        "pipeline_stop", "storage_", "connection_", "data_browser_");
+        var tools = new tools.jackson.databind.ObjectMapper().readTree(response.body()).path("result").path("tools");
+        java.util.List<String> names = new java.util.ArrayList<>();
+        for (var tool : tools) {
+            names.add(tool.path("name").asString());
+        }
+        assertThat(names).containsExactlyInAnyOrder("source_list", "pipeline_list", "pipeline_draft_list");
+        assertThat(response.body()).doesNotContain(
+                "source_get", "source_profile_list", "source_create", "source_update",
+                "pipeline_get", "pipeline_draft_get", "pipeline_draft_create", "pipeline_draft_replace",
+                "pipeline_draft_preview", "pipeline_draft_publish",
+                "artifact_apply", "artifact_delete", "pipeline_start",
+                "pipeline_stop", "storage_", "connection_", "data_browser_");
         assertThat(response.headers().firstValue("Mcp-Session-Id")).isEmpty();
     }
 
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(strings = {
-            "source_create", "source_update",
-            "pipeline_draft_create", "pipeline_draft_replace", "pipeline_draft_publish"
+            "source_get", "source_profile_list", "source_create", "source_update",
+            "pipeline_get", "pipeline_draft_get", "pipeline_draft_create",
+            "pipeline_draft_replace", "pipeline_draft_preview", "pipeline_draft_publish"
     })
-    void challengesReadOnlyCredentialsCallingAnyHostedWriteTool(String tool) throws Exception {
+    void refusesToolsOutsideReadOnlyFallbackForReadAndWriteTokens(String tool) throws Exception {
         byte[] body = ("{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\","
                 + "\"params\":{\"name\":\"" + tool + "\",\"arguments\":{}}}")
                 .getBytes(java.nio.charset.StandardCharsets.UTF_8);
-        HttpResponse<String> response = post(body, credential(body, "tools/call", tool, CLUSTER), "2025-11-25");
-        assertThat(response.statusCode()).isEqualTo(403);
-        assertThat(response.headers().firstValue("WWW-Authenticate"))
-                .contains("Bearer error=\"insufficient_scope\", scope=\"workload:read workload:write\"");
+        assertThat(post(body, credential(body, "tools/call", tool, CLUSTER), "2025-11-25").statusCode())
+                .isEqualTo(400);
+        String writeToken = credential(body, "tools/call", tool, CLUSTER,
+                claims -> claims.claim("scope", List.of("workload:read", "workload:write")));
+        assertThat(post(body, writeToken, "2025-11-25").statusCode()).isEqualTo(400);
     }
 
     @Test

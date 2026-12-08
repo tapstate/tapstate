@@ -690,6 +690,64 @@ class HostedMcpAuthoringTest {
                 Map.of("id", "cdc_existing", "expectedContentHash", cdcHash, "profileId", "pilot-mysql"),
                 ControlError.MALFORMED_REQUEST);
         assertThat(CanonicalHash.of(artifacts.get("cdc_existing").orElseThrow())).isEqualTo(cdcHash);
+
+        artifacts.seed(new SourceResource("connection_only", null, "mysql",
+                Map.of("host", SECRET_HOST, "port", 3306, "database", "orders",
+                        "username", "pilot", "password", SECRET_PASSWORD),
+                null, null, null, null, Map.of()));
+        String connectionOnlyHash = CanonicalHash.of(artifacts.get("connection_only").orElseThrow());
+        @SuppressWarnings("unchecked")
+        Map<String, Object> connectionOnlyView = (Map<String, Object>) directAccess.execute(
+                readReq, io.tapstate.control.core.ControlOperations.SOURCE_GET, Map.of("id", "connection_only"));
+        assertThat(connectionOnlyView)
+                .containsEntry("id", "connection_only")
+                .containsEntry("connector", "mysql")
+                .containsEntry("contentHash", connectionOnlyHash)
+                .doesNotContainKey("mode");
+        assertRefused(directAccess, writeReq, io.tapstate.control.core.ControlOperations.SOURCE_UPDATE,
+                Map.of("id", "connection_only", "expectedContentHash", connectionOnlyHash, "description", "blocked"),
+                ControlError.MALFORMED_REQUEST);
+        assertRefused(directAccess, writeReq, io.tapstate.control.core.ControlOperations.SOURCE_UPDATE,
+                Map.of("id", "connection_only", "expectedContentHash", connectionOnlyHash, "profileId", "pilot-mysql"),
+                ControlError.MALFORMED_REQUEST);
+        SourceResource unchangedSupplier = (SourceResource) artifacts.get("connection_only").orElseThrow();
+        assertThat(unchangedSupplier.mode()).isNull();
+        assertThat(CanonicalHash.of(unchangedSupplier)).isEqualTo(connectionOnlyHash);
+    }
+
+    @Test
+    void discoversFullHostedCatalogWithoutBackendHandshake() throws Exception {
+        byte[] listBody = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}"
+                .getBytes(StandardCharsets.UTF_8);
+        HttpResponse<String> response = post(listBody,
+                credential(listBody, "tools/list", null, List.of("workload:read"), CLUSTER_A));
+        assertThat(response.statusCode()).isEqualTo(200);
+        List<String> toolNames = new ArrayList<>();
+        for (JsonNode tool : json.readTree(response.body()).path("result").path("tools")) {
+            toolNames.add(tool.path("name").asString());
+        }
+        assertThat(toolNames).containsExactlyInAnyOrder(
+                "source_list", "source_get", "source_profile_list",
+                "source_create", "source_update",
+                "pipeline_list", "pipeline_get",
+                "pipeline_draft_list", "pipeline_draft_get",
+                "pipeline_draft_create", "pipeline_draft_replace",
+                "pipeline_draft_preview", "pipeline_draft_publish");
+        assertThat(response.body()).doesNotContain("artifact_apply", "artifact_delete", "pipeline_start",
+                "pipeline_stop", "storage_", "connection_", "data_browser_");
+        assertThat(response.headers().firstValue("Mcp-Session-Id")).isEmpty();
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {
+            "source_create", "source_update",
+            "pipeline_draft_create", "pipeline_draft_replace", "pipeline_draft_publish"
+    })
+    void challengesReadOnlyCredentialsCallingAnyHostedWriteTool(String tool) throws Exception {
+        HttpResponse<String> response = callTool(tool, Map.of(), List.of("workload:read"), CLUSTER_A);
+        assertThat(response.statusCode()).isEqualTo(403);
+        assertThat(response.headers().firstValue("WWW-Authenticate"))
+                .contains("Bearer error=\"insufficient_scope\", scope=\"workload:read workload:write\"");
     }
 
     private static void assertRefused(HostedMcpAccess access, HostedMcpCredentialVerifier.VerifiedRequest request,
@@ -737,7 +795,7 @@ class HostedMcpAuthoringTest {
     private static String credential(byte[] body, String method, String tool, List<String> scopes, String cluster)
             throws Exception {
         Instant now = clock.instant();
-        JWTClaimsSet claims = new JWTClaimsSet.Builder()
+        JWTClaimsSet.Builder claimsBuilder = new JWTClaimsSet.Builder()
                 .issuer(ISSUER)
                 .subject("user-a")
                 .audience("urn:tapstate:cloud:mcp:cluster:" + cluster)
@@ -749,9 +807,11 @@ class HostedMcpAuthoringTest {
                 .claim("profile", HostedMcpCredentialVerifier.PROFILE)
                 .claim("scope", scopes)
                 .claim("mcp_method", method)
-                .claim("mcp_tool", tool)
-                .claim("body_sha256", HostedMcpCredentialVerifier.digest(body))
-                .build();
+                .claim("body_sha256", HostedMcpCredentialVerifier.digest(body));
+        if (tool != null) {
+            claimsBuilder.claim("mcp_tool", tool);
+        }
+        JWTClaimsSet claims = claimsBuilder.build();
         SignedJWT jwt = new SignedJWT(new JWSHeader.Builder(JWSAlgorithm.RS256)
                 .type(new JOSEObjectType("tapstate-mcp+jwt")).keyID("test-key").build(), claims);
         jwt.sign(new RSASSASigner((RSAPrivateKey) KEYS.getPrivate()));

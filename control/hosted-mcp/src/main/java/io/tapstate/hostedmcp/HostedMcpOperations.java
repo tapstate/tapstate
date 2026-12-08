@@ -272,7 +272,7 @@ public final class HostedMcpOperations implements HostedMcpAccess {
 
     private SourceInput buildUpdatedSourceInput(String id, Map<String, Object> args, SourceView current,
             HostedMcpSourceProfile profile, List<SourceTableDraft> requestedTables) {
-        if (current.mode() != null && !SNAPSHOT.equals(current.mode())) {
+        if (!SNAPSHOT.equals(current.mode())) {
             throw malformed("hosted source updates support snapshot Sources only");
         }
         String connector;
@@ -405,7 +405,9 @@ public final class HostedMcpOperations implements HostedMcpAccess {
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("id", view.id());
         body.put(CONNECTOR, view.connector());
-        body.put("mode", view.mode() == null ? SNAPSHOT : view.mode());
+        if (view.mode() != null) {
+            body.put("mode", view.mode());
+        }
         if (view.metadata() != null && view.metadata().description() != null) {
             body.put(DESCRIPTION, view.metadata().description());
         }

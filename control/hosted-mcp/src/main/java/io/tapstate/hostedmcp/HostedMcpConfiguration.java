@@ -48,14 +48,25 @@ public class HostedMcpConfiguration {
     }
 
     @Bean
+    HostedMcpTools hostedMcpTools(ObjectProvider<HostedMcpAccess> accessProvider,
+            ObjectProvider<HostedMcpReadAccess> readsProvider) {
+        HostedMcpAccess access = accessProvider.getIfAvailable();
+        if (access != null) {
+            return new HostedMcpTools(access);
+        }
+        return HostedMcpTools.readOnly(adaptReadAccess(readsProvider.getObject()));
+    }
+
+    @Bean
     @Order(-1)
-    SecurityFilterChain hostedMcpSecurity(HttpSecurity http, HostedMcpCredentialVerifier verifier) throws Exception {
+    SecurityFilterChain hostedMcpSecurity(HttpSecurity http, HostedMcpCredentialVerifier verifier,
+            HostedMcpTools tools) throws Exception {
         http.securityMatcher("/mcp")
                 .csrf(AbstractHttpConfigurer::disable).formLogin(AbstractHttpConfigurer::disable)
                 .httpBasic(AbstractHttpConfigurer::disable).logout(AbstractHttpConfigurer::disable)
                 .requestCache(AbstractHttpConfigurer::disable)
                 .sessionManagement(sessions -> sessions.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
-                .addFilterAfter(new HostedMcpRequestFilter(verifier, JsonMapper.builder().build()),
+                .addFilterAfter(new HostedMcpRequestFilter(verifier, tools, JsonMapper.builder().build()),
                         SecurityContextHolderFilter.class)
                 .authorizeHttpRequests(authorize -> authorize.anyRequest().permitAll());
         return http.build();
@@ -73,14 +84,11 @@ public class HostedMcpConfiguration {
     }
 
     @Bean(destroyMethod = "close")
-    McpStatelessSyncServer hostedMcpServer(HttpServletStatelessServerTransport transport,
-            ObjectProvider<HostedMcpAccess> accessProvider,
-            ObjectProvider<HostedMcpReadAccess> readsProvider) {
-        HostedMcpAccess access = accessProvider.getIfAvailable(() -> adaptReadAccess(readsProvider.getObject()));
+    McpStatelessSyncServer hostedMcpServer(HttpServletStatelessServerTransport transport, HostedMcpTools tools) {
         return McpServer.sync(transport).serverInfo("tapstate-hosted", "1")
                 .requestTimeout(Duration.ofSeconds(20))
                 .immediateExecution(true)
-                .tools(new HostedMcpTools(access).specifications()).build();
+                .tools(tools.specifications()).build();
     }
 
     @Bean
