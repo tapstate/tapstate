@@ -40,6 +40,7 @@ public final class PipelineConverger {
 
     private final DesiredStore desired;
     private final StateStore state;
+    private final StateStore.UnscopedStopAdmissions unscopedStops;
     private final LifecycleActuator actuator;
     private final Clock clock;
     private final RebuildAdmission rebuilds;
@@ -78,6 +79,8 @@ public final class PipelineConverger {
         this.requirePreparedState = requirePreparedState;
         this.desired = Objects.requireNonNull(desired, "desired");
         this.state = Objects.requireNonNull(state, "state");
+        this.unscopedStops = !requirePreparedState && state instanceof StateStore.UnscopedStopAdmissions admissions
+                ? admissions : null;
         this.actuator = Objects.requireNonNull(actuator, "actuator");
         this.clock = Objects.requireNonNull(clock, "clock");
         this.rebuilds = Objects.requireNonNull(rebuilds, "rebuilds");
@@ -150,21 +153,19 @@ public final class PipelineConverger {
         // nobody asked for those and a run that ends on its own still has somewhere to carry on from.
         boolean purgeState = intent.get().purgeState();
         boolean reassemble = intent.get().reassemble();
-        Optional<CheckpointDoc> actualDoc = state.read(pipelineId);
+        var stopReading = unscopedStops == null ? Optional.<StateStore.UnscopedStopAdmissions.Reading>empty()
+                : unscopedStops.readForStopAdmission(pipelineId);
+        Optional<CheckpointDoc> actualDoc = unscopedStops == null ? state.read(pipelineId)
+                : stopReading.map(StateStore.UnscopedStopAdmissions.Reading::checkpoint);
         PipelineState actual = actualDoc.map(doc -> StateJson.parse(doc.stateJson())).orElse(null);
-        // The one intent that is carried out once rather than held true: a start superseding a stop
-        // this side never got to read. It is owed only while the actual state still stands where it
-        // stood when the intent was written -- and carrying it out is itself a fenced write, so the
-        // epoch moves and the instruction is spent by having happened. Nothing has to come back and
-        // take it off the intent, which is as well, because intent is the control layer's to write.
-        //
-        // An epoch that has already moved on is not a lost instruction: it means the stop was
-        // converged after all, and then what is wanted is exactly the ordinary start below.
+        // A legacy Stop admission advances the fence while leaving the original execution in place.
+        // A Start stamped during those admissions still needs to replace that execution.
         Long stampedAt = intent.get().rebuiltAtStateEpoch();
         // A native clearing operation is consumed only by CONFIG successor completion, which clears
         // purgeState. An earlier STOP may have moved the CACHE epoch without finishing replacement.
         boolean nativeClearingStart = requirePreparedState && target == PipelineState.RUNNING && purgeState;
-        boolean rebuildOwed = nativeClearingStart || intent.get().rebuildOwedAt(actualDoc.orElse(null));
+        boolean rebuildOwed = nativeClearingStart || intent.get().rebuildOwedAt(actualDoc.orElse(null))
+                || reassemble && stampedAt != null && stopReading.filter(reading -> reading.covers(stampedAt)).isPresent();
         boolean rebuild = nativeClearingStart || reassemble && (stampedAt == null || rebuildOwed);
 
         if (durableStop != null && actualDoc.isPresent()) {
@@ -226,14 +227,18 @@ public final class PipelineConverger {
             }
             var original = actualDoc.orElseThrow();
             if (actual == PipelineState.STOPPED) return ConvergeResult.converged(original);
-            return stopUnscoped(pipelineId, intent.orElseThrow(), original);
+            return stopUnscoped(pipelineId, intent.orElseThrow(), original,
+                    stopReading.map(StateStore.UnscopedStopAdmissions.Reading::firstAdmissionEpoch).orElse(null));
         }
         return driveTo(pipelineId, target, true, actualDoc.orElse(null), purgeState, rebuild,
                 rebuildOwed || clearRetainedState);
     }
 
-    private ConvergeResult stopUnscoped(String id, DesiredState intent, CheckpointDoc original) {
-        var admitted = state.compareAndSwap(id, original.epoch(), original.stateJson(), clock.instant());
+    private ConvergeResult stopUnscoped(String id, DesiredState intent, CheckpointDoc original, Long firstAdmissionEpoch) {
+        var admitted = unscopedStops == null
+                ? state.compareAndSwap(id, original.epoch(), original.stateJson(), clock.instant())
+                : unscopedStops.admitStop(new StateStore.UnscopedStopAdmissions.Reading(original, firstAdmissionEpoch),
+                        clock.instant());
         if (!(admitted instanceof CasOutcome.Applied applied)) return ConvergeResult.superseded();
         if (desired.read(id).filter(intent::equals).isEmpty()) return ConvergeResult.superseded();
         try {

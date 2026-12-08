@@ -1817,15 +1817,15 @@
     },
     {
       "id": "mongo.store.pipeline_state",
-      "resourceVersion": 1,
-      "proposalVersion": 1,
+      "resourceVersion": 2,
+      "proposalVersion": 2,
       "kind": "COLLECTION",
       "layer": "LEGACY",
       "database": "STORE",
       "physicalNames": [
         "pipeline_state"
       ],
-      "responsibility": "Actual durable Pipeline checkpoint/state in its original scope.",
+      "responsibility": "Actual durable Pipeline checkpoint/state in its original scope. An unscoped Stop admission retains the first admission epoch and resulting checkpoint epoch in the same compare-and-swap as the epoch advance. Consecutive admissions retain the first epoch. A replacement START recorded at an epoch covered by those admissions remains owed. An ordinary transition consumes the receipt in its checkpoint compare-and-swap. A pre-existing writer that advances the checkpoint epoch makes any old receipt ineligible. Readers accept checkpoints without a receipt.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoStateStore"
       ],
@@ -1834,9 +1834,10 @@
       ],
       "recovery": "legacy-preserve",
       "consistency": "legacy",
-      "growth": "Scales with the resource population; retain necessary history/references, reject unsupported loss instead of discarding required facts for budget.",
+      "growth": "Scales with the resource population. Retain necessary history/references, reject unsupported loss instead of discarding required facts for budget. One optional Stop admission receipt of two BSON int64 fields per Pipeline checkpoint. No extra collection, index, or attempt history.",
       "evidence": [
-        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/SystemCollectionsReconciliationIT.java"
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/SystemCollectionsReconciliationIT.java",
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoStateStoreIT.java"
       ]
     },
     {

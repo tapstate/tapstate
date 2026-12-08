@@ -195,6 +195,30 @@ class PipelineConvergerTest {
     }
 
     @Test
+    void anUnscopedStopAdmissionDoesNotConsumeAConcurrentRestart() {
+        converge(RUNNING);
+        long epoch = state.read("p1").orElseThrow().epoch();
+        actuator.reset();
+        desired.save(new DesiredState("p1", STOPPED, REV));
+        AtomicBoolean accepted = new AtomicBoolean();
+        state.onBeforeSwap(() -> {
+            if (accepted.compareAndSet(false, true)) {
+                desired.save(new DesiredState("p1", RUNNING, REV, true, null, true, epoch));
+            }
+        });
+
+        assertThat(converger.converge("p1").status()).isEqualTo(SUPERSEDED);
+        assertThat(state.read("p1").orElseThrow().epoch()).isEqualTo(epoch + 1);
+        assertThat(actuator.calls()).isEmpty();
+
+        var successor = new PipelineConverger(desired, state, actuator, Clock.fixed(T0, ZoneOffset.UTC));
+        assertThat(successor.converge("p1").status()).isEqualTo(CONVERGED);
+        assertThat(successor.converge("p1").status()).isEqualTo(CONVERGED);
+        assertThat(actuator.calls()).containsExactly("stop:p1:purge", "start:p1");
+        assertThat(state.read("p1").orElseThrow().epoch()).isEqualTo(epoch + 2);
+    }
+
+    @Test
     void anOldCleanupFailureCannotFailOrStopTheReplacement() {
         converge(RUNNING);
         actuator.reset();

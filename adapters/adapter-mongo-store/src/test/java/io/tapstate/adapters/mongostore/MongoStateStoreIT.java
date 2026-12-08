@@ -104,6 +104,66 @@ class MongoStateStoreIT {
     }
 
     @Test
+    void stopAdmissionsSurviveReopenAndAnOrdinaryTransitionConsumesTheReceipt() {
+        String uri = REPLICA_SET.getReplicaSetUrl();
+        String db = REPLICA_SET.database("tapstate");
+        try (var originalClient = MongoClients.create(uri); var successorClient = MongoClients.create(uri)) {
+            var rows = originalClient.getDatabase(db).getCollection("checkpoints");
+            rows.drop();
+            var original = new MongoStateStore(rows);
+            var successor = new MongoStateStore(successorClient.getDatabase(db).getCollection("checkpoints"));
+            original.create(PIPELINE, "RUNNING", T0);
+            var legacy = original.readForStopAdmission(PIPELINE).orElseThrow();
+            assertThat(legacy.firstAdmissionEpoch()).isNull();
+
+            assertThat(original.admitStop(legacy, T0.plusSeconds(1))).isInstanceOf(CasOutcome.Applied.class);
+            var admitted = successor.readForStopAdmission(PIPELINE).orElseThrow();
+            assertThat(admitted.checkpoint().epoch()).isEqualTo(1L);
+            assertThat(admitted.checkpoint().stateJson()).isEqualTo("RUNNING");
+            assertThat(admitted.firstAdmissionEpoch()).isZero();
+            assertThat(successor.admitStop(legacy, T0.plusSeconds(2))).isEqualTo(new CasOutcome.Fenced(1L));
+            assertThat(successor.admitStop(admitted, T0.plusSeconds(2))).isInstanceOf(CasOutcome.Applied.class);
+
+            var retried = original.readForStopAdmission(PIPELINE).orElseThrow();
+            assertThat(retried.checkpoint().epoch()).isEqualTo(2L);
+            assertThat(retried.firstAdmissionEpoch()).isZero();
+            assertThat(retried.covers(0L)).isTrue();
+            assertThat(retried.covers(1L)).isTrue();
+            assertThat(retried.covers(2L)).isFalse();
+            assertThat(original.compareAndSwap(PIPELINE, 2, "RUNNING", T0.plusSeconds(3)))
+                    .isInstanceOf(CasOutcome.Applied.class);
+            var consumed = successor.readForStopAdmission(PIPELINE).orElseThrow();
+            assertThat(consumed.checkpoint().epoch()).isEqualTo(3L);
+            assertThat(consumed.firstAdmissionEpoch()).isNull();
+            assertThat(rows.find(new Document("_id", PIPELINE)).first()).doesNotContainKey("unscopedStopAdmission");
+        }
+    }
+
+    @Test
+    void anOlderWriterAdvancingTheEpochInvalidatesARetainedAdmission() {
+        try (var client = MongoClients.create(REPLICA_SET.getReplicaSetUrl())) {
+            var rows = client.getDatabase(REPLICA_SET.database("tapstate")).getCollection("checkpoints");
+            rows.drop();
+            var store = new MongoStateStore(rows);
+            store.create(PIPELINE, "RUNNING", T0);
+            assertThat(store.admitStop(store.readForStopAdmission(PIPELINE).orElseThrow(), T0.plusSeconds(1)))
+                    .isInstanceOf(CasOutcome.Applied.class);
+
+            assertThat(rows.updateOne(new Document("_id", PIPELINE).append("epoch", 1L),
+                    new Document("$inc", new Document("epoch", 1L))).getModifiedCount()).isOne();
+            var advanced = store.readForStopAdmission(PIPELINE).orElseThrow();
+            assertThat(advanced.checkpoint().epoch()).isEqualTo(2L);
+            assertThat(advanced.firstAdmissionEpoch()).isNull();
+
+            assertThat(store.admitStop(advanced, T0.plusSeconds(3))).isInstanceOf(CasOutcome.Applied.class);
+            var admitted = store.readForStopAdmission(PIPELINE).orElseThrow();
+            assertThat(admitted.checkpoint().epoch()).isEqualTo(3L);
+            assertThat(admitted.firstAdmissionEpoch()).isEqualTo(2L);
+            assertThat(admitted.covers(0L)).isFalse();
+        }
+    }
+
+    @Test
     void compareAndSwapWithAStaleEpochIsFencedAndDoesNotOverwrite() {
         withStore(store -> {
             store.create(PIPELINE, "{\"state\":\"NEW\"}", T0);
