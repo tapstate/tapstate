@@ -1,5 +1,6 @@
 package io.tapstate.hostedmcp;
 
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
@@ -29,15 +30,17 @@ public final class HostedMcpSourceProfiles {
         if (profiles.isEmpty()) {
             return EMPTY;
         }
+        List<HostedMcpSourceProfile> validated = new ArrayList<>(profiles.size());
+        for (HostedMcpSourceProfile profile : profiles) {
+            validated.add(Objects.requireNonNull(profile, "profile"));
+        }
+        validated.sort(Comparator.comparing(HostedMcpSourceProfile::id));
         Map<String, HostedMcpSourceProfile> map = new LinkedHashMap<>();
-        profiles.stream()
-                .sorted(Comparator.comparing(HostedMcpSourceProfile::id))
-                .forEach(profile -> {
-                    Objects.requireNonNull(profile, "profile");
-                    if (map.putIfAbsent(profile.id(), profile) != null) {
-                        throw new IllegalArgumentException("Duplicate hosted MCP source profile id: " + profile.id());
-                    }
-                });
+        for (HostedMcpSourceProfile profile : validated) {
+            if (map.putIfAbsent(profile.id(), profile) != null) {
+                throw new IllegalArgumentException("Duplicate hosted MCP source profile id: " + profile.id());
+            }
+        }
         return new HostedMcpSourceProfiles(map);
     }
 

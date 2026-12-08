@@ -615,6 +615,10 @@ class HostedMcpAuthoringTest {
         assertThat(validOrOn).containsEntry("revision", 1L);
         assertThat(drafts.get("valid_or_on").orElseThrow().wizard().related().getFirst().relation().orOn())
                 .containsExactly(Map.of("childId", "parentId"));
+        assertRefused(directAccess, writeReq, io.tapstate.control.core.ControlOperations.PIPELINE_DRAFT_REPLACE,
+                Map.of("pipelineId", "valid_or_on", "expectedRevision", Long.MAX_VALUE, "mode", "wizard",
+                        "wizard", Map.of()),
+                PipelineDraftError.REVISION_CONFLICT);
 
         var nestedProfile = new HostedMcpSourceProfile("nested-db", "mysql",
                 Map.of("nested", Map.of("k", "v"), "items", List.of("a", "b")), "   ");
@@ -631,6 +635,10 @@ class HostedMcpAuthoringTest {
         org.assertj.core.api.Assertions.assertThatThrownBy(() ->
                 HostedMcpSourceProfiles.of(List.of(nestedProfile, nestedProfile)))
                 .isInstanceOf(IllegalArgumentException.class);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                HostedMcpSourceProfiles.of(java.util.Arrays.asList(nestedProfile, null)))
+                .isInstanceOf(NullPointerException.class)
+                .hasMessage("profile");
     }
 
     @Test

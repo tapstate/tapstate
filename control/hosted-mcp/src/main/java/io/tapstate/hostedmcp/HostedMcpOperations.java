@@ -344,8 +344,9 @@ public final class HostedMcpOperations implements HostedMcpAccess {
             Map<String, Object> args) {
         String pipelineId = requiredText(args, PIPELINE_ID);
         long expectedRevision = positiveLong(args, "expectedRevision");
+        long candidateRevision = expectedRevision == Long.MAX_VALUE ? expectedRevision : expectedRevision + 1;
         PipelineDraft replacement = HostedMcpDraftJson.readForReplace(
-                json, args, pipelineId, expectedRevision + 1, request.subject());
+                json, args, pipelineId, candidateRevision, request.subject());
         enforceWriteDeadline(request);
         try {
             PipelineDraftService.WriteResult outcome = drafts.saveDraft(
