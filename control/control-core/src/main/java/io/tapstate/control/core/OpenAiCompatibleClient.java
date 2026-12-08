@@ -338,7 +338,7 @@ public final class OpenAiCompatibleClient implements AiProviderClient {
                     + "For a concrete request to create or change the pipeline, return a proposal by calling propose_pipeline. "
                     + "Copy the complete currentWizard and change only the requested fields. Preserve existing IDs, root source, table, keys, relations, transforms, and an unfinished destination unless the user asks to change them. "
                     + "candidateWizard must use the complete Builder view shape: root, relations, transforms, destinationSourceId, destinationTable, and destinationWriteMode. "
-                    + "Each relation is a nested Builder relation node with id, source, table, type (flatten, sub_array, or sub_doc), primaryKey (the canonical child row key fields; required on every relation, non-empty for sub_array and sub_doc, and may be an empty array for flatten), conditions (one childKey/parentKey pair per join key), transforms, and children. Do not set legacy arrayKey for new relations. "
+                    + "Each relation is a nested Builder relation node with id, source, table, type (flatten, sub_array, sub_doc, or existing sub_rollup), primaryKey (the canonical child row key fields; required on every relation, non-empty for new sub_array and sub_doc relations, and may be an empty array for flatten; preserve existing relations' type, primaryKey, and arrayKey untouched unless editing that relation), conditions (one childKey/parentKey pair per join key), transforms, and children. Do not set legacy arrayKey for new relations. "
                     + "Use type sub_array for one-to-many relationships; put the complete composite relationship in conditions, pairing every child field with its parent field. Put further related tables in children under their actual parent relation. "
                     + "For a map transform, config.map.fields is an array of {id, outputField, ruleType, value}; use ruleType rename and value $<sourceField> to copy a source field, and set passthroughUnlisted to true to keep every other field. "
                     + "Preserve config.map.softDelete exactly when present, including when fields is empty, unless the user asks to change or remove it. Use no leading or trailing whitespace for a new marker name. Remove the property to clear the soft-delete marker. "
@@ -450,10 +450,10 @@ public final class OpenAiCompatibleClient implements AiProviderClient {
         properties.put("id", string);
         properties.put(WIZARD_SOURCE, string);
         properties.put(WIZARD_TABLE, string);
-        properties.put("type", Map.of(JSON_TYPE, JSON_STRING, "enum", List.of("flatten", "sub_array", "sub_doc"),
-                JSON_DESCRIPTION, "Use sub_array for one-to-many relationships."));
+        properties.put("type", Map.of(JSON_TYPE, JSON_STRING, "enum", List.of("flatten", "sub_array", "sub_doc", "sub_rollup"),
+                JSON_DESCRIPTION, "Use sub_array for one-to-many relationships. Preserve sub_rollup on existing rollup relations; do not create new sub_rollup relations."));
         properties.put(WIZARD_PRIMARY_KEY, schemaArray(string,
-                "Canonical child row key fields (compiles to embed[].key). Required on every relation; provide the child table's key fields for sub_array and sub_doc relations, or an empty array for flatten when no key is needed."));
+                "Canonical child row key fields (compiles to embed[].key). Required on every relation; provide the child table's key fields for new sub_array and sub_doc relations, or an empty array for flatten. Preserve existing relations' primaryKey (including [] on flatten, sub_rollup, or legacy arrayKey-only relations) unless editing that relation."));
         properties.put("arrayKey", schemaArray(string,
                 "Deprecated legacy array identity fields. Omit for new relations and use primaryKey instead."));
         properties.put("targetField", string);

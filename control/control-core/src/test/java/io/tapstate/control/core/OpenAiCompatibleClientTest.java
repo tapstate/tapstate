@@ -807,7 +807,9 @@ class OpenAiCompatibleClientTest {
                     .contains("destinationMatchFields", "destinationMatchFieldsByTable",
                             "Unlike YAML DSL", "clears default match_fields only",
                             "setting destinationMatchFieldsByTable to an empty object",
-                            "required on every relation", "empty array for flatten",
+                            "required on every relation", "non-empty for new sub_array and sub_doc",
+                            "preserve existing relations' type, primaryKey, and arrayKey",
+                            "empty array for flatten",
                             "Do not set legacy arrayKey for new relations");
             List<Map<String, Object>> tools = (List<Map<String, Object>>) request.get("tools");
             Map<String, Object> function = (Map<String, Object>) tools.getFirst().get("function");
@@ -836,11 +838,17 @@ class OpenAiCompatibleClientTest {
                 assertThat((List<String>) relation.get("required"))
                         .contains("primaryKey")
                         .doesNotContain("arrayKey");
+                Map<String, Object> relationType = (Map<String, Object>) relationProperties.get("type");
+                assertThat((List<String>) relationType.get("enum"))
+                        .containsExactly("flatten", "sub_array", "sub_doc", "sub_rollup");
+                assertThat(String.valueOf(relationType.get("description")))
+                        .contains("Preserve sub_rollup", "do not create new sub_rollup");
                 Map<String, Object> primaryKey = (Map<String, Object>) relationProperties.get("primaryKey");
                 assertThat(primaryKey).containsEntry("type", "array")
                         .containsEntry("items", Map.of("type", "string"));
                 assertThat(String.valueOf(primaryKey.get("description")))
-                        .contains("embed[].key", "Required on every relation", "sub_array", "flatten");
+                        .contains("embed[].key", "Required on every relation", "new sub_array and sub_doc",
+                                "Preserve existing relations' primaryKey", "flatten");
                 Map<String, Object> arrayKey = (Map<String, Object>) relationProperties.get("arrayKey");
                 assertThat(arrayKey).containsEntry("type", "array")
                         .containsEntry("items", Map.of("type", "string"));

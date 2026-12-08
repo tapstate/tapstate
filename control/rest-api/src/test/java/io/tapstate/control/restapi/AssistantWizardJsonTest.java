@@ -256,6 +256,101 @@ class AssistantWizardJsonTest {
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("arrayKey");
     }
+
+    @Test void preservesRollupShapeRollupFieldsTrackKeyChangesAndLegacyArrayKeyOnUnrelatedEdits() {
+        Map<String, Object> rollupSpec = Map.of("item_count", Map.of("count", true));
+        Map<String, Object> rollupRelation = new LinkedHashMap<>();
+        rollupRelation.put("shape", "rollup");
+        rollupRelation.put("path", null);
+        rollupRelation.put("key", List.of());
+        rollupRelation.put("arrayKey", List.of("item_id"));
+        rollupRelation.put("rollup", rollupSpec);
+        rollupRelation.put("trackKeyChanges", false);
+        rollupRelation.put("on", List.of(Map.of("childField", "order_id", "parentField", "id")));
+
+        Map<String, Object> arrayRelation = new LinkedHashMap<>();
+        arrayRelation.put("shape", "array");
+        arrayRelation.put("path", "items");
+        arrayRelation.put("key", List.of("line_id"));
+        arrayRelation.put("arrayKey", List.of());
+        arrayRelation.put("rollup", rollupSpec);
+        arrayRelation.put("trackKeyChanges", true);
+        arrayRelation.put("on", List.of(Map.of("childField", "order_id", "parentField", "id")));
+
+        Map<String, Object> original = Map.of(
+                "root", Map.of("id", "root", "sourceId", "src", "table", "orders", "key", List.of("id"), "preTransforms", List.of()),
+                "related", List.of(
+                        Map.of("id", "item_stats", "parentId", "root", "sourceId", "src", "table", "order_items",
+                                "relation", rollupRelation, "preTransforms", List.of()),
+                        Map.of("id", "item_rows", "parentId", "root", "sourceId", "src", "table", "order_items",
+                                "relation", arrayRelation, "preTransforms", List.of())),
+                "transforms", List.of(),
+                "output", Map.of("kind", "atlas", "config", Map.of(
+                        "sourceId", "dst", "table", "orders", "inputTable", "orders", "writeMode", "upsert")));
+
+        Map<String, Object> providerView = AssistantWizardJson.view(original);
+        List<Object> relations = AssistantWizardJson.list(providerView.get("relations"));
+        Map<String, Object> statsView = AssistantWizardJson.object(relations.getFirst());
+        assertThat(statsView)
+                .containsEntry("type", "sub_rollup")
+                .containsEntry("primaryKey", List.of())
+                .containsEntry("arrayKey", List.of("item_id"))
+                .doesNotContainKey("trackKeyChanges");
+
+        providerView.put("destinationTable", "orders_enriched");
+        Map<String, Object> wired = AssistantWizardJson.wire(providerView, original);
+        List<Object> wiredRows = AssistantWizardJson.list(wired.get("related"));
+        assertThat(AssistantWizardJson.object(AssistantWizardJson.object(wiredRows.getFirst()).get("relation")))
+                .isEqualTo(rollupRelation);
+        assertThat(AssistantWizardJson.object(AssistantWizardJson.object(wiredRows.getLast()).get("relation")))
+                .isEqualTo(arrayRelation);
+
+        Map<String, Object> candidate = AssistantWizardJson.candidateView(wired);
+        Map<String, Object> candidateStats = AssistantWizardJson.object(
+                AssistantWizardJson.list(candidate.get("relations")).getFirst());
+        assertThat(candidateStats)
+                .containsEntry("type", "sub_rollup")
+                .containsEntry("arrayKey", List.of("item_id"))
+                .containsEntry("trackKeyChanges", false);
+        assertThat(AssistantWizardJson.wire(candidate, original)).isEqualTo(wired);
+
+        // If a model still projects an existing rollup as sub_doc with blank targetField, restore rollup intact.
+        Map<String, Object> downgradedStats = new LinkedHashMap<>(statsView);
+        downgradedStats.put("type", "sub_doc");
+        downgradedStats.put("targetField", "");
+        downgradedStats.remove("arrayKey");
+        Map<String, Object> downgradedView = new LinkedHashMap<>(providerView);
+        downgradedView.put("relations", List.of(downgradedStats, relations.getLast()));
+        Map<String, Object> restored = AssistantWizardJson.wire(downgradedView, original);
+        assertThat(AssistantWizardJson.object(AssistantWizardJson.object(
+                AssistantWizardJson.list(restored.get("related")).getFirst()).get("relation")))
+                .isEqualTo(rollupRelation);
+
+        // An intentional conversion from rollup to sub_doc with a concrete targetField becomes object without rollup.
+        Map<String, Object> convertedStats = new LinkedHashMap<>(statsView);
+        convertedStats.put("type", "sub_doc");
+        convertedStats.put("targetField", "summary_doc");
+        convertedStats.put("primaryKey", List.of("item_id"));
+        Map<String, Object> convertedView = new LinkedHashMap<>(providerView);
+        convertedView.put("relations", List.of(convertedStats, relations.getLast()));
+        Map<String, Object> convertedRelation = AssistantWizardJson.object(AssistantWizardJson.object(
+                AssistantWizardJson.list(AssistantWizardJson.wire(convertedView, original).get("related")).getFirst())
+                .get("relation"));
+        assertThat(convertedRelation)
+                .containsEntry("shape", "object")
+                .containsEntry("path", "summary_doc")
+                .containsEntry("arrayKey", List.of())
+                .containsEntry("trackKeyChanges", false)
+                .doesNotContainKey("rollup");
+
+        Map<String, Object> invalidTypeStats = new LinkedHashMap<>(statsView);
+        invalidTypeStats.put("type", "unknown_kind");
+        Map<String, Object> invalidTypeView = new LinkedHashMap<>(providerView);
+        invalidTypeView.put("relations", List.of(invalidTypeStats));
+        assertThatThrownBy(() -> AssistantWizardJson.wire(invalidTypeView, original))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("invalid relation kind");
+    }
     @Test void mapTransformsRoundTripLiteralRenameComputeAndDeleteValues() {
         Map<String, Object> wizard = Map.of("root", Map.of("id", "root", "sourceId", "orders", "table", "orders", "key", List.of("id"), "preTransforms", List.of()),
                 "related", List.of(),

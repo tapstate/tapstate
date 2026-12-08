@@ -1203,6 +1203,79 @@ class PipelineAssistantControllerTest {
         invalidMode.put("destinationMatchFields", List.of("tenant_id", "order_no"));
         assertThat(controller.validate("orders", 1, invalidMode)).containsEntry("valid", false);
     }
+
+    @Test void preservesRollupRelationWithLegacyArrayKeyAndTrackKeyChangesAcrossUnrelatedFilterEdit() {
+        var store = new PipelineApiTest.FakePipelineDraftStore();
+        PipelineDraft base = new PipelineDraft("orders", 1, 1, PipelineDraft.Mode.WIZARD, "Orders", null, null,
+                new PipelineDraft.Wizard(
+                        new PipelineDraft.Root("root", "src", "orders", List.of("id"), List.of()),
+                        List.of(new PipelineDraft.Related("item_stats", "root", "src", "order_items",
+                                new PipelineDraft.Relation(
+                                        List.of(new PipelineDraft.FieldPair("order_id", "id")),
+                                        PipelineDraft.Shape.ROLLUP,
+                                        null,
+                                        List.of(),
+                                        List.of("item_id"),
+                                        Map.of("item_count", Map.of("count", true)),
+                                        Boolean.FALSE),
+                                List.of())),
+                        List.of(),
+                        new PipelineDraft.Output("atlas", Map.of(
+                                "sourceId", "dst", "table", "orders", "writeMode", "upsert"))),
+                null, null, null, Instant.EPOCH, Instant.EPOCH, "author");
+        store.create(base);
+        var artifacts = new PipelineApiTest.FakeArtifactStore();
+        artifacts.seed("version: tapstate/v1\nkind: source\nid: src\nconnector: mysql\nmode: cdc\nconfig: {}\n");
+        artifacts.seed("version: tapstate/v1\nkind: source\nid: dst\nconnector: mongodb\nconfig: {}\n");
+        var ordersTable = new io.tapstate.spi.store.SourceTable("orders",
+                List.of(new io.tapstate.spi.store.SourceField("id", "bigint", io.tapstate.core.common.TapstateType.INT64)),
+                List.of("id"), List.of());
+        var itemsTable = new io.tapstate.spi.store.SourceTable("order_items",
+                List.of(
+                        new io.tapstate.spi.store.SourceField("item_id", "bigint", io.tapstate.core.common.TapstateType.INT64),
+                        new io.tapstate.spi.store.SourceField("order_id", "bigint", io.tapstate.core.common.TapstateType.INT64)),
+                List.of("item_id"), List.of());
+        var schema = new DiscoveredSourceModel("src", "mysql", 1,
+                new io.tapstate.spi.store.SourceModel(List.of(ordersTable, itemsTable)));
+        SchemaStore schemaStore = new SchemaStore() {
+            public void save(DiscoveredSourceModel ignored) { throw new AssertionError("must not write schema"); }
+            public Optional<DiscoveredSourceModel> get(String id) { return "src".equals(id) ? Optional.of(schema) : Optional.empty(); }
+        };
+        var audit = new AuditGate(new PipelineApiTest.RecordingAuditStore(), Clock.systemUTC());
+        var services = new PipelineApiTest.TestApp();
+        var apply = new ApplyService(TapstateCatalog::load, artifacts, audit, schemaStore,
+                PlanAdvisories.none(), SchemaDerivation.none());
+        var beans = new DefaultListableBeanFactory();
+        beans.registerSingleton("drafts", new PipelineDraftService(store, services.artifactQueryService(artifacts), audit, apply));
+        beans.registerSingleton("schemas", new io.tapstate.control.core.SourceSchemaQueryService(artifacts, schemaStore));
+        var mapper = JsonMapper.builder().build();
+        var controller = new PipelineAssistantController(beans.getBeanProvider(PipelineDraftService.class),
+                beans.getBeanProvider(io.tapstate.control.core.SourceProjectionService.class),
+                beans.getBeanProvider(io.tapstate.control.core.SourceSchemaQueryService.class), null,
+                new OpenAiCompatibleClient(), mapper);
+
+        Map<String, Object> proposal = new java.util.LinkedHashMap<>(AssistantWizardJson.view(
+                AssistantWizardJson.object(PipelineDraftJson.write(mapper, base).get("wizard"))));
+        Map<String, Object> root = new java.util.LinkedHashMap<>(AssistantWizardJson.object(proposal.get("root")));
+        root.put("transforms", List.of(Map.of(
+                "id", "positive-orders", "name", "filter", "type", "filter", "enabled", true,
+                "config", Map.of("filter", Map.of("expr", "after.id > 0")))));
+        proposal.put("root", root);
+
+        Map<String, Object> result = controller.validate("orders", 1, proposal);
+        assertThat(result).containsEntry("valid", true);
+        Map<String, Object> candidateRelation = AssistantWizardJson.object(
+                AssistantWizardJson.list(AssistantWizardJson.object(result.get("candidateWizard")).get("relations"))
+                        .getFirst());
+        assertThat(candidateRelation)
+                .containsEntry("type", "sub_rollup")
+                .containsEntry("primaryKey", List.of())
+                .containsEntry("arrayKey", List.of("item_id"))
+                .containsEntry("trackKeyChanges", false);
+        String afterDsl = String.valueOf(AssistantWizardJson.object(result.get("diff")).get("after"));
+        assertThat(afterDsl)
+                .contains("as: rollup", "arrayKey: [item_id]", "item_count:", "trackKeyChanges: false", "after.id > 0");
+    }
     @Test void unfinishedDestinationStillAllowsAFilterProposalWithoutSaving() {
         var store = new PipelineApiTest.FakePipelineDraftStore();
         var configured = draft();

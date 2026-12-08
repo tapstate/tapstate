@@ -23,6 +23,15 @@ final class AssistantWizardJson {
     private static final String PRE_TRANSFORMS = "preTransforms";
     private static final String FLATTEN = "flatten";
     private static final String SUB_ARRAY = "sub_array";
+    private static final String SUB_DOC = "sub_doc";
+    private static final String SUB_ROLLUP = "sub_rollup";
+    private static final String ARRAY_SHAPE = "array";
+    private static final String OBJECT_SHAPE = "object";
+    private static final String ROLLUP = "rollup";
+    private static final String SHAPE = "shape";
+    private static final String PATH = "path";
+    private static final String RELATION = "relation";
+    private static final String TRACK_KEY_CHANGES = "trackKeyChanges";
     private static final String ARRAY_KEY = "arrayKey";
     private static final String CHILD_FIELD = "childField";
     private static final String PARENT_KEY = "parentKey";
@@ -202,22 +211,30 @@ final class AssistantWizardJson {
         List<Map<String, Object>> result = new ArrayList<>();
         for (var row : rows) {
             if (!parent.equals(row.get("parentId"))) continue;
-            Map<String, Object> relation = object(row.get("relation"));
+            Map<String, Object> relation = object(row.get(RELATION));
             List<Object> on = list(relation.get("on"));
             Map<String, Object> first = on.isEmpty() ? Map.of() : object(on.getFirst());
             Map<String, Object> node = new LinkedHashMap<>();
             node.put("id", row.get("id")); node.put(SOURCE, row.get(SOURCE_ID)); node.put(TABLE, row.get(TABLE));
-            node.put("type", switch (text(relation.get("shape"))) { case "flat" -> FLATTEN; case "array" -> SUB_ARRAY; default -> "sub_doc"; });
+            node.put("type", switch (text(relation.get(SHAPE))) {
+                case "flat" -> FLATTEN;
+                case ARRAY_SHAPE -> SUB_ARRAY;
+                case ROLLUP -> SUB_ROLLUP;
+                default -> SUB_DOC;
+            });
             node.put(PRIMARY_KEY, list(relation.get("key")));
             List<Object> arrayKey = list(relation.get(ARRAY_KEY));
             if (!arrayKey.isEmpty()) node.put(ARRAY_KEY, arrayKey);
-            node.put("targetField", text(relation.get("path")));
+            node.put("targetField", text(relation.get(PATH)));
             node.put("key", text(first.get(CHILD_FIELD))); node.put(PARENT_KEY, text(first.get(PARENT_FIELD)));
             node.put("parentTable", table); node.put("preProcessing", List.of());
             node.put(CONDITIONS, on.stream().map(AssistantWizardJson::object).map(pair -> Map.of(
                     CHILD_KEY, text(pair.get(CHILD_FIELD)), PARENT_KEY, text(pair.get(PARENT_FIELD)), "parentTable", table, "operator", "=")).toList());
             if (includeFallbacks && relation.containsKey(OR_ON)) {
                 node.put("fallbackGroups", fallbackGroups(list(relation.get(OR_ON))));
+            }
+            if (includeFallbacks && relation.get(TRACK_KEY_CHANGES) instanceof Boolean trackKeyChanges) {
+                node.put(TRACK_KEY_CHANGES, trackKeyChanges);
             }
             node.put(TRANSFORMS, readTransforms(row.get(PRE_TRANSFORMS)));
             node.put("children", readRelated(rows, text(row.get("id")), text(row.get(TABLE)) + " · " + row.get("id"),
@@ -246,7 +263,7 @@ final class AssistantWizardJson {
         String rootId = rootId(oldRoot);
         List<Map<String, Object>> related = new ArrayList<>();
         writeRelated(list(view.get("relations")), rootId, related, 0);
-        retainFallbacks(original, related);
+        retainUnmodeledRelationFields(original, related);
         Map<String, Object> oldOutput = object(original.get(OUTPUT));
         Map<String, Object> output = new LinkedHashMap<>(object(oldOutput.get(CONFIG)));
         output.put(SOURCE_ID, text(view.get("destinationSourceId"))); output.put(TABLE, text(view.get("destinationTable")));
@@ -296,17 +313,35 @@ final class AssistantWizardJson {
         }
     }
 
-    private static void retainFallbacks(Map<String, Object> original, List<Map<String, Object>> related) {
-        Map<String, Object> byId = new LinkedHashMap<>();
+    private static void retainUnmodeledRelationFields(Map<String, Object> original, List<Map<String, Object>> related) {
+        Map<String, Map<String, Object>> byId = new LinkedHashMap<>();
         for (Object raw : list(original.get("related"))) {
             var row = object(raw);
-            Object alternatives = object(row.get("relation")).get(OR_ON);
-            if (alternatives != null) byId.put(text(row.get("id")), alternatives);
+            byId.put(text(row.get("id")), object(row.get(RELATION)));
         }
         for (var row : related) {
-            Object alternatives = byId.get(text(row.get("id")));
-            if (alternatives != null) object(row.get("relation")).put(OR_ON, alternatives);
+            Map<String, Object> previous = byId.get(text(row.get("id")));
+            if (previous != null) retainRelationFields(previous, object(row.get(RELATION)));
         }
+    }
+
+    private static void retainRelationFields(Map<String, Object> previous, Map<String, Object> current) {
+        if (previous.get(OR_ON) != null) current.put(OR_ON, previous.get(OR_ON));
+        if (previous.get(TRACK_KEY_CHANGES) != null) current.put(TRACK_KEY_CHANGES, previous.get(TRACK_KEY_CHANGES));
+        if (ROLLUP.equals(text(previous.get(SHAPE)))
+                && OBJECT_SHAPE.equals(text(current.get(SHAPE)))
+                && text(current.get(PATH)).isBlank()) {
+            current.put(SHAPE, ROLLUP);
+            current.put(PATH, null);
+            current.put(ARRAY_KEY, list(previous.get(ARRAY_KEY)));
+        }
+        if (previous.get(ROLLUP) != null && holdsRows(text(current.get(SHAPE)))) {
+            current.put(ROLLUP, previous.get(ROLLUP));
+        }
+    }
+
+    private static boolean holdsRows(String shape) {
+        return ARRAY_SHAPE.equals(shape) || ROLLUP.equals(shape);
     }
     private static Map<String, Object> retainedConfigs(Map<String, Object> original,
             Map<String, Object> root, List<Map<String, Object>> related) {
@@ -337,24 +372,25 @@ final class AssistantWizardJson {
     private static void writeRelatedNode(Map<String, Object> node, String parent, List<Map<String, Object>> rows, int depth) {
         if (rows.size() >= PipelineDraftCompiler.MAX_WIZARD_RELATIONS) throw new IllegalArgumentException("too many relations");
         String type = text(node.get("type"));
-        if (!List.of(FLATTEN, SUB_ARRAY, "sub_doc").contains(type)) throw new IllegalArgumentException("invalid relation kind");
+        if (!List.of(FLATTEN, SUB_ARRAY, SUB_DOC, SUB_ROLLUP).contains(type)) throw new IllegalArgumentException("invalid relation kind");
         String id = candidateId(node.get("id"));
         Map<String, Object> row = new LinkedHashMap<>();
         row.put("id", id);
         row.put("parentId", parent);
         row.put(SOURCE_ID, text(node.get(SOURCE)));
         row.put(TABLE, text(node.get(TABLE)));
-        row.put("relation", relation(node, type));
+        row.put(RELATION, relation(node, type));
         row.put(PRE_TRANSFORMS, writeTransforms(node.get(TRANSFORMS)));
         rows.add(row);
         writeRelated(list(node.get("children")), id, rows, depth + 1);
     }
     private static Map<String, Object> relation(Map<String, Object> node, String type) {
+        String shape = relationShape(type);
         Map<String, Object> value = new LinkedHashMap<>();
-        value.put("shape", relationShape(type));
-        value.put("path", type.equals(FLATTEN) ? null : text(node.get("targetField")));
+        value.put(SHAPE, shape);
+        value.put(PATH, type.equals(FLATTEN) || type.equals(SUB_ROLLUP) ? null : text(node.get("targetField")));
         value.put("key", list(node.get(PRIMARY_KEY)));
-        value.put(ARRAY_KEY, type.equals(SUB_ARRAY) ? list(node.get(ARRAY_KEY)) : List.of());
+        value.put(ARRAY_KEY, holdsRows(shape) ? list(node.get(ARRAY_KEY)) : List.of());
         value.put("on", relationConditions(node).stream().map(AssistantWizardJson::object)
                 .map(condition -> Map.of(CHILD_FIELD, text(condition.get(CHILD_KEY)),
                         PARENT_FIELD, text(condition.get(PARENT_KEY)))).toList());
@@ -363,8 +399,9 @@ final class AssistantWizardJson {
     private static String relationShape(String type) {
         return switch (type) {
             case FLATTEN -> "flat";
-            case SUB_ARRAY -> "array";
-            default -> "object";
+            case SUB_ARRAY -> ARRAY_SHAPE;
+            case SUB_ROLLUP -> ROLLUP;
+            default -> OBJECT_SHAPE;
         };
     }
     private static List<Object> relationConditions(Map<String, Object> node) {
