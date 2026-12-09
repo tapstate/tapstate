@@ -19,6 +19,13 @@ public interface SrsChainStore {
                 .map(state -> state.servingTables().contains(table)).orElse(false);
     }
 
+    /** Returns the published subset of the requested page for status display. */
+    default Set<String> servingTables(String chain, String captureId, Set<String> candidates) {
+        return load(chain).filter(state -> captureId.equals(state.captureId()))
+                .map(state -> state.servingTables().stream().filter(candidates::contains)
+                        .collect(java.util.stream.Collectors.toUnmodifiableSet())).orElse(Set.of());
+    }
+
     default Optional<SrsRetentionPolicy> retentionPolicy(String chain) { return Optional.empty(); }
 
     record TrimOnlyChain(String chain, String captureId, SrsRetentionPolicy policy) {}

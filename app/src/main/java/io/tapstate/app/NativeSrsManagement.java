@@ -73,11 +73,11 @@ final class NativeSrsManagement implements SrsManagementViews {
         var identities = page.stream().map(table -> identity(saved, capture, table.name())).toList();
         var settings = configuration.srsReplicaSettings().getAll(identities);
         var controls = bound.cache().srsReplicaControls(scope(), active).loadAll(identities.stream().map(this::physical).toList());
-        var chain = boundCapture == null ? null : srs.get().chains().load(boundCapture.chainId()).orElse(null);
-        var serving = chain == null ? Set.<String>of() : chain.servingTables();
+        var names = page.stream().map(SourceTable::name).collect(java.util.stream.Collectors.toUnmodifiableSet());
+        var serving = boundCapture == null ? Set.<String>of()
+                : srs.get().chains().servingTables(boundCapture.chainId(), capture, names);
         var rings = new HashMap<String, String>();
-        for (var table : page) if (serving.contains(table.name()))
-            rings.put(table.name(), SrsRingbuffer.ringName(chain.miningChainId(), table.name()));
+        for (String table : serving) rings.put(table, SrsRingbuffer.ringName(boundCapture.chainId(), table));
         var times = srs.get().log().lastDurableTimes(Set.copyOf(rings.values()));
         var result = new ArrayList<Table>(page.size());
         for (var id : identities) {

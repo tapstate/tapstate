@@ -126,6 +126,22 @@ public final class MongoSrsChainStore implements SrsChainStore {
                 .projection(new Document("_id", 1)).first() != null);
     }
 
+    @Override public Set<String> servingTables(String chain, String captureId, Set<String> candidates) {
+        requireName(chain);
+        if (candidates.isEmpty()) return Set.of();
+        var match = new Document("_id", chain).append("formatVersion", 1)
+                .append("cacheIncarnation", scope.cacheIncarnation()).append("captureId", captureId)
+                .append("recoveryControl", new Document("$exists", false))
+                .append("servingTables", new Document("$type", "array"));
+        var wanted = new Document("$literal", List.copyOf(candidates));
+        var project = new Document("servingTables", new Document("$setIntersection", List.of("$servingTables", wanted)));
+        return transaction(session -> {
+            var row = SystemCollections.SRS_CHAINS.on(database).aggregate(session,
+                    List.of(new Document("$match", match), new Document("$project", project))).first();
+            return row == null ? Set.of() : tableSet(row.get("servingTables"));
+        });
+    }
+
     @Override public Optional<SrsRetentionPolicy> retentionPolicy(String chain) {
         requireName(chain);
         return transaction(session -> {
