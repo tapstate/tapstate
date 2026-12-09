@@ -595,8 +595,8 @@ class NativeSrsManagementIT {
 
         Map<?, ?> ready(String table, String capture) {
             String path = SOURCE_PATH + "/replicas/" + table + "?capture=" + capture;
-            await().atMost(BOUND).untilAsserted(() -> assertThat(get(path)).containsEntry("state", "READY"));
-            return get(path);
+            return await().atMost(BOUND).ignoreException(HttpClientErrorException.NotFound.class)
+                    .until(() -> get(path), replica -> "READY".equals(replica.get("state")));
         }
 
         void command(String command) { post("/api/pipelines/" + PIPELINE + ":" + command, Map.of()); }
