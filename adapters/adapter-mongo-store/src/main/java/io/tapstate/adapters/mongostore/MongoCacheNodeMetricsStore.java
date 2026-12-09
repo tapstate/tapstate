@@ -1,5 +1,6 @@
 package io.tapstate.adapters.mongostore;
 
+import com.mongodb.client.ClientSession;
 import com.mongodb.client.model.BulkWriteOptions;
 import com.mongodb.client.model.UpdateOneModel;
 import com.mongodb.client.model.UpdateOptions;
@@ -19,6 +20,7 @@ import java.util.Date;
 import java.util.List;
 import java.util.Objects;
 import java.util.Set;
+import java.util.function.Function;
 import java.util.stream.Collectors;
 import org.bson.Document;
 
@@ -79,7 +81,7 @@ public final class MongoCacheNodeMetricsStore {
         // Session commands inherit the transaction timeout. Only out-of-session metadata probes
         // apply an individual timeout from the remaining allowance.
         var budget = new MongoReadBudget(allowance).withoutCallbackRetries();
-        access.nodeMetricsTransaction(budget, true, session -> {
+        Function<ClientSession, Void> append = session -> {
             var graphs = SystemCollections.CACHE_PIPELINE_EXECUTION_GRAPHS.on(access.database);
             graphs.updateOne(session, graphFilter, graphUpdate, new UpdateOptions().upsert(true));
             if (!writes.isEmpty()) {
@@ -87,7 +89,13 @@ public final class MongoCacheNodeMetricsStore {
                 rows.bulkWrite(session, writes, new BulkWriteOptions().ordered(true));
             }
             return null;
-        });
+        };
+        try {
+            access.nodeMetricsTransaction(budget, true, append);
+        } catch (MongoReadBudget.MaintenanceConflict conflict) {
+            // Retry one known-aborted transaction under the same deadline and fresh owner proof.
+            access.nodeMetricsTransaction(budget, true, append);
+        }
     }
 
     public Page<GraphEntry> graphs(Instant from, Instant to, int limit, Duration allowance) {

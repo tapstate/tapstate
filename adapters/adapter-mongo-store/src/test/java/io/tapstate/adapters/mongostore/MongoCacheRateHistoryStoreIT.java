@@ -63,6 +63,33 @@ class MongoCacheRateHistoryStoreIT {
     private static final Instant T0 = Instant.now().truncatedTo(ChronoUnit.MILLIS);
     private static RateSample sample(long seconds, long count) { return new RateSample("orders", T0.plusSeconds(seconds), Map.of("records.out", count), Map.of("orders", 3L), T0.minusSeconds(100)); }
 
+    @Test void retriesAnAbortedNodeHistoryAppendWithoutDuplicatingTheFacts() {
+        withFixture(Duration.ofDays(15), f -> {
+            f.domain().prepareNodeMetrics(BUSINESS, ACTIVE);
+            var start = T0.truncatedTo(ChronoUnit.MINUTES);
+            var end = start.plus(PipelineNodeMetrics.WINDOW);
+            var execution = new PipelineNodeMetrics.Execution(1, 2);
+            var node = new PipelineNodeMetrics.Node("map", PipelineNodeMetrics.NodeKind.TRANSFORM);
+            var graph = new PipelineNodeMetrics.Graph(execution, "config-1", start, List.of(node), List.of());
+            var counts = new PipelineNodeMetrics.Counts(1L, 1L, 1L, null, null);
+            var minute = new PipelineNodeMetrics.Minute(execution, node.id(), "collector", start, start, end,
+                    counts, List.of());
+            var writer = f.domain().pipelineNodeMetrics(SCOPE, WorkloadClaimFence.from(f.claim()), ACTIVE);
+            var namespace = SystemCollections.CACHE_PIPELINE_EXECUTION_GRAPHS.on(f.database()).getNamespace();
+            failpoint(f.client(), new Document("failCommands", List.of("update"))
+                    .append("namespace", namespace.getFullName()).append("errorCode", 112));
+            try {
+                writer.append(graph, end, List.of(minute), Duration.ofSeconds(2));
+            } finally {
+                clearFailpoint(f.client());
+            }
+            var reader = f.domain().pipelineNodeMetrics(SCOPE, null, ACTIVE);
+            var result = reader.select(start, end, execution, List.of(node.id()), 2, Duration.ofSeconds(2));
+            assertThat(result.executions()).containsExactly(new MongoCacheNodeMetricsStore.GraphEntry(graph, end));
+            assertThat(result.minutes()).containsExactly(minute);
+        });
+    }
+
     @Test void nodeMetricsPrepareAdditivelyAndKeepOriginalRateHistoryAndRunIdentity() {
         withFixture(Duration.ofDays(15), f -> {
             var original = sample(0, 1);
