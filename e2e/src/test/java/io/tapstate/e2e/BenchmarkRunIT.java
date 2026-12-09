@@ -560,7 +560,7 @@ class BenchmarkRunIT {
                         evidence.phase("startup", startup);
                         boolean nodeCalibration = Boolean.getBoolean(NODE_CALIBRATION_PROPERTY)
                                 && NODE_CALIBRATION_CASES.contains(text(definition, "id"));
-                        Long nodeCalibrationCpuBefore = nodeCalibration ? processCpuNanos(server.pid()) : null;
+                        ProcessCpu nodeCalibrationCpuBefore = nodeCalibration ? processCpu(server.pid()) : null;
                         try {
                             if (operators != null) {
                                 operatorRun(entry, prepared, control, sourceDb, targetDb, operators, evidence, hot,
@@ -654,7 +654,7 @@ class BenchmarkRunIT {
     }
 
     private static Map<String, Object> readNodeHistoryEvidence(RealProcessServer server,
-            ControlPlane control, Evidence evidence, Long cpuBeforeNanos) throws Exception {
+            ControlPlane control, Evidence evidence, ProcessCpu before) throws Exception {
         Instant from = Instant.ofEpochMilli(((Number) evidence.result.get("started_epoch_ms")).longValue());
         Instant to = Instant.now();
         String pipeline = URLEncoder.encode(PIPELINE, StandardCharsets.UTF_8);
@@ -663,7 +663,7 @@ class BenchmarkRunIT {
         URI endpoint = server.baseUrl().resolve("/api/pipelines/" + pipeline
                 + "/metrics/node-history?from=" + fromQuery + "&to=" + toQuery);
 
-        Long cpuAfterNanos = processCpuNanos(server.pid());
+        ProcessCpu after = processCpu(server.pid());
         var client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(3)).build();
         var request = HttpRequest.newBuilder(endpoint)
                 .timeout(Duration.ofSeconds(10))
@@ -684,24 +684,56 @@ class BenchmarkRunIT {
         if (response.statusCode() >= 200 && response.statusCode() < 300) {
             result.put("response", nodeHistoryResponse(response.body(), control.credential()));
         }
-        result.put("op_cpu_before_workload_nanos", cpuBeforeNanos);
-        result.put("op_cpu_after_workload_nanos", cpuAfterNanos);
-        result.put("op_cpu_delta_nanos", cpuBeforeNanos == null || cpuAfterNanos == null
-                ? null : Math.max(0, cpuAfterNanos - cpuBeforeNanos));
-        result.put("op_cpu_source", "ProcessHandle.Info.totalCpuDuration");
+        boolean comparable = before != null && after != null && before.source().equals(after.source())
+                && after.nanos() >= before.nanos();
+        result.put("op_cpu_before_workload_nanos", before == null ? null : before.nanos());
+        result.put("op_cpu_after_workload_nanos", after == null ? null : after.nanos());
+        result.put("op_cpu_delta_nanos", comparable ? after.nanos() - before.nanos() : null);
+        result.put("op_cpu_source", comparable ? before.source() : null);
         result.put("op_cpu_scope", "workload through target readback and existing post-run diagnostics, sampled before node-history GET");
         return result;
     }
 
-    private static Long processCpuNanos(long pid) {
+    private record ProcessCpu(long nanos, String source) {}
+
+    private static ProcessCpu processCpu(long pid) {
         try {
-            return ProcessHandle.of(pid)
-                    .flatMap(process -> process.info().totalCpuDuration())
-                    .map(Duration::toNanos)
-                    .orElse(null);
+            var observed = ProcessHandle.of(pid).flatMap(process -> process.info().totalCpuDuration());
+            if (observed.isPresent()) return new ProcessCpu(observed.orElseThrow().toNanos(), "ProcessHandle.Info.totalCpuDuration");
         } catch (SecurityException | UnsupportedOperationException unavailable) {
+            // Try the local system process listing when the JVM cannot expose these timings.
+        }
+
+        try {
+            var ps = new ProcessBuilder("/bin/ps", "-p", Long.toString(pid), "-o", "time=")
+                    .redirectError(ProcessBuilder.Redirect.DISCARD).start();
+            if (!ps.waitFor(2, java.util.concurrent.TimeUnit.SECONDS)) {
+                ps.destroyForcibly();
+                return null;
+            }
+            if (ps.exitValue() != 0) return null;
+            try (var output = ps.getInputStream()) {
+                String elapsed = new String(output.readNBytes(64), StandardCharsets.US_ASCII).strip();
+                return elapsed.isBlank() ? null : new ProcessCpu(psCpuNanos(elapsed), "/bin/ps time");
+            }
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            return null;
+        } catch (IOException | IllegalArgumentException | ArithmeticException | SecurityException unavailable) {
             return null;
         }
+    }
+
+    /** Parse the CPU counter emitted by the system for a single known OP PID. */
+    private static long psCpuNanos(String elapsed) {
+        String[] daysAndClock = elapsed.split("-", -1);
+        long days = daysAndClock.length == 2 ? Long.parseLong(daysAndClock[0]) : 0;
+        String[] clock = daysAndClock[daysAndClock.length - 1].split(":", -1);
+        long wholeSeconds = days * 86_400;
+        if (clock.length == 3) wholeSeconds += Long.parseLong(clock[0]) * 3_600;
+        if (clock.length >= 2) wholeSeconds += Long.parseLong(clock[clock.length - 2]) * 60;
+        return Duration.ofSeconds(wholeSeconds).toNanos()
+                + new java.math.BigDecimal(clock[clock.length - 1]).movePointRight(9).longValueExact();
     }
 
     private static String nodeHistoryResponse(String body, String token) throws IOException {
