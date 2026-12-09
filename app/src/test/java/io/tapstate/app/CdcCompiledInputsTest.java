@@ -8,6 +8,7 @@ import io.tapstate.core.model.PipelineResource;
 import io.tapstate.runtime.engine.nest.NestSettings;
 import io.tapstate.spi.store.PipelineIntentScope;
 import io.tapstate.spi.store.SourceField;
+import io.tapstate.spi.store.SourceIndex;
 import io.tapstate.spi.store.SourceModel;
 import io.tapstate.spi.store.SourceTable;
 import java.util.List;
@@ -106,7 +107,86 @@ class CdcCompiledInputsTest {
                 """)).isEmpty();
     }
 
+    @Test
+    void theAlternateViewIdentityUsesTheSelectedColumnForUpdateAndDelete() {
+        var subjects = compile("""
+                view:
+                  id: order_view
+                  from: orders
+                  primary_key: category
+                  storage: { warm: { collection: order_view } }
+                """);
+        assertThat(subjects).hasSize(2).allSatisfy(input -> {
+            assertThat(input.requirement().step()).isEqualTo("order_view");
+            assertThat(input.requirement().path()).isEqualTo("category");
+        });
+        assertThat(subjects).extracting(input -> input.requirement().event())
+                .containsExactlyInAnyOrder(Op.UPDATE, Op.DELETE);
+    }
+
+    @Test
+    void aggregateDeleteNeedsTheMemberKeyWithoutRequiringOldMeasureValues() {
+        var subjects = compile("""
+                transforms:
+                  - id: totals
+                    type: aggregate
+                    from: orders
+                    key: [id]
+                    groupBy: { category: $category }
+                    fields: { total: { count: true } }
+                serve:
+                  from: totals
+                  sync: [{ source: sink }]
+                """);
+        assertThat(subjects).singleElement().satisfies(input -> {
+            assertThat(input.requirement().event()).isEqualTo(Op.DELETE);
+            assertThat(input.requirement().path()).isEqualTo("id");
+            assertThat(input.requirement().pathEvidence()).isEqualTo(CdcStartEvidence.PathEvidence.AVAILABLE);
+        });
+    }
+
+    @Test
+    void joinRetractionsUseEachCompiledInputAndKeepPotentialMovesUnproven() {
+        stores.artifacts().save(parser.parse("""
+                version: tapstate/v1
+                kind: source
+                id: dimension
+                connector: fixture
+                tables: [categories]
+                """));
+        var subjects = compile("[src, dimension]", """
+                transforms:
+                  - id: joined
+                    type: join
+                    from: { o: orders, c: categories }
+                    engine: builtin
+                    sql: |
+                      SELECT o.id AS order_id, c.category AS category
+                      FROM o LEFT JOIN c ON o.category = c.category
+                serve:
+                  from: joined
+                  sync: [{ source: sink }]
+                """);
+        assertThat(subjects).filteredOn(input -> input.requirement().event() == Op.DELETE)
+                .hasSize(2)
+                .anySatisfy(input -> {
+                    assertThat(input.table()).isEqualTo("orders");
+                    assertThat(input.requirement().path()).isEqualTo("id");
+                })
+                .anySatisfy(input -> {
+                    assertThat(input.table()).isEqualTo("categories");
+                    assertThat(input.requirement().path()).contains("category");
+                });
+        assertThat(subjects).filteredOn(input -> input.requirement().event() == Op.UPDATE)
+                .hasSize(2).allSatisfy(input -> assertThat(input.requirement().pathEvidence())
+                        .isEqualTo(CdcStartEvidence.PathEvidence.UNKNOWN));
+    }
+
     private List<StoreBackedDagSource.CdcStartInput> compile(String body) {
+        return compile("src", body);
+    }
+
+    private List<StoreBackedDagSource.CdcStartInput> compile(String sources, String body) {
         stores.artifacts().save(parser.parse("""
                 version: tapstate/v1
                 kind: source
@@ -124,13 +204,20 @@ class CdcCompiledInputsTest {
                 version: tapstate/v1
                 kind: pipeline
                 id: orders_flow
-                source: src
-                """ + body);
+                source: %s
+                """.formatted(sources) + body);
         var scope = new PipelineIntentScope("cluster", 1, "cache", pipeline.id(), 1);
         var table = new SourceTable("orders",
                 List.of(new SourceField("id", "integer"), new SourceField("category", "string", io.tapstate.core.common.TapstateType.STRING)),
-                List.of("id"), List.of());
+                List.of("id"), List.of(new SourceIndex(
+                        """
+                        __t__{"v":2,"key":{"category":1},"name":"category_key","unique":true}""",
+                        List.of("category"), true)));
         var reader = new StoreBackedDagSource(stores, NestSettings.defaults(), stores.artifacts());
-        return reader.cdcStartInputs(pipeline, stores.artifacts(), ignored -> new SourceModel(List.of(table)), scope);
+        var category = new SourceTable("categories",
+                List.of(new SourceField("category", "string", io.tapstate.core.common.TapstateType.STRING)),
+                List.of("category"), List.of());
+        return reader.cdcStartInputs(pipeline, stores.artifacts(),
+                source -> new SourceModel(List.of("dimension".equals(source.id()) ? category : table)), scope);
     }
 }

@@ -507,20 +507,19 @@ class CdcStartAdmissionIT {
                 Await.until("the complete INSERT to reach the sink", Duration.ofSeconds(40),
                         () -> rows.countDocuments(new Document("items", "one")) == 1,
                         () -> control.pipelineStatus(flow).toString());
-                String position = Await.answered("the complete INSERT to be acknowledged", Duration.ofSeconds(20),
+                Await.answered("the complete INSERT to be acknowledged", Duration.ofSeconds(20),
                         () -> control.durablePosition(flow, TABLE));
                 var database = cache.getDatabase(storage.cacheDatabase());
-                var initial = shared ? storedSrsConfirmation(database) : null;
+                var initial = storedConfirmation(database, shared);
                 System.setProperty(recording + ".identityOnly", "true");
                 Await.until("the existing Unwind image guard to refuse the UPDATE", Duration.ofSeconds(30),
                         () -> control.failureCode(flow).filter(TransformError.UNWIND_NEEDS_A_COMPLETE_BEFORE_IMAGE.code()::equals)
                                 .isPresent(),
                         () -> control.pipelineStatus(flow).toString());
-                assertThat(control.durablePosition(flow, TABLE)).contains(position);
+                assertThat(storedConfirmation(database, shared)).isEqualTo(initial);
                 assertThat(rows.find(new Document("id", "seed-order")).into(new ArrayList<>()))
                         .singleElement().satisfies(row -> assertThat(row.get("items")).isEqualTo("one"));
                 if (shared) {
-                    assertThat(storedSrsConfirmation(database)).isEqualTo(initial);
                     assertThat(SystemCollections.SRS_EVENTS.on(database).countDocuments(new Document("op", "u")))
                             .isOne();
                 }
@@ -532,14 +531,17 @@ class CdcStartAdmissionIT {
         }
     }
 
-    private static List<Object> storedSrsConfirmation(MongoDatabase database) {
-        var cursors = SystemCollections.CACHE_SRS_CONSUMER_OFFSETS.on(database).find().into(new ArrayList<>());
+    private static List<Object> storedConfirmation(MongoDatabase database, boolean shared) {
+        var collection = shared ? SystemCollections.CACHE_SRS_CONSUMER_OFFSETS : SystemCollections.DIRECT_CHANNEL_OFFSETS;
+        var cursors = collection.on(database).find().into(new ArrayList<>());
         assertThat(cursors).hasSize(1);
-        var cursor = cursors.getFirst();
-        var floor = cursor.getList("ringDoneThrough", Document.class);
-        var confirmed = cursor.get("progress", Document.class).getList("sinkAckedByTable", Document.class);
-        assertThat(floor).isNotEmpty();
+        var row = cursors.getFirst();
+        var cursor = row.get(shared ? "progress" : "cursor", Document.class);
+        var confirmed = cursor.getList("sinkAckedByTable", Document.class);
         assertThat(confirmed).isNotEmpty();
+        if (!shared) return List.of(cursor.get("sinkAcked", Document.class), confirmed);
+        var floor = row.getList("ringDoneThrough", Document.class);
+        assertThat(floor).isNotEmpty();
         return List.of(floor, confirmed);
     }
 

@@ -9,6 +9,7 @@ import io.tapstate.core.event.CdcEventCapability.Emission;
 import io.tapstate.core.event.Op;
 import io.tapstate.core.model.Embed;
 import io.tapstate.core.model.EmbedAs;
+import io.tapstate.core.model.FieldRule;
 import io.tapstate.core.model.FromClause;
 import io.tapstate.core.model.FromRef;
 import io.tapstate.core.model.NestRoot;
@@ -81,6 +82,27 @@ class CdcNestRequirementsTest {
             assertThat(decision(row, BeforeImage.NONE)).isEqualTo(Decision.BLOCK);
             assertThat(decision(row, BeforeImage.PARTIAL)).isEqualTo(Decision.WARN);
             assertThat(decision(row, BeforeImage.FULL)).isEqualTo(Decision.WARN);
+        });
+    }
+
+    @Test
+    void aStaticRenameBindsTrackedNestKeysToTheActualSourceColumns() {
+        var base = nested(true, false);
+        var rename = Step.inline("renamed", FromClause.list(FromRef.literal("children")),
+                new TransformBody.MapProjection(Map.of("child_id", new FieldRule.Rename("original_id"),
+                        "parent_id", new FieldRule.Rename("original_parent"))), null);
+        var aliases = FromClause.aliases(Map.of("root", FromRef.literal("parents"), "child", FromRef.literal("renamed")));
+        var step = Step.inline("assemble", aliases, base.step().body(), null);
+        var required = CdcNestRequirements.compile(step, base.topology(), List.of(rename, step), reference -> {
+            String name = ((FromRef.Literal) reference).ref();
+            return List.of(name.equals("parents") ? "actual.parents" : name.equals("children") ? "actual.children" : name);
+        }, false, (stream, columns) -> stream.equals("actual.children")
+                && columns.containsAll(List.of("original_id", "original_parent")));
+        assertThat(required).singleElement().satisfies(row -> {
+            assertThat(row.subject().stream()).isEqualTo("actual.children");
+            assertThat(row.columns()).containsExactlyInAnyOrder("original_id", "original_parent");
+            assertThat(decision(row, BeforeImage.NONE)).isEqualTo(Decision.BLOCK);
+            assertThat(decision(row, BeforeImage.FULL)).isEqualTo(Decision.PASS);
         });
     }
 
