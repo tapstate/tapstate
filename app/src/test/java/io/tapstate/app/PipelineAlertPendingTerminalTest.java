@@ -28,6 +28,7 @@ class PipelineAlertPendingTerminalTest {
         var scope=AlertEvaluationHostTest.definition("pipeline.failed").header().identity().scope();
         var rules=new ArrayList<AlertConfiguration.Definition>();var providers=new HashSet<String>();
         for(var type:catalog.types()) {
+            if (type.kind() != AlarmTypeCatalog.Kind.STATEFUL) continue;
             var header=AlertConfiguration.Header.create(AlertConfiguration.Identity.create(AlertConfiguration.Kind.RULE,scope,"builtin-"+type.id()),AlertChannelPolicy.Deployment.ON_PREM,PipelineAlertRuntimeTest.T,"operator");
             rules.add(new AlertConfiguration.Rule(header,"Rule",type.id(),type.version(),new AlertConfiguration.Resources(type.resourceKinds(),true,Set.of()),type.validatedParameters(Map.of()),null,true,null).validated(catalog).enrolled(null));providers.add(type.providerId());
         }

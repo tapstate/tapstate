@@ -185,6 +185,23 @@ class ValidationRunLifecycleTest {
         assertThat(failed.state()).isEqualTo(ValidationRunState.FAILED);assertThat(failed.retired()).isTrue();assertThat(f.localJoins).isOne();assertThat(f.created).isZero();
     }
 
+    @Test void fullHandoffCapacityRefusesTheStartWithItsOriginalDiagnostic() {
+        var f = new Fixture();
+        f.reserveRefusal = new TapstateException(ValidationError.VALUE_LIMIT_EXCEEDED,
+                Map.of("limit", "validation.successHandoffReservations"), null);
+        var status = f.lifecycle.advance();
+        assertThat(status.state()).isEqualTo(ValidationRunState.FAILED);
+        assertThat(status.retired()).isTrue();
+        assertThat(status.controlUnknown()).isFalse();
+        assertThat(status.failure()).isSameAs(f.reserveRefusal);
+        assertThat(f.starts).isEmpty();
+        assertThat(f.joinCalls).isZero();
+        assertThat(f.birthCalls).isZero();
+        assertThat(f.created).isZero();
+        f.lifecycle.advance();
+        assertThat(f.reserveCalls).isOne();
+    }
+
     private static final class Fixture implements ValidationRunLifecycle.Activation, ValidationRunLifecycle.Local, ValidationReportAdmission, ValidationControlStore {
         final ValidationRunIdentity identity = new ValidationRunIdentity(new ValidationOwner("cluster", "flow", "node", "boot", 1, 1, 1),
                 "task", UUID.randomUUID().toString(), ValidationMode.FULL, spec().fingerprint(), 1, "rules");
@@ -201,10 +218,25 @@ class ValidationRunLifecycleTest {
         @Override public void requireOwner() { if (!ownerLive) throw unknown(); }
         @Override public void requireRun() { if (sealed) throw new IllegalStateException("publication already sealed"); }
         @Override public void sealPublication() { sealed = true; }
-        @Override public void retired(ValidationRunState terminal) { assertThat(closed).isTrue(); assertThat(actual).isEqualTo(terminal); }
+        @Override public void retired(ValidationRunState terminal) {
+            if (reserveRefusal != null) {
+                assertThat(terminal).isEqualTo(ValidationRunState.FAILED);
+                return;
+            }
+            assertThat(closed).isTrue(); assertThat(actual).isEqualTo(terminal);
+        }
         @Override public void processorsExited() { processorsReturned++; }
         @Override public void drained() { dataReturned++; }
-        @Override public Reservation reserve(Start start) { assertThat(start).isEqualTo(original.admission()); if (closed) return Reservation.CLOSED; if (starts.isEmpty()) starts.add(start); return Reservation.RESERVED; }
+        TapstateException reserveRefusal;
+        int reserveCalls;
+        @Override public Reservation reserve(Start start) {
+            reserveCalls++;
+            if (reserveRefusal != null) throw reserveRefusal;
+            assertThat(start).isEqualTo(original.admission());
+            if (closed) return Reservation.CLOSED;
+            if (starts.isEmpty()) starts.add(start);
+            return Reservation.RESERVED;
+        }
         @Override public Birth open(Start start) { throw new AssertionError("snapshot required"); }
         @Override public Birth open(Open command) { birthCalls++;assertThat(command.start()).isEqualTo(original.admission()); if (closed) return Birth.CLOSED; open = true; return Birth.CREATED; }
         @Override public Closure close(Start start) { assertThat(start).isEqualTo(original.admission()); closed = true; if (loseCloseReply) { loseCloseReply = false; throw unknown(); } return Closure.CLOSED; }

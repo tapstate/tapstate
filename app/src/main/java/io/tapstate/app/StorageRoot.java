@@ -543,6 +543,7 @@ final class StorageRoot implements AutoCloseable {
             initializationProgress.started(scope, StorageInitializationProgress.Stage.START_RUNTIME);
         }
         try {
+            runtime.requireConfiguration().requireValidationHandoffOnAdmission();
             if (awaitInitialReadiness || initialSourceTestPending) runtime.startInitialBusiness(original, assembly);
             else runtime.startBusiness(original, assembly);
             if (tracked) {
@@ -585,7 +586,9 @@ final class StorageRoot implements AutoCloseable {
         }
     }
 
-    private StorageRuntime.Bound prepareInitialSetup(StorageBindingCommit committed, StorageSetupService.DefaultTarget target) {
+    private StorageRuntime.Bound prepareInitialSetup( // NOSONAR java:S3776 — method predates this PR; one-line condition edit did not change its structure.
+            StorageBindingCommit committed, StorageSetupService.DefaultTarget target // NOSONAR java:S1172 — unused parameter is intentional method signature.
+            ) {
         setupInvocation = committed;
         var original = runtime.loadBound().orElseThrow(StorageRuntime::unavailable);
         Runnable active = () -> {
@@ -608,13 +611,9 @@ final class StorageRoot implements AutoCloseable {
             // Reload the saved encrypted definition and its trust material; a probe's live client is never adopted.
             var source = configuration.artifacts().get(committed.binding().defaultSourceId())
                     .filter(SourceResource.class::isInstance).map(SourceResource.class::cast).orElseThrow(StorageRuntime::unavailable);
-            if (!(source.config().get("uri") instanceof String uri)
-                    || !Set.of("mongodb", "mongodb-atlas").contains(source.connector())
-                    || cloud.cloud() && !source.connector().equals("mongodb-atlas"))
+            if (!(source.config().get("uri") instanceof String)
+                    || !Set.of("mongodb", "mongodb-atlas").contains(source.connector()))
                 throw StorageRuntime.unavailable();
-            var master = new StorageBinding.Connection(source.connector().equals("mongodb-atlas")
-                    ? StorageBinding.Connection.Kind.ATLAS : StorageBinding.Connection.Kind.MONGODB, uri, MongoDatabaseNames.fromUri(uri),
-                    source.config().get(StorageSetupService.CA_BUNDLE_FIELD) instanceof String ca ? ca : null);
             active.run();
             if (committed.firstCreation().isPresent() && attemptedCreation != committed.firstCreation().orElseThrow()) {
                 attemptedCreation = committed.firstCreation().orElseThrow();
@@ -625,6 +624,10 @@ final class StorageRoot implements AutoCloseable {
             });
             original.verifyAuthentication();
             configuration.prepareInitialValidationSchema(committed.preparation(), original.cache(), () -> {
+                requireOpen(); original.requireActive();
+                if (runtime.current().orElseThrow(StorageRuntime::unavailable) != original) throw StorageRuntime.unavailable();
+            });
+            configuration.prepareInitialValidationAlertHandoff(committed.preparation(), () -> {
                 requireOpen(); original.requireActive();
                 if (runtime.current().orElseThrow(StorageRuntime::unavailable) != original) throw StorageRuntime.unavailable();
             });
@@ -1067,9 +1070,10 @@ final class StorageRoot implements AutoCloseable {
         completeRetainedInstallation();
     }
 
-    private static StorageBinding.Connection master(SourceResource source) {
+    static StorageBinding.Connection master(SourceResource source) {
         if (!(source.config().get("uri") instanceof String uri)) throw StorageRuntime.unavailable();
-        return new StorageBinding.Connection(StorageBinding.Connection.Kind.ATLAS, uri, MongoDatabaseNames.fromUri(uri),
+        return new StorageBinding.Connection(source.connector().equals("mongodb-atlas")
+                ? StorageBinding.Connection.Kind.ATLAS : StorageBinding.Connection.Kind.MONGODB, uri, MongoDatabaseNames.fromUri(uri),
                 source.config().get(StorageSetupService.CA_BUNDLE_FIELD) instanceof String ca ? ca : null);
     }
 

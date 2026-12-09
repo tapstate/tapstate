@@ -19,7 +19,7 @@ final class MongoAlertReads {
     private AlertStateRecord.Episode visibleEpisode(AlertStateRecord.Episode value){
         if(value.historyUntil()!=null&&!clock.instant().isBefore(value.historyUntil()))return null;
         if(value.diagnostics().status()==AlertStateRecord.DiagnosticStatus.CAPTURED&&value.diagnosticUntil()!=null&&!clock.instant().isBefore(value.diagnosticUntil()))
-            return new AlertStateRecord.Episode(value.originalBinding(),value.value(),value.policy(),value.diagnostics().prune(value.diagnosticUntil()),value.summariesHandedOff());
+            return new AlertStateRecord.Episode(value.originalBinding(),value.value(),value.policy(),value.diagnostics().prune(value.diagnosticUntil()),value.summariesHandedOff(),value.businessFields());
         return value;
     }
     private AlertIntent.Record visibleDelivery(AlertIntent.Record value) {
@@ -31,7 +31,7 @@ final class MongoAlertReads {
         return active(session,after,limit,access,null);
     }
     ActivePage active(ClientSession session,ActiveCursor after,int limit,ReadAccess access,AlarmFilter query){
-        limit(limit);Document base=scopeFilter().append("formatVersion",new Document("$in",List.of(2,3,4))).append("status","FIRING");
+        limit(limit);Document base=scopeFilter().append("formatVersion",new Document("$in",List.of(2,3,4,MongoAlertStateEnvelope.LEGACY_VALIDATION_HEAD,MongoAlertStateEnvelope.VALIDATION_HEAD))).append("status","FIRING");
         if(query!=null){
             if(query.severity()!=null)base=and(base,new Document("severityRank",rank(query.severity())));
             if(query.search()!=null&&!query.search().isBlank()){
@@ -56,7 +56,7 @@ final class MongoAlertReads {
         boolean more=raw.size()>limit;if(more)raw.removeLast();var values=new ArrayList<Stored<AlertStateRecord.Head>>();
         for(var row:raw){var key=MongoAlertStateCodec.readKey(row.get("_id",Document.class));var stored=states.loadEnvelope(session,key).orElseThrow(()->unreadable("missing-head"));values.add(new Stored<>(stored.revision(),stored.value()));}
         ActiveCursor next=null;if(more){var r=raw.getLast();next=new ActiveCursor(r.getInteger("severityRank"),r.getLong("recentSecondOrder"),r.getInteger("recentNanoOrder"),values.getLast().value().snapshot().rule().key());}
-        access.requireActive().run();return new ActivePage(count,values,next,isolated(session,SystemCollections.ALERT_INSTANCES,Set.of(2,3,4),access));
+        access.requireActive().run();return new ActivePage(count,values,next,isolated(session,SystemCollections.ALERT_INSTANCES,Set.of(2,3,4,MongoAlertStateEnvelope.LEGACY_VALIDATION_HEAD,MongoAlertStateEnvelope.VALIDATION_HEAD),access));
     }
     HistoryPage history(ClientSession s,AlarmKey key,Long after,int limit){
         limit(limit);var alarm=MongoAlertStateCodec.key(key);var range=new Document(after==null?"$gte":"$gt",new Document("alarm",alarm).append("number",after==null?1L:after))
@@ -86,13 +86,17 @@ final class MongoAlertReads {
                 .hintString("_id_").sort(new Document("_id",1)).limit(limit+1).into(new ArrayList<>());
         boolean more=raw.size()>limit;if(more)raw.removeLast();boolean isolated=false;var rows=new ArrayList<Stored<AlertIntent.Record>>();
         for(var doc:raw){if(!MongoAlertEnvelopeSupport.intent(doc)){isolated=true;continue;}
-            var value=MongoAlertDeliveryCodec.readAny(scope,doc);var r=visibleDelivery(value.value());if(!clock.instant().isBefore(r.state().retained().resultUntil()))continue;if(r.frozen().members().stream().anyMatch(m->!access.permits(m.evaluation().key())))continue;
+            var value=MongoAlertDeliveryCodec.readAny(scope,doc);var r=visibleDelivery(value.value());if(!clock.instant().isBefore(r.state().retained().resultUntil()))continue;if(!canReadDelivery(r.frozen(),access))continue;
             if((channel==null||channel.equals(r.frozen().channel().typeId()))&&(outcome==null||outcome==r.state().summary()))rows.add(new Stored<>(value.recordRevision(),r));}
         return new DeliveryPage(rows,more?raw.getLast().get("_id",Document.class).getString("deliveryId"):null,isolated);
     }
     Optional<Stored<AlertIntent.Record>> delivery(ClientSession s,String id,ReadAccess access){
         var raw=SystemCollections.ALERT_DELIVERY_INTENTS.on(db).find(s,new Document("_id",MongoAlertDeliveryCodec.scope(scope).append("purpose","business").append("deliveryId",id))).first();
-        if(raw==null)return Optional.empty();var value=MongoAlertDeliveryCodec.readAny(scope,raw);if(!clock.instant().isBefore(value.value().state().retained().resultUntil()))return Optional.empty();if(value.value().frozen().members().stream().anyMatch(m->!access.permits(m.evaluation().key())))return Optional.empty();return Optional.of(new Stored<>(value.recordRevision(),visibleDelivery(value.value())));
+        if(raw==null)return Optional.empty();var value=MongoAlertDeliveryCodec.readAny(scope,raw);if(!clock.instant().isBefore(value.value().state().retained().resultUntil()))return Optional.empty();if(!canReadDelivery(value.value().frozen(),access))return Optional.empty();return Optional.of(new Stored<>(value.recordRevision(),visibleDelivery(value.value())));
+    }
+    private static boolean canReadDelivery(AlertIntent.Frozen frozen,ReadAccess access){
+        return (frozen.validationSuccess()==null || access.allResources() || access.resources().contains(frozen.validationSuccess().resource()))
+                && frozen.members().stream().allMatch(member->access.permits(member.evaluation().key()));
     }
     TransitionPage transitions(ClientSession s,AlarmKey key,TransitionCursor after,int limit){
         limit(limit);var alarm=MongoAlertStateCodec.key(key);var low=new Document("alarm",alarm).append("recordRevision",after==null?1L:after.revision()).append("ordinal",after==null?0:after.ordinal());
@@ -104,14 +108,14 @@ final class MongoAlertReads {
         return new TransitionPage(values,next,isolated);
     }
     DuePage due(ClientSession s,Instant through,DueCursor after,int limit){
-        limit(limit);var filter=scopeFilter().append("formatVersion",new Document("$in",List.of(1,2,3))).append("nextCheckAt",new Document("$type","date").append("$lte",Date.from(through)));
+        limit(limit);var filter=scopeFilter().append("formatVersion",new Document("$in",List.of(1,2,3,MongoAlertDeliveryCodec.VALIDATION_EVENT_FORMAT))).append("nextCheckAt",new Document("$type","date").append("$lte",Date.from(through)));
         filter=and(filter,MongoAlertEnvelopeSupport.intentFilter());
         if(after!=null){var id=MongoAlertDeliveryCodec.scope(scope).append("purpose",after.purpose()).append("deliveryId",after.deliveryId());filter=and(filter,lexAfter(List.of("nextCheckAt","_id"),List.of(Date.from(after.candidateAt()),id)));}
         var raw=SystemCollections.ALERT_DELIVERY_INTENTS.on(db).find(s,filter).sort(new Document("nextCheckAt",1).append("_id",1)).limit(limit+1).into(new ArrayList<>());
         boolean more=raw.size()>limit;if(more)raw.removeLast();var values=new ArrayList<Stored<AlertIntent.Record>>();
         for(var row:raw){try{var v=MongoAlertDeliveryCodec.readAny(scope,row);values.add(new Stored<>(v.recordRevision(),v.value()));}catch(IllegalArgumentException ex){throw unreadable("intent-format");}}
         DueCursor next=null;if(more){var r=raw.getLast();var id=r.get("_id",Document.class);next=new DueCursor(r.getDate("nextCheckAt").toInstant(),id.getString("purpose"),id.getString("deliveryId"));}
-        return new DuePage(values,next,isolated(s,SystemCollections.ALERT_DELIVERY_INTENTS,Set.of(1,2,3),null));
+        return new DuePage(values,next,isolated(s,SystemCollections.ALERT_DELIVERY_INTENTS,Set.of(1,2,3,MongoAlertDeliveryCodec.VALIDATION_EVENT_FORMAT),null));
     }
     SchedulePage schedules(ClientSession s,Instant through,ScheduleCursor after,int limit){
         limit(limit);var filter=scopeFilter().append("formatVersion",1).append("nextCheckAt",new Document("$type","date").append("$lte",Date.from(through)));
@@ -165,8 +169,8 @@ final class MongoAlertReads {
         for(var row:raw){try{values.add(MongoAlertDeliveryCodec.readAny(scope,row).value());}catch(IllegalArgumentException invalid){throw unreadable("target-proof-isolated");}}return List.copyOf(values);
     }
     List<AlertStateRecord.Head> activeSnapshot(ClientSession s,int maximum){
-        if(isolated(s,SystemCollections.ALERT_INSTANCES,Set.of(2,3,4),null))throw unreadable("inhibition-state-isolated");
-        var raw=SystemCollections.ALERT_INSTANCES.on(db).find(s,scopeFilter().append("formatVersion",new Document("$in",List.of(2,3,4))).append("status","FIRING"))
+        if(isolated(s,SystemCollections.ALERT_INSTANCES,Set.of(2,3,4,MongoAlertStateEnvelope.LEGACY_VALIDATION_HEAD,MongoAlertStateEnvelope.VALIDATION_HEAD),null))throw unreadable("inhibition-state-isolated");
+        var raw=SystemCollections.ALERT_INSTANCES.on(db).find(s,scopeFilter().append("formatVersion",new Document("$in",List.of(2,3,4,MongoAlertStateEnvelope.LEGACY_VALIDATION_HEAD,MongoAlertStateEnvelope.VALIDATION_HEAD))).append("status","FIRING"))
                 .hintString("alert_query_active").limit(maximum+1).into(new ArrayList<>());
         if(raw.size()>maximum)throw unreadable("inhibition-read-budget");var values=new ArrayList<AlertStateRecord.Head>();
         for(var value:states.loadEnvelopes(s,raw))values.add(value.value());return List.copyOf(values);

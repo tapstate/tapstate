@@ -30,6 +30,7 @@ final class NativeValidationReportHistory implements AutoCloseable {
     private long nextAttempt;
     private Long emptyRevision;
     private String pipeline,afterPipeline,afterTask;
+    private String afterHandoff;
     NativeValidationReportHistory(MongoConfigurationDomain configuration,MongoCacheDomain cache,CacheBusinessScope scope,
             Supplier<WorkloadClaimFence> node,Runnable active,ValidationMemberResources.Member resources,
             ValidationMemberResources process,NativeValidationOwnerReservations owners,Clock clock){
@@ -47,6 +48,12 @@ final class NativeValidationReportHistory implements AutoCloseable {
     /** One saved task per pass, including after a refused original; no failed Pipeline can starve later Pipelines. */
     synchronized void scan(){
         requireActive();try(var frame=resources.admitMaintenanceMetadata()){
+            try {
+                afterHandoff = configuration.reconcileValidationSuccessHandoffs(cache, scope, afterHandoff, 8, this::requireActive)
+                        .orElse(null);
+            } catch (TapstateException unavailable) {
+                // Retain pending originals while their CACHE evidence is unavailable.
+            }
             Long revision = null;
             if (pipeline == null && afterPipeline == null) {
                 revision = configuration.validationDiscoveryRevision();

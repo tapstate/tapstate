@@ -26,6 +26,7 @@ final class NativeValidationScheduler implements AutoCloseable {
     private final Supplier<NativeValidationStartCoordinator> coordinators;private final MemoryValidationSchedules observations;private final Clock clock;
     private final ValidationSchedule.Calculator calculator;private final Runnable active;
     private final java.util.function.LongSupplier nanoTime;
+    private final NativeValidationAlertFacts alertFacts;
     private final Map<Key,Entry> entries=new LinkedHashMap<>();private final AtomicBoolean discovering=new AtomicBoolean();
     private ScheduledFuture<?> polling;private ValidationMemberResources.Unbound allocation;private ThreadPoolExecutor starts;
     private NativeValidationStartCoordinator coordinator;private MemoryValidationSchedules.Writer writer;private ValidationScheduleObservations.Origin origin;
@@ -39,6 +40,12 @@ final class NativeValidationScheduler implements AutoCloseable {
     NativeValidationScheduler(MongoConfigurationDomain configuration,ValidationMemberResources.Member resources,ValidationMemberResources process,
             Supplier<NativeValidationStartCoordinator> coordinators,MemoryValidationSchedules observations,Clock clock,ValidationSchedule.Calculator calculator,Runnable active,
             java.util.function.LongSupplier nanoTime){
+        this(configuration,resources,process,coordinators,observations,clock,calculator,active,nanoTime,null);
+    }
+    NativeValidationScheduler(MongoConfigurationDomain configuration,ValidationMemberResources.Member resources,ValidationMemberResources process,
+            Supplier<NativeValidationStartCoordinator> coordinators,MemoryValidationSchedules observations,Clock clock,ValidationSchedule.Calculator calculator,Runnable active,
+            java.util.function.LongSupplier nanoTime,NativeValidationAlertFacts alertFacts){
+        this.alertFacts=alertFacts;
         this.configuration=Objects.requireNonNull(configuration);this.resources=Objects.requireNonNull(resources);this.process=Objects.requireNonNull(process);
         this.coordinators=Objects.requireNonNull(coordinators);this.observations=Objects.requireNonNull(observations);this.clock=Objects.requireNonNull(clock);
         this.calculator=Objects.requireNonNull(calculator);this.active=Objects.requireNonNull(active);
@@ -97,7 +104,7 @@ final class NativeValidationScheduler implements AutoCloseable {
             if(previous==null&&entries.size()==MAX_TASKS){capacityDeferred=true;publish(saved.task(),saved.revision(),null,null,ValidationScheduleObservations.State.FAILED,ValidationError.VALUE_LIMIT_EXCEEDED.code(),null,null);return;}
             final Instant next;
             try{next=calculator.nextAfter(full.schedule(),clock.instant(),ValidationSchedule.SearchBudget.DEFAULT);}
-            catch(TapstateException invalid){publish(saved.task(),saved.revision(),null,null,ValidationScheduleObservations.State.FAILED,invalid.code().code(),null,null);return;}
+            catch(TapstateException invalid){publish(saved.task(),saved.revision(),null,null,ValidationScheduleObservations.State.FAILED,invalid.code().code(),null,null,0,invalid);return;}
             var entry=new Entry(saved,next);entries.put(key,entry);publish(entry.task,entry.revision,next,null,ValidationScheduleObservations.State.WAITING,null,null,null);
         }
     }
@@ -160,8 +167,12 @@ final class NativeValidationScheduler implements AutoCloseable {
                 };
                 publish(task,due.entry().revision,due.entry().next,due.at(),state,value.reason(),due.command(),value.run(),sequence);
             }
-        }catch(TapstateException failed){publish(due.entry(),due,ValidationScheduleObservations.State.FAILED,failed.code().code(),null);}
-        catch(RuntimeException|Error defect){publish(due.entry(),due,ValidationScheduleObservations.State.FAILED,null,null);throw defect;}
+        }catch(TapstateException failed){
+            publish(due.entry().task,due.entry().revision,due.entry().next,due.at(),ValidationScheduleObservations.State.FAILED,failed.code().code(),due.command(),null,0,failed);
+        }catch(RuntimeException|Error defect){
+            publish(due.entry().task,due.entry().revision,due.entry().next,due.at(),ValidationScheduleObservations.State.FAILED,null,due.command(),null,0,defect);
+            throw defect;
+        }
         finally{synchronized(this){due.entry().pending=false;}}
     }
     private boolean late(Due due){var now=clock.instant();return now.isBefore(due.at())||now.isAfter(due.at().plus(LATENESS));}
@@ -172,7 +183,16 @@ final class NativeValidationScheduler implements AutoCloseable {
         publish(task,revision,next,last,state,reason,command,run,0);
     }
     private synchronized void publish(ValidationReportAdmission.Task task,long revision,Instant next,Instant last,ValidationScheduleObservations.State state,String reason,UUID command,String run,long sequence){
-        if(closed||writer==null)return;writer.publish(new ValidationScheduleObservations.Fact(task,revision,origin,clock.instant(),next,last,state,reason,command,run,sequence));
+        publish(task,revision,next,last,state,reason,command,run,sequence,null);
+    }
+    private synchronized void publish(ValidationReportAdmission.Task task,long revision,Instant next,Instant last,
+            ValidationScheduleObservations.State state,String reason,UUID command,String run,long sequence,Throwable cause){
+        if(closed||writer==null)return;
+        var at=clock.instant();
+        writer.publish(new ValidationScheduleObservations.Fact(task,revision,origin,at,next,last,state,reason,command,run,sequence));
+        // A refused coordinator can supply a deterministic candidate ID even if CONFIG never admitted it.
+        if(state==ValidationScheduleObservations.State.FAILED&&alertFacts!=null)
+            alertFacts.schedule(task,revision,at,command==null?null:command.toString(),last,reason,cause);
     }
     private void require(){if(closed)throw new TapstateException(ValidationError.INVALID_CONTRACT,Map.of("field","schedule.contextClosed"),null);active.run();}
     @Override public synchronized void close(){

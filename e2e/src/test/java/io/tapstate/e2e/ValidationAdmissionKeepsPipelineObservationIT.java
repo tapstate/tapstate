@@ -7,6 +7,7 @@ import io.tapstate.adapters.mongostore.MongoCacheDomain;
 import io.tapstate.adapters.mongostore.MongoConfigurationDomain;
 import io.tapstate.adapters.mongostore.MongoConnectionSettings;
 import io.tapstate.adapters.mongostore.SystemCollections;
+import io.tapstate.core.alerting.ValidationFaultEvidence;
 import io.tapstate.core.common.JsonReader;
 import io.tapstate.core.common.JsonWriter;
 import io.tapstate.core.lifecycle.LifecycleVerb;
@@ -147,6 +148,82 @@ class ValidationAdmissionKeepsPipelineObservationIT {
             } finally {
                 source.drop();
                 target.drop();
+            }
+        }
+    }
+
+    @Test @Timeout(105)
+    void aStaleValidationScheduleOpensAFaultWithoutAdmittingARun() throws Exception {
+        RealConnectorGate.require("mongodb");
+        try (var storage = PreparedNativeStore.create()) {
+            prepareValidation(storage);
+            var settings = new MongoConnectionSettings(storage.configurationUri(), null, Duration.ofSeconds(5));
+            assertThat(MongoConfigurationDomain.prepareValidationAlerts(settings, storage.clusterId(),
+                    "installation", StorageBinding.Mode.OP, UUID.randomUUID()).ready()).isTrue();
+            try (var server = InProcessServer.startPrepared(storage); var http = HttpClient.newHttpClient()) {
+                var control = new ControlPlane(server.baseUrl());
+                storage.loginAndAwaitBusiness(control);
+                control.registerConnector("mongodb", ConnectorJars.bytesFor("mongodb"));
+                String source = """
+                        version: tapstate/v1
+                        kind: source
+                        id: validation_source
+                        connector: mongodb
+                        config: { isUri: true, uri: "%s" }
+                        mode: snapshot
+                        tables: %s
+                        """;
+                String sourceUri = storage.masterUri();
+                String targetUri = SharedMongo.replicaSetUrl("validation_target_" + UUID.randomUUID().toString().replace("-", ""));
+                control.apply(Map.of("source.tap.yml", source.formatted(sourceUri, "[orders]"), "target.tap.yml", """
+                        version: tapstate/v1
+                        kind: source
+                        id: validation_target
+                        connector: mongodb
+                        config: { isUri: true, uri: "%s" }
+                        """.formatted(targetUri), "pipeline.tap.yml", """
+                        version: tapstate/v1
+                        kind: pipeline
+                        id: validation_flow
+                        source: validation_source
+                        serve:
+                          from: [validation_source.orders]
+                          sync: [{id: out, source: validation_target, write_mode: upsert}]
+                        """));
+                String task = "scheduled_count";
+                var input = Map.of("pipelineId", PIPELINE, "taskId", task, "expectedRevision", "0",
+                        "method", "COUNT", "inspectMetadata", false, "confirmations", Map.of(),
+                        "mappings", List.of(Map.of("mappingId", "orders", "outputId", "out",
+                                "sourceId", "validation_source", "table", "orders")));
+                String token = control.mintToken("write");
+                var endpoint = server.baseUrl();
+                var evaluated = request(http, endpoint, token, "/api/validation:evaluate", input);
+                var schedule = Map.of("kind", "INTERVAL", "every", "1", "unit", "MINUTES", "zoneId", "UTC",
+                        "anchor", Instant.now().minusSeconds(35).toString());
+                var saved = request(http, endpoint, token, "/api/validation:save", Map.of("input", input,
+                        "fingerprint", evaluated.get("fingerprint"), "commandId", UUID.randomUUID().toString(),
+                        "historyLimit", 10, "schedule", schedule, "scheduleEnabled", true));
+                assertThat(saved).containsEntry("outcome", "APPLIED");
+                control.apply(Map.of("source.tap.yml", source.formatted(sourceUri, "[orders, unused]")));
+
+                String taskPath = "/api/pipelines/" + PIPELINE + "/validation-tasks/" + task;
+                var failed = Await.answered("the scheduler to refuse the stale definition", Duration.ofSeconds(65), () ->
+                        Optional.of(request(http, endpoint, token, taskPath, null))
+                                .filter(row -> row.get("scheduleObservation") instanceof Map<?, ?> observation
+                                        && "FAILED".equals(observation.get("state"))));
+                assertThat(failed).containsEntry("nextStartSequence", "1").containsEntry("permission", null);
+                String resourceId = ValidationFaultEvidence.digest(List.of(PIPELINE, task));
+                var fault = Await.answered("the original validation fault to appear in the alert center", WAIT, () ->
+                        ((List<?>) control.alert("center", Map.of()).get("rows")).stream()
+                                .map(row -> (Map<?, ?>) row)
+                                .filter(row -> "validation.failed".equals(row.get("typeId"))
+                                        && row.get("resource") instanceof Map<?, ?> resource
+                                        && resourceId.equals(resource.get("id")))
+                                .findFirst());
+                assertThat(fault.get("status")).isEqualTo("ACTIVE");
+                assertThat(fault.get("severity")).isEqualTo("MAJOR");
+                assertThat(fault.get("firedAt"))
+                    .isEqualTo(((Map<?, ?>) failed.get("scheduleObservation")).get("observedAt"));
             }
         }
     }
