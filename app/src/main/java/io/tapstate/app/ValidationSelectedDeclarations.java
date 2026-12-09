@@ -67,6 +67,10 @@ final class ValidationSelectedDeclarations {
                     table(source.id(),source,choice.table()),table(choice.outputId(),target,TableRename.apply(choice.table(),inspection.sync().rename())),null);
             if(allowOperatorScope&&(inspection.view()!=null||!inspection.steps().isEmpty())) {
                 if(!SourceTableSelection.selectsTableName(source,choice.table()))throw invalid("sourceTableScope");
+                if(inspection.pending().isEmpty()&&inspection.routes().stream().noneMatch(route->
+                        route.source().equals(choice.sourceId())&&(route.table()==null||route.table().equals(choice.table())))){
+                    throw invalid("sourceTableScope");
+                }
                 if(!operatorScopes.add(List.of(choice.outputId(),choice.sourceId(),choice.table())))throw invalid("duplicateOperatorScope");
                 operators.add(mapping);
             } else draft.add(mapping);

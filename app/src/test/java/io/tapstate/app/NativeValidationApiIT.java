@@ -81,11 +81,12 @@ class NativeValidationApiIT {
         source.getCollection("nest_lines").insertOne(new Document("_id",501L).append("order_id",102L).append("local_id",8L));
         source.getCollection("nest_allocations").insertOne(new Document("_id",601L).append("line_id",501L));
         source.getCollection("nest_returns").insertOne(new Document("_id",501L).append("order_id",102L));
+        source.getCollection("inventory").insertOne(new Document("_id",501L));
         data.getDatabase(targetDb).getCollection("checked_nest_orders").insertOne(new Document("_id",102L));
         artifacts.create(new SourceResource("validation_nest_input",null,connector,
                 Map.of("uri",MONGO.getReplicaSetUrl(sourceDb),"isUri",true),SourceMode.SNAPSHOT,
                 List.of(TableRef.literal("nest_orders"),TableRef.literal("nest_lines"),TableRef.literal("nest_allocations"),
-                        TableRef.literal("nest_returns")),null,null));
+                        TableRef.literal("nest_returns"),TableRef.literal("inventory")),null,null));
         var allocation=new Embed("a",Map.of("line_id","_id"),EmbedAs.ARRAY,"allocations",List.of("_id"),null,null,null);
         var lines=new Embed("l",Map.of("order_id","_id"),EmbedAs.ARRAY,"lines",List.of("local_id"),null,null,List.of(allocation));
         var returns=new Embed("r",Map.of("order_id","_id"),EmbedAs.ARRAY,"returns",List.of("_id"),null,null,null);
@@ -110,6 +111,21 @@ class NativeValidationApiIT {
                 var result=http.post().uri("/api/validation:evaluate").header("Authorization","Bearer "+write)
                         .contentType(MediaType.APPLICATION_JSON).body(input).retrieve().body(Map.class);
                 assertThat(result).containsEntry("fingerprint",null);
+                var unrelated=new HashMap<String,Object>(input);
+                unrelated.put("mappings",List.of(Map.of("mappingId","orders","outputId","out",
+                        "sourceId","validation_nest_input","table","inventory")));
+                var invalidSave=Map.of("input",unrelated,"fingerprint","a".repeat(64),"commandId",UUID.randomUUID().toString(),
+                        "historyLimit",10,"scheduleEnabled",false);
+                for(var endpoint:List.of("evaluate","save")){
+                    http.post().uri("/api/validation:"+endpoint).header("Authorization","Bearer "+write)
+                            .contentType(MediaType.APPLICATION_JSON).body(endpoint.equals("evaluate")?unrelated:invalidSave)
+                            .exchange((request,response)->{
+                                assertThat(response.getStatusCode().value()).isEqualTo(400);
+                                assertThat(response.bodyTo(Map.class)).containsEntry("code",ValidationError.INVALID_CONTRACT.code())
+                                        .containsEntry("params",Map.of("field","selection.sourceTableScope"));
+                                return null;
+                            });
+                }
                 var mapping=(Map<?,?>)((List<?>)result.get("mappings")).getFirst();
                 assertThat(mapping.get("readiness")).isEqualTo("WRITE_DISABLED");
                 assertThat((List<?>)mapping.get("relations")).hasSize(3);
@@ -145,7 +161,7 @@ class NativeValidationApiIT {
             source.runCommand(new Document("profile",0));
             sink.runCommand(new Document("profile",0));
         }
-        var tables=Set.of("nest_orders","nest_lines","nest_allocations","nest_returns","checked_nest_orders");
+        var tables=Set.of("nest_orders","nest_lines","nest_allocations","nest_returns","inventory","checked_nest_orders","checked_inventory");
         for(var database:List.of(source,sink)){
             var commands=database.getCollection("system.profile").find().into(new ArrayList<>()).stream()
                     .map(row->row.get("command",Document.class)).filter(Objects::nonNull).toList();
