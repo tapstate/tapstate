@@ -29,7 +29,9 @@ final class MongoAlertDeliveryCodec {
         return scope(identity.scope()).append("purpose", identity instanceof Business ? "business" : "channel-test")
                 .append("deliveryId", identity.deliveryId());
     }
+    static final int VALIDATION_EVENT_FORMAT = 4;
     private static int format(Frozen frozen){
+        if(frozen.validationSuccess()!=null)return VALIDATION_EVENT_FORMAT;
         var target=frozen.target();
         var transport=target instanceof ReceiverTarget r?r.transport():target instanceof CandidateTarget c?c.transport():null;
         return transport instanceof AlertReceiver.HttpsJson?3:frozen.testAuthority()==null?1:2;
@@ -49,7 +51,7 @@ final class MongoAlertDeliveryCodec {
     static Stored read(Identity expected, Document row) {
         try {
             fields(row, FIELDS); require(MongoAlertConfigurationCodec.size(row) <= AlertIntent.MAX_BYTES);
-            sameKey(key(expected), doc(row, "_id")); require(Set.of(1,2,3).contains(row.get("formatVersion")));
+            sameKey(key(expected), doc(row, "_id")); require(Set.of(1,2,3,VALIDATION_EVENT_FORMAT).contains(row.get("formatVersion")));
             long revision = number(row, "recordRevision", 1);
             Frozen frozen = readFrozen(doc(row, "frozen")); require(sameIdentity(frozen.identity(), expected));
             require(Integer.valueOf(format(frozen)).equals(row.get("formatVersion")));
@@ -109,11 +111,18 @@ final class MongoAlertDeliveryCodec {
                 .append("retry", retry(value.retry())).append("retention", policy(value.retention()))
                 .append("createdAt", time(value.createdAt())).append("deadline", time(value.deadline()));
         if (value.testAuthority() != null) { encoded.append("testAuthority", authority(value.testAuthority())); }
+        if(value.validationSuccess()!=null){
+            var event=value.validationSuccess();
+            encoded.append("validationSuccess",new Document("originalKey",event.originalKey())
+                    .append("completedAt",time(event.completedAt())).append("fields",businessFields(event.fields()))
+                    .append("taskGeneration",event.taskGeneration().toString()));
+        }
         return encoded;
     }
     private static Frozen readFrozen(Document value) {
         var expected = new java.util.HashSet<>(Set.of("identity", "channel", "route", "target", "content", "members", "retry", "retention", "createdAt", "deadline"));
         if (value.containsKey("testAuthority")) { expected.add("testAuthority"); }
+        if(value.containsKey("validationSuccess"))expected.add("validationSuccess");
         fields(value, expected);
         Document channel = doc(value, "channel"); fields(channel, Set.of("type", "version", "family"));
         List<Member> members = new ArrayList<>(); for (Object item : list(value, "members", 100)) { members.add(readMember(document(item))); }
@@ -121,7 +130,21 @@ final class MongoAlertDeliveryCodec {
                 enumeration(AlertChannelPolicy.Family.values(), text(channel, "family"))), value.get("route") == null ? null : readRoute(doc(value, "route")),
                 readTarget(doc(value, "target")), readContent(doc(value, "content")), members, readRetry(doc(value, "retry")),
                 readPolicy(doc(value, "retention")), instant(value, "createdAt", false), instant(value, "deadline", false),
-                value.containsKey("testAuthority") ? readAuthority(doc(value,"testAuthority")) : null);
+                value.containsKey("testAuthority") ? readAuthority(doc(value,"testAuthority")) : null,
+                value.containsKey("validationSuccess") ? readValidationSuccess(doc(value,"validationSuccess")) : null);
+    }
+    private static ValidationSuccess readValidationSuccess(Document row){
+        fields(row,Set.of("originalKey","completedAt","fields","taskGeneration"));
+        return new ValidationSuccess(text(row,"originalKey"),instant(row,"completedAt",false),readBusinessFields(doc(row,"fields")),
+                java.util.UUID.fromString(text(row,"taskGeneration")));
+    }
+    static Document businessFields(BusinessFields fields){
+        return new Document("typeId",fields.typeId()).append("values",new Document(new java.util.TreeMap<String,Object>(fields.values())));
+    }
+    static BusinessFields readBusinessFields(Document row){
+        fields(row,Set.of("typeId","values"));var values=new java.util.HashMap<String,String>();
+        doc(row,"values").forEach((key,value)->{require(value instanceof String);values.put(key,(String)value);});
+        return new BusinessFields(text(row,"typeId"),values);
     }
     static Document authority(AlertTestAuthority value) {
         return new Document("mechanism",value.mechanism().name()).append("realm",value.realm()).append("subject",value.subject())

@@ -372,13 +372,13 @@ final class AlertNotificationPlanner {
         var template=new AlertIntent.Template("fixed-alert",1,d.settingsRevision(),"en",d.messages());byte[] bytes=null;
         boolean recoveryMessage=key.notification().kind()==DeliveryKey.Kind.RECOVERY;
         if(d.channel().equals("cloud-sdk")){
-            var member=members.getFirst();var ep=episode(view,member).value();var alarm=member.evaluation().key();
+            var member=members.getFirst();var original=episode(view,member);var ep=original.value();var alarm=member.evaluation().key();
             var destination=new io.tapstate.spi.alerting.NotificationChannel.Destination(alarm.scope(),d.channel(),d.receiver(),d.targetId(),((AlertIntent.SdkTarget)d.target()).clusterBinding());
-            bytes=CloudAlertEventWire.encode(cloudOrigin,destination,key,alarm,recoveryMessage?ep.recoveredAt():ep.firedAt(),ep.severity(),alarm.typeId(),recoveryMessage&&recovery!=DeliveryEvidence.RecoveryKind.RECOVERY,member.episode());
+            bytes=CloudAlertEventWire.encode(cloudOrigin,destination,key,alarm,recoveryMessage?ep.recoveredAt():ep.firedAt(),ep.severity(),alarm.typeId(),recoveryMessage&&recovery!=DeliveryEvidence.RecoveryKind.RECOVERY,member.episode(),businessFields(original));
         }else{
             var items=members.stream().map(m->{var original=episode(view,m);var ep=original.value();return new NotificationRenderer.Item(m.evaluation().key(),m.episode(),
                     recoveryMessage?NotificationRenderer.State.RESOLVED:NotificationRenderer.State.FIRING,ep.severity(),m.evaluation().key().resource().id(),
-                    reason(original.diagnostics()),ep.firedAt(),observed(view,m,original),ep.recoveredAt());}).toList();
+                    reason(original.diagnostics()),ep.firedAt(),observed(view,m,original),ep.recoveredAt(),businessFields(original));}).toList();
             var kind=recoveryMessage?(recovery==DeliveryEvidence.RecoveryKind.RECOVERY?NotificationRenderer.Kind.RECOVERY:NotificationRenderer.Kind.RECOVERY_SUMMARY)
                     :key.notification().kind()==DeliveryKey.Kind.REMINDER?NotificationRenderer.Kind.REMINDER:NotificationRenderer.Kind.FAULT;
             var prior=new ArrayList<NotificationRenderer.Previous>();
@@ -415,6 +415,12 @@ final class AlertNotificationPlanner {
         if(episode.diagnostics().latest()!=null)return episode.diagnostics().latest().observedAt();
         return view.states().stream().map(AlertStore.Stored::value).filter(head->member.equals(head.binding()))
                 .map(head->head.snapshot().lastObservedAt()).filter(Objects::nonNull).findFirst().orElse(null);
+    }
+    private static AlertIntent.BusinessFields businessFields(AlertStateRecord.Episode episode) {
+        var fields=episode.businessFields();
+        if(fields!=null&&!fields.typeId().equals(episode.originalBinding().key().typeId()))
+            throw invalid("foreign-business-fields");
+        return fields;
     }
     private static String reason(AlertStateRecord.Diagnostics diagnostics) {
         if(diagnostics.history()==null)return null;
