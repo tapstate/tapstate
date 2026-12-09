@@ -543,6 +543,7 @@ final class StorageRoot implements AutoCloseable {
             initializationProgress.started(scope, StorageInitializationProgress.Stage.START_RUNTIME);
         }
         try {
+            runtime.requireConfiguration().requireValidationHandoffOnAdmission();
             runtime.requireConfiguration().prepareSrsReplicaSettings();
             original.cache().prepareSrsLogManagement(original.preparation().businessScope(), original::requireActive);
             original.cache().prepareSrsReplicaControls(original.preparation().businessScope(), original::requireActive);
@@ -626,6 +627,10 @@ final class StorageRoot implements AutoCloseable {
             });
             original.verifyAuthentication();
             configuration.prepareInitialValidationSchema(committed.preparation(), original.cache(), () -> {
+                requireOpen(); original.requireActive();
+                if (runtime.current().orElseThrow(StorageRuntime::unavailable) != original) throw StorageRuntime.unavailable();
+            });
+            configuration.prepareInitialValidationAlertHandoff(committed.preparation(), () -> {
                 requireOpen(); original.requireActive();
                 if (runtime.current().orElseThrow(StorageRuntime::unavailable) != original) throw StorageRuntime.unavailable();
             });
