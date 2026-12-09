@@ -1236,6 +1236,7 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
                 failure -> {
                     boolean replay = acceptedRows.get() && acceptedOffset.get() == null;
                     if (handoffFailed.get() || (replay && !replayableSnapshot.test(stream))) return Optional.empty();
+                    reading.rememberReaderFailure(failure);
                     return PdkReadRetry.prepare(connector, PDKMethod.SOURCE_BATCH_READ, failure);
                 },
                 () -> {
@@ -1369,9 +1370,10 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
             Acknowledgements acknowledgements, CdcDelivery delivery, StreamRecovery recovery,
             InitialCdcBoundary boundary) {
         var interrupted = new AtomicReference<Throwable>();
+        var captured = new AtomicReference<PdkConnector.CapturedReadFailure>();
         try {
             Map<String, TapTable> tables = connector.underLoader(
-                    () -> prepareStreamForRead(connector, config, delivery, interrupted));
+                    () -> prepareStreamForRead(connector, config, delivery, interrupted, captured));
             if (!prepareStreamHost(config, tables, delivery, preflight) || delivery.closed) return;
             if (preflight != null) preflight.complete(null);
             Throwable downstreamFailure = connector.underLoader(() -> {
@@ -1401,6 +1403,7 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
                     recovery.finishInvocation();
                     Throwable deliveryFailure = callbackFailure.get();
                     if (deliveryFailure != null) return deliveryFailure;
+                    recordStreamFailureFact(connector, delivery, captured, failure);
                     recordStreamReadFailure(connector, config, tables, delivery, interrupted, failure);
                     throw failure;
                 } finally { recovery.finishInvocation(); }
@@ -1409,15 +1412,17 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
             });
             if (downstreamFailure != null) throw downstreamFailure;
         } catch (Throwable failure) {
-            reportStreamFailure(connector, listener, preflight, delivery, recovery, interrupted, failure);
+            reportStreamFailure(connector, listener, preflight, delivery, recovery, interrupted, captured.get(), failure);
         }
     }
 
     private Map<String, TapTable> prepareStreamForRead(PdkConnector connector, CaptureConfig config,
-            CdcDelivery delivery, AtomicReference<Throwable> interrupted) throws Throwable {
+            CdcDelivery delivery, AtomicReference<Throwable> interrupted,
+            AtomicReference<PdkConnector.CapturedReadFailure> captured) throws Throwable {
         try {
             return prepareStream(connector, config);
         } catch (Throwable opening) {
+            recordStreamFailureFact(connector, delivery, captured, opening);
             if (!delivery.closed && streamReopening.getAsBoolean() && retryableStream(connector, opening)) {
                 interrupted.set(opening);
             }
@@ -1513,9 +1518,24 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
         }
     }
 
+    private static void recordStreamFailureFact(PdkConnector connector, CdcDelivery delivery,
+            AtomicReference<PdkConnector.CapturedReadFailure> captured, Throwable failure) {
+        if (!delivery.closed && !(failure instanceof CancellationException)
+                && !(failure instanceof InterruptedException) && !(failure instanceof VirtualMachineError)) {
+            captured.set(connector.captureReadFailure(failure, streamFailure(connector, failure)));
+        }
+    }
+
+    private static TapstateException streamFailure(PdkConnector connector, Throwable failure) {
+        return failure instanceof TapstateException coded
+                ? coded
+                : new TapstateException(ConnectorError.CAPTURE_FAILED,
+                        Map.of(CONNECTOR, connector.connectorId(), DETAIL, detail(failure)), failure);
+    }
+
     private static void reportStreamFailure(PdkConnector connector, CaptureListener listener,
             CompletableFuture<Void> preflight, CdcDelivery delivery, StreamRecovery recovery,
-            AtomicReference<Throwable> interrupted, Throwable failure) {
+            AtomicReference<Throwable> interrupted, PdkConnector.CapturedReadFailure captured, Throwable failure) {
         if (delivery.closed && !(failure instanceof VirtualMachineError)) {
             // A closed stream stopped because it was asked to, whatever it throws on the way down. The
             // interrupt the close sends breaks off whatever the batch is waiting in, and that answers in
@@ -1534,11 +1554,9 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
         // cause chain for something coded. Handed on uncoded, a connector that refused to start for a
         // reason it stated precisely arrives as "the job died", with the sentence naming what to
         // reconfigure surviving only in a log line.
-        TapstateException reported = failure instanceof TapstateException coded
-                ? coded
-                : new TapstateException(ConnectorError.CAPTURE_FAILED,
-                        Map.of(CONNECTOR, connector.connectorId(), DETAIL, detail(failure)), failure);
-        var fact = connector.failureFact(reported);
+        var fact = captured != null && captured.original() == failure
+                ? connector.finishReadFailure(captured) : connector.failureFact(streamFailure(connector, failure));
+        var reported = (TapstateException) fact.cause();
         boolean retry = interrupted.get() == failure;
         if (retry) recovery.interrupted(fact);
         if (preflight != null && preflight.completeExceptionally(reported) || retry) return;

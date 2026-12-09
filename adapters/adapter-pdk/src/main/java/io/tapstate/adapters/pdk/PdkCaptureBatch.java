@@ -109,14 +109,22 @@ final class PdkCaptureBatch implements CaptureBatch {
     boolean isClosed() { return closed.get(); }
     boolean isReading() { return reader.isAlive(); }
 
-    private final AtomicReference<io.tapstate.core.common.FailureFact> readerFailure = new AtomicReference<>();
+    private final AtomicReference<PdkConnector.CapturedReadFailure> readerFailure = new AtomicReference<>();
     private final AtomicReference<io.tapstate.core.common.FailureFact> decodeFailure = new AtomicReference<>();
 
     @Override public io.tapstate.core.common.FailureFact failureFact(Throwable failure) {
         var decoded = decodeFailure.get();
         if (decoded != null && decoded.cause() == failure) return decoded;
         var read = readerFailure.get();
-        return read != null && read.cause() == failure ? read : new io.tapstate.core.common.FailureFact(failure);
+        return read != null && read.original() == failure ? connector.finishReadFailure(read)
+                : new io.tapstate.core.common.FailureFact(failure);
+    }
+
+    void rememberReaderFailure(Throwable failure) {
+        if (!closed.get() && !(failure instanceof CancellationException)
+                && !(failure instanceof InterruptedException) && !(failure instanceof VirtualMachineError)) {
+            readerFailure.set(connector.captureReadFailure(failure, failure));
+        }
     }
 
     PdkCaptureBatch awaitSeam() {
@@ -251,7 +259,8 @@ final class PdkCaptureBatch implements CaptureBatch {
         } catch (CancellationException abandoned) {
             seam.completeExceptionally(abandoned);
         } catch (Throwable failure) {
-            if (!closed.get() && !(failure instanceof VirtualMachineError)) readerFailure.set(connector.failureFact(failure));
+            var captured = readerFailure.get();
+            if (captured == null || captured.original() != failure) rememberReaderFailure(failure);
             if (!seam.completeExceptionally(failure) && !closed.get()) {
                 put(new Failure(failure));
             }

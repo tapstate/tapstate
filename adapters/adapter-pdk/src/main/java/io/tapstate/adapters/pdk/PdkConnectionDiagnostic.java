@@ -15,6 +15,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Predicate;
 
 /** Captures connector-owned exception facts before the result leaves the PDK adapter. */
 final class PdkConnectionDiagnostic {
@@ -32,6 +33,11 @@ final class PdkConnectionDiagnostic {
 
     static Map<String, Object> capture(Throwable failure, String message, String solution, String code,
             PdkDiagnosticCatalog catalog, Locale locale) {
+        return capture(failure, message, solution, code, catalog, locale, ignored -> false);
+    }
+
+    static Map<String, Object> capture(Throwable failure, String message, String solution, String code,
+            PdkDiagnosticCatalog catalog, Locale locale, Predicate<Throwable> legacyOwner) {
         var node = new LinkedHashMap<String, Object>();
         put(node, "code", code);
         put(node, "message", message);
@@ -49,14 +55,14 @@ final class PdkConnectionDiagnostic {
                 put(node, RAW_MESSAGE, failure.getMessage());
                 if (failure instanceof TapCodeException coded) arguments(node, coded.getDynamicDescriptionParameters());
             }
-            identifyCode(node, failure, catalog, locale);
+            identifyCode(node, failure, catalog, locale, legacyOwner);
             if (failure instanceof TapTestItemException
                     && DiagnosticCodeSource.CONNECTOR.equals(node.get(DiagnosticCodeSource.FIELD))) {
                 String original = failure.getMessage();
                 if (!java.util.Objects.equals(original, node.get("message"))) put(node, RAW_MESSAGE, original);
             }
             stack(node, failure, reportedStack);
-            addCause(node, failure, seen, 1, catalog, locale);
+            addCause(node, failure, seen, 1, catalog, locale, legacyOwner);
             return DiagnosticProjection.read(node);
         } catch (RuntimeException | LinkageError unavailable) {
             // A secondary projection getter must never replace the check's original result.
@@ -65,30 +71,30 @@ final class PdkConnectionDiagnostic {
     }
 
     private static void addCause(Map<String, Object> node, Throwable failure, Set<Throwable> seen, int depth,
-            PdkDiagnosticCatalog catalog, Locale locale) {
+            PdkDiagnosticCatalog catalog, Locale locale, Predicate<Throwable> legacyOwner) {
         Throwable cause = failure.getCause();
         List<CoreException> additional = failure instanceof CoreException grouped ? grouped.getMoreExceptions() : null;
         if (additional != null && !additional.isEmpty() && (cause != null || additional.size() > 1)) {
-            appendGroup(node, cause, additional, seen, depth, catalog, locale);
+            appendGroup(node, cause, additional, seen, depth, catalog, locale, legacyOwner);
             return;
         }
         if (cause == null && additional != null && additional.size() == 1) cause = additional.getFirst();
         if (cause != null) {
-            var child = child(node, cause, seen, depth, catalog, locale);
+            var child = child(node, cause, seen, depth, catalog, locale, legacyOwner);
             if (!child.isEmpty()) node.put("cause", child);
         }
     }
 
     private static void appendGroup(Map<String, Object> node, Throwable cause, List<CoreException> additional,
-            Set<Throwable> seen, int depth, PdkDiagnosticCatalog catalog, Locale locale) {
+            Set<Throwable> seen, int depth, PdkDiagnosticCatalog catalog, Locale locale, Predicate<Throwable> legacyOwner) {
         List<Map<String, Object>> children = new ArrayList<>();
-        if (cause != null) addIfPresent(children, child(node, cause, seen, depth, catalog, locale));
+        if (cause != null) addIfPresent(children, child(node, cause, seen, depth, catalog, locale, legacyOwner));
         for (var more : additional) {
             if (seen.size() >= NODE_LIMIT || depth >= DiagnosticProjection.MAX_DEPTH) {
                 node.put(TRUNCATED, true);
                 break;
             }
-            if (more != null) addIfPresent(children, child(node, more, seen, depth, catalog, locale));
+            if (more != null) addIfPresent(children, child(node, more, seen, depth, catalog, locale, legacyOwner));
         }
         if (children.size() < 2) node.put(TRUNCATED, true);
         node.put("causes", List.copyOf(children));
@@ -99,7 +105,7 @@ final class PdkConnectionDiagnostic {
     }
 
     private static Map<String, Object> child(Map<String, Object> node, Throwable cause, Set<Throwable> seen, int depth,
-            PdkDiagnosticCatalog catalog, Locale locale) {
+            PdkDiagnosticCatalog catalog, Locale locale, Predicate<Throwable> legacyOwner) {
         if (depth >= DiagnosticProjection.MAX_DEPTH || seen.size() >= NODE_LIMIT || !seen.add(cause)) {
             node.put(TRUNCATED, true);
             return Map.of();
@@ -115,15 +121,15 @@ final class PdkConnectionDiagnostic {
             put(child, "code", Integer.toString(grouped.getCode()));
             child.put(DEFINITION_STATUS, UNVERIFIED);
         }
-        identifyCode(child, cause, catalog, locale);
+        identifyCode(child, cause, catalog, locale, legacyOwner);
         put(child, RAW_MESSAGE, cause.getMessage());
         stack(child, cause, null);
-        addCause(child, cause, seen, depth + 1, catalog, locale);
+        addCause(child, cause, seen, depth + 1, catalog, locale, legacyOwner);
         return child;
     }
 
     private static void identifyCode(Map<String, Object> node, Throwable failure,
-            PdkDiagnosticCatalog catalog, Locale locale) {
+            PdkDiagnosticCatalog catalog, Locale locale, Predicate<Throwable> legacyOwner) {
         if (failure instanceof io.tapstate.core.common.TapstateException coded) {
             put(node, "code", coded.code().code());
             if (coded.code() instanceof ConnectorError || coded.code() instanceof io.tapstate.spi.store.IoError
@@ -150,7 +156,8 @@ final class PdkConnectionDiagnostic {
             node.put(DiagnosticCodeSource.FIELD, DiagnosticCodeSource.JDBC_SQLSTATE);
         } else if (isSharedPdkCode(failure)) {
             node.put(DiagnosticCodeSource.FIELD, DiagnosticCodeSource.PDK);
-        } else if (failure instanceof TapCodeException || failure instanceof TapTestItemException) {
+        } else if ((failure instanceof TapCodeException || failure instanceof TapTestItemException)
+                && (catalog.artifactSha256() == null || legacyOwner.test(failure))) {
             resolveDefinition(node, code, catalog, locale);
         }
     }
@@ -176,6 +183,10 @@ final class PdkConnectionDiagnostic {
         var definition = catalog.resolve(code, Map.of(), args, locale).orElse(null);
         if (definition == null || definition.code().length() > TEXT_LIMIT) return;
         node.put("code", definition.code());
+        if (catalog.artifactSha256() != null) {
+            put(node, "originalCode", code);
+            node.put("artifactSha256", catalog.artifactSha256());
+        }
         node.put(DiagnosticCodeSource.FIELD, DiagnosticCodeSource.CONNECTOR);
         node.remove(DEFINITION_STATUS);
         put(node, "message", definition.message());
@@ -191,18 +202,23 @@ final class PdkConnectionDiagnostic {
         Throwable[] suppressed = failure.getSuppressed();
         if (frames.length == 0 && suppressed.length == 0) return;
         var stack = new StringBuilder(failure.getClass().getName());
-        for (int index = 0; index < Math.min(frames.length, STACK_FRAMES); index++) {
+        int suppressedLimit = Math.min(suppressed.length, STACK_FRAMES - 1);
+        int frameLimit = Math.min(frames.length, STACK_FRAMES - 1 - suppressedLimit);
+        for (int index = 0; index < frameLimit; index++) {
             stack.append("\n\tat ").append(frames[index]);
         }
-        for (int index = 0; index < Math.min(suppressed.length, STACK_FRAMES); index++) {
+        for (int index = 0; index < suppressedLimit; index++) {
             Throwable extra = suppressed[index];
             stack.append("\nSuppressed: ").append(extra.getClass().getName());
             String detail = extra.getMessage();
-            if (detail != null && detail.length() <= TEXT_LIMIT) stack.append(": ").append(detail);
-            else if (detail != null) node.put(TRUNCATED, true);
+            if (detail != null && detail.length() <= TEXT_LIMIT) {
+                stack.append(": ").append(detail.replace('\n', ' ').replace('\r', ' '));
+            } else if (detail != null) {
+                node.put(TRUNCATED, true);
+            }
             if (stack.length() >= TEXT_LIMIT) break;
         }
-        if (frames.length > STACK_FRAMES || suppressed.length > STACK_FRAMES) node.put(TRUNCATED, true);
+        if (frames.length > frameLimit || suppressed.length > suppressedLimit) node.put(TRUNCATED, true);
         put(node, "stackTrace", stack.toString());
     }
 
