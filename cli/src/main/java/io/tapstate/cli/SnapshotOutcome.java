@@ -11,8 +11,12 @@ import java.util.Map;
  */
 sealed interface SnapshotOutcome {
 
-    /** The read found the pipeline's per-table load progress; empty outside a snapshot phase. */
-    record Found(String pipelineId, Map<String, RemoteTableSnapshot> tables) implements SnapshotOutcome {
+    /** Per-table load progress and confirmation that the server selected the current view. */
+    record Found(String pipelineId, Map<String, RemoteTableSnapshot> tables, boolean current) implements SnapshotOutcome {
+
+        Found(String pipelineId, Map<String, RemoteTableSnapshot> tables) {
+            this(pipelineId, tables, false);
+        }
 
         public Found {
             tables = tables == null ? Map.of() : Map.copyOf(tables);
