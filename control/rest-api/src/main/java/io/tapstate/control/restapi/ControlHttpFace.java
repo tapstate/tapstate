@@ -3,6 +3,12 @@ package io.tapstate.control.restapi;
 import com.fasterxml.jackson.annotation.JsonInclude;
 import io.tapstate.control.core.AuditGate;
 import io.tapstate.control.core.AuthenticationMode;
+import io.tapstate.control.core.ClusterClaimView;
+import io.tapstate.control.core.ClusterMemberView;
+import io.tapstate.control.core.ClusterPipelineView;
+import io.tapstate.control.core.ClusterProcessorView;
+import io.tapstate.control.core.ClusterRecoveryView;
+import io.tapstate.control.core.ClusterTopologyView;
 import io.tapstate.control.core.ConnectionTestReport;
 import io.tapstate.control.core.CurrentUserQueryService;
 import io.tapstate.control.core.OperationRegistry;
@@ -19,6 +25,7 @@ import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Import;
 import tools.jackson.databind.DeserializationFeature;
 
+import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 
@@ -85,8 +92,46 @@ public class ControlHttpFace {
                 .addMixIn(SourceTableView.class, NonNullSourceJson.class)
                 .addMixIn(SourceDraft.SourceSrs.class, NonNullSourceJson.class)
                 .addMixIn(ConnectionTestReport.Check.class, ConnectionTestCheckJson.class)
-                .addMixIn(ViewCatalogItem.Freshness.class, ViewFreshnessJson.class);
+                .addMixIn(ViewCatalogItem.Freshness.class, ViewFreshnessJson.class)
+                .addMixIn(ClusterTopologyView.class, ClusterTopologyJson.class)
+                .addMixIn(ClusterMemberView.class, ClusterMemberJson.class)
+                .addMixIn(ClusterClaimView.class, ClusterClaimJson.class)
+                .addMixIn(ClusterPipelineView.class, ClusterPipelineJson.class)
+                .addMixIn(ClusterProcessorView.class, ClusterProcessorJson.class)
+                .addMixIn(ClusterTopologyView.MembershipObservation.class, OptionalClusterFactsJson.class)
+                .addMixIn(ClusterProcessorView.Context.class, OptionalClusterFactsJson.class)
+                .addMixIn(ClusterRecoveryView.class, OptionalClusterFactsJson.class)
+                .addMixIn(ClusterRecoveryView.Reason.class, OptionalClusterFactsJson.class);
     }
+
+    private interface ClusterTopologyJson {
+        @JsonInclude(JsonInclude.Include.NON_NULL) Long profileGeneration();
+        @JsonInclude(JsonInclude.Include.NON_NULL) String profileHash();
+        @JsonInclude(JsonInclude.Include.NON_NULL) ClusterTopologyView.Recovery recovery();
+        @JsonInclude(JsonInclude.Include.NON_NULL) ClusterTopologyView.ProfileRejection lastProfileRejection();
+    }
+
+    private interface ClusterMemberJson {
+        @JsonInclude(JsonInclude.Include.NON_NULL) Instant heartbeatDeadline();
+        @JsonInclude(JsonInclude.Include.NON_NULL) Boolean sessionLeased();
+    }
+
+    private interface ClusterClaimJson {
+        @JsonInclude(JsonInclude.Include.NON_NULL) Instant leaseUntil();
+    }
+
+    private interface ClusterPipelineJson {
+        @JsonInclude(JsonInclude.Include.NON_NULL) Long executionGeneration();
+        @JsonInclude(JsonInclude.Include.NON_NULL) ClusterPipelineView.ParticipationSource participationSource();
+        @JsonInclude(JsonInclude.Include.NON_NULL) ClusterRecoveryView recovery();
+    }
+
+    private interface ClusterProcessorJson {
+        @JsonInclude(JsonInclude.Include.NON_NULL) ClusterProcessorView.Context context();
+    }
+
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    private interface OptionalClusterFactsJson {}
 
     private abstract static class ViewFreshnessJson {
         @JsonInclude(JsonInclude.Include.NON_NULL)

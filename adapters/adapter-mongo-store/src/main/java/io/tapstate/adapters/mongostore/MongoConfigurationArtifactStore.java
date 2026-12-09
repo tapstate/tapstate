@@ -155,7 +155,7 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
                         ciphers.current().activeKeyId()), stored, id);
             }
             requireClearingInputsUnchanged(session, List.of(), Set.of(id));
-            requireRebuildDependenciesUnchanged(session, Set.of(id));
+            requireRebuildDependenciesUnchanged(session, Set.of(id), "pipeline".equals(stored.get("kind")));
             if ("pipeline".equals(stored.getString("kind"))) stateMappings.refuseRemoval(session, id);
             else stateMappings.requireNoRetainedIdentity(session, id);
             collection(stored.getString("kind")).deleteOne(session, new Document("_id", id));
@@ -168,6 +168,8 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
         var stored=find(session,id);
         if(stored==null || !"pipeline".equals(stored.get("kind")) || !expectedHash.equals(stored.get("contentHash")))throw MongoPipelineRetirementFacts.fenced();
         requireUnmanaged(stored);
+        var recovery = SystemCollections.STORAGE_RECOVERY.on(database).find(session, new Document("_id", "cluster")).first();
+        requireHistoryResetDependenciesUnchanged(recovery, Set.of(id), true);
         if(collection("pipeline").deleteOne(session,new Document("_id",id).append("contentHash",expectedHash)).getDeletedCount()!=1)throw MongoPipelineRetirementFacts.fenced();
     }
 
@@ -188,7 +190,9 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
         // Evaluate all dependencies against one snapshot before applying any sibling write.
         for (ArtifactWrite write : requested) requireReadVersions(session, write.readPreconditions());
         requireClearingInputsUnchanged(session, requested, Set.of());
-        requireRebuildDependenciesUnchanged(session, requested.stream().map(write -> write.resource().id()).collect(java.util.stream.Collectors.toSet()));
+        requireRebuildDependenciesUnchanged(session,
+                requested.stream().map(write -> write.resource().id()).collect(java.util.stream.Collectors.toSet()),
+                requested.stream().anyMatch(write -> write.resource() instanceof PipelineResource));
         Map<String, Set<PipelineConnectorNodes.Identity>> before = privateNodes(session);
         for (ArtifactWrite write : requested) write(session, write);
         reservePrivateScopes(session, before, requested);
@@ -242,7 +246,7 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
         ArtifactWrite write = expectedHash == null ? ArtifactWrite.createOnly(pipeline)
                 : ArtifactWrite.replaceOnly(pipeline, expectedHash);
         requireClearingInputsUnchanged(session, List.of(write), Set.of());
-        requireRebuildDependenciesUnchanged(session, Set.of(pipeline.id()));
+        requireRebuildDependenciesUnchanged(session, Set.of(pipeline.id()), true);
         Set<PipelineConnectorNodes.Identity> before = existing instanceof PipelineResource old
                 ? privateNodes(old, captured) : Set.of();
         var after = privateNodes(pipeline, captured);
@@ -573,11 +577,12 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
     }
 
     /** A pending rebuild keeps its exact authoring dependencies; unrelated configuration remains writable. */
-    private void requireRebuildDependenciesUnchanged(ClientSession session, Set<String> changed) {
+    private void requireRebuildDependenciesUnchanged(ClientSession session, Set<String> changed, boolean changesPipeline) {
         if (changed.isEmpty()) return;
         var recovery=SystemCollections.STORAGE_RECOVERY.on(client.getDatabase(versions.getNamespace().getDatabaseName()))
                 .find(session,new Document("_id","cluster")).first();
         if(recovery!=null) {
+            requireHistoryResetDependenciesUnchanged(recovery, changed, changesPipeline);
             var pending=MongoStorageRecoveryCommands.pending(recovery);
             if(pending.filter(plan -> plan.phase()==io.tapstate.spi.store.StorageRecoveryCommands.Phase.RUNNING
                     && plan.manifest().selection().extent()!=io.tapstate.spi.store.StorageRecoveryCommands.Extent.SHARED_SRS
@@ -610,6 +615,12 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
                 }
             }
         }
+    }
+
+    private static void requireHistoryResetDependenciesUnchanged(Document recovery, Set<String> changed, boolean changesPipeline) {
+        if (recovery != null && MongoClusterHistoryResetControl.activePlan(recovery).filter(plan -> changesPipeline
+                || !java.util.Collections.disjoint(plan.manifest().definitionHashes().keySet(), changed)).isPresent())
+            throw new TapstateException(IoError.PIPELINE_INTENT_FENCED, Map.of(), null);
     }
 
     private Map<String, Set<PipelineConnectorNodes.Identity>> privateNodes(ClientSession session) {
@@ -1036,7 +1047,14 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
         // A reused Serve may introduce more Source ids after the first lookup.
         if (candidate.serve() instanceof io.tapstate.core.model.ServeBlock.Use) return Optional.empty();
         var ids = new java.util.LinkedHashSet<String>();
-        if (includePipeline) ids.add(candidate.id());
+        if (includePipeline) {
+            ids.add(candidate.id());
+            if (candidate.view() != null) {
+                // A managed View Store may have no author label and is not a declared dependency.
+                ids.add(io.tapstate.spi.store.StorageBinding.defaultSourceId(io.tapstate.spi.store.StorageBinding.Mode.OP));
+                ids.add(io.tapstate.spi.store.StorageBinding.defaultSourceId(io.tapstate.spi.store.StorageBinding.Mode.CLOUD));
+            }
+        }
         io.tapstate.core.dsl.ReferenceGraph.declaredReferences(candidate).forEach(edge -> ids.add(edge.id()));
         if (ids.size() > 128) return Optional.empty();
         return readSnapshot(session -> {

@@ -948,6 +948,72 @@ class MongoCacheOperatorStateStoreIT {
                     .isInstanceOfSatisfying(TapstateException.class,e -> assertThat(e.code()).isEqualTo(IoError.CACHE_BUSINESS_FENCED));
         }));
     }
+
+    @Test void historyResetSealsTheRegisteredOperatorDatabaseWithThePrimaryCache() {
+        withFixture(f -> withExtra(f, (bound, target) -> {
+            var original = new CachePreparation("auth-a", new CacheAuthScope("cluster-a", 1, StorageBinding.Mode.OP, "cache-a", 1));
+            var fence = WorkloadClaimFence.from(f.claim);
+            var oldOperation = UUID.randomUUID().toString();
+            bound.prepareOperatorDatabase(SCOPE, target.getName(), fence, oldOperation, ACTIVE);
+            var shape = bound.nestShapes(SCOPE, target.getName(), fence, ACTIVE);
+            assertThat(shape.recordIfAbsent("extra-step", Set.of("root"))).isEmpty();
+            var location = new OperatorPlacement(SCOPE, target.getName(), OperatorPlacement.Resource.NEST_STATE,
+                    "extra-step", "root", "extra-logical");
+            var oldWriter = bound.operatorState(location, fence, ACTIVE);
+            oldWriter.save(location.mapName(), "retired", new byte[]{1});
+            // The legacy business fixture did not go through cluster membership preparation.
+            SystemCollections.CACHE_CLUSTER_MEMBERSHIP.on(f.database).insertOne(new Document("_id", BUSINESS.clusterId())
+                    .append("cacheScope", MongoValidationControlStore.scope(BUSINESS)).append("phase", "COMMITTED")
+                    .append("revision", 1L).append("activeNodeIds", List.of(OWNER.nodeId())));
+            // The format 1 fixture stops its legacy lease before the business migration.
+            assertThat(new MongoWorkloadClaimStore(f.claims()).release(f.claim)).isTrue();
+
+            var preparationId = f.claims().find(new Document("_id", MongoWorkloadClaimStore.id(KEY))).first()
+                    .get("pipelinePreparation", Document.class).getString("preparationId");
+            var node = new WorkloadClaimFence(new WorkloadClaimKey("cluster-a", WorkloadClaimType.NODE_SESSION, OWNER.nodeId()),
+                    OWNER, 1, 0, 1);
+            var pipelines = List.of(new PipelinePreparation(SCOPE.pipelineId(), SCOPE.stateGeneration(),
+                    PipelinePreparation.Phase.COMPLETE, SCOPE, preparationId, node));
+            new MongoCacheClusterRecoveryPreparation(f.client, f.database, original, MongoRateHistoryStore.DEFAULT_RETENTION, ACTIVE)
+                    .prepare(after -> new MongoCacheClusterRecoveryPreparation.Page(0, after == null ? pipelines : List.of(), false));
+            SystemCollections.CACHE_CLUSTER_RECOVERY_QUEUE.on(f.database).drop();
+            var inventory = bound.inspectClusterHistoryReset(original, pipelines, ACTIVE);
+            assertThat(inventory.namespaces()).containsOnlyKeys(f.database.getName(), target.getName());
+
+            String operation = UUID.randomUUID().toString();
+            var replacement = new CachePreparation(operation, new CacheAuthScope("cluster-a", 1, StorageBinding.Mode.OP,
+                    UUID.randomUUID().toString(), 2));
+            assertThat(bound.retireClusterHistoryReset(original, operation, inventory, pipelines, ACTIVE)).isZero();
+            long sealed = bound.sealClusterHistoryReset(original, operation, inventory, ACTIVE);
+            assertThat(bound.sealClusterHistoryReset(original, operation, inventory, ACTIVE)).isEqualTo(sealed);
+            var operatorIdentity = SystemCollections.CACHE_IDENTITY.on(target).find(new Document("_id", "operator")).first();
+            var cacheIdentity = SystemCollections.CACHE_IDENTITY.on(f.database).find(new Document("_id", "cluster")).first();
+            assertThatThrownBy(() -> bound.replaceClusterHistoryReset(original, replacement, operation, inventory,
+                    sealed + 1, ACTIVE)).isInstanceOfSatisfying(TapstateException.class,
+                            failure -> assertThat(failure.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE));
+            assertThat(SystemCollections.CACHE_IDENTITY.on(target).find(new Document("_id", "operator")).first())
+                    .isEqualTo(operatorIdentity);
+            assertThat(SystemCollections.CACHE_IDENTITY.on(f.database).find(new Document("_id", "cluster")).first())
+                    .isEqualTo(cacheIdentity);
+            assertThat(bound.replaceClusterHistoryReset(original, replacement, operation, inventory, sealed, ACTIVE))
+                    .isEqualTo(replacement);
+            assertThat(bound.replaceClusterHistoryReset(original, replacement, operation, inventory, sealed, ACTIVE))
+                    .isEqualTo(replacement);
+            assertThat(SystemCollections.CACHE_IDENTITY.on(target).find(new Document("_id", "operator")).first())
+                    .containsEntry("cacheIncarnation", replacement.authScope().cacheIncarnation());
+            assertThat(SystemCollections.CACHE_SCHEMA_MIGRATIONS.on(target).find(new Document("_id", "operator")).first())
+                    .containsEntry("operationId", operation);
+            assertThat(SystemCollections.CACHE_NEST_STATE.on(target).countDocuments()).isZero();
+            assertThat(SystemCollections.CACHE_NEST_SHAPES.on(target).countDocuments()).isZero();
+
+            var business = new CachePreparation(UUID.randomUUID().toString(), replacement.authScope());
+            bound.prepareClusterHistoryResetBusiness(business, operation, inventory, 1, null, ACTIVE);
+            assertThat(bound.loadBusinessScope(business.businessScope())).isEqualTo(business.businessScope());
+            assertThat(SystemCollections.CACHE_SCHEMA_MIGRATIONS.on(f.database).find(new Document("_id", "business")).first())
+                    .containsEntry("installedVersion", 3);
+        }));
+    }
+
     @Test void ordinaryExtraDatabaseReadsCannotPrepareAnUnknownTarget() {
         withFixture(f -> withExtra(f,(bound,target) -> {
             var at = new OperatorPlacement(SCOPE,target.getName(),OperatorPlacement.Resource.NEST_STATE,"extra-step","root","extra-logical");

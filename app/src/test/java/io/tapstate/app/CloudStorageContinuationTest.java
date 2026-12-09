@@ -12,6 +12,8 @@ import java.time.Clock;
 import java.util.*;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.mockito.MockedStatic;
 import org.slf4j.LoggerFactory;
 import static org.assertj.core.api.Assertions.*;
@@ -44,6 +46,7 @@ class CloudStorageContinuationTest {
         final SourceResource source;
         final StorageBindingCommit committed;
         final AtomicReference<StorageSetupStateStore.Phase> phase = new AtomicReference<>(StorageSetupStateStore.Phase.STORAGE_BOUND);
+        final AtomicReference<StorageRecoveryCommands.Plan> recovery = new AtomicReference<>();
         final MockedStatic<MongoConfigurationDomain> configurations = mockStatic(MongoConfigurationDomain.class);
         final MockedStatic<MongoCacheDomain> caches = mockStatic(MongoCacheDomain.class);
         final StorageRoot root;
@@ -67,13 +70,14 @@ class CloudStorageContinuationTest {
             when(states.loadView()).thenAnswer(ignored -> new StorageSetupStateStore.View(
                     states.load(), bindings.load(), bindings.cachePreparation()));
             when(configuration.storageStatusRead(anyBoolean())).thenAnswer(ignored ->
-                    new MongoConfigurationDomain.StorageStatusRead(states.loadView(), Optional.empty(), 0, Optional.of(source)));
+                    new MongoConfigurationDomain.StorageStatusRead(states.loadView(), Optional.ofNullable(recovery.get()), 0, Optional.of(source)));
             when(bindings.complete(SETUP)).thenAnswer(ignored -> { phase.set(StorageSetupStateStore.Phase.COMPLETE); return binding; });
             var artifacts = mock(ArtifactStore.class); when(configuration.artifacts()).thenReturn(artifacts);
             when(artifacts.get("atlas-store")).thenReturn(Optional.of(source));
             when(cache.cloudSessions(PREPARATION.authScope())).thenReturn(mock(CloudSessionStore.class));
             when(target.identity(any())).thenReturn(new StorageSetupService.ConnectorIdentity("a".repeat(64), "b".repeat(64)));
-            var open = configurations.when(() -> MongoConfigurationDomain.open(any(MongoConnectionSettings.class), eq("cluster")));
+            var open = configurations.when(() -> MongoConfigurationDomain.openForBusinessStartup(
+                    any(MongoConnectionSettings.class), eq("cluster")));
             if (configurationUnavailable) open.thenThrow(StorageRuntime.unavailable()).thenReturn(configuration);
             else open.thenReturn(configuration);
             doThrow(StorageRuntime.unavailable()).when(bridge).claimConfiguration(anyString(), anyString());
@@ -87,6 +91,13 @@ class CloudStorageContinuationTest {
         }
         StorageRuntime.Business business() {
             var value = mock(StorageRuntime.Business.class); when(value.available()).thenReturn(true); return value;
+        }
+        StorageControlAccess caller() {
+            var principal = mock(TapstatePrincipal.class);
+            when(principal.credentialType()).thenReturn(CredentialType.CLOUD_SESSION);
+            when(principal.permits(any())).thenReturn(true);
+            return StorageControlAccess.ordinary(StorageBinding.Mode.CLOUD, SETUP, PREPARATION.authScope(),
+                    principal, "organization", () -> {});
         }
         void continueWith(StorageRuntime.Business business) { root.continueCloudSetup(committed, target, ignored -> business); }
         @Override public void close() { try { root.close(); } finally { caches.close(); configurations.close(); } }
@@ -197,13 +208,54 @@ class CloudStorageContinuationTest {
             var business = f.business(); doThrow(StorageRuntime.unavailable()).when(business).start();
             f.root.handoffActivation(f.committed, () -> f.continueWith(business));
             org.awaitility.Awaitility.await().atMost(java.time.Duration.ofSeconds(2)).until(() -> !f.root.initialActivationPending());
-            var principal = mock(TapstatePrincipal.class); when(principal.credentialType()).thenReturn(CredentialType.CLOUD_SESSION);
-            when(principal.permits(any())).thenReturn(true);
-            var caller = StorageControlAccess.ordinary(StorageBinding.Mode.CLOUD, SETUP, PREPARATION.authScope(), principal, "organization", () -> {});
-            var snapshot = f.root.snapshot(caller, () -> {});
+            var snapshot = f.root.snapshot(f.caller(), () -> {});
             assertThat(snapshot.setupPhase()).isEqualTo("COMPLETE");
             assertThat(snapshot.businessPhase()).isEqualTo(StorageControlDispatcher.BusinessPhase.UNAVAILABLE);
-            assertThat(snapshot.allowedActions()).contains("storage.setup.activate").doesNotContain("storage.test", "storage.setup.commit");
+            assertThat(snapshot.allowedActions()).contains("storage.setup.activate", "storage.recovery.plan", "storage.recovery.status")
+                    .doesNotContain("storage.test", "storage.setup.commit");
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = StorageRecoveryCommands.Phase.class, names = {"PLANNED", "CONFIRMED", "RUNNING"})
+    void onlyAnUnconfirmedHistoryResetCanOfferActivationRetry(StorageRecoveryCommands.Phase phase) throws Exception {
+        try (var f = new Fixture()) {
+            f.root.runtime().loadBound().orElseThrow();
+            var business = f.business();
+            doThrow(StorageRuntime.unavailable()).when(business).start();
+            assertThatThrownBy(() -> f.continueWith(business)).isInstanceOf(TapstateException.class);
+            var inventory = new ClusterHistoryResetInventory(Map.of("cache", List.of("cache_identity")),
+                    Set.of("cluster_recovery_queue"), "a".repeat(64));
+            var manifest = new StorageRecoveryCommands.Manifest(
+                    new StorageRecoveryCommands.Selection(StorageRecoveryCommands.Extent.CLUSTER_HISTORY_RESET, Set.of()),
+                    Set.of(), Map.of(), "b".repeat(64), 0, null, inventory);
+            var plan = new StorageRecoveryCommands.Plan(UUID.randomUUID().toString(), null, PREPARATION.authScope(),
+                    manifest, "c".repeat(64), 1, phase);
+            f.recovery.set(plan);
+            var snapshot = f.root.snapshot(f.caller(), () -> {});
+            assertThat(snapshot.allowedActions()).contains("storage.recovery.plan", "storage.recovery.status");
+            boolean canRetry = phase == StorageRecoveryCommands.Phase.PLANNED;
+            assertThat(snapshot.allowedActions().contains("storage.setup.activate")).isEqualTo(canRetry);
+            assertThat(snapshot.operationId()).isEqualTo(canRetry ? SETUP.operationId() : plan.operationId());
+        }
+    }
+
+    @Test void activationRetryStaysUnavailableWhenCleanupIsRequired() throws Exception {
+        try (var f = new Fixture()) {
+            f.root.runtime().loadBound().orElseThrow();
+            var business = f.business();
+            doThrow(StorageRuntime.unavailable()).when(business).start();
+            doThrow(StorageRuntime.unavailable()).when(business).close();
+            try {
+                assertThatThrownBy(() -> f.continueWith(business)).isInstanceOf(TapstateException.class);
+                var snapshot = f.root.snapshot(f.caller(), () -> {});
+                assertThat(snapshot.businessPhase()).isEqualTo(StorageControlDispatcher.BusinessPhase.CLEANUP_REQUIRED);
+                assertThat(snapshot.allowedActions()).doesNotContain("storage.setup.activate");
+                var retry = f.business();
+                assertThatThrownBy(() -> f.continueWith(retry)).isInstanceOf(TapstateException.class);
+            } finally {
+                doNothing().when(business).close();
+            }
         }
     }
 

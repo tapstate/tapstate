@@ -53,10 +53,12 @@ class AHundredTablesShareTheSinksWritersIT {
         EndpointAddress targetAddress = EndpointAddress.uri(target.toString());
         WriteWitness written = new WriteWitness(directory.resolve("written"));
         List<String> tables = IntStream.range(0, TABLES).mapToObj(i -> String.format("t%03d", i)).toList();
+        // The profile budgets two possible capture connections per table plus the four shared sink writers.
+        var memberArguments = List.of("--tapstate.execution.cluster-capacity.connector-instances=" + (2 * TABLES + WRITERS));
 
         try (FileEndpoints files = new FileEndpoints()) {
             try (PreparedNativeStore storage = PreparedNativeStore.create();
-                 TwoMemberCluster cluster = TwoMemberCluster.startPrepared(storage)) {
+                 TwoMemberCluster cluster = TwoMemberCluster.startPreparedSequentially(storage, memberArguments, memberArguments)) {
                 cluster.awaitBothMembers();
                 ControlPlane control = cluster.first();
                 control.registerConnector(E2eConnectorJar.CONNECTOR_ID, connector);

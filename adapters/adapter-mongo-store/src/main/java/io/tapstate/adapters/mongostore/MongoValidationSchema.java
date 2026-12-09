@@ -176,11 +176,20 @@ final class MongoValidationSchema {
         } catch (NullPointerException | ClassCastException | IllegalArgumentException invalid) { throw unreadable("scope"); }
     }
 
-    static Document requireVersionTwo(Document schema, String phase) {
-        if (schema == null || !Integer.valueOf(VERSION).equals(schema.get("installedVersion"))) throw unreadable("version");
+    static Document cacheMarker(Document schema) {
+        if (schema == null || !"READY".equals(schema.get("phase"))
+                || !(Integer.valueOf(VERSION).equals(schema.get("installedVersion"))
+                || MongoCacheClusterRecoveryPreparation.published(schema))) throw unreadable("version");
         if (!(schema.get("validation") instanceof Document value)) throw unreadable("marker");
         var marker = validateMarker(value);
         if (!Integer.valueOf(1).equals(marker.get("formatVersion"))) throw unreadable("cache-marker-format");
+        if (MongoCacheClusterRecoveryPreparation.published(schema))
+            MongoCacheClusterRecoveryPreparation.requireMarker(schema, scope(marker), "READY");
+        return marker;
+    }
+
+    static Document requireCacheMarker(Document schema, String phase) {
+        var marker = cacheMarker(schema);
         if (!phase.equals(marker.get("phase"))) throw refused(); return marker;
     }
 
@@ -271,7 +280,7 @@ final class MongoValidationSchema {
         }
         if (absenceProof != null) absenceProof.clear();
         if (configuration && !configurationDeclaresValidation(schema)) throw unreadable("version");
-        var marker = configuration ? readyConfiguration(schema) : requireVersionTwo(schema, "READY");
+        var marker = configuration ? readyConfiguration(schema) : requireCacheMarker(schema, "READY");
         if (configuration && Integer.valueOf(2).equals(marker.get("formatVersion")) && !"READY".equals(marker.get("scheduledAdmission", Document.class).get("phase"))) throw refused();
         var identity = (configuration ? SystemCollections.CONFIG_CLUSTER_IDENTITY : SystemCollections.CACHE_IDENTITY)
                 .on(database).find(new Document("_id", "cluster")).first();
