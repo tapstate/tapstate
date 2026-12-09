@@ -465,7 +465,7 @@
         "connectors": {},
         "database_conditions": {
           "batch_size": 32,
-          "mongo_version": "7.0.48",
+          "mongo_version": "7.0.50",
           "pre_images": true,
           "replica_set": "docker-rs",
           "string_base_lengths": {
@@ -482,14 +482,14 @@
         "environment": "ubuntu-24.04-x64-op"
       },
       "lag_events_per_input": 49,
-      "recovery_ms": 2400,
+      "recovery_ms": 3072,
       "reference": {
-        "code_sha": "367685fc45fbc894ef427b9336744020e3fbf520",
+        "code_sha": "797bff758c5bdb35c609fe90cf854c55fddb84d9",
         "github_attempt": {
           "attempt": 1,
-          "run_id": 47479349764
+          "run_id": 48275381411
         },
-        "manifest_sha256": "ba96f71b320941a99e5c70c9aea6d6941838a0240e729a75134d43db41c6c2f9"
+        "manifest_sha256": "5294dd99d64a37d92d2d3374dd782aff1cc863441b566a68446caca15539fb9b"
       }
     },
     "join.live.hot-update.standard@2/uniform/fb08b788f014ea7f7e156b9ff23a4e3e3850fc82a105821ee19551f437a6698e": {
@@ -499,7 +499,7 @@
         "connectors": {},
         "database_conditions": {
           "batch_size": 32,
-          "mongo_version": "7.0.48",
+          "mongo_version": "7.0.50",
           "pre_images": true,
           "replica_set": "docker-rs",
           "string_base_lengths": {
@@ -516,14 +516,14 @@
         "environment": "ubuntu-24.04-x64-op"
       },
       "lag_events_per_input": 49,
-      "recovery_ms": 2400,
+      "recovery_ms": 2434,
       "reference": {
-        "code_sha": "367685fc45fbc894ef427b9336744020e3fbf520",
+        "code_sha": "797bff758c5bdb35c609fe90cf854c55fddb84d9",
         "github_attempt": {
           "attempt": 1,
-          "run_id": 47479349764
+          "run_id": 48275381411
         },
-        "manifest_sha256": "ba96f71b320941a99e5c70c9aea6d6941838a0240e729a75134d43db41c6c2f9"
+        "manifest_sha256": "5294dd99d64a37d92d2d3374dd782aff1cc863441b566a68446caca15539fb9b"
       }
     },
     "join.live.hot-update.wide@3/hot/20e2fa659c7a922b7b2f8e1996604b3be68863b96530e14cdf22b7ba028b0a37": {
