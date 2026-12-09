@@ -278,12 +278,26 @@ final class MongoCaptureCachePreparations implements CaptureCachePreparations,Sh
         });
     }
 
+    @Override public Map<String, DirectChannelProgress> directRouteStarts(PipelineIntentScope pipeline,
+            PipelinePreparationInputs requested, WorkloadClaimFence execution, Map<String, CaptureCacheState> captures,
+            boolean snapshot) {
+        if (requested.directChannels().isEmpty()) return Map.of();
+        return transaction(active, false, session -> {
+            var claim = MongoPipelineSourcePreparations.claim(session, database, pipeline);
+            var before = MongoPipelineSourcePreparations.retained(claim, pipeline);
+            var changed = MongoPipelineSourcePreparations.modeChanges(before, requested);
+            return new MongoSrsRouteHandoffs(client, database, scope, active)
+                    .directStarts(session, pipeline, requested, execution, captures, snapshot, claim, changed);
+        });
+    }
+
     @Override public Set<String> commitRoutes(PipelineIntentScope pipeline, PipelinePreparationInputs requested,
-            WorkloadClaimFence execution, Map<String, CaptureCacheState> captures, boolean snapshot) {
+            WorkloadClaimFence execution, Map<String, CaptureCacheState> captures, boolean snapshot,
+            Map<String, DirectChannelProgress> provenDirectStarts) {
         return checkpointTransaction(pipeline, active, session -> {
             var claim = MongoPipelineSourcePreparations.claim(session, database, pipeline);
             var before = MongoPipelineSourcePreparations.retained(claim, pipeline);
-            if (before.sameRecovery(requested)) return Set.of();
+            if (before.sameRecovery(requested) && provenDirectStarts.isEmpty()) return Set.of();
             var changed = MongoPipelineSourcePreparations.modeChanges(before, requested);
             var access = new MongoCachePipelineAccess(client, database, pipeline, execution, active);
             var state = access.state(session, true);
@@ -292,7 +306,7 @@ final class MongoCaptureCachePreparations implements CaptureCachePreparations,Sh
             access.proveClaim(session, true);
             access.updateState(session, state, new Document(), false);
             new MongoSrsRouteHandoffs(client, database, scope, active)
-                    .commit(session, pipeline, requested, execution, captures, snapshot, claim, before, changed);
+                    .commit(session, pipeline, requested, execution, captures, snapshot, claim, before, changed, provenDirectStarts);
             return changed;
         });
     }

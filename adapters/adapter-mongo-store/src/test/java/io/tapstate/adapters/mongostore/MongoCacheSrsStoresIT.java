@@ -111,7 +111,18 @@ class MongoCacheSrsStoresIT {
                     1, Set.of(f.node.owner().nodeId())).orElseThrow());
             var directCapture = captureAuthority.load(MongoCaptureCachePreparations.requirePreparation(
                     workload.find(new Document("_id", MongoWorkloadClaimStore.id(privateFence.key()))).first(), privateFence.key(), f.scope));
-            captureAuthority.commitRoutes(prepared.scope, directInputs, next, Map.of("source", directCapture), false);
+            var captures = Map.of("source", directCapture);
+            var paused = f.snapshot();
+            var starts = captureAuthority.directRouteStarts(prepared.scope, directInputs, next, captures, false);
+            assertThat(starts).containsOnlyKeys("source");
+            assertThat(starts.get("source").resumeToken()).isEqualTo(token.token());
+            assertThat(f.snapshot()).isEqualTo(paused);
+            assertThatThrownBy(() -> captureAuthority.commitRoutes(prepared.scope, directInputs, next, captures, false))
+                    .isInstanceOfSatisfying(TapstateException.class,
+                            failure -> assertThat(failure.code()).isEqualTo(IoError.SRS_TO_DIRECT_UNPROVEN));
+            assertThat(f.snapshot()).isEqualTo(paused);
+            captureAuthority.commitRoutes(prepared.scope, directInputs, next, captures, false, starts);
+            assertThat(privateStore.load(channel)).isEqualTo(starts.get("source"));
             assertThat(privateStore.load(channel).resumeToken()).isEqualTo(token.token());
             assertThat(privateStore.load(channel).current().pipelineFence()).isEqualTo(next);
             assertThat(stores.consumers().progress(context).orElseThrow().ringDoneThrough()).isEqualTo(Map.of("orders", 0L));

@@ -213,6 +213,58 @@ class DirectCaptureWriterTest {
         }
     }
 
+    @Test void switchedReaderHandsOverItsPositionedHeartbeatOnTheCommittedAnchor() throws Exception {
+        var f = new Fixture(8);
+        var start = stopped(CONTEXT);
+        var run = new AtomicReference<SourcePosition>();
+        try (var executor = Executors.newSingleThreadExecutor();
+                var readers = RetainedDirectCaptures.forRouteSwitch(Map.of("input", start), (node, failure) -> {
+                    throw new AssertionError(failure.cause());
+                })) {
+            readers.open(CONFIG, f.port);
+            var heartbeat = new SourcePosition("positioned-heartbeat");
+            var delivery = executor.submit(() -> f.listener.onBatch(List.of(), Optional.of(heartbeat)));
+            readers.awaitReady(Duration.ofSeconds(5));
+            readers.attach(start, f.port, CONFIG, CaptureStart.resume(new SourcePosition("cut")),
+                    new CaptureStartedListener() {
+                        @Override public void onStart(SourcePosition anchor) {
+                            assertThat(anchor.token()).isEqualTo("cut");
+                        }
+                        @Override public void onBatch(List<Envelope> rows, Optional<SourcePosition> position) {
+                            assertThat(rows).isEmpty();
+                            run.set(position.orElseThrow());
+                        }
+                    });
+            assertThat(delivery.isDone()).isFalse();
+            assertThat(run).hasNullValue();
+            readers.release();
+            delivery.get(5, TimeUnit.SECONDS);
+            assertThat(run).hasValue(heartbeat);
+            assertThat(f.port.opens).hasValue(1);
+        }
+    }
+
+    @Test void switchedReaderKeepsTheConnectorFailureBeforeItsFirstPosition() {
+        var f = new Fixture(8);
+        var cause = new IllegalStateException("connector rejected the cut");
+        try (var readers = RetainedDirectCaptures.forRouteSwitch(Map.of("input", stopped(CONTEXT)), (node, failure) -> {
+            assertThat(node).isEqualTo("input");
+            assertThat(failure.cause()).isSameAs(cause);
+            return new TapstateException(IoError.SRS_TO_DIRECT_SOURCE_WINDOW_EXPIRED,
+                    Map.of("pipeline", "flow", "source", "input", "node", node), cause);
+        })) {
+            readers.open(CONFIG, f.port);
+            f.listener.onError(cause);
+            assertThatThrownBy(() -> readers.awaitReady(Duration.ZERO))
+                    .isInstanceOfSatisfying(TapstateException.class,
+                            error -> assertThat(error.code()).isEqualTo(IoError.SRS_TO_DIRECT_SOURCE_WINDOW_EXPIRED))
+                    .hasCause(cause);
+            assertThat(f.batches).isEmpty();
+            assertThat(f.source.acknowledged).isEmpty();
+        }
+        assertThat(f.source.closed).hasValue(1);
+    }
+
     @Test void firstDeliveryCannotEscapeIfAnotherReaderFailsAndCleanupCanRetry() throws Exception {
         var f = new Fixture(8);
         var peer = new Fixture(8);

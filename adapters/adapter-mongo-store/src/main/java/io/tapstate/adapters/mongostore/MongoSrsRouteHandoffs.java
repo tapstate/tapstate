@@ -39,12 +39,32 @@ final class MongoSrsRouteHandoffs {
                 MongoPipelineSourcePreparations.decode(history, pipeline));
     }
 
+    Map<String, DirectChannelProgress> directStarts(ClientSession session, PipelineIntentScope pipeline,
+            PipelinePreparationInputs requested, WorkloadClaimFence execution, Map<String, CaptureCacheState> captures,
+            boolean snapshot, Document claim, Set<String> changed) {
+        var archived = archived(claim, pipeline);
+        var starts = new HashMap<String, DirectChannelProgress>();
+        for (var channel : requested.directChannels()) {
+            String source = channel.context().sourceId();
+            if (!changed.contains(source)) continue;
+            var previous = archived.get(source);
+            var next = captures.get(source);
+            String token = directToken(session, pipeline, source, channel, next, execution, previous, snapshot);
+            starts.put(source, direct.previewSharedCheckpoint(session, channel, previous != null,
+                    next.claim(), execution, token, snapshot));
+        }
+        return Map.copyOf(starts);
+    }
+
     void commit(ClientSession session, PipelineIntentScope pipeline, PipelinePreparationInputs requested,
             WorkloadClaimFence execution, Map<String, CaptureCacheState> captures, boolean snapshot,
-            Document claim, PipelinePreparationInputs before, Set<String> changed) {
+            Document claim, PipelinePreparationInputs before, Set<String> changed,
+            Map<String, DirectChannelProgress> provenDirectStarts) {
         var originalDirect = MongoPipelineSourcePreparations.directBySource(before);
         var requestedDirect = MongoPipelineSourcePreparations.directBySource(requested);
         var archive = new HashMap<>(archived(claim, pipeline));
+        if (!changed.containsAll(provenDirectStarts.keySet()) || !requestedDirect.keySet().containsAll(provenDirectStarts.keySet()))
+            throw MongoCachePipelineAccess.claimFenced();
         for (String source : changed) {
             var capture = captures.get(source);
             boolean toShared = originalDirect.containsKey(source);
@@ -57,9 +77,13 @@ final class MongoSrsRouteHandoffs {
             } else {
                 var requestedChannel = requestedDirect.get(source);
                 var prior = archive.remove(source);
-                if (prior != null && !prior.equals(requestedChannel))
-                    throw unproven(pipeline, source, false, "retained direct channel has a different binding");
-                toDirect(session, pipeline, source, requestedChannel, capture, execution, prior != null, snapshot);
+                var proven = provenDirectStarts.get(source);
+                if (proven == null) throw unproven(pipeline, source, false, "the replacement reader has no verified source position");
+                String token = directToken(session, pipeline, source, requestedChannel, capture, execution, prior, snapshot);
+                if (!direct.adoptSharedCheckpoint(session, requestedChannel, prior != null, capture.claim(),
+                        execution, token, snapshot, proven)) {
+                    throw unproven(pipeline, source, false, "the acknowledged route boundary changed during reader verification");
+                }
             }
         }
         var update = new Document("pipelineSources", MongoPipelineSourcePreparations.encode(requested))
@@ -121,10 +145,13 @@ final class MongoSrsRouteHandoffs {
         consumers.adoptDirectCheckpoint(session, context, execution, point, positions, completed);
     }
 
-    private void toDirect(ClientSession session, PipelineIntentScope pipeline, String source,
+    private String directToken(ClientSession session, PipelineIntentScope pipeline, String source,
             DirectChannelPreparation requested, CaptureCacheState next, WorkloadClaimFence execution,
-            boolean archived, boolean snapshot) {
-        if (next.preparation().mode() != CapturePreparation.Mode.DIRECT
+            DirectChannelPreparation archived, boolean snapshot) {
+        if (archived != null && !archived.equals(requested))
+            throw unproven(pipeline, source, false, "retained direct channel has a different binding");
+        if (next == null || !business.equals(next.preparation().scope())
+                || next.preparation().mode() != CapturePreparation.Mode.DIRECT
                 || !requested.context().captureId().equals(next.preparation().captureId()))
             throw unproven(pipeline, source, false, "direct capture does not cover the retained source");
         var progress = consumers.handoffProgress(session, pipeline, source, execution);
@@ -146,8 +173,7 @@ final class MongoSrsRouteHandoffs {
         for (String token : tokens) {
             if (committedBoundary(state, token, progress.ringDoneThrough())
                     || progress.ringDoneThrough().equals(exact(session, pipeline, source, state, token, requested.tables(), false))) {
-                direct.adoptSharedCheckpoint(session, requested, archived, next.claim(), execution, token, snapshot);
-                return;
+                return token;
             }
         }
         throw unproven(pipeline, source, false, "no source token covers exactly the acknowledged table positions");

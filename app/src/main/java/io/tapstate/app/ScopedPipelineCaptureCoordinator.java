@@ -520,7 +520,16 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
                     var failure = physical.failureFact();
                     if (failure.isPresent()) return failure;
                 }
-                return held.sources.values().stream().filter(source -> source.run!=null).map(source -> source.run.health().failureFact()).flatMap(Optional::stream).findFirst();
+                for (var source : held.sources.values()) {
+                    if (source.run == null) continue;
+                    var failure = source.run.health().failureFact();
+                    if (failure.isPresent()) {
+                        var fact = failure.orElseThrow();
+                        var expired = directWindowFailure(held, source, fact.cause(), false);
+                        return Optional.of(expired == null ? fact : new FailureFact(expired, fact.diagnostic()));
+                    }
+                }
+                return Optional.empty();
             }
         }
         @Override public boolean loadDelivered(String pipeline) {
@@ -685,6 +694,34 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
             if (stores.sources().supportsAdmittedCaptureStartup() && !session.bounded) {
                 var captures = new LinkedHashMap<String, CaptureCacheState>();
                 for (var source : session.sources.values()) captures.put(source.id, source.preparedCache);
+                var starts = stores.preparations().directRouteStarts(session.original.scope(), session.inputs,
+                        claim(session.original), captures, session.snapshot);
+                if (!starts.isEmpty()) {
+                    session.readers = RetainedDirectCaptures.forRouteSwitch(starts,
+                            (name, fact) -> switchedReaderFailure(session, session.sources.get(name), fact));
+                    session.handoffFinished = new CompletableFuture<>();
+                    return () -> {
+                        for (var entry : starts.entrySet()) {
+                            var source = session.sources.get(entry.getKey());
+                            source.direct = entry.getValue();
+                            source.guard = () -> {
+                                requireSession(session);
+                                source.owner.require();
+                            };
+                            source.channels = stores.sources().directChannels(stores.scope(), source.guard);
+                            openHeldDirectReader(session, source);
+                        }
+                        session.readers.awaitReady(Duration.ofSeconds(30));
+                        synchronized (this) {
+                            requireOpening(session);
+                            session.changedRoutes = stores.preparations().commitRoutes(session.original.scope(),
+                                    session.inputs, claim(session.original), captures, session.snapshot, starts);
+                            attachPreparedSharedSources(session);
+                            startSources(session, pipeline, node, inputs.artifacts(), inputs.authored());
+                        }
+                        session.readers.release();
+                    };
+                }
                 session.changedRoutes = stores.preparations().commitRoutes(session.original.scope(), session.inputs,
                         claim(session.original), captures, session.snapshot);
             }
@@ -1011,20 +1048,24 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
                     null, 0, 0, null, null);
             source.direct = new DirectChannelProgress(previous.context(), previous.tables(), previous.revision() + 1,
                     window, null, previous.cursor(), null);
-            source.start = CaptureStart.resume(new SourcePosition(previous.resumeToken()));
-            var config = source.selected.config().at(new PipelineNode(session.original.pipelineId(), source.id));
-            var notes = captureNotes(session, source, config, source.guard);
-            var comparison = notes.preparedModelComparison(config, stores.notes(), connectors, source.guard);
-            source.sampled = comparison == SourceModelComparison.SAMPLED_DOCUMENT;
-            source.retainedPort = directPort(session, source, observedPort(source.identity, notes, config,
-                    source.prepared.captureId()+":direct:"+session.original.pipelineId()+":"+session.original.scope().stateGeneration(),
-                    source.guard, () -> requireSessionLocal(session), null, actual -> {
-                        if (!actual.keySet().equals(previous.tables())) throw modelUnproven(source);
-                        requireSnapshotModels(source, actual, comparison);
-                    }, session.openingFailure::set));
-            session.readers.open(config, source.retainedPort);
+            openHeldDirectReader(session, source);
         }
         session.readers.awaitReady(change.timeout());
+    }
+
+    private void openHeldDirectReader(Session session, Source source) {
+        source.start = CaptureStart.resume(new SourcePosition(source.direct.resumeToken()));
+        var config = source.selected.config().at(new PipelineNode(session.original.pipelineId(), source.id));
+        var notes = captureNotes(session, source, config, source.guard);
+        var comparison = notes.preparedModelComparison(config, stores.notes(), connectors, source.guard);
+        source.sampled = comparison == SourceModelComparison.SAMPLED_DOCUMENT;
+        source.retainedPort = directPort(session, source, observedPort(source.identity, notes, config,
+                source.prepared.captureId()+":direct:"+session.original.pipelineId()+":"+session.original.scope().stateGeneration(),
+                source.guard, () -> requireSessionLocal(session), null, actual -> {
+                    if (!actual.keySet().equals(source.direct.tables())) throw modelUnproven(source);
+                    requireSnapshotModels(source, actual, comparison);
+                }, session.openingFailure::set));
+        session.readers.open(config, source.retainedPort);
     }
 
     private void publishRetainedReaders(Session session, RetainedStart retained, Map<String, SrsCaptureCheckpoint> checked) {
@@ -1451,17 +1492,43 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         return wrapped;
     }
 
+    private RuntimeException switchedReaderFailure(Session session, Source source, FailureFact fact) {
+        var cause = fact.cause();
+        var expired = directWindowFailure(session, source, cause, true);
+        RuntimeException failure;
+        if (expired != null) failure = expired;
+        else if (cause instanceof TapstateException coded && coded.code() == CaptureError.RETAINED_READER_TIMEOUT) {
+            failure = new TapstateException(IoError.SRS_TO_DIRECT_UNPROVEN, Map.of(
+                    "pipeline", session.original.pipelineId(), "source", source.id,
+                    "reason", "the private reader did not deliver a source position"), cause);
+        } else failure = cause instanceof RuntimeException runtime ? runtime : new IllegalStateException(cause);
+        session.openingFailure.set(new FailureFact(failure, fact.diagnostic()));
+        return failure;
+    }
+
     private static TapstateException directWindowFailure(Session session, Source source, Throwable failure, boolean switching) {
         if (source.shared || !"mongodb".equals(source.selected.config().connectorId())) return null;
         Throwable cause = failure;
         for (int depth = 0; cause != null && depth < 32; depth++, cause = cause.getCause()) {
-            if (cause instanceof com.mongodb.MongoCommandException mongo && "ChangeStreamHistoryLost".equals(mongo.getErrorCodeName())) {
+            if (mongoHistoryLost(cause)) {
                 var code = switching ? IoError.SRS_TO_DIRECT_SOURCE_WINDOW_EXPIRED : IoError.DIRECT_SOURCE_WINDOW_EXPIRED;
                 return new TapstateException(code, Map.of("pipeline", session.original.pipelineId(),
                         "source", source.sourceId, "node", source.id), failure);
             }
         }
         return null;
+    }
+
+    private static boolean mongoHistoryLost(Throwable failure) {
+        if (failure instanceof com.mongodb.MongoCommandException mongo)
+            return "ChangeStreamHistoryLost".equals(mongo.getErrorCodeName());
+        // The original PDK loads its Mongo driver separately from the host.
+        if (!failure.getClass().getName().equals(com.mongodb.MongoCommandException.class.getName())) return false;
+        try {
+            return "ChangeStreamHistoryLost".equals(failure.getClass().getMethod("getErrorCodeName").invoke(failure));
+        } catch (ReflectiveOperationException unverified) {
+            return false;
+        }
     }
 
     private void startSourceOwned(

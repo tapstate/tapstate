@@ -341,15 +341,43 @@ public final class MongoDirectChannelStore implements DirectChannelStore {
         return new Held(progress,current,retained);
     }
 
-    void adoptSharedCheckpoint(ClientSession session, DirectChannelPreparation channel, boolean existing,
+    DirectChannelProgress previewSharedCheckpoint(ClientSession session, DirectChannelPreparation channel,
+            boolean existing, WorkloadClaimFence capture, WorkloadClaimFence execution, String token,
+            boolean snapshotCompleted) {
+        var before = priorSharedHandoff(session, channel, existing);
+        return translatedSharedCheckpoint(channel, before, capture, execution, token, snapshotCompleted);
+    }
+
+    boolean adoptSharedCheckpoint(ClientSession session, DirectChannelPreparation channel, boolean existing,
+            WorkloadClaimFence capture, WorkloadClaimFence execution, String token, boolean snapshotCompleted,
+            DirectChannelProgress proven) {
+        var before = priorSharedHandoff(session, channel, existing);
+        var next = translatedSharedCheckpoint(channel, before, capture, execution, token, snapshotCompleted);
+        if (!next.equals(proven)) return false;
+        proveCapture(session, capture);
+        if (before == null) SystemCollections.DIRECT_CHANNEL_OFFSETS.on(database)
+                .insertOne(session, MongoDirectChannelRecords.progress(next));
+        else {
+            remove(session, before.current());
+            remove(session, before.retained());
+            replace(session, before.value(), next, List.of(), List.of());
+        }
+        return true;
+    }
+
+    private Held priorSharedHandoff(ClientSession session, DirectChannelPreparation channel, boolean existing) {
+        var context = channel.context();
+        if (existing) return held(session, context, channel.tables());
+        if (SystemCollections.DIRECT_CHANNEL_OFFSETS.on(database)
+                .find(session, new Document("_id", MongoDirectChannelRecords.id(context))).first() != null)
+            throw unavailable(context);
+        return null;
+    }
+
+    private static DirectChannelProgress translatedSharedCheckpoint(DirectChannelPreparation channel, Held before,
             WorkloadClaimFence capture, WorkloadClaimFence execution, String token, boolean snapshotCompleted) {
         var context = channel.context();
         requireCapture(context, capture);
-        proveCapture(session, capture);
-        var table = SystemCollections.DIRECT_CHANNEL_OFFSETS.on(database);
-        var before = existing ? held(session, context, channel.tables()) : null;
-        if (before == null && table.find(session, new Document("_id", MongoDirectChannelRecords.id(context))).first() != null)
-            throw unavailable(context);
         var old = before == null ? MongoDirectChannelRecords.initial(context, channel.tables()) : before.value();
         if (old.epoch() >= Long.MAX_VALUE - 1 || old.revision() >= Long.MAX_VALUE - 1) throw unavailable(context);
         long epoch = old.epoch() + 1;
@@ -358,13 +386,7 @@ public final class MongoDirectChannelStore implements DirectChannelStore {
                 snapshotCompleted ? channel.tables().stream().sorted().toList() : List.of(),
                 snapshotCompleted ? token : null, snapshotCompleted ? epoch : 0, Map.of(), ConsumerProgressKind.DIRECT_SOURCE);
         var window = new DirectCaptureWindow(epoch, capture, execution, token, 0, 0, null, null);
-        var next = new DirectChannelProgress(context, channel.tables(), old.revision() + 1, window, null, cursor, null);
-        if (before == null) table.insertOne(session, MongoDirectChannelRecords.progress(next));
-        else {
-            remove(session, before.current());
-            remove(session, before.retained());
-            replace(session, old, next, List.of(), List.of());
-        }
+        return new DirectChannelProgress(context, channel.tables(), old.revision() + 1, window, null, cursor, null);
     }
     private static List<DirectBatch> closure(DirectChannelContext context,Set<String> tables,DirectCaptureWindow window,Map<Long,List<DirectBatch>> byEpoch) {
         if (window == null) return List.of();
