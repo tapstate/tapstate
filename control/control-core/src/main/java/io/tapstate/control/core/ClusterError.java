@@ -30,7 +30,8 @@ public enum ClusterError implements TapstateErrorCode {
      * in none, has been handed a reading nobody took. Telling those two apart is the whole of why this
      * is a code and not a catch.
      */
-    MEMBERSHIP_UNREADABLE(ClusterErrorDefinitions.MEMBERSHIP_UNREADABLE);
+    MEMBERSHIP_UNREADABLE(ClusterErrorDefinitions.MEMBERSHIP_UNREADABLE),
+    RECOVERY_CAPACITY_REFUSED(ClusterErrorDefinitions.RECOVERY_CAPACITY_REFUSED);
 
     private final ProductErrorDefinition definition;
 

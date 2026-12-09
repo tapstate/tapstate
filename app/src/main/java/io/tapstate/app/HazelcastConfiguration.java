@@ -76,12 +76,16 @@ import java.util.regex.Pattern;
 @Import(ClusterMembershipConfiguration.class)
 class HazelcastConfiguration {
     private ObjectProvider<MemberStorage> nativeStorage;
+    private org.springframework.core.env.Environment executionEnvironment = new org.springframework.core.env.StandardEnvironment();
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     void singleMemberProcessExit(SingleMemberGuard.ProcessExit exit) { this.singleMemberExit = exit; }
     private SingleMemberGuard.ProcessExit singleMemberExit;
 
     @org.springframework.beans.factory.annotation.Autowired
     void memberStorage(ObjectProvider<MemberStorage> providers) { nativeStorage = providers; }
+
+    @org.springframework.beans.factory.annotation.Autowired
+    void executionEnvironment(org.springframework.core.env.Environment environment) { executionEnvironment = environment; }
 
 
     static final String NODE_SESSION_CONTEXT_KEY = "tapstate.cluster.node-session";
@@ -158,14 +162,19 @@ class HazelcastConfiguration {
             identity = ClusterMemberPreflight.singleIdentity(clusterProperties, identityStore, membershipStores.getIfAvailable());
         }
         MemberStorage storage = nativeStorage == null ? null : nativeStorage.getIfAvailable();
+        Config config = memberConfig(properties, nestStateStore, nestSettings, srsLogStore);
         long sessionAskedAt = System.nanoTime();
         NodeSessionStartup startup = null;
         if (identity != null) {
             try {
                 identity = clusterProperties.getProfile() == ClusterProperties.Profile.SINGLE
                         ? ClusterMemberPreflight.reserveExisting(identity, clusterProperties, identityStore, claimStore, bootId.value(), storage != null && storage.processOwnsNode())
-                        : ClusterMemberPreflight.reserve(identity, clusterProperties, identityStore, claimStore, bootId.value());
+                        : storage == null
+                        ? ClusterMemberPreflight.reserve(identity, clusterProperties, identityStore, claimStore, bootId.value())
+                        : ClusterMemberPreflight.reserveProfile(identity, clusterProperties, identityStore, claimStore, bootId.value(),
+                                ExecutionProfileFactory.create(clusterProperties, config, snapshotBuffer, SRS_RING_CAPACITY, executionEnvironment));
                 if (clusterProperties.getProfile() == ClusterProperties.Profile.SINGLE) membershipGate.bindSingle(identity.nodeSession());
+                else if (identity.profileHash() != null) membershipGate.bindProfile(identity.profileHash(), identity.profileGeneration());
                 startup = new NodeSessionStartup(claimStore, identity.nodeSession(), sessionAskedAt,
                         clusterProperties.getNodeSessionTtl(), clusterProperties.getNodeSessionRenewInterval());
             } catch (RuntimeException | Error failure) {
@@ -182,7 +191,6 @@ class HazelcastConfiguration {
         HazelcastInstance member;
         var candidate = new java.util.concurrent.atomic.AtomicReference<HazelcastInstance>();
         try {
-            Config config = memberConfig(properties, nestStateStore, nestSettings, srsLogStore);
             var single = clusterProperties.getProfile() == ClusterProperties.Profile.SINGLE
                     ? new SingleMemberGuard(identity == null ? config.getClusterName() : identity.clusterId(), singleMemberExit) : null;
             if (single != null) config.addListenerConfig(new com.hazelcast.config.ListenerConfig(single));
@@ -533,6 +541,9 @@ class HazelcastConfiguration {
                 .setAttribute(ClusterMembershipGate.BOOT_ID_ATTRIBUTE, identity.nodeSession().owner().bootId());
         if (identity.controlUrl() != null) config.getMemberAttributeConfig()
                 .setAttribute(ClusterMembershipGate.CONTROL_URL_ATTRIBUTE, identity.controlUrl().toString());
+        if (identity.profileHash() != null) config.getMemberAttributeConfig()
+                .setAttribute(ClusterMembershipGate.PROFILE_HASH_ATTRIBUTE, identity.profileHash())
+                .setAttribute(ClusterMembershipGate.PROFILE_GENERATION_ATTRIBUTE, Long.toString(identity.profileGeneration()));
         return config;
     }
 

@@ -510,6 +510,8 @@ class MongoCacheRecoveryStoreIT {
         String suffix = UUID.randomUUID().toString().replace("-", "");
         try (var admin = MongoClients.create(MONGO.getReplicaSetUrl())) {
             var config = admin.getDatabase("recovery_config_" + suffix); var cache = admin.getDatabase("recovery_cache_" + suffix);
+            assertThat(config.listCollectionNames().into(new java.util.ArrayList<>())).isEmpty();
+            assertThat(cache.listCollectionNames().into(new java.util.ArrayList<>())).isEmpty();
             var settings = new MongoConnectionSettings(MONGO.getReplicaSetUrl(config.getName()), null, Duration.ofSeconds(5));
             try (var domain = MongoConfigurationBootstrap.prepare(settings, "cluster", "install", "setup", 1)) {
                 var endpoint = new StorageBinding.Connection(StorageBinding.Connection.Kind.MONGODB, MONGO.getReplicaSetUrl(cache.getName()), cache.getName(), null);
@@ -531,7 +533,10 @@ class MongoCacheRecoveryStoreIT {
                 cache.drop();
                 try (var auth = MongoCacheDomain.connect(endpoint, Duration.ofSeconds(5), "recovery-auth")) { domain.prepareAuthenticationRecovery(auth, ACTIVE); }
                 scenario.run(new Fixture(domain, settings, config, cache, committed.binding(), previous));
-            } finally { config.drop(); cache.drop(); }
+            } finally {
+                config.drop(); cache.drop();
+                assertThat(admin.listDatabaseNames().into(new java.util.ArrayList<>())).doesNotContain(config.getName(), cache.getName());
+            }
         } catch (Exception failure) { throw new AssertionError(failure); }
     }
     @FunctionalInterface private interface Scenario { void run(Fixture fixture) throws Exception; }

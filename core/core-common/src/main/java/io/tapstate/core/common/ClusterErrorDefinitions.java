@@ -9,6 +9,8 @@ public final class ClusterErrorDefinitions {
 
     public static final ProductErrorDefinition MEMBERSHIP_UNREADABLE =
             DEFINITIONS.define(1, Severity.ERROR, Set.of());
+    public static final ProductErrorDefinition RECOVERY_CAPACITY_REFUSED =
+            DEFINITIONS.define(2, Severity.ERROR, Set.of("dimension"));
 
     private ClusterErrorDefinitions() {}
 

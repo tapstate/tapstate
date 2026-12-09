@@ -258,8 +258,11 @@ class PipelineObservabilityLiveIT {
                             "a current non-failure explanation");
                     assertThat(normal).containsEntry("state", "RUNNING");
 
+                    ControlPlane restartingControl = control;
+                    String previousAck = restartingControl.durablePosition(PIPELINE_ID, TABLE).orElseThrow();
                     control.stop(PIPELINE_ID, false);
                     awaitState(control, PipelineState.STOPPED);
+                    Instant restarting = Instant.now();
                     control.lifecycle(PIPELINE_ID, LifecycleVerb.START);
                     awaitState(control, PipelineState.RUNNING);
                     update(mysql, "after-counter-reset");
@@ -267,6 +270,26 @@ class PipelineObservabilityLiveIT {
                     awaitHistory(first.baseUrl(), control.credential(), from,
                             history -> reasonCount(history, "COUNTER_RESET") > resetsBeforeRestart,
                             "a counter-reset segment after stop/start");
+                    String resetAck = Await.answered("the durable ACK of the first post-reset change", REAL_CONNECTOR_WAIT,
+                            () -> restartingControl.durablePosition(PIPELINE_ID, TABLE)
+                                    .filter(ack -> !ack.equals(previousAck)));
+                    Instant resetConfirmedAt = Instant.now();
+                    awaitHistory(first.baseUrl(), control.credential(), from,
+                            history -> resetPoints(history, restarting).stream().anyMatch(point ->
+                                    intervalEnd(point).isAfter(resetConfirmedAt)
+                                            && point.get("recordsOut") instanceof Map<?, ?> rate
+                                            && rate.get("delta") instanceof Number delta && delta.doubleValue() == 0),
+                            "a settled output baseline after the reset and its first durable ACK");
+
+                    Instant postResetChange = Instant.now();
+                    update(mysql, "ack-after-reset-baseline");
+                    awaitHistory(first.baseUrl(), control.credential(), from,
+                            history -> "ack-after-reset-baseline".equals(customer(mongo, target))
+                                    && restartingControl.durablePosition(PIPELINE_ID, TABLE)
+                                            .filter(ack -> !ack.equals(resetAck)).isPresent()
+                                    && resetPoints(history, restarting).stream().anyMatch(point ->
+                                            intervalEnd(point).isAfter(postResetChange) && positiveOutputDelta(point)),
+                            "a new durable ACK and positive output delta in the reset segment");
 
                     first.close();
                     first = null;
@@ -529,6 +552,20 @@ class PipelineObservabilityLiveIT {
         return ((List<Map<String, Object>>) history.get("segments")).stream()
                 .flatMap(segment -> ((List<Map<String, Object>>) segment.get("points")).stream())
                 .toList();
+    }
+
+    @SuppressWarnings("unchecked")
+    private static List<Map<String, Object>> resetPoints(Map<String, Object> history, Instant restarting) {
+        return ((List<Map<String, Object>>) history.get("segments")).stream()
+                .filter(segment -> "COUNTER_RESET".equals(segment.get("startReason")))
+                .map(segment -> (List<Map<String, Object>>) segment.get("points"))
+                .filter(points -> !points.isEmpty() && intervalEnd(points.getFirst()).isAfter(restarting))
+                .flatMap(List::stream)
+                .toList();
+    }
+
+    private static Instant intervalEnd(Map<String, Object> point) {
+        return Instant.parse((String) point.get("intervalEnd"));
     }
 
     private static int pointCount(Map<String, Object> history) {

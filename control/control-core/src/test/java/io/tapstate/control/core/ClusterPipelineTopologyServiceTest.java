@@ -68,12 +68,12 @@ class ClusterPipelineTopologyServiceTest {
         ClusterPipelineView pipeline = topology.pipelines(MEMBERS).get(0);
 
         assertThat(pipeline.controllerClaim())
-                .isEqualTo(new ClusterClaimView("orders", "node-b", "boot-b1", 3, 7, 4, true));
+                .isEqualTo(new ClusterClaimView("orders", "node-b", "boot-b1", 3, 7, 4, true, MEASURED));
         assertThat(pipeline.captureClaims())
                 .as("a capture's generations fence one reader of a source from the next, which is not "
                         + "the same question as which actuation of the pipeline is current -- one pair "
                         + "hung off the pipeline would have to mean the controller's")
-                .containsExactly(new ClusterClaimView("capture-1", "node-a", "boot-a1", 1, 4, 4, true));
+                .containsExactly(new ClusterClaimView("capture-1", "node-a", "boot-a1", 1, 4, 4, true, MEASURED));
     }
 
     @Test
@@ -100,7 +100,7 @@ class ClusterPipelineTopologyServiceTest {
                 .as("the record outlives its holder, and who held it last is exactly what a reader "
                         + "chasing a dead owner needs -- dropping it would leave the pipeline ownerless "
                         + "just when the owner is the question")
-                .isEqualTo(new ClusterClaimView("orders", "node-b", "boot-b1", 3, 7, 4, false));
+                .isEqualTo(new ClusterClaimView("orders", "node-b", "boot-b1", 3, 7, 4, false, MEASURED));
     }
 
     @Test
@@ -145,7 +145,9 @@ class ClusterPipelineTopologyServiceTest {
         assertThat(vertex.processors())
                 .as("the engine puts an instance that does nothing on every member a pinned vertex is "
                         + "not running on; counting those reports a pinned vertex as running everywhere")
-                .containsExactly(new ClusterProcessorView(0, 0, UUID_B, "node-b", null, Map.of(), Map.of()));
+                .containsExactly(new ClusterProcessorView(0, 0, UUID_B, "node-b", null, Map.of(), Map.of(), Map.of(), Map.of(),
+                        new ClusterProcessorView.Context(ClusterProcessorView.Context.Source.HAZELCAST_JOB_METRICS,
+                                null, List.of(UUID_B), ClusterProcessorView.Context.LocalIndexSource.OBSERVED_WORKING_ORDER)));
         assertThat(vertex.effective()).isEqualTo(1);
         assertThat(vertex.requested())
                 .as("what ran is not what was asked for: a run with no plan recorded asked for nothing, and "

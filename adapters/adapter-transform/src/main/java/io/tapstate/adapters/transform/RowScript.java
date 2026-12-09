@@ -65,6 +65,7 @@ final class RowScript {
     private final String previewExecutionId;
     private final Value process;
     private final Value filter;
+    private final int maximumOutputs;
     // A JS truthiness coercion, so a filter verdict follows JS rules (0 / '' / null / undefined = false).
     private final Value toBool;
 
@@ -73,6 +74,11 @@ final class RowScript {
     }
 
     RowScript(String source, String previewExecutionId) {
+        this(source, previewExecutionId, Integer.MAX_VALUE);
+    }
+
+    RowScript(String source, String previewExecutionId, int maximumOutputs) {
+        this.maximumOutputs = maximumOutputs;
         this.previewExecutionId = previewExecutionId;
         this.context = Context.newBuilder("js").engine(ENGINE).allowHostAccess(HostAccess.EXPLICIT).build();
         PreviewJsExecutionRegistry.register(previewExecutionId, context);
@@ -105,6 +111,8 @@ final class RowScript {
             }
             Sink sink = new Sink();
             Value returned = process.execute(record, sink);
+            if (returned != null && !returned.isNull() && sink.emitted.size() >= maximumOutputs)
+                throw TransformErrors.rowExpansionLimit(maximumOutputs);
             List<Envelope> out = new ArrayList<>(sink.emitted.size() + 1);
             // Emitted records were snapshotted at emit time (see Sink.emit), so re-emitting one mutable
             // record across a loop yields one output per state, not the final state repeated.
@@ -452,6 +460,7 @@ final class RowScript {
         @HostAccess.Export
         public void emit(Value record) {
             if (record != null && !record.isNull()) {
+                if (emitted.size() >= maximumOutputs) throw TransformErrors.rowExpansionLimit(maximumOutputs);
                 emitted.add(fromGuest(record));
             }
         }
