@@ -3,6 +3,7 @@ package io.tapstate.app;
 import io.tapstate.adapters.mongostore.MongoCacheDomain;
 import io.tapstate.adapters.mongostore.MongoConfigurationDomain;
 import io.tapstate.core.common.TapstateException;
+import io.tapstate.core.model.PipelineResource;
 import io.tapstate.core.model.PipelineSourceConfig;
 import io.tapstate.core.model.SourceMode;
 import io.tapstate.core.model.SourceResource;
@@ -134,6 +135,42 @@ class NativeSrsManagementTest {
         verify(fixture.settings).requestRebuild(original, CONFIG_REVISION);
     }
 
+    @Test
+    void onlyTheCurrentPublishedOverrideCanExposeItsReplica() {
+        var fixture = new Fixture();
+        var ref = new SourceRef.Spec(SOURCE, true, Map.of("preImage", true), "history");
+        var published = new PipelineResource("published", null, List.of(ref), null, null, null, null, null);
+        var canonical = PipelineSourceConfig.chain(ref, fixture.source);
+        var override = SourceCaptureIdentity.sharedCapture(canonical);
+        var preparation = mock(CapturePreparation.class);
+        when(preparation.mode()).thenReturn(CapturePreparation.Mode.SHARED_SRS);
+        when(preparation.captureId()).thenReturn(override);
+        when(preparation.canonicalChainId()).thenReturn(canonical);
+        when(preparation.sourceIdentityHash()).thenReturn(SourceCaptureIdentity.physical(
+                fixture.source.connector(), PipelineSourceConfig.settings(ref, fixture.source)));
+        when(fixture.preparations.read(CACHE.businessScope(), override)).thenReturn(Optional.of(preparation));
+        var identity = NativeSrsManagement.identity(fixture.source, override, TABLE);
+        var physical = new SrsReplicaId(CACHE.businessScope(), SOURCE, override, "events", "", TABLE);
+        var anchor = new SrsTableCheckpoint(new SrsModelKey(CHAIN, TABLE, "cache", 1, 1), 3);
+        var control = new SrsReplicaControl(physical, physical.shortName(0), 7, 1, 2, SrsReplicaControl.Phase.READY,
+                "writer", null, anchor, 8L, 8L);
+        when(fixture.settings.get(identity)).thenReturn(Optional.of(
+                new SrsReplicaSettingsStore.Settings(identity, true, DISCOVERED_KEY, 2)));
+
+        assertThat(fixture.management.replica(SOURCE, override, TABLE, null)).isEmpty();
+        when(fixture.artifacts.list()).thenReturn(List.of(fixture.source, published));
+        assertThat(fixture.management.replica(SOURCE, override, TABLE, null)).isEmpty();
+        when(fixture.controls.load(physical)).thenReturn(Optional.of(control));
+
+        assertThat(fixture.management.replica(SOURCE, override, TABLE, null)).hasValueSatisfying(view -> {
+            assertThat(view.state()).isEqualTo(READY);
+            assertThat(view.collection()).isEqualTo(control.collection());
+            assertThat(view.actions()).containsExactly("rebuild");
+        });
+        when(fixture.settings.configurationRevision()).thenReturn(CONFIG_REVISION).thenReturn(CONFIG_REVISION + 1);
+        assertThat(fixture.management.replica(SOURCE, override, TABLE, null)).isEmpty();
+    }
+
     private static SourceResource saved(String id, boolean enabled) {
         return new SourceResource(id, null, "mongodb", Map.of("database", "events"), SourceMode.CDC,
                 List.of(TableRef.literal(TABLE)), new Srs(null, "3d", null, null, enabled), null);
@@ -168,6 +205,9 @@ class NativeSrsManagementTest {
             when(cache.srsReplicaControls(eq(CACHE.businessScope()), any())).thenReturn(controls);
             when(config.srsReplicaSettings()).thenReturn(settings);
             when(config.capturePreparations()).thenReturn(preparations);
+            var intents = mock(PipelineIntentStore.class);
+            when(intents.connectorBindings()).thenReturn(mock(ConnectorBindingStore.class));
+            when(config.intents()).thenReturn(intents);
             when(settings.configurationRevision()).thenReturn(CONFIG_REVISION);
             when(port.artifacts()).thenReturn(artifacts);
             when(port.schemas()).thenReturn(schemas);
