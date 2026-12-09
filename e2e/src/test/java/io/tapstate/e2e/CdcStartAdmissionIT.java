@@ -88,10 +88,8 @@ class CdcStartAdmissionIT {
                         transforms:
                           - id: expanded
                             from: [source_none.orders, source_slow.slow_orders]
-                            type: unwind
-                            path: items
-                            include_array_index: ordinal
-                            element_type: string
+                            type: filter
+                            expr: "after.id == 'seed-order'"
                         serve:
                           from: expanded
                           sync: [{ source: target, write_mode: upsert }]
