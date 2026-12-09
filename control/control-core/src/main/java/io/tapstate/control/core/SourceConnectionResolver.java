@@ -97,6 +97,23 @@ public final class SourceConnectionResolver {
                 source == null ? null : source.id());
     }
 
+    /** Resolves a persisted Source by id without accepting or exposing raw credentials from callers. */
+    ResolvedSource resolveStoredSource(String sourceId) {
+        Objects.requireNonNull(sourceId, "sourceId");
+        SourceResource source = artifactLookup.apply(sourceId)
+                .filter(SourceResource.class::isInstance)
+                .map(SourceResource.class::cast)
+                .orElseThrow(() -> new TapstateException(SourceError.NOT_FOUND, Map.of("id", sourceId), null));
+        TapstateCatalog catalogSnapshot = catalog.get();
+        List<Path> secretPaths = secretPaths(catalogSnapshot, source.connector());
+        Map<String, Object> resolved = new LinkedHashMap<>(source.config());
+        ConnectionConfig config = new ConnectionConfig(source.id(), source.connector(), resolved);
+        return new ResolvedSource(
+                source,
+                new ResolvedConnection(
+                        config, secretValues(secretPaths, config.settings()), catalogSnapshot, source.id()));
+    }
+
     /** Resolves the connection config without exposing the credential snapshot to older callers. */
     public ConnectionConfig resolve(String connectionId, String connectorId, Map<String, Object> settings) {
         return resolveWithSecrets(connectionId, connectorId, settings).config();
@@ -147,6 +164,15 @@ public final class SourceConnectionResolver {
 
     private static TapstateException malformed(String reason) {
         return new TapstateException(ControlError.MALFORMED_REQUEST, Map.of("reason", reason), null);
+    }
+
+    /** A persisted Source paired with its resolved runtime connection and secret redaction values. */
+    record ResolvedSource(SourceResource source, ResolvedConnection connection) {
+
+        ResolvedSource {
+            Objects.requireNonNull(source, "source");
+            Objects.requireNonNull(connection, "connection");
+        }
     }
 
     /** The connection config and the credentials needed to redact its diagnostics. */

@@ -7,6 +7,7 @@ import io.tapstate.control.core.ClusterIdentityService;
 import io.tapstate.control.core.ControlError;
 import io.tapstate.control.core.LoginService;
 import io.tapstate.control.core.LocalAuthenticationContext;
+import io.tapstate.control.core.OnPremMcpEndpointAvailability;
 import io.tapstate.control.core.SessionService;
 import io.tapstate.core.common.TapstateException;
 import jakarta.servlet.http.Cookie;
@@ -41,26 +42,35 @@ final class BrowserAuthController {
     private static final String NO_STORE = "no-store";
     private final java.util.function.Supplier<LocalAuthenticationContext> local;
     private final AuthenticationMode mode;
+    private final OnPremMcpEndpointAvailability mcpHttpAvailability;
     private Set<String> trustedProxyAddresses = Set.of();
     private Set<URI> publicOrigins = Set.of();
     private boolean insecureLoopbackEnabled;
 
     BrowserAuthController(LoginService login, SessionService sessions, ClusterIdentityService identity,
             ObjectProvider<AuthenticationMode> modes) {
+        this(login, sessions, identity, modes, () -> false);
+    }
+
+    BrowserAuthController(LoginService login, SessionService sessions, ClusterIdentityService identity,
+            ObjectProvider<AuthenticationMode> modes, OnPremMcpEndpointAvailability mcpHttpAvailability) {
         this.local = () -> new LocalAuthenticationContext(login, sessions, identity, () -> {});
         this.mode = modes.getIfAvailable(() -> AuthenticationMode.ON_PREM);
+        this.mcpHttpAvailability = mcpHttpAvailability == null ? () -> false : mcpHttpAvailability;
     }
 
     @Autowired
     BrowserAuthController(ObjectProvider<LocalAuthenticationContext.Provider> contexts,
             ObjectProvider<LoginService> logins, ObjectProvider<SessionService> sessions,
-            ObjectProvider<ClusterIdentityService> identities, ObjectProvider<AuthenticationMode> modes) {
+            ObjectProvider<ClusterIdentityService> identities, ObjectProvider<AuthenticationMode> modes,
+            ObjectProvider<OnPremMcpEndpointAvailability> mcpHttpAvailability) {
         this.local = () -> {
             var selected = contexts.getIfAvailable();
             return selected != null ? selected.current() : new LocalAuthenticationContext(
                     logins.getObject(), sessions.getObject(), identities.getObject(), () -> {});
         };
         this.mode = modes.getIfAvailable(() -> AuthenticationMode.ON_PREM);
+        this.mcpHttpAvailability = mcpHttpAvailability.getIfAvailable(() -> () -> false);
     }
 
     @Value("${tapstate.browser-auth.trusted-proxies:}")
@@ -318,10 +328,12 @@ final class BrowserAuthController {
         return builder.build().toString();
     }
 
-    private static BrowserGrant grant(AccessTokenGrant grant, String issuer, String session) {
+    private BrowserGrant grant(AccessTokenGrant grant, String issuer, String session) {
+        boolean mcpHttpEnabled = mode == AuthenticationMode.ON_PREM && mcpHttpAvailability.enabled();
         return new BrowserGrant(grant.token(), grant.expiresAt().toString(), issuer, grant.principal(),
                 AuthSupport.scopesFor(grant.scope()),
-                session.substring(4, session.indexOf('.')));
+                session.substring(4, session.indexOf('.')),
+                mcpHttpEnabled);
     }
 
     private static TapstateException refused() {
@@ -333,5 +345,5 @@ final class BrowserAuthController {
     private record HostAndPort(String host, int port) { }
 
     record BrowserGrant(String token, String accessExpiresAt, String issuer, String principal,
-            List<String> scopes, String sessionId) { }
+            List<String> scopes, String sessionId, boolean mcpHttpEnabled) { }
 }

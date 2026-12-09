@@ -94,13 +94,6 @@ class HostedMcpDraftAuthoringIT {
                     "--tapstate.cloud.cluster-id=" + clusterId,
                     "--tapstate.connectors.seed-dir=" + AtlasRuntime.seedDirectory(),
                     "--tapstate.cloud.mcp.enabled=true",
-                    "--tapstate.cloud.mcp.source-profiles.pilot-mysql.connector=mysql",
-                    "--tapstate.cloud.mcp.source-profiles.pilot-mysql.description=Pilot orders snapshot",
-                    "--tapstate.cloud.mcp.source-profiles.pilot-mysql.config.host=" + SECRET_HOST,
-                    "--tapstate.cloud.mcp.source-profiles.pilot-mysql.config.port=3306",
-                    "--tapstate.cloud.mcp.source-profiles.pilot-mysql.config.database=orders",
-                    "--tapstate.cloud.mcp.source-profiles.pilot-mysql.config.username=pilot",
-                    "--tapstate.cloud.mcp.source-profiles.pilot-mysql.config.password=" + SECRET_PASSWORD,
                     "--SDK_STATUS_SENDER_ENABLED=false");
 
             try (RealProcessServer server = RealProcessServer.startPreparedInJvm(
@@ -113,55 +106,81 @@ class HostedMcpDraftAuthoringIT {
                 storage.awaitBusiness(control);
                 URI mcpUri = server.baseUrl().resolve("/mcp");
 
-                // 1. Authenticated tool discovery exposes only the hosted catalog without session headers.
+                // 1. Authenticated tool discovery exposes scoped read and write catalogs without session headers.
                 byte[] listBody = JsonWriter.write(Map.of(
                         "jsonrpc", "2.0", "id", 1, "method", "tools/list")).getBytes(StandardCharsets.UTF_8);
-                var toolsList = postMcp(http, mcpUri, listBody,
+                var readToolsList = postMcp(http, mcpUri, listBody,
                         hostedToken(jwksKeys, issuer, clusterId, listBody, "tools/list", null,
                                 List.of("workload:read")));
-                assertThat(toolsList.statusCode()).as(toolsList.body()).isEqualTo(200);
-                assertThat(toolsList.headers().firstValue("Mcp-Session-Id")).isEmpty();
-                assertThat(toolsList.body()).doesNotContain(SECRET_HOST, SECRET_PASSWORD);
+                assertThat(readToolsList.statusCode()).as(readToolsList.body()).isEqualTo(200);
+                assertThat(readToolsList.headers().firstValue("Mcp-Session-Id")).isEmpty();
+                assertThat(readToolsList.body()).doesNotContain(SECRET_PASSWORD, "source_profile_list");
                 @SuppressWarnings("unchecked")
-                List<Map<String, Object>> listedTools = (List<Map<String, Object>>)
-                        ((Map<?, ?>) ((Map<?, ?>) JsonReader.parse(toolsList.body())).get("result")).get("tools");
-                assertThat(listedTools).extracting(tool -> (String) tool.get("name"))
+                List<Map<String, Object>> listedReadTools = (List<Map<String, Object>>)
+                        ((Map<?, ?>) ((Map<?, ?>) JsonReader.parse(readToolsList.body())).get("result")).get("tools");
+                assertThat(listedReadTools).extracting(tool -> (String) tool.get("name"))
                         .containsExactlyInAnyOrder(
-                                "source_list", "source_get", "source_profile_list",
-                                "source_create", "source_update",
-                                "pipeline_list", "pipeline_get",
-                                "pipeline_draft_list", "pipeline_draft_get",
-                                "pipeline_draft_create", "pipeline_draft_replace",
-                                "pipeline_draft_preview", "pipeline_draft_publish");
+                                "source_list", "source_get", "source_schema",
+                                "connector_list", "connector_get", "connection_test_result",
+                                "data_browser_collections", "data_browser_find", "data_browser_stats",
+                                "pipeline_list", "pipeline_get", "pipeline_preview",
+                                "pipeline_draft_list", "pipeline_draft_get", "pipeline_draft_preview",
+                                "pipeline_start_checks", "pipeline_status", "pipeline_metrics",
+                                "pipeline_snapshot", "pipeline_logs", "pipeline_metrics_history", "pipeline_explain");
+
+                var writeToolsList = postMcp(http, mcpUri, listBody,
+                        hostedToken(jwksKeys, issuer, clusterId, listBody, "tools/list", null,
+                                List.of("workload:read", "workload:write")));
+                assertThat(writeToolsList.statusCode()).as(writeToolsList.body()).isEqualTo(200);
+                @SuppressWarnings("unchecked")
+                List<Map<String, Object>> listedWriteTools = (List<Map<String, Object>>)
+                        ((Map<?, ?>) ((Map<?, ?>) JsonReader.parse(writeToolsList.body())).get("result")).get("tools");
+                assertThat(listedWriteTools).extracting(tool -> (String) tool.get("name"))
+                        .contains("source_create", "source_update", "source_discover_schema", "connection_test",
+                                "pipeline_draft_create", "pipeline_draft_replace", "pipeline_draft_publish")
+                        .doesNotContain("source_profile_list",
+                                "pipeline_start", "pipeline_stop", "pipeline_pause", "pipeline_resume", "artifact_apply");
+
+                Map<String, Object> directConfig = Map.of(
+                        "host", SECRET_HOST,
+                        "port", 3306,
+                        "database", "orders",
+                        "username", "pilot",
+                        "password", SECRET_PASSWORD);
 
                 // 2. Read-only grants are challenged with HTTP 403 insufficient_scope on hosted write tools.
                 var readDenied = callTool(http, mcpUri, jwksKeys, issuer, clusterId,
-                        "source_create", Map.of("id", "crm_orders", "profileId", "pilot-mysql"),
+                        "source_create", Map.of("id", "crm_orders", "connector", "mysql", "config", directConfig),
                         List.of("workload:read"));
                 assertThat(readDenied.statusCode()).isEqualTo(403);
                 assertThat(readDenied.headers().firstValue("WWW-Authenticate"))
                         .contains("Bearer error=\"insufficient_scope\", scope=\"workload:read workload:write\"");
 
-                // 3. Explicit write scope creates a snapshot Source without exposing connection secrets,
+                // 3. Explicit write scope creates a Source directly from Web-form parameters without exposing secrets,
                 //    and preserves the existing artifact on duplicate IDs.
                 var sourceCreated = callTool(http, mcpUri, jwksKeys, issuer, clusterId,
                         "source_create",
-                        Map.of("id", "crm_orders", "profileId", "pilot-mysql", "description", "Pilot orders"),
+                        Map.of("id", "crm_orders", "connector", "mysql", "mode", "cdc",
+                                "metadata", Map.of("description", "Pilot orders"),
+                                "config", directConfig),
                         List.of("workload:read", "workload:write"));
                 assertThat(sourceCreated.statusCode()).as(sourceCreated.body()).isEqualTo(200);
-                assertThat(sourceCreated.body()).doesNotContain(SECRET_HOST, SECRET_PASSWORD, "config");
+                assertThat(sourceCreated.body()).doesNotContain(SECRET_PASSWORD);
                 assertThat(isToolError(sourceCreated.body())).as(sourceCreated.body()).isFalse();
                 @SuppressWarnings("unchecked")
                 Map<String, Object> sourceResult = (Map<String, Object>) structuredContent(sourceCreated.body());
                 assertThat(sourceResult)
                         .containsEntry("id", "crm_orders")
-                        .containsEntry("mode", "snapshot");
+                        .containsEntry("mode", "cdc")
+                        .containsEntry("configuredSecrets", List.of("password"));
                 String originalSourceHash = (String) sourceResult.get("contentHash");
                 assertThat(originalSourceHash).isNotBlank();
 
                 var duplicateSource = callTool(http, mcpUri, jwksKeys, issuer, clusterId,
                         "source_create",
-                        Map.of("id", "crm_orders", "profileId", "pilot-mysql", "description", "Overwrite"),
+                        Map.of("id", "crm_orders", "connector", "mysql",
+                                "metadata", Map.of("description", "Overwrite"),
+                                "config", directConfig),
                         List.of("workload:read", "workload:write"));
                 assertThat(isToolError(duplicateSource.body())).as(duplicateSource.body()).isTrue();
                 @SuppressWarnings("unchecked")
@@ -174,16 +193,16 @@ class HostedMcpDraftAuthoringIT {
                 var sourceFetched = callTool(http, mcpUri, jwksKeys, issuer, clusterId,
                         "source_get", Map.of("id", "crm_orders"), List.of("workload:read"));
                 assertThat(isToolError(sourceFetched.body())).as(sourceFetched.body()).isFalse();
-                assertThat(sourceFetched.body()).doesNotContain(SECRET_HOST, SECRET_PASSWORD, "config");
+                assertThat(sourceFetched.body()).doesNotContain(SECRET_PASSWORD);
 
                 var sourceUpdated = callTool(http, mcpUri, jwksKeys, issuer, clusterId,
                         "source_update",
                         Map.of("id", "crm_orders", "expectedContentHash", originalSourceHash,
-                                "description", "Pilot orders scoped",
+                                "metadata", Map.of("description", "Pilot orders scoped"),
                                 "tables", List.of(Map.of("type", "spec", "name", "orders", "pk", List.of("id")))),
                         List.of("workload:read", "workload:write"));
                 assertThat(isToolError(sourceUpdated.body())).as(sourceUpdated.body()).isFalse();
-                assertThat(sourceUpdated.body()).doesNotContain(SECRET_HOST, SECRET_PASSWORD, "config");
+                assertThat(sourceUpdated.body()).doesNotContain(SECRET_PASSWORD);
                 @SuppressWarnings("unchecked")
                 Map<String, Object> updatedSourceResult = (Map<String, Object>) structuredContent(sourceUpdated.body());
                 String updatedSourceHash = (String) updatedSourceResult.get("contentHash");
