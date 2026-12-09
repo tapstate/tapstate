@@ -2,9 +2,11 @@ package io.tapstate.mcphttp;
 
 import io.tapstate.control.client.ControlResponse;
 import io.tapstate.control.client.RequestBudget;
+import io.tapstate.control.core.ControlError;
 import io.tapstate.control.core.CredentialAuthentication;
 import io.tapstate.control.core.Scope;
 import io.tapstate.control.core.VerifiedToken;
+import io.tapstate.core.common.TapstateException;
 import io.tapstate.mcpcore.ControlTransport;
 import java.net.URI;
 import java.net.http.HttpClient;
@@ -52,6 +54,7 @@ class OnPremMcpHttpTest {
     private static final AtomicReference<CountDownLatch> CALL_ENTERED = new AtomicReference<>();
     private static final AtomicReference<CountDownLatch> CALL_RELEASE = new AtomicReference<>();
     private static final AtomicReference<RuntimeException> NEXT_ERROR = new AtomicReference<>();
+    private static final AtomicReference<RuntimeException> NEXT_AUTH_ERROR = new AtomicReference<>();
 
     private final HttpClient http = HttpClient.newHttpClient();
     private final JsonMapper json = JsonMapper.builder().build();
@@ -81,6 +84,7 @@ class OnPremMcpHttpTest {
         CALL_ENTERED.set(null);
         CALL_RELEASE.set(null);
         NEXT_ERROR.set(null);
+        NEXT_AUTH_ERROR.set(null);
     }
 
     @Test
@@ -311,6 +315,64 @@ class OnPremMcpHttpTest {
                 ADMIN_TOKEN, "2025-11-25", "application/json");
         assertThat(storageRefused.statusCode()).isEqualTo(400);
 
+        // Missing or non-Bearer Authorization returns 401 before calling authenticator.
+        AUTH_COUNT.set(0);
+        assertThat(post("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}", null, "2025-11-25", "application/json")
+                .statusCode()).isEqualTo(401);
+        HttpResponse<String> basicAuth = http.send(
+                HttpRequest.newBuilder(base())
+                        .header("Content-Type", "application/json")
+                        .header("Authorization", "Basic dXNlcjpwYXNz")
+                        .POST(HttpRequest.BodyPublishers.ofString("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}"))
+                        .build(),
+                HttpResponse.BodyHandlers.ofString());
+        assertThat(basicAuth.statusCode()).isEqualTo(401);
+        assertThat(AUTH_COUNT.get()).isZero();
+
+        // Unknown machine token and auth failures map to 401; non-auth TapstateException maps to 503.
+        assertThat(post("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}",
+                "cyxt_unknown.secret", "2025-11-25", "application/json").statusCode()).isEqualTo(401);
+        NEXT_AUTH_ERROR.set(new TapstateException(ControlError.UNAUTHENTICATED, Map.of(), null));
+        assertThat(post("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}",
+                READ_TOKEN, "2025-11-25", "application/json").statusCode()).isEqualTo(401);
+        NEXT_AUTH_ERROR.set(new TapstateException(ControlError.AUTH_FAILED, Map.of("reason", "expired"), null));
+        assertThat(post("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}",
+                READ_TOKEN, "2025-11-25", "application/json").statusCode()).isEqualTo(401);
+        NEXT_AUTH_ERROR.set(new TapstateException(ControlError.UNREACHABLE, Map.of(), null));
+        assertThat(post("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}",
+                READ_TOKEN, "2025-11-25", "application/json").statusCode()).isEqualTo(503);
+
+        // Duplicate MCP-Protocol-Version header returns 400; absent/wildcard Accept headers succeed.
+        HttpResponse<String> dupVersion = http.send(
+                HttpRequest.newBuilder(base())
+                        .header("Content-Type", "application/json")
+                        .header("Authorization", "Bearer " + READ_TOKEN)
+                        .header("MCP-Protocol-Version", "2025-11-25")
+                        .header("MCP-Protocol-Version", "2025-06-18")
+                        .POST(HttpRequest.BodyPublishers.ofString("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}"))
+                        .build(),
+                HttpResponse.BodyHandlers.ofString());
+        assertThat(dupVersion.statusCode()).isEqualTo(400);
+        assertThat(post("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}", READ_TOKEN, "", null)
+                .statusCode()).isEqualTo(200);
+        assertThat(post("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}", READ_TOKEN, "2025-11-25", "*/*")
+                .statusCode()).isEqualTo(200);
+
+        // Malformed or disallowed JSON-RPC payloads return 400.
+        for (String badBody : List.of(
+                "",
+                "{not-json",
+                "[]",
+                "{\"jsonrpc\":\"1.0\",\"id\":1,\"method\":\"ping\"}",
+                "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":123}",
+                "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"notifications/initialized\"}",
+                "{\"jsonrpc\":\"2.0\",\"method\":\"ping\"}",
+                "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"resources/list\"}")) {
+            assertThat(post(badBody, READ_TOKEN, "2025-11-25", "application/json").statusCode())
+                    .as(badBody)
+                    .isEqualTo(400);
+        }
+
         // Concurrency bulkhead (maxConcurrentCalls = 1) rejects concurrent overflow with 503 Retry-After: 1.
         CountDownLatch entered = new CountDownLatch(1);
         CountDownLatch release = new CountDownLatch(1);
@@ -377,6 +439,10 @@ class OnPremMcpHttpTest {
         OnPremMcpAuthenticator authenticator() {
             return bearer -> {
                 AUTH_COUNT.incrementAndGet();
+                RuntimeException authError = NEXT_AUTH_ERROR.getAndSet(null);
+                if (authError != null) {
+                    throw authError;
+                }
                 Scope scope = switch (bearer) {
                     case READ_TOKEN -> Scope.READ;
                     case WRITE_TOKEN -> Scope.WRITE;

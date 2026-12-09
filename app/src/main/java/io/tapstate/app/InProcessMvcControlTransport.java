@@ -10,9 +10,7 @@ import jakarta.servlet.AsyncEvent;
 import jakarta.servlet.AsyncListener;
 import jakarta.servlet.DispatcherType;
 import jakarta.servlet.ReadListener;
-import jakarta.servlet.RequestDispatcher;
 import jakarta.servlet.ServletConfig;
-import jakarta.servlet.ServletConnection;
 import jakarta.servlet.ServletContext;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.ServletInputStream;
@@ -20,12 +18,8 @@ import jakarta.servlet.ServletOutputStream;
 import jakarta.servlet.ServletRequest;
 import jakarta.servlet.ServletResponse;
 import jakarta.servlet.WriteListener;
-import jakarta.servlet.http.Cookie;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
-import jakarta.servlet.http.HttpSession;
-import jakarta.servlet.http.HttpUpgradeHandler;
-import jakarta.servlet.http.Part;
 import java.io.BufferedReader;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -33,14 +27,14 @@ import java.io.IOException;
 import java.io.InputStreamReader;
 import java.io.OutputStreamWriter;
 import java.io.PrintWriter;
+import java.lang.reflect.InvocationHandler;
+import java.lang.reflect.Method;
+import java.lang.reflect.Proxy;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
-import java.security.Principal;
 import java.time.Duration;
 import java.util.ArrayList;
-import java.util.Collection;
 import java.util.Collections;
-import java.util.Enumeration;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -51,6 +45,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import org.springframework.web.servlet.DispatcherServlet;
 
 /**
@@ -66,10 +61,17 @@ final class InProcessMvcControlTransport implements ControlTransport {
 
     private final DispatcherServlet dispatcherServlet;
     private final ServletContext servletContext;
+    private final Duration asyncTimeout;
 
     InProcessMvcControlTransport(DispatcherServlet dispatcherServlet, ServletContext servletContext) {
+        this(dispatcherServlet, servletContext, ASYNC_TIMEOUT);
+    }
+
+    InProcessMvcControlTransport(
+            DispatcherServlet dispatcherServlet, ServletContext servletContext, Duration asyncTimeout) {
         this.dispatcherServlet = Objects.requireNonNull(dispatcherServlet, "dispatcherServlet");
         this.servletContext = Objects.requireNonNull(servletContext, "servletContext");
+        this.asyncTimeout = Objects.requireNonNull(asyncTimeout, "asyncTimeout");
     }
 
     @Override
@@ -127,48 +129,50 @@ final class InProcessMvcControlTransport implements ControlTransport {
             byte[] payload = body == null
                     ? new byte[0]
                     : JsonWriter.write(body).getBytes(StandardCharsets.UTF_8);
-            SyntheticRequest request = new SyntheticRequest(
-                    servletContext, method, path, payload, body != null, expectedContentHash, accept);
-            SyntheticResponse response = new SyntheticResponse();
-            request.bindDefaultResponse(response);
+            ResponseState responseState = new ResponseState();
+            HttpServletResponse response = responseState.proxy();
+            RequestState requestState = new RequestState(
+                    servletContext, method, path, payload, body != null, expectedContentHash, accept, response);
+            HttpServletRequest request = requestState.proxy();
             dispatcherServlet.service(request, response);
-            if (request.isAsyncStarted() && !finishAsyncDispatch(request, response)) {
+            if (requestState.asyncStarted.get() && !finishAsyncDispatch(requestState, request, response)) {
                 return new ControlResponse.Unreachable();
             }
             return ndjson
-                    ? decodeNdjson(response.getStatus(), response.bodyAsString())
-                    : decode(response.getStatus(), response.bodyAsString());
+                    ? decodeNdjson(responseState.status, responseState.bodyAsString())
+                    : decode(responseState.status, responseState.bodyAsString());
         } catch (ServletException | IOException failure) {
             return new ControlResponse.Unreachable();
         }
     }
 
-    private boolean finishAsyncDispatch(SyntheticRequest request, SyntheticResponse response)
+    private boolean finishAsyncDispatch(
+            RequestState requestState, HttpServletRequest request, HttpServletResponse response)
             throws ServletException, IOException {
-        SyntheticAsyncContext asyncContext = request.currentAsyncContext();
-        if (asyncContext == null) {
+        AsyncState asyncState = requestState.asyncState.get();
+        if (asyncState == null) {
             return true;
         }
         try {
-            if (!asyncContext.await(ASYNC_TIMEOUT)) {
-                asyncContext.notifyTimeout();
-                asyncContext.complete();
+            if (!asyncState.await(asyncTimeout)) {
+                asyncState.notifyTimeout();
+                asyncState.complete();
                 return false;
             }
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
-            asyncContext.notifyError(interrupted);
-            asyncContext.complete();
+            asyncState.notifyError(interrupted);
+            asyncState.complete();
             return false;
         }
         try {
-            if (asyncContext.isDispatched()) {
-                request.beginAsyncDispatch();
+            if (asyncState.dispatched.get()) {
+                requestState.beginAsyncDispatch();
                 dispatcherServlet.service(request, response);
             }
             return true;
         } finally {
-            asyncContext.complete();
+            asyncState.complete();
         }
     }
 
@@ -178,9 +182,18 @@ final class InProcessMvcControlTransport implements ControlTransport {
         }
         synchronized (dispatcherServlet) {
             if (dispatcherServlet.getServletConfig() == null) {
-                dispatcherServlet.init(new MinimalServletConfig(servletContext));
+                dispatcherServlet.init(minimalServletConfig(servletContext));
             }
         }
+    }
+
+    private static ServletConfig minimalServletConfig(ServletContext context) {
+        return proxyOf(ServletConfig.class, (proxy, method, args) -> switch (method.getName()) {
+            case "getServletName" -> "dispatcherServlet";
+            case "getServletContext" -> context;
+            case "getInitParameterNames" -> Collections.emptyEnumeration();
+            default -> handleObjectOrDefault(proxy, method, args);
+        });
     }
 
     static ControlResponse decode(int status, String rawBody) {
@@ -244,35 +257,37 @@ final class InProcessMvcControlTransport implements ControlTransport {
         return out;
     }
 
-    private static final class MinimalServletConfig implements ServletConfig {
-        private final ServletContext context;
-
-        private MinimalServletConfig(ServletContext context) {
-            this.context = context;
-        }
-
-        @Override
-        public String getServletName() {
-            return "dispatcherServlet";
-        }
-
-        @Override
-        public ServletContext getServletContext() {
-            return context;
-        }
-
-        @Override
-        public String getInitParameter(String name) {
-            return null;
-        }
-
-        @Override
-        public Enumeration<String> getInitParameterNames() {
-            return Collections.emptyEnumeration();
-        }
+    @SuppressWarnings("unchecked")
+    private static <T> T proxyOf(Class<T> type, InvocationHandler handler) {
+        return (T) Proxy.newProxyInstance(type.getClassLoader(), new Class<?>[] {type}, handler);
     }
 
-    private static final class SyntheticRequest implements HttpServletRequest {
+    private static Object handleObjectOrDefault(Object proxy, Method method, Object[] args) throws Throwable {
+        if (method.isDefault()) {
+            return InvocationHandler.invokeDefault(proxy, method, args);
+        }
+        return switch (method.getName()) {
+            case "equals" -> args != null && args.length == 1 && proxy == args[0];
+            case "hashCode" -> System.identityHashCode(proxy);
+            case "toString" -> proxy.getClass().getInterfaces()[0].getSimpleName() + "@in-process";
+            default -> defaultReturn(method.getReturnType());
+        };
+    }
+
+    private static Object defaultReturn(Class<?> returnType) {
+        if (returnType == boolean.class) {
+            return false;
+        }
+        if (returnType == int.class) {
+            return 0;
+        }
+        if (returnType == long.class) {
+            return 0L;
+        }
+        return null;
+    }
+
+    private static final class RequestState {
         private final ServletContext servletContext;
         private final String method;
         private final String requestUri;
@@ -283,20 +298,21 @@ final class InProcessMvcControlTransport implements ControlTransport {
         private final Map<String, Object> attributes = new ConcurrentHashMap<>();
         private final byte[] body;
         private final String contentType;
-        private String characterEncoding = StandardCharsets.UTF_8.name();
-        private volatile ServletResponse defaultResponse;
-        private volatile DispatcherType dispatcherType = DispatcherType.REQUEST;
-        private volatile boolean asyncStarted;
-        private volatile SyntheticAsyncContext asyncContext;
+        private final HttpServletResponse defaultResponse;
+        private final AtomicReference<String> characterEncoding = new AtomicReference<>(StandardCharsets.UTF_8.name());
+        private final AtomicReference<DispatcherType> dispatcherType = new AtomicReference<>(DispatcherType.REQUEST);
+        private final AtomicBoolean asyncStarted = new AtomicBoolean();
+        private final AtomicReference<AsyncState> asyncState = new AtomicReference<>();
 
-        private SyntheticRequest(
+        private RequestState(
                 ServletContext servletContext,
                 String method,
                 String fullPath,
                 byte[] body,
                 boolean hasJsonBody,
                 String expectedContentHash,
-                String accept) {
+                String accept,
+                HttpServletResponse defaultResponse) {
             this.servletContext = servletContext;
             this.method = method;
             int queryIndex = fullPath.indexOf('?');
@@ -305,6 +321,7 @@ final class InProcessMvcControlTransport implements ControlTransport {
             this.parameters = parseQuery(queryString);
             this.body = body;
             this.contentType = hasJsonBody ? "application/json; charset=UTF-8" : null;
+            this.defaultResponse = defaultResponse;
             addHeader("Accept", accept);
             addHeader("Accept-Language", "en");
             if (hasJsonBody) {
@@ -316,27 +333,126 @@ final class InProcessMvcControlTransport implements ControlTransport {
             }
         }
 
-        private void bindDefaultResponse(ServletResponse response) {
-            this.defaultResponse = response;
+        private HttpServletRequest proxy() {
+            return proxyOf(HttpServletRequest.class, this::invoke);
         }
 
-        private SyntheticAsyncContext currentAsyncContext() {
-            return asyncContext;
+        private Object invoke(Object proxy, Method m, Object[] args) throws Throwable {
+            return switch (m.getName()) {
+                case "getMethod" -> method;
+                case "getRequestURI" -> requestUri;
+                case "getRequestURL" -> new StringBuffer("http://localhost" + requestUri);
+                case "getQueryString" -> queryString;
+                case "getContextPath", "getServletPath", "getProtocolRequestId" -> "";
+                case "getProtocol" -> "HTTP/1.1";
+                case "getScheme" -> "http";
+                case "getServerName", "getLocalName" -> "localhost";
+                case "getRemoteAddr", "getRemoteHost", "getLocalAddr" -> "127.0.0.1";
+                case "getServerPort", "getLocalPort" -> 80;
+                case "getRequestId" -> "in-process-mcp";
+                case "getLocale" -> Locale.ENGLISH;
+                case "getLocales" -> Collections.enumeration(List.of(Locale.ENGLISH));
+                case "getServletContext" -> servletContext;
+                case "getHeader" -> header((String) args[0]);
+                case "getHeaders" -> headerValues((String) args[0]);
+                case "getHeaderNames" -> Collections.enumeration(headerNames.values());
+                case "getIntHeader" -> intHeader((String) args[0]);
+                case "getDateHeader" -> -1L;
+                case "getParameter" -> parameter((String) args[0]);
+                case "getParameterValues" -> parameters.get((String) args[0]);
+                case "getParameterNames" -> Collections.enumeration(parameters.keySet());
+                case "getParameterMap" -> parameters;
+                case "getAttribute" -> args[0] == null ? null : attributes.get((String) args[0]);
+                case "getAttributeNames" -> Collections.enumeration(attributes.keySet());
+                case "setAttribute" -> { setAttribute((String) args[0], args[1]); yield null; }
+                case "removeAttribute" -> { if (args[0] != null) attributes.remove((String) args[0]); yield null; }
+                case "getCharacterEncoding" -> characterEncoding.get();
+                case "setCharacterEncoding" -> { characterEncoding.set((String) args[0]); yield null; }
+                case "getContentType" -> contentType;
+                case "getContentLength" -> contentType == null ? 0 : body.length;
+                case "getContentLengthLong" -> contentType == null ? 0L : (long) body.length;
+                case "getInputStream" -> inputStream();
+                case "getReader" -> new BufferedReader(new InputStreamReader(inputStream(), StandardCharsets.UTF_8));
+                case "isAsyncSupported" -> true;
+                case "isAsyncStarted" -> asyncStarted.get();
+                case "getDispatcherType" -> dispatcherType.get();
+                case "startAsync" -> startAsync(
+                        args == null || args.length == 0 ? (ServletRequest) proxy : (ServletRequest) args[0],
+                        args == null || args.length == 0 ? defaultResponse : (ServletResponse) args[1],
+                        (ServletRequest) proxy);
+                case "getAsyncContext" -> requireAsyncContext();
+                case "getParts" -> List.of();
+                default -> handleObjectOrDefault(proxy, m, args);
+            };
         }
 
         private void beginAsyncDispatch() {
-            this.dispatcherType = DispatcherType.ASYNC;
-            this.asyncStarted = false;
+            dispatcherType.set(DispatcherType.ASYNC);
+            asyncStarted.set(false);
         }
 
-        private void clearAsyncStarted() {
-            this.asyncStarted = false;
+        private AsyncContext startAsync(ServletRequest req, ServletResponse res, ServletRequest ownerProxy) {
+            AsyncState state = new AsyncState(this, ownerProxy, req, res);
+            asyncState.set(state);
+            asyncStarted.set(true);
+            return state.proxy();
+        }
+
+        private AsyncContext requireAsyncContext() {
+            AsyncState state = asyncState.get();
+            if (state == null) {
+                throw new IllegalStateException("Async mode has not been started");
+            }
+            return state.proxy();
         }
 
         private void addHeader(String name, String value) {
             String key = name.toLowerCase(Locale.ROOT);
             headerNames.putIfAbsent(key, name);
             headers.computeIfAbsent(key, ignored -> new ArrayList<>()).add(value);
+        }
+
+        private String header(String name) {
+            List<String> values = name == null ? null : headers.get(name.toLowerCase(Locale.ROOT));
+            return values == null || values.isEmpty() ? null : values.getFirst();
+        }
+
+        private java.util.Enumeration<String> headerValues(String name) {
+            List<String> values = name == null ? null : headers.get(name.toLowerCase(Locale.ROOT));
+            return values == null ? Collections.emptyEnumeration() : Collections.enumeration(values);
+        }
+
+        private int intHeader(String name) {
+            String value = header(name);
+            return value == null ? -1 : Integer.parseInt(value);
+        }
+
+        private String parameter(String name) {
+            String[] values = parameters.get(name);
+            return values == null || values.length == 0 ? null : values[0];
+        }
+
+        private void setAttribute(String name, Object value) {
+            if (name == null) {
+                return;
+            }
+            if (value == null) {
+                attributes.remove(name);
+            } else {
+                attributes.put(name, value);
+            }
+        }
+
+        private ServletInputStream inputStream() {
+            ByteArrayInputStream input = new ByteArrayInputStream(body);
+            return new ServletInputStream() {
+                @Override public int read() { return input.read(); }
+                @Override public boolean isFinished() { return input.available() == 0; }
+                @Override public boolean isReady() { return true; }
+                @Override public void setReadListener(ReadListener readListener) {
+                    throw new UnsupportedOperationException();
+                }
+            };
         }
 
         private static Map<String, String[]> parseQuery(String query) {
@@ -349,291 +465,159 @@ final class InProcessMvcControlTransport implements ControlTransport {
                     continue;
                 }
                 int eq = pair.indexOf('=');
-                String rawName = eq >= 0 ? pair.substring(0, eq) : pair;
-                String rawValue = eq >= 0 ? pair.substring(eq + 1) : "";
-                String name = decodeQueryComponent(rawName);
-                String value = decodeQueryComponent(rawValue);
+                String name = URLDecoder.decode(eq >= 0 ? pair.substring(0, eq) : pair, StandardCharsets.UTF_8);
+                String value = URLDecoder.decode(eq >= 0 ? pair.substring(eq + 1) : "", StandardCharsets.UTF_8);
                 grouped.computeIfAbsent(name, ignored -> new ArrayList<>()).add(value);
             }
             Map<String, String[]> out = new LinkedHashMap<>();
             grouped.forEach((k, v) -> out.put(k, v.toArray(String[]::new)));
             return Collections.unmodifiableMap(out);
         }
-
-        private static String decodeQueryComponent(String raw) {
-            return URLDecoder.decode(raw, StandardCharsets.UTF_8);
-        }
-
-        @Override public String getAuthType() { return null; }
-        @Override public Cookie[] getCookies() { return null; }
-        @Override public long getDateHeader(String name) { return -1L; }
-
-        @Override
-        public String getHeader(String name) {
-            List<String> values = name == null ? null : headers.get(name.toLowerCase(Locale.ROOT));
-            return values == null || values.isEmpty() ? null : values.getFirst();
-        }
-
-        @Override
-        public Enumeration<String> getHeaders(String name) {
-            List<String> values = name == null ? null : headers.get(name.toLowerCase(Locale.ROOT));
-            return values == null ? Collections.emptyEnumeration() : Collections.enumeration(values);
-        }
-
-        @Override
-        public Enumeration<String> getHeaderNames() {
-            return Collections.enumeration(headerNames.values());
-        }
-
-        @Override
-        public int getIntHeader(String name) {
-            String value = getHeader(name);
-            return value == null ? -1 : Integer.parseInt(value);
-        }
-
-        @Override public String getMethod() { return method; }
-        @Override public String getPathInfo() { return null; }
-        @Override public String getPathTranslated() { return null; }
-        @Override public String getContextPath() { return ""; }
-        @Override public String getQueryString() { return queryString; }
-        @Override public String getRemoteUser() { return null; }
-        @Override public boolean isUserInRole(String role) { return false; }
-        @Override public Principal getUserPrincipal() { return null; }
-        @Override public String getRequestedSessionId() { return null; }
-        @Override public String getRequestURI() { return requestUri; }
-        @Override public StringBuffer getRequestURL() { return new StringBuffer("http://localhost" + requestUri); }
-        @Override public String getServletPath() { return ""; }
-        @Override public HttpSession getSession(boolean create) { return null; }
-        @Override public HttpSession getSession() { return null; }
-        @Override public String changeSessionId() { throw new UnsupportedOperationException(); }
-        @Override public boolean isRequestedSessionIdValid() { return false; }
-        @Override public boolean isRequestedSessionIdFromCookie() { return false; }
-        @Override public boolean isRequestedSessionIdFromURL() { return false; }
-        @Override public boolean authenticate(HttpServletResponse response) { return false; }
-        @Override public void login(String username, String password) { throw new UnsupportedOperationException(); }
-        @Override public void logout() { }
-        @Override public Collection<Part> getParts() { return List.of(); }
-        @Override public Part getPart(String name) { return null; }
-        @Override public <T extends HttpUpgradeHandler> T upgrade(Class<T> handlerClass) { throw new UnsupportedOperationException(); }
-
-        @Override public Object getAttribute(String name) { return name == null ? null : attributes.get(name); }
-        @Override public Enumeration<String> getAttributeNames() { return Collections.enumeration(attributes.keySet()); }
-        @Override public String getCharacterEncoding() { return characterEncoding; }
-        @Override public void setCharacterEncoding(String env) { this.characterEncoding = env; }
-        @Override public int getContentLength() { return contentType == null ? 0 : body.length; }
-        @Override public long getContentLengthLong() { return getContentLength(); }
-        @Override public String getContentType() { return contentType; }
-
-        @Override
-        public ServletInputStream getInputStream() {
-            ByteArrayInputStream input = new ByteArrayInputStream(body);
-            return new ServletInputStream() {
-                @Override public int read() { return input.read(); }
-                @Override public boolean isFinished() { return input.available() == 0; }
-                @Override public boolean isReady() { return true; }
-                @Override public void setReadListener(ReadListener readListener) { throw new UnsupportedOperationException(); }
-            };
-        }
-
-        @Override
-        public String getParameter(String name) {
-            String[] values = parameters.get(name);
-            return values == null || values.length == 0 ? null : values[0];
-        }
-
-        @Override public Enumeration<String> getParameterNames() { return Collections.enumeration(parameters.keySet()); }
-        @Override public String[] getParameterValues(String name) { return parameters.get(name); }
-        @Override public Map<String, String[]> getParameterMap() { return parameters; }
-        @Override public String getProtocol() { return "HTTP/1.1"; }
-        @Override public String getScheme() { return "http"; }
-        @Override public String getServerName() { return "localhost"; }
-        @Override public int getServerPort() { return 80; }
-
-        @Override
-        public BufferedReader getReader() {
-            return new BufferedReader(new InputStreamReader(getInputStream(), StandardCharsets.UTF_8));
-        }
-
-        @Override public String getRemoteAddr() { return "127.0.0.1"; }
-        @Override public String getRemoteHost() { return "127.0.0.1"; }
-        @Override public void setAttribute(String name, Object o) {
-            if (name == null) {
-                return;
-            }
-            if (o == null) {
-                attributes.remove(name);
-            } else {
-                attributes.put(name, o);
-            }
-        }
-        @Override public void removeAttribute(String name) {
-            if (name != null) {
-                attributes.remove(name);
-            }
-        }
-        @Override public Locale getLocale() { return Locale.ENGLISH; }
-        @Override public Enumeration<Locale> getLocales() { return Collections.enumeration(List.of(Locale.ENGLISH)); }
-        @Override public boolean isSecure() { return false; }
-        @Override public RequestDispatcher getRequestDispatcher(String path) { return null; }
-        @Override public int getRemotePort() { return 0; }
-        @Override public String getLocalName() { return "localhost"; }
-        @Override public String getLocalAddr() { return "127.0.0.1"; }
-        @Override public int getLocalPort() { return 80; }
-        @Override public ServletContext getServletContext() { return servletContext; }
-        @Override public AsyncContext startAsync() { return startAsync(this, defaultResponse); }
-        @Override public AsyncContext startAsync(ServletRequest req, ServletResponse res) {
-            SyntheticAsyncContext context = new SyntheticAsyncContext(this, req, res);
-            this.asyncContext = context;
-            this.asyncStarted = true;
-            return context;
-        }
-        @Override public boolean isAsyncStarted() { return asyncStarted; }
-        @Override public boolean isAsyncSupported() { return true; }
-        @Override public AsyncContext getAsyncContext() {
-            if (asyncContext == null) {
-                throw new IllegalStateException("Async mode has not been started");
-            }
-            return asyncContext;
-        }
-        @Override public DispatcherType getDispatcherType() { return dispatcherType; }
-        @Override public String getRequestId() { return "in-process-mcp"; }
-        @Override public String getProtocolRequestId() { return ""; }
-
-        @Override
-        public ServletConnection getServletConnection() {
-            return new ServletConnection() {
-                @Override public String getConnectionId() { return "in-process-mcp"; }
-                @Override public String getProtocol() { return "HTTP/1.1"; }
-                @Override public String getProtocolConnectionId() { return ""; }
-                @Override public boolean isSecure() { return false; }
-            };
-        }
     }
 
-    private static final class SyntheticAsyncContext implements AsyncContext {
-        private final SyntheticRequest owner;
+    private static final class AsyncState {
+        private final RequestState owner;
+        private final ServletRequest ownerProxy;
         private final ServletRequest request;
         private final ServletResponse response;
         private final List<AsyncListener> listeners = new CopyOnWriteArrayList<>();
         private final CountDownLatch done = new CountDownLatch(1);
         private final AtomicBoolean dispatched = new AtomicBoolean();
         private final AtomicBoolean completed = new AtomicBoolean();
+        private final AtomicReference<AsyncContext> self = new AtomicReference<>();
         private volatile long timeoutMillis = ASYNC_TIMEOUT.toMillis();
 
-        private SyntheticAsyncContext(SyntheticRequest owner, ServletRequest request, ServletResponse response) {
+        private AsyncState(
+                RequestState owner, ServletRequest ownerProxy, ServletRequest request, ServletResponse response) {
             this.owner = owner;
+            this.ownerProxy = ownerProxy;
             this.request = request;
             this.response = response;
+        }
+
+        private AsyncContext proxy() {
+            AsyncContext existing = self.get();
+            if (existing != null) {
+                return existing;
+            }
+            AsyncContext created = proxyOf(AsyncContext.class, this::invoke);
+            return self.compareAndSet(null, created) ? created : self.get();
+        }
+
+        private Object invoke(Object proxy, Method m, Object[] args) throws Throwable {
+            return switch (m.getName()) {
+                case "getRequest" -> request;
+                case "getResponse" -> response;
+                case "hasOriginalRequestAndResponse" -> request == ownerProxy;
+                case "dispatch" -> { dispatched.set(true); done.countDown(); yield null; }
+                case "complete" -> { complete(); yield null; }
+                case "start" -> { Thread.ofVirtual().name("in-process-mcp-async").start((Runnable) args[0]); yield null; }
+                case "addListener" -> { if (args[0] != null) listeners.add((AsyncListener) args[0]); yield null; }
+                case "setTimeout" -> { timeoutMillis = (Long) args[0]; yield null; }
+                case "getTimeout" -> timeoutMillis;
+                default -> handleObjectOrDefault(proxy, m, args);
+            };
         }
 
         private boolean await(Duration timeout) throws InterruptedException {
             return done.await(Math.max(1L, timeout.toMillis()), TimeUnit.MILLISECONDS);
         }
 
-        private boolean isDispatched() {
-            return dispatched.get();
-        }
-
         private void notifyTimeout() {
-            AsyncEvent event = new AsyncEvent(this, request, response);
+            AsyncEvent event = new AsyncEvent(proxy(), request, response);
             for (AsyncListener listener : listeners) {
                 try {
                     listener.onTimeout(event);
                 } catch (IOException ignored) {
-                    // Best-effort notification to allow remaining listeners to release resources.
+                    // Best-effort notification so remaining listeners can release resources.
                 }
             }
         }
 
         private void notifyError(Throwable failure) {
-            AsyncEvent event = new AsyncEvent(this, request, response, failure);
+            AsyncEvent event = new AsyncEvent(proxy(), request, response, failure);
             for (AsyncListener listener : listeners) {
                 try {
                     listener.onError(event);
                 } catch (IOException ignored) {
-                    // Best-effort notification to allow remaining listeners to release resources.
+                    // Best-effort notification so remaining listeners can release resources.
                 }
             }
         }
 
-        @Override public ServletRequest getRequest() { return request; }
-        @Override public ServletResponse getResponse() { return response; }
-        @Override public boolean hasOriginalRequestAndResponse() { return request == owner; }
-
-        @Override
-        public void dispatch() {
-            dispatched.set(true);
-            done.countDown();
-        }
-
-        @Override
-        public void dispatch(String path) {
-            dispatch();
-        }
-
-        @Override
-        public void dispatch(ServletContext context, String path) {
-            dispatch();
-        }
-
-        @Override
-        public void complete() {
+        private void complete() {
             if (!completed.compareAndSet(false, true)) {
                 return;
             }
-            owner.clearAsyncStarted();
-            AsyncEvent event = new AsyncEvent(this, request, response);
+            owner.asyncStarted.set(false);
+            AsyncEvent event = new AsyncEvent(proxy(), request, response);
             for (AsyncListener listener : listeners) {
                 try {
                     listener.onComplete(event);
                 } catch (IOException ignored) {
-                    // Continue notifying all completion listeners so sessions always close.
+                    // Continue notifying all listeners so preview sessions always close.
                 }
             }
             done.countDown();
         }
-
-        @Override
-        public void start(Runnable run) {
-            Thread.ofVirtual().name("in-process-mcp-async").start(run);
-        }
-
-        @Override
-        public void addListener(AsyncListener listener) {
-            if (listener != null) {
-                listeners.add(listener);
-            }
-        }
-
-        @Override
-        public void addListener(AsyncListener listener, ServletRequest servletRequest, ServletResponse servletResponse) {
-            addListener(listener);
-        }
-
-        @Override
-        public <T extends AsyncListener> T createListener(Class<T> clazz) throws ServletException {
-            try {
-                return clazz.getDeclaredConstructor().newInstance();
-            } catch (ReflectiveOperationException failure) {
-                throw new ServletException("Unable to instantiate AsyncListener: " + clazz.getName(), failure);
-            }
-        }
-
-        @Override public void setTimeout(long timeout) { this.timeoutMillis = timeout; }
-        @Override public long getTimeout() { return timeoutMillis; }
     }
 
-    private static final class SyntheticResponse implements HttpServletResponse {
+    private static final class ResponseState {
         private final ByteArrayOutputStream buffer = new ByteArrayOutputStream();
         private final Map<String, List<String>> headers = new LinkedHashMap<>();
         private final Map<String, String> headerNames = new LinkedHashMap<>();
         private volatile int status = 200;
         private volatile String contentType;
         private volatile String characterEncoding = StandardCharsets.UTF_8.name();
-        private volatile Locale locale = Locale.ENGLISH;
+        private final AtomicReference<Locale> locale = new AtomicReference<>(Locale.ENGLISH);
         private PrintWriter writer;
         private ServletOutputStream outputStream;
         private volatile boolean committed;
+
+        private HttpServletResponse proxy() {
+            return proxyOf(HttpServletResponse.class, this::invoke);
+        }
+
+        private Object invoke(Object proxy, Method m, Object[] args) throws Throwable {
+            return switch (m.getName()) {
+                case "setStatus" -> { status = (Integer) args[0]; yield null; }
+                case "getStatus" -> status;
+                case "sendError" -> { status = (Integer) args[0]; committed = true; yield null; }
+                case "setHeader" -> { setHeader((String) args[0], (String) args[1]); yield null; }
+                case "addHeader" -> { addHeader((String) args[0], (String) args[1]); yield null; }
+                case "setIntHeader", "setDateHeader" -> { setHeader((String) args[0], String.valueOf(args[1])); yield null; }
+                case "addIntHeader", "addDateHeader" -> { addHeader((String) args[0], String.valueOf(args[1])); yield null; }
+                case "getHeader" -> header((String) args[0]);
+                case "getHeaders" -> headerValues((String) args[0]);
+                case "getHeaderNames" -> Collections.unmodifiableCollection(headerNames.values());
+                case "containsHeader" -> args[0] != null && headers.containsKey(((String) args[0]).toLowerCase(Locale.ROOT));
+                case "setContentType" -> { setContentType((String) args[0]); yield null; }
+                case "getContentType" -> contentType;
+                case "setCharacterEncoding" -> {
+                    String charset = (String) args[0];
+                    if (charset != null && !charset.isBlank()) {
+                        characterEncoding = charset;
+                    }
+                    yield null;
+                }
+                case "getCharacterEncoding" -> characterEncoding;
+                case "setContentLength", "setContentLengthLong" -> {
+                    setHeader("Content-Length", String.valueOf(args[0]));
+                    yield null;
+                }
+                case "getOutputStream" -> outputStream();
+                case "getWriter" -> writer();
+                case "flushBuffer" -> { flush(); yield null; }
+                case "resetBuffer" -> { buffer.reset(); yield null; }
+                case "reset" -> { buffer.reset(); headers.clear(); headerNames.clear(); status = 200; yield null; }
+                case "isCommitted" -> committed;
+                case "getBufferSize" -> 8192;
+                case "setLocale" -> { locale.set(args[0] == null ? Locale.ENGLISH : (Locale) args[0]); yield null; }
+                case "getLocale" -> locale.get();
+                case "encodeURL", "encodeRedirectURL" -> args[0];
+                default -> handleObjectOrDefault(proxy, m, args);
+            };
+        }
 
         synchronized String bodyAsString() {
             if (writer != null) {
@@ -642,18 +626,21 @@ final class InProcessMvcControlTransport implements ControlTransport {
             return buffer.toString(StandardCharsets.UTF_8);
         }
 
-        @Override public void addCookie(Cookie cookie) { }
-        @Override public boolean containsHeader(String name) { return name != null && headers.containsKey(name.toLowerCase(Locale.ROOT)); }
-        @Override public String encodeURL(String url) { return url; }
-        @Override public String encodeRedirectURL(String url) { return url; }
-        @Override public void sendError(int sc, String msg) { this.status = sc; this.committed = true; }
-        @Override public void sendError(int sc) { this.status = sc; this.committed = true; }
-        @Override public void sendRedirect(String location, int sc, boolean clearBuffer) { this.status = sc; setHeader("Location", location); this.committed = true; }
-        @Override public void setDateHeader(String name, long date) { setHeader(name, String.valueOf(date)); }
-        @Override public void addDateHeader(String name, long date) { addHeader(name, String.valueOf(date)); }
+        private synchronized void flush() {
+            if (writer != null) {
+                writer.flush();
+            }
+            committed = true;
+        }
 
-        @Override
-        public void setHeader(String name, String value) {
+        private void setContentType(String type) {
+            contentType = type;
+            if (type != null) {
+                setHeader("Content-Type", type);
+            }
+        }
+
+        private void setHeader(String name, String value) {
             if (name == null) {
                 return;
             }
@@ -667,8 +654,7 @@ final class InProcessMvcControlTransport implements ControlTransport {
             headers.put(key, new ArrayList<>(List.of(value)));
         }
 
-        @Override
-        public void addHeader(String name, String value) {
+        private void addHeader(String name, String value) {
             if (name == null || value == null) {
                 return;
             }
@@ -677,44 +663,30 @@ final class InProcessMvcControlTransport implements ControlTransport {
             headers.computeIfAbsent(key, ignored -> new ArrayList<>()).add(value);
         }
 
-        @Override public void setIntHeader(String name, int value) { setHeader(name, String.valueOf(value)); }
-        @Override public void addIntHeader(String name, int value) { addHeader(name, String.valueOf(value)); }
-        @Override public void setStatus(int sc) { this.status = sc; }
-        @Override public int getStatus() { return status; }
-
-        @Override
-        public String getHeader(String name) {
+        private String header(String name) {
             List<String> values = name == null ? null : headers.get(name.toLowerCase(Locale.ROOT));
             return values == null || values.isEmpty() ? null : values.getFirst();
         }
 
-        @Override
-        public Collection<String> getHeaders(String name) {
+        private java.util.Collection<String> headerValues(String name) {
             List<String> values = name == null ? null : headers.get(name.toLowerCase(Locale.ROOT));
             return values == null ? List.of() : Collections.unmodifiableList(values);
         }
 
-        @Override
-        public Collection<String> getHeaderNames() {
-            return Collections.unmodifiableCollection(headerNames.values());
-        }
-
-        @Override public String getCharacterEncoding() { return characterEncoding; }
-        @Override public String getContentType() { return contentType; }
-
-        @Override
-        public synchronized ServletOutputStream getOutputStream() {
+        private synchronized ServletOutputStream outputStream() {
             if (outputStream == null) {
                 outputStream = new ServletOutputStream() {
                     @Override public boolean isReady() { return true; }
-                    @Override public void setWriteListener(WriteListener writeListener) { throw new UnsupportedOperationException(); }
+                    @Override public void setWriteListener(WriteListener writeListener) {
+                        throw new UnsupportedOperationException();
+                    }
                     @Override public void write(int b) {
-                        synchronized (SyntheticResponse.this) {
+                        synchronized (ResponseState.this) {
                             buffer.write(b);
                         }
                     }
                     @Override public void write(byte[] b, int off, int len) {
-                        synchronized (SyntheticResponse.this) {
+                        synchronized (ResponseState.this) {
                             buffer.write(b, off, len);
                         }
                     }
@@ -723,40 +695,11 @@ final class InProcessMvcControlTransport implements ControlTransport {
             return outputStream;
         }
 
-        @Override
-        public synchronized PrintWriter getWriter() {
+        private synchronized PrintWriter writer() {
             if (writer == null) {
-                writer = new PrintWriter(new OutputStreamWriter(getOutputStream(), StandardCharsets.UTF_8), true);
+                writer = new PrintWriter(new OutputStreamWriter(outputStream(), StandardCharsets.UTF_8), true);
             }
             return writer;
         }
-
-        @Override public void setCharacterEncoding(String charset) {
-            if (charset != null && !charset.isBlank()) {
-                this.characterEncoding = charset;
-            }
-        }
-
-        @Override public void setContentLength(int len) { setHeader("Content-Length", String.valueOf(len)); }
-        @Override public void setContentLengthLong(long len) { setHeader("Content-Length", String.valueOf(len)); }
-        @Override public void setContentType(String type) {
-            this.contentType = type;
-            if (type != null) {
-                setHeader("Content-Type", type);
-            }
-        }
-        @Override public void setBufferSize(int size) { }
-        @Override public int getBufferSize() { return 8192; }
-        @Override public void flushBuffer() {
-            if (writer != null) {
-                writer.flush();
-            }
-            this.committed = true;
-        }
-        @Override public void resetBuffer() { buffer.reset(); }
-        @Override public boolean isCommitted() { return committed; }
-        @Override public void reset() { buffer.reset(); headers.clear(); headerNames.clear(); status = 200; }
-        @Override public void setLocale(Locale loc) { this.locale = loc == null ? Locale.ENGLISH : loc; }
-        @Override public Locale getLocale() { return locale; }
     }
 }

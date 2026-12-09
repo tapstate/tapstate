@@ -86,6 +86,10 @@ class OnPremMcpModeSwitchTest {
         OnPremMcpProperties properties = new OnPremMcpProperties();
         assertThat(properties.isEnabled()).isTrue();
         assertThat(properties.getMaxConcurrentCalls()).isEqualTo(OnPremMcpConcurrency.DEFAULT_MAX_CONCURRENT_CALLS);
+        properties.setEnabled(false);
+        properties.setMaxConcurrentCalls(4);
+        assertThat(properties.isEnabled()).isFalse();
+        assertThat(properties.getMaxConcurrentCalls()).isEqualTo(4);
     }
 
     @Test
@@ -125,11 +129,154 @@ class OnPremMcpModeSwitchTest {
                 assertThat(ok.body()).isEqualTo(List.of(
                         Map.of("kind", "run.accepted"),
                         Map.of("kind", "run.completed", "payload", Map.of("rowCount", 1L)))));
+        assertThat(InProcessMvcControlTransport.decode(200, "not-json"))
+                .isInstanceOf(ControlResponse.Unreachable.class);
+        assertThat(InProcessMvcControlTransport.decode(500, "not-json"))
+                .isInstanceOfSatisfying(ControlResponse.Rejected.class, rej -> assertThat(rej.status()).isEqualTo(500));
+        assertThat(InProcessMvcControlTransport.decodeNdjson(200, "   "))
+                .isInstanceOfSatisfying(ControlResponse.Success.class, ok -> assertThat(ok.body()).isEqualTo(List.of()));
         assertThat(InProcessMvcControlTransport.decodeNdjson(200, "not-json"))
                 .isInstanceOf(ControlResponse.Unreachable.class);
         assertThat(InProcessMvcControlTransport.decodeNdjson(400, "{\"code\":\"TS0210001\",\"message\":\"bad\"}"))
                 .isInstanceOfSatisfying(ControlResponse.Rejected.class, rej ->
                         assertThat(rej.code()).isEqualTo("TS0210001"));
+
+        // Verify delete and query-string path dispatch plus ServletException -> Unreachable mapping.
+        DispatcherServlet failingServlet = Mockito.mock(DispatcherServlet.class);
+        ServletContext sc = Mockito.mock(ServletContext.class);
+        Mockito.when(failingServlet.getServletConfig()).thenReturn(Mockito.mock(jakarta.servlet.ServletConfig.class));
+        try {
+            Mockito.doThrow(new jakarta.servlet.ServletException("boom"))
+                    .when(failingServlet).service(Mockito.any(), Mockito.any());
+        } catch (Exception ignored) {
+            throw new AssertionError(ignored);
+        }
+        InProcessMvcControlTransport failingTransport = new InProcessMvcControlTransport(failingServlet, sc);
+        assertThat(failingTransport.delete("/api/artifacts/orders?force=false", "a".repeat(64)))
+                .isInstanceOf(ControlResponse.Unreachable.class);
+    }
+
+    @Test
+    void inProcessTransportExercisesSyntheticServletContractAndAsyncFailurePaths() throws Exception {
+        ServletContext sc = Mockito.mock(ServletContext.class);
+
+        // 1. Exercise synthetic HttpServletRequest / HttpServletResponse proxy contract directly.
+        DispatcherServlet contractServlet = Mockito.mock(DispatcherServlet.class);
+        Mockito.when(contractServlet.getServletConfig()).thenReturn(Mockito.mock(jakarta.servlet.ServletConfig.class));
+        Mockito.doAnswer(invocation -> {
+            jakarta.servlet.http.HttpServletRequest req = invocation.getArgument(0);
+            jakarta.servlet.http.HttpServletResponse res = invocation.getArgument(1);
+            assertThat(req.getRequestURL().toString()).isEqualTo("http://localhost/api/sources/orders");
+            assertThat(req.getQueryString()).isEqualTo("limit=5&flag");
+            assertThat(req.getParameter("limit")).isEqualTo("5");
+            assertThat(req.getParameterValues("limit")).containsExactly("5");
+            assertThat(req.getParameterMap()).containsKeys("limit", "flag");
+            assertThat(java.util.Collections.list(req.getParameterNames())).contains("limit", "flag");
+            assertThat(req.getProtocol()).isEqualTo("HTTP/1.1");
+            assertThat(req.getScheme()).isEqualTo("http");
+            assertThat(req.getServerName()).isEqualTo("localhost");
+            assertThat(req.getServerPort()).isEqualTo(80);
+            assertThat(req.getRequestId()).isEqualTo("in-process-mcp");
+            assertThat(req.getLocale()).isEqualTo(java.util.Locale.ENGLISH);
+            assertThat(java.util.Collections.list(req.getLocales())).containsExactly(java.util.Locale.ENGLISH);
+            assertThat(req.getServletContext()).isSameAs(sc);
+            assertThat(java.util.Collections.list(req.getHeaderNames())).contains("Accept");
+            assertThat(req.getIntHeader("Content-Length")).isGreaterThan(0);
+            assertThat(req.getDateHeader("If-Modified-Since")).isEqualTo(-1L);
+            assertThat(req.getContentLength()).isGreaterThan(0);
+            assertThat(req.getContentLengthLong()).isGreaterThan(0L);
+            req.setAttribute("k", "v");
+            assertThat(java.util.Collections.list(req.getAttributeNames())).contains("k");
+            req.setAttribute("k", null);
+            assertThat(req.getAttribute("k")).isNull();
+            req.setCharacterEncoding("UTF-8");
+            assertThat(req.getDispatcherType()).isEqualTo(jakarta.servlet.DispatcherType.REQUEST);
+            assertThat(req.getReader().readLine()).contains("\"ping\"");
+            assertThat(req).isNotEqualTo(res);
+            assertThat(req.hashCode()).isNotZero();
+            assertThat(req.toString()).contains("HttpServletRequest");
+            assertThat(req.isSecure()).isFalse();
+            assertThat(req.getRemotePort()).isZero();
+            assertThatThrownBy(req::getAsyncContext).isInstanceOf(IllegalStateException.class);
+
+            res.setCharacterEncoding("UTF-8");
+            res.setContentLength(12);
+            res.setIntHeader("X-Int", 7);
+            res.addIntHeader("X-Int", 8);
+            res.setLocale(java.util.Locale.ENGLISH);
+            assertThat(res.getLocale()).isEqualTo(java.util.Locale.ENGLISH);
+            assertThat(res.getHeaderNames()).contains("X-Int", "Content-Length");
+            assertThat(res.encodeURL("/api/x")).isEqualTo("/api/x");
+            assertThat(res.getBufferSize()).isEqualTo(8192);
+            assertThat(res.isCommitted()).isFalse();
+            res.resetBuffer();
+            res.reset();
+            res.setStatus(200);
+            res.getWriter().write("{\"ok\":true}");
+            res.flushBuffer();
+            assertThat(res.isCommitted()).isTrue();
+            return null;
+        }).when(contractServlet).service(Mockito.any(), Mockito.any());
+        InProcessMvcControlTransport contractTransport = new InProcessMvcControlTransport(contractServlet, sc);
+        ControlResponse ok = contractTransport.post(
+                "/api/sources/orders?limit=5&flag", Map.of("ping", true), RequestBudget.LIGHT);
+        assertThat(ok).isInstanceOfSatisfying(ControlResponse.Success.class,
+                s -> assertThat(s.body()).isEqualTo(Map.of("ok", true)));
+
+        // 2. Async timeout invokes onTimeout + onComplete listeners and returns Unreachable.
+        AtomicInteger timedOut = new AtomicInteger();
+        AtomicInteger completed = new AtomicInteger();
+        DispatcherServlet timeoutServlet = Mockito.mock(DispatcherServlet.class);
+        Mockito.when(timeoutServlet.getServletConfig()).thenReturn(Mockito.mock(jakarta.servlet.ServletConfig.class));
+        Mockito.doAnswer(invocation -> {
+            jakarta.servlet.http.HttpServletRequest req = invocation.getArgument(0);
+            jakarta.servlet.AsyncContext async = req.startAsync();
+            assertThat(req.getAsyncContext()).isSameAs(async);
+            assertThat(async.getRequest()).isSameAs(req);
+            assertThat(async.hasOriginalRequestAndResponse()).isTrue();
+            async.setTimeout(25L);
+            assertThat(async.getTimeout()).isEqualTo(25L);
+            async.addListener(recordingAsyncListener(completed, timedOut, new AtomicInteger()));
+            return null;
+        }).when(timeoutServlet).service(Mockito.any(), Mockito.any());
+        InProcessMvcControlTransport timeoutTransport = new InProcessMvcControlTransport(
+                timeoutServlet, sc, java.time.Duration.ofMillis(25));
+        assertThat(timeoutTransport.get("/api/sources")).isInstanceOf(ControlResponse.Unreachable.class);
+        assertThat(timedOut.get()).isEqualTo(1);
+        assertThat(completed.get()).isEqualTo(1);
+
+        // 3. Interrupted async wait invokes onError + onComplete listeners and returns Unreachable.
+        AtomicInteger errored = new AtomicInteger();
+        DispatcherServlet interruptServlet = Mockito.mock(DispatcherServlet.class);
+        Mockito.when(interruptServlet.getServletConfig())
+                .thenReturn(Mockito.mock(jakarta.servlet.ServletConfig.class));
+        Mockito.doAnswer(invocation -> {
+            jakarta.servlet.http.HttpServletRequest req = invocation.getArgument(0);
+            jakarta.servlet.AsyncContext async = req.startAsync();
+            async.addListener(recordingAsyncListener(new AtomicInteger(), new AtomicInteger(), errored));
+            Thread.currentThread().interrupt();
+            return null;
+        }).when(interruptServlet).service(Mockito.any(), Mockito.any());
+        InProcessMvcControlTransport interruptTransport = new InProcessMvcControlTransport(
+                interruptServlet, sc, java.time.Duration.ofSeconds(5));
+        try {
+            assertThat(interruptTransport.get("/api/sources")).isInstanceOf(ControlResponse.Unreachable.class);
+            assertThat(Thread.interrupted()).isTrue();
+            assertThat(errored.get()).isEqualTo(1);
+        } finally {
+            Thread.interrupted();
+        }
+    }
+
+    private static jakarta.servlet.AsyncListener recordingAsyncListener(
+            AtomicInteger completed, AtomicInteger timedOut, AtomicInteger errored) {
+        AtomicInteger started = new AtomicInteger();
+        return new jakarta.servlet.AsyncListener() {
+            @Override public void onComplete(jakarta.servlet.AsyncEvent e) { completed.incrementAndGet(); }
+            @Override public void onTimeout(jakarta.servlet.AsyncEvent e) { timedOut.incrementAndGet(); }
+            @Override public void onError(jakarta.servlet.AsyncEvent e) { errored.incrementAndGet(); }
+            @Override public void onStartAsync(jakarta.servlet.AsyncEvent e) { started.incrementAndGet(); }
+        };
     }
 
     @Test

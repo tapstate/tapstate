@@ -156,6 +156,63 @@ class HostedMcpAdmissionTest {
                 writeReq, ControlOperations.SOURCE_DISCOVER_SCHEMA, Map.of("id", "orders"))))
                 .isInstanceOfSatisfying(TapstateException.class,
                         err -> assertThat(err.code()).isEqualTo(ControlError.STORAGE_SETUP_REQUIRED));
+
+        // Read extensions enforce business availability and servlet availability cleanly.
+        var readExtensions = new HostedMcpRuntimeConfiguration().hostedMcpReadExtensions(
+                root, dispatcher, servletContext);
+        assertThat(catchThrowable(() -> readExtensions.execute(
+                readOnly, ControlOperations.CONNECTOR_LIST, Map.of())))
+                .isInstanceOfSatisfying(TapstateException.class,
+                        err -> assertThat(err.code()).isEqualTo(ControlError.STORAGE_SETUP_REQUIRED));
+
+        var readyRoot = mock(StorageRoot.class, RETURNS_DEEP_STUBS);
+        var bound = mock(StorageRuntime.Bound.class);
+        var nativeStorage = mock(NativeMemberStorage.class);
+        var membership = mock(ClusterMembershipGate.class);
+        when(nativeStorage.nodeActive()).thenReturn(true);
+        when(membership.businessEligible()).thenReturn(true);
+        try (var child = new GenericApplicationContext()) {
+            child.registerBean(ClusterMembershipGate.class, () -> membership);
+            child.refresh();
+            var business = new NativeBusinessContext(readyRoot, bound, child);
+            ReflectionTestUtils.setField(business, "context", child);
+            ReflectionTestUtils.setField(business, "memberStorage", nativeStorage);
+            ((AtomicBoolean) ReflectionTestUtils.getField(business, "active")).set(true);
+            when(readyRoot.runtime().business()).thenReturn(Optional.of(business));
+
+            // Missing DispatcherServlet / ServletContext fails closed with STORAGE_UNAVAILABLE.
+            var readWithMissingServlet = new HostedMcpRuntimeConfiguration().hostedMcpReadExtensions(
+                    readyRoot, dispatcher, servletContext);
+            assertThat(catchThrowable(() -> readWithMissingServlet.execute(
+                    readOnly, ControlOperations.CONNECTOR_LIST, Map.of())))
+                    .isInstanceOfSatisfying(TapstateException.class,
+                            err -> assertThat(err.code()).isEqualTo(ControlError.STORAGE_UNAVAILABLE));
+
+            // Non-active business context also fails closed with STORAGE_UNAVAILABLE.
+            when(nativeStorage.nodeActive()).thenReturn(false);
+            assertThat(catchThrowable(() -> readWithMissingServlet.execute(
+                    readOnly, ControlOperations.CONNECTOR_LIST, Map.of())))
+                    .isInstanceOfSatisfying(TapstateException.class,
+                            err -> assertThat(err.code()).isEqualTo(ControlError.STORAGE_UNAVAILABLE));
+
+            // Present DispatcherServlet + ServletContext dispatches in-process cleanly.
+            when(nativeStorage.nodeActive()).thenReturn(true);
+            var servlet = mock(org.springframework.web.servlet.DispatcherServlet.class);
+            var sc = mock(jakarta.servlet.ServletContext.class);
+            when(servlet.getServletConfig()).thenReturn(mock(jakarta.servlet.ServletConfig.class));
+            when(dispatcher.getIfAvailable()).thenReturn(servlet);
+            when(servletContext.getIfAvailable()).thenReturn(sc);
+            var readDispatched = new HostedMcpRuntimeConfiguration().hostedMcpReadExtensions(
+                    readyRoot, dispatcher, servletContext);
+            var result = readDispatched.execute(readOnly, ControlOperations.CONNECTOR_LIST, Map.of());
+            assertThat(result.error()).isFalse();
+
+            var writeDispatched = new HostedMcpRuntimeConfiguration().hostedMcpWriteExtensions(
+                    readyRoot, dispatcher, servletContext, fixed);
+            var writeResult = writeDispatched.execute(writeReq, ControlOperations.SOURCE_DISCOVER_SCHEMA,
+                    Map.of("id", "orders"));
+            assertThat(writeResult.error()).isFalse();
+        }
     }
 
     @Test

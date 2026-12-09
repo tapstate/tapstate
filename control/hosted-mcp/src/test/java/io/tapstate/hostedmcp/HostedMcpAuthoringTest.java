@@ -876,6 +876,90 @@ class HostedMcpAuthoringTest {
     }
 
     @Test
+    void supportsFullWebFormSourceFieldsAndRejectsMalformedNestedInputs() throws Exception {
+        var scopes = List.of("workload:read", "workload:write");
+        Map<String, Object> createArgs = new LinkedHashMap<>();
+        createArgs.put("id", "rich_orders");
+        createArgs.put("connector", "mysql");
+        createArgs.put("mode", "cdc");
+        createArgs.put("metadata", Map.of("labels", Map.of("team", "data"), "description", "Rich source"));
+        createArgs.put("config", mysqlConfig(SECRET_PASSWORD));
+        createArgs.put("tables", List.of(Map.of("type", "literal", "name", "orders")));
+        createArgs.put("options", Map.of());
+        createArgs.put("srs", Map.of(
+                "key", "orders-srs", "retention", "24h", "schemaEvolution", "track",
+                "queryable", false, "enabled", true));
+        createArgs.put("execution", Map.of("parallelism", 2, "batch", Map.of("maxRecords", 256, "maxWait", "100ms")));
+        createArgs.put("experimental", Map.of("flag", true));
+        createArgs.put("clearSecrets", List.of());
+
+        var created = callTool("source_create", createArgs, scopes, CLUSTER_A);
+        assertThat(isToolError(created)).as(created.body()).isFalse();
+        assertThat(created.body()).doesNotContain(SECRET_PASSWORD);
+        JsonNode createdBody = structured(created);
+        assertThat(createdBody.path("metadata").path("labels").path("team").asString()).isEqualTo("data");
+        assertThat(createdBody.path("srs").path("key").asString()).isEqualTo("orders-srs");
+        assertThat(createdBody.path("srs").path("enabled").asBoolean()).isTrue();
+        assertThat(createdBody.path("execution").path("parallelism").asInt()).isEqualTo(2);
+        assertThat(createdBody.path("experimental").path("flag").asBoolean()).isTrue();
+
+        // Update clearing srs, execution, experimental, and metadata with explicit null.
+        Map<String, Object> clearArgs = new LinkedHashMap<>();
+        clearArgs.put("id", "rich_orders");
+        clearArgs.put("expectedContentHash", createdBody.path("contentHash").asString());
+        clearArgs.put("srs", null);
+        clearArgs.put("execution", null);
+        clearArgs.put("experimental", null);
+        clearArgs.put("options", null);
+        clearArgs.put("metadata", null);
+        var cleared = callTool("source_update", clearArgs, scopes, CLUSTER_A);
+        assertThat(isToolError(cleared)).as(cleared.body()).isFalse();
+        JsonNode clearedBody = structured(cleared);
+        assertThat(clearedBody.has("srs")).isFalse();
+        assertThat(clearedBody.has("execution")).isFalse();
+        assertThat(clearedBody.has("experimental")).isFalse();
+        assertThat(clearedBody.has("metadata")).isFalse();
+
+        // Direct validation coverage for malformed nested Source fields and non-storable numbers.
+        var directAccess = application.getBean(HostedMcpAccess.class);
+        var writeReq = new HostedMcpCredentialVerifier.VerifiedRequest(
+                "user-a", "org-a", CLUSTER_A, "call-nested-val",
+                java.util.Set.of("workload:read", "workload:write"), clock.instant().plusSeconds(20));
+        assertRefused(directAccess, writeReq, io.tapstate.control.core.ControlOperations.SOURCE_CREATE,
+                Map.of("id", "b1", "connector", "mysql", "config", mysqlConfig(SECRET_PASSWORD), "metadata", "bad"),
+                ControlError.MALFORMED_REQUEST);
+        assertRefused(directAccess, writeReq, io.tapstate.control.core.ControlOperations.SOURCE_CREATE,
+                Map.of("id", "b2", "connector", "mysql", "config", mysqlConfig(SECRET_PASSWORD),
+                        "metadata", Map.of("labels", "not-map")),
+                ControlError.MALFORMED_REQUEST);
+        assertRefused(directAccess, writeReq, io.tapstate.control.core.ControlOperations.SOURCE_CREATE,
+                Map.of("id", "b3", "connector", "mysql", "config", mysqlConfig(SECRET_PASSWORD),
+                        "metadata", Map.of("labels", Map.of("k", 123))),
+                ControlError.MALFORMED_REQUEST);
+        assertRefused(directAccess, writeReq, io.tapstate.control.core.ControlOperations.SOURCE_CREATE,
+                Map.of("id", "b4", "connector", "mysql", "config", mysqlConfig(SECRET_PASSWORD), "srs", "bad"),
+                ControlError.MALFORMED_REQUEST);
+        assertRefused(directAccess, writeReq, io.tapstate.control.core.ControlOperations.SOURCE_CREATE,
+                Map.of("id", "b5", "connector", "mysql", "config", mysqlConfig(SECRET_PASSWORD),
+                        "srs", Map.of("enabled", "yes")),
+                ControlError.MALFORMED_REQUEST);
+        assertRefused(directAccess, writeReq, io.tapstate.control.core.ControlOperations.SOURCE_CREATE,
+                Map.of("id", "b6", "connector", "mysql", "config", mysqlConfig(SECRET_PASSWORD), "execution", "bad"),
+                ControlError.MALFORMED_REQUEST);
+        assertRefused(directAccess, writeReq, io.tapstate.control.core.ControlOperations.SOURCE_CREATE,
+                Map.of("id", "b7", "connector", "mysql", "config", mysqlConfig(SECRET_PASSWORD), "clearSecrets", "bad"),
+                ControlError.MALFORMED_REQUEST);
+        assertRefused(directAccess, writeReq, io.tapstate.control.core.ControlOperations.SOURCE_CREATE,
+                Map.of("id", "b8", "connector", "mysql", "config", mysqlConfig(SECRET_PASSWORD),
+                        "clearSecrets", List.of(" ")),
+                ControlError.MALFORMED_REQUEST);
+        assertRefused(directAccess, writeReq, io.tapstate.control.core.ControlOperations.SOURCE_CREATE,
+                Map.of("id", "b9", "connector", "mysql",
+                        "config", Map.of("host", SECRET_HOST, "port", java.math.BigInteger.ONE.shiftLeft(80))),
+                ControlError.MALFORMED_REQUEST);
+    }
+
+    @Test
     void discoversFullHostedCatalogWithoutBackendHandshake() throws Exception {
         byte[] listBody = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}"
                 .getBytes(StandardCharsets.UTF_8);

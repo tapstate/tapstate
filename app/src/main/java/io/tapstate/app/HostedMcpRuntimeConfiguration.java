@@ -1,6 +1,7 @@
 package io.tapstate.app;
 
 import io.tapstate.control.core.ControlError;
+import io.tapstate.control.core.Operation;
 import io.tapstate.control.core.Scope;
 import io.tapstate.control.core.TapstatePrincipal;
 import io.tapstate.control.core.VerifiedToken;
@@ -14,6 +15,7 @@ import io.tapstate.hostedmcp.HostedMcpTrust;
 import io.tapstate.hostedmcp.HostedMcpWriteExtensions;
 import io.tapstate.mcpcore.McpOperationCatalog;
 import io.tapstate.mcpcore.McpOperationExecutor;
+import io.tapstate.mcpcore.McpResult;
 import io.tapstate.mcpcore.VariableExpander;
 import jakarta.servlet.ServletContext;
 import java.net.URI;
@@ -39,16 +41,8 @@ class HostedMcpRuntimeConfiguration {
     }
 
     HostedMcpAccess hostedMcpAccess(StorageRoot storage, Clock clock) {
-        return (request, operation, arguments) -> {
-            var business = storage.runtime().business().orElseThrow(() ->
-                    storage.phase() == StorageRoot.Phase.SETUP_REQUIRED
-                            ? new TapstateException(ControlError.STORAGE_SETUP_REQUIRED, Map.of(), null)
-                            : StorageRuntime.unavailable());
-            if (!(business instanceof NativeBusinessContext current)) {
-                throw StorageRuntime.unavailable();
-            }
-            return current.hostedMcpCall(request, operation, arguments, clock);
-        };
+        return (request, operation, arguments) ->
+                requireBusiness(storage).hostedMcpCall(request, operation, arguments, clock);
     }
 
     @Bean
@@ -56,23 +50,9 @@ class HostedMcpRuntimeConfiguration {
             StorageRoot storage,
             ObjectProvider<DispatcherServlet> dispatcherServletProvider,
             ObjectProvider<ServletContext> servletContextProvider) {
-        return (verified, operation, arguments) -> {
-            storage.runtime().business().orElseThrow(() ->
-                    storage.phase() == StorageRoot.Phase.SETUP_REQUIRED
-                            ? new TapstateException(ControlError.STORAGE_SETUP_REQUIRED, Map.of(), null)
-                            : StorageRuntime.unavailable());
-            DispatcherServlet dispatcherServlet = dispatcherServletProvider.getIfAvailable();
-            ServletContext servletContext = servletContextProvider.getIfAvailable();
-            if (dispatcherServlet == null || servletContext == null) {
-                throw StorageRuntime.unavailable();
-            }
-            McpOperationExecutor executor = new McpOperationExecutor(
-                    new InProcessMvcControlTransport(dispatcherServlet, servletContext),
-                    VariableExpander.disabled());
-            TapstatePrincipal principal = TapstatePrincipal.cloudSession(
-                    new VerifiedToken(verified.subject(), Scope.READ));
-            return TapstateSecurityContexts.runAs(principal, null, () -> executor.execute(operation, arguments));
-        };
+        return (verified, operation, arguments) -> executeExtension(
+                storage, dispatcherServletProvider, servletContextProvider,
+                verified.subject(), Scope.READ, operation, arguments);
     }
 
     @Bean
@@ -96,22 +76,44 @@ class HostedMcpRuntimeConfiguration {
             if (!clock.instant().isBefore(verified.expiresAt())) {
                 throw new TapstateException(ControlError.UNAUTHENTICATED, Map.of(), null);
             }
-            storage.runtime().business().orElseThrow(() ->
-                    storage.phase() == StorageRoot.Phase.SETUP_REQUIRED
-                            ? new TapstateException(ControlError.STORAGE_SETUP_REQUIRED, Map.of(), null)
-                            : StorageRuntime.unavailable());
-            DispatcherServlet dispatcherServlet = dispatcherServletProvider.getIfAvailable();
-            ServletContext servletContext = servletContextProvider.getIfAvailable();
-            if (dispatcherServlet == null || servletContext == null) {
-                throw StorageRuntime.unavailable();
-            }
-            McpOperationExecutor executor = new McpOperationExecutor(
-                    new InProcessMvcControlTransport(dispatcherServlet, servletContext),
-                    VariableExpander.disabled());
-            TapstatePrincipal principal = TapstatePrincipal.cloudSession(
-                    new VerifiedToken(verified.subject(), Scope.WRITE));
-            return TapstateSecurityContexts.runAs(principal, null, () -> executor.execute(operation, arguments));
+            return executeExtension(
+                    storage, dispatcherServletProvider, servletContextProvider,
+                    verified.subject(), Scope.WRITE, operation, arguments);
         };
+    }
+
+    private static McpResult executeExtension(
+            StorageRoot storage,
+            ObjectProvider<DispatcherServlet> dispatcherServletProvider,
+            ObjectProvider<ServletContext> servletContextProvider,
+            String subject,
+            Scope scope,
+            Operation operation,
+            Map<String, Object> arguments) {
+        if (!requireBusiness(storage).available()) {
+            throw StorageRuntime.unavailable();
+        }
+        DispatcherServlet dispatcherServlet = dispatcherServletProvider.getIfAvailable();
+        ServletContext servletContext = servletContextProvider.getIfAvailable();
+        if (dispatcherServlet == null || servletContext == null) {
+            throw StorageRuntime.unavailable();
+        }
+        McpOperationExecutor executor = new McpOperationExecutor(
+                new InProcessMvcControlTransport(dispatcherServlet, servletContext),
+                VariableExpander.disabled());
+        TapstatePrincipal principal = TapstatePrincipal.cloudSession(new VerifiedToken(subject, scope));
+        return TapstateSecurityContexts.runAs(principal, null, () -> executor.execute(operation, arguments));
+    }
+
+    private static NativeBusinessContext requireBusiness(StorageRoot storage) {
+        var business = storage.runtime().business().orElseThrow(() ->
+                storage.phase() == StorageRoot.Phase.SETUP_REQUIRED
+                        ? new TapstateException(ControlError.STORAGE_SETUP_REQUIRED, Map.of(), null)
+                        : StorageRuntime.unavailable());
+        if (!(business instanceof NativeBusinessContext current)) {
+            throw StorageRuntime.unavailable();
+        }
+        return current;
     }
 
     @Bean

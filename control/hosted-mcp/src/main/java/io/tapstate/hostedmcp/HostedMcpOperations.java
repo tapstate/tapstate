@@ -33,6 +33,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.regex.Pattern;
 import tools.jackson.databind.json.JsonMapper;
@@ -515,8 +516,8 @@ public final class HostedMcpOperations implements HostedMcpAccess {
                 optionalText(entry, "key"),
                 optionalText(entry, "retention"),
                 optionalText(entry, "schemaEvolution"),
-                optionalBoolean(entry, "queryable"),
-                optionalBoolean(entry, "enabled"));
+                optionalBoolean(entry, "queryable").orElse(null),
+                optionalBoolean(entry, "enabled").orElse(null));
     }
 
     private static Map<String, Object> requiredObject(Map<String, Object> arguments, String field) {
@@ -548,15 +549,15 @@ public final class HostedMcpOperations implements HostedMcpAccess {
         return copy;
     }
 
-    private static Boolean optionalBoolean(Map<String, Object> arguments, String field) {
+    private static Optional<Boolean> optionalBoolean(Map<String, Object> arguments, String field) {
         Object value = arguments.get(field);
         if (value == null) {
-            return null;
+            return Optional.empty();
         }
         if (!(value instanceof Boolean bool)) {
             throw malformed(field + " must be a boolean");
         }
-        return bool;
+        return Optional.of(bool);
     }
 
     private static List<String> parseStringList(Object raw, String field) {
