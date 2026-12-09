@@ -2,6 +2,7 @@ package io.tapstate.e2e;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.mongodb.ReadConcern;
 import com.mongodb.WriteConcern;
 import com.mongodb.client.MongoClients;
@@ -14,15 +15,23 @@ import io.tapstate.e2e.benchmark.MongoWorkloadGenerator;
 import io.tapstate.e2e.benchmark.WorkloadRecipe;
 import io.tapstate.testsupport.RequiresDocker;
 import java.io.IOException;
+import java.net.URI;
 import java.net.URISyntaxException;
+import java.net.URLEncoder;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.security.MessageDigest;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HexFormat;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -50,6 +59,9 @@ class BenchmarkRunIT {
     private static final String HANDOFF = "copy.live.handoff.standard";
     private static final int HANDOFF_WRITE_HOLD_MILLIS = 30_000;
     private static final String DUMMY = "dummy_orders";
+    private static final String NODE_CALIBRATION_PROPERTY = "tapstate.e2e.node-calibration-evidence";
+    private static final java.util.Set<String> NODE_CALIBRATION_CASES = java.util.Set.of(
+            "map.live.basic.standard", "mixed.snapshot.double-map.standard");
     private static final ObjectMapper JSON = new ObjectMapper();
 
     @Test
@@ -546,6 +558,9 @@ class BenchmarkRunIT {
                         workspace.put("pipeline.tap.yml", yaml);
                         control.apply(workspace);
                         evidence.phase("startup", startup);
+                        boolean nodeCalibration = Boolean.getBoolean(NODE_CALIBRATION_PROPERTY)
+                                && NODE_CALIBRATION_CASES.contains(text(definition, "id"));
+                        Long nodeCalibrationCpuBefore = nodeCalibration ? processCpuNanos(server.pid()) : null;
                         try {
                             if (operators != null) {
                                 operatorRun(entry, prepared, control, sourceDb, targetDb, operators, evidence, hot,
@@ -602,6 +617,16 @@ class BenchmarkRunIT {
                                     sourceDb.runCommand(new org.bson.Document("serverStatus", 1))
                                             .get("mem", org.bson.Document.class).getInteger("resident"));
                         }
+                        if (nodeCalibration) {
+                            evidence.diagnostic("node_calibration_evidence", () -> {
+                                try {
+                                    return readNodeHistoryEvidence(server, control, evidence, nodeCalibrationCpuBefore);
+                                } catch (Exception unavailable) {
+                                    throw new IllegalStateException("node-history-read-"
+                                            + unavailable.getClass().getSimpleName());
+                                }
+                            });
+                        }
                     }
                 }
             }
@@ -626,6 +651,97 @@ class BenchmarkRunIT {
             evidence.result.put("exit_attribution", "unattributed-process-exit");
             throw new Unverified("OP exited before teardown");
         }
+    }
+
+    private static Map<String, Object> readNodeHistoryEvidence(RealProcessServer server,
+            ControlPlane control, Evidence evidence, Long cpuBeforeNanos) throws Exception {
+        Instant from = Instant.ofEpochMilli(((Number) evidence.result.get("started_epoch_ms")).longValue());
+        Instant to = Instant.now();
+        String pipeline = URLEncoder.encode(PIPELINE, StandardCharsets.UTF_8);
+        String fromQuery = URLEncoder.encode(from.toString(), StandardCharsets.UTF_8);
+        String toQuery = URLEncoder.encode(to.toString(), StandardCharsets.UTF_8);
+        URI endpoint = server.baseUrl().resolve("/api/pipelines/" + pipeline
+                + "/metrics/node-history?from=" + fromQuery + "&to=" + toQuery);
+
+        Long cpuAfterNanos = processCpuNanos(server.pid());
+        var client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(3)).build();
+        var request = HttpRequest.newBuilder(endpoint)
+                .timeout(Duration.ofSeconds(10))
+                .header("Authorization", "Bearer " + control.credential())
+                .GET()
+                .build();
+        HttpResponse<String> response = client.send(request, HttpResponse.BodyHandlers.ofString());
+
+        var scope = new LinkedHashMap<String, Object>();
+        scope.put("pipeline", PIPELINE);
+        scope.put("from", from.toString());
+        scope.put("to", to.toString());
+        scope.put("execution", null);
+
+        var result = new LinkedHashMap<String, Object>();
+        result.put("http_status", response.statusCode());
+        result.put("scope", scope);
+        if (response.statusCode() >= 200 && response.statusCode() < 300) {
+            result.put("response", nodeHistoryResponse(response.body(), control.credential()));
+        }
+        result.put("op_cpu_before_workload_nanos", cpuBeforeNanos);
+        result.put("op_cpu_after_workload_nanos", cpuAfterNanos);
+        result.put("op_cpu_delta_nanos", cpuBeforeNanos == null || cpuAfterNanos == null
+                ? null : Math.max(0, cpuAfterNanos - cpuBeforeNanos));
+        result.put("op_cpu_source", "ProcessHandle.Info.totalCpuDuration");
+        result.put("op_cpu_scope", "workload through target readback and existing post-run diagnostics, sampled before node-history GET");
+        return result;
+    }
+
+    private static Long processCpuNanos(long pid) {
+        try {
+            return ProcessHandle.of(pid)
+                    .flatMap(process -> process.info().totalCpuDuration())
+                    .map(Duration::toNanos)
+                    .orElse(null);
+        } catch (SecurityException | UnsupportedOperationException unavailable) {
+            return null;
+        }
+    }
+
+    private static String nodeHistoryResponse(String body, String token) throws IOException {
+        JsonNode parsed = JSON.readTree(body);
+        if (parsed == null || !parsed.isObject()) {
+            throw new IOException("node-history-response-not-an-object");
+        }
+        var selected = JSON.createObjectNode();
+        for (String field : List.of("status", "from", "to", "retentionCutoff", "resolution", "executions",
+                "selectedExecution", "points", "truncated")) {
+            if (parsed.has(field)) selected.set(field, parsed.get(field));
+        }
+        redactCredentialFields(selected);
+        return redactKnownCredentials(JSON.writeValueAsString(selected), token);
+    }
+
+    private static void redactCredentialFields(JsonNode value) {
+        if (value == null) return;
+        if (value.isObject()) {
+            ObjectNode object = (ObjectNode) value;
+            Iterator<Map.Entry<String, JsonNode>> fields = object.fields();
+            var redact = new ArrayList<String>();
+            while (fields.hasNext()) {
+                var field = fields.next();
+                String name = field.getKey().toLowerCase(java.util.Locale.ROOT);
+                if (name.contains("token") || name.contains("password") || name.contains("credential")
+                        || name.contains("authorization") || name.contains("secret")) {
+                    redact.add(field.getKey());
+                } else {
+                    redactCredentialFields(field.getValue());
+                }
+            }
+            redact.forEach(name -> object.put(name, "[redacted]"));
+        } else if (value.isArray()) {
+            value.forEach(BenchmarkRunIT::redactCredentialFields);
+        }
+    }
+
+    private static String redactKnownCredentials(String body, String token) {
+        return body.replace(token, "[redacted]");
     }
 
     private static void dropBenchmarkDatabases(MongoDatabase source, MongoDatabase target, Evidence evidence)
