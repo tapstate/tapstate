@@ -1,6 +1,7 @@
 package io.tapstate.e2e.cdcfixture;
 
 import io.tapdata.entity.codec.TapCodecsRegistry;
+import io.tapdata.entity.event.TapEvent;
 import io.tapdata.entity.event.dml.TapInsertRecordEvent;
 import io.tapdata.entity.event.dml.TapUpdateRecordEvent;
 import io.tapdata.entity.schema.TapField;
@@ -65,9 +66,11 @@ public final class CdcCapabilityConnector implements TapConnector {
             consumer.streamReadStarted();
             if (readerFile != null) Files.writeString(readerFile, "opened\n", StandardOpenOption.CREATE, StandardOpenOption.APPEND);
             if (Boolean.getBoolean(key(context) + ".seedOne")) {
-                consumer.accept(List.of(TapInsertRecordEvent.create().table("orders")
-                        .referenceTime(System.currentTimeMillis())
-                        .after(Map.of("id", "seed-order", "items", List.of("one")))), "fixture-offset-1");
+                var events = tableNames(context).stream().filter(tables::contains)
+                        .<TapEvent>map(name -> TapInsertRecordEvent.create().table(name)
+                                .referenceTime(System.currentTimeMillis())
+                                .after(Map.of("id", "seed-order", "items", List.of("one")))).toList();
+                consumer.accept(events, "fixture-offset-1");
             }
             boolean sentIdentityOnly = false;
             while (running && !Thread.currentThread().isInterrupted()) {
@@ -88,7 +91,7 @@ public final class CdcCapabilityConnector implements TapConnector {
         });
         functions.supportCountByPartitionFilterFunction((context, table, filter) -> 0L);
         functions.supportQueryIndexes((context, table, consumer) -> consumer.accept(List.of()));
-        functions.supportGetTableNamesFunction((context, size, consumer) -> consumer.accept(List.of(table(context))));
+        functions.supportGetTableNamesFunction((context, size, consumer) -> consumer.accept(tableNames(context)));
     }
 
     @Override public void init(TapConnectionContext context) {
@@ -112,7 +115,12 @@ public final class CdcCapabilityConnector implements TapConnector {
     public void discoverSchema(TapConnectionContext context, List<String> tables, int size,
             Consumer<List<TapTable>> consumer) {
         boolean sink = Boolean.TRUE.equals(context.getConnectionConfig().get("sink"));
-        String name = table(context);
+        var selected = tableNames(context).stream().filter(name -> tables.isEmpty() || tables.contains(name))
+                .map(name -> schema(name, sink)).toList();
+        consumer.accept(selected);
+    }
+
+    private static TapTable schema(String name, boolean sink) {
         var table = new TapTable(name);
         if ("children".equals(name)) {
             table.add(new TapField("child_id", "string").primaryKeyPos(1));
@@ -126,7 +134,7 @@ public final class CdcCapabilityConnector implements TapConnector {
                 if (sink) table.add(new TapField("ordinal", "integer").primaryKeyPos(2));
             }
         }
-        consumer.accept(tables.isEmpty() || tables.contains(name) ? List.of(table) : List.of());
+        return table;
     }
 
     @Override
@@ -135,11 +143,13 @@ public final class CdcCapabilityConnector implements TapConnector {
         return ConnectionOptions.create();
     }
 
-    @Override public int tableCount(TapConnectionContext context) { return 1; }
+    @Override public int tableCount(TapConnectionContext context) { return tableNames(context).size(); }
 
-    private static String table(TapConnectionContext context) {
+    private static List<String> tableNames(TapConnectionContext context) {
         Object configured = context.getConnectionConfig().get("table");
-        return configured instanceof String name ? name : "orders";
+        String table = configured instanceof String name ? name : "orders";
+        Object extra = context.getConnectionConfig().get("extraTable");
+        return extra instanceof String other ? List.of(table, other) : List.of(table);
     }
 
     private static Path file(TapConnectionContext context, String name) {

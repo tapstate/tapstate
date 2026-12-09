@@ -429,7 +429,7 @@ class CdcStartAdmissionIT {
                 assertNoDesired(storage, "nest_history");
                 try (var cache = MongoClients.create(storage.cacheUri())) {
                     var database = cache.getDatabase(storage.cacheDatabase());
-                    var profile = profiledHistoryChecks(database, control, root);
+                    var profile = profiledHistoryChecks(database, control, "flow_history", root);
                     var events = SystemCollections.SRS_EVENTS.on(database);
                     var event = events.find().first();
                     assertThat(event).isNotNull();
@@ -439,7 +439,7 @@ class CdcStartAdmissionIT {
                                     new Document("ring", "cdc-unrelated-fixture").append("seq", seq)))
                             .toList();
                     events.insertMany(unrelated);
-                    assertThat(profiledHistoryChecks(database, control, root)).isEqualTo(profile);
+                    assertThat(profiledHistoryChecks(database, control, "flow_history", root)).isEqualTo(profile);
                     var evidence = SystemCollections.SRS_CDC_CAPABILITIES.on(database).find().into(new ArrayList<>());
                     assertThat(evidence).isNotEmpty();
                     assertThat(evidence.toString()).doesNotContain(probeSecret(recording), "fixture-offset", "seed-order");
@@ -473,6 +473,72 @@ class CdcStartAdmissionIT {
                 });
                 assertThat(target.getDatabase(storage.masterDatabase()).getCollection("seed_orders").countDocuments()).isEqualTo(1);
                 assertNoTargetWrites(storage);
+            }
+        } finally {
+            for (String key : List.of(".allowReader", ".seedOne", ".probe", ".reader", ".writes", ".teardown")) {
+                System.clearProperty(recording + key);
+            }
+        }
+    }
+
+    @Test
+    void selectedSrsEvidenceQueriesFollowTheRequestedTablesOfOneReader(@TempDir Path directory) throws Exception {
+        String recording = "tapstate.test.cdc-admission." + UUID.randomUUID();
+        String sourceId = "cost_source";
+        var args = List.of("--" + ServerHandle.ALSO_ACCEPT_IDS_SETTING + "=" + CONNECTOR);
+        try (var storage = PreparedNativeStore.create()) {
+            MongoConfigurationDomain.enableStartAdmission(new MongoConnectionSettings(storage.configurationUri(), null,
+                    Duration.ofSeconds(5)), storage.clusterId());
+            try (var server = InProcessServer.startPrepared(storage, args);
+                    var target = MongoClients.create(storage.masterUri());
+                    var cache = MongoClients.create(storage.cacheUri())) {
+                var control = new ControlPlane(server.baseUrl());
+                storage.loginAndAwaitBusiness(control);
+                control.registerConnector(CONNECTOR, Files.readAllBytes(connectorJar(directory)));
+                control.registerConnector("mongodb", ConnectorJars.bytesFor("mongodb"));
+                var config = new LinkedHashMap<String, Object>(sourceConfig("NONE", recording));
+                config.put("extraTable", "second_orders");
+                String source = fileSource(sourceId, config, true).replace("tables: [orders]", "tables: [orders, second_orders]");
+                var resources = new LinkedHashMap<>(Map.of("source.tap.yml", source, "target.tap.yml", target(storage)));
+                control.apply(resources);
+                control.discoverSchema(sourceId, CONNECTOR, config);
+                resources.put("seed.tap.yml", """
+                        version: tapstate/v1
+                        kind: pipeline
+                        id: seed_cost
+                        source: [{ id: cost_source, srs: true }]
+                        settings: { read_mode: cdc_only }
+                        serve:
+                          from: [orders, second_orders]
+                          sync: [{ source: target, write_mode: upsert, rename: { prefix: seed_ } }]
+                        """);
+                var one = pipeline("flow_history", sourceId)
+                        .replace("srs: false", "srs: true")
+                        .replace("read_mode: cdc_only", "read_mode: cdc_only, start_from: earliest");
+                resources.put("one.tap.yml", one);
+                resources.put("both.tap.yml", one.replace("flow_history", "flow_both")
+                        .replace("from: orders", "from: [orders, second_orders]"));
+                control.apply(resources);
+                System.setProperty(recording + ".allowReader", "true");
+                System.setProperty(recording + ".seedOne", "true");
+                var accepted = control.start("seed_cost", List.of(), null);
+                assertThat(accepted.status()).as("two-table writer START: %s", accepted.body()).isEqualTo(200);
+                var sink = target.getDatabase(storage.masterDatabase());
+                Await.until("the same writer to commit rows for both tables", Duration.ofSeconds(45),
+                        () -> sink.getCollection("seed_orders").countDocuments() == 1
+                                && sink.getCollection("seed_second_orders").countDocuments() == 1,
+                        () -> control.pipelineStatus("seed_cost").toString());
+                var database = cache.getDatabase(storage.cacheDatabase());
+                var single = profiledHistoryChecks(database, control, "flow_history", sourceId);
+                var multiple = profiledHistoryChecks(database, control, "flow_both", sourceId);
+                assertThat(multiple.getFirst()).isEqualTo(single.getFirst() * 2);
+                assertThat(findings(control.startChecks("flow_both"))).anySatisfy(row -> {
+                    assertThat(row.get("check")).isEqualTo(CdcStartCheck.ID);
+                    assertThat(row.get("behavior")).isEqualTo("BLOCK");
+                    assertThat(((Map<?, ?>) row.get("params")).get("table")).isEqualTo("second_orders");
+                });
+                assertNoDesired(storage, "flow_history");
+                assertNoDesired(storage, "flow_both");
             }
         } finally {
             for (String key : List.of(".allowReader", ".seedOne", ".probe", ".reader", ".writes", ".teardown")) {
@@ -622,7 +688,7 @@ class CdcStartAdmissionIT {
         }
     }
 
-    private static List<Long> profiledHistoryChecks(MongoDatabase database, ControlPlane control, String source) {
+    private static List<Long> profiledHistoryChecks(MongoDatabase database, ControlPlane control, String flow, String source) {
         String collection = SystemCollections.SRS_CDC_CAPABILITIES.collectionName();
         var selected = new Document("$or", List.of(new Document("command.find", collection),
                 new Document("command.collection", collection).append("op", "getmore")));
@@ -631,7 +697,7 @@ class CdcStartAdmissionIT {
         long before;
         try {
             before = profile.countDocuments(selected);
-            assertCdcBlock(findings(control.startChecks("flow_history")), source);
+            assertCdcBlock(findings(control.startChecks(flow)), source);
         } finally {
             database.runCommand(new Document("profile", 0).append("filter", "unset"));
         }
@@ -904,7 +970,7 @@ class CdcStartAdmissionIT {
                     {"properties":{"id":"%s"},"configOptions":{"connection":{"type":"object","properties":{
                      "before":{"type":"string"},"recordingKey":{"type":"string"},"sink":{"type":"boolean"},"table":{"type":"string"},
 
-                    "probeSecret":{"type":"string","x-component":"Password"},
+                    "extraTable":{"type":"string"},"probeSecret":{"type":"string","x-component":"Password"},
                     "capabilityFile":{"type":"string"},"readerFile":{"type":"string"},
                     "sinkGate":{"type":"string"},"sinkGateReached":{"type":"string"}}}},
                     "dataTypes":{"string":{"to":"TapString"},"integer":{"to":"TapNumber"},"array":{"to":"TapArray"}}}
