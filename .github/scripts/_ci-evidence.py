@@ -271,7 +271,10 @@ def disabled_annotation(text, clean, position, floor=0, lookup=None, source=None
 
 def class_declarations(text, clean, package, lookup=None, source=None):
     classes = []
-    for match in re.finditer(r'\b(class|interface|enum|record)\s+(\w+)\b', clean):
+    # A record declaration has a component list, optionally preceded by type parameters.
+    # In other contexts record is a legal identifier.
+    type_prefix = r'\b(class|interface|enum|record(?=\s+\w+\s*[<(]))\s+(\w+)\b'
+    for match in re.finditer(type_prefix, clean):
         start = declaration_body(clean, match.end())
         if start is None:
             continue
