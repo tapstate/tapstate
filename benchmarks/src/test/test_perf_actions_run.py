@@ -80,6 +80,19 @@ class ActionsRunTest(unittest.TestCase):
         self.assertEqual(len(runs),101)
         self.assertTrue(query.call_args.args[1].endswith('&page=2'))
 
+    def test_performance_registration_waits_for_ref_visibility_without_repeating_the_write(self):
+        control = actions_run.nightly_batch_control
+        name = control.PERFORMANCE_ALERTS + "/registered/111/1"
+        source_sha = "a" * 40
+        value = {"nightly": 12, "date": "2026-12-10"}
+        with patch.object(control.chain, "write_api", side_effect=[{"sha": "b" * 40}, {}]) as write, \
+                patch.object(control, "record", side_effect=[None, None, (value, source_sha)]) as read, \
+                patch.object(control, "sleep", create=True) as delay:
+            self.assertEqual((value, source_sha), control.publish("example/repo", name, value, source_sha))
+        self.assertEqual(2, write.call_count)
+        self.assertEqual(3, read.call_count)
+        self.assertEqual([1, 3], [call.args[0] for call in delay.call_args_list])
+
     def test_manual_inputs_map_to_the_shared_selector(self):
         self.assertEqual([], actions_run.selection("all"))
         self.assertEqual(["--where", "group=nest"], actions_run.selection("group", group="nest"))
