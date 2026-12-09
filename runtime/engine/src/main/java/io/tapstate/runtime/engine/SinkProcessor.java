@@ -192,7 +192,7 @@ public final class SinkProcessor extends AbstractProcessor implements Staged, Dy
     private java.util.function.Consumer<List<SinkLaneAcks.Ticket>> laneAcknowledgments;
     private Held<List<SinkLaneAcks.Ticket>> queuedFence;
 
-    private record QueuedMove(long order, List<Envelope> rows, List<SinkLaneAcks.Ticket> replies) {}
+    private record QueuedMove(long order, List<Envelope> rows, List<SinkLaneAcks.Ticket> replies, QueueWait waiting) {}
 
     // The number the next row taken in gets. A word or a bound taken in waits for every row numbered below it.
     private long nextOrder;
@@ -575,12 +575,14 @@ public final class SinkProcessor extends AbstractProcessor implements Staged, Dy
         }
         var move = (SinkLaneCommand.Move) command;
         var row = move.row();
+        var wait = newQueueWait();
+        if (wait != null) wait.add(row, nanoClock.getAsLong());
         var target = nativeTargets.get(row.src());
         // The router only releases disjoint reservations together. Take adjacent inserts or
         // deletes already here, stopping at every fence, bound, stream change or actual move.
         if (target == null || !target.explicitMatchFields() || (row.op() != Op.INSERT && row.op() != Op.DELETE)
                 || !(inbox.peek() instanceof SinkLaneCommand.Move)) {
-            queuedMove = new QueuedMove(nextOrder++, List.of(row), List.of(move.reply()));
+            queuedMove = new QueuedMove(nextOrder++, List.of(row), List.of(move.reply()), wait);
             return;
         }
         var rows = new ArrayList<Envelope>();
@@ -591,10 +593,11 @@ public final class SinkProcessor extends AbstractProcessor implements Staged, Dy
                 && next.row().op() == row.op() && next.row().src().equals(row.src())
                 && move.reply().sameOwner(next.reply())) {
             inbox.poll();
+            if (wait != null) wait.add(next.row(), nanoClock.getAsLong());
             rows.add(next.row());
             replies.add(next.reply());
         }
-        queuedMove = new QueuedMove(nextOrder, rows, replies);
+        queuedMove = new QueuedMove(nextOrder, rows, replies, wait);
         nextOrder += rows.size();
     }
 
@@ -609,19 +612,23 @@ public final class SinkProcessor extends AbstractProcessor implements Staged, Dy
     }
 
     private void enqueue(Envelope row) {
+        boolean measured = acknowledgementTiming != null && row.op() != Op.DDL;
+        long queuedAt = measured ? nanoClock.getAsLong() : 0;
         if (keyMove.test(row)) {
             // A bulk writer may reorder its input. Submit the native update by itself and
             // require its acceptance before an old-key replacement can enter the target.
-            queuedMove = new QueuedMove(nextOrder++, List.of(row), List.of());
+            var wait = newQueueWait();
+            if (measured) wait.add(row, queuedAt);
+            queuedMove = new QueuedMove(nextOrder++, List.of(row), List.of(), wait);
             return;
         }
         ArrayDeque<Queued> queue = queued.get(row.src());
         if (queue == null) {
             queue = new ArrayDeque<>();
             queued.put(row.src(), queue);
-            waitingSince.put(row.src(), nanoClock.getAsLong());
+            waitingSince.put(row.src(), measured ? queuedAt : nanoClock.getAsLong());
         }
-        queue.add(new Queued(nextOrder++, row));
+        queue.add(new Queued(nextOrder++, row, queuedAt));
         if (DeliveredRows.hasCdcTimestamp(row)) {
             oldestQueuedCdcByStream.merge(row.src(), row.ts(), Math::min);
         }
@@ -674,7 +681,7 @@ public final class SinkProcessor extends AbstractProcessor implements Staged, Dy
                 if (!inFlight.isEmpty()) return wrote;
                 var batch = queuedMove.rows();
                 inFlight.add(dispatch(batch, positionsOf(batch), DeliveredRows.of(batch), queuedMove.order(),
-                        queuedMove.replies(), EngineError.KEY_MOVE_WRITE_UNCONFIRMED));
+                        queuedMove.replies(), EngineError.KEY_MOVE_WRITE_UNCONFIRMED, queuedMove.waiting()));
                 queuedMove = null;
                 return true;
             }
@@ -688,8 +695,10 @@ public final class SinkProcessor extends AbstractProcessor implements Staged, Dy
             oldestQueuedCdcByStream.remove(stream);
             List<Envelope> batch = new ArrayList<>(queue.size());
             long firstOrder = queue.peek().order();
+            var wait = newQueueWait();
             for (Queued row : queue) {
                 batch.add(row.row());
+                if (wait != null) wait.add(row.row(), row.queuedAtNanos());
             }
             queuedRows -= batch.size();
             // Tallied while the rows are still here and counted only once the write settles. Holding the
@@ -698,7 +707,7 @@ public final class SinkProcessor extends AbstractProcessor implements Staged, Dy
             var positions = positionsOf(batch);
             var delivered = DeliveredRows.of(batch);
             inFlight.add(dispatch(batch, positions, delivered, firstOrder, List.of(),
-                    laneCoordination ? EngineError.KEY_MOVE_WRITE_UNCONFIRMED : EngineError.SINK_WRITE_UNCONFIRMED));
+                    laneCoordination ? EngineError.KEY_MOVE_WRITE_UNCONFIRMED : EngineError.SINK_WRITE_UNCONFIRMED, wait));
         }
         // A saturated in-flight set leaves the queues as they are, and once they are full the inbox too; Jet
         // backpressures upstream until reapSettled frees a slot on a later call.
@@ -1092,7 +1101,8 @@ public final class SinkProcessor extends AbstractProcessor implements Staged, Dy
      * rows rather than riding in a batch, so an external target is never handed an empty call for one.
      */
     private InFlightBatch dispatch(List<Envelope> batch, List<ChainEntry> positions, DeliveredRows delivered,
-            long firstOrder, List<SinkLaneAcks.Ticket> replies, EngineError receiptError) {
+            long firstOrder, List<SinkLaneAcks.Ticket> replies, EngineError receiptError, QueueWait wait) {
+        long dispatchedMillis = wait == null || wait.count == 0 ? 0 : clock.getAsLong();
         var stamp = acknowledgementTiming == null || delivered.rowCount() == 0 ? null : new WriteStamp(nanoClock.getAsLong());
         CompletableFuture<SettledWrite> settlement;
         try {
@@ -1106,6 +1116,10 @@ public final class SinkProcessor extends AbstractProcessor implements Staged, Dy
                 observeWrite(stamp, delivered.rowCount(), false);
             }
             throw failure;
+        } finally {
+            if (wait != null && wait.count > 0) {
+                acknowledgementTiming.recordQueue(dispatchedMillis, wait.count, wait.sumAt(stamp.startedNanos));
+            }
         }
         return new InFlightBatch(settlement, positions, delivered, firstOrder, replies, receiptError, stamp);
     }
@@ -1119,6 +1133,28 @@ public final class SinkProcessor extends AbstractProcessor implements Staged, Dy
         if (stamp != null) {
             acknowledgementTiming.finishAt(stamp.startedNanos, stamp.completedNanos, stamp.completedMillis,
                     acknowledged, rows, acknowledged ? rows : 0);
+        }
+    }
+
+    private QueueWait newQueueWait() {
+        return acknowledgementTiming == null ? null : new QueueWait();
+    }
+
+    /** Preserves each queue entry's contribution without retaining the rows after dispatch. */
+    private static final class QueueWait {
+        private long firstNanos;
+        private long offsets;
+        private int count;
+
+        private void add(Envelope row, long queuedAtNanos) {
+            if (row.op() == Op.DDL) return;
+            if (count == 0) firstNanos = queuedAtNanos;
+            count++;
+            offsets += queuedAtNanos - firstNanos;
+        }
+
+        private long sumAt(long dispatchNanos) {
+            return Math.max(0, count * (dispatchNanos - firstNanos) - offsets);
         }
     }
 
@@ -1173,7 +1209,7 @@ public final class SinkProcessor extends AbstractProcessor implements Staged, Dy
     }
 
     /** A row taken in and not yet handed to the writer, with the number it was taken in under. */
-    private record Queued(long order, Envelope row) {
+    private record Queued(long order, Envelope row, long queuedAtNanos) {
     }
 
     /** A word or a bound held until every row numbered below {@code before} has landed. */

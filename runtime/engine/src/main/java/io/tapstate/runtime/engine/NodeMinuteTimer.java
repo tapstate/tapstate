@@ -73,6 +73,12 @@ final class NodeMinuteTimer {
                     reading.failedAttempts());
             context.collect(minute, NodeMetricReads.Part.FAILURE_NANOS.metric, ProbeLevel.INFO, ProbeUnit.NS,
                     reading.failedDurationNanos());
+            if (mode == NodeMetricReads.Mode.ACK) {
+                context.collect(minute, NodeMetricReads.Part.QUEUED.metric, ProbeLevel.INFO, ProbeUnit.COUNT,
+                        reading.queued());
+                context.collect(minute, NodeMetricReads.Part.QUEUE_NANOS.metric, ProbeLevel.INFO, ProbeUnit.NS,
+                        reading.queueNanos());
+            }
         }
     }
 
@@ -90,6 +96,12 @@ final class NodeMinuteTimer {
         slots[Math.floorMod(minute, slots.length)].add(minute, elapsed, succeeded, inputs, outputs);
     }
 
+    void recordQueue(long dispatchedMillis, long count, long sumNanos) {
+        if (count == 0) return;
+        long minute = Math.floorDiv(dispatchedMillis, MINUTE_MILLIS);
+        slots[Math.floorMod(minute, slots.length)].addQueue(minute, count, sumNanos);
+    }
+
     List<Reading> completedMinutes() {
         long openMinute = Math.floorDiv(wallMillis.getAsLong(), MINUTE_MILLIS);
         // The sink tasklet validates completed connector receipts on its next turn.
@@ -104,7 +116,13 @@ final class NodeMinuteTimer {
 
     record Reading(
             long startMillis, long successfulInputs, long successfulDurationNanos, long outputs,
-            long failedAttempts, long failedDurationNanos, long attemptedInputs) {
+            long failedAttempts, long failedDurationNanos, long attemptedInputs, long queued, long queueNanos) {
+        Reading(long startMillis, long successfulInputs, long successfulDurationNanos, long outputs,
+                long failedAttempts, long failedDurationNanos, long attemptedInputs) {
+            this(startMillis, successfulInputs, successfulDurationNanos, outputs, failedAttempts, failedDurationNanos,
+                    attemptedInputs, 0, 0);
+        }
+
         Reading(long startMillis, long successfulInputs, long successfulDurationNanos, long outputs,
                 long failedAttempts, long failedDurationNanos) {
             this(startMillis, successfulInputs, successfulDurationNanos, outputs, failedAttempts, failedDurationNanos,
@@ -121,22 +139,15 @@ final class NodeMinuteTimer {
         private long failedAttempts;
         private long failedDurationNanos;
         private long attemptedInputs;
+        private long queued;
+        private long queueNanos;
 
         void add(long completionMinute, long elapsed, boolean succeeded, int inputRows, int outputRows) {
             // One processor writes this slot. Its reader only validates an optimistic snapshot.
             long stamp = version.tryWriteLock();
             if (stamp == 0) return;
             try {
-                if (completionMinute < minute) return;
-                if (completionMinute != minute) {
-                    minute = completionMinute;
-                    successfulInputs = 0;
-                    successfulDurationNanos = 0;
-                    outputs = 0;
-                    failedAttempts = 0;
-                    failedDurationNanos = 0;
-                    attemptedInputs = 0;
-                }
+                if (!useMinute(completionMinute)) return;
                 attemptedInputs += inputRows;
                 if (succeeded) {
                     successfulInputs++;
@@ -151,12 +162,40 @@ final class NodeMinuteTimer {
             }
         }
 
+        void addQueue(long completionMinute, long count, long sumNanos) {
+            long stamp = version.tryWriteLock();
+            if (stamp == 0) return;
+            try {
+                if (!useMinute(completionMinute)) return;
+                queued += count;
+                queueNanos += sumNanos;
+            } finally {
+                version.unlockWrite(stamp);
+            }
+        }
+
+        private boolean useMinute(long completionMinute) {
+            if (completionMinute < minute) return false;
+            if (completionMinute != minute) {
+                minute = completionMinute;
+                successfulInputs = 0;
+                successfulDurationNanos = 0;
+                outputs = 0;
+                failedAttempts = 0;
+                failedDurationNanos = 0;
+                attemptedInputs = 0;
+                queued = 0;
+                queueNanos = 0;
+            }
+            return true;
+        }
+
         Reading read(long oldestMinute, long openMinute) {
             long stamp = version.tryOptimisticRead();
             long captured = minute;
             if (stamp == 0 || captured < oldestMinute || captured >= openMinute) return null;
             var reading = new Reading(captured * MINUTE_MILLIS, successfulInputs, successfulDurationNanos,
-                    outputs, failedAttempts, failedDurationNanos, attemptedInputs);
+                    outputs, failedAttempts, failedDurationNanos, attemptedInputs, queued, queueNanos);
             return version.validate(stamp) ? reading : null;
         }
     }

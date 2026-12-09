@@ -31,7 +31,9 @@ final class NodeMetricReads {
         SUCCESS_NANOS("node.processing.success.duration"),
         OUTPUTS("node.processing.output.count"),
         FAILED("node.processing.failure.count"),
-        FAILURE_NANOS("node.processing.failure.duration");
+        FAILURE_NANOS("node.processing.failure.duration"),
+        QUEUED("node.queue.count"),
+        QUEUE_NANOS("node.queue.duration");
 
         final String metric;
         Part(String metric) { this.metric = metric; }
@@ -91,8 +93,9 @@ final class NodeMetricReads {
         }
 
         Minute minute(Scrape scrape, Execution execution, Instant executionStarted) {
-            if (invalid || values.size() != Part.values().length) return null;
             Key key = scrape.key();
+            boolean sink = key.mode() == Mode.ACK;
+            if (invalid || values.size() != (sink ? Part.values().length : Part.QUEUED.ordinal())) return null;
             Instant start = Instant.ofEpochMilli(key.minuteMillis());
             Instant end = start.plus(PipelineNodeMetrics.WINDOW);
             Instant coveredFrom = Instant.ofEpochMilli(values.get(Part.COVERED_FROM));
@@ -103,16 +106,19 @@ final class NodeMetricReads {
             try {
                 long inputs = values.get(Part.INPUTS);
                 long outputs = values.get(Part.OUTPUTS);
-                boolean sink = key.mode() == Mode.ACK;
                 var counts = sink ? new Counts(inputs, outputs, null, outputs, successes)
                         : new Counts(inputs, successes, outputs, null, null);
                 var metric = sink ? PipelineNodeMetrics.Metric.ACKNOWLEDGEMENT : PipelineNodeMetrics.Metric.PROCESSING;
                 var unit = sink ? PipelineNodeMetrics.Unit.BATCH : PipelineNodeMetrics.Unit.EVENT;
-                return new Minute(execution, key.node(), key.collector(), start, coveredFrom, end, counts, List.of(
-                        new Timing(metric, unit, PipelineNodeMetrics.Outcome.SUCCESS, successes,
-                                values.get(Part.SUCCESS_NANOS), null),
-                        new Timing(metric, unit, PipelineNodeMetrics.Outcome.FAILURE, failures,
-                                values.get(Part.FAILURE_NANOS), null)));
+                var successTiming = new Timing(metric, unit, PipelineNodeMetrics.Outcome.SUCCESS, successes,
+                        values.get(Part.SUCCESS_NANOS), null);
+                var failureTiming = new Timing(metric, unit, PipelineNodeMetrics.Outcome.FAILURE, failures,
+                        values.get(Part.FAILURE_NANOS), null);
+                var series = sink ? List.of(successTiming, failureTiming,
+                        new Timing(PipelineNodeMetrics.Metric.QUEUE, PipelineNodeMetrics.Unit.EVENT,
+                                PipelineNodeMetrics.Outcome.NOT_APPLICABLE, values.get(Part.QUEUED),
+                                values.get(Part.QUEUE_NANOS), null)) : List.of(successTiming, failureTiming);
+                return new Minute(execution, key.node(), key.collector(), start, coveredFrom, end, counts, series);
             } catch (IllegalArgumentException unavailable) {
                 return null;
             }
