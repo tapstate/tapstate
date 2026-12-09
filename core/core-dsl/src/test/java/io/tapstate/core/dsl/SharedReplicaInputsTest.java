@@ -46,13 +46,13 @@ class SharedReplicaInputsTest {
         SharedReplicaInputs.requireSharedReading(shared, enabled);
         assertThatThrownBy(() -> SharedReplicaInputs.requireSharedReading(pipeline(false, via, stateful, copy), enabled))
                 .isInstanceOfSatisfying(TapstateException.class, error -> {
-                    assertThat(error.code()).isEqualTo(SharedReplicaInputs.Error.PIPELINE_SHARED_SRS_REQUIRED);
+                    assertThat(error.code()).isEqualTo(SharedReplicaInputError.PIPELINE_SHARED_SRS_REQUIRED);
                     assertThat(error.args()).containsEntry("source", "crm").containsEntry("node", "orders_node")
                             .containsEntry("operator", operator);
                 });
         assertThatThrownBy(() -> SharedReplicaInputs.requireSharedReading(shared, disabled))
                 .isInstanceOfSatisfying(TapstateException.class,
-                        error -> assertThat(error.code()).isEqualTo(SharedReplicaInputs.Error.PIPELINE_SOURCE_SRS_DISABLED));
+                        error -> assertThat(error.code()).isEqualTo(SharedReplicaInputError.PIPELINE_SOURCE_SRS_DISABLED));
     }
 
     private static PipelineResource pipeline(boolean shared, Step... steps) {

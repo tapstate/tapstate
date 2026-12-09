@@ -1,9 +1,5 @@
 package io.tapstate.core.dsl;
 
-import io.tapstate.core.common.CaptureErrorDefinitions;
-import io.tapstate.core.common.ProductErrorDefinition;
-import io.tapstate.core.common.Severity;
-import io.tapstate.core.common.TapstateErrorCode;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.model.PipelineResource;
 import io.tapstate.core.model.ReadMode;
@@ -48,22 +44,11 @@ public final class SharedReplicaInputs {
             var params = Map.<String, Object>of("pipeline", pipeline.id(), "source", ref.id(), "node", dependency.node(),
                     "operator", dependency.operator());
             if (ref instanceof SourceRef.Spec spec && Boolean.FALSE.equals(spec.srs())) {
-                throw new TapstateException(Error.PIPELINE_SHARED_SRS_REQUIRED, params, null);
+                throw new TapstateException(SharedReplicaInputError.PIPELINE_SHARED_SRS_REQUIRED, params, null);
             }
             if (resources.get(ref.id()) instanceof SourceResource source && !source.srsEnabled()) {
-                throw new TapstateException(Error.PIPELINE_SOURCE_SRS_DISABLED, params, null);
+                throw new TapstateException(SharedReplicaInputError.PIPELINE_SOURCE_SRS_DISABLED, params, null);
             }
         }
-    }
-
-    public enum Error implements TapstateErrorCode {
-        PIPELINE_SHARED_SRS_REQUIRED(CaptureErrorDefinitions.PIPELINE_SHARED_SRS_REQUIRED),
-        PIPELINE_SOURCE_SRS_DISABLED(CaptureErrorDefinitions.PIPELINE_SOURCE_SRS_DISABLED);
-
-        private final ProductErrorDefinition definition;
-        Error(ProductErrorDefinition definition) { this.definition = definition; }
-        @Override public String code() { return definition.code(); }
-        @Override public Severity severity() { return definition.severity(); }
-        @Override public Set<String> placeholders() { return definition.parameters(); }
     }
 }
