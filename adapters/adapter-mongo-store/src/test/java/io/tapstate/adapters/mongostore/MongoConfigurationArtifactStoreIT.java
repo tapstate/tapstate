@@ -1249,6 +1249,55 @@ class MongoConfigurationArtifactStoreIT {
         });
     }
 
+    @Test
+    void aRunningSharedReaderFencesSourceOffButARunningDirectReaderAllowsIt() {
+        withBound((domain, database) -> {
+            String source = """
+                    version: tapstate/v1
+                    kind: source
+                    id: src
+                    connector: mongodb
+                    mode: cdc
+                    tables: [orders]
+                    srs: { enabled: true }
+                    """;
+            String pipeline = """
+                    version: tapstate/v1
+                    kind: pipeline
+                    id: flow
+                    source: [{ id: src, srs: true }]
+                    """;
+            var enabled = PARSER.parse(source);
+            var disabled = PARSER.parse(source.replace("enabled: true", "enabled: false"));
+            var shared = PARSER.parse(pipeline);
+            var direct = PARSER.parse(pipeline.replace("srs: true", "srs: false"));
+            domain.artifacts().saveAll(List.of(enabled, shared));
+            domain.prepareSrsReplicaSettings();
+            var cache = domain.bindings().cachePreparation().orElseThrow().businessScope();
+            var scope = new PipelineIntentScope(cache.clusterId(), cache.bindingVersion(), cache.cacheIncarnation(), "flow", 1);
+            String sharedHash = CanonicalHash.of(shared);
+            assertThat(domain.intents().compareAndSet(scope, 0, new DesiredState("flow", PipelineState.RUNNING, sharedHash))).isTrue();
+            long before = revision(database);
+            String enabledHash = CanonicalHash.of(enabled);
+            assertThatThrownBy(() -> domain.artifacts().replace("src", enabledHash, disabled))
+                    .isInstanceOfSatisfying(TapstateException.class, rejected -> {
+                        assertThat(rejected.code()).isEqualTo(IoError.SRS_LOG_HAS_RUNNING_CONSUMERS);
+                        assertThat(rejected.args()).containsEntry("pipelines", List.of("flow"));
+                    });
+            assertThat(domain.artifacts().get("src")).hasValueSatisfying(saved ->
+                    assertThat(((io.tapstate.core.model.SourceResource) saved).srsEnabled()).isTrue());
+            assertThat(revision(database)).isEqualTo(before);
+
+            assertThat(domain.intents().compareAndSet(scope, 1, new DesiredState("flow", PipelineState.PAUSED, sharedHash))).isTrue();
+            assertThat(domain.artifacts().replace("flow", sharedHash, direct)).isEqualTo(ArtifactMutation.REPLACED);
+            assertThat(domain.intents().compareAndSet(scope, 2, new DesiredState("flow", PipelineState.RUNNING,
+                    CanonicalHash.of(direct)))).isTrue();
+            assertThat(domain.artifacts().replace("src", enabledHash, disabled)).isEqualTo(ArtifactMutation.REPLACED);
+            assertThat(domain.artifacts().get("src")).hasValueSatisfying(saved ->
+                    assertThat(((io.tapstate.core.model.SourceResource) saved).srsEnabled()).isFalse());
+        });
+    }
+
     @ParameterizedTest
     @EnumSource(value = PipelineState.class, names = {"STOPPED", "PAUSED"})
     void routeWritesLoseToAStartOrResumeFromAnotherConfigurationClient(PipelineState quiescent) {
