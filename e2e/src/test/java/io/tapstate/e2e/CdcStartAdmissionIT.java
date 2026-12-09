@@ -1,6 +1,7 @@
 package io.tapstate.e2e;
 
 import com.mongodb.client.MongoClients;
+import com.mongodb.client.MongoDatabase;
 import io.tapstate.adapters.mongostore.MongoConfigurationDomain;
 import io.tapstate.adapters.mongostore.MongoConnectionSettings;
 import io.tapstate.adapters.mongostore.SystemCollections;
@@ -413,7 +414,30 @@ class CdcStartAdmissionIT {
                     assertThat(params.get("step")).isEqualTo("assembled");
                     assertThat(params.get("first")).isNotNull();
                 });
+                var refusedNest = control.start("nest_history", List.of(), null);
+                assertThat(refusedNest.status()).as("Nest SRS START: %s", refusedNest.body()).isEqualTo(409);
+                assertThat(refusedNest.findings()).anySatisfy(row -> assertNestFinding(row, "source_none", "BLOCK",
+                        StartCheckCode.CDC_BEFORE_IMAGE_REFUSED, TABLE));
                 assertNoDesired(storage, "nest_history");
+                try (var cache = MongoClients.create(storage.cacheUri())) {
+                    var database = cache.getDatabase(storage.cacheDatabase());
+                    var profile = profiledHistoryChecks(database, control);
+                    var events = SystemCollections.SRS_EVENTS.on(database);
+                    var event = events.find().first();
+                    assertThat(event).isNotNull();
+                    assertThat(event.toJson()).contains("seed-order");
+                    var unrelated = java.util.stream.LongStream.range(0, 256)
+                            .mapToObj(seq -> new Document(event).append("_id",
+                                    new Document("ring", "cdc-unrelated-fixture").append("seq", seq)))
+                            .toList();
+                    events.insertMany(unrelated);
+                    assertThat(profiledHistoryChecks(database, control)).isEqualTo(profile);
+                    var evidence = SystemCollections.SRS_CDC_CAPABILITIES.on(database).find().into(new ArrayList<>());
+                    assertThat(evidence).isNotEmpty();
+                    assertThat(evidence.toString()).doesNotContain(probeSecret(recording), "fixture-offset", "seed-order");
+                    assertThat(preview.toString() + refused.body() + refusedNest.body())
+                            .doesNotContain(probeSecret(recording), "fixture-offset", "seed-order");
+                }
 
                 Await.answered("the original consumer to confirm its retained ring position", Duration.ofSeconds(20),
                         () -> control.durablePosition("seed", TABLE));
@@ -516,6 +540,32 @@ class CdcStartAdmissionIT {
         }
     }
 
+    private static List<Long> profiledHistoryChecks(MongoDatabase database, ControlPlane control) {
+        String collection = SystemCollections.SRS_CDC_CAPABILITIES.collectionName();
+        var selected = new Document("$or", List.of(new Document("command.find", collection),
+                new Document("command.collection", collection).append("op", "getmore")));
+        var profile = database.getCollection("system.profile");
+        database.runCommand(new Document("profile", 1).append("filter", selected));
+        long before;
+        try {
+            before = profile.countDocuments(selected);
+            assertCdcBlock(findings(control.startChecks("flow_history")), "source_none");
+        } finally {
+            database.runCommand(new Document("profile", 0).append("filter", "unset"));
+        }
+        var reads = profile.find(selected).sort(new Document("$natural", 1)).skip(Math.toIntExact(before))
+                .into(new ArrayList<>());
+        assertThat(reads).isNotEmpty();
+        long find = reads.stream().filter(row -> row.get("command", Document.class).containsKey("find")).count();
+        long cursorReads = reads.size() - find;
+        long keys = reads.stream().mapToInt(row -> row.getInteger("keysExamined", 0)).sum();
+        long documents = reads.stream().mapToInt(row -> row.getInteger("docsExamined", 0)).sum();
+        long returned = reads.stream().mapToInt(row -> row.getInteger("nreturned", 0)).sum();
+        assertThat(find).isPositive();
+        assertThat(returned).isPositive();
+        return List.of(find, cursorReads, keys, documents, returned);
+    }
+
     private static int openedReaders(Path log) {
         if (!Files.isRegularFile(log)) return 0;
         try {
@@ -578,12 +628,17 @@ class CdcStartAdmissionIT {
     }
 
     private static void assertNestFinding(Map<String, Object> row, String source, String behavior, StartCheckCode code) {
+        assertNestFinding(row, source, behavior, code, "parents");
+    }
+
+    private static void assertNestFinding(Map<String, Object> row, String source, String behavior, StartCheckCode code,
+            String table) {
         assertThat(row.get("check")).isEqualTo(CdcStartCheck.ID);
         assertThat(row.get("behavior")).isEqualTo(behavior);
         assertThat(row.get("code")).isEqualTo(code.code());
         var params = (Map<?, ?>) row.get("params");
         assertThat(params.get("source")).isEqualTo(source);
-        assertThat(params.get("table")).isEqualTo("parents");
+        assertThat(params.get("table")).isEqualTo(table);
         assertThat(params.get("operation")).isEqualTo("UPDATE");
         assertThat(params.get("step")).isEqualTo("assembled");
     }
