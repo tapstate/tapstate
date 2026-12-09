@@ -1298,9 +1298,17 @@ class MongoConfigurationArtifactStoreIT {
         });
     }
 
-    @ParameterizedTest
-    @EnumSource(value = PipelineState.class, names = {"STOPPED", "PAUSED"})
-    void routeWritesLoseToAStartOrResumeFromAnotherConfigurationClient(PipelineState quiescent) {
+    @Test
+    void routeWritesLoseToStartFromAnotherConfigurationClient() {
+        routeWritesLoseToAStartOrResumeFromAnotherConfigurationClient(PipelineState.STOPPED);
+    }
+
+    @Test
+    void routeWritesLoseToResumeFromAnotherConfigurationClient() {
+        routeWritesLoseToAStartOrResumeFromAnotherConfigurationClient(PipelineState.PAUSED);
+    }
+
+    private void routeWritesLoseToAStartOrResumeFromAnotherConfigurationClient(PipelineState quiescent) {
         withBound((domain, database) -> {
             String pipeline = "flow";
             var source = PARSER.parse("""
@@ -1356,9 +1364,17 @@ class MongoConfigurationArtifactStoreIT {
         });
     }
 
-    @ParameterizedTest
-    @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
-    void publishedReplicaDependentAndRowKeyChangeUseTheSameConfigurationRevision(boolean publishFirst) {
+    @Test
+    void publishingADependentFencesAStaleReplicaKeyEdit() {
+        publishedReplicaDependentAndRowKeyChangeUseTheSameConfigurationRevision(true);
+    }
+
+    @Test
+    void editingTheReplicaKeyFencesAStaleDependencyRevision() {
+        publishedReplicaDependentAndRowKeyChangeUseTheSameConfigurationRevision(false);
+    }
+
+    private void publishedReplicaDependentAndRowKeyChangeUseTheSameConfigurationRevision(boolean publishFirst) {
         withBound((domain, database) -> {
             var input = PARSER.parse("""
                     version: tapstate/v1

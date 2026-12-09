@@ -636,8 +636,23 @@ class PipelineDirectPreparationIT {
         }
         assertThat(run.snapshotProgress(pipeline).byTable()).containsOnlyKeys("orders","quiet");
     }
-    @ParameterizedTest @ValueSource(strings={"stable","changed-after-planning","unknown-model","replacement"})
-    void anExplicitFullPublishesTheNewActualShapeBeforeRowsAndANewConsumerKeepsItsPendingCutAcrossAnotherEpoch(String mode) {
+    @Test void fullLoadPublishesTheActualModelBeforeRows() {
+        explicitFullModelAndConsumerCut("stable");
+    }
+
+    @Test void fullLoadUsesTheModelObservedAfterPlanning() {
+        explicitFullModelAndConsumerCut("changed-after-planning");
+    }
+
+    @Test void fullLoadRejectsAnUnknownModelBeforeRows() {
+        explicitFullModelAndConsumerCut("unknown-model");
+    }
+
+    @Test void fullLoadKeepsTheConsumerCutAcrossPhysicalReplacement() {
+        explicitFullModelAndConsumerCut("replacement");
+    }
+
+    private void explicitFullModelAndConsumerCut(String mode) {
         withFixture(f -> {
             f.enableSharedSource();
             boolean changesAfterPlanning=mode.equals("changed-after-planning"),replacement=mode.equals("replacement");

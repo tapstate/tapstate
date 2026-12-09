@@ -13,7 +13,6 @@ import io.tapstate.testsupport.RequiresDocker;
 import org.bson.Document;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.testcontainers.containers.MongoDBContainer;
 import org.testcontainers.junit.jupiter.Container;
@@ -44,9 +43,19 @@ class MongoCacheSrsStoresIT {
 
     private enum SharedBoundary { RETAINED, TRIMMED, UNAVAILABLE_INDEX }
 
-    @ParameterizedTest
-    @EnumSource(SharedBoundary.class)
-    void routeHandoffKeepsBothCheckpointsOnRefusalAndTranslatesTheConfirmedBoundaryInBothDirections(SharedBoundary boundary) {
+    @Test void routeHandoffKeepsBothCheckpointsOnRefusalAndTranslatesTheConfirmedBoundaryInBothDirections() {
+        verifyRouteHandoff(SharedBoundary.RETAINED);
+    }
+
+    @Test void routeHandoffKeepsTheDirectAckWhenTheSharedBoundaryWasTrimmed() {
+        verifyRouteHandoff(SharedBoundary.TRIMMED);
+    }
+
+    @Test void routeHandoffKeepsTheDirectAckWhenTheSharedIndexIsUnavailable() {
+        verifyRouteHandoff(SharedBoundary.UNAVAILABLE_INDEX);
+    }
+
+    private void verifyRouteHandoff(SharedBoundary boundary) {
         withFixture(f -> {
             var prepared = f.pipeline();
             var claims = f.domain.workloadClaims(f.scope);
