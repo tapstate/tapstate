@@ -1,6 +1,7 @@
 """Check a Pipeline baseline candidate against accepted main and the public index."""
 
 import argparse
+from copy import deepcopy
 import hashlib
 import json
 from pathlib import Path, PurePosixPath
@@ -30,9 +31,11 @@ def candidate_version(previous, candidate, measurement, source):
             and measurement["github_attempt"] == {"run_id": source["run_id"], "attempt": source["attempt"]}
             and measurement["identity"]["source_dirty"] is False and not measurement["errors"],
             "Use the accepted standalone main measurement for this baseline candidate.")
-    require(all(candidate[key] == previous[key] for key in ("id", "comparison_rules", "memory_limits"))
+    require(all(candidate[key] == previous[key] for key in ("id", "comparison_rules"))
             and candidate["version"] != previous["version"],
             "Preserve the baseline identity and policies and use a new version.")
+    require(candidate["memory_limits"] == memory_limits_for(previous, measurement, source),
+            "Changing a memory budget requires an exact approved Snapshot rebind in the source receipt.")
     before, after = previous["cases"], candidate["cases"]
     require(before.keys() <= after.keys(), "Preserve every case from the currently published baseline.")
     changes = {case for case, record in after.items() if record != before.get(case)}
@@ -41,6 +44,28 @@ def candidate_version(previous, candidate, measurement, source):
     for case_id in sorted(changes):
         check_case(case_id, before.get(case_id), after[case_id], measurement, source)
     require(baseline.valid_cases(candidate, published=True) and baseline.valid_source_memory_limits(candidate), "The candidate is not a readable baseline.")
+
+
+def memory_limits_for(previous, measurement, source):
+    limits = deepcopy(previous["memory_limits"])
+    metric = "snapshot.rss_peak_bytes"
+    seen = set()
+    for update in source.get("approved_snapshot_memory_limits", []):
+        case_id, arm, replacement = update["case_id"], update["arm"], update["budget"]
+        key = (case_id, arm)
+        budgets = limits.get(case_id, {}).get(arm, {}).get(metric, [])
+        require(case_id in source["cases"] and measurement["case_context"].get(case_id, {}).get("phase") == "snapshot"
+                and key not in seen and len(budgets) == 1,
+                "An approved memory rebind must name one existing budget for a selected Snapshot arm.")
+        prior = budgets[0]
+        require(replacement["budget_version"] == prior["budget_version"] + 1
+                and replacement["conditions"] != prior["conditions"]
+                and all(replacement[field] == prior[field]
+                        for field in ("scope", "source", "unit", "window_ref")),
+                "An approved memory rebind must advance the budget version and retain its metric scope.")
+        budgets[0] = replacement
+        seen.add(key)
+    return limits
 
 
 def check_case(case_id, previous, case, measurement, source):

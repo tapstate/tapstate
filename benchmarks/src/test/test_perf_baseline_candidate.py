@@ -101,6 +101,31 @@ class BaselineCandidateTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "all eligible main repeats"):
             verifier.candidate_version(prior, candidate, measurement, source)
 
+    def test_only_approved_selected_snapshot_budgets_can_be_rebound(self):
+        case_id = "copy.snapshot.basic.wide"
+        metric = "snapshot.rss_peak_bytes"
+        original = {"budget_version": 1, "limit": 100, "scope": "OP process",
+                    "source": "procfs process status", "unit": "B", "window_ref": "snapshot",
+                    "conditions": {"effective_input_rows": {"records": 10}}}
+        prior = {"memory_limits": {case_id: {"single": {metric: [original]}},
+                                   "other": {"single": {metric: [original]}}}}
+        measured = {"case_context": {case_id: {"phase": "snapshot"}}}
+        new = {**original, "conditions": {"effective_input_rows": {"records": 20}},
+               "limit": 150, "budget_version": 2}
+        update = {"case_id": case_id, "arm": "single", "budget": new}
+        source = {"cases": [case_id]}
+        self.assertEqual(prior["memory_limits"], verifier.memory_limits_for(prior, measured, source))
+        approved = {**source, "approved_snapshot_memory_limits": [update]}
+        result = verifier.memory_limits_for(prior, measured, approved)
+        self.assertEqual([new], result[case_id]["single"][metric])
+        self.assertEqual([original], result["other"]["single"][metric])
+        self.assertEqual([original], prior["memory_limits"][case_id]["single"][metric])
+        for bad in ({**update, "case_id": "other"}, {**update, "arm": "unmeasured"},
+                    {**update, "budget": {**new, "conditions": original["conditions"]}}):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "memory rebind"):
+                verifier.memory_limits_for(prior, measured, {**source, "approved_snapshot_memory_limits": [bad]})
+
+
     def test_index_must_preserve_other_publications(self):
         previous = {"active": {ENV: "old", "other": "v1"}, "versions": {"old": {}, "v1": {}}}
         proposed = copy.deepcopy(previous)
