@@ -247,9 +247,12 @@ class NativeSrsManagementIT {
                     .containsEntry("payload", "rejected-only-by-replica"));
 
             fixture.cache().runCommand(new Document("collMod", collection).append("validator", new Document()));
+            var beforeRebuild = fixture.get(path);
+            assertThat(beforeRebuild).containsEntry("state", "FAILED").containsEntry("generation", failed.get("generation"));
+            assertThat(acknowledged(beforeRebuild)).isEqualTo(acknowledged(failed));
             fixture.post(SOURCE_PATH + "/replicas/" + TABLE + "/rebuild?capture=" + capture,
-                    Map.of("expectedKeyVersion", failed.get("keyVersion"), "expectedGeneration", failed.get("generation"),
-                            "configurationRevision", failed.get("configurationRevision")));
+                    Map.of("expectedKeyVersion", beforeRebuild.get("keyVersion"), "expectedGeneration", beforeRebuild.get("generation"),
+                            "configurationRevision", beforeRebuild.get("configurationRevision")));
             input.insertOne(row(4, "after-rebuild"));
             await().atMost(BOUND).untilAsserted(() -> {
                 var rebuilt = fixture.get(path);

@@ -138,6 +138,54 @@ class SrsReplicaWriterTest {
         assertThat(target.calls).containsExactly(List.of(inserted));
     }
 
+    @Test
+    void oneReplayReceiptCoversOrdinaryWritesKeyMovesAndProvedNoOpsInOrder() {
+        var store = new Control(catchingUp());
+        var target = new Target(store);
+        var writer = new SrsReplicaWriter(store, target, OWNER);
+        var before = Envelope.insert(1, "orders", Map.of("key", "first"), null);
+        var delete = Envelope.delete(2, "orders", Map.of("key", "old"), null);
+        var insert = Envelope.insert(2, "orders", Map.of("key", "new"), null);
+        var after = Envelope.insert(3, "orders", Map.of("key", "last"), null);
+        var replay = writer.replay(store.current, 5,
+                List.of(List.of(before), List.of(), List.of(delete, insert), List.of(after))).toCompletableFuture();
+        for (var expected : List.of(before, delete, insert, after)) {
+            assertThat(target.calls.getLast()).containsExactly(expected);
+            assertThat(store.current.acknowledgedThrough()).isEqualTo(4);
+            target.replies.getLast().complete(new WriteResult(1));
+        }
+        assertThat(replay.join().acknowledgedThrough()).isEqualTo(8);
+        assertThat(writer.replay(store.current, 9, List.of(List.of())).toCompletableFuture().join().acknowledgedThrough())
+                .isEqualTo(9);
+        assertThat(target.calls).hasSize(4);
+    }
+
+    @Test
+    void acknowledgedPdkWorkCannotBeReusedForADifferentRetryBatch() {
+        var store = new Control(catchingUp());
+        var target = new Target(store);
+        var writer = new SrsReplicaWriter(store, target, OWNER);
+        var original = Envelope.insert(1, "orders", Map.of("key", "original"), null);
+        var other = Envelope.insert(1, "orders", Map.of("key", "other"), null);
+        var state = store.current;
+        assertThatThrownBy(() -> writer.snapshot(state, List.of(original))).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> writer.replay(state, 6, List.of(List.of(original)))).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> writer.replay(state, 5, List.of())).isInstanceOf(IllegalArgumentException.class);
+        var first = writer.replay(state, 5, List.of(List.of(original))).toCompletableFuture();
+        store.failNextReplacement = true;
+        target.replies.getFirst().complete(new WriteResult(1));
+        assertThatThrownBy(first::join).hasCauseInstanceOf(TapstateException.class);
+        var pending = store.current;
+        assertThatThrownBy(() -> writer.replay(pending, 5, List.of(List.of(other))))
+                .isInstanceOf(TapstateException.class);
+        assertThatThrownBy(() -> writer.replay(pending, 5, List.of(List.of(original), List.of())))
+                .isInstanceOf(TapstateException.class);
+        assertThat(store.current).isEqualTo(pending);
+        assertThat(writer.replay(pending, 5, List.of(List.of(original))).toCompletableFuture().join().acknowledgedThrough())
+                .isEqualTo(5);
+        assertThat(target.calls).containsExactly(List.of(original));
+    }
+
     private static SrsReplicaControl catchingUp() {
         return SrsReplicaControl.reserved(ID, ID.shortName(0), 1).startBuild(OWNER, 1, ANCHOR)
                 .finishScan(OWNER, new SrsTableCheckpoint(ANCHOR.model(), 5));

@@ -75,6 +75,46 @@ class SrsReplicaRowsTest {
     }
 
     @Test
+    void selectedKeyDeltaCreatesProvedObjectsAndPreservesExplicitNull() {
+        var rows = keyed("order");
+        var original = Map.<String, Object>of(ID, "source", "order", 7, "stable", "keep");
+        var after = new LinkedHashMap<String, Object>();
+        after.put(ID, "source");
+        after.put("address.postcode", null);
+        var event = Envelope.update(42, "orders", Map.of("order", 7), after, null);
+        var delta = new io.tapstate.core.event.RowDelta(ID, List.of("address.postcode"), List.of("missing.field", "unused"));
+        var previous = rows.snapshot(Envelope.read(40, "orders", original, null)).after();
+        var keys = rows.selectedDeltaKeys(event, delta);
+        assertThat(keys).isEqualTo(new SrsReplicaRows.SelectedDeltaKeys(7, 7));
+        var changes = rows.replaySelectedDelta(event, delta, keys, previous, true, GENERATION, SEQUENCE);
+        assertThat(changes).extracting(Envelope::op).containsExactly(Op.UPDATE);
+        var restored = rows.restore(changes.getFirst().after());
+        assertThat(restored).containsAllEntriesOf(original).doesNotContainKeys("missing", "unused");
+        assertThat(((Map<?, ?>) restored.get("address")).containsKey("postcode")).isTrue();
+        assertThat(((Map<?, ?>) restored.get("address")).get("postcode")).isNull();
+    }
+
+    @Test
+    void selectedKeyReplayRefusesAmbiguousDottedOrMissingAssignments() {
+        var rows = keyed("order");
+        var delta = new io.tapstate.core.event.RowDelta(ID, List.of("address.postcode"), List.of());
+        var event = Envelope.update(42, "orders", Map.of("order", 7), Map.of(ID, "source", "address.postcode", "200000"), null);
+        var keys = rows.selectedDeltaKeys(event, delta);
+        for (var incompatible : List.of(Map.<String, Object>of(ID, "source", "order", 7, "address", List.of("array")),
+                Map.<String, Object>of(ID, "source", "order", 7, "address.postcode", "literal"))) {
+            var previous = rows.snapshot(Envelope.read(40, "orders", incompatible, null)).after();
+            assertFailure(() -> rows.replaySelectedDelta(event, delta, keys, previous, false, GENERATION, SEQUENCE),
+                    SrsReplicaRows.Reason.DELTA_SEMANTICS_UNPROVEN);
+        }
+        var before = rows.snapshot(Envelope.read(40, "orders", Map.of(ID, "source", "order", 7), null)).after();
+        var absent = Envelope.update(42, "orders", Map.of("order", 7), Map.of(ID, "source"), null);
+        assertFailure(() -> rows.replaySelectedDelta(absent, delta, keys, before, false, GENERATION, SEQUENCE),
+                SrsReplicaRows.Reason.UPDATE_AFTER_INCOMPLETE);
+        assertFailure(() -> rows.replaySelectedDelta(event, delta, keys, null, false, GENERATION, SEQUENCE),
+                SrsReplicaRows.Reason.PREDECESSOR_UNAVAILABLE);
+    }
+
+    @Test
     void aNativeIdentityStaysUnderItsOriginalField() {
         SrsReplicaRows rows = new SrsReplicaRows(TARGET, List.of(ID), ID, PRESERVED);
         Envelope source = Envelope.read(42, "orders", Map.of(ID, 7L, "amount", 10), null);

@@ -13,6 +13,7 @@ import io.tapstate.testsupport.RequiresDocker;
 import org.bson.Document;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.testcontainers.containers.MongoDBContainer;
 import org.testcontainers.junit.jupiter.Container;
@@ -41,9 +42,11 @@ class MongoCacheSrsStoresIT {
             SystemCollections.SRS_MODEL_CONTEXTS,SystemCollections.SRS_EVENTS,SystemCollections.SRS_LOG_BOUNDS,
             SystemCollections.SRS_CONSUMERS,SystemCollections.CACHE_SRS_CONSUMER_OFFSETS,SystemCollections.CACHE_WORKLOAD_CLAIMS);
 
+    private enum SharedBoundary { RETAINED, TRIMMED, UNAVAILABLE_INDEX }
+
     @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    void routeHandoffKeepsBothCheckpointsOnRefusalAndTranslatesTheConfirmedBoundaryInBothDirections(boolean expired) {
+    @EnumSource(SharedBoundary.class)
+    void routeHandoffKeepsBothCheckpointsOnRefusalAndTranslatesTheConfirmedBoundaryInBothDirections(SharedBoundary boundary) {
         withFixture(f -> {
             var prepared = f.pipeline();
             var claims = f.domain.workloadClaims(f.scope);
@@ -102,7 +105,19 @@ class MongoCacheSrsStoresIT {
             assertThat(f.snapshot()).isEqualTo(before);
 
             stores.batchCheckpoints().index(CHAIN, f.capture, List.of(checkpoint), checkpoint, sourceCheckpoint.checkpointAt());
-            if (expired) {
+            if (boundary == SharedBoundary.UNAVAILABLE_INDEX) {
+                SystemCollections.SRS_BATCH_CHECKPOINTS.on(f.database).dropIndex(MongoSrsBatchCheckpointStore.TOKEN_INDEX);
+                var withoutIndex = f.snapshot();
+                assertThatThrownBy(() -> captureAuthority.commitRoutes(prepared.scope, sharedInputs, execution,
+                        Map.of("source", sharedCapture), false)).isInstanceOfSatisfying(TapstateException.class, failure -> {
+                            assertThat(failure.code()).isEqualTo(IoError.DIRECT_TO_SRS_UNPROVEN);
+                            assertThat(failure.args()).containsEntry("reason", "shared checkpoint index unavailable");
+                        });
+                assertThat(f.snapshot()).isEqualTo(withoutIndex);
+                assertThat(privateStore.load(channel).cursor().sinkAcked()).isEqualTo(token);
+                return;
+            }
+            if (boundary == SharedBoundary.TRIMMED) {
                 var later = new ChainPosition(new SourceOrder(1, 2), "later");
                 stores.log().store(RING, 1, new SrsLogRecord(later.token(), Op.INSERT, 2,
                         null, Map.of("id", 2), 0, f.capture, 1));
@@ -195,7 +210,17 @@ class MongoCacheSrsStoresIT {
             var drained = running.release("legacy-writer");
             assertThat(store.replace(running, drained)).isTrue();
             var upgraded = drained.place(placement);
-            assertThat(store.placeDrained(Map.of(drained, upgraded))).isTrue();
+            var sibling = store.reserveFirst(new SrsReplicaId(f.scope, "source", CHAIN, "sales", "", "items"), 1);
+            var siblingPlacement = sibling.place(placement);
+            var cohort = new LinkedHashMap<SrsReplicaControl, SrsReplicaControl>();
+            cohort.put(sibling, siblingPlacement);
+            cohort.put(reserved, reserved.place(placement));
+            assertThat(store.placeDrained(cohort)).isFalse();
+            assertThat(store.load(sibling.id())).contains(sibling);
+            cohort.put(drained, upgraded);
+            cohort.remove(reserved);
+            assertThat(store.placeDrained(cohort)).isTrue();
+            assertThat(store.load(sibling.id())).contains(siblingPlacement);
             assertThat(store.placeDrained(Map.of(drained, upgraded))).isTrue();
             assertThat(f.domain.srsReplicaControls(f.scope, ACTIVE).load(id)).contains(upgraded);
             assertThat(upgraded.collection()).isEqualTo(drained.collection());
@@ -271,7 +296,8 @@ class MongoCacheSrsStoresIT {
             var physical = f.database.getCollection(reserved.collection());
             physical.createIndex(new Document("category", 1));
             physical.insertMany(List.of(new Document("_id", "a").append("category", 10),
-                    new Document("_id", "b").append("category", 10), new Document("_id", "c").append("category", 20)));
+                    new Document("_id", "b").append("category", 10), new Document("_id", "c").append("category", 20),
+                    new Document("_id", "explicit-null").append("category", null), new Document("_id", "missing-field")));
             var byId = List.of("_id");
             var firstRow = List.<Map<String, Object>>of(Map.of("_id", "a"));
             assertThat(lookup.matching(id, building.generation(), 1, -1, byId, firstRow)).isEmpty();
@@ -284,6 +310,20 @@ class MongoCacheSrsStoresIT {
 
             var found = lookup.matching(id, 1, 1, -1, List.of("category"), List.of(Map.of("category", 10)));
             assertThat(found.orElseThrow()).extracting(row -> row.get("_id")).containsExactlyInAnyOrder("a", "b");
+            var category = List.of("category");
+            var nullCategory = new HashMap<String, Object>();
+            nullCategory.put("category", null);
+            var both = lookup.matching(id, 1, 1, -1, category, List.of(nullCategory, Map.of("category", 20)));
+            assertThat(both.orElseThrow()).extracting(row -> row.get("_id")).containsExactlyInAnyOrder("c", "explicit-null");
+            assertThat(lookup.matching(id, 1, 1, -1, category, List.of())).contains(List.of());
+            assertThatThrownBy(() -> lookup.matching(id, 1, 1, -1, List.of("category", "category"), List.of(nullCategory)))
+                    .isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> lookup.matching(id, 1, 1, -1, List.of("$where"), List.of(Map.of("$where", "invalid"))))
+                    .isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> lookup.matching(id, 1, 1, -1, category, firstRow))
+                    .isInstanceOf(IllegalArgumentException.class);
+            assertThat(store.precedingKeys(ready, List.of("a", "c", "missing-key"))).containsExactlyInAnyOrder("a", "c");
+            assertThat(store.precedingRows(ready, List.of())).isEmpty();
             assertThat(lookup.matching(id, 2, 1, -1, List.of("_id"), List.of(Map.of("_id", "a")))).isEmpty();
             assertThat(lookup.matching(id, 1, 1, -1, List.of("_id"), List.of(Map.of("_id", "missing"))))
                     .contains(List.of());
@@ -293,6 +333,13 @@ class MongoCacheSrsStoresIT {
             var write = new SrsReplicaControl.Write("apply-first-change", required);
             var pending = ready.beginWrite("job", write);
             assertThat(store.replace(ready, pending)).isTrue();
+            for (var denied : List.of(ready, pending)) {
+                assertThatThrownBy(() -> store.precedingRows(denied, List.of("a")))
+                        .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                            assertThat(failure.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE);
+                            assertThat(failure.args()).containsEntry("field", "replayPredecessor");
+                        });
+            }
             assertThat(physical.updateOne(new Document("_id", "a"), new Document("$set", new Document("state", "updated")))
                     .getModifiedCount()).isOne();
             assertThat(lookup.matching(id, ready.generation(), 1, required, byId, firstRow)).isEmpty();
@@ -303,6 +350,7 @@ class MongoCacheSrsStoresIT {
             assertThat(applied.generation()).isEqualTo(ready.generation());
             assertThat(applied.collection()).isEqualTo(ready.collection());
             var expected = Map.<String, Object>of("_id", "a", "category", 10, "state", "updated");
+            assertThat(store.precedingRows(applied, List.of("a"))).containsExactly(expected);
             assertThat(lookup.matching(id, ready.generation(), 1, required, byId, firstRow))
                     .contains(List.of(expected));
             assertThat(lookup.matching(id, ready.generation(), 1, required, List.of("category"),
