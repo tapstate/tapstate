@@ -617,6 +617,39 @@ class ScopedEngineLifecycleActuatorTest {
         assertThat(held.get()).isEqualTo(current);
     }
 
+    @Test void aManualResumeAfterAFullRestartCanUseTheRetiredExecution() {
+        var capacity = mock(ClusterCapacityStore.class);
+        var queue = mock(ClusterRecoveryStore.class);
+        var current = pass.claim();
+        var intent = new PipelineIntentSnapshot(SCOPE, pass.intent().intentRevision() + 2, pass.intent().desired());
+        var resume = new PipelineConvergencePass(intent, current, views, () -> {});
+        var cold = ClusterRecoveryStore.Cause.FULL_CLUSTER_RESTART;
+        var item = new ClusterRecoveryStore.Item(cold, ClusterRecoveryStore.State.WAITING_PERMIT,
+                intent.intentRevision(), current.executionGeneration(), 0, 2, 0, null);
+        var demand = new ClusterCapacity(3, 2, 1, 1, 32, 64);
+        when(engine.captureRun("p")).thenReturn(Optional.empty());
+        when(queue.read(SCOPE)).thenReturn(Optional.of(new ClusterRecoveryStore.Item(cold,
+                ClusterRecoveryStore.State.WAITING_PERMIT, pass.intent().intentRevision(),
+                current.executionGeneration(), 0, 1, 0, null)));
+        when(queue.discover(intent, current, cold)).thenReturn(Optional.of(item));
+        when(dags.prepareStart(resume, "cache")).thenReturn(withDemand(preparation, demand));
+        var actor = actuatorWithRecovery(resume, queue, capacity, ignored -> false);
+        var paused = new CheckpointDoc("p", "PAUSED", 9, Instant.EPOCH);
+
+        assertThat(actor.prepareResume(paused)).isEmpty();
+        assertThat(resume.recovery()).isEqualTo(item);
+        verify(queue, never()).ready(any(), any(), anyList(), any());
+        actor.resume("p");
+
+        var ordered = inOrder(capacity, queue);
+        ordered.verify(queue).cancelObsolete(intent, current);
+        ordered.verify(queue).discover(intent, current, cold);
+        ordered.verify(capacity).release(SCOPE, current, current.executionGeneration());
+        ordered.verify(queue).ready(intent, current, List.of("node"), Optional.of(demand));
+        verify(engine, never()).submitRun(anyString(), any(DAG.class), anyMap(), any(), any());
+        assertThat(held.get()).isEqualTo(current);
+    }
+
     @ParameterizedTest
     @CsvSource({"0, 0, WAITING", "2, 0, YIELD", "1, 2, YIELD"})
     void resumeContinuationCannotStartAgainstAnUnprovenProfileOrSuccessor(long generation, long successor,
@@ -1265,18 +1298,22 @@ class ScopedEngineLifecycleActuatorTest {
         var predecessor = new WorkloadClaimFence(claim(1).key(), new WorkloadOwner("other-node", "other-boot"), 2, 1, 7);
         var original = new ExecutionFence(SCOPE, predecessor);
         var remote = mock(ScopedEngineLifecycleActuator.OriginalCaptureStop.class);
+        var capacity = mock(ClusterCapacityStore.class);
         var local = ports();
         var actor = stopActuator(new ScopedEngineLifecycleActuator.Ports(local.operators(), local.releaseHot(),
                 local.rebuild(), local.plans(), local.capturePreparationLease(), local.connectorExecutions(),
-                local.capacity(), local.recovery(), local.sameCohort(), remote));
+                capacity, local.recovery(), local.sameCohort(), remote));
         actor.bindStopSubject("p", new StopReservation.Subject(null, SCOPE, predecessor));
         var pending = new TapstateException(io.tapstate.runtime.srs.CaptureError.STILL_ENDING, Map.of("pipeline", "p"), null);
         doThrow(pending).doNothing().when(remote).close(eq(SCOPE), eq(original), eq(claim(1)), any());
 
         assertThat(actor.closeForStop("p", false)).isFalse();
         assertThat(forgottenPlans).isEmpty();
+        verifyNoInteractions(capacity);
         assertThat(actor.closeForStop("p", false)).isTrue();
-        verify(remote, times(2)).close(eq(SCOPE), eq(original), eq(claim(1)), any());
+        var order = inOrder(remote, capacity);
+        order.verify(remote, times(2)).close(eq(SCOPE), eq(original), eq(claim(1)), any());
+        order.verify(capacity).release(SCOPE, claim(1), original.executionGeneration());
         assertThat(forgottenPlans).containsExactly(original);
     }
 

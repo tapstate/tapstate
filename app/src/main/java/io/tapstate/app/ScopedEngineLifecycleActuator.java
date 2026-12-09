@@ -771,7 +771,8 @@ final class ScopedEngineLifecycleActuator implements LifecycleActuator {
             stopStep(trackOnStopWorker, "releaseHot", () -> ports.releaseHot().accept(manifest));
             require();
         }
-        if (run != null && !run.isCarryingAJob()) releaseCapacity();
+        if (run != null ? !run.isCarryingAJob()
+                : reservedStop && original != null && pass.scope().equals(original.scope())) releaseCapacity();
         if (original != null) {
             if (ports.plans().apply(original, command).forgetIfPresent(id()) || !checkingStart) require();
         }
@@ -954,6 +955,25 @@ final class ScopedEngineLifecycleActuator implements LifecycleActuator {
         if (ports.recovery() == null || ports.capacity() == null || intent.purgeState()
                 || intent.rebuiltAtStateEpoch() != null) return Optional.empty();
         requireRead(id());
+        if (run == null) {
+            pass.requireCurrentIntent();
+            var cold = io.tapstate.spi.store.ClusterRecoveryStore.Cause.FULL_CLUSTER_RESTART;
+            var queue = ports.recovery().queue();
+            boolean obsolete = queue.read(pass.scope()).filter(item -> item.cause() == cold
+                    && item.state() == io.tapstate.spi.store.ClusterRecoveryStore.State.WAITING_PERMIT
+                    && item.successor() == 0 && item.intentRevision() < pass.intent().intentRevision()).isPresent();
+            if (obsolete) {
+                queue.cancelObsolete(pass.intent(), command);
+                pass.requireCurrentIntent();
+            }
+            var item = queue.discover(pass.intent(), command, cold)
+                    .filter(recovery -> recovery.cause() == cold && recovery.originalExecution() == command.executionGeneration()
+                            && recovery.successor() == 0 && !recovery.state().terminal());
+            if (item.isPresent()) {
+                pass.recovering(item.orElseThrow());
+                return Optional.empty();
+            }
+        }
         if (run == null || !isCurrentRun()) throw capacityRefused("submitted-execution-unproven");
         var previous = ports.capacity().submitted(pass.scope(), command)
                 .filter(receipt -> receipt.jobId() == run.jobId()

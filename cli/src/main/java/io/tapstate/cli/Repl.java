@@ -1702,7 +1702,7 @@ final class Repl {
      * another member and the verb is retried once against the new node.
      */
     private int onlineVerb(List<String> words) {
-        int prepared = prepareCredential();
+        int prepared = prepareCredential(canRelandBeforeRead(words));
         if (prepared != Cli.EXIT_OK) {
             return prepared;
         }
@@ -1824,14 +1824,27 @@ final class Repl {
         };
     }
 
+    private static boolean canRelandBeforeRead(List<String> words) {
+        return switch (words.getFirst()) {
+            case "cluster", "connectors", "explain", "get", "logs", "ls", "metrics", "schema",
+                    "snapshot", "status", "test-result" -> true;
+            case "aggregate" -> !words.contains("--repair");
+            case "derived-schema" -> !words.contains("--accept");
+            case "position" -> !words.contains("-f");
+            case "storage" -> words.size() > 1 && words.get(1).equals("status");
+            case "token" -> words.size() > 1 && words.get(1).equals("list");
+            default -> false;
+        };
+    }
+
     /** Restores a named context's cached session after issuer verification and before an API call. */
-    private int resumeNamedSession() {
+    private int resumeNamedSession(boolean allowReland) {
         if (namedContext == null || authService == null) {
             return Cli.EXIT_OK;
         }
         try {
             boolean wasAuthenticated = session.isAuthenticated();
-            resumeAtLanding(wasAuthenticated).ifPresent(active -> {
+            resumeAtLanding(wasAuthenticated, allowReland).ifPresent(active -> {
                 activate(active);
                 if (!wasAuthenticated) {
                     confirm("resumed " + active.record().principal() + "@" + namedContext.name());
@@ -1847,13 +1860,14 @@ final class Repl {
         }
     }
 
-    private Optional<AuthService.ActiveSession> resumeAtLanding(boolean wasAuthenticated) {
+    private Optional<AuthService.ActiveSession> resumeAtLanding(boolean wasAuthenticated, boolean allowReland) {
         if (!wasAuthenticated) {
             return authService.resume(namedContext);
         }
         try {
             return authService.resume(namedContext, session.landingNode());
         } catch (io.tapstate.core.common.TapstateException failure) {
+            if (!allowReland) throw failure;
             boolean wrongCluster = failure.code() == CliError.AUTH_ISSUER_MISMATCH;
             if (wrongCluster) {
                 printDiagnostic(commandLine.getErr(), failure.code(), failure.args());
@@ -1865,8 +1879,8 @@ final class Repl {
     }
 
     /** Prepares the only credential source allowed for this process before an API request. */
-    private int prepareCredential() {
-        return machineToken == null ? resumeNamedSession() : activateMachineToken();
+    private int prepareCredential(boolean allowReland) {
+        return machineToken == null ? resumeNamedSession(allowReland) : activateMachineToken();
     }
 
     /**
@@ -2148,7 +2162,7 @@ final class Repl {
             printDiagnostic(err, CliError.NOT_CONNECTED, Map.of("verb", verb));
             return Cli.EXIT_VERB_UNAVAILABLE;
         }
-        int prepared = prepareCredential();
+        int prepared = prepareCredential(true);
         if (prepared != Cli.EXIT_OK) {
             return prepared;
         }
@@ -6020,7 +6034,7 @@ final class Repl {
             }
             connectedHere = true;
         }
-        int prepared = prepareCredential();
+        int prepared = prepareCredential(false);
         if (prepared != Cli.EXIT_OK) {
             return prepared;
         }

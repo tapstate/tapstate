@@ -509,6 +509,128 @@ class MongoCacheClusterHistoryIT {
         assertThat(capacity.view().orElseThrow()).isEqualTo(before);
     }
 
+    @Test void onlyAnExplicitResumeOfAProvedPausedRunCanQueueAfterProfileRollover() throws Exception {
+        try (var client = MongoClients.create(MONGO.getReplicaSetUrl())) {
+            var db = client.getDatabase("cluster_cold_resume_" + UUID.randomUUID().toString().replace("-", ""));
+            var endpoint = new StorageBinding.Connection(StorageBinding.Connection.Kind.MONGODB,
+                    MONGO.getReplicaSetUrl(), db.getName(), null);
+            var original = new CachePreparation("original-business", new CacheAuthScope("cluster", 1,
+                    StorageBinding.Mode.OP, "cache", 1));
+            try (var cache = MongoCacheDomain.connect(endpoint, Duration.ofSeconds(10), "cluster-cold-resume-it")) {
+                Runnable active = () -> {};
+                cache.prepareAuth(original.authScope(), original.operationId(), active);
+                cache.prepareConfirmedInitialBusiness(original, active);
+                var pipeline = preparedPipeline(original);
+                insertLegacyPipeline(db, pipeline);
+                new MongoCacheClusterRecoveryPreparation(client, db, original, Duration.ofDays(15), active)
+                        .prepare(after -> new MongoCacheClusterRecoveryPreparation.Page(0,
+                                after == null ? List.of(pipeline) : List.of(), false));
+                var business = original.businessScope();
+                var scope = pipeline.scope();
+                var claims = cache.workloadClaims(business);
+                var node = new WorkloadOwner("member", "old-boot");
+                var nodes = Set.of(node.nodeId());
+                var members = List.copyOf(nodes);
+                var limits = new java.util.HashMap<String, String>();
+                ClusterCapacity.ZERO.amounts().keySet().forEach(key -> limits.put("cluster-capacity." + key, "10"));
+                limits.put("deployment", "PROCESS_FAILURE_ONLY");
+                limits.put("bootstrap-members", "1");
+                limits.put("profile-protocol", "2");
+                limits.put("max-concurrent-rebuilds", "1");
+                var profile = new ClusterExecutionProfile(limits);
+                var ttl = Duration.ofSeconds(6);
+                var old = claims.acquireClusterNode(nodeKey(node.nodeId()), node, profile, ttl).orElseThrow();
+                var oldNode = old.attempt().claim();
+                var membership = cache.clusterMembership(business, WorkloadClaimFence.from(oldNode), active);
+                var committed = membership.createIfAbsent("cluster", nodes);
+                membership.publishNativeView(committed, List.of(nativeMember(node, 18001)), ttl);
+                var claimed = claims.acquirePipeline(scope, node, committed.revision(), ttl).claim();
+                var capacity = cache.clusterCapacity(business);
+                var demand = new ClusterCapacity(1, 1, 1, 1, 1, 1);
+                var next = claimed.executionGeneration() + 1;
+                assertThat(capacity.reserve(running(pipeline), WorkloadClaimFence.from(claimed), next, members, demand)).isEmpty();
+                var execution = claims.advanceExecution(claimed, committed.revision(), nodes).orElseThrow();
+                var exact = WorkloadClaimFence.from(execution);
+                capacity.recordSubmitted(running(pipeline), exact, 79);
+                var state = cache.pipelineStates(scope, exact, active);
+                var checkpoint = state.read(scope.pipelineId()).orElseThrow();
+                assertThat(state.compareAndSwap(scope.pipelineId(), checkpoint.epoch(), "PAUSED", java.time.Instant.now()))
+                        .isInstanceOf(io.tapstate.core.lifecycle.CasOutcome.Applied.class);
+
+                var cold = ClusterRecoveryStore.Cause.FULL_CLUSTER_RESTART;
+                var queue = cache.clusterRecovery(business, active);
+                var first = running(pipeline);
+                var resume = new PipelineIntentSnapshot(scope, first.intentRevision() + 2, first.desired());
+                var paused = new PipelineIntentSnapshot(scope, first.intentRevision() + 1,
+                        new DesiredState(scope.pipelineId(), PipelineState.PAUSED, first.desired().revision()));
+                assertThat(queue.discover(resume, exact, cold)).isEmpty();
+                capacity.recordRunning(scope, exact, 79);
+                assertThat(queue.discover(resume, exact, cold)).isEmpty();
+                assertThat(claims.release(execution)).isTrue();
+                assertThat(claims.release(oldNode)).isTrue();
+
+                var admin = client.getDatabase("admin");
+                long deadline = System.nanoTime() + ttl.plusSeconds(2).toNanos();
+                while (admin.runCommand(new Document("hello", 1)).getDate("localTime").toInstant().isBefore(oldNode.leaseUntil())) {
+                    if (System.nanoTime() >= deadline) throw new AssertionError("original profile did not expire in Mongo");
+                    Thread.sleep(50);
+                }
+                var replacement = new WorkloadOwner(node.nodeId(), "new-boot");
+                var replacementTtl = Duration.ofSeconds(30);
+                var admitted = claims.acquireClusterNode(nodeKey(replacement.nodeId()), replacement, profile, replacementTtl).orElseThrow();
+                assertThat(admitted.generation()).isEqualTo(old.generation() + 1);
+                var replacementMembership = cache.clusterMembership(business, WorkloadClaimFence.from(admitted.attempt().claim()), active);
+                var replacementTopology = replacementMembership.createIfAbsent(scope.clusterId(), nodes);
+                var replacementView = List.of(nativeMember(replacement, 18001));
+                replacementMembership.publishNativeView(replacementTopology, replacementView, replacementTtl);
+                assertThat(replacementMembership.observe(scope.clusterId(), replacementView, true).nativeView().qualified()).isTrue();
+                var current = claims.acquirePipeline(scope, replacement, replacementTopology.revision(), replacementTtl).claim();
+                var command = WorkloadClaimFence.from(current);
+                assertThat(queue.discover(paused, command, cold)).isEmpty();
+
+                var item = queue.discover(resume, command, cold).orElseThrow();
+                assertThat(item.originalExecution()).isEqualTo(exact.executionGeneration());
+                assertThat(item.successor()).isZero();
+                assertThat(queue.discover(resume, command, cold)).contains(item);
+                var coordKey = new WorkloadClaimKey(scope.clusterId(), WorkloadClaimType.CLUSTER_RECOVERY, scope.clusterId());
+                var coordinator = WorkloadClaimFence.from(claims.acquire(coordKey, replacement, replacementTopology.revision(), replacementTtl).claim());
+                assertThat(queue.ready(resume, command, members, Optional.of(demand))).isFalse();
+                queue.coordinate(coordinator, nodes, 1, Duration.ZERO);
+                assertThat(queue.read(scope)).contains(item);
+
+                state = cache.pipelineStates(scope, command, active);
+                var retained = state.read(scope.pipelineId()).orElseThrow();
+                assertThat(retained.stateJson()).isEqualTo("PAUSED");
+                var retry = new PipelineIntentSnapshot(scope, resume.intentRevision() + 2, resume.desired());
+                queue.cancelObsolete(retry, command);
+                assertThat(queue.read(scope)).hasValueSatisfying(cancelled -> {
+                    assertThat(cancelled.intentRevision()).isEqualTo(resume.intentRevision());
+                    assertThat(cancelled.state()).isEqualTo(ClusterRecoveryStore.State.CANCELLED);
+                });
+                assertThat(queue.discover(retry, command, cold)).hasValueSatisfying(waiting ->
+                        assertThat(waiting.originalExecution()).isEqualTo(item.originalExecution()));
+                assertThat(state.compareAndSwap(scope.pipelineId(), retained.epoch(), "RUNNING", java.time.Instant.now()))
+                        .isInstanceOf(io.tapstate.core.lifecycle.CasOutcome.Applied.class);
+                capacity.release(scope, command, exact.executionGeneration());
+                assertThat(queue.ready(retry, command, members, Optional.of(demand))).isFalse();
+                queue.coordinate(coordinator, nodes, 1, Duration.ZERO);
+                assertThat(queue.read(scope)).hasValueSatisfying(permitted ->
+                        assertThat(permitted.state()).as("recovery item %s", permitted).isEqualTo(ClusterRecoveryStore.State.PERMITTED));
+                assertThat(queue.ready(retry, command, members, Optional.of(demand))).isTrue();
+                var successor = claims.advanceExecution(current, replacementTopology.revision(), nodes).orElseThrow();
+                assertThat(successor.executionGeneration()).isEqualTo(exact.executionGeneration() + 1);
+                assertThat(claims.advanceExecution(current, replacementTopology.revision(), nodes)).isEmpty();
+                assertThat(queue.read(scope)).hasValueSatisfying(starting -> {
+                    assertThat(starting.state()).isEqualTo(ClusterRecoveryStore.State.STARTING);
+                    assertThat(starting.successor()).isEqualTo(successor.executionGeneration());
+                });
+            } finally {
+                db.drop();
+                assertThat(client.listDatabaseNames().into(new ArrayList<>())).doesNotContain(db.getName());
+            }
+        }
+    }
+
     @Test void aNewRecoveryHolderKeepsFifoAndCannotReplayAnAllocatedColdStart() throws Exception {
         try (var client = MongoClients.create(MONGO.getReplicaSetUrl())) {
             var db = client.getDatabase("cluster_queue_" + UUID.randomUUID().toString().replace("-", ""));

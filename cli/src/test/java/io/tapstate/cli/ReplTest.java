@@ -1623,7 +1623,7 @@ class ReplTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"fresh", "refresh", "foreign"})
+    @ValueSource(strings = {"fresh", "refresh", "foreign", "write"})
     void aWarmNamedContextUsesAnAdvertisedPeerAfterLosingItsOnlySeed(String mode, @TempDir Path home) {
         URI seed = URI.create("http://127.0.0.1:7900");
         URI peer = URI.create("http://127.0.0.1:7901");
@@ -1631,7 +1631,7 @@ class ReplTest {
         Instant now = Instant.parse("2026-08-17T10:00:00Z");
         String issuer = "urn:tapstate:cluster:test-cluster";
         client.loginOutcome = new LoginOutcome.Success(
-                "access-login", now.plusSeconds(mode.equals("refresh") ? 30 : 900),
+                "access-login", now.plusSeconds(Set.of("refresh", "write").contains(mode) ? 30 : 900),
                 issuer, "alice", List.of("read"), "tss_alice.session",
                 now.plusSeconds(3600), now.plusSeconds(7200));
         client.clusterOutcome = new ClusterMembersOutcome.Listed("test-cluster", 7L, List.of(
@@ -1649,6 +1649,16 @@ class ReplTest {
             client.clusterIds.put(peer, "foreign-cluster");
         }
 
+        if (mode.equals("write")) {
+            client.lifecycleOutcome = new LifecycleOutcome.Accepted("pl1", "RUNNING", "rev-abc");
+            h.repl().dispatch("start pl1");
+
+            assertThat(client.lifecycleCalls).isEmpty();
+            assertThat(client.sessionCalls).isEmpty();
+            assertThat(h.repl().session().landingNode()).isEqualTo(seed);
+            assertThat(h.repl().lastExitCode()).isEqualTo(Cli.EXIT_DIAGNOSTIC);
+            return;
+        }
         h.repl().dispatch("cluster status");
 
         if (mode.equals("foreign")) {

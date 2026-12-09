@@ -77,7 +77,11 @@ final class MongoCacheClusterRecoveryStore implements ClusterRecoveryStore {
             var checkpoint = access.stateRow(session);
             var actual = StateJson.parse(checkpoint.getString("stateJson"));
             if (cause == Cause.FULL_CLUSTER_RESTART) {
-                if (actual != PipelineState.RUNNING || priorProfile(roots.capacity(), execution) >= generation
+                long priorGeneration = priorProfile(roots.capacity(), execution);
+                boolean manualResume = actual == PipelineState.PAUSED && !intent.desired().purgeState()
+                        && intent.desired().rebuiltAtStateEpoch() == null && priorGeneration > 0
+                        && priorNativeRun(roots.capacity(), execution, priorGeneration);
+                if ((actual != PipelineState.RUNNING && !manualResume) || priorGeneration >= generation
                         || !priorRunProved(roots.capacity(), execution)) return Optional.empty();
             } else if (actual != PipelineState.FAILED && actual != PipelineState.RUNNING) {
                 return Optional.empty();
@@ -142,6 +146,11 @@ final class MongoCacheClusterRecoveryStore implements ClusterRecoveryStore {
             var row = history.requirePipeline(session, scope, preparation).queue();
             var item = decode(row);
             if (item == null || !matches(intent, pipeline.executionGeneration(), item)) throw fenced();
+            if (item.cause() == Cause.FULL_CLUSTER_RESTART) {
+                var checkpoint = new MongoCachePipelineAccess(client, database, scope, null, () -> {}).stateRow(session);
+                // A manual resume discovered while paused must first win its checkpoint transition.
+                if (StateJson.parse(checkpoint.getString("stateJson")) == PipelineState.PAUSED) return false;
+            }
             var proposal = new Document("pipeline", WorkloadClaimDocuments.stored(pipeline))
                     .append("members", members.stream().sorted().toList());
             demand.ifPresent(value -> proposal.append("demand", new Document(value.amounts())));
@@ -489,6 +498,13 @@ final class MongoCacheClusterRecoveryStore implements ClusterRecoveryStore {
         if (reservation != null && Long.valueOf(execution).equals(reservation.get("executionGeneration"))) return reservation.getLong(PROFILE);
         if (Long.valueOf(execution).equals(capacity.get("lastExecutionGeneration"))) return capacity.getLong("lastProfileGeneration");
         return 0L;
+    }
+
+    private static boolean priorNativeRun(Document capacity, long execution, long profileGeneration) {
+        var running = capacity.get("nativeRunning", Document.class);
+        return running != null && Long.valueOf(execution).equals(running.get("executionGeneration"))
+                && Long.valueOf(profileGeneration).equals(running.get(PROFILE))
+                && running.get("job") instanceof Long job && job != 0;
     }
 
     private static long frontier(Item item) { return item.successor() == 0 ? item.originalExecution() : item.successor(); }
