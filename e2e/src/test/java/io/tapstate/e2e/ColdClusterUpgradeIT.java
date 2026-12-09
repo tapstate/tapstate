@@ -1,7 +1,16 @@
 package io.tapstate.e2e;
 
+import com.mongodb.client.MongoClients;
+import io.tapstate.adapters.mongostore.SystemCollections;
+import io.tapstate.core.lifecycle.LifecycleVerb;
+import io.tapstate.core.lifecycle.PipelineState;
 import io.tapstate.testsupport.DockerGate;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
+import java.util.List;
+import java.util.Map;
+import org.bson.Document;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.testcontainers.containers.GenericContainer;
@@ -17,6 +26,91 @@ class ColdClusterUpgradeIT {
     @Test void thePublishedInstallationHasTheSameTakeoverAsAWholeClusterRestart(@TempDir Path directory) throws Exception {
         UpgradeLaneGate.require();
         DockerGate.require();
+        ColdClusterRecoveryIT.assertTakeover(directory, releasedJar(directory));
+    }
+
+    @Test void aPipelinePausedOnTheReleasedInstallationResumesItsSavedPosition(@TempDir Path directory) throws Exception {
+        UpgradeLaneGate.require();
+        DockerGate.require();
+        var release = releasedJar(directory);
+        var connector = Files.readAllBytes(E2eConnectorJar.buildInto(directory));
+        var reads = Files.createDirectory(directory.resolve("reads"));
+        var pipeline = ColdClusterRecoveryIT.InitialRead.create(directory, reads, "paused_at_upgrade", "cdc_only");
+        var wait = Duration.ofMinutes(1);
+        try (var files = new FileEndpoints(); var storage = PreparedNativeStore.createFromRelease(release, directory);
+                var client = MongoClients.create(storage.cacheUri())) {
+            var cache = client.getDatabase(storage.cacheDatabase());
+            var cursorKey = new Document("_id.scope.pipelineId", pipeline.id());
+            var cursor = SystemCollections.DIRECT_CHANNEL_OFFSETS.on(cache);
+            var queue = SystemCollections.CACHE_CLUSTER_RECOVERY_QUEUE.on(cache);
+            var capacity = SystemCollections.CACHE_CLUSTER_CAPACITY_OCCUPANCY.on(cache);
+            var pipelineScope = new Document("scope.pipelineId", pipeline.id());
+            var originals = TwoMemberCluster.startReleased(storage, Duration.ofSeconds(12), release);
+            long oldExecution;
+            Document savedPosition;
+            try (originals) {
+                originals.awaitBothMembers();
+                var control = originals.first();
+                control.registerConnector(E2eConnectorJar.CONNECTOR_ID, connector);
+                pipeline.start(control, files, Map.of());
+                Await.until("the released pipeline to accept its starting position", wait,
+                        () -> cursor.countDocuments(new Document(cursorKey).append("current.anchor", new Document("$type", "string"))) == 1,
+                        () -> cursor.find(cursorKey).first() + " " + control.failure(pipeline.id()));
+                files.cdc(pipeline.sourceAddress(), "orders", CdcOp.INSERT, 1);
+                Await.until("the released pipeline to acknowledge row 4", wait,
+                        () -> cursor.countDocuments(new Document(cursorKey)
+                                .append("cursor.sinkAcked.sequence", new Document("$gt", 0L))) == 1
+                                && files.fetch(pipeline.targetAddress(), "orders", Map.of("id", 4L)).isPresent(),
+                        () -> cursor.find(cursorKey).first() + " " + control.failure(pipeline.id()));
+                control.lifecycle(pipeline.id(), LifecycleVerb.PAUSE);
+                Await.until("the released pipeline to pause", wait,
+                        () -> control.state(pipeline.id()).filter(PipelineState.PAUSED::equals).isPresent(),
+                        () -> control.state(pipeline.id()).toString());
+                oldExecution = control.executionGenerationOf(pipeline.id()).orElseThrow();
+                savedPosition = cursor.find(cursorKey).first().get("cursor", Document.class).get("sinkAcked", Document.class);
+                originals.processCarrying(TwoMemberCluster.NODE_A).kill();
+                originals.processCarrying(TwoMemberCluster.NODE_B).kill();
+            }
+            var claims = SystemCollections.CACHE_WORKLOAD_CLAIMS.on(cache);
+            var live = new Document("$expr", new Document("$gt", List.of("$leaseUntil", "$$NOW")));
+            Await.until("all released execution authorizations to expire", wait,
+                    () -> claims.countDocuments(live) == 0, () -> "live leases = " + claims.countDocuments(live));
+            files.cdc(pipeline.sourceAddress(), "orders", CdcOp.INSERT, 1);
+            try (var replacements = originals.restarted()) {
+                replacements.awaitBothMembers();
+                var control = replacements.first();
+                assertThat(control.state(pipeline.id())).contains(PipelineState.PAUSED);
+                assertThat(control.executionGenerationOf(pipeline.id())).contains(oldExecution);
+                assertThat(queue.find(pipelineScope).first()).containsEntry("state", "IDLE");
+                assertThat(capacity.find(pipelineScope).first()).containsEntry("receiptCount", 0L)
+                        .doesNotContainKeys("reservation", "nativeRunning", "lastProfileGeneration");
+                assertThat(cursor.find(cursorKey).first().get("cursor", Document.class).get("sinkAcked", Document.class))
+                        .isEqualTo(savedPosition);
+                assertThat(files.count(pipeline.targetAddress(), "orders")).isEqualTo(1);
+
+                control.lifecycle(pipeline.id(), LifecycleVerb.RESUME);
+                Await.until("the upgraded pipeline to resume or publish a refusal", wait,
+                        () -> files.fetch(pipeline.targetAddress(), "orders", Map.of("id", 5L)).isPresent()
+                                || control.state(pipeline.id()).filter(PipelineState.FAILED::equals).isPresent(),
+                        () -> queue.find(pipelineScope).first() + " " + control.failure(pipeline.id()));
+                assertThat(files.fetch(pipeline.targetAddress(), "orders", Map.of("id", 5L)))
+                        .as("offline row after resume, queue: %s, failure: %s",
+                                queue.find(pipelineScope).first(), control.failure(pipeline.id())).isPresent();
+                files.cdc(pipeline.sourceAddress(), "orders", CdcOp.INSERT, 1);
+                Await.until("the upgraded pipeline to prove startup and deliver the next row", wait,
+                        () -> queue.countDocuments(new Document(pipelineScope).append("state", "RECOVERED")) == 1
+                                && files.fetch(pipeline.targetAddress(), "orders", Map.of("id", 6L)).isPresent()
+                                && control.state(pipeline.id()).filter(PipelineState.RUNNING::equals).isPresent(),
+                        () -> queue.find(pipelineScope).first() + " " + control.failure(pipeline.id()));
+                assertThat(queue.find(pipelineScope).first()).containsEntry("originalExecution", oldExecution)
+                        .containsEntry("successor", oldExecution + 1).containsEntry("attempts", 1);
+                assertThat(control.executionGenerationOf(pipeline.id())).contains(oldExecution + 1);
+                assertThat(files.count(pipeline.targetAddress(), "orders")).isEqualTo(3);
+            }
+        }
+    }
+
+    private static Path releasedJar(Path directory) throws Exception {
         Path jar = directory.resolve("tapstate-0.9.0.jar");
         try (var image = new GenericContainer<>(RELEASE)
                 .withCreateContainerCmdModifier(command -> command.withEntrypoint("java", "-version").withCmd())
@@ -28,6 +122,6 @@ class ColdClusterUpgradeIT {
             System.out.println("Released upgrade origin " + RELEASE + " " + origin.getRepoDigests());
             image.copyFileFromContainer("/opt/tapstate/tapstate.jar", jar.toString());
         }
-        ColdClusterRecoveryIT.assertTakeover(directory, jar);
+        return jar;
     }
 }

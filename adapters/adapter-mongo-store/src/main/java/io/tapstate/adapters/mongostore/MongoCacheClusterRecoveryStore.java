@@ -12,6 +12,7 @@ import io.tapstate.spi.store.ClusterRecoveryStore;
 import io.tapstate.spi.store.IoError;
 import io.tapstate.spi.store.PipelineIntentScope;
 import io.tapstate.spi.store.PipelineIntentSnapshot;
+import io.tapstate.spi.store.ProcessNodeSession;
 import io.tapstate.spi.store.WorkloadClaimFence;
 import io.tapstate.spi.store.WorkloadClaimType;
 import org.bson.Document;
@@ -79,8 +80,9 @@ final class MongoCacheClusterRecoveryStore implements ClusterRecoveryStore {
             if (cause == Cause.FULL_CLUSTER_RESTART) {
                 long priorGeneration = priorProfile(roots.capacity(), execution);
                 boolean manualResume = actual == PipelineState.PAUSED && !intent.desired().purgeState()
-                        && intent.desired().rebuiltAtStateEpoch() == null && priorGeneration > 0
-                        && priorNativeRun(roots.capacity(), execution, priorGeneration);
+                        && intent.desired().rebuiltAtStateEpoch() == null
+                        && (priorGeneration == 0 ? priorOfflineRun(session, roots.capacity(), pipeline)
+                                : priorNativeRun(roots.capacity(), execution, priorGeneration));
                 if ((actual != PipelineState.RUNNING && !manualResume) || priorGeneration >= generation
                         || !priorRunProved(roots.capacity(), execution)) return Optional.empty();
             } else if (actual != PipelineState.FAILED && actual != PipelineState.RUNNING) {
@@ -505,6 +507,25 @@ final class MongoCacheClusterRecoveryStore implements ClusterRecoveryStore {
         return running != null && Long.valueOf(execution).equals(running.get("executionGeneration"))
                 && Long.valueOf(profileGeneration).equals(running.get(PROFILE))
                 && running.get("job") instanceof Long job && job != 0;
+    }
+
+    private boolean priorOfflineRun(ClientSession session, Document occupancy, WorkloadClaimFence pipeline) {
+        if (!MongoCacheClusterHistory.pristineCapacity(occupancy)
+                || !MongoCacheClusterRecoveryPreparation.hasPublishedLegacyOrigin(session, database, business)) return false;
+        var claims = CACHE_WORKLOAD_CLAIMS.on(database);
+        var displaced = WorkloadClaimDocuments.livePipeline(session, database, pipeline)
+                .append("contextExecutionGeneration", pipeline.executionGeneration())
+                .append("executionClaimGeneration", new Document("$gte", 1L).append("$lt", pipeline.claimGeneration()));
+        var stored = claims.find(session, displaced).first();
+        if (stored == null) return false;
+        var members = MongoWorkloadClaimStore.decodeStrict(stored).executionNodeIds();
+        // SINGLE runs without a capacity receipt and uses the cluster id as its sole node.
+        if (members.isEmpty() || members.equals(Set.of(business.clusterId()))) return false;
+        // A process-owned session has no clock-based retirement and cannot establish legacy quiescence.
+        var processOwned = new Document("_id.clusterId", business.clusterId())
+                .append("_id.resourceType", WorkloadClaimType.NODE_SESSION.name())
+                .append("leaseUntil", Date.from(ProcessNodeSession.PROCESS_OWNED));
+        return claims.find(session, processOwned).projection(new Document("_id", 1)).first() == null;
     }
 
     private static long frontier(Item item) { return item.successor() == 0 ? item.originalExecution() : item.successor(); }

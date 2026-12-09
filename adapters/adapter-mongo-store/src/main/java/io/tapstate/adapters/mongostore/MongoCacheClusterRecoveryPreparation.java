@@ -247,6 +247,11 @@ final class MongoCacheClusterRecoveryPreparation {
 
     static boolean published(Document schema) { return schema != null && Integer.valueOf(VERSION).equals(schema.get(VERSION_FIELD)); }
 
+    static boolean hasPublishedLegacyOrigin(ClientSession session, MongoDatabase database, CacheBusinessScope scope) {
+        var schema = SystemCollections.CACHE_SCHEMA_MIGRATIONS.on(database).find(session, new Document("_id", "business")).first();
+        return published(schema) && requireMarker(schema, scope, READY).containsKey("sourceVersion");
+    }
+
     static Document resetMarker(CacheBusinessScope scope, String operation, long revision) {
         return new Document("operationId", operation).append("scope", MongoValidationControlStore.scope(scope))
                 .append("origin", "HISTORY_RESET").append("configurationRevision", revision)

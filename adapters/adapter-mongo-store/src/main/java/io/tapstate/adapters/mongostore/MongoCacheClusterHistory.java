@@ -49,9 +49,17 @@ final class MongoCacheClusterHistory {
     void seedPipeline(ClientSession session, PipelineIntentScope scope, String preparationId) {
         var scopeKey = MongoPipelinePreparationFacts.scope(scope);
         CACHE_CLUSTER_CAPACITY_OCCUPANCY.on(database).insertOne(session,
-                root(scopeKey, scopeKey, preparationId).append("receiptCount", 0L));
+                initialCapacity(scopeKey, preparationId));
         CACHE_CLUSTER_RECOVERY_QUEUE.on(database).insertOne(session,
                 root(scopeKey, scopeKey, preparationId).append("state", "IDLE"));
+    }
+
+    static boolean pristineCapacity(Document capacity) {
+        return initialCapacity(capacity.get("scope", Document.class), capacity.getString("preparationId")).equals(capacity);
+    }
+
+    private static Document initialCapacity(Document scope, String preparationId) {
+        return root(scope, scope, preparationId).append("receiptCount", 0L);
     }
 
     void requireCluster(ClientSession session, CacheBusinessScope scope, String preparationId) {

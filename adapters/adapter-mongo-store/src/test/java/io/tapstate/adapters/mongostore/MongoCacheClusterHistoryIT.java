@@ -191,6 +191,7 @@ class MongoCacheClusterHistoryIT {
                     var pipeline = preparedPipeline(original);
                     var originalClaim = insertLegacyPipeline(db, pipeline);
                     var states = SystemCollections.CACHE_PIPELINE_STATE.on(db);
+                    states.updateOne(new Document("_id", pipeline.pipelineId()), new Document("$set", new Document("stateJson", "PAUSED")));
                     var originalState = states.find().first();
                     var schemas = SystemCollections.CACHE_SCHEMA_MIGRATIONS.on(db);
                     var schemaId = new Document("_id", "business");
@@ -240,6 +241,7 @@ class MongoCacheClusterHistoryIT {
                     preparation.prepare(cursor -> page(pipeline, cursor));
                     assertThat(schemas.find(schemaId).first()).isEqualTo(completed);
 
+                    verifyExplicitLegacyResume(cache, db, original.businessScope(), pipeline, active);
                     assertThat(queue.deleteOne(new Document()).getDeletedCount()).isEqualTo(1);
                     assertThatThrownBy(() -> preparation.prepare(cursor -> page(pipeline, cursor))).isInstanceOf(TapstateException.class);
                     assertThat(queue.countDocuments()).isZero();
@@ -249,6 +251,40 @@ class MongoCacheClusterHistoryIT {
                 }
             }
         }
+    }
+
+    private static void verifyExplicitLegacyResume(MongoCacheDomain cache, com.mongodb.client.MongoDatabase database,
+            CacheBusinessScope business, PipelinePreparation pipeline, Runnable active) {
+        var scope = pipeline.scope();
+        var claims = cache.workloadClaims(business);
+        var owner = new WorkloadOwner("replacement", "new-boot");
+        var ttl = Duration.ofMinutes(1);
+        var profile = new ClusterExecutionProfile(Map.of("deployment", "PROCESS_FAILURE_ONLY"));
+        var node = claims.acquireClusterNode(nodeKey(owner.nodeId()), owner, profile, ttl).orElseThrow();
+        var membership = cache.clusterMembership(business, WorkloadClaimFence.from(node.attempt().claim()), active);
+        var committed = membership.createIfAbsent(business.clusterId(), Set.of(owner.nodeId()));
+        var command = WorkloadClaimFence.from(claims.acquirePipeline(scope, owner, committed.revision(), ttl).claim());
+        var queue = cache.clusterRecovery(business, active);
+        var cold = ClusterRecoveryStore.Cause.FULL_CLUSTER_RESTART;
+        var resume = running(pipeline);
+        var paused = new PipelineIntentSnapshot(scope, resume.intentRevision() - 1,
+                new DesiredState(pipeline.pipelineId(), PipelineState.PAUSED, resume.desired().revision()));
+        assertThat(queue.discover(paused, command, cold)).isEmpty();
+
+        var capacity = SystemCollections.CACHE_CLUSTER_CAPACITY_OCCUPANCY.on(database);
+        var key = new Document("_id", MongoPipelinePreparationFacts.scope(scope));
+        var initial = capacity.find(key).first();
+        capacity.replaceOne(key, new Document(initial).append("revision", 1L));
+        assertThat(queue.discover(resume, command, cold)).isEmpty();
+        capacity.replaceOne(key, initial);
+
+        assertThat(queue.discover(resume, command, cold)).hasValueSatisfying(item -> {
+            assertThat(item.state()).isEqualTo(ClusterRecoveryStore.State.WAITING_PERMIT);
+            assertThat(item.originalExecution()).isEqualTo(command.executionGeneration());
+            assertThat(item.successor()).isZero();
+        });
+        assertThat(cache.pipelineStates(scope).read(pipeline.pipelineId())).hasValueSatisfying(checkpoint ->
+                assertThat(checkpoint.stateJson()).isEqualTo("PAUSED"));
     }
 
     private static MongoCacheClusterRecoveryPreparation.Page page(PipelinePreparation pipeline, String after) {
