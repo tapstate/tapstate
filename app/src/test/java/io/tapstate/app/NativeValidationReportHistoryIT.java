@@ -15,6 +15,8 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import org.bson.Document;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.testcontainers.containers.MongoDBContainer;
 import org.testcontainers.junit.jupiter.Container;
 import static org.assertj.core.api.Assertions.*;
@@ -464,6 +466,64 @@ class NativeValidationReportHistoryIT {
             }finally{fresh.close();}
         }
     }
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void anEligibleFullSettlesThePendingFaultBeforeReclaimAndDelayedReplay(boolean preplanned) throws Exception {
+        var observedAt = new java.util.concurrent.atomic.AtomicReference<>(Instant.now());
+        Clock clock = new Clock() {
+            @Override public ZoneId getZone() { return ZoneOffset.UTC; }
+            @Override public Clock withZone(ZoneId zone) { return Clock.fixed(instant(), zone); }
+            @Override public Instant instant() { return observedAt.get(); }
+        };
+        try (var f = NativeValidationOwnerReservationsIT.Fixture.withSuccessHandoff();
+                var facts = new NativeValidationAlertFacts(f.configuration, () -> {}, new io.tapstate.core.logging.SecretRedactor())) {
+            var owner = f.owners.reserve(f.request("FULL", 1));
+            assertThat(owner.outcome()).isEqualTo(ValidationOwnerRouter.Outcome.ACCEPTED);
+            var access = f.configuration.loadValidationAccess("flow", f.scope, f.cache, () -> {});
+            var failure = failIncremental(f, access, owner.owner(), 1);
+            var fault = new SharedValidationFault(f, clock, Map.of("trigger-for", java.math.BigDecimal.TEN));
+            var error = new io.tapstate.core.common.TapstateException(ValidationError.READ_FAILED, Map.of("table", "orders"), null);
+            facts.retired(failure, NativeValidationReportFailure.capture(error, new io.tapstate.core.logging.SecretRedactor()));
+            await(() -> facts.snapshot().complete() && facts.snapshot().failures().size() == 1);
+            var occurrence = facts.snapshot().failures().getFirst();
+            assertThat(fault.failure(occurrence)).isEqualTo(AlertEvaluationHost.Result.ACCEPTED);
+            var pending = fault.head();
+            assertThat(pending.snapshot().status()).isEqualTo(AlertSnapshot.Status.PENDING);
+
+            var full = ended(f, access, nextOwner(f, access), f.task, 1, 1);
+            f.configuration.reconcileValidationSuccessHandoffs(f.cache, f.scope, null, 8, () -> {});
+            var completion = f.configuration.validationSuccessCompletions(null, 8).getFirst();
+            assertThat(completion.original()).isEqualTo(full.admission());
+            assertThat(completion.original().sequence()).isGreaterThanOrEqualTo(occurrence.firstLaterFullSequence());
+            observedAt.updateAndGet(first -> first.plusSeconds(preplanned ? 45 : 2));
+            assertThat(pending.owner().activeAt(clock.instant())).isEqualTo(!preplanned);
+            if (preplanned) {
+                assertThat(fault.store.freezeValidationHandoff(completion.original(), completion.completedAt(),
+                        fault.store.planning().version(), List.of(), List.of())).isFalse();
+                assertThat(fault.head()).isEqualTo(pending);
+                assertThat(fault.store.validationHandoff(completion.original(), completion.completedAt()))
+                        .hasValueSatisfying(progress -> assertThat(progress.frozen()).isFalse());
+            }
+            assertThat(fault.store.freezeValidationHandoff(completion.original(), completion.completedAt(),
+                    view -> Optional.of(new AlertStore.ValidationHandoffTargets(List.of(), List.of())))).isTrue();
+            assertThat(fault.store.validationHandoff(completion.original(), completion.completedAt()))
+                    .hasValueSatisfying(progress -> assertThat(progress.complete()).isTrue());
+            var settled = fault.head();
+            assertThat(settled.snapshot().status()).isEqualTo(AlertSnapshot.Status.CLEAR);
+            assertThat(settled.snapshot().lastSequence()).isEqualTo(pending.snapshot().lastSequence());
+            assertThat(settled.snapshot().lastObservedAt()).isEqualTo(pending.snapshot().lastObservedAt());
+            assertThat(settled.owner()).isEqualTo(pending.owner());
+            f.configuration.releaseValidationSuccessHandoff(f.cache, f.scope, completion, () -> {});
+            assertThat(fault.store.validationHandoff(completion.original(), completion.completedAt())).isEmpty();
+
+            observedAt.updateAndGet(first -> first.plusSeconds(28));
+            assertThat(fault.failure(occurrence)).isEqualTo(AlertEvaluationHost.Result.IGNORED);
+            assertThat(fault.head().snapshot().status()).isEqualTo(AlertSnapshot.Status.CLEAR);
+            assertThat(fault.head().snapshot().episodeSequence()).isZero();
+            assertThat(fault.head().validationFault().recoveredBy()).isEqualTo(full.admission().sequence());
+        }
+    }
+
     @Test void durableFullCompletionOnlyCoversIndependentFailuresBeforeItsOriginalPermission()throws Exception{
         try(var f=NativeValidationOwnerReservationsIT.Fixture.withSuccessHandoff();
                 var facts=new NativeValidationAlertFacts(f.configuration,()->{},new io.tapstate.core.logging.SecretRedactor())){
@@ -900,11 +960,16 @@ class NativeValidationReportHistoryIT {
         private AlertEvaluationHost.Binding last;
 
         SharedValidationFault(NativeValidationOwnerReservationsIT.Fixture f){
+            this(f, Clock.systemUTC(), Map.of());
+        }
+
+        SharedValidationFault(NativeValidationOwnerReservationsIT.Fixture f, Clock clock,
+                Map<String, java.math.BigDecimal> parameters) {
             var setup=f.configuration.bindings().load().orElseThrow().setup();
             var scope=new AlarmKey.Scope(setup.installationId(),setup.clusterId());
             var deployment=AlertChannelPolicy.Deployment.ON_PREM;
             var catalog=BuiltinAlarmTypes.catalog();
-            clock=Clock.systemUTC();
+            this.clock = clock;
             store=f.configuration.alerts(new AlertStore.Host(scope,setup,deployment,ACTIVE),catalog,clock);
             var token=new TokenRecord("operator","ADMIN","isolated-validation-alert-hash",false,Instant.ofEpochMilli(clock.millis()));
             f.configuration.tokens().save(token);
@@ -915,7 +980,7 @@ class NativeValidationReportHistoryIT {
             var header=AlertConfiguration.Header.create(identity,deployment,clock.instant(),"operator");
             var created=new AlertConfiguration.Rule(header,"Validation failed",BuiltinAlarmTypes.VALIDATION_FAILED,1,
                     new AlertConfiguration.Resources(Set.of(ValidationFaultEvidence.RESOURCE_KIND),true,Set.of()),
-                    Map.of(),null,true,null).validated(catalog);
+                    parameters,null,true,null).validated(catalog);
             assertThat(store.saveDefinition(null,created,access)).isEqualTo(AlertStore.Outcome.STAGED);
             rule=(AlertConfiguration.Rule)store.definition(AlertConfiguration.Kind.RULE,identity.id(),access).orElseThrow();
             evaluator=new AlertEvaluationHost(store,catalog,deployment,clock,"validation-test",ACTIVE);

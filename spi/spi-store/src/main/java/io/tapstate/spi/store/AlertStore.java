@@ -113,6 +113,28 @@ public interface AlertStore {
         }
         public Planning { definitions=List.copyOf(definitions);states=List.copyOf(states);schedules=List.copyOf(schedules);
             intents=Map.copyOf(intents);episodes=Map.copyOf(episodes);limits=Map.copyOf(limits);dependencies=Set.copyOf(dependencies);unavailableRules=Map.copyOf(unavailableRules); }
+
+        /** Original validation failures that the completed FULL can cover before an episode opens. */
+        public List<Stored<AlertStateRecord.Head>> coveredValidationTriggers(ValidationReportAdmission.Start full) {
+            var task = full.task();
+            return states.stream().filter(row -> {
+                var head = row.value();
+                var snapshot = head.snapshot();
+                var binding = head.binding();
+                var proof = head.validationFault();
+                if (head.retiredAt() != null || !snapshot.enabled() || binding == null || proof == null
+                        || !host.scope().equals(snapshot.rule().key().scope())
+                        || (snapshot.status() != AlertSnapshot.Status.PENDING && snapshot.status() != AlertSnapshot.Status.CLEAR)
+                        || proof.recoveredBy() >= proof.recoveryFloor() || !proof.canRecover(full.sequence())) return false;
+                var original = proof.task();
+                return original.pipelineId().equals(task.pipelineId()) && original.taskId().equals(task.taskId())
+                        && original.generation().equals(task.generation())
+                        && definitions.stream().anyMatch(definition -> definition instanceof AlertConfiguration.Rule rule
+                                && rule.header().identity().equals(binding.ruleIdentity())
+                                && rule.evaluationRevision() == binding.evaluation().revision()
+                                && rule.matches(snapshot.rule().key()));
+            }).toList();
+        }
     }
     Planning planning();
     /** Empty only when live authoring metadata still matches the caller's complete no-destination proof. */

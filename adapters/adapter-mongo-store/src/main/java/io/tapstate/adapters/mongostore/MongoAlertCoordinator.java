@@ -557,11 +557,16 @@ final class MongoAlertCoordinator implements AlertStore {
     @Override public boolean freezeValidationHandoff(ValidationReportAdmission.Start start,Instant completedAt,PlanVersion version,
             List<AlertIntent.Record> deliveries,List<ValidationRecovery> recovery){
         requireValidationTargetLimit(deliveries, recovery);
-        try{return txWithHost(null,true,false,Objects.requireNonNull(version),false,null,(s,ignored)->{
+        try{return txWithHost(null,true,false,Objects.requireNonNull(version),false,null,(s,reading)->{
             var handoffs=validationHandoffs();
             var row=handoffs.completedRow(s,start,completedAt);
             if(row==null)return false;
             if(handoffs.progress(row)!=null)return true;
+            // Covered triggers need the current producer proof supplied by the transactional planner.
+            if (!planning(s, reading.version()).coveredValidationTriggers(start).isEmpty()) {
+                s.abortTransaction();
+                return false;
+            }
             freezeValidationTargets(s,handoffs,row,start,completedAt,deliveries,recovery);
             return true;
         });}catch(Conflict retry){return false;}
@@ -570,23 +575,34 @@ final class MongoAlertCoordinator implements AlertStore {
     @Override public boolean freezeValidationHandoff(ValidationReportAdmission.Start start, Instant completedAt,
             Function<Planning, Optional<ValidationHandoffTargets>> planner) {
         Objects.requireNonNull(planner);
-        return txWithHost(null,true,false,null,false,null,(session,reading)->{
+        try{return txWithHost(null,true,false,null,false,null,(session,reading)->{
             var handoffs = validationHandoffs();
             var row = handoffs.completedRow(session, start, completedAt);
             if (row == null || handoffs.progress(row) != null) {
                 session.abortTransaction();
                 return row != null;
             }
-            var planned = planner.apply(planning(session, reading.version()));
+            var view = planning(session, reading.version());
+            var planned = planner.apply(view);
             if (planned.isEmpty()) {
                 session.abortTransaction();
                 return false;
             }
             var targets = planned.orElseThrow();
             requireValidationTargetLimit(targets.deliveries(), targets.recovery());
+            settleCoveredValidationTriggers(session, start, view);
             freezeValidationTargets(session, handoffs, row, start, completedAt, targets.deliveries(), targets.recovery());
             return true;
-        });
+        });}catch(Conflict retry){return false;}
+    }
+
+    private void settleCoveredValidationTriggers(ClientSession session, ValidationReportAdmission.Start full, Planning view) {
+        var covered = view.coveredValidationTriggers(full);
+        if (covered.isEmpty() || !MongoValidationAdmissionStore.currentAlertTask(
+                db, session, host.scope().clusterId(), covered.getFirst().value().validationFault().task())) return;
+        for (var head : covered) {
+            if (!states.settleValidationTrigger(session, head, full.sequence())) throw new Conflict();
+        }
     }
 
     private static void requireValidationTargetLimit(List<AlertIntent.Record> deliveries, List<ValidationRecovery> recovery) {

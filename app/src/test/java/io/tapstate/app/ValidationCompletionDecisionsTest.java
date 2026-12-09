@@ -96,6 +96,25 @@ class ValidationCompletionDecisionsTest {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(longs = {3, 5})
+    void onlyAnEligiblePendingFailureNeedsCompleteLocalEvidenceBeforeFreezing(long recoveryFloor) {
+        try (var f = new Fixture()) {
+            var taskKey = new ValidationFaultEvidence.Task(f.task.pipelineId(), f.task.taskId(), f.task.generation(), CODE);
+            var pending = f.head(taskKey, Set.of("a".repeat(64)), recoveryFloor, 0);
+            when(pending.snapshot().status()).thenReturn(AlertSnapshot.Status.PENDING);
+            when(pending.snapshot().enabled()).thenReturn(true);
+            when(f.facts.snapshot()).thenReturn(new NativeValidationAlertFacts.Snapshot(List.of(), true, Set.of(f.task)));
+            f.status(new AlertStore.ValidationHandoff(false, false, null, false));
+            f.freezeAgainst(f.view(List.of(f.rule), List.of(new AlertStore.Stored<>(1, pending)), false));
+            f.progress();
+
+            if (recoveryFloor <= f.original.sequence()) assertThat(f.frozen.get()).isEmpty();
+            else assertThat(f.frozen.get()).hasValueSatisfying(targets -> assertThat(targets.recovery()).isEmpty());
+            verifyNoInteractions(f.reclaim);
+        }
+    }
+
     @Test void aRejectedFreezeDoesNotAdvanceOrReleaseTheOriginal() {
         try (var f = new Fixture()) {
             f.status(new AlertStore.ValidationHandoff(false, false, null, false));

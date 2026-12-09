@@ -715,7 +715,9 @@ final class PipelineAlertRuntime implements PipelineAlertFeed, AutoCloseable {
             if (!store.freezeValidationHandoff(start, endedAt, view -> {
                 if(view.isolatedRecords())throw refused("validation-incomplete-planning-snapshot");
                 var task=start.task();
-                if(pendingValidationFailure(task,view.definitions(),view.states()))return Optional.empty();
+                if(pendingValidationFailure(task,view.definitions(),view.states())
+                        || !validationFacts.get().snapshot().complete(task) && !view.coveredValidationTriggers(start).isEmpty())
+                    return Optional.empty();
                 var event=new AlertIntent.ValidationSuccess(completion.key(),endedAt,new AlertIntent.BusinessFields(
                         BuiltinAlarmTypes.VALIDATION_SUCCEEDED,Map.of("pipelineId",task.pipelineId(),"taskId",task.taskId(),"runId",start.run().runId())),task.generation());
                 var recovery=view.states().stream().map(AlertStore.Stored::value)
