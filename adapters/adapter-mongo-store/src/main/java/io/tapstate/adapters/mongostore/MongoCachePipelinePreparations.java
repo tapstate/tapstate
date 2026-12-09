@@ -200,7 +200,7 @@ final class MongoCachePipelinePreparations implements PipelineCachePreparations 
         });
     }
 
-    @Override public boolean verifySourcesAndCheckSinkModels(PipelineIntentScope scope,
+    @Override public RetainedSinks verifySourcesAndInspectSinks(PipelineIntentScope scope,
             PipelinePreparationInputs expected, WorkloadClaimFence original, Runnable requireSinkActive) {
         Objects.requireNonNull(expected, "expected");
         Objects.requireNonNull(requireSinkActive, "requireSinkActive");
@@ -209,14 +209,14 @@ final class MongoCachePipelinePreparations implements PipelineCachePreparations 
                 requireActive);
         var sinks = new MongoSinkPreparationStore(access);
         boolean[] checkingSink = {false};
-        boolean prepared;
+        RetainedSinks prepared;
         try {
             prepared = access.retainedStartRead((session, claim) -> {
                 checkingSink[0] = false;
                 verifyRetainedSources(session, scope, expected, claim);
                 checkingSink[0] = true;
                 requireSinkActive.run();
-                boolean present = sinks.hasPreparedModels(session, claim);
+                var present = sinks.retainedSinks(session, claim);
                 requireSinkActive.run();
                 return present;
             });
@@ -339,7 +339,7 @@ final class MongoCachePipelinePreparations implements PipelineCachePreparations 
                 .append("claimGeneration",previous.claim().claimGeneration()+1)
                 .append("pipelineScope",MongoPipelinePreparationFacts.scope(scope)).append("pipelinePreparation",marker(preparation.preparationId(),Phase.RESERVED))
                 .append("pipelineSources",MongoPipelineSourcePreparations.encode(inputs)).append("sinkPreparations",MongoSinkPreparationStore.initial(preparation.preparationId()));
-        if (!raw(session).issuePipelineLease(expected, values, now, ttl)) throw claimFenced();
+        if (!raw(session).issuePipelineLease(expected, values, Set.of("pipelineRebuild"), now, ttl)) throw claimFenced();
         return new Reservation(scope,preparation.preparationId(),Phase.RESERVED,WorkloadClaimFence.from(raw(session).read(pipelineKey(scope)).orElseThrow().claim()));
     }
     private java.util.Optional<io.tapstate.spi.store.PipelineRetiredState> retiredBirth(Document row,PipelineIntentScope scope) {

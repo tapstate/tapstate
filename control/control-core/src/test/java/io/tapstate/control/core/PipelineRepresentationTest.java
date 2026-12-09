@@ -730,6 +730,250 @@ class PipelineRepresentationTest {
                         "view:players_view", "target:mongodb_target:players_view", "mongodb_player"));
     }
 
+    @Test
+    void dagProjectionAppliesTargetRenameToPhysicalSourceTablesThroughInlineTransforms() {
+        PipelineResource multiTable = new PipelineResource(
+                "renamed_tables",
+                null,
+                List.of(SourceRef.bare("pg_src")),
+                List.of(Step.inline(
+                        "numbered",
+                        new FromClause.Flow(List.of(FromRef.literal("pg_src.orders"), FromRef.literal("pg_src.returns"))),
+                        new TransformBody.MapProjection(Map.of("order_no", FieldRule.rename("code"))),
+                        null)),
+                null,
+                new ServeBlock.Inline(
+                        "serve_renamed",
+                        FromClause.list(FromRef.literal("numbered")),
+                        List.of(new SyncElement("sync_live", "mongo_dst", WriteMode.UPSERT,
+                                new RenameSpec(null, null, "live_", null), null)),
+                        null,
+                        null),
+                null,
+                null);
+
+        PipelineView multiView = representation.toView(
+                multiTable,
+                "h".repeat(64),
+                List.of(new PipelineSourceSummary("pg_src", null, "postgres")));
+        assertThat(multiView.dag().nodes())
+                .filteredOn(node -> "target".equals(node.type()))
+                .containsExactly(new PipelineDagNode(
+                        "target:mongo_dst:live_orders",
+                        "target",
+                        "live_orders",
+                        "mongo_dst",
+                        List.of("live_orders", "live_returns")));
+
+        PipelineResource nested = new PipelineResource(
+                "nested_orders",
+                null,
+                List.of(SourceRef.bare("pg_src")),
+                List.of(
+                        Step.inline(
+                                "order_doc",
+                                FromClause.aliases(Map.of(
+                                        "o", FromRef.literal("pg_src.orders"),
+                                        "i", FromRef.literal("pg_src.items"))),
+                                new TransformBody.Nest(
+                                        null, null, null, null,
+                                        new NestRoot("o", List.of("id"), null, null, List.of())),
+                                null),
+                        Step.inline(
+                                "shaped",
+                                FromClause.list(FromRef.literal("order_doc")),
+                                new TransformBody.MapProjection(Map.of("ref", FieldRule.rename("code"))),
+                                null)),
+                null,
+                new ServeBlock.Inline(
+                        "serve_nested",
+                        FromClause.list(FromRef.literal("shaped")),
+                        List.of(new SyncElement("sync_doc", "mongo_dst", WriteMode.UPSERT,
+                                new RenameSpec(Map.of("orders", "customer_orders"), null, null, null), null)),
+                        null,
+                        null),
+                null,
+                null);
+
+        PipelineView nestedView = representation.toView(
+                nested,
+                "h".repeat(64),
+                List.of(new PipelineSourceSummary("pg_src", null, "postgres")));
+        assertThat(nestedView.dag().nodes())
+                .filteredOn(node -> "target".equals(node.type()))
+                .containsExactly(new PipelineDagNode(
+                        "target:mongo_dst:customer_orders",
+                        "target",
+                        "customer_orders",
+                        "mongo_dst"));
+    }
+
+    @Test
+    void dagProjectionMatchesSinkNamingForNonRowPreservingNestAndJoinRoots() {
+        List<PipelineSourceSummary> sources = List.of(new PipelineSourceSummary("pg_src", null, "postgres"));
+        SyncElement prefixed = new SyncElement("sync_doc", "mongo_dst", WriteMode.UPSERT,
+                new RenameSpec(null, null, "c_", null), null);
+
+        PipelineResource jsToNest = new PipelineResource(
+                "js_to_nest",
+                null,
+                List.of(SourceRef.bare("pg_src")),
+                List.of(
+                        Step.inline("js_1", FromClause.list(FromRef.literal("pg_src.orders")),
+                                new TransformBody.Js("row"), null),
+                        Step.inline("nest_1", FromClause.aliases(Map.of(
+                                        "r", FromRef.literal("js_1"),
+                                        "i", FromRef.literal("pg_src.items"))),
+                                new TransformBody.Nest(null, null, null, null,
+                                        new NestRoot("r", List.of("id"), null, null, List.of())),
+                                null)),
+                null,
+                new ServeBlock.Inline("serve_doc", FromClause.list(FromRef.literal("nest_1")),
+                        List.of(prefixed), null, null),
+                null,
+                null);
+        assertThat(representation.toView(jsToNest, "h".repeat(64), sources).dag().nodes())
+                .filteredOn(node -> "target".equals(node.type()))
+                .containsExactly(new PipelineDagNode("target:mongo_dst:c_js_1", "target", "c_js_1", "mongo_dst"));
+
+        PipelineResource jsMapToNest = new PipelineResource(
+                "js_map_to_nest",
+                null,
+                List.of(SourceRef.bare("pg_src")),
+                List.of(
+                        Step.inline("js_1", FromClause.list(FromRef.literal("pg_src.orders")),
+                                new TransformBody.Js("row"), null),
+                        Step.inline("map_1", FromClause.list(FromRef.literal("js_1")),
+                                new TransformBody.MapProjection(Map.of("code", FieldRule.rename("code"))), null),
+                        Step.inline("nest_1", FromClause.aliases(Map.of(
+                                        "r", FromRef.literal("map_1"),
+                                        "i", FromRef.literal("pg_src.items"))),
+                                new TransformBody.Nest(null, null, null, null,
+                                        new NestRoot("r", List.of("id"), null, null, List.of())),
+                                null)),
+                null,
+                new ServeBlock.Inline("serve_doc", FromClause.list(FromRef.literal("nest_1")),
+                        List.of(prefixed), null, null),
+                null,
+                null);
+        assertThat(representation.toView(jsMapToNest, "h".repeat(64), sources).dag().nodes())
+                .filteredOn(node -> "target".equals(node.type()))
+                .containsExactly(new PipelineDagNode("target:mongo_dst:c_map_1", "target", "c_map_1", "mongo_dst"));
+
+        PipelineResource nestedNest = new PipelineResource(
+                "nested_nest",
+                null,
+                List.of(SourceRef.bare("pg_src")),
+                List.of(
+                        Step.inline("inner_nest", FromClause.aliases(Map.of(
+                                        "o", FromRef.literal("pg_src.orders"),
+                                        "i", FromRef.literal("pg_src.items"))),
+                                new TransformBody.Nest(null, null, null, null,
+                                        new NestRoot("o", List.of("id"), null, null, List.of())),
+                                null),
+                        Step.inline("outer_nest", FromClause.aliases(Map.of(
+                                        "r", FromRef.literal("inner_nest"),
+                                        "p", FromRef.literal("pg_src.payments"))),
+                                new TransformBody.Nest(null, null, null, null,
+                                        new NestRoot("r", List.of("id"), null, null, List.of())),
+                                null)),
+                null,
+                new ServeBlock.Inline("serve_doc", FromClause.list(FromRef.literal("outer_nest")),
+                        List.of(prefixed), null, null),
+                null,
+                null);
+        assertThat(representation.toView(nestedNest, "h".repeat(64), sources).dag().nodes())
+                .filteredOn(node -> "target".equals(node.type()))
+                .containsExactly(new PipelineDagNode(
+                        "target:mongo_dst:c_inner_nest", "target", "c_inner_nest", "mongo_dst"));
+
+        PipelineResource nestedJoin = new PipelineResource(
+                "nested_join",
+                null,
+                List.of(SourceRef.bare("pg_src")),
+                List.of(
+                        Step.inline("inner_join", FromClause.aliases(Map.of(
+                                        "o", FromRef.literal("pg_src.orders"),
+                                        "c", FromRef.literal("pg_src.customers"))),
+                                new TransformBody.Join(JoinEngine.BUILTIN, "SELECT o.id, c.name FROM o LEFT JOIN c ON o.cid = c.id"),
+                                null),
+                        Step.inline("outer_join", FromClause.aliases(Map.of(
+                                        "j", FromRef.literal("inner_join"),
+                                        "d", FromRef.literal("pg_src.discounts"))),
+                                new TransformBody.Join(JoinEngine.BUILTIN, "SELECT j.id, d.rate FROM j LEFT JOIN d ON j.id = d.oid"),
+                                null)),
+                null,
+                new ServeBlock.Inline("serve_doc", FromClause.list(FromRef.literal("outer_join")),
+                        List.of(prefixed), null, null),
+                null,
+                null);
+        assertThat(representation.toView(nestedJoin, "h".repeat(64), sources).dag().nodes())
+                .filteredOn(node -> "target".equals(node.type()))
+                .containsExactly(new PipelineDagNode(
+                        "target:mongo_dst:c_inner_join", "target", "c_inner_join", "mongo_dst"));
+
+        PipelineResource rowPreservingNest = new PipelineResource(
+                "filter_map_to_nest",
+                null,
+                List.of(SourceRef.bare("pg_src")),
+                List.of(
+                        Step.inline("f_1", FromClause.list(FromRef.literal("pg_src.orders")),
+                                new TransformBody.Filter("status == 'open'"), null),
+                        Step.inline("m_1", FromClause.list(FromRef.literal("f_1")),
+                                new TransformBody.MapProjection(Map.of("code", FieldRule.rename("code"))), null),
+                        Step.inline("nest_1", FromClause.aliases(Map.of(
+                                        "r", FromRef.literal("m_1"),
+                                        "i", FromRef.literal("pg_src.items"))),
+                                new TransformBody.Nest(null, null, null, null,
+                                        new NestRoot("r", List.of("id"), null, null, List.of())),
+                                null)),
+                null,
+                new ServeBlock.Inline("serve_doc", FromClause.list(FromRef.literal("nest_1")),
+                        List.of(prefixed), null, null),
+                null,
+                null);
+        assertThat(representation.toView(rowPreservingNest, "h".repeat(64), sources).dag().nodes())
+                .filteredOn(node -> "target".equals(node.type()))
+                .containsExactly(new PipelineDagNode("target:mongo_dst:c_orders", "target", "c_orders", "mongo_dst"));
+
+        PipelineResource directJs = new PipelineResource(
+                "direct_js",
+                null,
+                List.of(SourceRef.bare("pg_src")),
+                List.of(Step.inline("js_1", FromClause.list(FromRef.literal("pg_src.orders")),
+                        new TransformBody.Js("row"), null)),
+                null,
+                new ServeBlock.Inline("serve_doc", FromClause.list(FromRef.literal("js_1")),
+                        List.of(prefixed), null, null),
+                null,
+                null);
+        assertThat(representation.toView(directJs, "h".repeat(64), sources).dag().nodes())
+                .filteredOn(node -> "target".equals(node.type()))
+                .containsExactly(new PipelineDagNode("target:mongo_dst:c_orders", "target", "c_orders", "mongo_dst"));
+
+        PipelineResource regexMapToNest = new PipelineResource(
+                "regex_map_to_nest",
+                null,
+                List.of(SourceRef.bare("pg_src")),
+                List.of(
+                        Step.inline("m_re", FromClause.list(FromRef.regex("pg_src\\.orders_.*")),
+                                new TransformBody.MapProjection(Map.of("code", FieldRule.rename("code"))), null),
+                        Step.inline("nest_re", FromClause.aliases(Map.of(
+                                        "r", FromRef.literal("m_re"),
+                                        "i", FromRef.literal("pg_src.items"))),
+                                new TransformBody.Nest(null, null, null, null,
+                                        new NestRoot("r", List.of("id"), null, null, List.of())),
+                                null)),
+                null,
+                new ServeBlock.Inline("serve_doc", FromClause.list(FromRef.literal("nest_re")),
+                        List.of(prefixed), null, null),
+                null,
+                null);
+        assertThat(representation.toView(regexMapToNest, "h".repeat(64), sources).dag().nodes())
+                .filteredOn(node -> "target".equals(node.type()))
+                .containsExactly(new PipelineDagNode("target:mongo_dst:c_m_re", "target", "c_m_re", "mongo_dst"));
+    }
+
     private static PipelineResource pipeline(List<String> sourceIds) {
         return new PipelineResource(
                 "orders_sync",

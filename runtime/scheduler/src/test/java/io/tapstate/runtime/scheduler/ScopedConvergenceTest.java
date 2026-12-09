@@ -115,6 +115,24 @@ class ScopedConvergenceTest {
         assertThat(actuator.calls()).containsExactly("start:orders", "start:orders", "start:orders", "stop:orders:keep");
     }
 
+    @Test void aCompletedStopCannotRebaseItsTeardownOntoALaterCheckpoint() {
+        prepare(PipelineState.RUNNING);
+        var runtime = new ForwardingActuator(actuator) {
+            @Override public void stop(String id, boolean purge) {
+                super.stop(id, purge);
+                state.applySwap(id, 0, StateJson.of(PipelineState.RUNNING), T0.plusSeconds(1));
+            }
+        };
+
+        var result = converger.convergeScoped(intent(PipelineState.STOPPED), state, runtime,
+                RebuildAdmission.never(), ignored -> {}, () -> true, true);
+
+        assertThat(state.read("orders").orElseThrow().stateJson()).isEqualTo(StateJson.of(PipelineState.RUNNING));
+        assertThat(result.status()).isEqualTo(ConvergeStatus.SUPERSEDED);
+        assertThat(state.swapAttempts()).isOne();
+        assertThat(actuator.calls()).containsExactly("stop:orders:keep");
+    }
+
     @Test void aCapturedIntentAndItsBoundPortsSurviveAnEpochRetry() {
         prepare(PipelineState.NEW);
         AtomicBoolean raced = new AtomicBoolean();

@@ -28,6 +28,7 @@ import org.bson.Document;
 
 import io.tapstate.spi.store.CacheBusinessScope;
 import io.tapstate.spi.store.CachePreparation;
+import io.tapstate.spi.store.PipelineIntentSnapshot;
 import io.tapstate.spi.store.PipelinePreparation;
 import io.tapstate.spi.store.PipelineStateMapping;
 import java.util.Arrays;
@@ -68,7 +69,7 @@ public final class MongoConfigurationDomain implements AutoCloseable {
     private static final List<SystemCollections> DISPLAY_FOREIGN_KINDS = List.of(
             SystemCollections.TRANSFORM_DEFINITIONS, SystemCollections.VIEW_DEFINITIONS, SystemCollections.SERVE_DEFINITIONS);
     static final String LAYOUT = "three-layer-v1";
-    static final int SCHEMA_VERSION = MongoFirstClearingStopSchema.VERSION;
+    static final int SCHEMA_VERSION = MongoStopReservation.CONFIG_VERSION;
     private final MongoConnection connection;
     private final MongoConfigurationArtifactStore artifacts;
     private final MongoConfigurationCatalogStore catalog;
@@ -82,6 +83,7 @@ public final class MongoConfigurationDomain implements AutoCloseable {
     private final PersistentKey configurationKey;
     private final String clusterId;
     private final int installedSchemaVersion;
+    private final boolean firstClearingStopEnabled;
     private final boolean openedWithAiOnlySchema;
     private MongoValidationPreparations validationPreparations;
     private final java.util.concurrent.atomic.AtomicBoolean closed = new java.util.concurrent.atomic.AtomicBoolean();
@@ -111,7 +113,7 @@ public final class MongoConfigurationDomain implements AutoCloseable {
                     Map.of("installed", String.valueOf(installed), "supported", String.valueOf(SCHEMA_VERSION)), null);
         }
         this.installedSchemaVersion = installed;
-        MongoFirstClearingStopSchema.enabled(schema, clusterId);
+        this.firstClearingStopEnabled = MongoFirstClearingStopSchema.enabled(schema, clusterId);
         this.openedWithAiOnlySchema = MongoValidationSchema.isAiOnlyVersion(schema);
         if (openedWithAiOnlySchema) MongoValidationSchema.requireAiOnlyIdentity(schema);
         if (MongoValidationSchema.configurationDeclaresValidation(schema))
@@ -139,7 +141,7 @@ public final class MongoConfigurationDomain implements AutoCloseable {
         this.layouts = new MongoPipelineLayoutStore(connection.client(),
                 SystemCollections.CONFIG_PIPELINE_LAYOUTS.on(database),
                 SystemCollections.CONFIGURATION_VERSION.on(database));
-        this.drafts = new MongoConfigurationDraftStore(connection.client(), database, key, artifacts);
+        this.drafts = new MongoConfigurationDraftStore(connection.client(), database, key, artifacts, connection.modelWatchTiming());
         drafts.verify();
     }
 
@@ -173,16 +175,33 @@ public final class MongoConfigurationDomain implements AutoCloseable {
      * The CACHE lease check is additional evidence and cannot establish process isolation.
      */
     public static boolean enableFirstClearingStop(MongoConnectionSettings settings, String expectedClusterId) {
+        return activateOffline(settings, expectedClusterId, (schema, cluster) -> {
+            if (MongoFirstClearingStopSchema.enabled(schema, cluster)) return null;
+            return MongoFirstClearingStopSchema.enablement(cluster, MongoFirstClearingStopSchema.componentVersion(schema),
+                    Math.max(MongoFirstClearingStopSchema.VERSION, schema.getInteger("installedVersion")));
+        });
+    }
+
+    /** Raise the CONFIG gate only after fencing old processes and taking a paired pre-upgrade backup. */
+    public static boolean enableStopCompletion(MongoConnectionSettings settings, String expectedClusterId) {
+        return activateOffline(settings, expectedClusterId, (schema, cluster) ->
+                schema.getInteger("installedVersion") == MongoStopReservation.CONFIG_VERSION
+                        ? null : MongoFirstClearingStopSchema.stopCompletionUpgrade(schema));
+    }
+
+    private static boolean activateOffline(MongoConnectionSettings settings, String expectedClusterId,
+            java.util.function.BiFunction<Document, String, Document> activation) {
         try (var configuration = expectedClusterId == null ? openExisting(settings) : open(settings, expectedClusterId)) {
             var connection = configuration.connection;
             var database = connection.database();
             var original = openingFacts(connection.client(), database);
             var cluster = configuration.clusterId;
-            if (MongoFirstClearingStopSchema.enabled(original.schema(), cluster)) return false;
+            var update = activation.apply(original.schema(), cluster);
+            if (update == null) return false;
             var preparation = configuration.bindings.cachePreparation()
                     .orElseThrow(() -> startIntentFenced());
             var binding = configuration.bindings.load().orElseThrow(() -> startIntentFenced());
-            try (var cache = MongoCacheDomain.connect(binding.cache(), settings.serverSelectionTimeout(), "first-clear-maintenance")) {
+            try (var cache = MongoCacheDomain.connect(binding.cache(), settings.serverSelectionTimeout(), "config-schema-maintenance")) {
                 cache.requireRecoveryTarget(binding);
                 cache.verifyStoppedBusiness(preparation);
             }
@@ -192,8 +211,6 @@ public final class MongoConfigurationDomain implements AutoCloseable {
                 var identity = SystemCollections.CONFIG_CLUSTER_IDENTITY.on(database).find(session, new Document("_id", "cluster")).first();
                 if (!original.identity().equals(identity) || !configuration.bindings.cachePreparationForTransaction(session)
                         .filter(preparation::equals).isPresent()) throw startIntentFenced();
-                var update = MongoFirstClearingStopSchema.enablement(cluster,
-                        MongoFirstClearingStopSchema.componentVersion(original.schema()));
                 if (schemas.updateOne(session, original.schema(), new Document("$set", update)).getMatchedCount() != 1)
                     throw startIntentFenced();
                 return true;
@@ -266,6 +283,7 @@ public final class MongoConfigurationDomain implements AutoCloseable {
     public String clusterId() { requireOpen(); return clusterId; }
     /** The CONFIG schema fact verified when this domain was opened, not a CACHE readiness signal. */
     public int schemaVersion() { requireOpen(); return installedSchemaVersion; }
+    public boolean durableStopCompletionEnabled() { return schemaVersion() == MongoStopReservation.CONFIG_VERSION; }
 
     public io.tapstate.spi.store.SrsReplicaSettingsStore srsReplicaSettings() {
         requireOpen();
@@ -427,6 +445,21 @@ public final class MongoConfigurationDomain implements AutoCloseable {
     /** The assembly supplies original trusted host facts; this does not open CACHE or a sender. */
     public io.tapstate.spi.store.AlertStore alerts(io.tapstate.spi.store.AlertStore.Host host,
             io.tapstate.core.alerting.AlarmTypeCatalog catalog,java.time.Clock clock) {
+        return alertCoordinator(host, catalog, clock);
+    }
+
+    /** The admitted business runtime adds default rule data after deployment of a compatible version. */
+    public io.tapstate.spi.store.AlertStore alertsForBoundRuntime(io.tapstate.spi.store.AlertStore.Host host,
+            io.tapstate.core.alerting.AlarmTypeCatalog catalog, java.time.Clock clock) {
+        var coordinator = alertCoordinator(host, catalog, clock);
+        if (catalog.types().stream().anyMatch(type -> io.tapstate.core.alerting.CacheRtt.TYPE.equals(type.id()))) {
+            coordinator.ensureCacheRttRule();
+        }
+        return coordinator;
+    }
+
+    private MongoAlertCoordinator alertCoordinator(io.tapstate.spi.store.AlertStore.Host host,
+            io.tapstate.core.alerting.AlarmTypeCatalog catalog, java.time.Clock clock) {
         requireOpen();
         if(!clusterId.equals(host.scope().clusterId()))throw unreadable("alert-store","scope");
         startAlertSchemaVerification();
@@ -1235,7 +1268,7 @@ public final class MongoConfigurationDomain implements AutoCloseable {
             var code = sameGeneration
                     ? MongoPipelineIntentStore.startFailure(intent) : Optional.<IoError>empty();
             var params = code.map(value -> MongoPipelineIntentStore.startFailureParams(intent, value)).orElseGet(Map::of);
-            var firstClear = installedSchemaVersion == MongoFirstClearingStopSchema.VERSION && sameGeneration
+            var firstClear = firstClearingStopEnabled && sameGeneration
                     && preparation.phase() != PipelinePreparation.Phase.COMPLETE
                     ? MongoPipelineIntentStore.firstClear(row, snapshot).orElse(null) : null;
             return new PipelineDisplayHeader(mapping, preparation, Optional.of(snapshot.desired()), Optional.empty(), recovering,
@@ -1733,11 +1766,18 @@ public final class MongoConfigurationDomain implements AutoCloseable {
     public RetainedStart commitRetainedStart(io.tapstate.spi.store.PipelineIntentScope scope, long expected,
             io.tapstate.core.lifecycle.DesiredState desired, io.tapstate.spi.store.PipelinePreparationInputs inputs,
             Runnable active, Runnable verifyRetainedSources) {
+        return commitRetainedStart(scope, expected, desired, inputs, active, verifyRetainedSources,
+                io.tapstate.spi.store.PipelineIntentStore.RunAnalytics.NONE);
+    }
+
+    public RetainedStart commitRetainedStart(io.tapstate.spi.store.PipelineIntentScope scope, long expected,
+            io.tapstate.core.lifecycle.DesiredState desired, io.tapstate.spi.store.PipelinePreparationInputs inputs,
+            Runnable active, Runnable verifyRetainedSources, io.tapstate.spi.store.PipelineIntentStore.RunAnalytics analytics) {
         requireOpen();
         if (MongoValidationClaimObservation.lacksSnapshotRead(connection.client())) return RetainedStart.FALLBACK;
         var store = new MongoPipelineIntentStore(connection.client(), connection.database(), clusterId, bindings);
-        return ((MongoPipelineIntentStore) store.guardedBy(() -> { requireOpen(); active.run(); }))
-                .commitRetainedStart(scope, expected, desired, inputs, artifacts, verifyRetainedSources);
+        return store.guardedBy(() -> { requireOpen(); active.run(); })
+                .commitRetainedStart(scope, expected, desired, inputs, artifacts, verifyRetainedSources, analytics);
     }
 
     public record ObservationCapture(String sourceId, String captureId) {
@@ -1784,6 +1824,15 @@ public final class MongoConfigurationDomain implements AutoCloseable {
     }
 
     public io.tapstate.spi.store.PipelineIntentStore intents() {
+        return pipelineIntentStore();
+    }
+
+    /** A retained Stop completion permit requires a claimed convergence pass. */
+    public Optional<PipelineIntentSnapshot> loadForStoppedRecheck(String pipelineId) {
+        return pipelineIntentStore().loadForStoppedRecheck(pipelineId);
+    }
+
+    private MongoPipelineIntentStore pipelineIntentStore() {
         requireOpen();
         return new MongoPipelineIntentStore(connection.client(), connection.database(), clusterId, bindings,
                 (MongoRequiredNoteStore) requiredNotes).guardedBy(this::requireOpen);

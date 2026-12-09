@@ -127,7 +127,7 @@ public final class NativeSrsCaptureRunUnit implements AutoCloseable {
                     var opened = epoch.publish() == null ? state : writer.opened();
                     boolean awaitingCheckpoint = opened.checkpoint() == null || opened.checkpoint().position().order().epoch() != opened.epoch();
                     owned.subscription = acknowledgements.follow(stores.chains().guardedBy(fixed), opened.miningChainId(),
-                            opened.epoch(), source, health, fixed, skipEmptyStartupAck && awaitingCheckpoint);
+                            opened.epoch(), source, health, fixed, skipEmptyStartupAck && awaitingCheckpoint ? opened : null);
                     fixed.run();
                     owned.checkpointTask = checkpoints.scheduleWithFixedDelay(owned::flushScheduled, 10, 10, TimeUnit.SECONDS);
                     if (stores.batchCheckpoints().available()) {
@@ -280,10 +280,16 @@ public final class NativeSrsCaptureRunUnit implements AutoCloseable {
     }
 
     /** A private change stream records batches before handoff and acknowledges only its original settled prefix. */
+    public CaptureRun startDirect(CaptureConfig config,DirectChannelProgress opened,DirectChannelStore channels,
+            CaptureStart start,CapturePort port,CaptureHandoff handoff,int capacity,Runnable requireActive) {
+        return startDirect(config, opened, channels, start, port, handoff, capacity, requireActive, null);
+    }
+
     // The returned subscription owns the writer; pendingCloses retains failed or incomplete cleanup.
     @SuppressWarnings("java:S2095")
     public synchronized CaptureRun startDirect(CaptureConfig config,DirectChannelProgress opened,DirectChannelStore channels,
-            CaptureStart start,CapturePort port,CaptureHandoff handoff,int capacity,Runnable requireActive) {
+            CaptureStart start,CapturePort port,CaptureHandoff handoff,int capacity,Runnable requireActive,
+            RetainedDirectCaptures retained) {
         Objects.requireNonNull(opened,"opened");Objects.requireNonNull(channels,"channels");Objects.requireNonNull(handoff,"handoff");
         Runnable fixed=guard(requireActive);fixed.run();var window=Objects.requireNonNull(opened.current(),"opened capture");
         var writer=new DirectCaptureWriter(opened,window.captureFence(),window.pipelineFence(),channels,row -> {
@@ -293,8 +299,8 @@ public final class NativeSrsCaptureRunUnit implements AutoCloseable {
         var health=new CaptureHealth();Subscription source=null;CaptureRun provisional=null;
         try {
             source=observe(config, opened.context().captureId(), opened.context().channelId(), opened.epoch(), window.captureFence(),
-                    observation -> writer.start(port,config,start,health,observation));fixed.run();
-            source=acknowledgements.follow(channels,opened,source,health,fixed);
+                    observation -> writer.start(port,config,start,health,observation,retained));fixed.run();
+            source=acknowledgements.follow(channels,opened,source,health,fixed,retained);
             provisional=new CaptureRun(Optional.empty(),false,0L,Optional.empty(),Optional.of(source),health);
             register(provisional,requireActive);fixed.run();pendingCloses.remove(ending);return provisional;
         } catch(RuntimeException|Error failure) {

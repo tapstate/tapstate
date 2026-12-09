@@ -23,12 +23,21 @@ public interface DesiredStore {
     /** Upserts the desired intent for its pipeline id (last write wins). */
     void save(DesiredState desired);
 
+    /** Writes an intent when no captured preparation is available, retaining whether the user chose Start. */
+    default void saveExplicitStart(DesiredState desired) {
+        save(desired);
+    }
+
     /** Returns the current desired intent for a pipeline, or empty if none is set. */
     Optional<DesiredState> read(String pipelineId);
 
     record StartIntent(Optional<DesiredState> desired, Optional<PipelineIntentScope> scope, long revision) {}
     record ClearingStopIntent(StartIntent original, boolean prepared) {}
-    record StartPreparation(PipelineIntentScope scope, PipelinePreparationInputs inputs) {}
+    record StartPreparation(PipelineIntentScope scope, PipelinePreparationInputs inputs, PipelineRunAttempt.Dimensions dimensions) {
+        public StartPreparation(PipelineIntentScope scope, PipelinePreparationInputs inputs) {
+            this(scope, inputs, PipelineRunAttempt.Dimensions.EMPTY);
+        }
+    }
 
     record StartEntry(io.tapstate.core.model.PipelineResource pipeline, StartIntent intent, Optional<CheckpointDoc> checkpoint) {}
 
@@ -59,6 +68,10 @@ public interface DesiredStore {
         return false;
     }
 
+    default boolean commitRetainedTransition(DesiredState desired, StartIntent original, boolean stoppedAfterFailure) {
+        return commitRetainedTransition(desired, original);
+    }
+
     default ClearingStopIntent readForClearingStop(String pipelineId) {
         return new ClearingStopIntent(readForStart(pipelineId), false);
     }
@@ -66,6 +79,10 @@ public interface DesiredStore {
     /** Writes against the observed clearing intent, or returns false if the store only supports a plain upsert. */
     default boolean commitClearingStop(DesiredState desired, ClearingStopIntent original) {
         return false;
+    }
+
+    default boolean commitClearingStop(DesiredState desired, ClearingStopIntent original, boolean stoppedAfterFailure) {
+        return commitClearingStop(desired, original);
     }
 
     default void saveStart(DesiredState desired, StartIntent original) {

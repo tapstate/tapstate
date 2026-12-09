@@ -2,6 +2,7 @@ package io.tapstate.app;
 
 import com.hazelcast.config.Config;
 import com.hazelcast.core.HazelcastInstance;
+import io.tapstate.adapters.mongostore.MongoTargetCatalogProbe;
 import io.tapstate.adapters.pdk.*;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.spi.sink.SinkConfig;
@@ -59,6 +60,7 @@ final class ScopedSinkStateProvider {
         var receipts=new PdkSinkPreparations(cache.sinkPreparations(run.original().scope(),original,active),run.original().scope(),run.node(),run.purpose(),config.onFullLoad(),config.fullLoad(),startup.ready);
         Runnable local=()->{if(!original.equals(authorization.requireLocal(run.original())))throw fenced();};
         return PdkSinkPort.withScopedState(exact,sharing,run.purpose(),scopes,original,receipts)
+                .withCatalogFallback(MongoTargetCatalogProbe::read)
                 .withOperationObserver(operations.get().open(run,config,slot,active,local,startup))
                 .withSharedInitialization(()->operations.get().open(run,config,"shared-init:"+(slot.startsWith("writer:")?slot.substring(7,slot.lastIndexOf(':')):slot),active,local,startup));
     }

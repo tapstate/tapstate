@@ -646,6 +646,12 @@ public final class PipelineRepresentation {
             value.put("ddl", element.ddl() == null ? null : element.ddl().name());
             value.put("onFullLoad", element.onFullLoad() == null ? null : element.onFullLoad().name());
             value.put("execution", executionValue(element.execution()));
+            if (element.matchFields() != null) {
+                value.put("matchFields", element.matchFields());
+            }
+            if (element.matchFieldsByTable() != null) {
+                value.put("matchFieldsByTable", element.matchFieldsByTable());
+            }
             return Collections.unmodifiableMap(value);
         }).toList();
     }
@@ -908,7 +914,10 @@ public final class PipelineRepresentation {
                     enumValue(value.get("ddl"), DdlPolicy.values(), DdlPolicy::yaml, path + ".ddl"),
                     enumValue(value(value, "on_full_load", "onFullLoad"), OnFullLoad.values(), OnFullLoad::yaml,
                             path + ".onFullLoad"),
-                    execution(value.get("execution"), path + "[" + index + "].execution")));
+                    execution(value.get("execution"), path + "[" + index + "].execution"),
+                    stringsOrNull(targetOption(value, "matchFields", "match_fields"), path + ".matchFields"),
+                    stringListsOrNull(targetOption(value, "matchFieldsByTable", "match_fields_by_table"),
+                            path + ".matchFieldsByTable")));
         }
         return List.copyOf(result);
     }
@@ -1057,6 +1066,34 @@ public final class PipelineRepresentation {
         Map<String, String> result = new LinkedHashMap<>();
         for (Map.Entry<String, Object> entry : value.entrySet()) {
             result.put(entry.getKey(), requiredString(entry.getValue(), path + "." + entry.getKey()));
+        }
+        return result;
+    }
+
+    static Object targetOption(Map<String, Object> config, String name, String alias) {
+        if (config.containsKey(name) && config.containsKey(alias)
+                && !Objects.equals(config.get(name), config.get(alias))) {
+            throw new IllegalArgumentException("conflicting target options: " + name + " and " + alias);
+        }
+        Object value = config.getOrDefault(name, config.get(alias));
+        if (value == null && (config.containsKey(name) || config.containsKey(alias))) {
+            throw new IllegalArgumentException("target " + name + " cannot be null");
+        }
+        return value;
+    }
+
+    private static Map<String, List<String>> stringListsOrNull(Object raw, String path) {
+        if (raw == null) {
+            return null;
+        }
+        Map<String, Object> value = object(raw, path);
+        Map<String, List<String>> result = new LinkedHashMap<>();
+        for (Map.Entry<String, Object> entry : value.entrySet()) {
+            String tablePath = path + "." + entry.getKey();
+            if (entry.getValue() == null) {
+                throw malformed(tablePath + " cannot be null");
+            }
+            result.put(entry.getKey(), stringsOrNull(entry.getValue(), tablePath));
         }
         return result;
     }

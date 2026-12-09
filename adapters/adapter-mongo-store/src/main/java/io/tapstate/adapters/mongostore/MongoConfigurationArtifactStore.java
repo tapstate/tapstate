@@ -186,19 +186,35 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
     void writeAllInTransaction(ClientSession session, List<ArtifactWrite> requested) {
         requested.forEach(write -> collection(write.resource().kind()));
         // Evaluate all dependencies against one snapshot before applying any sibling write.
-        for (ArtifactWrite write : requested) {
-            for (Map.Entry<String, String> expected : write.readPreconditions().entrySet()) {
-                Document observed = find(session, expected.getKey());
-                if (observed == null || !expected.getValue().equals(observed.getString("contentHash"))) {
-                    throw new Refused(expected.getKey(), ArtifactMutation.VERSION_CONFLICT);
-                }
-            }
-        }
+        for (ArtifactWrite write : requested) requireReadVersions(session, write.readPreconditions());
         requireClearingInputsUnchanged(session, requested, Set.of());
         requireRebuildDependenciesUnchanged(session, requested.stream().map(write -> write.resource().id()).collect(java.util.stream.Collectors.toSet()));
         Map<String, Set<PipelineConnectorNodes.Identity>> before = privateNodes(session);
         for (ArtifactWrite write : requested) write(session, write);
         reservePrivateScopes(session, before, requested);
+    }
+
+    private void requireReadVersions(ClientSession session, Map<String, String> expected) {
+        if (expected.isEmpty()) return;
+        // A shared Serve can fence many Pipelines. Read only the version headers, once per
+        // collection and page. Ambiguous collation or cross-kind matches need the point checks.
+        var ids = List.copyOf(expected.keySet());
+        for (int at = 0; at < ids.size(); at += INVENTORY_ID_BATCH_SIZE) {
+            var page = ids.subList(at, Math.min(at + INVENTORY_ID_BATCH_SIZE, ids.size()));
+            var rows = page.size() > 1 && page.stream().mapToLong(id -> 3L * id.length()).sum() <= INVENTORY_ID_BATCH_BYTES
+                    ? exactNamedRows(session, Set.copyOf(page), false, kind -> versionHeader())
+                    : Optional.<Map<String, Document>>empty();
+            for (String id : page) {
+                Document observed = rows.isPresent() ? rows.get().get(id) : find(session, id);
+                if (observed == null || !expected.get(id).equals(observed.getString("contentHash"))) {
+                    throw new Refused(id, ArtifactMutation.VERSION_CONFLICT);
+                }
+            }
+        }
+    }
+
+    private static Document versionHeader() {
+        return new Document("_id", "$_id").append("kind", "$kind").append("contentHash", "$contentHash");
     }
 
     /** Draft publication changes one Pipeline and therefore only that Pipeline's private identities. */
@@ -798,6 +814,27 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
         return readPointSnapshot(session -> Optional.ofNullable(findForRead(session, id)).map(this::decode));
     }
 
+    @Override public Map<String, Resource> getAll(Set<String> ids) {
+        // Point lookups cost one aggregate in a source-only workspace. A full batch visits each kind once.
+        if (ids.size() <= collections.size()) return ArtifactStore.super.getAll(ids);
+        var requested = List.copyOf(ids);
+        return readSnapshot(session -> {
+            var found = new LinkedHashMap<String, Resource>();
+            for (int at = 0; at < requested.size(); at += INVENTORY_ID_BATCH_SIZE) {
+                var page = requested.subList(at, Math.min(at + INVENTORY_ID_BATCH_SIZE, requested.size()));
+                var rows = page.stream().mapToLong(id -> 3L * id.length()).sum() <= INVENTORY_ID_BATCH_BYTES
+                        ? exactNamedRows(session, Set.copyOf(page), false, kind -> MongoStartConfigRead.boundedValue())
+                        : Optional.<Map<String, Document>>empty();
+                if (rows.isPresent()) rows.get().forEach((id, raw) -> found.put(id, decode(raw)));
+                else for (String id : page) {
+                    var raw = findForRead(session, id);
+                    if (raw != null) found.put(id, decode(raw));
+                }
+            }
+            return Map.copyOf(found);
+        });
+    }
+
     @Override public Optional<io.tapstate.spi.store.SourceBindingSnapshot> sourceBinding(String id) {
         return ordinarySourceBinding(id);
     }
@@ -1082,24 +1119,28 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
     /** Match the requested keys using each collection's own collation inside the same snapshot. */
     private Optional<Map<String, Document>> publicationRows(ClientSession session, Set<String> ids, boolean includeStore,
             String materializeId) {
+        return exactNamedRows(session, ids, includeStore, kind -> {
+            if (materializeId == null || "serve".equals(kind)) return "$$ROOT";
+            return new Document(CONDITIONAL, List.of(
+                    new Document("$eq", List.of("$_id", new Document("$literal", materializeId))),
+                    "$$ROOT", versionHeader()));
+        });
+    }
+
+    private Optional<Map<String, Document>> exactNamedRows(ClientSession session, Set<String> ids,
+            boolean includeStore, java.util.function.Function<String, Object> selectRow) {
         var requested = List.copyOf(ids);
         var result = new LinkedHashMap<String, Document>();
         for (var entry : collections.entrySet()) {
             Document filter = new Document("_id", new Document("$in", requested));
             if (includeStore && "source".equals(entry.getKey())) filter = new Document("$or",
                     List.of(filter, new Document("body.metadata.labels.store", "true")));
-            Object selectedRow = "$$ROOT";
-            if (materializeId != null && !"serve".equals(entry.getKey())) {
-                selectedRow = new Document(CONDITIONAL, List.of(
-                        new Document("$eq", List.of("$_id", new Document("$literal", materializeId))),
-                        "$$ROOT", new Document("_id", "$_id").append("kind", "$kind").append("contentHash", "$contentHash")));
-            }
-            var projection = new Document("row", selectedRow).append(MATCHED_IDS, matchingRequestedIds(requested));
+            var projection = new Document("row", selectRow.apply(entry.getKey())).append(MATCHED_IDS, matchingRequestedIds(requested));
             try (var cursor = entry.getValue().aggregate(session, List.of(new Document("$match", filter),
                     new Document("$project", projection))).batchSize(32).iterator()) {
                 while (cursor.hasNext()) {
                     var selected = cursor.next();
-                    Document row = selected.get("row", Document.class);
+                    if (!(selected.get("row") instanceof Document row)) return Optional.empty();
                     requireKind(row, entry.getKey());
                     String id = row.getString("_id");
                     var keys = selected.getList(MATCHED_IDS, String.class);

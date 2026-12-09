@@ -20,7 +20,9 @@ import io.tapstate.spi.store.CacheBusinessScope;
 import io.tapstate.spi.store.DeadlineWorkloadClaimStore;
 import io.tapstate.spi.store.IoError;
 import io.tapstate.spi.store.PipelineIntentScope;
+import io.tapstate.spi.store.StateStore;
 import io.tapstate.spi.store.StorageBinding;
+import io.tapstate.spi.store.StopReservation;
 import io.tapstate.spi.store.WorkloadClaimFence;
 import io.tapstate.spi.store.WorkloadClaimKey;
 import io.tapstate.spi.store.WorkloadClaimType;
@@ -403,6 +405,73 @@ class MongoCachePipelineStoresIT {
         });
     }
 
+    @Test void aStopReservationSurvivesTakeoverUntilItsExactCompletionIsRetired() {
+        withFixture(f -> {
+            var id = SCOPE.pipelineId();
+            var states = f.domain().pipelineStates(SCOPE, f.fence(), ACTIVE);
+            assertThat(states.compareAndSwap(id, 0, "RUNNING", AT)).isInstanceOf(CasOutcome.Applied.class);
+            var reservationStore = (StateStore.StopReservations) states;
+            var old = reservationStore.readStop(id);
+            var permit = new io.tapstate.spi.store.StopReservation.StopPermit(5, 2, UUID.randomUUID());
+            var subject = new io.tapstate.spi.store.StopReservation.Subject(123L, SCOPE, f.fence());
+            var reservation = new io.tapstate.spi.store.StopReservation(permit, subject, 1L, false);
+            assertThat(reservationStore.reserveStop(id, old, reservation)).isInstanceOf(CasOutcome.Applied.class);
+            assertThat(states.read(id).orElseThrow().stateJson()).isEqualTo("RUNNING");
+            assertThat(states.compareAndSwap(id, 2, "STOPPED", AT)).isEqualTo(new CasOutcome.Fenced(2));
+
+            var claims = f.domain().workloadClaims(BUSINESS);
+            claims.release(claims.read(KEY).orElseThrow().claim());
+            var owner = new WorkloadOwner("node-b", "boot-b");
+            var next = WorkloadClaimFence.from(claims.acquirePipeline(SCOPE, owner, 1, Duration.ofSeconds(30)).claim());
+            assertCode(() -> reservationStore.completeStop(id, permit, AT), IoError.WORKLOAD_CLAIM_FENCED);
+            var takeover = (StateStore.StopReservations) f.domain().pipelineStates(SCOPE, next, ACTIVE);
+            assertThat(takeover.readStop(id).reservation()).isEqualTo(reservation);
+            var wrong = new io.tapstate.spi.store.StopReservation.StopPermit(5, 2, UUID.randomUUID());
+            assertThat(takeover.completeStop(id, wrong, AT)).isEqualTo(new CasOutcome.Fenced(2));
+            var settled = takeover.completeStop(id, permit, AT.plusSeconds(1));
+            assertThat(settled).isInstanceOf(CasOutcome.Applied.class);
+            assertThat(takeover.completeStop(id, permit, AT.plusSeconds(2))).isEqualTo(settled);
+            assertThat(takeover.readStop(id).checkpoint().stateJson()).isEqualTo("STOPPED");
+            var completed = takeover.readStop(id).reservation();
+            assertThat(completed.completed()).isTrue();
+            assertThat(takeover.retireStop(id, completed)).isTrue();
+            assertThat(takeover.completeStop(id, permit, AT)).isEqualTo(new CasOutcome.Fenced(3));
+        });
+    }
+
+    @Test void replacementRequiresTheExactCompletedStopReservation() {
+        withFixture(f -> {
+            var id = SCOPE.pipelineId();
+            var states = f.domain().pipelineStates(SCOPE, f.fence(), ACTIVE);
+            var stops = (StateStore.StopReservations) states;
+            assertThat(states.compareAndSwap(id, 0, "RUNNING", AT)).isInstanceOf(CasOutcome.Applied.class);
+            var before = stops.readStop(id);
+            var subject = new StopReservation.Subject(123L, SCOPE, f.fence());
+            var permit = new StopReservation.StopPermit(5, 2, UUID.randomUUID());
+            var reservation = new StopReservation(permit, subject, 1L, false);
+            assertThat(stops.reserveStop(id, before, reservation)).isInstanceOf(CasOutcome.Applied.class);
+
+            var competing = new StopReservation(new StopReservation.StopPermit(6, 2, UUID.randomUUID()), subject, 1L, false);
+            assertThat(stops.reserveStop(id, before, competing)).isEqualTo(new CasOutcome.Fenced(2));
+            assertThatThrownBy(() -> stops.startAfterStop(id, reservation, AT)).isInstanceOf(IllegalArgumentException.class);
+            assertThat(stops.retireStop(id, competing)).isFalse();
+            assertThat(stops.readStop(id).reservation()).isEqualTo(reservation);
+            assertThat(stops.completeStop(id, permit, AT.plusSeconds(1))).isInstanceOf(CasOutcome.Applied.class);
+
+            var completed = stops.readStop(id);
+            var forged = new StopReservation(competing.permit(), subject, 1L, true);
+            assertThat(stops.startAfterStop(id, forged, AT)).isEqualTo(new CasOutcome.Fenced(3));
+            assertThat(stops.readStop(id)).isEqualTo(completed);
+            assertThat(stops.startAfterStop(id, completed.reservation(), AT.plusSeconds(2)))
+                    .isInstanceOfSatisfying(CasOutcome.Applied.class, moved -> {
+                        assertThat(moved.next().epoch()).isEqualTo(4);
+                        assertThat(moved.next().stateJson()).isEqualTo("RUNNING");
+                    });
+            assertThat(stops.readStop(id).reservation()).isNull();
+            assertThat(stops.completeStop(id, permit, AT)).isEqualTo(new CasOutcome.Fenced(4));
+        });
+    }
+
     @Test void aFailedCheckpointSuppliesItsCauseEvenWhenTheFirstObservationWriteFails() {
         withFixture(f -> {
             var states = f.domain().pipelineStates(SCOPE, f.fence(), ACTIVE);
@@ -450,11 +519,13 @@ class MongoCachePipelineStoresIT {
 
     @Test void aTerminalCauseSurvivesClaimTransferButNeverCrossesAnEpochOrExecution() {
         withFixture(f -> {
-            var original = f.domain().pipelineStates(SCOPE, f.fence(), ACTIVE);
+            var attempt = io.tapstate.spi.store.PipelineRunAttempt.started(AT.minusSeconds(5), null);
+            var original = f.domain().pipelineStates(SCOPE, f.fence(), ACTIVE, attempt);
             var cause = new ObservationFailure("test.original", Map.of("pipeline", "orders"));
             var stale = new ObservationFailure("test.stale", Map.of());
             assertThat(original.fail("orders", 0, AT, cause)).isInstanceOf(CasOutcome.Applied.class);
             assertThat(original.fail("orders", 0, AT, stale)).isEqualTo(new CasOutcome.Fenced(1));
+            var failed = original.read("orders").orElseThrow();
             var observations = f.domain().pipelineObservations(SCOPE);
             assertThat(observations.read("orders").orElseThrow().failure()).isEqualTo(cause);
             var measured = new Observation("orders", PipelineState.FAILED, Map.of(), Map.of(), Map.of(),
@@ -468,6 +539,9 @@ class MongoCachePipelineStoresIT {
             var next = WorkloadClaimFence.from(granted.claim());
             assertThat(next.executionGeneration()).isEqualTo(f.fence().executionGeneration());
             assertThat(observations.read("orders")).contains(measured);
+            assertThat(f.domain().pipelineTerminalFailureCode(SCOPE, failed, ACTIVE)).contains(cause.code());
+            assertThat(f.domain().pipelineTerminalAnalytics(SCOPE, failed, ACTIVE))
+                    .contains(new MongoCacheDomain.PipelineTerminalAnalytics(attempt, cause.code()));
             assertCode(() -> original.fail("orders", 1, AT, stale), IoError.WORKLOAD_CLAIM_FENCED);
 
             // An older writer advances the checkpoint without clearing the new optional field.
@@ -475,11 +549,18 @@ class MongoCachePipelineStoresIT {
                     new Document("$inc", new Document("epoch", 2L).append("runtimeWriteFence", 2L)));
             assertThat(state(f.database())).containsKey(MongoTerminalFailure.FIELD);
             assertThat(observations.read("orders").orElseThrow().failure()).isNull();
+            assertThat(f.domain().pipelineTerminalFailureCode(SCOPE, failed, ACTIVE)).isEmpty();
+            assertThat(f.domain().pipelineTerminalAnalytics(SCOPE, failed, ACTIVE)).isEmpty();
+            assertThat(f.domain().pipelineTerminalFailureCode(SCOPE, original.read("orders").orElseThrow(), ACTIVE)).isEmpty();
 
-            assertThat(f.domain().pipelineStates(SCOPE, next, ACTIVE).fail("orders", 3, AT, cause))
+            assertThat(f.domain().pipelineStates(SCOPE, next, ACTIVE, attempt).fail("orders", 3, AT, cause))
                     .isInstanceOf(CasOutcome.Applied.class);
+            var current = original.read("orders").orElseThrow();
+            assertThat(f.domain().pipelineTerminalFailureCode(SCOPE, current, ACTIVE)).contains(cause.code());
             var advanced = WorkloadClaimFence.from(claims.advanceExecution(granted.claim(), 1, Set.of("node-b")).orElseThrow());
             assertThat(observations.read("orders").orElseThrow().failure()).isNull();
+            assertThat(f.domain().pipelineTerminalFailureCode(SCOPE, current, ACTIVE)).isEmpty();
+            assertThat(f.domain().pipelineTerminalAnalytics(SCOPE, current, ACTIVE)).isEmpty();
             assertThat(f.domain().pipelineStates(SCOPE, advanced, ACTIVE).compareAndSwap("orders", 4, "RUNNING", AT))
                     .isInstanceOf(CasOutcome.Applied.class);
             assertThat(state(f.database()).get(MongoTerminalFailure.FIELD)).isNull();

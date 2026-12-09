@@ -90,7 +90,10 @@ public enum CaptureError implements TapstateErrorCode {
     SRS_EVENT_TIME_UNAVAILABLE(CaptureErrorDefinitions.SRS_EVENT_TIME_UNAVAILABLE),
     SRS_TIME_START_UNPROVEN(CaptureErrorDefinitions.SRS_TIME_START_UNPROVEN),
     SRS_TIME_START_TRIMMED(CaptureErrorDefinitions.SRS_TIME_START_TRIMMED),
-    SRS_RESUME_WINDOW_EXPIRED(CaptureErrorDefinitions.SRS_RESUME_WINDOW_EXPIRED);
+    SRS_RESUME_WINDOW_EXPIRED(CaptureErrorDefinitions.SRS_RESUME_WINDOW_EXPIRED),
+
+    /** A private reader has yet to prove its saved position during a match-field change. */
+    RETAINED_READER_TIMEOUT(CaptureErrorDefinitions.RETAINED_READER_TIMEOUT);
 
     private final ProductErrorDefinition definition;
 

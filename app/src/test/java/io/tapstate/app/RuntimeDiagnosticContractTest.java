@@ -15,20 +15,23 @@ class RuntimeDiagnosticContractTest {
         codes.addAll(List.of(AlertError.values()));
         codes.addAll(List.of(CaptureError.values()));
         var srsCodesWithoutHistoricalAliases = Set.of(
-                srsDiagnostic(CaptureError.SRS_EVENT_TIME_UNAVAILABLE, "TS0350014", "chain", "table"),
+                srsDiagnostic(CaptureError.SRS_EVENT_TIME_UNAVAILABLE, "TS0350020", "chain", "table"),
                 srsDiagnostic(CaptureError.SRS_TIME_START_UNPROVEN, "TS0350015", "ring", "requested"),
                 srsDiagnostic(CaptureError.SRS_TIME_START_TRIMMED, "TS0350016", "ring", "requested", "retiredTime"),
                 srsDiagnostic(CaptureError.SRS_RESUME_WINDOW_EXPIRED, "TS0350017", "ring", "sequence", "trimmedThrough"));
-        assertThat(codes).hasSize(25).extracting(TapstateErrorCode::code).doesNotHaveDuplicates();
+        assertThat(codes).hasSize(26).extracting(TapstateErrorCode::code).doesNotHaveDuplicates();
+        assertThat(CaptureError.RETAINED_READER_TIMEOUT.code()).isEqualTo("TS0350014");
         var catalog = MessageCatalog.bundled();
         for (var code : codes) {
             var params = new HashMap<String, Object>();
             code.placeholders().forEach(name -> params.put(name, "value-" + name));
             assertThat(code.severity()).isEqualTo(code == CaptureError.OBSERVER_FAILED ? Severity.WARNING : Severity.ERROR);
             assertThat(code.code()).matches("TS03[45](?!0000)[0-9]{4}");
-            if (!srsCodesWithoutHistoricalAliases.contains(code)) {
-                String legacy = (code instanceof AlertError ? "alert." : "capture.")
-                        + ((Enum<?>) code).name().toLowerCase(Locale.ROOT).replace('_', '-');
+            String legacy = (code instanceof AlertError ? "alert." : "capture.")
+                    + ((Enum<?>) code).name().toLowerCase(Locale.ROOT).replace('_', '-');
+            if (code == CaptureError.RETAINED_READER_TIMEOUT) {
+                assertThat(catalog.render(legacy, params)).isEqualTo(new MessageCatalog.Rendered(legacy, null));
+            } else if (!srsCodesWithoutHistoricalAliases.contains(code)) {
                 assertThat(catalog.render(code.code(), params)).isEqualTo(catalog.render(legacy, params));
             }
             var messages = new HashSet<String>();

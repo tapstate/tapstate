@@ -120,7 +120,8 @@ public final class MongoConfigurationBootstrap {
                                             .append("formatVersion", 1).append("keyId", SourceConfigCipher.fingerprint(key))
                                             .append("material", Base64.getUrlEncoder().withoutPadding().encodeToString(key)));
                             SystemCollections.SCHEMA_MIGRATIONS.on(database).insertOne(session,
-                                    MongoFirstClearingStopSchema.enablement(clusterId, 2).append("_id", "config").append(MongoValidationSchema.AI_ONLY, true)
+                                    MongoFirstClearingStopSchema.enablement(clusterId, 2, MongoStopReservation.CONFIG_VERSION)
+                                            .append("_id", "config").append(MongoValidationSchema.AI_ONLY, true)
                                             .append(MongoKeyMoveWindowStore.INSTALL_VERSION, 1)
                                             .append(MongoSrsReplicaSettingsStore.SCHEMA_FIELD, 1)
                                             .append(MongoAlertStorageSchema.FIELD, MongoAlertStorageSchema.initialMarker(

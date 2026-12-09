@@ -57,6 +57,22 @@ public interface LifecycleActuator {
      */
     void stop(String pipelineId, boolean purgeState);
 
+    /** Returns only after the job and its capture are closed, or reports that teardown is still pending. */
+    default boolean closeForStop(String pipelineId, boolean purgeState) {
+        stop(pipelineId, purgeState);
+        return true;
+    }
+
+    default io.tapstate.spi.store.StopReservation.Subject stopSubject(String pipelineId) {
+        throw new UnsupportedOperationException("durable Stop requires an exact execution identity");
+    }
+
+    default void bindStopSubject(String pipelineId, io.tapstate.spi.store.StopReservation.Subject subject) {
+        throw new UnsupportedOperationException("durable Stop requires an exact execution identity");
+    }
+
+    default boolean requiresResumeTeardown(String pipelineId) { return false; }
+
     /** Confirmed delivery read from the original live execution before this pass stopped it. */
     default Optional<DeliveryReading> stoppedDelivery() { return Optional.empty(); }
 

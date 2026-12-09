@@ -22,6 +22,29 @@ class MongoValidationAiSchemaCompositionIT {
 
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void offlineStopCompletionPreservesTheFirstClearSwitchAndComponentVersion(boolean firstClear) {
+        try (var f = new MongoValidationSchemaIT.Fixture(0, StorageBinding.Mode.CLOUD, true)) {
+            if (firstClear) assertThat(MongoConfigurationDomain.enableFirstClearingStop(f.settings, "cluster")).isTrue();
+            var before = f.configSchema();
+            var cacheBefore = f.cacheSchema();
+            assertThat(MongoConfigurationDomain.enableStopCompletion(f.settings, "cluster")).isTrue();
+            assertThat(MongoConfigurationDomain.enableStopCompletion(f.settings, "cluster")).isFalse();
+            assertThat(f.configSchema()).isEqualTo(new Document(before).append("installedVersion", 5).append("componentVersion", 2));
+            assertThat(f.cacheSchema()).isEqualTo(cacheBefore);
+            try (var reopened = MongoConfigurationDomain.open(f.settings, "cluster")) {
+                assertThat(reopened.schemaVersion()).isEqualTo(5);
+                assertThat(MongoFirstClearingStopSchema.enabled(f.configSchema(), "cluster")).isEqualTo(firstClear);
+                assertThat(reopened.aiProviderSettings()).isNotNull();
+            }
+            if (!firstClear) {
+                assertThat(MongoConfigurationDomain.enableFirstClearingStop(f.settings, "cluster")).isTrue();
+                assertThat(f.configSchema()).containsEntry("installedVersion", 5).containsKey("firstClearingStop");
+            }
+        }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
     void firstValidationPreparationPreservesTheActivatedVersionFence(boolean offline) {
         try (var f = new MongoValidationSchemaIT.Fixture(offline ? 1 : 0, StorageBinding.Mode.CLOUD, true)) {
             assertThat(f.configSchema().getInteger("installedVersion")).isEqualTo(2);

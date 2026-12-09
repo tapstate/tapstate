@@ -10,7 +10,10 @@ import io.tapstate.core.lifecycle.ObservationFailure;
 import io.tapstate.core.lifecycle.PipelineState;
 import io.tapstate.core.lifecycle.StateJson;
 import io.tapstate.spi.store.IoError;
+import io.tapstate.spi.store.PipelineRunAttempt;
 import io.tapstate.spi.store.StateStore;
+import io.tapstate.spi.store.StopReservation;
+import io.tapstate.spi.store.StopReservation.StopPermit;
 import io.tapstate.spi.store.ResumeMetrics;
 import org.bson.Document;
 
@@ -29,7 +32,7 @@ import java.util.function.Supplier;
 import java.util.Optional;
 
 /** Writes the native checkpoint within each caller's original CACHE transaction. */
-final class MongoCachePipelineStateStore implements StateStore, StateStore.MetricReader {
+final class MongoCachePipelineStateStore implements StateStore, StateStore.MetricReader, StateStore.StopReservations {
     private static final int MAX_CALLERS = 1024;
     private static final class Lane {
         private final String pipeline;
@@ -122,14 +125,25 @@ final class MongoCachePipelineStateStore implements StateStore, StateStore.Metri
 
     private final MongoCachePipelineAccess access;
     private final MongoStructureProof structures;
+    private final PipelineRunAttempt runAttempt;
 
     MongoCachePipelineStateStore(MongoCachePipelineAccess access, MongoStructureProof structures) {
+        this(access, structures, null);
+    }
+
+    MongoCachePipelineStateStore(MongoCachePipelineAccess access, MongoStructureProof structures, PipelineRunAttempt runAttempt) {
         this.access = access;
         this.structures = structures;
+        this.runAttempt = runAttempt;
     }
 
     static void advanceFence(MongoDatabase database, ClientSession session, Document current,
             Document values, boolean advanceEpoch) {
+        advanceFence(database, session, current, values, advanceEpoch, new Document());
+    }
+
+    static void advanceFence(MongoDatabase database, ClientSession session, Document current,
+            Document values, boolean advanceEpoch, Document removed) {
         long revision = current.getLong("runtimeWriteFence");
         if (revision == Long.MAX_VALUE - 1
                 || (advanceEpoch && current.getLong("epoch") == Long.MAX_VALUE - 1))
@@ -138,6 +152,7 @@ final class MongoCachePipelineStateStore implements StateStore, StateStore.Metri
         if (advanceEpoch) increments.append("epoch", 1L);
         Document changes = new Document("$inc", increments);
         if (!values.isEmpty()) changes.append("$set", values);
+        if (!removed.isEmpty()) changes.append("$unset", removed);
         if (!update(database, session, current, changes))
             throw new IllegalStateException("Pipeline state changed within its transaction snapshot");
     }
@@ -171,6 +186,86 @@ final class MongoCachePipelineStateStore implements StateStore, StateStore.Metri
         return Optional.of(access.readCheckpoint(structures, true, row -> MongoResumeWindow.checkpoint(access, row)));
     }
 
+    @Override public Reading readStop(String pipelineId) {
+        access.requirePipeline(pipelineId);
+        return access.readCheckpoint(structures, false, MongoCachePipelineStateStore::stopReading);
+    }
+
+    @Override public CasOutcome reserveStop(String pipelineId, Reading expected, StopReservation reservation,
+            ResumeMetrics.Transition continuation) {
+        access.requirePipeline(pipelineId);
+        if (reservation.completed() || reservation.permit().checkpointEpoch() != Math.addExact(expected.checkpoint().epoch(), 1))
+            throw new IllegalArgumentException("invalid Stop reservation epoch");
+        if (!MongoStopReservation.subjectBelongsTo(reservation.subject().scope(), access.scope))
+            throw MongoCachePipelineAccess.fenced();
+        return access.checkpointWithPreparedState((session, row) -> {
+            access.proveClaim(session, true);
+            var current = stopReading(row);
+            if (!current.equals(expected)) return new CasOutcome.Fenced(current.checkpoint().epoch());
+            var values = new Document(MongoStopReservation.RESERVATION, MongoStopReservation.encode(reservation));
+            if (continuation != null) MongoResumeMetrics.transition(access, session, row, values, continuation);
+            if (row.get(MongoTerminalFailure.FIELD) instanceof Document failure
+                    && Long.valueOf(current.checkpoint().epoch()).equals(failure.get("epoch"))) {
+                values.append(MongoTerminalFailure.FIELD, new Document(failure)
+                        .append("epoch", reservation.permit().checkpointEpoch()));
+            }
+            access.updateState(session, row, values, true);
+            return new CasOutcome.Applied(new CheckpointDoc(pipelineId, current.checkpoint().stateJson(),
+                    reservation.permit().checkpointEpoch(), current.checkpoint().touchTime(), current.checkpoint().leaseRecovery()));
+        });
+    }
+
+    @Override public CasOutcome completeStop(String pipelineId, StopPermit permit, Instant at) {
+        access.requirePipeline(pipelineId);
+        return access.checkpointWithPreparedState((session, row) -> {
+            access.proveClaim(session, true);
+            var current = stopReading(row);
+            var held = current.reservation();
+            if (held == null || !held.permit().equals(permit)) return new CasOutcome.Fenced(current.checkpoint().epoch());
+            if (held.completed()) return new CasOutcome.Applied(current.checkpoint());
+
+            var closed = new StopReservation(permit, held.subject(), held.rebuildStamp(), true);
+            var next = StateJson.of(PipelineState.STOPPED);
+            var values = new Document("stateJson", next).append("touchMillis", at.toEpochMilli())
+                    .append(MongoStopReservation.RESERVATION, MongoStopReservation.encode(closed));
+            if (row.get(MongoTerminalFailure.FIELD) != null) values.append(MongoTerminalFailure.FIELD, null);
+            if (current.checkpoint().leaseRecovery() != null) values.append("leaseRecovery", null);
+            access.updateState(session, row, values, true);
+            return new CasOutcome.Applied(new CheckpointDoc(pipelineId, next, permit.checkpointEpoch() + 1,
+                    Instant.ofEpochMilli(at.toEpochMilli())));
+        });
+    }
+
+    @Override public boolean retireStop(String pipelineId, StopReservation expected) {
+        access.requirePipeline(pipelineId);
+        return access.checkpointWithPreparedState((session, row) -> {
+            access.proveClaim(session, true);
+            if (!expected.equals(MongoStopReservation.read(row))) return false;
+            access.retireStopReservation(session, row);
+            return true;
+        });
+    }
+
+    @Override public CasOutcome startAfterStop(String pipelineId, StopReservation expected, Instant at) {
+        access.requirePipeline(pipelineId);
+        if (!expected.completed()) throw new IllegalArgumentException("replacement requires a completed Stop");
+        return access.checkpointWithPreparedState((session, row) -> {
+            access.proveClaim(session, true);
+            var current = stopReading(row);
+            if (!expected.equals(current.reservation())) return new CasOutcome.Fenced(current.checkpoint().epoch());
+            var next = StateJson.of(PipelineState.RUNNING);
+            var values = new Document("stateJson", next).append("touchMillis", at.toEpochMilli());
+            MongoResumeMetrics.keepOnlyRevision(row, values, expected.permit().intentRevision());
+            access.retireStopReservation(session, row, values, true);
+            return new CasOutcome.Applied(new CheckpointDoc(pipelineId, next, current.checkpoint().epoch() + 1,
+                    Instant.ofEpochMilli(at.toEpochMilli())));
+        });
+    }
+
+    private static Reading stopReading(Document row) {
+        return new Reading(MongoStateStore.toCheckpoint(row), MongoStopReservation.read(row));
+    }
+
     @Override public void create(String pipelineId, String stateJson, Instant touchTime) {
         access.requirePipeline(pipelineId);
         throw MongoCachePipelineAccess.fenced();
@@ -196,7 +291,7 @@ final class MongoCachePipelineStateStore implements StateStore, StateStore.Metri
         return access.checkpointWithPreparedState((session, current) -> {
             access.proveClaim(session, true);
             long epoch = current.getLong("epoch");
-            if (epoch != expectedEpoch) return new CasOutcome.Fenced(epoch);
+            if (epoch != expectedEpoch || MongoStopReservation.read(current) != null) return new CasOutcome.Fenced(epoch);
             var values = new Document("stateJson", nextStateJson).append("touchMillis", touchTime.toEpochMilli());
             if (failure != null) {
                 values.append(MongoTerminalFailure.FIELD, MongoTerminalFailure.encode(epoch + 1, access.originalClaim(), failure));
@@ -205,6 +300,13 @@ final class MongoCachePipelineStateStore implements StateStore, StateStore.Metri
             }
             var previous = MongoStateStore.leaseRecovery(current);
             boolean failed = StateJson.of(PipelineState.FAILED).equals(nextStateJson);
+            boolean completed = StateJson.of(PipelineState.COMPLETED).equals(nextStateJson);
+            if ((failed || completed) && runAttempt != null && !runAttempt.stoppedAfterFailure()) {
+                values.append(MongoPipelineRunAttempt.TERMINAL_FIELD,
+                        MongoPipelineRunAttempt.terminal(runAttempt, epoch + 1, access.originalClaim()));
+            } else if (current.get(MongoPipelineRunAttempt.TERMINAL_FIELD) != null) {
+                values.append(MongoPipelineRunAttempt.TERMINAL_FIELD, null);
+            }
             if (previous != null && !failed) values.append("leaseRecovery", null);
             MongoResumeMetrics.transition(access, session, current, values, transition);
             access.updateState(session, current, values, true);

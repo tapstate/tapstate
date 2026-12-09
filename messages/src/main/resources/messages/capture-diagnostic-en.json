@@ -52,8 +52,8 @@
     "solution": "This source cannot hand its full load over to an incremental tail; read it as snapshot only, or use a connector build that reports a stream position."
   },
   "TS0350014": {
-    "message": "Shared capture `{chain}` received a change for `{table}` without a positive source event time.",
-    "solution": "Check the connector event time configuration and resume the shared capture from its retained position."
+    "message": "Pipeline `{pipeline}` waited {seconds} seconds for source `{source}` to report a position with a heartbeat or change. The previous match fields and position are still in effect.",
+    "solution": "Keep the saved state. Check source connectivity and log retention, then retry when the source is active. To resume with the previous match fields, restore the previous configuration."
   },
   "TS0350015": {
     "message": "Change log `{ring}` cannot prove complete coverage for the requested start time `{requested}`.",
@@ -74,5 +74,9 @@
   "TS0350019": {
     "message": "Pipeline `{pipeline}` source node `{node}` needs shared logs from Source `{source}` for {operator}.",
     "solution": "Enable shared logs for the Source in SRS Management, then retry the pipeline operation."
+  },
+  "TS0350020": {
+    "message": "Shared capture `{chain}` received a change for `{table}` without a positive source event time.",
+    "solution": "Check the connector event time configuration and resume the shared capture from its retained position."
   }
 }

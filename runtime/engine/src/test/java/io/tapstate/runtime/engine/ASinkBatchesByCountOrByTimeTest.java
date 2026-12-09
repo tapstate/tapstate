@@ -23,6 +23,8 @@ import java.util.concurrent.CompletionStage;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * A sink writes a stream's rows in batches that close on count or on time: at most {@code max_records} rows,
@@ -201,12 +203,15 @@ class ASinkBatchesByCountOrByTimeTest {
                 .containsExactly("orders=o1");
     }
 
-    @Test
-    void aNativeWriterMustConfirmTheMoveBeforeSubmittingOldKeyReuse() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void aWriterMustConfirmTheMoveBeforeSubmittingOldKeyReuse(boolean singleWriter) throws Exception {
         var writer = new ManualWriter();
         var ack = new RecordingAck();
-        var sink = sink(writer, ack, new ContiguousPrefix(AXES), 32, 20)
-                .withNativeTargets(Map.of("orders", new SinkTarget("orders", List.of("id"))));
+        var sink = sink(writer, ack, new ContiguousPrefix(AXES), 32, 20);
+        var targets = Map.of("orders", new SinkTarget("orders", List.of("id"), singleWriter));
+        if (singleWriter) sink.withSerialMatchFields("copy", targets);
+        else sink.withNativeTargets(targets);
         var move = Envelope.update(2, "orders", Map.of("id", 1), Map.of("id", 2), null)
                 .withPosition(new ChainPosition(new SourceOrder(1, 2), "move"));
         var inbox = inbox(row("orders", 1), move, row("orders", 1));
@@ -237,11 +242,34 @@ class ASinkBatchesByCountOrByTimeTest {
     }
 
     @Test
+    void aSingleWriterChecksEverySelectedRowBeforeWritingAndStillBatchesStableUpdates() throws Exception {
+        var writer = new RecordingWriter();
+        var sink = sink(writer, null, null, 3, 20).withSerialMatchFields("copy",
+                Map.of("orders", new SinkTarget("archive", List.of("tenant", "id"), true)));
+        var partial = Map.<String, Object>of("id", 4);
+        var before = Map.<String, Object>of("tenant", "t", "id", 4);
+        var after = Map.<String, Object>of("tenant", "t", "id", 4, "value", 2);
+        for (var invalid : List.of(Envelope.read(1, "orders", partial, null), Envelope.insert(2, "orders", partial, null),
+                Envelope.delete(3, "orders", partial, null), Envelope.update(4, "orders", partial, after, null),
+                Envelope.update(5, "orders", before, partial, null))) {
+            assertThatThrownBy(() -> sink.process(0, inbox(invalid)))
+                    .isInstanceOfSatisfying(TapstateException.class, e -> {
+                        assertThat(e.code()).isEqualTo(EngineError.ROUTING_KEY_MISSING);
+                        assertThat(e.args()).containsEntry("node", "copy").containsEntry("columns", "tenant, id");
+                    });
+        }
+        assertThat(writer.batches).isEmpty();
+        var stable = Envelope.update(6, "orders", before, after, null);
+        sink.process(0, inbox(stable, stable, stable));
+        assertThat(writer.batches).containsExactly(List.of(4, 4, 4));
+    }
+
+    @Test
     void aWriterFenceFlushesPrecedingRowsAndWaitsForTheirAcceptance() throws Exception {
         var writer = new ManualWriter();
         var confirmed = new ArrayList<SinkLaneAcks.Ticket>();
         var sink = sink(writer, null, null, 32, 20)
-                .withLaneCoordination().withLaneAcknowledgments(confirmed::add);
+                .withLaneCoordination().withLaneAcknowledgments(confirmed::addAll);
         var ticket = laneTicket(1);
         var input = inbox(row("orders", 1), row("orders", 2),
                 new SinkLaneCommand.Fence("old", ticket), row("orders", 3));
@@ -268,7 +296,7 @@ class ASinkBatchesByCountOrByTimeTest {
         var confirmed = new ArrayList<SinkLaneAcks.Ticket>();
         var ack = new RecordingAck();
         var sink = sink(writer, ack, new ContiguousPrefix(AXES), 32, 20)
-                .withLaneCoordination().withLaneAcknowledgments(confirmed::add);
+                .withLaneCoordination().withLaneAcknowledgments(confirmed::addAll);
         sink.process(0, inbox(at("orders", 1), at("orders", 2),
                 new SinkLaneCommand.Fence("old", laneTicket(1))));
         writer.pending.getFirst().complete(new WriteResult(1));
@@ -279,30 +307,104 @@ class ASinkBatchesByCountOrByTimeTest {
         assertThat(ack.calls).isEmpty();
     }
 
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.EnumSource(value = Op.class, names = {"INSERT", "DELETE"})
+    void independentReservedRowsShareAWriteButRequireTheWholeReceipt(Op operation) throws Exception {
+        for (boolean complete : List.of(false, true)) {
+            var writer = new ManualWriter();
+            var confirmed = new ArrayList<SinkLaneAcks.Ticket>();
+            var ack = new RecordingAck();
+            var sink = sink(writer, ack, new ContiguousPrefix(AXES), 2, 20)
+                    .withNativeTargets(Map.of("orders", new SinkTarget("archive", List.of("id"), true)))
+                    .withLaneCoordination().withLaneAcknowledgments(confirmed::addAll);
+            var input = new TestInbox();
+            for (int i = 1; i <= 3; i++) {
+                var row = operation == Op.INSERT ? at("orders", i)
+                        : Envelope.delete(i, "orders", Map.of("id", i), null)
+                                .withPosition(new ChainPosition(new SourceOrder(1, i), "o" + i));
+                input.add(new SinkLaneCommand.Move("lane" + i, row, laneTicket(i)));
+            }
+            sink.process(0, input);
+            assertThat(writer.batches).containsExactly(List.of(1, 2));
+            assertThat(confirmed).isEmpty();
+            writer.pending.getFirst().complete(new WriteResult(complete ? 2 : 1));
+            if (!complete) {
+                assertThatThrownBy(sink::tryProcess).isInstanceOfSatisfying(TapstateException.class,
+                        error -> assertThat(error.code()).isEqualTo(EngineError.KEY_MOVE_WRITE_UNCONFIRMED));
+                assertThat(confirmed).isEmpty();
+                assertThat(ack.calls).isEmpty();
+                continue;
+            }
+            sink.tryProcess();
+            assertThat(confirmed).containsExactly(laneTicket(1), laneTicket(2));
+            sink.process(0, input);
+            writer.completeAll();
+            assertThat(sink.complete()).isTrue();
+            assertThat(writer.batches).containsExactly(List.of(1, 2), List.of(3));
+            assertThat(confirmed).containsExactly(laneTicket(1), laneTicket(2), laneTicket(3));
+        }
+    }
+
     @Test
-    void aNativeLaneMoveIsIsolatedAndAcknowledgedAfterItsWrite() throws Exception {
+    void aReservationBatchStopsAtAWriterFenceAndAnActualKeyMove() throws Exception {
+        var writer = new RecordingWriter();
+        var confirmed = new ArrayList<SinkLaneAcks.Ticket>();
+        var sink = sink(writer, null, null, 32, 20)
+                .withNativeTargets(Map.of("orders", new SinkTarget("archive", List.of("id"), true)))
+                .withLaneCoordination().withLaneAcknowledgments(confirmed::addAll);
+        var otherRouter = new SinkLaneAcks.Ticket(laneTicket(1).member(), UUID.randomUUID(), 1);
+        var changed = Envelope.update(5, "orders", Map.of("id", 5), Map.of("id", 6), null);
+        var input = inbox(new SinkLaneCommand.Move("a", row("orders", 1), laneTicket(1)),
+                new SinkLaneCommand.Move("b", row("orders", 2), laneTicket(2)),
+                new SinkLaneCommand.Fence("c", laneTicket(3)),
+                new SinkLaneCommand.Move("d", row("orders", 4), laneTicket(4)),
+                new SinkLaneCommand.Move("e", changed, laneTicket(5)),
+                new SinkLaneCommand.Move("f", row("orders", 7), laneTicket(6)),
+                new SinkLaneCommand.Move("g", row("orders", 8), otherRouter));
+        for (int i = 0; i < 7 && !input.isEmpty(); i++) sink.process(0, input);
+        assertThat(input.isEmpty()).isTrue();
+        assertThat(sink.complete()).isTrue();
+        assertThat(writer.batches).containsExactly(List.of(1, 2), List.of(4), List.of(6), List.of(7), List.of(8));
+        assertThat(confirmed).containsExactly(laneTicket(1), laneTicket(2), laneTicket(3),
+                laneTicket(4), laneTicket(5), laneTicket(6), otherRouter);
+    }
+
+    @Test
+    void aConfirmedLaneMoveKeepsIndependentCdcRowsInTheirOrdinaryBatch() throws Exception {
         var writer = new ManualWriter();
         var confirmed = new ArrayList<SinkLaneAcks.Ticket>();
         var sink = sink(writer, null, null, 32, 20)
-                .withLaneCoordination().withLaneAcknowledgments(confirmed::add);
+                .withLaneCoordination().withLaneAcknowledgments(confirmed::addAll);
         var ticket = laneTicket(2);
         var move = Envelope.update(2, "orders", Map.of("id", 1), Map.of("id", 2), null);
-        var input = inbox(row("orders", 4), new SinkLaneCommand.Move("new", move, ticket), row("orders", 1));
+        var left = Envelope.update(1, "orders", Map.of("id", 4), Map.of("id", 4), null);
+        var right = Envelope.update(3, "orders", Map.of("id", 5), Map.of("id", 5), null);
+        var input = inbox(left, new SinkLaneCommand.Move("new", move, ticket), right);
 
         sink.process(0, input);
-        assertThat(writer.batches).containsExactly(List.of(4));
+        assertThat(writer.batches).containsExactly(List.of(2));
         assertThat(confirmed).isEmpty();
         writer.pending.getFirst().complete(new WriteResult(1));
-        sink.tryProcess();
-        assertThat(writer.batches).containsExactly(List.of(4), List.of(2));
-        assertThat(confirmed).isEmpty();
-        writer.pending.getLast().complete(new WriteResult(1));
         sink.tryProcess();
         assertThat(confirmed).containsExactly(ticket);
         sink.process(0, input);
         elapse(20);
         sink.tryProcess();
-        assertThat(writer.batches).containsExactly(List.of(4), List.of(2), List.of(1));
+        assertThat(writer.batches).containsExactly(List.of(2), List.of(4, 5));
+    }
+
+    @Test
+    void aCoordinatedMoveStillWaitsForAnEarlierSnapshotRowOnItsWriter() throws Exception {
+        var writer = new ManualWriter();
+        var sink = sink(writer, null, null, 32, 20)
+                .withLaneCoordination().withLaneAcknowledgments(ignored -> {});
+        var snapshot = Envelope.read(1, "orders", Map.of("id", 4), null);
+        var move = Envelope.update(2, "orders", Map.of("id", 1), Map.of("id", 2), null);
+        sink.process(0, inbox(snapshot, new SinkLaneCommand.Move("new", move, laneTicket(2))));
+        assertThat(writer.batches).containsExactly(List.of(4));
+        writer.completeAll();
+        sink.tryProcess();
+        assertThat(writer.batches).containsExactly(List.of(4), List.of(2));
     }
 
     @Test
@@ -312,7 +414,7 @@ class ASinkBatchesByCountOrByTimeTest {
             var confirmed = new ArrayList<SinkLaneAcks.Ticket>();
             var ack = new RecordingAck();
             var sink = sink(writer, ack, new ContiguousPrefix(AXES), 32, 20)
-                    .withLaneCoordination().withLaneAcknowledgments(confirmed::add);
+                    .withLaneCoordination().withLaneAcknowledgments(confirmed::addAll);
             var move = Envelope.update(2, "orders", Map.of("id", 1), Map.of("id", 2), null)
                     .withPosition(new ChainPosition(new SourceOrder(1, 2), "move"));
             var input = inbox(new SinkLaneCommand.Move("new", move, laneTicket(2)), row("orders", 1));
@@ -348,7 +450,7 @@ class ASinkBatchesByCountOrByTimeTest {
             @Override public void close() {}
         };
         var sink = sink(writer, null, null, 32, 20)
-                .withLaneCoordination().withLaneAcknowledgments(confirmed::add);
+                .withLaneCoordination().withLaneAcknowledgments(confirmed::addAll);
         var ticket = laneTicket(1);
         var input = inbox(row("orders", 1), Envelope.ddl(2, "orders", Map.of()),
                 row("orders", 3), new SinkLaneCommand.Fence("old", ticket));
@@ -416,7 +518,8 @@ class ASinkBatchesByCountOrByTimeTest {
 
         @Override
         public CompletionStage<WriteResult> write(List<Envelope> records) {
-            batches.add(records.stream().map(record -> record.after().get("id")).toList());
+            batches.add(records.stream().map(record ->
+                    (record.op() == Op.DELETE ? record.before() : record.after()).get("id")).toList());
             streams.add(records.get(0).src());
             CompletableFuture<WriteResult> future = new CompletableFuture<>();
             pending.add(future);

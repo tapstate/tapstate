@@ -457,8 +457,8 @@ def summary(result, repository):
                   "Backlog completion includes writes for the initial backlog and incoming changes covered "
                   "by the completion interval.", "",
                   "| Case | Profile | Repeats | Execution | Comparison | Evidence qualification | "
-                  "Covered measurements | Avg confirmed target rate |",
-                  "|---|---|---:|---|---|---|---|---:|"])
+                  "Configured OP heap (MiB) | Covered measurements | Avg confirmed target rate |",
+                  "|---|---|---:|---|---|---|---:|---|---:|"])
     for case_id in result["selected_ids"]:
         context = result["case_context"].get(case_id, {})
         case = result["case_verdicts"].get(case_id, {})
@@ -469,21 +469,29 @@ def summary(result, repository):
         }
         lines.append(table(f"{case_id}@{context.get('version', '-')}", context.get("profile"), context.get("repeats"),
                            case.get("execution"), case.get("comparison"), case.get("comparison_reasons") or "-",
+                           context.get("effective_load", {}).get("op_heap_limit_mib"),
                            measurements or None, sync_rate_label(rates.get(case_id, {}), context.get("repeats"))))
     lines.extend(["", "</details>"])
     pressure_rows = [(row, check) for row in result["results"] for check in row.get("pressure_checks", [])]
     if pressure_rows:
         lines.extend(["", "<details><summary>Fixed CDC pressure</summary>", "",
                       "The offered rate is the configured source change rate. The actual rate divides "
-                      "committed source business changes by the listed CDC window in seconds.", "",
+                      "committed source business changes by the listed CDC window in seconds. "
+                      "Recovery measures time from a sampled breach to the first sample back within the lag reference. "
+                      "An open breach remains an incomplete recovery observation at the end of the window.", "",
                       "| Case | Repeat | Arm / cycle | Offered source changes/s | "
-                      "Actual committed source changes/s | CDC window (s) | Peak lag | Result |",
-                      "|---|---:|---|---:|---:|---:|---:|---|"])
+                      "Actual committed source changes/s | CDC window (s) | Peak lag | "
+                      "Longest observed recovery (ms) | Recovery reference (ms) | "
+                      "Longest sustained breach (ms) | Breach open at window end | Performance verdict |",
+                      "|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---|---|"])
         for row, check in pressure_rows:
             actual = check.get("achieved_per_second")
+            pending = check.get("recovery_pending")
             lines.append(table(row["case_id"], row["repeat"], f"{check['arm']} / {check.get('cycle', '-')} {check.get('phase', '')}",
                                check.get("offered_per_second", "-"), round(actual, 2) if actual is not None else None,
-                               check.get("seconds", "-"), check.get("peak_lag", "-"), check["status"]))
+                               check.get("seconds", "-"), check.get("peak_lag", "-"),
+                               check.get("longest_recovery_ms"), check.get("recovery_limit_ms"),
+                               check.get("longest_breach_ms"), {True: "yes", False: "no"}.get(pending), check["status"]))
         lines.extend(["", "</details>"])
     lines.extend(execution_failures(result, repository, run_id))
     lines.extend(other_execution_outcomes(result, repository, run_id))

@@ -142,6 +142,29 @@ class EveryChangeOfARowIsRoutedByTheRowItChangesTest {
                 .isEqualTo(RoutingKeys.keyOf("step", keys, Envelope.insert(1L, "orders", row("eu", 7, "new"), null)));
     }
 
+    @Test
+    void aSelectedTargetRequiresTheCompleteEarlierCompositeKeyInEitherRoutingMode() {
+        var partial = Map.<String, Object>of("id", 7);
+        var later = row("eu", 7, "paid");
+        var update = Envelope.update(1L, "orders", partial, later, null);
+        for (boolean byTable : List.of(false, true)) {
+            var selected = RoutingKeys.forSink("sink", Map.of(
+                    "orders", new SinkTarget("orders", REGION_AND_ID, true)), byTable);
+            TapstateException refused = catchThrowableOfType(TapstateException.class,
+                    () -> selected.apply(update));
+            assertThat(refused.code()).isEqualTo(EngineError.ROUTING_KEY_MISSING);
+            assertThat(refused.args()).containsEntry("node", "sink").containsEntry("stream", "orders")
+                    .containsEntry("columns", "region, id");
+            assertThat(selected.apply(Envelope.delete(2L, "orders", later, null)))
+                    .isEqualTo(selected.apply(Envelope.insert(3L, "orders", later, null)));
+
+            var inferred = RoutingKeys.forSink("sink", Map.of(
+                    "orders", new SinkTarget("orders", REGION_AND_ID)), byTable);
+            assertThat(inferred.apply(update))
+                    .isEqualTo(inferred.apply(Envelope.insert(3L, "orders", later, null)));
+        }
+    }
+
     private static Map<String, Object> row(String region, int id, String status) {
         Map<String, Object> row = new LinkedHashMap<>();
         row.put("region", region);

@@ -1,5 +1,6 @@
 package io.tapstate.spi.store;
 
+import java.util.List;
 import java.util.Optional;
 
 /**
@@ -14,6 +15,16 @@ import java.util.Optional;
  * empty when none has been discovered.
  */
 public interface SchemaStore {
+
+    /** Committed discoveries made after subscription. Reconcile existing drafts when a subscription reopens. */
+    default PublicationFeed watchPublications() {
+        throw new UnsupportedOperationException("source discovery notifications unavailable");
+    }
+
+    interface PublicationFeed extends AutoCloseable {
+        List<String> poll();
+        @Override void close();
+    }
 
     /** Upserts the discovery envelope for its connection id; latest-only, a re-discovery overwrites. */
     void save(DiscoveredSourceModel discovered);

@@ -68,7 +68,7 @@ final class MongoLocalNestWrites {
                 .append("_id.cacheIncarnation", scope.cacheIncarnation()));
     }
 
-    private static Document placements(PipelineIntentScope scope) {
+    static Document placements(PipelineIntentScope scope) {
         var filter = new Document();
         MongoPipelinePreparationFacts.scope(scope).forEach((key, value) -> filter.put("_id.scope." + key, value));
         return filter;

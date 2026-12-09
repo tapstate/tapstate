@@ -187,6 +187,24 @@ class AtlasPdkSourcePermissionsIT {
                     Await.until("replacement replays the original checkpoint key and time exactly once", TIMEOUT,
                             () -> runtime.replayedRejectedRun() && expected.stream().allMatch(name -> runtime.productEventCount(name) == 1),
                             () -> expected.stream().map(name -> name + "=" + runtime.productEventCount(name)).toList().toString());
+                    var starts = runtime.productPayloads("task_run_start");
+                    assertThat(starts).as("both accepted Starts have their own attempt").hasSize(2);
+                    var first = runtime.productPayloads("task_run_failed").getFirst();
+                    var retry = runtime.productPayloads("task_run_success").getFirst();
+                    assertThat(first.get("operation_id")).isInstanceOf(String.class).isEqualTo(retry.get("operation_id"));
+                    assertThat(first.get("attempt_id")).isInstanceOf(String.class).isNotEqualTo(retry.get("attempt_id"));
+                    assertThat(first.get("retry_count")).isEqualTo(0L);
+                    assertThat(retry.get("retry_count")).isEqualTo(1L);
+                    assertThat(starts).allSatisfy(start -> {
+                        var terminal = start.get("retry_count").equals(0L) ? first : retry;
+                        assertThat(start.get("attempt_id")).isEqualTo(terminal.get("attempt_id"));
+                        assertThat(start.get("operation_id")).isEqualTo(terminal.get("operation_id"));
+                        assertThat(start.get("source_type")).isEqualTo("mongodb");
+                        assertThat(start.get("connector_type")).isEqualTo(CONNECTOR);
+                    });
+                    assertThat(first.get("duration_ms")).isInstanceOfSatisfying(Number.class,
+                            duration -> assertThat(duration.longValue()).isNotNegative());
+                    assertThat(List.of(first, retry).toString()).doesNotContain(PASSWORD, source, target, pipeline);
                 }
                 assertThat(runtime.activationRequests()).as("terminal replay sends only the run result").isEqualTo(liveActivations);
             }

@@ -66,6 +66,7 @@ class SystemCollectionsGatesTest {
         expectedResources.add(SystemCollections.SRS_REPLICA_ROWS_RESOURCE_ID);
         expectedResources.addAll(Set.of("local.installation", "local.connector-cache", "local.connector-support-snapshot", "local.connector-install-record", "local.connector-installed-artifact", "local.op-controller-preferences",
                 "temporary.connector-registration", "temporary.connector-trust", "temporary.connector-download", "temporary.validation-sort",
+                "temporary.nest-key-candidates",
                 "user.cli-context", "user.cli-auth", "user.workspace", "user.local-stack", "user.alias-links", "build.catalog"));
         assertThat(rows.keySet()).containsExactlyInAnyOrderElementsOf(expectedResources);
         // Every declaration, including file resources, retains its contract and bytecode-owner checks.

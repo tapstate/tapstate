@@ -142,6 +142,7 @@ public final class MongoStorePort implements StorePort {
     private final ClusterMembershipStore clusterMembership;
     private final SrsMetaStore meta;
     private final SrsLogStore srsLog;
+    private final io.tapstate.spi.store.DraftModelStore draftModels;
     private final DerivedSchemaStore derivedSchemas;
     private final KeyedStateStore keyedState;
     private final NestDeadLetterStore nestDeadLetters;
@@ -171,7 +172,7 @@ public final class MongoStorePort implements StorePort {
                 SystemCollections.WORKLOAD_CLAIMS.on(database));
         this.desired = new MongoDesiredStore(SystemCollections.PIPELINE_DESIRED.on(database));
         this.catalog = new MongoCatalogStore(SystemCollections.CONNECTIONS.on(database));
-        this.schemas = new MongoSchemaStore(SystemCollections.SOURCE_SCHEMAS.on(database));
+        this.schemas = new MongoSchemaStore(SystemCollections.SOURCE_SCHEMAS.on(database), connection.modelWatchTiming());
         this.connectors = new MongoConnectorRegistry(connection.client(), database);
         this.connectorCatalog = new MongoConnectorCatalogStore(SystemCollections.CONNECTOR_CATALOG.on(database));
         this.connectorSpecs = new MongoConnectorSpecStore(SystemCollections.CONNECTOR_SPECS.on(database));
@@ -189,6 +190,7 @@ public final class MongoStorePort implements StorePort {
         this.srsLog = new MongoSrsLogStore(
                 connection.client(), SystemCollections.SRS_LOG.on(database),
                 SystemCollections.WORKLOAD_CLAIMS.on(database));
+        this.draftModels = new MongoDraftModelStore(connection.client(), SystemCollections.DERIVED_SCHEMAS.on(database));
         this.derivedSchemas = new MongoDerivedSchemaStore(SystemCollections.DERIVED_SCHEMAS.on(database));
         // Operator state alone sits in its configured database on the same client. Same connection, same
         // credentials, same lifecycle - a different database. What that operator could not assemble goes
@@ -199,7 +201,8 @@ public final class MongoStorePort implements StorePort {
         this.keyedState = defaultState.state();
         this.nestDeadLetters = defaultState.deadLetters();
         this.drafts = new MongoPipelineDraftStore(connection.client(),
-                SystemCollections.PIPELINE_DRAFTS.on(database), SystemCollections.ARTIFACTS.on(database));
+                SystemCollections.PIPELINE_DRAFTS.on(database), SystemCollections.ARTIFACTS.on(database),
+                connection.modelWatchTiming());
     }
 
     static String requireOperatorStateDatabase(String name, String controlDatabase) {
@@ -313,6 +316,9 @@ public final class MongoStorePort implements StorePort {
     public int endTransactionsLeftOpenBy(String processId) {
         return connection.endTransactionsLeftOpenBy(processId);
     }
+
+    @Override
+    public io.tapstate.spi.store.DraftModelStore draftModels() { return draftModels; }
 
     @Override
     public DerivedSchemaStore derivedSchemas() {

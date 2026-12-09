@@ -436,7 +436,8 @@ public final class NestDag {
         return new NestVertexSupplier(spec, slots, stores, deadLetter, outputStream,
                 axes, chainsByOrdinal, binding.replayFloor(), binding.settings(), binding.clock(), sending,
                 topology.lookups(), binding.settleMissingReferencesOnComplete(),
-                lookupSnapshots(topology, binding, frontier));
+                lookupSnapshots(topology, binding, frontier),
+                binding.compiledPlan().map(plan -> plan.steps().get(outputStream)).orElse(null));
     }
 
     private static Map<String, LookupSnapshot> lookupSnapshots(
@@ -595,6 +596,8 @@ public final class NestDag {
         private final List<NestLookup> lookups;
         private final boolean settleMissingReferencesOnComplete;
         private final Map<String, LookupSnapshot> lookupSnapshots;
+        private final List<NestBinding.OutputTarget> outputs;
+        private final List<NestBinding.OutputStage> stages;
         private transient ReplayFloor floor;
         private transient NestBinding.NestStores bound;
         private transient NestDeadLetter boundDeadLetter;
@@ -603,7 +606,10 @@ public final class NestDag {
                 NestDeadLetter deadLetter, String outputStream, ChainAxes axes,
                 Map<Integer, List<String>> chainsByOrdinal, ReplayFloorFactory replayFloor,
                 NestSettings settings, NestClock clock, NestSendPolicy sending, List<NestLookup> lookups,
-                boolean settleMissingReferencesOnComplete, Map<String, LookupSnapshot> lookupSnapshots) {
+                boolean settleMissingReferencesOnComplete, Map<String, LookupSnapshot> lookupSnapshots,
+                NestBinding.CompiledStep plan) {
+            this.outputs = plan == null ? List.of() : plan.outputs();
+            this.stages = plan == null ? List.of() : plan.stages();
             this.lookups = lookups;
             this.clock = clock;
             this.sending = sending;
@@ -640,7 +646,8 @@ public final class NestDag {
                         ? new AssemblerProcessor(spec, slots, bound.forAssembler(spec), outputStream,
                                 axes, chainsByOrdinal, floor, settings, clock, sending,
                                 bound.forParking(spec), boundDeadLetter, referenced(),
-                                settleMissingReferencesOnComplete, lookupSnapshots).withRootHandoverTransport(member)
+                                settleMissingReferencesOnComplete, lookupSnapshots).withOutputTargets(outputs)
+                                .withOutputStages(stages).withRootHandoverTransport(member)
                         : new ResolverProcessor(spec, bound.forResolver(spec), boundDeadLetter, axes,
                                 chainsByOrdinal, floor, clock, settings, bound.forParking(spec)));
             }

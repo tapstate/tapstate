@@ -82,6 +82,7 @@ final class MongoPipelineStateRebuilds implements PipelineStateRebuilds {
                 return winner;
             }
             if (state.phase() != PipelineStateMapping.Phase.ACTIVE) throw fenced();
+            intents.requirePermitFreeIntent(session, state.pipelineId(), null);
             var previous = MongoPipelinePreparationFacts.decode(state.pipelineId(), mapping, clusterId);
             if (previous.phase() != PipelinePreparation.Phase.COMPLETE || !original.originalScope().equals(previous.scope())) throw fenced();
             requireCompletedPrior(mapping, previous);
@@ -162,6 +163,11 @@ final class MongoPipelineStateRebuilds implements PipelineStateRebuilds {
             var removed = new Document("cacheRecovery", "").append("sharedRecovery", "");
             var updated = new Document("stateGeneration", target.stateGeneration()).append("phase", "ACTIVE")
                     .append("cachePreparation", MongoPipelinePreparationFacts.encode(result)).append("stateRebuild", annex);
+            var tracking = MongoPipelineRunAttempt.attach(mapping, pending.request.intent()).runAttempt();
+            if (tracking != null) {
+                updated.append(MongoPipelineRunAttempt.FIELD,
+                        MongoPipelineRunAttempt.mapping(tracking, target.stateGeneration(), intentRevision));
+            }
             var desired = pending.request.intent().desired();
             if (desired.purgeState()) {
                 if (desired.targetState() == io.tapstate.core.lifecycle.PipelineState.RUNNING) {

@@ -15,6 +15,7 @@ import io.tapdata.entity.schema.TapTable;
 import io.tapdata.pdk.apis.functions.connector.target.WriteRecordFunction;
 import io.tapstate.spi.sink.TargetTable;
 import io.tapstate.spi.sink.TargetKeyConstraints;
+import java.util.List;
 import java.util.Map;
 
 /**
@@ -37,8 +38,11 @@ public final class PdkSinkPort implements SinkPort {
 
     private io.tapstate.spi.capture.SourceOperationObserver operationObserver=io.tapstate.spi.capture.SourceOperationObserver.NONE;
     private java.util.function.Supplier<io.tapstate.spi.capture.SourceOperationObserver> sharedInitialization=()->operationObserver;
+    private MongoCatalogFallback catalogFallback;
     public PdkSinkPort withSharedInitialization(java.util.function.Supplier<io.tapstate.spi.capture.SourceOperationObserver> observer){sharedInitialization=Objects.requireNonNull(observer);return this;}
     public PdkSinkPort withOperationObserver(io.tapstate.spi.capture.SourceOperationObserver observer){operationObserver=Objects.requireNonNull(observer);return this;}
+    /** Fallback catalog reader used when a MongoDB server restricts {@code $listCatalog}. */
+    public PdkSinkPort withCatalogFallback(MongoCatalogFallback fallback){catalogFallback=fallback;return this;}
     private void operation(io.tapstate.spi.capture.SourceOperationObserver.Capability capability,Throwable failure){report(operationObserver,capability,failure);}
     private void report(io.tapstate.spi.capture.SourceOperationObserver observer,io.tapstate.spi.capture.SourceOperationObserver.Capability capability,Throwable failure){
         try{observer.completed(capability,failure);}catch(RuntimeException unavailable){org.slf4j.LoggerFactory.getLogger(getClass()).warn("Target operation collection is degraded");}
@@ -51,7 +55,8 @@ public final class PdkSinkPort implements SinkPort {
     /** The exact assessed models frozen into this run's preparation roster, separate from input lineage. */
     public PdkSinkPort withTargetIdentities(Map<String, TargetIdentityPlan> identities) {
         return new PdkSinkPort(provisioner, stateStore, sharing, purpose, noteScopes, execution, preparations,
-                Objects.requireNonNull(identities, "identities")).withOperationObserver(operationObserver).withSharedInitialization(sharedInitialization);
+                Objects.requireNonNull(identities, "identities")).withOperationObserver(operationObserver)
+                .withSharedInitialization(sharedInitialization).withCatalogFallback(catalogFallback);
     }
 
     /** Configured writes use already prepared CONFIG notes and the caller's fixed run authority. */
@@ -165,7 +170,12 @@ public final class PdkSinkPort implements SinkPort {
         }
         PdkConnector connector = sharing.acquire(config.node(), purpose, config.connectorId(), ref, identity,
                 () -> started(config, ref, drive));
-        Runnable letGo = () -> sharing.release(config.node(), purpose, config.connectorId(), ref, identity);
+        var released = new java.util.concurrent.atomic.AtomicBoolean();
+        Runnable letGo = () -> {
+            if (released.compareAndSet(false, true)) {
+                sharing.release(config.node(), purpose, config.connectorId(), ref, identity);
+            }
+        };
         try {
             return writerOver(connector, config, targets, letGo);
         } catch (Throwable t) {
@@ -184,14 +194,32 @@ public final class PdkSinkPort implements SinkPort {
     private PdkSinkWriter writerOver(PdkConnector connector, SinkConfig config, Map<String, TargetTable> targets,
             Runnable letGo) {
         WriteRecordFunction write = requireWriteFunction(connector.functions().getWriteRecordFunction());
+        PdkSinkWriter writer = new PdkSinkWriter(connector, write, config, targets, stateStore, true, letGo, purpose,preparations,plannedIdentities,operationObserver);
         try {
-            PdkSinkWriter writer = new PdkSinkWriter(connector, write, config, targets, stateStore, true, letGo, purpose,preparations,plannedIdentities,operationObserver);
+            writer.withCatalogFallback(catalogFallback);
             writer.prepareTargets();
             return writer;
-        } catch (TapstateException e) {
-            throw e;
         } catch (Throwable t) {
-            throw PdkSinkWriter.writeFailed(connector.connectorId(), t);
+            throw closeOnOpenFailure(connector, writer, t);
+        }
+    }
+
+    private static TapstateException closeOnOpenFailure(PdkConnector connector, PdkSinkWriter writer, Throwable t) {
+        Throwable primary = t;
+        try {
+            TapstateException failure = t instanceof TapstateException e
+                    ? e : PdkSinkWriter.writeFailed(connector.connectorId(), t);
+            primary = failure;
+            return failure;
+        } catch (Throwable unwrapped) {
+            primary = unwrapped;
+            throw unwrapped;
+        } finally {
+            try {
+                writer.close();
+            } catch (RuntimeException closeFailure) {
+                primary.addSuppressed(closeFailure);
+            }
         }
     }
 
@@ -223,6 +251,32 @@ public final class PdkSinkPort implements SinkPort {
      * as it was when each writer prepared its own tables.
      */
     public void prepare(SinkConfig config, Map<String, TargetTable> targets) {
+        prepare(config, targets, Map.of());
+    }
+
+    /** Verify selected keys on existing tables before performing any full-load preparation. */
+    public void prepare(SinkConfig config, Map<String, TargetTable> targets,
+            Map<String, java.util.function.Consumer<TargetKeyConstraints>> selectedKeys) {
+        prepare(config, targets, selectedKeys, java.util.Set.of(), PreparationPass.COMPLETE);
+    }
+
+    /** Creates and verifies missing selected tables; leaves all existing data in place. */
+    public java.util.Set<String> verifySelectedTables(SinkConfig config, Map<String, TargetTable> targets,
+            Map<String, java.util.function.Consumer<TargetKeyConstraints>> selectedKeys) {
+        return prepare(config, targets, selectedKeys, java.util.Set.of(), PreparationPass.VERIFY);
+    }
+
+    /** A table created during cross-sink verification must never subsequently be treated as due for a clear. */
+    public void finishVerifiedPreparation(SinkConfig config, Map<String, TargetTable> targets,
+            Map<String, java.util.function.Consumer<TargetKeyConstraints>> selectedKeys, java.util.Set<String> created) {
+        prepare(config, targets, selectedKeys, created, PreparationPass.FINISH);
+    }
+
+    private enum PreparationPass { COMPLETE, VERIFY, FINISH }
+
+    private java.util.Set<String> prepare(SinkConfig config, Map<String, TargetTable> targets,
+            Map<String, java.util.function.Consumer<TargetKeyConstraints>> selectedKeys,
+            java.util.Set<String> alreadyPrepared, PreparationPass pass) {
         requireInputs(config);requireActive();
         requireDeferredSupport(config, targets);
         ConnectorRef ref = provisioner.resolve(config.connectorId());
@@ -232,7 +286,7 @@ public final class PdkSinkPort implements SinkPort {
                 config.connectorId(), ref, config.settings(),
                 config.node(), stateStore, null, drive.scopes(), purpose);
         try {
-            connector.underLoader(() -> {
+            return connector.underLoader(() -> {
                 initialize(connector);
                 PdkTargetPreparation preparation = new PdkTargetPreparation(connector.connectorId(),
                         connector.context(), connector.functions(), config.onFullLoad(), config.fullLoad(),
@@ -240,15 +294,38 @@ public final class PdkSinkPort implements SinkPort {
                 Map<String, TargetIdentityPlan> identities = PdkTargetIdentityPlanner.assess(connector, config, targets,operationObserver);
                 identities.values().forEach(TargetIdentityProjection::requireUsable);
                 PdkTargetIdentityPlanner.requireSame(config, plannedIdentities, identities);
-                for (TargetIdentityPlan identity : identities.values()) {
-                    TargetTable target = identity.target();
-                    if (target.hasDeferredDecimal()) continue;
-                    TapTable table = TargetTapTable.build(target);
-                    connector.resolveTargetTypes(table);
-                    preparation.prepare(target, table);
+                var missing = selectedKeys.isEmpty() ? java.util.Set.<String>of()
+                        : PdkSinkKeyConstraints.checkExisting(connector, targets, selectedKeys, preparations,
+                                pass == PreparationPass.FINISH, catalogFallback);
+                if (pass != PreparationPass.FINISH && !selectedKeys.isEmpty()
+                        && !(config.fullLoad() && config.onFullLoad() == io.tapstate.spi.sink.OnFullLoad.CLEAR)) {
+                    var existing = selectedKeys.keySet().stream().map(targets::get)
+                            .filter(target -> target.matchFields() != null && !missing.contains(target.name()))
+                            .distinct().toList();
+                    PdkSinkKeyConstraints.verifyStoredKeys(connector, existing, preparations);
+                }
+                var created = new java.util.HashSet<String>();
+                if (!missing.isEmpty()) {
+                    for (var identity : identities.values()) {
+                        var target = identity.target();
+                        if (missing.contains(target.name()) && !target.hasDeferredDecimal()) {
+                            prepareTable(connector, preparation, target, true);
+                            created.add(target.name());
+                        }
+                    }
+                    if (!created.isEmpty()) {
+                        PdkSinkKeyConstraints.checkCatalogs(connector, targets, selectedKeys, created::contains, catalogFallback);
+                    }
+                }
+                if (pass == PreparationPass.VERIFY) return java.util.Set.copyOf(created);
+                for (var identity : identities.values()) {
+                    var target = identity.target();
+                    if (!missing.contains(target.name()) && !alreadyPrepared.contains(target.name())) {
+                        prepareTable(connector, preparation, target, false);
+                    }
                 }
                 PdkTargetIdentityPlanner.verifyEagerTargets(connector, config, targets, identities, operationObserver);
-                return null;
+                return java.util.Set.copyOf(created);
             });
         } catch (TapstateException e) {
             throw e;
@@ -259,6 +336,15 @@ public final class PdkSinkPort implements SinkPort {
         }
     }
 
+    private static void prepareTable(PdkConnector connector, PdkTargetPreparation preparation,
+            TargetTable target, boolean wasMissing) throws Throwable {
+        if (target.hasDeferredDecimal()) return;
+        TapTable table = TargetTapTable.build(target);
+        connector.resolveTargetTypes(table);
+        if (wasMissing) preparation.prepareMissing(target, table);
+        else preparation.prepare(target, table);
+    }
+
     private void requireDeferredSupport(SinkConfig config, Map<String, TargetTable> targets) {
         if (targets.values().stream().anyMatch(TargetTable::hasDeferredDecimal)
                 && (preparations == null || !PdkTargetIdentityPlanner.hasFlexibleColumns(config.connectorId()))) {
@@ -267,7 +353,7 @@ public final class PdkSinkPort implements SinkPort {
         }
     }
 
-    /** Reads target equality once, after preparation, for this execution's parallel write routing. */
+    /** Reads each physical catalog once and checks equality against each stream's own model. */
     public Map<String, TargetKeyConstraints> inspectTargetConstraints(
             SinkConfig config, Map<String, TargetTable> targets) {
         return inspectTargetConstraints(config, targets, null);
@@ -284,35 +370,36 @@ public final class PdkSinkPort implements SinkPort {
         try {
             return connector.underLoader(() -> {
                 initialize(connector);
-                var byTable = new java.util.LinkedHashMap<String, TargetKeyConstraints>();
+                var byTable = new java.util.LinkedHashMap<String, List<Map<Object, Object>>>();
                 var byStream = new java.util.LinkedHashMap<String, TargetKeyConstraints>();
                 for (var entry : targets.entrySet()) {
                     TargetTable target = entry.getValue();
-                    var evidence = byTable.get(target.name());
-                    if (evidence == null) {
+                    var catalog = byTable.get(target.name());
+                    if (catalog == null) {
                         try {
-                            evidence = PdkSinkKeyConstraints.read(connector, target);
+                            catalog = PdkSinkKeyConstraints.readCatalog(connector, target.name(), catalogFallback);
                         } catch (InterruptedException interrupted) {
                             Thread.currentThread().interrupt();
                             throw interrupted;
                         } catch (Exception unavailable) {
                             // Unsupported server catalogs provide no proof to the ordering protocol.
+                            catalog = List.of();
+                        }
+                        connector.requireActive();
+                        byTable.put(target.name(), catalog);
+                    }
+                    var evidence = PdkSinkKeyConstraints.mongo(catalog, target);
+                    if (evidence.uniqueKeys().isEmpty() && exactCopyKey != null
+                            && exactCopyKey.equals(verifiedFieldRemovalKey(config.connectorId(), ref.contentHash()))) {
+                        try {
+                            evidence = PdkSinkKeyConstraints.inspectPrimaryOnly(connector, target, exactCopyKey);
+                        } catch (InterruptedException interrupted) {
+                            Thread.currentThread().interrupt();
+                            throw interrupted;
+                        } catch (Exception unavailable) {
                             evidence = TargetKeyConstraints.unknown();
                         }
                         connector.requireActive();
-                        if (evidence.uniqueKeys().isEmpty() && exactCopyKey != null
-                                && exactCopyKey.equals(verifiedFieldRemovalKey(config.connectorId(), ref.contentHash()))) {
-                            try {
-                                evidence = PdkSinkKeyConstraints.inspectPrimaryOnly(connector, target, exactCopyKey);
-                            } catch (InterruptedException interrupted) {
-                                Thread.currentThread().interrupt();
-                                throw interrupted;
-                            } catch (Exception unavailable) {
-                                evidence = TargetKeyConstraints.unknown();
-                            }
-                            connector.requireActive();
-                        }
-                        byTable.put(target.name(), evidence);
                     }
                     byStream.put(entry.getKey(), evidence);
                 }
@@ -367,22 +454,26 @@ public final class PdkSinkPort implements SinkPort {
             connector.close();
             throw e;
         }
+        PdkSinkWriter writer;
         try {
             connector.underLoader(() -> {
                 initialize(connector);
                 return null;
             });
-            PdkSinkWriter writer = new PdkSinkWriter(connector, write, config, targets, stateStore, preparedAhead, null, purpose,preparations,plannedIdentities,operationObserver);
+            writer = new PdkSinkWriter(connector, write, config, targets, stateStore, preparedAhead, null, purpose,preparations,plannedIdentities,operationObserver);
+        } catch (Throwable t) {
+            operationObserver.close();
+            connector.stopQuietly();
+            connector.close();
+            if (t instanceof TapstateException e) throw e;
+            throw PdkSinkWriter.writeFailed(connector.connectorId(), t);
+        }
+        try {
+            writer.withCatalogFallback(catalogFallback);
             writer.prepareTargets();
             return writer;
-        } catch (TapstateException e) {
-            operationObserver.close();connector.stopQuietly();
-            connector.close();
-            throw e;
         } catch (Throwable t) {
-            operationObserver.close();connector.stopQuietly();
-            connector.close();
-            throw PdkSinkWriter.writeFailed(connector.connectorId(), t);
+            throw closeOnOpenFailure(connector, writer, t);
         }
     }
 

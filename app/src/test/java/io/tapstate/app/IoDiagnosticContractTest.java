@@ -30,13 +30,20 @@ class IoDiagnosticContractTest {
         var sharedCdcStartCheckpointUnproven = IoError.SHARED_CDC_START_CHECKPOINT_UNPROVEN;
         assertThat(sharedCdcStartCheckpointUnproven.code()).isEqualTo("TS0480049");
         assertThat(sharedCdcStartCheckpointUnproven.placeholders()).containsExactly("chain");
+        var matchChange = IoError.SYNC_MATCH_CHANGE_UNVERIFIED;
+        assertThat(matchChange.code()).isEqualTo("TS0480050");
+        assertThat(matchChange.placeholders()).containsExactlyInAnyOrder("pipeline", "node", "table");
+        var nestReplacementCapacity = IoError.NEST_REPLACEMENT_CAPACITY;
+        assertThat(nestReplacementCapacity.code()).isEqualTo("TS0480051");
+        assertThat(nestReplacementCapacity.placeholders())
+                .containsExactlyInAnyOrder("pipeline", "target", "roots", "maxRoots", "bytes", "maxBytes");
         var codesWithoutHistoricalAliases = Set.of(commitOutcomeUnknown, keyMoveUncertain,
                 IoError.KEY_MOVE_NOT_INSTALLED, clearUnproven, captureConflict, clearedStartVersionConflict,
-                clearingInputConflict, sharedCdcStartCheckpointUnproven);
+                clearingInputConflict, sharedCdcStartCheckpointUnproven, matchChange, nestReplacementCapacity);
         var srsCodesWithoutHistoricalAliases = Set.of(
                 srsDiagnostic(IoError.DIRECT_TO_SRS_UNPROVEN, "TS0480067", "pipeline", "source", "reason"),
-                srsDiagnostic(IoError.SRS_TO_DIRECT_UNPROVEN, "TS0480050", "pipeline", "source", "reason"),
-                srsDiagnostic(IoError.DIRECT_TO_SRS_WINDOW_EXPIRED, "TS0480051",
+                srsDiagnostic(IoError.SRS_TO_DIRECT_UNPROVEN, "TS0480068", "pipeline", "source", "reason"),
+                srsDiagnostic(IoError.DIRECT_TO_SRS_WINDOW_EXPIRED, "TS0480069",
                         "pipeline", "source", "table", "sequence", "firstRetained"),
                 srsDiagnostic(IoError.SRS_REPLICA_IN_USE, "TS0480052", "source", "table", "pipelines"),
                 srsDiagnostic(IoError.SRS_LOG_HAS_RUNNING_CONSUMERS, "TS0480053", "source", "pipelines"),
@@ -61,8 +68,15 @@ class IoDiagnosticContractTest {
                 srsDiagnostic(IoError.SRS_REPLICA_PREDECESSOR_UNAVAILABLE, "TS0480066",
                         "source", "table", "sequence", "fields"));
         var codes = List.of(IoError.values());
-        assertThat(codes).hasSize(67).extracting(IoError::code).doesNotHaveDuplicates();
+        assertThat(codes).hasSize(69).extracting(IoError::code).doesNotHaveDuplicates();
         var catalog = MessageCatalog.bundled();
+        var rootLimitRendered = catalog.render(nestReplacementCapacity.code(), Map.of(
+                "pipeline", "flow", "target", "ns_root",
+                "roots", 50001L, "maxRoots", 50000L,
+                "bytes", 1024L, "maxBytes", 134217728L), Locale.ENGLISH);
+        assertThat(rootLimitRendered.message())
+                .contains("50001 roots (limit 50000)")
+                .contains("1024 bytes (limit 134217728)");
         String legacySharedCdcStart = "io.shared-cdc-start-checkpoint-unproven";
         assertThat(catalog.render(legacySharedCdcStart, Map.of("chain", "value-chain")))
                 .isEqualTo(new MessageCatalog.Rendered(legacySharedCdcStart, null));

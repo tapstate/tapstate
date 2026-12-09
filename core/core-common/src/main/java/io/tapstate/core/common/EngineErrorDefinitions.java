@@ -47,6 +47,9 @@ public final class EngineErrorDefinitions {
     public static final ProductErrorDefinition SINK_WRITE_UNCONFIRMED =
             DEFINITIONS.define(18, Severity.ERROR, Set.of("expected", "accepted"));
 
+    public static final ProductErrorDefinition FILTER_VISIBILITY_UNPROVEN =
+            DEFINITIONS.define(19, Severity.ERROR, Set.of("node", "stream"));
+
     private EngineErrorDefinitions() {}
 
     public static List<ProductErrorDefinition> registered() {

@@ -443,7 +443,8 @@ class ControlPlaneConfiguration {
                 derivation, livePipelines, attribution, stateDatabasePolicy,
                 stateDatabasePolicy == StateDatabasePolicy.CLOUD ? DeploymentProfile.CLOUD : DeploymentProfile.ON_PREM,
                 connectorCatalogView::detail, connectionProbe);
-        return cloudProductOutcomes == null ? service : service.onPipelineCreated(cloudProductOutcomes::created);
+        return cloudProductOutcomes == null ? service : service.onPipelineCreatedWithDefinition(cloudProductOutcomes::created)
+                .onPipelineCreationAttempt(cloudProductOutcomes::beginPipelineCreation);
     }
 
     /** Preserves the direct assembly seam used by focused on-prem wiring tests. */
@@ -734,7 +735,8 @@ class ControlPlaneConfiguration {
                 guarded, testText, !candidate ? ignored -> java.util.Map.of()
                         : failure -> ConnectionDiagnosticCatalog.bundled().snapshot(failure,
                                 org.springframework.context.i18n.LocaleContextHolder.getLocale()));
-        return cloudProductOutcomes == null ? service : service.onPublishedResult(cloudProductOutcomes::connection);
+        return cloudProductOutcomes == null ? service : service.onPublishedResult(cloudProductOutcomes::connection)
+                .onRequestedTest(cloudProductOutcomes::beginConnectionTest);
     }
 
     @Bean
@@ -841,9 +843,26 @@ class ControlPlaneConfiguration {
     }
 
     @Bean
+    DraftModelPlanner draftModelPlanner(StorePort store) {
+        return new DraftModelPlanner(store);
+    }
+
+    @Bean
+    io.tapstate.control.core.DraftNodeModels draftNodeModels(StorePort store, DraftModelPlanner planner) {
+        return new io.tapstate.control.core.DraftNodeModels(store::draftModels, planner::plan);
+    }
+
+    @Bean(initMethod = "start", destroyMethod = "close")
+    DraftModelWorker draftModelWorker(StorePort store, DraftModelPlanner planner, Clock clock) {
+        return new DraftModelWorker(store, draft -> planner.plan(draft, null), clock);
+    }
+
+    @Bean
     PipelineDraftService pipelineDraftService(
             StorePort storePort, ArtifactQueryService artifacts, AuditGate auditGate, ApplyService applyService) {
-        return new PipelineDraftService(storePort.drafts(), artifacts, auditGate, applyService);
+        var service = new PipelineDraftService(storePort.drafts(), artifacts, auditGate, applyService);
+        return cloudProductOutcomes == null ? service
+                : service.onFirstPublicationAttempt(cloudProductOutcomes::beginPipelineCreation);
     }
 
     @Bean
@@ -896,9 +915,16 @@ class ControlPlaneConfiguration {
             ObjectProvider<HazelcastInstance> member) {
         ExplanationCatalog messages = ExplanationCatalog.bundled();
         HazelcastInstance engine = member.getIfAvailable();
-        return new PipelineExplainService(
-                artifactQueryService, storePort.observations(), clock, messages::render,
-                executionPlans(engine), dataMembers(engine));
+        java.util.function.Predicate<String> stopPending = storePort instanceof ThreeLayerStorePort nativeStore
+                ? nativeStore::stopPendingForExplain
+                : pipeline -> storePort.desired().read(pipeline)
+                        .filter(intent -> intent.targetState() == io.tapstate.core.lifecycle.PipelineState.STOPPED)
+                        .flatMap(intent -> storePort.state().read(pipeline))
+                        .filter(checkpoint -> io.tapstate.core.lifecycle.StateJson.parse(checkpoint.stateJson())
+                                != io.tapstate.core.lifecycle.PipelineState.STOPPED)
+                        .isPresent();
+        return new PipelineExplainService(artifactQueryService, storePort.observations(), clock, messages::render,
+                executionPlans(engine), dataMembers(engine), stopPending);
     }
 
     /**

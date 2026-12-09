@@ -54,6 +54,11 @@
   </dependencyManagement>
 
   <dependencies>
+    <dependency>
+      <groupId>io.tapstate</groupId>
+      <artifactId>hosted-mcp</artifactId>
+      <version>${revision}</version>
+    </dependency>
     <dependency><groupId>software.amazon.awssdk</groupId><artifactId>auth</artifactId></dependency>
     <dependency><groupId>software.amazon.awssdk</groupId><artifactId>http-auth-aws</artifactId></dependency>
     <!-- Resolves workload credentials for the AWS web-identity provider. -->

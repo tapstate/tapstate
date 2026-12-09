@@ -68,10 +68,16 @@ final class NativePipelineRecovery {
         return views.pipelineObservations(summary.targetScope()).read(id).map(io.tapstate.core.lifecycle.Observation::failure)
                 .map(io.tapstate.core.lifecycle.ObservationFailure::code).orElse(io.tapstate.control.core.ControlError.STORAGE_UNAVAILABLE.code());
     }
-    StoreBackedDagSource.CapturedStartGuard capturedStartGuard() {
+    interface MatchChangeInspector {
+        List<SinkPreparationStore.Input> inspect(PipelineConvergencePass pass, ReadOnlyArtifactSnapshot snapshot,
+                SourceModelSnapshot models, PipelinePreparationInputs inputs, List<SinkPreparationStore.Input> targets,
+                SinkPreparationStore.Key changed);
+    }
+
+    StoreBackedDagSource.CapturedStartGuard capturedStartGuard(MatchChangeInspector changes) {
         return new StoreBackedDagSource.CapturedStartGuard() {
             @Override public Inspection inspect(PipelineConvergencePass pass,ReadOnlyArtifactSnapshot snapshot,SourceModelSnapshot models) {
-                return inspectCaptured(pass,snapshot,models);
+                return inspectCaptured(pass,snapshot,models,changes);
             }
             @Override public void retireCoveredKeyMoves(PipelineConvergencePass pass) {
                 requireAvailable();
@@ -92,6 +98,12 @@ final class NativePipelineRecovery {
 
     StoreBackedDagSource.CapturedStartGuard.Inspection inspectCaptured(
             PipelineConvergencePass pass, ReadOnlyArtifactSnapshot snapshot, SourceModelSnapshot models) {
+        return inspectCaptured(pass, snapshot, models, null);
+    }
+
+    private StoreBackedDagSource.CapturedStartGuard.Inspection inspectCaptured(
+            PipelineConvergencePass pass, ReadOnlyArtifactSnapshot snapshot, SourceModelSnapshot models,
+            MatchChangeInspector changes) {
         requireAvailable();String id=pass.scope().pipelineId();pass.requirePipeline(id);
         var authored=StoredArtifacts.requirePipeline(snapshot,id);
         var pipeline=PipelineInlining.inline(authored,snapshot);
@@ -115,15 +127,31 @@ final class NativePipelineRecovery {
             requireAvailable();
             pass.requirePipeline(id);
             var original = pass.claim();
-            var retained = captures.retainedPlanningModels(pass, snapshot, models,
-                    guard -> preparer.verifyRetainedSourcesAndCheckSinkModels(scope, inputs, original, guard));
+            var targets = new ArrayList<SinkPreparationStore.Input>();
+            var layout = new ArrayList<SinkPreparationStore.MatchLayout>();
+            var retained = captures.retainedPlanningModels(pass, snapshot, models, guard -> {
+                var sinks = preparer.verifyRetainedSourcesAndInspectSinks(scope, inputs, original, guard);
+                targets.addAll(sinks.targets());
+                layout.addAll(sinks.layout());
+                return sinks.hasPreparedModels();
+            });
             requireAvailable();
             if (!retireCovered(pass)) throw PipelineKeyMoveWindows.unresolved(id);
-            return new StoreBackedDagSource.CapturedStartGuard.Inspection(Map.of(), retained);
+            var changed = changedTarget(pipeline, targets, layout);
+            if (changed == null) return new StoreBackedDagSource.CapturedStartGuard.Inspection(Map.of(), retained, targets);
+            if (changes == null || !canSwitchGeneration(pass, scope, targets)
+                    || pass.metricState().stoppedStart().isEmpty()) {
+                throw StoreBackedDagSource.unverifiedSelection(id, changed.nodeId(), changed.target());
+            }
+            var candidate = changes.inspect(pass, snapshot, retained, inputs, targets, changed);
+            return new StoreBackedDagSource.CapturedStartGuard.Inspection(Map.of(), retained, candidate);
         }
-        preparer.verifyRetainedSources(scope, inputs);
+        // A completed cache recovery keeps its pinned connectors across later ordinary restarts.
+        var recovered = preparer.verifyRetainedSourcesAndInspectSinks(scope, inputs, pass.claim(),
+                () -> pass.requirePipeline(id));
         if (!retireCovered(pass)) throw PipelineKeyMoveWindows.unresolved(id);
         if(!summary.orElseThrow().targetScope().equals(scope))throw fenced();
+        requireOriginalMatchFields(pipeline, recovered.targets());
         var contexts=new LinkedHashMap<String,SourceResource>();
         var nodeConfigs=new LinkedHashMap<String,Map<String,Object>>();
         for(var ref:pipeline.sources()) {
@@ -155,8 +183,49 @@ final class NativePipelineRecovery {
             requireSame(plan,inspected);configuration.cacheRecoveries().authorizeFull(plan,id).requireActive();
         }
         pass.requirePipeline(id);
-        return new StoreBackedDagSource.CapturedStartGuard.Inspection(Map.copyOf(hashes), models);
+        return new StoreBackedDagSource.CapturedStartGuard.Inspection(Map.copyOf(hashes), models, recovered.targets());
     }
+
+    // Opening a capture replaces its writer evidence. Check the frozen roster before that happens,
+    // then let the normal preparation transaction verify the complete physical plan again.
+    static boolean canSwitchGeneration(PipelineConvergencePass pass, PipelineIntentScope scope,
+            List<SinkPreparationStore.Input> targets) {
+        if (scope.stateGeneration() == 1) return true;
+        if (pass.sinkPreparations(pass.claim()).requiresFullReplacement()) return false;
+        var syncs = targets.stream().filter(target -> target.key().purpose() == PipelineNode.Purpose.SYNC).toList();
+        return !syncs.isEmpty()
+                && syncs.stream().allMatch(target -> target.fullLoad() && target.policy() == OnFullLoad.CLEAR);
+    }
+
+    static void requireOriginalMatchFields(PipelineResource pipeline, List<SinkPreparationStore.Input> targets) {
+        var changed = changedTarget(pipeline, targets, List.of());
+        if (changed != null) throw StoreBackedDagSource.unverifiedSelection(pipeline.id(), changed.nodeId(), changed.target());
+    }
+
+    private static SinkPreparationStore.Key changedTarget(PipelineResource pipeline, List<SinkPreparationStore.Input> targets,
+            List<SinkPreparationStore.MatchLayout> layout) {
+        if (targets.isEmpty()) return null;
+        var writers = new HashMap<String, SyncElement>();
+        if (pipeline.serve() instanceof ServeBlock.Inline serve && serve.sync() != null) {
+            for (var sync : serve.sync()) writers.put(PipelineConnectorNodes.syncNodeId(sync), sync);
+        }
+        boolean sharedNestHistory = StoreBackedDagSource.startsWithNest(pipeline)
+                && writers.values().stream().anyMatch(SyncElement::hasMatchFields);
+        for (var original : targets) {
+            var key = original.key();
+            if (key.purpose() != PipelineNode.Purpose.SYNC) continue;
+            var sync = writers.get(key.nodeId());
+            if (sharedNestHistory && sync != null && !layout.isEmpty()
+                    && sync.hasMatchFields() != layout.stream().anyMatch(entry -> entry.node().equals(key.nodeId()))) return key;
+            // An inferred Nest peer's effective key comes from the captured output model. The
+            // pre-capture match planner checks its exact fields and inferred-origin digest.
+            if (sharedNestHistory && sync != null && !sync.hasMatchFields()) continue;
+            var fields = sync == null ? List.<String>of() : sync.matchFieldsForTable(key.target()).orElse(List.of());
+            if (!original.matchFields().equals(fields)) return key;
+        }
+        return null;
+    }
+
     private ConnectorProvisioner fixed(Map<String,String> hashes) {
         var captured=Map.copyOf(hashes);
         return new ConnectorProvisioner() {

@@ -37,7 +37,14 @@ class TargetNotEmptyCheckTest {
             view: { id: lead, from: orders, primary_key: id, execution: { parallelism: 3 } }
             serve:
               from: orders
-              sync: [ { id: out, source: warehouse, execution: { parallelism: 2 } }, { id: copy, source: archive } ]
+              sync:
+                - id: out
+                  source: warehouse
+                  execution: { parallelism: 2 }
+                  match_fields: [tenant_id, order_no]
+                  match_fields_by_table: { archive_orders: [tenant_id, external_no] }
+                - id: copy
+                  source: archive
             """);
 
     @AfterEach
@@ -174,6 +181,10 @@ class TargetNotEmptyCheckTest {
                 .isEqualTo(((ViewBlock.Inline) definition.view()).execution());
         assertThat(serve.sync().getFirst().execution())
                 .isEqualTo(((ServeBlock.Inline) definition.serve()).sync().getFirst().execution());
+        assertThat(serve.sync().getFirst().matchFields())
+                .containsExactly("tenant_id", "order_no");
+        assertThat(serve.sync().getFirst().matchFieldsByTable())
+                .containsEntry("archive_orders", List.of("tenant_id", "external_no"));
         assertThat(cleared.sources()).isEqualTo(definition.sources());
         assertThat(cleared.transforms()).isEqualTo(definition.transforms());
     }

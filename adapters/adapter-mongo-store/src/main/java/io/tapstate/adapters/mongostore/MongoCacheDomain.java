@@ -1,8 +1,11 @@
 package io.tapstate.adapters.mongostore;
 
 import io.tapstate.core.common.TapstateException;
+import io.tapstate.core.lifecycle.CheckpointDoc;
 import io.tapstate.core.lifecycle.Observation;
 import io.tapstate.spi.store.PipelineIntentScope;
+import io.tapstate.spi.store.PipelineRunAttempt;
+import io.tapstate.spi.store.SinkPreparationStore;
 import io.tapstate.spi.store.WorkloadClaimFence;
 import io.tapstate.spi.store.CacheAuthScope;
 import io.tapstate.spi.store.CacheBusinessScope;
@@ -21,6 +24,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 
 /** Owns the CACHE clients and keeps authentication preparation independent from business-domain assembly. */
@@ -76,6 +80,12 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
         var facts = facts(expected);
         facts.transaction(session -> { facts.requireReady(session); return null; });
         return expected;
+    }
+
+    /** A dedicated client is opened lazily from this binding's already verified options. */
+    public MongoCacheLatencyProbe latencyProbe() {
+        businessActive();
+        return new MongoCacheLatencyProbe(connection, database.getName());
     }
 
     /** Request-time validation keeps the original generation and bounds every dependency read. */
@@ -650,7 +660,8 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
     }
 
     public io.tapstate.spi.store.SchemaStore schemas(CacheBusinessScope expected, Runnable requireActive) {
-        return new MongoCacheSchemaStore(metadataAccess(expected, SystemCollections.CACHE_SOURCE_SCHEMAS, requireActive));
+        return new MongoCacheSchemaStore(metadataAccess(expected, SystemCollections.CACHE_SOURCE_SCHEMAS, requireActive),
+                false, connection.modelWatchTiming());
     }
 
     /** Start planning reads the original schema and business scope. */
@@ -708,6 +719,10 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
     public io.tapstate.spi.store.ConnectionTestResultStore diagnosticResults(CacheBusinessScope expected, Runnable requireActive) {
         return new MongoCacheConnectionTestResultStore(metadataAccess(expected, SystemCollections.CACHE_CONNECTION_TEST_RESULTS, requireActive), true);
     }
+    public io.tapstate.spi.store.DraftModelStore draftModels(CacheBusinessScope expected, Runnable requireActive) {
+        return new MongoDraftModelStore(metadataAccess(expected, SystemCollections.CACHE_DERIVED_SCHEMAS, requireActive));
+    }
+
     private MongoCacheMetadataAccess metadataAccess(CacheBusinessScope expected, SystemCollections table, Runnable requireActive) {
         Objects.requireNonNull(requireActive, "requireActive");
         businessActive();
@@ -820,6 +835,49 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
         return new MongoCacheNestShapeStore(pipelineAccess(scope, original, requireActive), database);
     }
 
+    public java.util.List<io.tapstate.spi.store.SinkPreparationStore.Snapshot> stoppedNestTargets(
+            PipelineIntentScope scope, WorkloadClaimFence original,
+            io.tapstate.spi.store.PipelinePreparationInputs expected, Runnable requireActive) {
+        return stoppedTargetBatch(scope, original, expected, requireActive, null).receipts();
+    }
+
+    /** Without a candidate, capture the baseline. Otherwise check the complete proposed roster against that read. */
+    public SinkPreparationStore.StoppedBatch stoppedTargetBatch(PipelineIntentScope scope, WorkloadClaimFence original,
+            io.tapstate.spi.store.PipelinePreparationInputs expected, Runnable requireActive,
+            List<SinkPreparationStore.Input> candidate) {
+        return stoppedTargetBatch(scope, original, Objects.requireNonNull(expected), requireActive, candidate, List.of());
+    }
+
+    public SinkPreparationStore.StoppedBatch stoppedTargetBatch(PipelineIntentScope scope, WorkloadClaimFence original,
+            io.tapstate.spi.store.PipelinePreparationInputs expected, Runnable requireActive,
+            List<SinkPreparationStore.Input> candidate, List<SinkPreparationStore.MatchLayout> layout) {
+        var access = pipelineAccess(scope, Objects.requireNonNull(original, ORIGINAL_ARGUMENT), requireActive);
+        return new MongoSinkPreparationStore(access).stoppedTargets(expected, candidate, List.copyOf(layout));
+    }
+
+    @Override public Map<io.tapstate.spi.store.OperatorPlacement, Long> inspectStoppedNest(PipelineIntentScope scope,
+            WorkloadClaimFence original, long stoppedEpoch, Runnable requireActive, NestVisitor visitor) {
+        return readStoppedNest(scope, original, stoppedEpoch, requireActive, visitor).counts();
+    }
+
+    /** The boundary check is valid only while the caller still owns the original stopped claim. */
+    public record StoppedNestReading(Map<io.tapstate.spi.store.OperatorPlacement, Long> counts, Runnable requireCurrent) {}
+
+    public StoppedNestReading readStoppedNest(PipelineIntentScope scope, WorkloadClaimFence original,
+            long stoppedEpoch, Runnable requireActive, NestVisitor visitor) {
+        var access = pipelineAccess(scope, Objects.requireNonNull(original, ORIGINAL_ARGUMENT), requireActive);
+        return new MongoStoppedNest(access, stoppedEpoch).inspect(client, requireActive, Objects.requireNonNull(visitor));
+    }
+
+    public record StartingNestReading(StoppedNestReading reading, io.tapstate.spi.store.SinkPreparationStore.NestReplacement replacement) {}
+
+    public StartingNestReading readStartingNest(PipelineIntentScope scope, WorkloadClaimFence command,
+            long epoch, Runnable active, NestVisitor visitor, io.tapstate.spi.store.OperatorPlacement root,
+            java.util.function.Consumer<java.util.function.BiConsumer<String, byte[]>> replay) {
+        var access = pipelineAccess(scope, Objects.requireNonNull(command, ORIGINAL_ARGUMENT), active);
+        return new MongoStoppedNest(access, epoch).starting(client, active, visitor, root, replay);
+    }
+
     @Override public io.tapstate.spi.store.KeyedStateStore operatorState(io.tapstate.spi.store.OperatorPlacement placement) {
         return new MongoCacheOperatorStateStore(pipelineAccess(placement.scope(), null, () -> {}), placement);
     }
@@ -869,6 +927,18 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
     /** A fixed read view refuses missing checkpoints rather than interpreting them as a new Pipeline. */
     @Override public io.tapstate.spi.store.StateStore pipelineStates(io.tapstate.spi.store.PipelineIntentScope scope) {
         return new MongoCachePipelineStateStore(pipelineAccess(scope, null, () -> {}), claimOperations.structures);
+    }
+
+    /** Reads the persisted cause code for the observed terminal epoch under the same execution fence. */
+    public Optional<String> pipelineTerminalFailureCode(PipelineIntentScope scope, CheckpointDoc expected, Runnable active) {
+        return pipelineTerminalAnalytics(scope, expected, active).map(PipelineTerminalAnalytics::errorCode);
+    }
+
+    public record PipelineTerminalAnalytics(PipelineRunAttempt attempt, String errorCode) {}
+
+    public Optional<PipelineTerminalAnalytics> pipelineTerminalAnalytics(PipelineIntentScope scope,
+            CheckpointDoc expected, Runnable active) {
+        return pipelineAccess(scope, null, active).terminalAnalytics(expected);
     }
 
     /** Reads the original checkpoint, prepared claim and business admission in one snapshot. */
@@ -932,8 +1002,13 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
     /** A write view retains exactly the original claim; a later pass opens its own view. */
     @Override public io.tapstate.spi.store.StateStore pipelineStates(io.tapstate.spi.store.PipelineIntentScope scope,
             io.tapstate.spi.store.WorkloadClaimFence original, Runnable requireActive) {
+        return pipelineStates(scope, original, requireActive, null);
+    }
+
+    @Override public io.tapstate.spi.store.StateStore pipelineStates(PipelineIntentScope scope, WorkloadClaimFence original,
+            Runnable requireActive, PipelineRunAttempt attempt) {
         return new MongoCachePipelineStateStore(pipelineAccess(scope, Objects.requireNonNull(original, ORIGINAL_ARGUMENT), requireActive),
-                claimOperations.structures);
+                claimOperations.structures, attempt);
     }
 
     /** Read observations and their existing checkpoint and claim fences in one CACHE snapshot. */

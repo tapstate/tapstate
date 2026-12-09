@@ -131,6 +131,10 @@ public interface StorePort {
      */
     DerivedSchemaStore derivedSchemas();
 
+    default DraftModelStore draftModels() {
+        throw new UnsupportedOperationException("draft model snapshots unavailable");
+    }
+
     /** The editor-only canvas layout store; it never changes a Pipeline artifact's content hash. */
     PipelineLayoutStore layouts();
 

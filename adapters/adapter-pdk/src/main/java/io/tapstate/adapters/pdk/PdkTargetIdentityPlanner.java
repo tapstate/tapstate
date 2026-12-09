@@ -225,8 +225,7 @@ public final class PdkTargetIdentityPlanner {
 
     static TargetIdentityPlan unchanged(TargetTable target) {
         return new TargetIdentityPlan(TargetIdentityPlan.NOT_REQUIRED, "compatible-key", target, null, null,
-                target.fields().stream().filter(io.tapstate.spi.sink.TargetField::primaryKey)
-                        .map(io.tapstate.spi.sink.TargetField::name).toList());
+                target.writeKey());
     }
 
     static void requireSame(SinkConfig config, Map<String, TargetIdentityPlan> expected,

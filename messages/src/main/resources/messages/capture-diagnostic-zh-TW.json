@@ -1,78 +1,82 @@
 {
   "TS0350001": {
-    "message": "\u64f7\u53d6 `{captureId}` \u5728 {phase} \u968e\u6bb5\u7121\u6cd5\u5957\u7528\u53ef\u9078\u89c0\u5bdf\u5668\u958b\u555f\u64cd\u4f5c `{openingId}`\u3002",
-    "solution": "\u8acb\u6aa2\u67e5\u89c0\u5bdf\u5668\u6545\u969c\uff0c\u4fee\u6b63\u539f\u56e0\u5f8c\u91cd\u8a66\u5176\u64cd\u4f5c\u3002\u89c0\u5bdf\u5668\u8a3a\u65b7\u4e0d\u6539\u8b8a\u6b63\u5e38\u4f86\u6e90\u64cd\u4f5c\u7684\u7d50\u679c\u3002"
+    "message": "擷取 `{captureId}` 在 {phase} 階段無法套用可選觀察器開啟操作 `{openingId}`。",
+    "solution": "請檢查觀察器故障，修正原因後重試其操作。觀察器診斷不改變正常來源操作的結果。"
   },
   "TS0350002": {
-    "message": "\u64f7\u53d6 `{captureId}` \u5c1a\u672a\u5b8c\u6210\u505c\u6b62\u3002",
-    "solution": "\u8acb\u5728\u4f86\u6e90\u547c\u53eb\u7d50\u675f\u5f8c\u91cd\u8a66\u539f\u59cb\u505c\u6b62\u64cd\u4f5c\uff0c\u4e26\u4fdd\u7559\u5176\u539f\u59cb\u8cc7\u6e90\u8eab\u5206\u3002"
+    "message": "擷取 `{captureId}` 尚未完成停止。",
+    "solution": "請在來源呼叫結束後重試原始停止操作，並保留其原始資源身分。"
   },
   "TS0350003": {
-    "message": "\u64f7\u53d6 `{captureId}` \u5df2\u5931\u53bb\u53e2\u96c6\u6240\u6709\u6b0a\u5ba3\u544a\u3002",
-    "solution": "\u8acb\u8b93\u76ee\u524d\u64c1\u6709\u8005\u5f9e\u6301\u4e45\u4f4d\u7f6e\u7e7c\u7e8c\uff1b\u4e0d\u8981\u91cd\u65b0\u555f\u52d5\u5df2\u88ab\u67f5\u6b04\u9694\u96e2\u7684\u8655\u7406\u7a0b\u5e8f\u3002"
+    "message": "擷取 `{captureId}` 已失去叢集所有權宣告。",
+    "solution": "請讓目前擁有者從持久位置繼續；不要重新啟動已被柵欄隔離的處理程序。"
   },
   "TS0350004": {
-    "message": "\u8b8a\u66f4\u65e5\u8a8c `{ring}` \u7121\u6cd5\u6062\u5fa9\u5e8f\u865f {sequence}\uff1a{reason}\u3002",
-    "solution": "\u8acb\u6062\u5fa9\u4fdd\u7559\u7684 SRS \u65e5\u8a8c\uff0c\u6216\u505c\u6b62\u4e26\u6e05\u9664\u72c0\u614b\u5f8c\u57f7\u884c\u5168\u91cf\u91cd\u65b0\u8f09\u5165\u3002\u4e0d\u8981\u5f9e\u66f4\u65b0\u7684\u6e38\u6a19\u6062\u5fa9\uff1b\u63a1\u7528\u50c5 CDC \u7684\u65b0\u57fa\u7dda\u524d\uff0c\u5fc5\u9808\u660e\u78ba\u63a5\u53d7\u7f3a\u5931\u5340\u9593\u3002"
+    "message": "變更日誌 `{ring}` 無法恢復序號 {sequence}：{reason}。",
+    "solution": "請恢復保留的 SRS 日誌，或停止並清除狀態後執行全量重新載入。不要從更新的游標恢復；採用僅 CDC 的新基線前，必須明確接受缺失區間。"
   },
   "TS0350005": {
-    "message": "Pipeline `{pipeline}` \u7684\u4f86\u6e90 `{source}` \u4fdd\u7559\u4e86\u9032\u5ea6\uff0c\u4f46\u6c92\u6709\u5df2\u8b49\u5be6\u7684\u7368\u7acb\u6062\u5fa9\u908a\u754c\u3002",
-    "solution": "\u8acb\u4fdd\u7559\u72c0\u614b\u4f9b\u8a3a\u65b7\u3002\u57f7\u884c\u5168\u91cf\u91cd\u65b0\u8f09\u5165\uff0c\u6216\u660e\u78ba\u63a5\u53d7\u50c5 CDC \u7684\u65b0\u57fa\u7dda\u53ca\u7f3a\u5931\u5340\u9593\uff1b\u7cfb\u7d71\u4e0d\u6703\u81ea\u52d5\u6e05\u9664\u72c0\u614b\u3002"
+    "message": "Pipeline `{pipeline}` 的來源 `{source}` 保留了進度，但沒有已證實的獨立恢復邊界。",
+    "solution": "請保留狀態供診斷。執行全量重新載入，或明確接受僅 CDC 的新基線及缺失區間；系統不會自動清除狀態。"
   },
   "TS0350006": {
-    "message": "\u5171\u4eab\u64f7\u53d6 `{chain}` \u6c92\u6709\u53ef\u6062\u5fa9\u7684 SRS \u76f4\u5beb\u65e5\u8a8c\u3002",
-    "solution": "\u8acb\u5728\u555f\u52d5\u5171\u4eab\u64f7\u53d6\u524d\u8a2d\u5b9a\u6301\u4e45\u5316 SRS \u65e5\u8a8c\u5132\u5b58\u3002\u4e5f\u53ef\u505c\u7528 SRS\uff0c\u6539\u7528\u7368\u7acb\u4f86\u6e90\u901a\u9053\u3002"
+    "message": "共享擷取 `{chain}` 沒有可恢復的 SRS 直寫日誌。",
+    "solution": "請在啟動共享擷取前設定持久化 SRS 日誌儲存。也可停用 SRS，改用獨立來源通道。"
   },
   "TS0350007": {
-    "message": "\u64f7\u53d6 `{captureId}` \u5728 {seconds} \u79d2\u5f8c\u4ecd\u672a\u958b\u555f\u8b8a\u66f4\u74b0\uff0c\u4e14\u672c\u6210\u54e1\u7121\u6cd5\u63a5\u7ba1\uff0cPipeline \u56e0\u800c\u7121\u6cd5\u9644\u63a5\u3002",
-    "solution": "\u8acb\u78ba\u8a8d\u6301\u6709\u64f7\u53d6\u7684\u6210\u54e1\u6b63\u5728\u57f7\u884c\uff0c\u4e14\u6240\u6709\u6210\u54e1\u5747\u80fd\u5b58\u53d6\u5354\u8abf\u5132\u5b58\uff0c\u518d\u555f\u52d5 Pipeline\u3002"
+    "message": "擷取 `{captureId}` 在 {seconds} 秒後仍未開啟變更環，且本成員無法接管，Pipeline 因而無法附接。",
+    "solution": "請確認持有擷取的成員正在執行，且所有成員均能存取協調儲存，再啟動 Pipeline。"
   },
   "TS0350008": {
-    "message": "\u53e2\u96c6\u9023\u7e8c {seconds} \u79d2\u62d2\u7d55\u5beb\u5165\u8cc7\u6599\u8868 `{table}`\uff0c\u64f7\u53d6\u56e0\u6b64\u505c\u6b62\u3002",
-    "solution": "\u8acb\u6aa2\u67e5\u6bcf\u500b\u6210\u54e1\u80fd\u5426\u5b58\u53d6\u5354\u8abf\u5132\u5b58\u4e26\u770b\u5230\u5176\u4ed6\u6210\u54e1\uff1b\u5f85\u53e2\u96c6\u56de\u5831\u5b8c\u6574\u6210\u54e1\u5f8c\uff0c\u518d\u555f\u52d5 Pipeline\u3002"
+    "message": "叢集連續 {seconds} 秒拒絕寫入資料表 `{table}`，擷取因此停止。",
+    "solution": "請檢查每個成員能否存取協調儲存並看到其他成員；待叢集回報完整成員後，再啟動 Pipeline。"
   },
   "TS0350009": {
-    "message": "\u53e2\u96c6\u9023\u7e8c {seconds} \u79d2\u62d2\u7d55\u8b80\u53d6\u8b8a\u66f4\u74b0 `{ring}`\uff0c\u4f86\u6e90\u56e0\u6b64\u505c\u6b62\u3002",
-    "solution": "\u8acb\u6aa2\u67e5\u6bcf\u500b\u6210\u54e1\u80fd\u5426\u5b58\u53d6\u5354\u8abf\u5132\u5b58\u4e26\u770b\u5230\u5176\u4ed6\u6210\u54e1\uff1b\u5f85\u53e2\u96c6\u56de\u5831\u5b8c\u6574\u6210\u54e1\u5f8c\uff0c\u518d\u555f\u52d5 Pipeline\u3002"
+    "message": "叢集連續 {seconds} 秒拒絕讀取變更環 `{ring}`，來源因此停止。",
+    "solution": "請檢查每個成員能否存取協調儲存並看到其他成員；待叢集回報完整成員後，再啟動 Pipeline。"
   },
   "TS0350010": {
-    "message": "\u7121\u6cd5\u5f9e `{value}` \u958b\u59cb\u6d88\u8cbb\uff1b\u61c9\u70ba `earliest`\u3001`latest` \u6216 ISO-8601 \u6642\u9593\u6233\u8a18\u3002",
-    "solution": "\u8acb\u5c07 start_from \u8a2d\u70ba earliest\u3001latest \u6216 ISO-8601 \u6642\u9593\u6233\u8a18\uff0c\u4f8b\u5982 2026-07-11T00:00:00Z\u3002"
+    "message": "無法從 `{value}` 開始消費；應為 `earliest`、`latest` 或 ISO-8601 時間戳記。",
+    "solution": "請將 start_from 設為 earliest、latest 或 ISO-8601 時間戳記，例如 2026-07-11T00:00:00Z。"
   },
   "TS0350011": {
-    "message": "\u7121\u6cd5\u5f9e `{requested}` \u958b\u59cb\u6d88\u8cbb\uff1b\u91cd\u653e\u7de9\u885d\u5340\u6700\u65e9\u50c5\u4fdd\u7559\u81f3 `{earliest}`\uff0c\u4fdd\u7559\u671f\u9650\u70ba `{retention}`\u3002",
-    "solution": "\u8acb\u5f9e\u6700\u65e9\u4fdd\u7559\u4f4d\u7f6e\u6216\u4e4b\u5f8c\u958b\u59cb\uff0c\u64f4\u5927\u4f86\u6e90\u7684 srs \u4fdd\u7559\u671f\u9650\u4e26\u7b49\u5f85\u7de9\u885d\u5340\u91cd\u65b0\u7d2f\u7a4d\uff0c\u6216\u6539\u70ba\u76f4\u63a5\u8b80\u53d6\u4f86\u6e90\u3002"
+    "message": "無法從 `{requested}` 開始消費；重放緩衝區最早僅保留至 `{earliest}`，保留期限為 `{retention}`。",
+    "solution": "請從最早保留位置或之後開始，擴大來源的 srs 保留期限並等待緩衝區重新累積，或改為直接讀取來源。"
   },
   "TS0350012": {
-    "message": "\u64f7\u53d6\u4e32\u6d41\u8f38\u51fa\u4e86\u6b64 Pipeline \u672a\u9078\u53d6\u7684\u8cc7\u6599\u8868 `{table}`\u3002",
-    "solution": "\u8acb\u66f4\u65b0\u4f86\u6e90\u8cc7\u6599\u8868\u9078\u53d6\uff0c\u6216\u78ba\u8a8d\u9023\u63a5\u5668\u8f38\u51fa\u7684\u662f\u8a2d\u5b9a\u4e2d\u7684\u8cc7\u6599\u8868\u540d\u7a31\u3002"
+    "message": "擷取串流輸出了此 Pipeline 未選取的資料表 `{table}`。",
+    "solution": "請更新來源資料表選取，或確認連接器輸出的是設定中的資料表名稱。"
   },
   "TS0350013": {
-    "message": "\u93c8 `{chain}` \u7684\u5feb\u7167\u672a\u56de\u5831\u7528\u65bc\u6062\u5fa9\u589e\u91cf\u5c3e\u6d41\u7684\u4f4d\u7f6e\u3002",
-    "solution": "\u6b64\u4f86\u6e90\u7121\u6cd5\u5f9e\u5168\u91cf\u8f09\u5165\u4ea4\u63a5\u81f3\u589e\u91cf\u5c3e\u6d41\uff1b\u8acb\u50c5\u4ee5\u5feb\u7167\u65b9\u5f0f\u8b80\u53d6\uff0c\u6216\u4f7f\u7528\u80fd\u56de\u5831\u4e32\u6d41\u4f4d\u7f6e\u7684\u9023\u63a5\u5668\u7d44\u5efa\u3002"
+    "message": "鏈 `{chain}` 的快照未回報用於恢復增量尾流的位置。",
+    "solution": "此來源無法從全量載入交接至增量尾流；請僅以快照方式讀取，或使用能回報串流位置的連接器組建。"
   },
   "TS0350014": {
-    "message": "\u5171\u4eab\u64f7\u53d6 `{chain}` \u6536\u5230\u8cc7\u6599\u8868 `{table}` \u7684\u8b8a\u66f4\uff0c\u4f46\u6c92\u6709\u6709\u6548\u7684\u6b63\u503c\u4f86\u6e90\u4e8b\u4ef6\u6642\u9593\u3002",
-    "solution": "\u8acb\u6aa2\u67e5\u9023\u63a5\u5668\u4e8b\u4ef6\u6642\u9593\u8a2d\u5b9a\uff0c\u518d\u5f9e\u4fdd\u7559\u7684\u4f4d\u7f6e\u6062\u5fa9\u5171\u4eab\u64f7\u53d6\u3002"
+    "message": "Pipeline `{pipeline}` 等待了 {seconds} 秒，仍未收到來源 `{source}` 帶有位置的心跳或變更。系統保留了原比對欄位和位置。",
+    "solution": "請保留任務狀態。檢查來源連線和日誌保留範圍，等來源有變更或心跳時重試。若要依原比對欄位繼續執行，請還原原設定。"
   },
   "TS0350015": {
-    "message": "\u8b8a\u66f4\u65e5\u8a8c `{ring}` \u7121\u6cd5\u8b49\u660e\u5b8c\u6574\u6db5\u84cb\u6240\u8acb\u6c42\u7684\u555f\u52d5\u6642\u9593 `{requested}`\u3002",
-    "solution": "\u8acb\u4f7f\u7528\u5df2\u9a57\u8b49\u7684\u6aa2\u67e5\u9ede\u6216\u9078\u64c7\u65b0\u57fa\u6e96\u3002\u82e5\u4f86\u6e90\u4ecd\u80fd\u63d0\u4f9b\u8a72\u5340\u9593\uff0c\u53ef\u9078\u64c7\u76f4\u63a5\u8b80\u53d6\u3002"
+    "message": "變更日誌 `{ring}` 無法證明完整涵蓋所請求的啟動時間 `{requested}`。",
+    "solution": "請使用已驗證的檢查點或選擇新基準。若來源仍能提供該區間，可選擇直接讀取。"
   },
   "TS0350016": {
-    "message": "\u8b8a\u66f4\u65e5\u8a8c `{ring}` \u5df2\u88c1\u526a\u6642\u9593\u70ba `{retiredTime}` \u7684\u4e8b\u4ef6\uff0c\u800c\u6240\u8acb\u6c42\u7684\u555f\u52d5\u6642\u9593 `{requested}` \u4ecd\u9700\u8981\u8a72\u4e8b\u4ef6\u3002",
-    "solution": "\u8acb\u5728\u4fdd\u7559\u7bc4\u570d\u5167\u9078\u64c7\u8d77\u9ede\u6216\u4f7f\u7528\u65b0\u57fa\u6e96\u3002\u65e5\u8a8c\u7121\u6cd5\u6062\u5fa9\u5df2\u88c1\u526a\u7684\u4e8b\u4ef6\u3002"
+    "message": "變更日誌 `{ring}` 已裁剪時間為 `{retiredTime}` 的事件，而所請求的啟動時間 `{requested}` 仍需要該事件。",
+    "solution": "請在保留範圍內選擇起點或使用新基準。日誌無法恢復已裁剪的事件。"
   },
   "TS0350017": {
-    "message": "\u8b8a\u66f4\u65e5\u8a8c `{ring}` \u5df2\u88c1\u526a\u6240\u9700\u5e8f\u865f {sequence}\uff0c\u5df2\u88c1\u526a\u524d\u7db4\u622a\u81f3 {trimmedThrough}\u3002",
-    "solution": "\u8acb\u4fdd\u7559\u6700\u5f8c\u78ba\u8a8d\u7684\u4f4d\u7f6e\u4f9b\u8a3a\u65b7\u3002\u6062\u5fa9\u6240\u9700\u65e5\u8a8c\uff0c\u6216\u505c\u6b62\u4efb\u52d9\u4e26\u91cd\u65b0\u5b8c\u6574\u8f09\u5165\u3002"
+    "message": "變更日誌 `{ring}` 已裁剪所需序號 {sequence}，已裁剪前綴截至 {trimmedThrough}。",
+    "solution": "請保留最後確認的位置供診斷。恢復所需日誌，或停止任務並重新完整載入。"
   },
   "TS0350018": {
-    "message": "Pipeline `{pipeline}` \u7684\u4f86\u6e90\u7bc0\u9ede `{node}` \u4f7f\u7528 Source `{source}`\uff0c\u5176 {operator} \u904b\u7b97\u5b50\u9700\u8981\u5171\u4eab\u8b80\u53d6\u3002",
-    "solution": "\u8acb\u5148\u5c07\u8a72\u4f86\u6e90\u7bc0\u9ede\u8a2d\u70ba\u5171\u4eab\u8b80\u53d6\uff0c\u518d\u767c\u5e03\u6216\u555f\u52d5\u4efb\u52d9\u3002"
+    "message": "Pipeline `{pipeline}` 的來源節點 `{node}` 使用 Source `{source}`，其 {operator} 運算子需要共享讀取。",
+    "solution": "請先將該來源節點設為共享讀取，再發布或啟動任務。"
   },
   "TS0350019": {
-    "message": "Pipeline `{pipeline}` \u7684\u4f86\u6e90\u7bc0\u9ede `{node}` \u9700\u8981 Source `{source}` \u7684\u5171\u4eab\u65e5\u8a8c\uff0c\u4f9b {operator} \u904b\u7b97\u5b50\u4f7f\u7528\u3002",
-    "solution": "\u8acb\u5728 SRS \u7ba1\u7406\u4e2d\u555f\u7528\u8a72 Source \u7684\u5171\u4eab\u65e5\u8a8c\u5f8c\u91cd\u8a66\u3002"
+    "message": "Pipeline `{pipeline}` 的來源節點 `{node}` 需要 Source `{source}` 的共享日誌，供 {operator} 運算子使用。",
+    "solution": "請在 SRS 管理中啟用該 Source 的共享日誌後重試。"
+  },
+  "TS0350020": {
+    "message": "共享擷取 `{chain}` 收到資料表 `{table}` 的變更，但沒有有效的正值來源事件時間。",
+    "solution": "請檢查連接器事件時間設定，再從保留的位置恢復共享擷取。"
   }
 }

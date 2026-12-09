@@ -48,7 +48,8 @@ final class AtlasRuntime implements AutoCloseable {
     private final KeyPair keys;
     private final String issuer;
     private final Map<String, String> codes = new ConcurrentHashMap<>();
-    private final Map<String, String> productEvents = new ConcurrentHashMap<>();
+    private record ProductEvent(String type, Map<?, ?> payload) {}
+    private final Map<String, ProductEvent> productEvents = new ConcurrentHashMap<>();
     private final Map<String, Object> rejectedRunTimes = new ConcurrentHashMap<>();
     private final Map<String, Object> acceptedRunTimes = new ConcurrentHashMap<>();
     private volatile boolean rejectSuccessfulRuns;
@@ -116,7 +117,9 @@ final class AtlasRuntime implements AutoCloseable {
                     }
                     acceptedRunTimes.put(key, body.get("occurredAt"));
                 }
-                productEvents.putIfAbsent(key, type);
+                if (body.get("payload") instanceof Map<?, ?> payload) {
+                    productEvents.putIfAbsent(key, new ProductEvent(type, payload));
+                }
                 respond(exchange, 200, Map.of("code", "ok", "data", Map.of(
                         "id", "123456789012345678901234", "orgId", "123456789012345678901235",
                         "source", "cluster", "type", type, "schemaVersion", 1, "dedupeKey", key,
@@ -216,7 +219,12 @@ final class AtlasRuntime implements AutoCloseable {
     }
 
     long productEventCount(String name) {
-        return productEvents.values().stream().filter(("cluster.product." + name)::equals).count();
+        return productPayloads(name).size();
+    }
+
+    List<Map<?, ?>> productPayloads(String name) {
+        String type = "cluster.product." + name;
+        return productEvents.values().stream().filter(event -> type.equals(event.type())).map(ProductEvent::payload).toList();
     }
 
     void assertAuthenticationBoundary() {

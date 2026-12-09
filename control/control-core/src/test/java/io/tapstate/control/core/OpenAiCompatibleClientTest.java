@@ -744,4 +744,123 @@ class OpenAiCompatibleClientTest {
         try { action.accept(new AiProviderSettings("openai-compatible", "http://127.0.0.1:" + server.getAddress().getPort(), "test", "sk-test")); }
         finally { server.stop(0); }
     }
+
+    @SuppressWarnings("unchecked")
+    @Test void proposalToolSchemaExposesOptionalDestinationOnFullLoadPolicyAndGuidance() throws Exception {
+        var captured = new java.util.concurrent.atomic.AtomicReference<Map<String, Object>>();
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/chat/completions", exchange -> {
+            captured.set((Map<String, Object>) JsonReader.parse(
+                    new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8)));
+            byte[] response = (chunk(Map.of("content", "Which full-load policy should I use?"), "stop")
+                    + "data: [DONE]\n\n").getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(200, response.length);
+            try (var output = exchange.getResponseBody()) { output.write(response); }
+        });
+        server.start();
+        try {
+            var settings = new AiProviderSettings("openai-compatible",
+                    "http://127.0.0.1:" + server.getAddress().getPort(), "test", "sk-test");
+            localClient().propose(settings, List.of(Map.of("role", "user", "content", "Explain aggregate full-load policy")),
+                    Map.of("proposalEnabled", true), ignored -> { });
+            Map<String, Object> request = captured.get();
+            List<Map<String, Object>> messages = (List<Map<String, Object>>) request.get("messages");
+            assertThat(String.valueOf(messages.getFirst().get("content")))
+                    .contains("destinationOnFullLoad", "never set destinationOnFullLoad to clear without the user's explicit choice");
+            List<Map<String, Object>> tools = (List<Map<String, Object>>) request.get("tools");
+            Map<String, Object> function = (Map<String, Object>) tools.getFirst().get("function");
+            Map<String, Object> parameters = (Map<String, Object>) function.get("parameters");
+            Map<String, Object> candidateWizard = (Map<String, Object>)
+                    ((Map<String, Object>) parameters.get("properties")).get("candidateWizard");
+            Map<String, Object> properties = (Map<String, Object>) candidateWizard.get("properties");
+            assertThat(properties).containsKey("destinationOnFullLoad");
+            assertThat((Map<String, Object>) properties.get("destinationOnFullLoad"))
+                    .containsEntry("enum", List.of("append", "clear", "fail"));
+            assertThat((List<String>) candidateWizard.get("required")).doesNotContain("destinationOnFullLoad");
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    @Test void proposalToolSchemaExposesOptionalDestinationMatchFieldsAndCanonicalRelationPrimaryKey() throws Exception {
+        var captured = new AtomicReference<Map<String, Object>>();
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/chat/completions", exchange -> {
+            captured.set((Map<String, Object>) JsonReader.parse(
+                    new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8)));
+            byte[] response = (chunk(Map.of("content", "I can configure match fields."), "stop")
+                    + "data: [DONE]\n\n").getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(200, response.length);
+            try (var output = exchange.getResponseBody()) { output.write(response); }
+        });
+        server.start();
+        try {
+            var settings = new AiProviderSettings("openai-compatible",
+                    "http://127.0.0.1:" + server.getAddress().getPort(), "test", "sk-test");
+            localClient().propose(settings,
+                    List.of(Map.of("role", "user", "content", "Explain destinationMatchFields and child keys")),
+                    Map.of("proposalEnabled", true), ignored -> { });
+            Map<String, Object> request = captured.get();
+            List<Map<String, Object>> messages = (List<Map<String, Object>>) request.get("messages");
+            assertThat(String.valueOf(messages.getFirst().get("content")))
+                    .contains("destinationMatchFields", "destinationMatchFieldsByTable",
+                            "Unlike YAML DSL", "clears default match_fields only",
+                            "setting destinationMatchFieldsByTable to an empty object",
+                            "required on every relation", "non-empty for new sub_array and sub_doc",
+                            "preserve existing relations' type, primaryKey, and arrayKey",
+                            "empty array for flatten",
+                            "Do not set legacy arrayKey for new relations");
+            List<Map<String, Object>> tools = (List<Map<String, Object>>) request.get("tools");
+            Map<String, Object> function = (Map<String, Object>) tools.getFirst().get("function");
+            Map<String, Object> parameters = (Map<String, Object>) function.get("parameters");
+            Map<String, Object> candidateWizard = (Map<String, Object>)
+                    ((Map<String, Object>) parameters.get("properties")).get("candidateWizard");
+            Map<String, Object> properties = (Map<String, Object>) candidateWizard.get("properties");
+            assertThat((List<String>) candidateWizard.get("required"))
+                    .doesNotContain("destinationMatchFields", "destinationMatchFieldsByTable");
+            Map<String, Object> matchFields = (Map<String, Object>) properties.get("destinationMatchFields");
+            assertThat(matchFields).containsEntry("type", "array")
+                    .containsEntry("items", Map.of("type", "string"));
+            assertThat(String.valueOf(matchFields.get("description")))
+                    .contains("upsert", "Omit to preserve", "clear default match_fields",
+                            "destinationMatchFieldsByTable to an empty object");
+            Map<String, Object> matchFieldsByTable = (Map<String, Object>) properties.get("destinationMatchFieldsByTable");
+            assertThat(matchFieldsByTable).containsEntry("type", "object")
+                    .containsEntry("additionalProperties", Map.of("type", "array", "items", Map.of("type", "string")));
+            assertThat(String.valueOf(matchFieldsByTable.get("description")))
+                    .contains("Omit to preserve", "empty object");
+
+            Map<String, Object> relation = (Map<String, Object>)
+                    ((Map<String, Object>) properties.get("relations")).get("items");
+            for (int depth = 0; depth < 2; depth++) {
+                Map<String, Object> relationProperties = (Map<String, Object>) relation.get("properties");
+                assertThat((List<String>) relation.get("required"))
+                        .contains("primaryKey")
+                        .doesNotContain("arrayKey");
+                Map<String, Object> relationType = (Map<String, Object>) relationProperties.get("type");
+                assertThat((List<String>) relationType.get("enum"))
+                        .containsExactly("flatten", "sub_array", "sub_doc", "sub_rollup");
+                assertThat(String.valueOf(relationType.get("description")))
+                        .contains("Preserve sub_rollup", "do not create new sub_rollup");
+                Map<String, Object> primaryKey = (Map<String, Object>) relationProperties.get("primaryKey");
+                assertThat(primaryKey).containsEntry("type", "array")
+                        .containsEntry("items", Map.of("type", "string"));
+                assertThat(String.valueOf(primaryKey.get("description")))
+                        .contains("embed[].key", "Required on every relation", "new sub_array and sub_doc",
+                                "Preserve existing relations' primaryKey", "flatten");
+                Map<String, Object> arrayKey = (Map<String, Object>) relationProperties.get("arrayKey");
+                assertThat(arrayKey).containsEntry("type", "array")
+                        .containsEntry("items", Map.of("type", "string"));
+                assertThat(String.valueOf(arrayKey.get("description")))
+                        .containsIgnoringCase("deprecated")
+                        .contains("preserve existing arrayKey on unchanged relations",
+                                "set an empty array to clear it when primaryKey is set");
+                relation = (Map<String, Object>)
+                        ((Map<String, Object>) relationProperties.get("children")).get("items");
+            }
+        } finally {
+            server.stop(0);
+        }
+    }
 }

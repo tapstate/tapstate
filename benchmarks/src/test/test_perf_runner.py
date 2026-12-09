@@ -188,6 +188,13 @@ class PerfRunnerTest(unittest.TestCase):
                 self.assertEqual(entries, execute.call_args.args[0])
             self.assertIn("load overrides", self.invoke(allocate + ["--rows", "96"], clean)[1])
 
+            recipe["op_heap_limit_mib"] = 1536
+            runner.write_json(registry, registry_data)
+            self.assertEqual(0, self.invoke(allocate, clean)[0])
+            with patch.object(runner, "run_entries", return_value=0) as execute:
+                self.assertEqual(0, self.invoke(replay, clean)[0])
+                self.assertEqual([dict(entries[0], op_heap_limit_mib=1536)], execute.call_args.args[0])
+
             recipe["load"]["rows"] = 20000
             runner.write_json(registry, registry_data)
             self.assertEqual(1, self.invoke(allocate, clean)[0])
