@@ -57,7 +57,7 @@ class McpStdioProcessTest {
             Map<?, ?> listed = readResponse(output, Duration.ofSeconds(10));
             assertThat(listed.get("id")).isEqualTo(2L);
             List<?> tools = (List<?>) ((Map<?, ?>) listed.get("result")).get("tools");
-            assertThat(tools).hasSize(24);
+            assertThat(tools).hasSize(25);
             assertThat(tools.stream()
                     .map(tool -> String.valueOf(((Map<?, ?>) tool).get("name")))
                     .toList())
@@ -65,7 +65,7 @@ class McpStdioProcessTest {
                     // write access, because that is the session a caller is in when it decides whether to
                     // remove something: the read that supplies the precondition must not itself require
                     // the privilege the precondition guards.
-                    .contains("connector_get", "source_draft", "artifact_validate", "artifact_get",
+                    .contains("connector_get", "source_draft", "source_schema", "artifact_validate", "artifact_get",
                             "pipeline_logs")
                     // The read face, over the real protocol: a client that spoke to this process would
                     // be offered these three by name, which is the only place that is true end to end.
@@ -73,7 +73,7 @@ class McpStdioProcessTest {
                             "source_list", "pipeline_list", "pipeline_metrics_history", "pipeline_explain",
                             "pipeline_start_checks")
                     .doesNotContain("source_create", "source_get", "source_update", "source_delete",
-                            "artifact_apply", "pipeline_start", "artifact_delete");
+                            "source_discover_schema", "artifact_apply", "pipeline_start", "artifact_delete");
 
             send(input, """
                     {"jsonrpc":"2.0","id":3,"method":"tools/call","params":{

@@ -9,10 +9,15 @@ import io.tapstate.control.core.PipelineDraftError;
 import io.tapstate.control.core.Scope;
 import io.tapstate.core.common.JsonWriter;
 import io.tapstate.core.common.TapstateException;
+import io.tapstate.mcpcore.McpOperationCatalog;
+import io.tapstate.mcpcore.McpResult;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
+import java.util.stream.Collectors;
 
 /** Hosted MCP tool catalog projecting read and narrow authoring operations. */
 final class HostedMcpTools {
@@ -86,19 +91,40 @@ final class HostedMcpTools {
                     + "Requires workload:write. Refuses republishing over an existing Pipeline and never starts "
                     + "execution or contacts connectors.");
     private final HostedMcpAccess access;
+    private final HostedMcpReadExtensions readExtensions;
+    private final Set<String> readExtensionIds;
     private final List<Operation> operations;
 
     HostedMcpTools(HostedMcpAccess access) {
-        this(access, FULL_OPERATIONS);
+        this(access, null);
     }
 
-    private HostedMcpTools(HostedMcpAccess access, List<Operation> operations) {
+    HostedMcpTools(HostedMcpAccess access, HostedMcpReadExtensions readExtensions) {
+        this(access, readExtensions, combineOperations(readExtensions != null));
+    }
+
+    private HostedMcpTools(HostedMcpAccess access, HostedMcpReadExtensions readExtensions, List<Operation> operations) {
         this.access = Objects.requireNonNull(access, "access");
+        this.readExtensions = readExtensions;
+        this.readExtensionIds = readExtensions == null
+                ? Set.of()
+                : McpOperationCatalog.cloudReadOnlyExtensions().stream()
+                        .map(Operation::id)
+                        .collect(Collectors.toUnmodifiableSet());
         this.operations = List.copyOf(Objects.requireNonNull(operations, "operations"));
     }
 
     static HostedMcpTools readOnly(HostedMcpAccess access) {
-        return new HostedMcpTools(access, READ_ONLY_OPERATIONS);
+        return new HostedMcpTools(access, null, READ_ONLY_OPERATIONS);
+    }
+
+    private static List<Operation> combineOperations(boolean includeReadExtensions) {
+        if (!includeReadExtensions) {
+            return FULL_OPERATIONS;
+        }
+        List<Operation> combined = new ArrayList<>(FULL_OPERATIONS);
+        combined.addAll(McpOperationCatalog.cloudReadOnlyExtensions());
+        return List.copyOf(combined);
     }
 
     boolean supports(String tool) {
@@ -114,13 +140,19 @@ final class HostedMcpTools {
     }
 
     List<SyncToolSpecification> specifications() {
-        return operations.stream().map(operation -> {
-            McpSchema.Tool tool = McpSchema.Tool.builder(name(operation))
-                    .description(description(operation))
-                    .inputSchema(inputSchema(operation))
-                    .build();
-            return new SyncToolSpecification(tool, (context, request) -> invoke(operation, context, request));
-        }).toList();
+        return specifications(true);
+    }
+
+    List<SyncToolSpecification> specifications(boolean allowWrite) {
+        return operations.stream()
+                .filter(operation -> allowWrite || operation.scope() == Scope.READ)
+                .map(operation -> {
+                    McpSchema.Tool tool = McpSchema.Tool.builder(name(operation))
+                            .description(description(operation))
+                            .inputSchema(inputSchema(operation))
+                            .build();
+                    return new SyncToolSpecification(tool, (context, request) -> invoke(operation, context, request));
+                }).toList();
     }
 
     @SuppressWarnings("java:S1181")
@@ -132,6 +164,13 @@ final class HostedMcpTools {
         }
         try {
             Map<String, Object> arguments = request.arguments() == null ? Map.of() : request.arguments();
+            if (readExtensions != null && readExtensionIds.contains(operation.id())) {
+                McpResult extension = readExtensions.execute(verified, operation, arguments);
+                if (!extension.error()) {
+                    return result(extension.body(), false);
+                }
+                return result(sanitizedExtensionError(extension.body()), true);
+            }
             return result(access.execute(verified, operation, arguments), false);
         } catch (TapstateException failure) {
             // Runtime arguments and rendered messages may contain connection details.
@@ -151,6 +190,22 @@ final class HostedMcpTools {
             return result(Map.of("code", McpSchema.ErrorCodes.INTERNAL_ERROR,
                     "correlationId", correlationId), true);
         }
+    }
+
+    private static Map<String, Object> sanitizedExtensionError(Map<String, Object> errorBody) {
+        Map<String, Object> safe = new LinkedHashMap<>();
+        Object code = errorBody.get("code");
+        safe.put("code", code instanceof String text && !text.isBlank() ? text : McpSchema.ErrorCodes.INTERNAL_ERROR);
+        if (errorBody.get("message") instanceof String message && !message.isBlank()) {
+            safe.put("message", message);
+        }
+        if (errorBody.get("solution") instanceof String solution && !solution.isBlank()) {
+            safe.put("solution", solution);
+        }
+        if (errorBody.get("status") instanceof Number status) {
+            safe.put("status", status);
+        }
+        return safe;
     }
 
     private static McpSchema.CallToolResult result(Object body, boolean error) {
@@ -202,6 +257,9 @@ final class HostedMcpTools {
         }
         if (operation == ControlOperations.PIPELINE_DRAFT_PUBLISH) {
             return draftPublishSchema();
+        }
+        if (McpOperationCatalog.cloudReadOnlyExtensions().contains(operation)) {
+            return ControlApiSchema.resolve(operation.schema().params());
         }
         throw new IllegalStateException("No input schema for hosted operation: " + operation.id());
     }

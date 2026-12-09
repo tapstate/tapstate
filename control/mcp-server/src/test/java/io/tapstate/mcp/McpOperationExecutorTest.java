@@ -8,6 +8,7 @@ import io.tapstate.control.core.Operation;
 import io.tapstate.control.core.Scope;
 import io.tapstate.core.common.JsonReader;
 import io.tapstate.core.common.JsonWriter;
+import io.tapstate.mcpcore.McpResult;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
@@ -145,6 +146,8 @@ class McpOperationExecutorTest {
                     Map.entry(ControlOperations.SOURCE_LIST, Map.of()),
                     Map.entry(ControlOperations.SOURCE_DRAFT, Map.of(
                             "id", "orders", "connector", "mysql", "config", Map.of("host", "db"))),
+                    Map.entry(ControlOperations.SOURCE_SCHEMA, Map.of("id", "orders")),
+                    Map.entry(ControlOperations.SOURCE_DISCOVER_SCHEMA, Map.of("id", "orders")),
                     Map.entry(ControlOperations.CONNECTION_TEST, connection),
                     Map.entry(ControlOperations.CONNECTION_TEST_RESULT, Map.of("id", "orders")),
                     Map.entry(ControlOperations.CONNECTION_DISCOVER_SCHEMA, connection),
@@ -196,6 +199,8 @@ class McpOperationExecutorTest {
                     "/api/connectors", "/api/connectors/mysql", "/api/sources?limit=50&offset=0",
                     "/api/connections:test",
                     "/api/sources:draft",
+                    "/api/sources/orders/schema",
+                    "/api/sources/orders:discover-schema",
                     "/api/connections/orders/test-result", "/api/connections:discover-schema",
                     "/api/connections/orders/schema", "/api/artifacts:validate", "/api/artifacts:apply",
                     "/api/artifacts/orders", "/api/pipelines:artifacts?limit=50&offset=0",

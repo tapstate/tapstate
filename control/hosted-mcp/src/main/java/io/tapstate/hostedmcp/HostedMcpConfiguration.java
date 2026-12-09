@@ -12,6 +12,7 @@ import java.time.Clock;
 import java.time.Duration;
 import java.util.Map;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.core.annotation.Order;
@@ -50,10 +51,11 @@ public class HostedMcpConfiguration {
 
     @Bean
     HostedMcpTools hostedMcpTools(ObjectProvider<HostedMcpAccess> accessProvider,
-            ObjectProvider<HostedMcpReadAccess> readsProvider) {
+            ObjectProvider<HostedMcpReadAccess> readsProvider,
+            ObjectProvider<HostedMcpReadExtensions> readExtensionsProvider) {
         HostedMcpAccess access = accessProvider.getIfAvailable();
         if (access != null) {
-            return new HostedMcpTools(access);
+            return new HostedMcpTools(access, readExtensionsProvider.getIfAvailable());
         }
         return HostedMcpTools.readOnly(adaptReadAccess(readsProvider.getObject()));
     }
@@ -73,8 +75,49 @@ public class HostedMcpConfiguration {
         return http.build();
     }
 
+    @Bean("hostedMcpReadTransport")
+    HttpServletStatelessServerTransport hostedMcpReadTransport() {
+        return statelessTransport();
+    }
+
+    @Bean("hostedMcpWriteTransport")
+    HttpServletStatelessServerTransport hostedMcpWriteTransport() {
+        return statelessTransport();
+    }
+
+    @Bean(name = "hostedMcpReadServer", destroyMethod = "close")
+    McpStatelessSyncServer hostedMcpReadServer(
+            @Qualifier("hostedMcpReadTransport") HttpServletStatelessServerTransport transport,
+            HostedMcpTools tools) {
+        return McpServer.sync(transport).serverInfo("tapstate-hosted", "1")
+                .requestTimeout(Duration.ofSeconds(20))
+                .immediateExecution(true)
+                .tools(tools.specifications(false)).build();
+    }
+
+    @Bean(name = "hostedMcpWriteServer", destroyMethod = "close")
+    McpStatelessSyncServer hostedMcpWriteServer(
+            @Qualifier("hostedMcpWriteTransport") HttpServletStatelessServerTransport transport,
+            HostedMcpTools tools) {
+        return McpServer.sync(transport).serverInfo("tapstate-hosted", "1")
+                .requestTimeout(Duration.ofSeconds(20))
+                .immediateExecution(true)
+                .tools(tools.specifications(true)).build();
+    }
+
     @Bean
-    HttpServletStatelessServerTransport hostedMcpTransport() {
+    ServletRegistrationBean<DelegatingHostedMcpServlet> hostedMcpServlet(
+            @Qualifier("hostedMcpReadTransport") HttpServletStatelessServerTransport readTransport,
+            @Qualifier("hostedMcpWriteTransport") HttpServletStatelessServerTransport writeTransport,
+            @Qualifier("hostedMcpReadServer") McpStatelessSyncServer readServer,
+            @Qualifier("hostedMcpWriteServer") McpStatelessSyncServer writeServer) {
+        ServletRegistrationBean<DelegatingHostedMcpServlet> registration =
+                new ServletRegistrationBean<>(new DelegatingHostedMcpServlet(readTransport, writeTransport), "/mcp");
+        registration.setName("hostedMcp");
+        return registration;
+    }
+
+    private static HttpServletStatelessServerTransport statelessTransport() {
         return HttpServletStatelessServerTransport.builder()
                 .messageEndpoint("/mcp")
                 .jsonMapper(new JacksonMcpJsonMapper(JsonMapper.builder().build()))
@@ -82,23 +125,6 @@ public class HostedMcpConfiguration {
                         Map.of(HostedMcpTools.VERIFIED_REQUEST,
                                 request.getAttribute(HostedMcpTools.VERIFIED_REQUEST))))
                 .build();
-    }
-
-    @Bean(destroyMethod = "close")
-    McpStatelessSyncServer hostedMcpServer(HttpServletStatelessServerTransport transport, HostedMcpTools tools) {
-        return McpServer.sync(transport).serverInfo("tapstate-hosted", "1")
-                .requestTimeout(Duration.ofSeconds(20))
-                .immediateExecution(true)
-                .tools(tools.specifications()).build();
-    }
-
-    @Bean
-    ServletRegistrationBean<HttpServletStatelessServerTransport> hostedMcpServlet(
-            HttpServletStatelessServerTransport transport, McpStatelessSyncServer server) {
-        ServletRegistrationBean<HttpServletStatelessServerTransport> registration =
-                new ServletRegistrationBean<>(transport, "/mcp");
-        registration.setName("hostedMcp");
-        return registration;
     }
 
     private static HostedMcpAccess adaptReadAccess(HostedMcpReadAccess reads) {

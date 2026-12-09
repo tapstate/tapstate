@@ -17,7 +17,7 @@ class ControlApiSchemaTest {
             "storage.status", "storage.test", "storage.setup.commit", "storage.setup.status", "storage.setup.activate", "storage.recovery.plan", "storage.recovery.confirm", "storage.recovery.status",
             "configuration.export", "configuration.import.preflight", "configuration.import.commit", "configuration.import.status", "system.version",
             "connector.list", "connector.get",
-            "source.draft", "source.list",
+            "source.draft", "source.list", "source.schema", "source.discover-schema",
             "connection.test", "connection.test-result", "connection.discover-schema", "connection.schema",
             "artifact.validate", "artifact.apply", "artifact.delete", "artifact.get",
             "pipeline.list", "pipeline.start", "pipeline.start-checks", "pipeline.stop", "pipeline.pause",

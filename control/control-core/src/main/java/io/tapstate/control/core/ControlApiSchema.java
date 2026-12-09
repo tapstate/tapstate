@@ -61,6 +61,8 @@ public final class ControlApiSchema {
         bind(refs, "source.reveal-config", "SourceRevealConfig");
         bind(refs, "source.create", "SourceCreate");
         bind(refs, "source.draft", "SourceDraft");
+        bind(refs, "source.schema", "SourceSchema");
+        bind(refs, "source.discover-schema", "SourceDiscoverSchema");
         bind(refs, "connection.test", "ConnectionTest");
         bind(refs, "connection.test-result", "ConnectionTestResult");
         bind(refs, "connection.discover-schema", "ConnectionDiscoverSchema");
@@ -173,6 +175,8 @@ public final class ControlApiSchema {
                 List.of("yaml"),
                 Map.of("yaml", string("Canonical tapstate/v1 Source YAML")),
                 false));
+        pair(defs, "SourceSchema", object(List.of("id"), Map.of("id", id), false), opaque);
+        pair(defs, "SourceDiscoverSchema", object(List.of("id"), Map.of("id", id), false), opaque);
 
         Map<String, Object> connectionProperties = new LinkedHashMap<>();
         connectionProperties.put("id", id);

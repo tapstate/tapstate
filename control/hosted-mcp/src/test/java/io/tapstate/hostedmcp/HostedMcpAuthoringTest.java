@@ -843,23 +843,40 @@ class HostedMcpAuthoringTest {
     void discoversFullHostedCatalogWithoutBackendHandshake() throws Exception {
         byte[] listBody = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}"
                 .getBytes(StandardCharsets.UTF_8);
-        HttpResponse<String> response = post(listBody,
+        HttpResponse<String> readOnlyResponse = post(listBody,
                 credential(listBody, "tools/list", null, List.of("workload:read"), CLUSTER_A));
-        assertThat(response.statusCode()).isEqualTo(200);
-        List<String> toolNames = new ArrayList<>();
-        for (JsonNode tool : json.readTree(response.body()).path("result").path("tools")) {
-            toolNames.add(tool.path("name").asString());
+        assertThat(readOnlyResponse.statusCode()).isEqualTo(200);
+        List<String> readToolNames = new ArrayList<>();
+        for (JsonNode tool : json.readTree(readOnlyResponse.body()).path("result").path("tools")) {
+            readToolNames.add(tool.path("name").asString());
         }
-        assertThat(toolNames).containsExactlyInAnyOrder(
+        assertThat(readToolNames).containsExactlyInAnyOrder(
+                "source_list", "source_get", "source_profile_list",
+                "pipeline_list", "pipeline_get",
+                "pipeline_draft_list", "pipeline_draft_get",
+                "pipeline_draft_preview");
+        assertThat(readOnlyResponse.body()).doesNotContain(
+                "source_create", "source_update",
+                "pipeline_draft_create", "pipeline_draft_replace", "pipeline_draft_publish");
+        assertThat(readOnlyResponse.headers().firstValue("Mcp-Session-Id")).isEmpty();
+
+        HttpResponse<String> writeResponse = post(listBody,
+                credential(listBody, "tools/list", null, List.of("workload:read", "workload:write"), CLUSTER_A));
+        assertThat(writeResponse.statusCode()).isEqualTo(200);
+        List<String> writeToolNames = new ArrayList<>();
+        for (JsonNode tool : json.readTree(writeResponse.body()).path("result").path("tools")) {
+            writeToolNames.add(tool.path("name").asString());
+        }
+        assertThat(writeToolNames).containsExactlyInAnyOrder(
                 "source_list", "source_get", "source_profile_list",
                 "source_create", "source_update",
                 "pipeline_list", "pipeline_get",
                 "pipeline_draft_list", "pipeline_draft_get",
                 "pipeline_draft_create", "pipeline_draft_replace",
                 "pipeline_draft_preview", "pipeline_draft_publish");
-        assertThat(response.body()).doesNotContain("artifact_apply", "artifact_delete", "pipeline_start",
+        assertThat(writeResponse.body()).doesNotContain("artifact_apply", "artifact_delete", "pipeline_start",
                 "pipeline_stop", "storage_", "connection_", "data_browser_");
-        assertThat(response.headers().firstValue("Mcp-Session-Id")).isEmpty();
+        assertThat(writeResponse.headers().firstValue("Mcp-Session-Id")).isEmpty();
     }
 
     @org.junit.jupiter.params.ParameterizedTest

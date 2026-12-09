@@ -1,6 +1,8 @@
 package io.tapstate.mcp;
 
 import io.tapstate.core.common.TapstateException;
+import io.tapstate.mcpcore.McpError;
+import io.tapstate.mcpcore.VariableExpander;
 
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -16,6 +18,26 @@ final class EnvironmentExpander {
             "\\$\\{(?:([A-Za-z_][A-Za-z0-9_]*)|var:([A-Za-z_][A-Za-z0-9_]*):([^}]*))}");
 
     private EnvironmentExpander() {
+    }
+
+    static VariableExpander forEnvironment(Map<String, String> environment) {
+        Map<String, String> copy = Map.copyOf(environment);
+        return new VariableExpander() {
+            @Override
+            public Object expand(Object value) {
+                return EnvironmentExpander.expand(value, copy);
+            }
+
+            @Override
+            public boolean containsReference(Object value) {
+                return EnvironmentExpander.containsReference(value);
+            }
+
+            @Override
+            public Object restoreReferences(Object value, Object original) {
+                return EnvironmentExpander.restoreReferences(value, original);
+            }
+        };
     }
 
     static Object expand(Object value, Map<String, String> environment) {

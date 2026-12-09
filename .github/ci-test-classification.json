@@ -1348,6 +1348,12 @@
     },
     {
       "module": "app",
+      "class": "io.tapstate.app.OnPremMcpMongoBudgetIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: Extended integration contract for On-Prem HTTP MCP single-auth MongoDB command budget, audit writes, revocation, admin clamping, BrowserGrant mcpHttpEnabled, and kill switch. onPremHttpMcpReusesSingleAuthBudgetAuditsMutationsRevokesImmediatelyAndHonorsKillSwitch"
+    },
+    {
+      "module": "app",
       "class": "io.tapstate.app.OpAuthenticationRequestCostIT",
       "nightly": "feature",
       "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. aHealthySourceCreationSurvivesSlowAuthenticationReads, pipelineIdAvailabilityUsesOneReadAndDoesNotCrossConfigurationDatabases"

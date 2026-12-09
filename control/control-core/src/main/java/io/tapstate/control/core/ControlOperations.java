@@ -128,8 +128,13 @@ public final class ControlOperations {
             "Reserved single-Source plaintext config flow. This release has no successful production "
                     + "authorizer and exposes it on no CLI, MCP, or Web face.", Map.of());
     public static final Operation SOURCE_SCHEMA = new Operation(
-            "source.schema", Scope.READ, false, null,
-            "Read a Source's latest discovered schema, limited to the tables that Source declares.", CLI_ONLY);
+            "source.schema", Scope.READ, false, ControlApiSchema.ref("source.schema"),
+            "Read a Source's latest discovered schema, limited to the tables that Source declares.",
+            CLI_AND_MCP);
+    public static final Operation SOURCE_DISCOVER_SCHEMA = new Operation(
+            "source.discover-schema", Scope.WRITE, true, ControlApiSchema.ref("source.discover-schema"),
+            "Discover schema for an applied Source using its server-stored configuration and persist the latest result.",
+            Map.of(Frontend.REST, Maturity.CURRENT, Frontend.MCP, Maturity.CURRENT));
     public static final Operation SOURCE_UPDATE = new Operation(
             "source.update", Scope.WRITE, true, null,
             "Replace one Source through the Server control API.", CLI_ONLY);
@@ -513,6 +518,7 @@ public final class ControlOperations {
             SOURCE_GET,
             SOURCE_REVEAL_CONFIG,
             SOURCE_SCHEMA,
+            SOURCE_DISCOVER_SCHEMA,
             SOURCE_UPDATE,
             SOURCE_DELETE,
             SAMPLE_SOURCE_LIST,

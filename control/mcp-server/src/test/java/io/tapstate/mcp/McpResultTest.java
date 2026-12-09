@@ -1,6 +1,8 @@
 package io.tapstate.mcp;
 
 import io.tapstate.control.client.ControlResponse;
+import io.tapstate.mcpcore.McpError;
+import io.tapstate.mcpcore.McpResult;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;

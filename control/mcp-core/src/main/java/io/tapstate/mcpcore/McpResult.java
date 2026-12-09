@@ -1,26 +1,26 @@
-package io.tapstate.mcp;
+package io.tapstate.mcpcore;
 
 import io.tapstate.control.client.ControlResponse;
 import io.tapstate.control.core.ControlError;
-import io.tapstate.core.common.TapstateErrorCode;
 import io.tapstate.core.common.DiagnosticCodeSource;
+import io.tapstate.core.common.TapstateErrorCode;
 import io.tapstate.messages.MessageCatalog;
 
 import java.util.Collections;
 import java.util.LinkedHashMap;
-import java.util.Map;
 import java.util.List;
+import java.util.Map;
 
 /** Structured tool result, including MCP's protocol-level error bit. */
-record McpResult(boolean error, Map<String, Object> body) {
+public record McpResult(boolean error, Map<String, Object> body) {
 
     private static final MessageCatalog MESSAGES = MessageCatalog.bundled();
 
-    McpResult {
+    public McpResult {
         body = Collections.unmodifiableMap(new LinkedHashMap<>(body));
     }
 
-    static McpResult from(ControlResponse response) {
+    public static McpResult from(ControlResponse response) {
         return switch (response) {
             case ControlResponse.Success success -> success(success.body());
             case ControlResponse.Rejected rejected -> rejected(rejected);
@@ -28,7 +28,7 @@ record McpResult(boolean error, Map<String, Object> body) {
         };
     }
 
-    static McpResult success(Object value) {
+    public static McpResult success(Object value) {
         if (value instanceof Map<?, ?> map) {
             return new McpResult(false, stringKeys(map));
         }
@@ -36,8 +36,10 @@ record McpResult(boolean error, Map<String, Object> body) {
     }
 
     /** Enriches successful artifact advisories without changing acceptance or server-authored text. */
-    McpResult withWarningText() {
-        if (error || !(body.get("warnings") instanceof List<?> warnings)) return this;
+    public McpResult withWarningText() {
+        if (error || !(body.get("warnings") instanceof List<?> warnings)) {
+            return this;
+        }
         Map<String, Object> enriched = new LinkedHashMap<>(body);
         enriched.put("warnings", warnings.stream().map(McpResult::warningText).toList());
         return new McpResult(false, enriched);
@@ -51,19 +53,24 @@ record McpResult(boolean error, Map<String, Object> body) {
                     && !DiagnosticCodeSource.TAPSTATE_LEGACY.equals(raw.get(DiagnosticCodeSource.FIELD)))
                 || !(raw.get("code") instanceof String code)
                 || !(raw.get("params") instanceof Map<?, ?> params)
-                || !params.keySet().stream().allMatch(String.class::isInstance)) return warning;
-        // Artifact warnings can contain nested causeParams; their contract is not the projection schema.
+                || !params.keySet().stream().allMatch(String.class::isInstance)) {
+            return warning;
+        }
         Map<String, Object> arguments = stringKeys(params);
         var complete = MESSAGES.renderComplete(code, arguments);
-        if (complete.isEmpty()) return warning;
+        if (complete.isEmpty()) {
+            return warning;
+        }
         var rendered = complete.orElseThrow();
         Map<String, Object> enriched = stringKeys(raw);
         enriched.put("message", rendered.message());
-        if (rendered.solution() != null) enriched.putIfAbsent("solution", rendered.solution());
+        if (rendered.solution() != null) {
+            enriched.putIfAbsent("solution", rendered.solution());
+        }
         return enriched;
     }
 
-    static McpResult coded(TapstateErrorCode code, Map<String, Object> params) {
+    public static McpResult coded(TapstateErrorCode code, Map<String, Object> params) {
         MessageCatalog.Rendered rendered = MESSAGES.render(code, params);
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("code", code.code());
@@ -84,8 +91,6 @@ record McpResult(boolean error, Map<String, Object> body) {
         body.put("message", rejected.message());
         body.put("params", rejected.params());
         body.put("status", rejected.status());
-        // whatever else the refusal carried, as it carried it: a start its checks stopped carries their report,
-        // which is what the caller has to put to a person, and four fields would leave it out
         rejected.detail().forEach(body::putIfAbsent);
         return new McpResult(true, body);
     }

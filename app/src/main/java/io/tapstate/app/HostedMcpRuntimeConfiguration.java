@@ -1,19 +1,29 @@
 package io.tapstate.app;
 
 import io.tapstate.control.core.ControlError;
+import io.tapstate.control.core.Scope;
+import io.tapstate.control.core.TapstatePrincipal;
+import io.tapstate.control.core.VerifiedToken;
+import io.tapstate.control.restapi.TapstateSecurityContexts;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.hostedmcp.HostedMcpAccess;
 import io.tapstate.hostedmcp.HostedMcpConfiguration;
+import io.tapstate.hostedmcp.HostedMcpReadExtensions;
 import io.tapstate.hostedmcp.HostedMcpSourceProfiles;
 import io.tapstate.hostedmcp.HostedMcpTrust;
+import io.tapstate.mcpcore.McpOperationExecutor;
+import io.tapstate.mcpcore.VariableExpander;
+import jakarta.servlet.ServletContext;
 import java.net.URI;
 import java.time.Clock;
 import java.util.Map;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Import;
+import org.springframework.web.servlet.DispatcherServlet;
 
 /** Enables the separate MCP trust chain only for an explicitly opted-in Cloud runtime. */
 @Configuration(proxyBeanMethods = false)
@@ -41,6 +51,30 @@ class HostedMcpRuntimeConfiguration {
                 throw StorageRuntime.unavailable();
             }
             return current.hostedMcpCall(request, operation, arguments, profiles, clock);
+        };
+    }
+
+    @Bean
+    HostedMcpReadExtensions hostedMcpReadExtensions(
+            StorageRoot storage,
+            ObjectProvider<DispatcherServlet> dispatcherServletProvider,
+            ObjectProvider<ServletContext> servletContextProvider) {
+        return (verified, operation, arguments) -> {
+            storage.runtime().business().orElseThrow(() ->
+                    storage.phase() == StorageRoot.Phase.SETUP_REQUIRED
+                            ? new TapstateException(ControlError.STORAGE_SETUP_REQUIRED, Map.of(), null)
+                            : StorageRuntime.unavailable());
+            DispatcherServlet dispatcherServlet = dispatcherServletProvider.getIfAvailable();
+            ServletContext servletContext = servletContextProvider.getIfAvailable();
+            if (dispatcherServlet == null || servletContext == null) {
+                throw StorageRuntime.unavailable();
+            }
+            McpOperationExecutor executor = new McpOperationExecutor(
+                    new InProcessMvcControlTransport(dispatcherServlet, servletContext),
+                    VariableExpander.disabled());
+            TapstatePrincipal principal = TapstatePrincipal.cloudSession(
+                    new VerifiedToken(verified.subject(), Scope.READ));
+            return TapstateSecurityContexts.runAs(principal, null, () -> executor.execute(operation, arguments));
         };
     }
 
