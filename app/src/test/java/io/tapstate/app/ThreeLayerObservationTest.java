@@ -227,6 +227,22 @@ class ThreeLayerObservationTest {
         assertThat(query.publishedSnapshot("pipeline").snapshot()).isEqualTo(tables);
     }
 
+    @Test void aPublishedSnapshotKeepsItsTableMapWhenTheIntentCannotBeRead() {
+        var f = new Fixture();
+        var tables = Map.of("orders", new TableSnapshot(3, 3L, 100, true));
+        var load = new InitialLoad("execution", Instant.EPOCH, "snapshot_only", Map.of());
+        var previous = new Observation("pipeline", PipelineState.RUNNING, Map.of(), tables, Map.of(), null,
+                Instant.EPOCH, List.of(), load);
+        when(f.observations.read("pipeline")).thenReturn(Optional.of(previous));
+        var failure = StorageRuntime.unavailable();
+        when(f.configuration.loadSnapshotIntent("pipeline")).thenThrow(failure);
+
+        var compatible = f.port.readSnapshot("pipeline", false).orElseThrow();
+        assertThat(compatible.observation().snapshot()).isEqualTo(tables);
+        assertThat(compatible.current()).isFalse();
+        assertThatThrownBy(() -> f.port.readSnapshot("pipeline", true)).isSameAs(failure);
+    }
+
     @ParameterizedTest
     @EnumSource(value = IoError.class, names = {"DOCUMENT_UNREADABLE", "PIPELINE_STATE_REBUILD_REQUIRED"})
     void aRecordedStartFailureUsesOnlyItsKnownPipelineIdentity(IoError code) {
