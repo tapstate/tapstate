@@ -3142,6 +3142,12 @@
     },
     {
       "module": "e2e",
+      "class": "io.tapstate.e2e.PipelineNodeHistoryLiveIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: Product functional contract. A packaged OP serves authorized per-node minutes for two transforms, source output, sink acknowledgements and queue wait from real MongoDB change capture."
+    },
+    {
+      "module": "e2e",
       "class": "io.tapstate.e2e.PipelineObservabilityLiveIT",
       "nightly": "feature",
       "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. confirmedCdcWritesProduceDeliveryHistoryAfterSnapshot, cdcOnlyHistoryCountsTheFirstAcknowledgementInRestAndCli"
