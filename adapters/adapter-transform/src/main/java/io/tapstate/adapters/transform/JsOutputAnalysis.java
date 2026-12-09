@@ -63,6 +63,7 @@ public final class JsOutputAnalysis {
     private static final int MAX_CALL_DEPTH = 4;
     private static final int MAX_LOOP_PASSES = 6;
     private static final int MAX_FOLDED_STRING_LENGTH = 256;
+    private static final int MAX_EXACT_ARRAY_ELEMENTS = 64;
 
     private static final Field NULL = new Field(TapstateType.UNKNOWN, Presence.REQUIRED, Nulls.NULL_ONLY, null);
     private static final Field UNKNOWN = new Field(TapstateType.UNKNOWN, Presence.REQUIRED, Nulls.MAY_BE_NULL, null);
@@ -208,6 +209,9 @@ public final class JsOutputAnalysis {
     private static final Set<TapstateType> LENGTH_VALUE_TYPES = Set.of(TapstateType.STRING, TapstateType.ARRAY);
     private static final Set<TapstateType> NON_ITERABLE_TYPES = Set.of(
             TapstateType.INT64, TapstateType.DOUBLE, TapstateType.BOOLEAN
+    );
+    private static final Set<TapstateType> CONCAT_SPREADABLE_TYPES = Set.of(
+            TapstateType.ARRAY, TapstateType.UNKNOWN, TapstateType.JSON
     );
 
     private static final Set<String> OPTIONAL_CALLBACK_ARG_METHODS = Set.of("sort", M_TO_SORTED);
@@ -659,6 +663,7 @@ public final class JsOutputAnalysis {
             memo.put(ref, copied);
             copied.elementAlias = copyBinding(ref.elementAlias, memo);
             if (ref.elements != null) {
+                charge(ref.elements.size());
                 var copiedElems = new ArrayList<Binding>(ref.elements.size());
                 for (var e : ref.elements) copiedElems.add(copyBinding(e, memo));
                 copied.elements = copiedElems;
@@ -997,6 +1002,7 @@ public final class JsOutputAnalysis {
                         memo, leftPaired, rightPaired);
             }
             if (a.elements != null && b.elements != null && a.elements.size() == b.elements.size()) {
+                charge(a.elements.size());
                 var joinedElems = new ArrayList<Binding>(a.elements.size());
                 for (int i = 0; i < a.elements.size(); i++) {
                     joinedElems.add(joinBinding(a.elements.get(i), b.elements.get(i), memo, leftPaired, rightPaired));
@@ -1062,6 +1068,27 @@ public final class JsOutputAnalysis {
             if (c < '0' || c > '9') return false;
         }
         return true;
+    }
+
+    /** Returns the canonical JS array index for {@code prop} (0..Integer.MAX_VALUE), or -1 otherwise. */
+    private static int parseArrayIndex(String prop) {
+        if (!isArrayIndexName(prop) || prop.length() > 10 || (prop.length() > 1 && prop.charAt(0) == '0')) {
+            return -1;
+        }
+        long val = Long.parseLong(prop);
+        return val <= Integer.MAX_VALUE ? (int) val : -1;
+    }
+
+    private static int arrayIndexOf(Binding keyVal) {
+        if (!(keyVal instanceof ValueRef kv)) return -1;
+        if (kv.stringValue() != null) return parseArrayIndex(kv.stringValue());
+        if (kv.numberValue() != null) {
+            double d = kv.numberValue();
+            if (Double.isFinite(d) && d == Math.rint(d) && d >= 0 && d <= Integer.MAX_VALUE) {
+                return (int) d;
+            }
+        }
+        return -1;
     }
 
     private static Field pureFieldOf(Binding binding) {
@@ -1415,10 +1442,17 @@ public final class JsOutputAnalysis {
         fn.localFunctions().forEach((name, ref) -> path.bindings.put(name, bindNestedFunction(ref.node(), ref.meta())));
     }
 
+    private static void hoistFunctionBindings(Path path, Function fn) {
+        for (var name : fn.bindings()) {
+            path.bindings.put(name, UNDEFINED_VAL);
+        }
+    }
+
     private void initFunctionBindings(Path path, Map<String, Binding> topLevel, Function fn) {
         path.bindings.clear();
         path.bindings.putAll(helpers);
         path.bindings.putAll(topLevel);
+        hoistFunctionBindings(path, fn);
         bindLocalFunctions(path, fn);
         if (fn.recordParam() != null) path.bindings.put(fn.recordParam(), RECORD_REF);
         if (fn.context() != null) path.bindings.put(fn.context(), CONTEXT_REF);
@@ -2016,14 +2050,22 @@ public final class JsOutputAnalysis {
         if (varNode.isDestructuring()) {
             if (varNode.getInit() == null && varNode.getName() != null) {
                 // GraalJS splits destructuring declarations into per-binding VarNodes followed by ASSIGN_INIT.
-                path.bindings.put(varNode.getName().getName(), UNDEFINED_VAL);
+                String name = varNode.getName().getName();
+                if (varNode.isBlockScoped() || !path.bindings.containsKey(name)) {
+                    path.bindings.put(name, UNDEFINED_VAL);
+                }
                 return;
             }
             throw unsupported("unsupported destructuring declaration");
         }
         String name = varNode.getName().getName();
-        Binding init = varNode.getInit() == null ? UNDEFINED_VAL : eval(varNode.getInit(), path, fn);
-        path.bindings.put(name, init);
+        if (varNode.getInit() == null) {
+            if (varNode.isBlockScoped() || !path.bindings.containsKey(name)) {
+                path.bindings.put(name, UNDEFINED_VAL);
+            }
+            return;
+        }
+        path.bindings.put(name, eval(varNode.getInit(), path, fn));
     }
 
     private void bindPattern(Expression pattern, Binding source, Path path, Function fn, boolean declaration) {
@@ -2125,18 +2167,30 @@ public final class JsOutputAnalysis {
 
     private Binding destructuredElement(Binding source, int index) {
         if (source instanceof FreshArrayRef fa) {
-            if (fa.definitelyEmpty) return UNDEFINED_VAL;
-            if (fa.elements != null) {
-                return index < fa.elements.size() ? fa.elements.get(index) : UNDEFINED_VAL;
-            }
+            return readArrayElement(fa, index);
         }
         if (source instanceof ValueRef vr && vr.stringValue() != null) {
-            return index < vr.stringValue().length()
-                    ? new ValueRef(definite(TapstateType.STRING),
-                            vr.stringValue().substring(index, index + 1), null, null, NullKind.NONE)
-                    : UNDEFINED_VAL;
+            String s = vr.stringValue();
+            int cpCount = s.codePointCount(0, s.length());
+            if (index >= cpCount) return UNDEFINED_VAL;
+            int start = s.offsetByCodePoints(0, index);
+            int end = s.offsetByCodePoints(start, 1);
+            return new ValueRef(definite(TapstateType.STRING), s.substring(start, end), null, null, NullKind.NONE);
         }
-        return joinBinding(elementOf(source), UNDEFINED_VAL);
+        return maybeAbsentElement(elementOf(source));
+    }
+
+    private Binding readArrayElement(FreshArrayRef arr, int idx) {
+        if (arr.definitelyEmpty) return UNDEFINED_VAL;
+        if (idx >= 0 && arr.elements != null) {
+            return idx < arr.elements.size() ? arr.elements.get(idx) : UNDEFINED_VAL;
+        }
+        return maybeAbsentElement(arr.elementAlias);
+    }
+
+    private Binding maybeAbsentElement(Binding elem) {
+        if (elem == null) return UNDEFINED_VAL;
+        return isMutableContainer(elem) ? AMBIGUOUS_REF : joinBinding(elem, UNDEFINED_VAL);
     }
 
     private Binding arrayRestBinding(Binding source, int startIndex) {
@@ -2150,6 +2204,7 @@ public final class JsOutputAnalysis {
                     return new FreshArrayRef(null, false, true, List.of());
                 }
                 var restElems = new ArrayList<>(fa.elements.subList(startIndex, fa.elements.size()));
+                charge(restElems.size());
                 Binding alias = null;
                 for (var e : restElems) alias = joinArrayElement(alias, e);
                 return new FreshArrayRef(alias, false, false, restElems);
@@ -2164,10 +2219,10 @@ public final class JsOutputAnalysis {
         if (source instanceof ImageRef img) {
             var src = requireImage(img.image(), path);
             var rest = new Shape(src.base, new LinkedHashMap<>(src.overlay), new HashMap<>(src.aliases), src.open);
+            for (var key : extracted) rest.remove(key);
             if (dynamicKey) {
-                rest.dropRetainedAndOpen();
-            } else {
-                for (var key : extracted) rest.remove(key);
+                rest.invalidate();
+                widenOpenRefMap(rest.aliases, false);
             }
             return new ObjectShapeRef(rest, new HashMap<>(rest.aliases), false);
         }
@@ -2178,10 +2233,10 @@ public final class JsOutputAnalysis {
             obj.refProps.forEach((k, v) -> {
                 if (!extracted.contains(k)) restRefs.put(k, v);
             });
+            for (var key : extracted) rest.remove(key);
             if (dynamicKey) {
-                rest.dropRetainedAndOpen();
-            } else {
-                for (var key : extracted) rest.remove(key);
+                rest.invalidate();
+                widenOpenRefs(rest.aliases, restRefs, false);
             }
             return new ObjectShapeRef(rest, restRefs, false);
         }
@@ -2327,33 +2382,45 @@ public final class JsOutputAnalysis {
     private FreshArrayRef assembleArrayLiteral(List<Expression> rawElements, int arrId, boolean[] spreads, Path path) {
         Binding elemAlias = null;
         boolean definitelyEmpty = true;
-        List<Binding> positional = new ArrayList<>(rawElements.size());
+        List<Binding> positional = rawElements.size() <= MAX_EXACT_ARRAY_ELEMENTS
+                ? new ArrayList<>(rawElements.size()) : null;
         for (int i = 0; i < rawElements.size(); i++) {
             var elem = rawElements.get(i);
             if (elem == null) {
                 definitelyEmpty = false;
-                if (positional != null) positional.add(UNDEFINED_VAL);
+                positional = appendPositional(positional, UNDEFINED_VAL);
                 continue;
             }
             Binding raw = path.bindings.get(ARR_PREFIX + arrId + ":" + i);
             if (spreads[i]) {
                 if (!(raw instanceof FreshArrayRef fa && fa.definitelyEmpty)) definitelyEmpty = false;
-                if (positional != null) {
-                    if (raw instanceof FreshArrayRef fa && fa.elements != null) {
-                        positional.addAll(fa.elements);
-                    } else {
-                        positional = null;
-                    }
-                }
+                positional = appendSpreadPositional(positional, raw);
                 elemAlias = joinArrayElement(elemAlias, elementOf(raw));
             } else {
                 definitelyEmpty = false;
-                if (positional != null) positional.add(raw);
+                positional = appendPositional(positional, raw);
                 elemAlias = joinArrayElement(elemAlias, raw);
             }
         }
         return new FreshArrayRef(elemAlias == null && !definitelyEmpty ? UNKNOWN_VAL : elemAlias,
                 false, definitelyEmpty, positional);
+    }
+
+    private List<Binding> appendPositional(List<Binding> positional, Binding value) {
+        if (positional == null || positional.size() >= MAX_EXACT_ARRAY_ELEMENTS) return null;
+        charge(1);
+        positional.add(value);
+        return positional;
+    }
+
+    private List<Binding> appendSpreadPositional(List<Binding> positional, Binding spread) {
+        if (positional == null || !(spread instanceof FreshArrayRef fa) || fa.elements == null
+                || positional.size() + fa.elements.size() > MAX_EXACT_ARRAY_ELEMENTS) {
+            return null;
+        }
+        charge(fa.elements.size());
+        positional.addAll(fa.elements);
+        return positional;
     }
 
     private Binding evalUnary(UnaryNode unary, Path path, Function fn) {
@@ -2614,9 +2681,9 @@ public final class JsOutputAnalysis {
         }
         if (lhs instanceof BaseNode base && !isOptional(base)) {
             var owner = eval(base.getBase(), path, fn);
-            String prop = staticPropertyName(base, path, fn);
             String ownerKey = ":lhs:" + (nextScopeId++);
             path.bindings.put(ownerKey, owner);
+            String prop = staticPropertyName(base, path, fn);
             return new ResolvedTarget(null, ownerKey, prop);
         }
         throw unsupported("assignment outside a row image or local binding");
@@ -2717,7 +2784,7 @@ public final class JsOutputAnalysis {
         }
         if (owner instanceof FreshArrayRef arrRef) {
             if (arrRef.frozen) throw unsupported("mutation of top-level constant array");
-            if (prop != null && !isArrayIndexName(prop)) {
+            if (prop != null && parseArrayIndex(prop) < 0) {
                 throw unsupported("named property write on array: " + prop);
             }
             arrRef.definitelyEmpty = false;
@@ -2753,10 +2820,17 @@ public final class JsOutputAnalysis {
         target = unwrap(target);
         if (target instanceof BaseNode base && !isOptional(base)) {
             var owner = eval(base.getBase(), path, fn);
+            String delKey = ":del:" + (nextScopeId++);
+            path.bindings.put(delKey, owner);
+            String prop;
+            try {
+                prop = staticPropertyName(base, path, fn);
+            } finally {
+                owner = path.bindings.remove(delKey);
+            }
+            recordThrowSite(path);
             if (owner instanceof ImageRef img) {
                 var shape = requireImage(img.image(), path);
-                String prop = staticPropertyName(base, path, fn);
-                recordThrowSite(path);
                 if (prop == null) {
                     shape.invalidate();
                     widenOpenRefMap(shape.aliases, true);
@@ -2771,15 +2845,11 @@ public final class JsOutputAnalysis {
                 if (existing == null && !shape.open) {
                     throw unsupported("delete on absent nested field: " + nested.rootField());
                 }
-                staticPropertyName(base, path, fn);
-                recordThrowSite(path);
                 mutateNestedRoot(shape, nested.rootField(), existing);
                 return;
             }
             if (owner instanceof ObjectShapeRef objRef) {
                 if (objRef.frozen) throw unsupported("delete on top-level constant object");
-                String prop = staticPropertyName(base, path, fn);
-                recordThrowSite(path);
                 if (prop == null) {
                     objRef.shape.invalidate();
                     widenOpenRefs(objRef.shape.aliases, objRef.refProps, false);
@@ -2835,14 +2905,36 @@ public final class JsOutputAnalysis {
             return readProperty(owner, access.getProperty(), optional, path);
         }
         if (base instanceof IndexNode index) {
-            var keyVal = eval(index.getIndex(), path, fn);
+            String idxKey = ":idx:" + (nextScopeId++);
+            path.bindings.put(idxKey, owner);
+            Binding keyVal;
+            try {
+                keyVal = eval(index.getIndex(), path, fn);
+            } finally {
+                owner = path.bindings.remove(idxKey);
+            }
             recordThrowSite(path);
+            if (owner instanceof FreshArrayRef arr) {
+                return evalArrayIndexRead(arr, keyVal);
+            }
             if (keyVal instanceof ValueRef kv && kv.stringValue() != null) {
                 return readProperty(owner, kv.stringValue(), optional, path);
             }
             return readDynamicProperty(owner, optional, path);
         }
         throw unsupported("unsupported member access");
+    }
+
+    private Binding evalArrayIndexRead(FreshArrayRef arr, Binding keyVal) {
+        if (keyVal instanceof ValueRef kv && LENGTH.equals(kv.stringValue())) {
+            return new ValueRef(definite(TapstateType.INT64), null, null, null, NullKind.NONE);
+        }
+        int idx = arrayIndexOf(keyVal);
+        if (idx >= 0) return readArrayElement(arr, idx);
+        if (keyVal instanceof ValueRef kv && (kv.stringValue() != null || kv.numberValue() != null)) {
+            return UNKNOWN_VAL;
+        }
+        return arr.definitelyEmpty ? UNDEFINED_VAL : maybeAbsentElement(arr.elementAlias);
     }
 
     private Binding readDynamicProperty(Binding owner, Path path) {
@@ -2863,7 +2955,7 @@ public final class JsOutputAnalysis {
             return new NestedFieldRef(nested.image(), nested.rootField(), false, false, TapstateType.UNKNOWN);
         }
         if (owner instanceof FreshArrayRef arr) {
-            return arr.elementAlias == null ? UNKNOWN_VAL : arr.elementAlias;
+            return arr.definitelyEmpty ? UNDEFINED_VAL : maybeAbsentElement(arr.elementAlias);
         }
         if (owner instanceof ObjectShapeRef obj) {
             if (!obj.refProps.isEmpty()) return AMBIGUOUS_REF;
@@ -2939,7 +3031,8 @@ public final class JsOutputAnalysis {
             if (LENGTH.equals(prop)) {
                 return new ValueRef(definite(TapstateType.INT64), null, null, null, NullKind.NONE);
             }
-            return arrRef.elementAlias == null ? UNKNOWN_VAL : arrRef.elementAlias;
+            int idx = parseArrayIndex(prop);
+            return idx >= 0 ? readArrayElement(arrRef, idx) : UNKNOWN_VAL;
         }
         if (owner instanceof ValueRef vr) {
             if (vr.nullOrUndefined()) {
@@ -3210,7 +3303,9 @@ public final class JsOutputAnalysis {
                     case "of" -> {
                         Binding alias = null;
                         for (var v : argVals) alias = joinArrayElement(alias, v);
-                        List<Binding> elems = hasSpreadArgument(args) ? null : new ArrayList<>(argVals);
+                        List<Binding> elems = !hasSpreadArgument(args) && argVals.size() <= MAX_EXACT_ARRAY_ELEMENTS
+                                ? new ArrayList<>(argVals) : null;
+                        if (elems != null) charge(elems.size());
                         yield new FreshArrayRef(alias, false, argVals.isEmpty(), elems);
                     }
                     default -> throw unsupported("unsupported Array method: " + method);
@@ -3542,10 +3637,10 @@ public final class JsOutputAnalysis {
         }
 
         if (MUTATING_ARRAY_METHODS.contains(method)) {
-            return evalMutatingArrayMethod(receiver, method, argVals, path);
+            return evalMutatingArrayMethod(receiver, method, argVals, hasSpreadArgument(args), path);
         }
         if ("slice".equals(method) || "at".equals(method) || M_CONCAT.equals(method)) {
-            return evalReceiverSpecializedMethod(receiver, method, argVals);
+            return evalReceiverSpecializedMethod(receiver, method, argVals, hasSpreadArgument(args));
         }
         if (PURE_STRING_METHODS.contains(method)) {
             return new ValueRef(definite(TapstateType.STRING), null, null, null, NullKind.NONE);
@@ -3573,7 +3668,7 @@ public final class JsOutputAnalysis {
         }
         if (PURE_UNKNOWN_METHODS.contains(method)) {
             return switch (method) {
-                case "find", M_FIND_LAST -> joinBinding(elementOf(receiver), UNDEFINED_VAL);
+                case "find", M_FIND_LAST -> maybeAbsentElement(elementOf(receiver));
                 case M_REDUCE, M_REDUCE_RIGHT -> cbRet == null ? UNKNOWN_VAL : cbRet;
                 case M_VALUE_OF -> receiver;
                 case M_FOR_EACH -> UNDEFINED_VAL;
@@ -3583,21 +3678,33 @@ public final class JsOutputAnalysis {
         throw unsupported("unresolved method call: " + method);
     }
 
-    private Binding evalMutatingArrayMethod(Binding receiver, String method, List<Binding> argVals, Path path) {
+    private Binding evalMutatingArrayMethod(Binding receiver, String method, List<Binding> argVals, boolean hasSpread,
+            Path path) {
         if (receiver instanceof NestedFieldRef nested) {
             var shape = requireImage(nested.image(), path);
             for (var v : argVals) checkNestedWriteValue(v, nested);
             mutateNestedRoot(shape, nested.rootField(), shape.get(nested.rootField()));
         } else if (receiver instanceof FreshArrayRef arr) {
             if (arr.frozen) throw unsupported("mutation of top-level constant array");
-            arr.elements = null;
-            if (MUTATING_INSERT_METHODS.contains(method)) {
-                int start = M_SPLICE.equals(method) ? 2 : 0;
-                int end = "fill".equals(method) ? Math.min(1, argVals.size()) : argVals.size();
-                if (start < end) arr.definitelyEmpty = false;
-                for (int i = start; i < end; i++) {
-                    var v = argVals.get(i);
-                    arr.elementAlias = joinArrayElement(arr.elementAlias, v);
+            if ("push".equals(method) && !hasSpread && arr.elements != null
+                    && arr.elements.size() + argVals.size() <= MAX_EXACT_ARRAY_ELEMENTS) {
+                charge(argVals.size());
+                var updated = new ArrayList<Binding>(arr.elements.size() + argVals.size());
+                updated.addAll(arr.elements);
+                updated.addAll(argVals);
+                arr.elements = updated;
+                if (!argVals.isEmpty()) arr.definitelyEmpty = false;
+                for (var v : argVals) arr.elementAlias = joinArrayElement(arr.elementAlias, v);
+            } else {
+                arr.elements = null;
+                if (MUTATING_INSERT_METHODS.contains(method)) {
+                    int start = M_SPLICE.equals(method) ? 2 : 0;
+                    int end = "fill".equals(method) ? Math.min(1, argVals.size()) : argVals.size();
+                    if (start < end) arr.definitelyEmpty = false;
+                    for (int i = start; i < end; i++) {
+                        var v = argVals.get(i);
+                        arr.elementAlias = joinArrayElement(arr.elementAlias, v);
+                    }
                 }
             }
         } else {
@@ -3605,25 +3712,21 @@ public final class JsOutputAnalysis {
         }
         return switch (method) {
             case "push", M_UNSHIFT -> new ValueRef(definite(TapstateType.INT64), null, null, null, NullKind.NONE);
-            case "pop", "shift" -> joinBinding(elementOf(receiver), UNDEFINED_VAL);
+            case "pop", "shift" -> maybeAbsentElement(elementOf(receiver));
             case M_SPLICE -> new FreshArrayRef(elementOf(receiver), false);
             default -> receiver;
         };
     }
 
-    private Binding evalReceiverSpecializedMethod(Binding receiver, String method, List<Binding> argVals) {
+    private Binding evalReceiverSpecializedMethod(Binding receiver, String method, List<Binding> argVals,
+            boolean hasSpread) {
         var type = receiverType(receiver);
         if (M_CONCAT.equals(method)) {
             if (type == TapstateType.STRING) {
                 return new ValueRef(definite(TapstateType.STRING), null, null, null, NullKind.NONE);
             }
             if (type == TapstateType.ARRAY) {
-                Binding alias = receiver instanceof FreshArrayRef fa && fa.definitelyEmpty ? null : elementOf(receiver);
-                for (var arg : argVals) {
-                    Binding next = arg instanceof FreshArrayRef ? elementOf(arg) : arg;
-                    alias = joinArrayElement(alias, next);
-                }
-                return new FreshArrayRef(alias, false, alias == null);
+                return evalArrayConcat(receiver, argVals, hasSpread);
             }
             if (receiver instanceof NestedFieldRef nested && argVals.stream().noneMatch(JsOutputAnalysis::hasLiveAlias)) {
                 return new NestedFieldRef(nested.image(), nested.rootField(), false, false, TapstateType.UNKNOWN);
@@ -3638,11 +3741,40 @@ public final class JsOutputAnalysis {
                     : definite(TapstateType.STRING), null, null, null, NullKind.NONE);
         }
         if (type == TapstateType.ARRAY) {
-            return isAt ? joinBinding(elementOf(receiver), UNDEFINED_VAL)
+            return isAt ? maybeAbsentElement(elementOf(receiver))
                     : new FreshArrayRef(elementOf(receiver), false);
         }
         return receiver instanceof NestedFieldRef nested
                 ? new NestedFieldRef(nested.image(), nested.rootField(), false, false, TapstateType.UNKNOWN) : UNKNOWN_VAL;
+    }
+
+    private FreshArrayRef evalArrayConcat(Binding receiver, List<Binding> argVals, boolean hasSpread) {
+        Binding alias = receiver instanceof FreshArrayRef fa && fa.definitelyEmpty ? null : elementOf(receiver);
+        boolean definitelyEmpty = receiver instanceof FreshArrayRef fa && fa.definitelyEmpty;
+        List<Binding> positional = !hasSpread && receiver instanceof FreshArrayRef fa && fa.elements != null
+                ? new ArrayList<>(fa.elements) : null;
+        if (positional != null) charge(positional.size());
+        for (var arg : argVals) {
+            if (arg instanceof FreshArrayRef argArr) {
+                if (!argArr.definitelyEmpty) definitelyEmpty = false;
+                positional = appendSpreadPositional(positional, argArr);
+                alias = joinArrayElement(alias, elementOf(argArr));
+            } else if (mayBeConcatSpreadableArray(arg)) {
+                definitelyEmpty = false;
+                positional = null;
+                alias = joinArrayElement(alias, arg instanceof NestedFieldRef ? elementOf(arg) : arg);
+            } else {
+                definitelyEmpty = false;
+                positional = appendPositional(positional, arg);
+                alias = joinArrayElement(alias, arg);
+            }
+        }
+        return new FreshArrayRef(alias, false, definitelyEmpty, positional);
+    }
+
+    private static boolean mayBeConcatSpreadableArray(Binding binding) {
+        if (binding instanceof NestedFieldRef || binding instanceof AmbiguousRef) return true;
+        return binding instanceof ValueRef vr && CONCAT_SPREADABLE_TYPES.contains(vr.field().type());
     }
 
     private boolean useTopLevelScopeForCall(FunctionRef ref) {
@@ -3701,6 +3833,7 @@ public final class JsOutputAnalysis {
                 path.bindings.putAll(helpers);
                 path.bindings.putAll(topLevelBindings);
             }
+            hoistFunctionBindings(path, meta);
             bindLocalFunctions(path, meta);
             for (int i = 0; i < meta.params().size(); i++) {
                 path.bindings.put(meta.params().get(i), i < argVals.size() ? argVals.get(i) : UNDEFINED_VAL);

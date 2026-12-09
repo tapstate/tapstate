@@ -477,6 +477,9 @@ final class TargetModelResolver {
                 first.uniqueMatchKey(), first.createMatchIndex());
     }
 
+    private static final java.util.regex.Pattern LEGACY_DECIMAL =
+            java.util.regex.Pattern.compile("(?i)decimal\\(([1-9][0-9]*),([0-9]+)\\)");
+
     private static TargetField reconcileSharedField(
             String node, String tableName, TargetField first, TargetField second) {
         if (first.equals(second)) {
@@ -486,15 +489,20 @@ final class TargetModelResolver {
         if (first.isDeferredDecimal() != second.isDeferredDecimal()
                 || (first.inferredType() != null && second.inferredType() != null
                         && first.inferredType() != second.inferredType())
-                || (first.numericType() != null && second.numericType() != null
-                        && !first.numericType().equals(second.numericType()))
                 || (first.stringType() != null && second.stringType() != null
                         && !first.stringType().equals(second.stringType()))) {
             throw incompatibleSharedTable(node, tableName, fieldReason);
         }
         io.tapstate.core.common.TapstateType inferred =
                 first.inferredType() != null ? first.inferredType() : second.inferredType();
-        if (inferred == null && first.type() != null && second.type() != null
+        io.tapstate.core.common.NumericType firstNumeric = effectiveNumericType(first, inferred);
+        io.tapstate.core.common.NumericType secondNumeric = effectiveNumericType(second, inferred);
+        if (firstNumeric != null && secondNumeric != null && !firstNumeric.equals(secondNumeric)) {
+            throw incompatibleSharedTable(node, tableName, fieldReason);
+        }
+        if ((inferred == null || (inferred == io.tapstate.core.common.TapstateType.DECIMAL
+                        && (firstNumeric == null || secondNumeric == null)))
+                && first.type() != null && second.type() != null
                 && !first.type().equalsIgnoreCase(second.type())) {
             throw incompatibleSharedTable(node, tableName, fieldReason);
         }
@@ -502,6 +510,31 @@ final class TargetModelResolver {
         return new TargetField(first.name(), declaredType, first.primaryKey() && second.primaryKey(), inferred,
                 first.numericType() != null ? first.numericType() : second.numericType(),
                 first.stringType() != null ? first.stringType() : second.stringType());
+    }
+
+    private static io.tapstate.core.common.NumericType effectiveNumericType(
+            TargetField field, io.tapstate.core.common.TapstateType inferred) {
+        if (field.numericType() != null) {
+            return field.numericType();
+        }
+        if (inferred != io.tapstate.core.common.TapstateType.DECIMAL || field.type() == null) {
+            return null;
+        }
+        var match = LEGACY_DECIMAL.matcher(field.type());
+        if (!match.matches()) {
+            return null;
+        }
+        try {
+            int precision = Integer.parseInt(match.group(1));
+            int scale = Integer.parseInt(match.group(2));
+            if (precision > 65 || scale > 30 || scale > precision) {
+                return null;
+            }
+            var max = java.math.BigDecimal.TEN.pow(precision).subtract(java.math.BigDecimal.ONE);
+            return new io.tapstate.core.common.NumericType(null, true, null, null, max.negate(), max, precision, scale);
+        } catch (NumberFormatException ignored) {
+            return null;
+        }
     }
 
     private static String mergeDeclaredType(String first, String second) {

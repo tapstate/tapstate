@@ -121,19 +121,22 @@ class ExplicitTargetKeyIT {
                         .append("amount", 27L).append("reference", "first"))).isOne();
                 assertThat(rows.countDocuments(peer)).isOne();
 
-                // Replace with an existing old-key doc carrying a stale field; key change deletes old and upserts new.
+                // Replace with an existing old-key doc carrying an untouched field and a stale field;
+                // key change deletes old, preserves untouched, removes stale, and upserts new.
                 rows.deleteOne(new Document("tenant", "A").append("number", old + 1));
-                rows.insertOne(new Document("_id", "original").append("tenant", "A").append("number", old).append("stale", 1));
+                rows.insertOne(new Document("_id", "original").append("tenant", "A").append("number", old)
+                        .append("stale", 1).append("untouched", "keep-me"));
                 var moved = writer.write(List.of(change.withRemoved(java.util.Set.of("stale")))).toCompletableFuture().get();
                 assertThat(moved.acknowledgedRows()).isOne();
                 assertThat(rows.countDocuments(new Document("tenant", "A").append("number", old))).isZero();
                 var recreated = rows.find(new Document("tenant", "A").append("number", old + 1)).first();
                 assertThat(recreated).isNotNull();
                 assertThat(recreated).containsEntry("amount", 27L).containsEntry("reference", "first")
-                        .doesNotContainKey("stale");
+                        .containsEntry("untouched", "keep-me").doesNotContainKey("stale");
                 assertThat(rows.find().into(new ArrayList<>())).containsExactlyInAnyOrder(peer, recreated);
 
-                // Secondary unique index conflicts still fail with MongoDB duplicate key error 11000.
+                // Secondary unique index conflicts fail with MongoDB duplicate key error 11000 and
+                // preserve the source row (including untouched fields) without fixture repair.
                 rows.createIndex(new Document("amount", 1), new IndexOptions().unique(true));
                 rows.createIndex(new Document("reference", 1), new IndexOptions().unique(true));
                 var occupied = new Document("_id", "occupied").append("tenant", "A").append("number", old + 2)
@@ -142,13 +145,13 @@ class ExplicitTargetKeyIT {
                 for (var conflicting : List.of(
                         Map.<String, Object>of("tenant", "A", "number", old + 3, "amount", 99L, "reference", "free"),
                         Map.<String, Object>of("tenant", "A", "number", old + 3, "amount", 88L, "reference", "taken"))) {
-                    // Restore recreated row before each conflict check because DELETE(old) ran before the conflicting upsert.
-                    if (rows.countDocuments(new Document("tenant", "A").append("number", old + 1)) == 0) {
-                        rows.insertOne(recreated);
-                    }
                     var conflict = Envelope.update(2, "input", change.after(), conflicting, null);
                     assertThatThrownBy(() -> writer.write(List.of(conflict)).toCompletableFuture().get())
                             .hasCauseInstanceOf(TapstateException.class).hasStackTraceContaining("11000");
+                    var survived = rows.find(new Document("tenant", "A").append("number", old + 1)).first();
+                    assertThat(survived).isEqualTo(recreated);
+                    assertThat(rows.countDocuments(new Document("tenant", "A").append("number", old + 3))).isZero();
+                    assertThat(rows.find().into(new ArrayList<>())).containsExactlyInAnyOrder(peer, recreated, occupied);
                 }
             }
 

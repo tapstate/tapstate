@@ -463,11 +463,6 @@ final class StoreBackedDagSource implements DagSource {
             return keys.values().stream().anyMatch(VerifiedKey::unique);
         }
 
-        boolean isUnique(String node, String table) {
-            var key = keys.get(new MatchTarget(node, table));
-            return key != null && key.unique();
-        }
-
         VerifiedMatchPlan uncoordinated() {
             return coordinated ? new VerifiedMatchPlan(streams, keys, Set.of(), false) : this;
         }
@@ -1911,9 +1906,9 @@ final class StoreBackedDagSource implements DagSource {
                 SyncElement element = serve.sync().get(index);
                 Map<String, SinkTarget> lands = new LinkedHashMap<>();
                 String node = syncNodeId(element);
-                TargetModelResolver.syncTargets(targets, serveStreams, element, sourceIdByTable)
+                verified.bind(node, TargetModelResolver.syncTargets(targets, serveStreams, element, sourceIdByTable))
                         .forEach((stream, table) -> lands.put(stream,
-                                new SinkTarget(table.name(), table.writeKey(), matchModeOf(verified, node, table))));
+                                new SinkTarget(table.name(), table.writeKey(), matchModeOf(verified, table))));
                 sinks.add(new ExecutionShapes.Sink(
                         PipelineDagBuilder.serveVertex(element, index), element.execution(), lands));
             }
@@ -1921,15 +1916,16 @@ final class StoreBackedDagSource implements DagSource {
         return sinks;
     }
 
-    private static SinkTarget.MatchMode matchModeOf(VerifiedMatchPlan verified, String node, TargetTable table) {
-        if (verified.isUnique(node, table.name())) {
+    private static SinkTarget.MatchMode matchModeOf(VerifiedMatchPlan verified, TargetTable table) {
+        if (table.matchFields() == null) {
+            return SinkTarget.MatchMode.INFERRED;
+        }
+        if (table.uniqueMatchKey()) {
             return verified.coordinated()
                     ? SinkTarget.MatchMode.COORDINATED_UNIQUE
                     : SinkTarget.MatchMode.UNCOORDINATED_UNIQUE;
         }
-        return table.matchFields() != null
-                ? SinkTarget.MatchMode.NON_UNIQUE
-                : SinkTarget.MatchMode.INFERRED;
+        return SinkTarget.MatchMode.NON_UNIQUE;
     }
 
     /** The execution block written on the source each source vertex reads, for the vertices whose source has one. */

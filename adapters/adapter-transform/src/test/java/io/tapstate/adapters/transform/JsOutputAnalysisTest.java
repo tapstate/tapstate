@@ -1893,7 +1893,8 @@ class JsOutputAnalysisTest {
                 "function process(r){ if(r.after){ const xs=[undefined, 2]; const [a=(xs.pop(), 1), b=(r.after.id=0)] = xs; } return r; }",
                 "function process(r){ if(r.after){ const [first, second=(r.after.id=0)] = [...[1]]; } return r; }",
                 "function process(r){ if(r.after){ const a=[]; a.push(1); const [...rest]=a; const [x, y=(r.after.id=0)] = rest; } return r; }",
-                "function process(r){ if(r.after){ const a=[]; a.push(1); const b=[...a, 2]; const [x, y=(r.after.id=0)] = b; } return r; }",
+                "function process(r){ if(r.after){ const a=[]; a.push(1); const b=[...a, 2]; const [x, y, z=(r.after.id=0)] = b; } return r; }",
+                "function process(r){ if(r.after){ const b=[...r.after.items, 2]; const [x, y=(r.after.id=0)] = b; } return r; }",
                 "function process(r){ if(r.after){ const [first, second=(r.after.id=0)] = Array.of(1); } return r; }",
                 // R4-6: dynamic computed property write on RecordCopyRef must not be ignored.
                 "function process(r){ const out={...r}; if(r.after){ out[String('after')]={...r.after, id:0}; } return out; }",
@@ -1988,6 +1989,144 @@ class JsOutputAnalysisTest {
         var knownComputedRecordCopy = output("const out = { ...r }; out['after'] = { ...r.after, tag: 'ok' }; return out;");
         assertThat(knownComputedRecordCopy.after().fields())
                 .containsEntry("tag", new Field(TapstateType.STRING, Presence.REQUIRED, Nulls.NON_NULL, null));
+    }
+
+    @Test void redeclaredVarCodePointDestructuringDynamicRestBoundedArraysPinnedKeyAndArrayIndexPresenceBehaveSoundly() {
+        var row = Map.of(
+                "id", ID,
+                "vip", VIP,
+                "name", new Field(TapstateType.STRING, Presence.REQUIRED, Nulls.MAY_BE_NULL, new Slot(Role.AFTER, "name")),
+                "customer", new Field(TapstateType.MAP, Presence.REQUIRED, Nulls.NON_NULL, new Slot(Role.AFTER, "customer")),
+                "items", new Field(TapstateType.ARRAY, Presence.REQUIRED, Nulls.NON_NULL, new Slot(Role.AFTER, "items")));
+        var old = Map.of(
+                "id", OLD.get("id"),
+                "vip", OLD.get("vip"),
+                "name", new Field(TapstateType.STRING, Presence.REQUIRED, Nulls.MAY_BE_NULL, new Slot(Role.BEFORE, "name")),
+                "customer", new Field(TapstateType.MAP, Presence.REQUIRED, Nulls.NON_NULL, new Slot(Role.BEFORE, "customer")),
+                "items", new Field(TapstateType.ARRAY, Presence.REQUIRED, Nulls.NON_NULL, new Slot(Role.BEFORE, "items")));
+
+        var mustNotRetainId = List.of(
+                // Redeclared var without initializer preserves existing binding in function scope,
+                // while local var still hoists to undefined and shadows outer top-level/enclosing bindings.
+                "function process(r){ if(r.after){ var flag = true; var flag; if(flag) r.after.id = 0; } return r; }",
+                "function process(r){ if(r.after){ var flag = true; var { x: flag } = { x: flag }; if(flag) r.after.id = 0; } return r; }",
+                "const flag = true; function process(r){ if(r.after){ var flag; if(!flag) r.after.id = 0; } return r; }",
+                "function process(r){ if(r.after){ var flag = true; function helper(){ var flag; if(!flag) r.after.id = 0; } helper(); } return r; }",
+                "const flag = true; function process(r){ if(r.after){ if(!flag) r.after.id = 0; var flag = true; } return r; }",
+                // String array destructuring iterates Unicode code points, not UTF-16 code units.
+                "function process(r){ if(r.after){ const [first, second=(r.after.id=0)] = '\\u{1F600}'; } return r; }",
+                "function process(r){ if(r.after){ const [first=(r.after.id=0)] = ''; } return r; }",
+                // Unresolved computed key in object rest destructuring widens references and clears guaranteed presence.
+                "function process(r){ if(r.after){ const box = { flag: {} }; const { [String('flag')]: ignored, ...rest } = box; if(!rest.flag) r.after.id = 0; } return r; }",
+                "function process(r){ if(r.after){ const box = { flag: {} }; const { [String('flag')]: ignored, ...rest } = box; rest.flag ?? (r.after.id = 0); } return r; }",
+                "function process(r){ if(r.after){ const box = { ref: r.after }; const { [String('other')]: ignored, ...rest } = box; if(rest.ref) rest.ref.id = 0; } return r; }",
+                "function process(r){ if(r.after){ const { [String('customer')]: ignored, ...rest } = r.after; if(!rest.customer) r.after.id = 0; } return r; }",
+                // Assignment, delete, and index read pin receivers before evaluating computed property keys.
+                "function process(r){ if(r.after){ const box = {}; box[r.after.vip ? 'ref' : 'ref'] = r.after; if(box.ref) box.ref.id = 0; } return r; }",
+                "function process(r){ if(r.after){ let box = {}; const orig = box; box[(box = {}, 'ref')] = r.after; if(orig.ref) orig.ref.id = 0; } return r; }",
+                "function process(r){ if(r.after){ const box = { ref: r.after }; delete box[r.after.vip ? 'ref' : 'ref']; if(!box.ref) r.after.id = 0; } return r; }",
+                "function process(r){ if(r.after){ const box = {}; const x = box[r.after.vip ? (box.ref = r.after, 'ref') : 'ref']; if(x) x.id = 0; } return r; }",
+                // Array property and index reads check exact bounds or include possible absence without losing aliases.
+                "function process(r){ if(r.after){ const xs = [{}]; if(!xs[1]) r.after.id = 0; } return r; }",
+                "function process(r){ if(r.after){ const xs = [{}]; if(!xs['1']) r.after.id = 0; } return r; }",
+                "function process(r){ if(r.after){ const xs = [{}]; if(!xs['01']) r.after.id = 0; } return r; }",
+                "function process(r){ if(r.after){ const xs = [{}]; if(!xs[-1]) r.after.id = 0; } return r; }",
+                "function process(r){ if(r.after){ const xs = [{}]; if(!xs.missing) r.after.id = 0; } return r; }",
+                "function process(r){ if(r.after){ const xs = [{}]; xs.pop(); if(!xs[0]) r.after.id = 0; } return r; }",
+                "function process(r){ if(r.after){ const obj = {}; const xs = [obj]; xs.pop(); if(xs[0]) xs[0].ref = r.after; if(obj.ref) obj.ref.id = 0; } return r; }",
+                "function process(r){ if(r.after){ const obj = {}; const xs = [obj]; const p = xs[r.after.id]; if(!p) r.after.id = 0; } return r; }",
+                "function process(r){ if(r.after){ const obj = {}; const xs = [obj]; const p = xs[r.after.id]; if(p) p.ref = r.after; if(obj.ref) obj.ref.id = 0; } return r; }",
+                "function process(r){ if(r.after){ const xs = []; if(xs[0]) {} else { r.after.id = 0; } } return r; }",
+                "function process(r){ if(r.after){ const xs = [{}]; xs[1] ||= (r.after.id = 0, {}); } return r; }",
+                "function process(r){ if(r.after){ const xs = [].concat(r.after.items); const [x, y=(r.after.id=0)] = xs; } return r; }",
+                "function process(r){ if(r.after){ const xs = [1].concat(JSON.parse(r.after.name)); const [x, y=(r.after.id=0)] = xs; } return r; }",
+                "function process(r){ if(r.after){ const xs = []; xs.push(...r.after.items); const [x=(r.after.id=0)] = xs; } return r; }"
+        );
+        for (String script : mustNotRetainId) {
+            var derived = io.tapstate.core.dsl.JsNodeModel.derive(script, row, old, JsOutputAnalysis::analyze);
+            assertThat(derived.retainedRowFields())
+                    .as("script must not retain id: %s", script)
+                    .isSubsetOf("vip", "name", "customer", "items");
+        }
+
+        // Cross-check runtime agreement for key edge cases: redeclared/shadowing var, code-point destructuring, and spread exhaustion.
+        var runtimeInput = io.tapstate.core.event.Envelope.insert(1L, "t", Map.of("id", 7L, "vip", true), null);
+        for (String runtimeScript : List.of(
+                "function process(r){ if(r.after){ var flag = true; var flag; if(flag) r.after.id = 0; } return r; }",
+                "const flag = true; function process(r){ if(r.after){ var flag; if(!flag) r.after.id = 0; } return r; }",
+                "function process(r){ if(r.after){ var flag = true; function helper(){ var flag; if(!flag) r.after.id = 0; } helper(); } return r; }",
+                "function process(r){ if(r.after){ const [first, second=(r.after.id=0)] = '\\u{1F600}'; } return r; }",
+                "function process(r){ if(r.after){ const a=[]; a.push(1); const b=[...a, 2]; const [x, y, z=(r.after.id=0)] = b; } return r; }"
+        )) {
+            try (var js = StatelessTransforms.js(runtimeScript)) {
+                assertThat(js.transform(runtimeInput).getFirst().after()).containsEntry("id", 0L);
+            }
+        }
+
+        // Positive precision checks: lexical let shadow, known object rest removal, exact xs[0], push+spread, concat, and small spread.
+        var positive = io.tapstate.core.dsl.JsNodeModel.derive("""
+                function process(r) {
+                  if (r.after) {
+                    var unset;
+                    if (unset) r.after.id = 0;
+                    var flag = true;
+                    { let flag; if (flag) r.after.id = 0; }
+                    const [c1, c2 = (r.after.id = 0)] = 'ab';
+                    const box = { drop: 1, keep: {} };
+                    const { drop, ...rest } = box;
+                    if (!rest.keep) r.after.id = 0;
+                    const obj = {};
+                    const xs = [obj];
+                    xs[0].tag = 'ok';
+                    if (!xs[0] || !xs['0']) r.after.id = 0;
+                    const pushed = [];
+                    pushed.push(1);
+                    const spread = [...pushed, 2];
+                    const [s0, s1 = (r.after.id = 0)] = spread;
+                    const conc = [1].concat([2]);
+                    const [k0, k1 = (r.after.id = 0)] = conc;
+                    const concScalar = [1].concat(2);
+                    const [u0, u1 = (r.after.id = 0)] = concScalar;
+                    let small = [1];
+                    small = [...small, ...small];
+                    const [m0, m1 = (r.after.id = 0)] = small;
+                    r.after.tag = obj.tag;
+                    r.after.len = xs['length'];
+                    r.after.sum = s0 + s1 + k0 + k1 + u0 + u1 + m0 + m1;
+                  }
+                  return r;
+                }
+                """, ROW, OLD, JsOutputAnalysis::analyze);
+        assertThat(positive.complete()).isTrue();
+        assertThat(positive.retainedRowFields()).containsExactlyInAnyOrder("id", "vip");
+        assertThat(positive.rows().fields())
+                .containsEntry("tag", new Field(TapstateType.STRING, Presence.REQUIRED, Nulls.NON_NULL, null))
+                .containsEntry("len", new Field(TapstateType.INT64, Presence.REQUIRED, Nulls.NON_NULL, null));
+
+        // Exponential spread and concat doubling stays bounded without OOM and drops to element summary above limit.
+        var spreadDoubling = new StringBuilder("function process(r){ if(r.after){ let a = [1, 2, 3, 4]; ");
+        for (int i = 0; i < 25; i++) spreadDoubling.append("a = [...a, ...a]; ");
+        spreadDoubling.append("const [x, y=(r.after.id=0)] = a; } return r; }");
+        var boundedSpread = io.tapstate.core.dsl.JsNodeModel.derive(spreadDoubling.toString(), ROW, OLD, JsOutputAnalysis::analyze);
+        assertThat(boundedSpread.complete()).isTrue();
+        assertThat(boundedSpread.retainedRowFields()).containsExactlyInAnyOrder("vip");
+
+        var concatDoubling = new StringBuilder("function process(r){ if(r.after){ let a = [1, 2, 3, 4]; ");
+        for (int i = 0; i < 25; i++) concatDoubling.append("a = a.concat(a); ");
+        concatDoubling.append("const [x, y=(r.after.id=0)] = a; } return r; }");
+        var boundedConcat = io.tapstate.core.dsl.JsNodeModel.derive(concatDoubling.toString(), ROW, OLD, JsOutputAnalysis::analyze);
+        assertThat(boundedConcat.complete()).isTrue();
+        assertThat(boundedConcat.retainedRowFields()).containsExactlyInAnyOrder("vip");
+
+        var bigPush = new StringBuilder("function process(r){ if(r.after){ const a = []; ");
+        for (int i = 0; i < 70; i++) bigPush.append("a.push(1); ");
+        bigPush.append("const [x=(r.after.id=0)] = a; } return r; }");
+        var boundedPush = io.tapstate.core.dsl.JsNodeModel.derive(bigPush.toString(), ROW, OLD, JsOutputAnalysis::analyze);
+        assertThat(boundedPush.complete()).isTrue();
+        assertThat(boundedPush.retainedRowFields()).containsExactlyInAnyOrder("vip");
+
+        // Named non-canonical index write on array is rejected.
+        assertRefused("function process(r){ const a = [1]; a['01'] = 2; return r; }", Diagnostic.UNSUPPORTED);
     }
 
     private static void assertRefused(String script, Diagnostic expected) {

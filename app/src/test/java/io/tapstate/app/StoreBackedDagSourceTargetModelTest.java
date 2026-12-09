@@ -263,11 +263,13 @@ class StoreBackedDagSourceTargetModelTest {
         when(pass.guardOriginal(nonUniqueClaim)).thenReturn(() -> {});
         var nonUniquePrepared = dagSource.prepareStart(pass, "default");
         stubCapturedBindings(nonUniquePrepared, pass, nonUniqueScope, nonUniqueClaim);
+        boundNonUnique.clear();
         var plannedNonUnique = nonUniquePrepared.plan()
                 .dagBuilder().apply(new ExecutionFence(nonUniqueScope, nonUniqueClaim));
         assertSyncMatchBinding(plannedNonUnique, boundNonUnique, List.of("customer_id"),
                 false, SinkTarget.MatchMode.NON_UNIQUE);
         // Direct unscoped plannedDagFor also preserves VerifiedMatchPlan (streams, routing, uniqueMatchKey=false).
+        boundNonUnique.clear();
         var unscopedNonUnique = dagSource.plannedDagFor("p_non_unique", null);
         assertSyncMatchBinding(unscopedNonUnique, boundNonUnique, List.of("customer_id"),
                 false, SinkTarget.MatchMode.NON_UNIQUE);
@@ -290,11 +292,13 @@ class StoreBackedDagSourceTargetModelTest {
             when(pass.guardOriginal(uniqueClaim)).thenReturn(() -> {});
             var uniquePrepared = dagSource.prepareStart(pass, "default");
             stubCapturedBindings(uniquePrepared, pass, uniqueScope, uniqueClaim);
+            boundNonUnique.clear();
             var plannedUnique = uniquePrepared.plan()
                     .dagBuilder().apply(new ExecutionFence(uniqueScope, uniqueClaim));
             assertSyncMatchBinding(plannedUnique, boundNonUnique, List.of("o_w_id", "o_d_id", "o_id"),
                     true, SinkTarget.MatchMode.UNCOORDINATED_UNIQUE);
             // Uncoordinated unique selections also succeed on direct unscoped plannedDagFor with safe routing.
+            boundNonUnique.clear();
             var unscopedUnique = dagSource.plannedDagFor(pid, null);
             assertSyncMatchBinding(unscopedUnique, boundNonUnique, List.of("o_w_id", "o_d_id", "o_id"),
                     true, SinkTarget.MatchMode.UNCOORDINATED_UNIQUE);
@@ -371,7 +375,7 @@ class StoreBackedDagSourceTargetModelTest {
             assertThat(target.keyColumns()).containsExactly("cust_no");
             assertThat(target.matchMode()).isEqualTo(SinkTarget.MatchMode.UNCOORDINATED_UNIQUE);
         });
-        assertThat(bound).last().satisfies(targets -> {
+        assertThat(bound).singleElement().satisfies(targets -> {
             assertThat(targets.get("orders").matchFields()).containsExactly("order_no");
             assertThat(targets.get("orders").uniqueMatchKey()).isTrue();
             assertThat(targets.get("customers").matchFields()).containsExactly("cust_no");
@@ -392,10 +396,15 @@ class StoreBackedDagSourceTargetModelTest {
                       match_fields: [order_no]
                 """);
         store.artifacts().save(serialPg);
+        bound.clear();
         var plannedSerial = dagSource.plannedDagFor("pg_unique_serial", null);
         assertThat(plannedSerial.shape().isNative("serve.sync_pg")).isFalse();
         assertThat(plannedSerial.shape().sinkTargets().get("serve.sync_pg").get("orders").matchMode())
                 .isEqualTo(SinkTarget.MatchMode.UNCOORDINATED_UNIQUE);
+        assertThat(bound).singleElement().satisfies(targets -> {
+            assertThat(targets.get("orders").matchFields()).containsExactly("order_no");
+            assertThat(targets.get("orders").uniqueMatchKey()).isTrue();
+        });
 
         var mixedTargets = (PipelineResource) new DslParser().parse("""
                 version: tapstate/v1
@@ -417,11 +426,147 @@ class StoreBackedDagSourceTargetModelTest {
                       match_fields: [order_no]
                 """);
         store.artifacts().save(mixedTargets);
+        bound.clear();
         var plannedMixed = dagSource.plannedDagFor("mixed_mongo_pg_unique", null);
         assertThat(plannedMixed.shape().sinkTargetsOf("serve.sync_mongo").get("orders").matchMode())
                 .isEqualTo(SinkTarget.MatchMode.UNCOORDINATED_UNIQUE);
         assertThat(plannedMixed.shape().sinkTargetsOf("serve.sync_pg").get("orders").matchMode())
                 .isEqualTo(SinkTarget.MatchMode.UNCOORDINATED_UNIQUE);
+        assertThat(bound).hasSize(2).allSatisfy(targets -> {
+            assertThat(targets.get("orders").matchFields()).containsExactly("order_no");
+            assertThat(targets.get("orders").uniqueMatchKey()).isTrue();
+        });
+    }
+
+    @Test
+    void downgradedInferredNestPeersAlignRoutingMatchModeWithBoundWriterTarget() {
+        var store = new InMemoryStorePort();
+        store.artifacts().save(new SourceResource("tpcc", null, "mysql", Map.of("host", "h"),
+                SourceMode.CDC, List.of(TableRef.literal("orders"), TableRef.literal("customer")), null, null));
+        store.artifacts().save(new SourceResource("mongo_exp", null, "mongodb-atlas",
+                Map.of("isUri", true, "uri", "mongodb://mongo-a:27017/db_exp"), null, null, null, null));
+        store.artifacts().save(new SourceResource("mongo_distinct", null, "mongodb-atlas",
+                Map.of("isUri", true, "uri", "mongodb://mongo-b:27017/db_distinct"), null, null, null, null));
+        store.artifacts().save(new SourceResource("mongo_shared_1", null, "mongodb-atlas",
+                Map.of("isUri", true, "uri", "mongodb://mongo-c:27017/db_shared"), null, null, null, null));
+        store.artifacts().save(new SourceResource("mongo_shared_2", null, "mongodb-atlas",
+                Map.of("isUri", true, "uri", "mongodb://mongo-c:27017/db_shared"), null, null, null, null));
+        store.schemas().save(new DiscoveredSourceModel("tpcc", "mysql", 1, new SourceModel(List.of(
+                new SourceTable("orders", List.of(
+                        new SourceField("o_id", "int", TapstateType.INT64),
+                        new SourceField("o_c_id", "int", TapstateType.INT64)),
+                        List.of("o_id"), List.of()),
+                new SourceTable("customer", List.of(
+                        new SourceField("c_id", "int", TapstateType.INT64),
+                        new SourceField("c_first", "varchar", TapstateType.STRING)),
+                        List.of("c_id"), List.of())))));
+        OpenRingGenerations.forSources(store, "tpcc");
+
+        var pipeline = (PipelineResource) new DslParser().parse("""
+                version: tapstate/v1
+                kind: pipeline
+                id: nest_downgraded_inferred_peers
+                source: [{id: tpcc, srs: true}]
+                transforms:
+                  - id: nest_orders
+                    from: {o: tpcc.orders, c: tpcc.customer}
+                    type: nest
+                    root:
+                      from: o
+                      key: [o_id]
+                      embed:
+                        - from: c
+                          as: object
+                          path: customer
+                          on: {c_id: o_c_id}
+                          key: [c_id]
+                serve:
+                  from: nest_orders
+                  sync:
+                    - id: sync_explicit
+                      source: mongo_exp
+                      execution: {parallelism: 2}
+                      match_fields: [o_id]
+                    - id: sync_distinct_peer
+                      source: mongo_distinct
+                      execution: {parallelism: 2}
+                    - id: sync_shared_peer_1
+                      source: mongo_shared_1
+                      execution: {parallelism: 2}
+                    - id: sync_shared_peer_2
+                      source: mongo_shared_2
+                      execution: {parallelism: 2}
+                """);
+        store.artifacts().save(pipeline);
+        var boundByNode = new LinkedHashMap<String, Map<String, TargetTable>>();
+        StoreBackedDagSource.SinkWriterBinder capturing = new StoreBackedDagSource.SinkWriterBinder() {
+            @Override
+            public SupplierEx<SinkWriter> bind(String connectorId, Map<String, Object> settings,
+                    io.tapstate.spi.sink.WriteMode writeMode, io.tapstate.spi.sink.DdlPolicy ddl,
+                    TargetTable target, PipelineNode node) {
+                boundByNode.put(node.nodeId(), target == null ? Map.of() : Map.of(target.name(), target));
+                return (SupplierEx<SinkWriter>) () -> null;
+            }
+
+            @Override
+            public SupplierEx<SinkWriter> bind(String connectorId, Map<String, Object> settings,
+                    io.tapstate.spi.sink.WriteMode writeMode, io.tapstate.spi.sink.DdlPolicy ddl,
+                    Map<String, TargetTable> targets, PipelineNode node) {
+                boundByNode.put(node.nodeId(), targets);
+                return (SupplierEx<SinkWriter>) () -> null;
+            }
+        };
+        var dagSource = new StoreBackedDagSource(store, capturing);
+        var pass = mock(PipelineConvergencePass.class);
+        var owner = new io.tapstate.spi.store.WorkloadOwner("node", "boot");
+        var claim = new io.tapstate.spi.store.WorkloadClaimFence(
+                new io.tapstate.spi.store.WorkloadClaimKey("cluster-a",
+                        io.tapstate.spi.store.WorkloadClaimType.PIPELINE_ACTUATION, "nest_downgraded_inferred_peers"),
+                owner, 1L, 1L, 1L);
+        var scope = new io.tapstate.spi.store.PipelineIntentScope(
+                "cluster-a", 1, "cache-a", "nest_downgraded_inferred_peers", 1L);
+        when(pass.claim()).thenReturn(claim);
+        when(pass.scope()).thenReturn(scope);
+        when(pass.intent()).thenReturn(new io.tapstate.spi.store.PipelineIntentSnapshot(scope, 1,
+                new io.tapstate.core.lifecycle.DesiredState("nest_downgraded_inferred_peers",
+                        io.tapstate.core.lifecycle.PipelineState.RUNNING, CanonicalHash.of(pipeline))));
+        when(pass.derivedSchemas()).thenReturn(store.derivedSchemas());
+        when(pass.sinkPreparations(org.mockito.ArgumentMatchers.any()))
+                .thenReturn(mock(io.tapstate.spi.store.SinkPreparationStore.class));
+        when(pass.nestShapes(org.mockito.ArgumentMatchers.anyString())).thenReturn(new io.tapstate.spi.store.NestShapeStore() {
+            @Override public java.util.Optional<java.util.Set<String>> read(String step) { return java.util.Optional.empty(); }
+            @Override public java.util.Optional<java.util.Set<String>> recordIfAbsent(String step, java.util.Set<String> paths) { return java.util.Optional.empty(); }
+        });
+        when(pass.guardOriginal(claim)).thenReturn(() -> {});
+        var prepared = dagSource.prepareStart(pass, "default");
+        stubCapturedBindings(prepared, pass, scope, claim);
+        var planned = prepared.plan().dagBuilder().apply(new ExecutionFence(scope, claim));
+
+        // Explicit writer and distinct inferred peer stay coordinated unique on both routing and writer binding.
+        for (String coordinatedNode : List.of("sync_explicit", "sync_distinct_peer")) {
+            assertThat(planned.shape().sinkTargetsOf("serve." + coordinatedNode).values()).singleElement()
+                    .satisfies(sinkTarget -> {
+                        assertThat(sinkTarget.matchMode()).isEqualTo(SinkTarget.MatchMode.COORDINATED_UNIQUE);
+                        assertThat(sinkTarget.keyColumns()).containsExactly("o_id");
+                    });
+            assertThat(boundByNode.get(coordinatedNode).values()).singleElement().satisfies(table -> {
+                assertThat(table.matchFields()).containsExactly("o_id");
+                assertThat(table.uniqueMatchKey()).isTrue();
+            });
+        }
+        // Downgraded inferred peers targeting the same DB+collection via different connection IDs
+        // classify as NON_UNIQUE on both routing and writer binding.
+        for (String sharedNode : List.of("sync_shared_peer_1", "sync_shared_peer_2")) {
+            assertThat(planned.shape().sinkTargetsOf("serve." + sharedNode).values()).singleElement()
+                    .satisfies(sinkTarget -> {
+                        assertThat(sinkTarget.matchMode()).isEqualTo(SinkTarget.MatchMode.NON_UNIQUE);
+                        assertThat(sinkTarget.keyColumns()).containsExactly("o_id");
+                    });
+            assertThat(boundByNode.get(sharedNode).values()).singleElement().satisfies(table -> {
+                assertThat(table.matchFields()).containsExactly("o_id");
+                assertThat(table.uniqueMatchKey()).isFalse();
+            });
+        }
     }
 
     private static void assertSyncMatchBinding(DagSource.PlannedDag planned, List<Map<String, TargetTable>> bound,
@@ -437,12 +582,13 @@ class StoreBackedDagSourceTargetModelTest {
                     assertThat(sinkTarget.nonUniqueMatchFields())
                             .isEqualTo(expectedMode == SinkTarget.MatchMode.NON_UNIQUE);
                 });
-        assertThat(bound).last().satisfies(targets ->
+        assertThat(bound).singleElement().satisfies(targets ->
                 assertThat(targets.values()).singleElement().satisfies(table -> {
                     assertThat(table.matchFields()).containsExactlyElementsOf(expectedKey);
                     assertThat(table.uniqueMatchKey()).isEqualTo(expectedUnique);
                     assertThat(table.createMatchIndex()).isTrue();
                 }));
+        bound.clear();
     }
 
     private static void stubCapturedBindings(DagSource.StartPreparation prepared, PipelineConvergencePass pass,

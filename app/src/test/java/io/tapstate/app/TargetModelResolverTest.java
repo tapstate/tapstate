@@ -189,6 +189,48 @@ class TargetModelResolverTest {
         assertThat(untouched.get("u_a").unwindIdentity()).isEqualTo(unwindA.unwindIdentity());
         assertThat(untouched.get("u_b").unwindIdentity()).isEqualTo(unwindB.unwindIdentity());
         assertThat(untouched.get("orders_a")).isEqualTo(untouched.get("orders_b"));
+
+        // Legacy decimal declarations without NumericType reject incompatible precision/scale in any stream order,
+        // while accepting case-only differences (DECIMAL(10,2) vs decimal(10,2)).
+        var dec10Lower = new TargetTable("all_dec", List.of(
+                new TargetField("id", "bigint", true, TapstateType.INT64),
+                new TargetField("amt", "decimal(10,2)", false, TapstateType.DECIMAL)),
+                List.of(), null, List.of("id"), null, false, false);
+        var dec10Upper = new TargetTable("all_dec", List.of(
+                new TargetField("id", "bigint", true, TapstateType.INT64),
+                new TargetField("amt", "DECIMAL(10,2)", false, TapstateType.DECIMAL)),
+                List.of(), null, List.of("id"), null, false, false);
+        var dec12 = new TargetTable("all_dec", List.of(
+                new TargetField("id", "bigint", true, TapstateType.INT64),
+                new TargetField("amt", "decimal(12,2)", false, TapstateType.DECIMAL)),
+                List.of(), null, List.of("id"), null, false, false);
+        var decCaseMerged = TargetModelResolver.reconcileSharedTable("sync_1", dec10Lower, dec10Upper, false);
+        assertThat(decCaseMerged.fields().get(1).type()).isEqualTo("DECIMAL(10,2)");
+
+        var conflictFirst = new java.util.LinkedHashMap<String, TargetTable>();
+        conflictFirst.put("s1", dec10Lower);
+        conflictFirst.put("s2", dec12);
+        conflictFirst.put("s3", dec10Lower);
+        assertThatThrownBy(() -> TargetModelResolver.reconcileSharedPhysicalTables("sync_1", conflictFirst, false))
+                .isInstanceOf(io.tapstate.core.dsl.DslException.class);
+
+        var conflictLast = new java.util.LinkedHashMap<String, TargetTable>();
+        conflictLast.put("s1", dec10Lower);
+        conflictLast.put("s2", dec10Upper);
+        conflictLast.put("s3", dec12);
+        assertThatThrownBy(() -> TargetModelResolver.reconcileSharedPhysicalTables("sync_1", conflictLast, false))
+                .isInstanceOf(io.tapstate.core.dsl.DslException.class);
+
+        // Unparseable or out-of-range legacy decimal tokens also fail closed against a differing decimal spelling.
+        for (String badDecimal : List.of("numeric(10,2)", "decimal(66,2)", "decimal(10,31)",
+                "decimal(5,6)", "decimal(999999999999,2)")) {
+            var badStream = new TargetTable("all_dec", List.of(
+                    new TargetField("id", "bigint", true, TapstateType.INT64),
+                    new TargetField("amt", badDecimal, false, TapstateType.DECIMAL)),
+                    List.of(), null, List.of("id"), null, false, false);
+            assertThatThrownBy(() -> TargetModelResolver.reconcileSharedTable("sync_1", dec10Lower, badStream, false))
+                    .isInstanceOf(io.tapstate.core.dsl.DslException.class);
+        }
     }
 
 
