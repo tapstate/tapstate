@@ -228,6 +228,11 @@ class PipelineAssistantController {
             return Map.of(VALID, true, "candidateWizard", AssistantWizardJson.candidateView(wizard(candidate)),
                     VALIDATION, Map.of(VALID, true, DIAGNOSTICS, List.of()),
                     "diff", Map.of("before", beforeDsl, "after", afterDsl, "changes", changes));
+        } catch (AssistantWizardJson.InvalidField invalid) {
+            return invalid(List.of(
+                    Map.of("code", ControlError.AI_INVALID_PROPOSAL.code(), "params", Map.of()),
+                    Map.of("code", ControlError.MALFORMED_REQUEST.code(), "params", Map.of("reason", invalid.safeReason()),
+                            "path", invalid.path(), "reasonId", invalid.reasonId())));
         } catch (IllegalArgumentException malformed) {
             return invalid(ControlError.AI_INVALID_PROPOSAL.code(), Map.of());
         } catch (TapstateException invalid) {
@@ -535,8 +540,11 @@ class PipelineAssistantController {
     private PipelineDraftService service() { return drafts.getObject(); }
     private Map<String, Object> wizard(PipelineDraft draft) { return AssistantWizardJson.object(PipelineDraftJson.write(json, draft).get(WIZARD)); }
     private static Map<String, Object> invalid(String code, Map<String, Object> params) {
-        return Map.of(VALID, false, VALIDATION, Map.of(VALID, false,
-                DIAGNOSTICS, List.of(Map.of("code", code, "params", params))), "diff", Map.of("changes", List.of()));
+        return invalid(List.of(Map.of("code", code, "params", params)));
+    }
+    private static Map<String, Object> invalid(List<Map<String, Object>> diagnostics) {
+        return Map.of(VALID, false, VALIDATION, Map.of(VALID, false, DIAGNOSTICS, diagnostics),
+                "diff", Map.of("changes", List.of()));
     }
     private static List<Map<String, Object>> diagnostics(Map<String, Object> validationResult) {
         Map<String, Object> validation = AssistantWizardJson.object(validationResult.get(VALIDATION));
