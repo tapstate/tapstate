@@ -127,6 +127,7 @@ public final class TransformProcessor extends AbstractProcessor implements Stage
 
     @Override
     public void close() {
+        if (minuteTiming != null) minuteTiming.stop();
         port.close();
     }
 

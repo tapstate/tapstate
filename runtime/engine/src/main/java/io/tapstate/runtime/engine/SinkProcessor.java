@@ -87,7 +87,7 @@ public final class SinkProcessor extends AbstractProcessor implements Staged, Dy
             jobGauge.collectCdcDelivery(descriptor, context);
         }
         NodeMinuteTimer measured = acknowledgementTiming;
-        if (measured != null) measured.collect(writerOf, descriptor, context);
+        if (measured != null) measured.collect(writerOf, descriptor, context, nodeObservedWrites == 0);
     }
 
     @Override
@@ -105,6 +105,7 @@ public final class SinkProcessor extends AbstractProcessor implements Staged, Dy
     }
 
     private volatile NodeMinuteTimer acknowledgementTiming;
+    private volatile int nodeObservedWrites;
 
     // One write in flight by default: a batch is applied to completion before the next is issued, so a
     // key's events can never be applied out of their arrival order. Raising this pipelines writes and
@@ -612,7 +613,7 @@ public final class SinkProcessor extends AbstractProcessor implements Staged, Dy
     }
 
     private void enqueue(Envelope row) {
-        boolean measured = acknowledgementTiming != null && row.op() != Op.DDL;
+        boolean measured = measuresQueue() && row.op() != Op.DDL;
         long queuedAt = measured ? nanoClock.getAsLong() : 0;
         if (keyMove.test(row)) {
             // A bulk writer may reorder its input. Submit the native update by itself and
@@ -966,6 +967,7 @@ public final class SinkProcessor extends AbstractProcessor implements Staged, Dy
             return;
         }
         closed = true;
+        if (acknowledgementTiming != null) acknowledgementTiming.stop();
         delivery.oldestPendingCdc(0);
         try {
             if (ack != null) closeStep("SinkAck.flushOnClose", ack::flushOnClose);
@@ -1105,6 +1107,7 @@ public final class SinkProcessor extends AbstractProcessor implements Staged, Dy
         long dispatchedMillis = wait == null || wait.count == 0 ? 0 : clock.getAsLong();
         var stamp = acknowledgementTiming == null || delivered.rowCount() == 0 ? null : new WriteStamp(nanoClock.getAsLong());
         CompletableFuture<SettledWrite> settlement;
+        if (stamp != null) nodeObservedWrites++;
         try {
             var response = writer.write(batch).toCompletableFuture();
             settlement = stamp == null ? response.thenApply(result -> new SettledWrite(result, clock.getAsLong()))
@@ -1133,11 +1136,16 @@ public final class SinkProcessor extends AbstractProcessor implements Staged, Dy
         if (stamp != null) {
             acknowledgementTiming.finishAt(stamp.startedNanos, stamp.completedNanos, stamp.completedMillis,
                     acknowledged, rows, acknowledged ? rows : 0);
+            nodeObservedWrites--;
         }
     }
 
+    private boolean measuresQueue() {
+        return acknowledgementTiming != null && NodeMetricReads.Mode.ACK.measuresWait();
+    }
+
     private QueueWait newQueueWait() {
-        return acknowledgementTiming == null ? null : new QueueWait();
+        return measuresQueue() ? new QueueWait() : null;
     }
 
     /** Preserves each queue entry's contribution without retaining the rows after dispatch. */

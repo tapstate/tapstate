@@ -11,6 +11,7 @@ import io.tapstate.core.lifecycle.PipelineNodeMetrics;
 public final class NodeFlowObservation {
     private final String logicalNode;
     private final NodeMinuteTimer timer;
+    private final boolean measuresPressure;
     private long readRecords;
     private long refusedAt;
     private boolean waiting;
@@ -18,6 +19,7 @@ public final class NodeFlowObservation {
     private NodeFlowObservation(String logicalNode, NodeMetricReads.Mode mode) {
         this.logicalNode = logicalNode;
         this.timer = new NodeMinuteTimer(System::currentTimeMillis, System::nanoTime, mode);
+        this.measuresPressure = mode.measuresWait();
     }
 
     public static NodeFlowObservation forSource(Processor.Context context) {
@@ -78,10 +80,14 @@ public final class NodeFlowObservation {
             long wait = waiting ? Math.max(0, System.nanoTime() - refusedAt) : 0;
             timer.recordEmission(System.currentTimeMillis(), waiting, wait);
             waiting = false;
-        } else if (!waiting) {
+        } else if (measuresPressure && !waiting) {
             refusedAt = System.nanoTime();
             waiting = true;
         }
+    }
+
+    public void stop() {
+        timer.stop();
     }
 
     public void collect(MetricDescriptor descriptor, MetricsCollectionContext context) {

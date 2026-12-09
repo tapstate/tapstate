@@ -22,6 +22,10 @@ final class NodeMetricReads {
     static final String NODE = "logicalNode";
     static final String START = "windowStart";
     static final String MODE = "nodeSeries";
+    static final String BUCKET_INDEX = "durationBucket";
+    static final String BUCKET_VERSION = "node.processing.histogram.version";
+    static final String SUCCESS_BIN = "node.processing.success.bin";
+    static final String FAILURE_BIN = "node.processing.failure.bin";
     enum Mode {
         EVENT(PipelineNodeMetrics.Metric.PROCESSING, PipelineNodeMetrics.Unit.EVENT, null),
         SOURCE(PipelineNodeMetrics.Metric.PROCESSING, PipelineNodeMetrics.Unit.BATCH, PipelineNodeMetrics.Metric.BACKPRESSURE),
@@ -33,6 +37,16 @@ final class NodeMetricReads {
         final PipelineNodeMetrics.Metric metric;
         final PipelineNodeMetrics.Unit unit;
         final PipelineNodeMetrics.Metric waitMetric;
+
+        private static final boolean QUEUE_CALIBRATION_DISABLED =
+                Boolean.getBoolean("tapstate.node-metrics.calibration-disable-queue");
+        private static final boolean PRESSURE_CALIBRATION_DISABLED =
+                Boolean.getBoolean("tapstate.node-metrics.calibration-disable-backpressure");
+
+        boolean measuresWait() {
+            if (waitMetric == null) return false;
+            return this == ACK ? !QUEUE_CALIBRATION_DISABLED : !PRESSURE_CALIBRATION_DISABLED;
+        }
 
         Mode(PipelineNodeMetrics.Metric metric, PipelineNodeMetrics.Unit unit, PipelineNodeMetrics.Metric waitMetric) {
             this.metric = metric;
@@ -74,6 +88,15 @@ final class NodeMetricReads {
                 if (scrape != null) groups.computeIfAbsent(scrape, ignored -> new Parts()).add(part, measurement.value());
             }
         }
+        for (String name : List.of(BUCKET_VERSION, SUCCESS_BIN, FAILURE_BIN)) {
+            for (var measurement : collected.get(name)) {
+                if (!expectedJob.equals(measurement.tag(MetricTags.JOB))
+                        || !expectedAttempt.equals(measurement.tag(MetricTags.EXECUTION))) continue;
+                var scrape = identify(measurement);
+                var fact = scrape == null ? null : groups.get(scrape);
+                if (fact != null) fact.addHistogram(name, measurement.tag(BUCKET_INDEX), measurement.value());
+            }
+        }
         var newest = new LinkedHashMap<Key, Scrape>();
         for (var entry : groups.entrySet()) {
             Scrape scrape = entry.getKey();
@@ -105,6 +128,12 @@ final class NodeMetricReads {
     private static final class Parts {
         private final EnumMap<Part, Long> values = new EnumMap<>(Part.class);
         private boolean invalid;
+        private HistogramParts histogram;
+
+        void addHistogram(String metric, String index, long value) {
+            if (histogram == null) histogram = new HistogramParts();
+            histogram.add(metric, index, value);
+        }
 
         void add(Part part, long value) {
             if (value < 0 || values.putIfAbsent(part, value) != null) invalid = true;
@@ -113,7 +142,9 @@ final class NodeMetricReads {
         Minute minute(Scrape scrape, Execution execution, Instant executionStarted) {
             Key key = scrape.key();
             Mode mode = key.mode();
-            if (invalid || values.size() != (mode.waitMetric == null ? Part.WAIT_COUNT.ordinal() : Part.values().length)) {
+            boolean waited = values.containsKey(Part.WAIT_COUNT);
+            if (invalid || waited != values.containsKey(Part.WAIT_NANOS) || waited && mode.waitMetric == null
+                    || values.size() != (waited ? Part.values().length : Part.WAIT_COUNT.ordinal())) {
                 return null;
             }
             Instant start = Instant.ofEpochMilli(key.minuteMillis());
@@ -136,11 +167,11 @@ final class NodeMetricReads {
                 var series = new java.util.ArrayList<Timing>(3);
                 if (mode.metric != null) {
                     series.add(new Timing(mode.metric, mode.unit, PipelineNodeMetrics.Outcome.SUCCESS, successes,
-                            values.get(Part.SUCCESS_NANOS), null));
+                            values.get(Part.SUCCESS_NANOS), histogram == null ? null : histogram.success(successes)));
                     series.add(new Timing(mode.metric, mode.unit, PipelineNodeMetrics.Outcome.FAILURE, failures,
-                            values.get(Part.FAILURE_NANOS), null));
+                            values.get(Part.FAILURE_NANOS), histogram == null ? null : histogram.failure(failures)));
                 }
-                if (mode.waitMetric != null) {
+                if (waited) {
                     series.add(new Timing(mode.waitMetric, PipelineNodeMetrics.Unit.EVENT,
                             PipelineNodeMetrics.Outcome.NOT_APPLICABLE, values.get(Part.WAIT_COUNT),
                             values.get(Part.WAIT_NANOS), null));
@@ -151,5 +182,43 @@ final class NodeMetricReads {
             }
         }
 
+    }
+
+    private static final class HistogramParts {
+        private long version;
+        private boolean invalid;
+        private final long[] succeeded = new long[NodeDurationBuckets.COUNT];
+        private final long[] failed = new long[NodeDurationBuckets.COUNT];
+
+        void add(String metric, String index, long value) {
+            if (BUCKET_VERSION.equals(metric)) {
+                if (version != 0 || value != NodeDurationBuckets.VERSION) invalid = true;
+                version = value;
+                return;
+            }
+            try {
+                int bucket = Integer.parseInt(index);
+                var bins = SUCCESS_BIN.equals(metric) ? succeeded : failed;
+                if (value <= 0 || bucket < 0 || bucket >= bins.length || bins[bucket] != 0) {
+                    invalid = true;
+                } else {
+                    bins[bucket] = value;
+                }
+            } catch (NumberFormatException invalidIndex) {
+                invalid = true;
+            }
+        }
+
+        PipelineNodeMetrics.Distribution success(long count) {
+            return valid() ? NodeDurationBuckets.distribution(count, succeeded) : null;
+        }
+
+        PipelineNodeMetrics.Distribution failure(long count) {
+            return valid() ? NodeDurationBuckets.distribution(count, failed) : null;
+        }
+
+        private boolean valid() {
+            return !invalid && version == NodeDurationBuckets.VERSION;
+        }
     }
 }

@@ -119,6 +119,47 @@ class MongoCacheRateHistoryStoreIT {
             var earlier = reader.select(start, end, null, List.of(), 8, allowance);
             assertThat(earlier.selected().graph()).isEqualTo(graph);
             assertThat(earlier.minutes()).containsExactly(first, second);
+            var nodeRows = SystemCollections.CACHE_PIPELINE_NODE_MINUTES.on(f.database());
+            var retainedRow = nodeRows.find().first();
+            var originalKey = retainedRow.get("_id", Document.class);
+            var unrelated = new ArrayList<Document>();
+            for (int number = 0; number < 500; number++) {
+                var otherScope = new Document(originalKey.get("scope", Document.class))
+                        .append("pipelineId", "unrelated-" + number);
+                unrelated.add(new Document(retainedRow).append("_id", new Document(originalKey).append("scope", otherScope)));
+            }
+            nodeRows.insertMany(unrelated);
+
+            var capturedFind = new java.util.concurrent.atomic.AtomicReference<org.bson.BsonDocument>();
+            var settings = com.mongodb.MongoClientSettings.builder()
+                    .applyConnectionString(new com.mongodb.ConnectionString(MONGO.getReplicaSetUrl()))
+                    .addCommandListener(new com.mongodb.event.CommandListener() {
+                        @Override public void commandStarted(com.mongodb.event.CommandStartedEvent event) {
+                            if ("find".equals(event.getCommandName()) && event.getCommand().getString("find").getValue()
+                                    .equals(SystemCollections.CACHE_PIPELINE_NODE_MINUTES.collectionName())) {
+                                var find = org.bson.BsonDocument.parse(event.getCommand().toJson(
+                                        org.bson.json.JsonWriterSettings.builder().outputMode(org.bson.json.JsonMode.EXTENDED).build()));
+                                capturedFind.set(new org.bson.BsonDocument("find", find.getString("find"))
+                                        .append("filter", find.getDocument("filter"))
+                                        .append("sort", find.getDocument("sort")).append("limit", find.get("limit")));
+                            }
+                        }
+                    }).build();
+            try (var client = MongoClients.create(settings)) {
+                var observedReader = new MongoCacheNodeMetricsStore(new MongoCachePipelineAccess(client,
+                        client.getDatabase(f.database().getName()), SCOPE, null, ACTIVE, f.retention()));
+                assertThat(observedReader.select(start, end, execution, List.of(node.id()), 8, allowance).minutes())
+                        .containsExactly(first, second);
+                var find = capturedFind.get();
+                assertThat(find).isNotNull();
+                var stats = f.database().runCommand(new org.bson.BsonDocument("explain", find)
+                                .append("verbosity", new org.bson.BsonString("executionStats")))
+                        .get("executionStats", Document.class);
+                assertThat(stats.getInteger("nReturned")).isEqualTo(2);
+                assertThat(stats.getInteger("totalDocsExamined")).isEqualTo(2);
+                assertThat(stats.getInteger("totalKeysExamined")).isLessThanOrEqualTo(3);
+            }
+
             assertThat(f.domain().pipelineRateHistory(SCOPE).readPage("orders", T0, T0.plusSeconds(1), null, 2).entries())
                     .extracting(RateHistoryStore.Entry::sample).containsExactly(original);
         });

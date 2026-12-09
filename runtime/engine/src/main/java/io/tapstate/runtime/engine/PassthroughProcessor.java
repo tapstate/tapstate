@@ -112,6 +112,11 @@ public final class PassthroughProcessor extends AbstractProcessor implements Dyn
     }
 
     @Override
+    public void close() {
+        if (observation != null) observation.stop();
+    }
+
+    @Override
     protected boolean tryProcess(int ordinal, Object item) {
         boolean accepted = tryEmit(item);
         if (observation != null && item instanceof Envelope row) observation.offered(row, accepted);

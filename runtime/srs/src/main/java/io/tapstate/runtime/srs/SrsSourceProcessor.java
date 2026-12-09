@@ -379,6 +379,7 @@ public final class SrsSourceProcessor extends AbstractProcessor implements Stage
         return completedInput;
     }
     @Override public void close() {
+        if (nodeObservation != null) nodeObservation.stop();
         var observer = initialObserver; initialObserver = null;
         if (observer != null) try { observer.ended(observedJob, observedExecution, src, observedIndex, completedInput); }
         catch (RuntimeException failedObservation) { System.getLogger(SrsSourceProcessor.class.getName()).log(System.Logger.Level.WARNING, "initial-load end observation failed", failedObservation); }

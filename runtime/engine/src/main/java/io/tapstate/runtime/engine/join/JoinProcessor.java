@@ -177,6 +177,11 @@ public final class JoinProcessor extends AbstractProcessor implements Staged, Dy
         }
     }
 
+    @Override
+    public void close() {
+        if (observation != null) observation.stop();
+    }
+
     private void absorb(List<SourceChange> changes, int businessRows) {
         if (businessRows == 0) {
             driver.absorb(changes);

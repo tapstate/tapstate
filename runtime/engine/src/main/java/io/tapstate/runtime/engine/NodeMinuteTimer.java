@@ -26,6 +26,7 @@ final class NodeMinuteTimer {
     private final LongSupplier wallMillis;
     private final LongSupplier nanoTime;
     private final long observingSinceMillis;
+    private volatile long observingUntilMillis = Long.MAX_VALUE;
     private final Slot[] slots = new Slot[RETAINED_MINUTES];
 
     NodeMinuteTimer(LongSupplier wallMillis, LongSupplier nanoTime) {
@@ -33,12 +34,16 @@ final class NodeMinuteTimer {
     }
 
     NodeMinuteTimer(LongSupplier wallMillis, LongSupplier nanoTime, NodeMetricReads.Mode mode) {
+        this(wallMillis, nanoTime, mode, NodeDurationBuckets.CALIBRATING && mode.metric != null);
+    }
+
+    NodeMinuteTimer(LongSupplier wallMillis, LongSupplier nanoTime, NodeMetricReads.Mode mode, boolean histogram) {
         this.mode = mode;
         this.wallMillis = wallMillis;
         this.nanoTime = nanoTime;
         this.observingSinceMillis = wallMillis.getAsLong();
         for (int index = 0; index < slots.length; index++) {
-            slots[index] = new Slot();
+            slots[index] = new Slot(histogram);
         }
     }
 
@@ -55,7 +60,11 @@ final class NodeMinuteTimer {
     }
 
     void collect(String logicalNode, MetricDescriptor descriptor, MetricsCollectionContext context) {
-        for (var reading : completedMinutes()) {
+        collect(logicalNode, descriptor, context, mode != NodeMetricReads.Mode.ACK);
+    }
+
+    void collect(String logicalNode, MetricDescriptor descriptor, MetricsCollectionContext context, boolean canProveZero) {
+        for (var reading : completedMinutes(canProveZero)) {
             var minute = descriptor.copy().withTag(MetricTags.USER, "true")
                     .withTag(NodeMetricReads.NODE, logicalNode)
                     .withTag(NodeMetricReads.MODE, mode.name())
@@ -75,12 +84,26 @@ final class NodeMinuteTimer {
                     reading.failedAttempts());
             context.collect(minute, NodeMetricReads.Part.FAILURE_NANOS.metric, ProbeLevel.INFO, ProbeUnit.NS,
                     reading.failedDurationNanos());
-            if (mode.waitMetric != null) {
+            if (mode.measuresWait()) {
                 context.collect(minute, NodeMetricReads.Part.WAIT_COUNT.metric, ProbeLevel.INFO, ProbeUnit.COUNT,
                         reading.waitCount());
                 context.collect(minute, NodeMetricReads.Part.WAIT_NANOS.metric, ProbeLevel.INFO, ProbeUnit.NS,
                         reading.waitNanos());
             }
+            if (reading.distribution() != null) {
+                context.collect(minute, NodeMetricReads.BUCKET_VERSION, ProbeLevel.INFO, ProbeUnit.COUNT,
+                        NodeDurationBuckets.VERSION);
+                publishBins(minute, context, NodeMetricReads.SUCCESS_BIN, reading.distribution().success());
+                publishBins(minute, context, NodeMetricReads.FAILURE_BIN, reading.distribution().failure());
+            }
+        }
+    }
+
+    private static void publishBins(MetricDescriptor minute, MetricsCollectionContext context, String metric, long[] counts) {
+        for (int index = 0; index < counts.length; index++) {
+            if (counts[index] == 0) continue;
+            var bucket = minute.copy().withTag(NodeMetricReads.BUCKET_INDEX, Integer.toString(index));
+            context.collect(bucket, metric, ProbeLevel.INFO, ProbeUnit.COUNT, counts[index]);
         }
     }
 
@@ -109,13 +132,25 @@ final class NodeMinuteTimer {
         slots[Math.floorMod(minute, slots.length)].addEmission(minute, hadWait, waitNanos);
     }
 
+    void stop() {
+        observingUntilMillis = wallMillis.getAsLong();
+    }
+
     List<Reading> completedMinutes() {
+        return completedMinutes(false);
+    }
+
+    List<Reading> completedMinutes(boolean canProveZero) {
         long openMinute = Math.floorDiv(wallMillis.getAsLong(), MINUTE_MILLIS);
+        long startedMinute = Math.floorDiv(observingSinceMillis, MINUTE_MILLIS);
+        long stoppedMinute = Math.floorDiv(observingUntilMillis, MINUTE_MILLIS);
         // The sink tasklet validates completed connector receipts on its next turn.
-        long sealBefore = mode == NodeMetricReads.Mode.ACK ? openMinute - 1 : openMinute;
+        long sealBefore = Math.min(mode == NodeMetricReads.Mode.ACK ? openMinute - 1 : openMinute, stoppedMinute);
         var readings = new ArrayList<Reading>(slots.length);
-        for (Slot slot : slots) {
-            Reading reading = slot.read(openMinute - slots.length, sealBefore);
+        // The slot for the current minute is shared with the oldest retained minute. It cannot prove zero there.
+        for (long minute = Math.max(startedMinute, openMinute - slots.length); minute < sealBefore; minute++) {
+            var slot = slots[Math.floorMod(minute, slots.length)];
+            Reading reading = slot.read(minute, canProveZero && minute > openMinute - slots.length);
             if (reading != null) readings.add(reading);
         }
         return readings;
@@ -123,7 +158,15 @@ final class NodeMinuteTimer {
 
     record Reading(
             long startMillis, long successfulInputs, long successfulDurationNanos, long outputs,
-            long failedAttempts, long failedDurationNanos, long attemptedInputs, long waitCount, long waitNanos, long successfulRecordInputs) {
+            long failedAttempts, long failedDurationNanos, long attemptedInputs, long waitCount, long waitNanos,
+            long successfulRecordInputs, BucketReading distribution) {
+        Reading(long startMillis, long successfulInputs, long successfulDurationNanos, long outputs,
+                long failedAttempts, long failedDurationNanos, long attemptedInputs, long waitCount, long waitNanos,
+                long successfulRecordInputs) {
+            this(startMillis, successfulInputs, successfulDurationNanos, outputs, failedAttempts, failedDurationNanos,
+                    attemptedInputs, waitCount, waitNanos, successfulRecordInputs, null);
+        }
+
         Reading(long startMillis, long successfulInputs, long successfulDurationNanos, long outputs,
                 long failedAttempts, long failedDurationNanos, long attemptedInputs) {
             this(startMillis, successfulInputs, successfulDurationNanos, outputs, failedAttempts, failedDurationNanos,
@@ -143,6 +186,8 @@ final class NodeMinuteTimer {
         }
     }
 
+    record BucketReading(long[] success, long[] failure) { }
+
     private static final class Slot {
         private final StampedLock version = new StampedLock();
         private long minute = Long.MIN_VALUE;
@@ -155,6 +200,13 @@ final class NodeMinuteTimer {
         private long successfulRecordInputs;
         private long waitCount;
         private long waitNanos;
+        private final long[] successBins;
+        private final long[] failureBins;
+
+        Slot(boolean histogram) {
+            successBins = histogram ? new long[NodeDurationBuckets.COUNT] : null;
+            failureBins = histogram ? new long[NodeDurationBuckets.COUNT] : null;
+        }
 
         void add(long completionMinute, long elapsed, boolean succeeded, int inputRows, int outputRows) {
             // One processor writes this slot. Its reader only validates an optimistic snapshot.
@@ -171,6 +223,9 @@ final class NodeMinuteTimer {
                 } else {
                     failedAttempts++;
                     failedDurationNanos += elapsed;
+                }
+                if (successBins != null) {
+                    (succeeded ? successBins : failureBins)[NodeDurationBuckets.bucket(elapsed)]++;
                 }
             } finally {
                 version.unlockWrite(stamp);
@@ -217,16 +272,25 @@ final class NodeMinuteTimer {
                 successfulRecordInputs = 0;
                 waitCount = 0;
                 waitNanos = 0;
+                if (successBins != null) {
+                    java.util.Arrays.fill(successBins, 0);
+                    java.util.Arrays.fill(failureBins, 0);
+                }
             }
             return true;
         }
 
-        Reading read(long oldestMinute, long openMinute) {
+        Reading read(long target, boolean canProveZero) {
             long stamp = version.tryOptimisticRead();
-            long captured = minute;
-            if (stamp == 0 || captured < oldestMinute || captured >= openMinute) return null;
-            var reading = new Reading(captured * MINUTE_MILLIS, successfulInputs, successfulDurationNanos,
-                    outputs, failedAttempts, failedDurationNanos, attemptedInputs, waitCount, waitNanos, successfulRecordInputs);
+            if (stamp == 0 || minute > target) return null;
+            if (minute < target) {
+                return canProveZero && version.validate(stamp) ? new Reading(target * MINUTE_MILLIS, 0, 0, 0, 0, 0) : null;
+            }
+            var distribution = successBins == null || successfulInputs == 0 && failedAttempts == 0 ? null
+                    : new BucketReading(successBins.clone(), failureBins.clone());
+            var reading = new Reading(target * MINUTE_MILLIS, successfulInputs, successfulDurationNanos,
+                    outputs, failedAttempts, failedDurationNanos, attemptedInputs, waitCount, waitNanos,
+                    successfulRecordInputs, distribution);
             return version.validate(stamp) ? reading : null;
         }
     }

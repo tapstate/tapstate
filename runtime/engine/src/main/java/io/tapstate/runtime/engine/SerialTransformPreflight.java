@@ -118,6 +118,12 @@ final class SerialTransformPreflight implements SourceKeyMovePreflight.PreparedR
 
     @Override
     public void close() {
+        var measured = minuteTiming;
+        if (measured != null) {
+            for (NodeMinuteTimer timer : measured) {
+                if (timer != null) timer.stop();
+            }
+        }
         if (prepared != null) prepared.clear();
         Throwable failure = null;
         if (ports != null) {

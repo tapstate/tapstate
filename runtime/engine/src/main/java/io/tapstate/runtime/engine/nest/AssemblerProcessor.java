@@ -671,6 +671,7 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
     }
 
     @Override public void close() {
+        if (observation != null) observation.stop();
         outputStages.forEach(TransformPort::close);
     }
 

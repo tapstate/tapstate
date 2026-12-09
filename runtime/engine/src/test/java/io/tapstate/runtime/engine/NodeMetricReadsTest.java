@@ -39,6 +39,14 @@ class NodeMetricReadsTest {
                     point(part, value, 120_050, "otherAttempt", 303, "processor-1")));
         }
 
+        facts.put(NodeMetricReads.BUCKET_VERSION, List.of(
+                histogram(NodeMetricReads.BUCKET_VERSION, null, 1, 120_050, "mapA"),
+                histogram(NodeMetricReads.BUCKET_VERSION, null, 1, 120_050, "otherAttempt")));
+        facts.put(NodeMetricReads.SUCCESS_BIN, List.of(
+                histogram(NodeMetricReads.SUCCESS_BIN, "10", 2, 120_050, "mapA")));
+        facts.put(NodeMetricReads.FAILURE_BIN, List.of(
+                histogram(NodeMetricReads.FAILURE_BIN, "10", 1, 120_053, "mapA")));
+
         assertThat(NodeMetricReads.completed(JobMetrics.of(facts), EXECUTION, Instant.ofEpochMilli(68_000)))
                 .singleElement().satisfies(minute -> {
                     assertThat(minute.node()).isEqualTo("mapA");
@@ -47,7 +55,18 @@ class NodeMetricReadsTest {
                     assertThat(minute.counts()).isEqualTo(new PipelineNodeMetrics.Counts(3L, 2L, 0L, null, null));
                     assertThat(minute.timings()).extracting(PipelineNodeMetrics.Timing::sumNanos)
                             .containsExactly(12_000L, 8_000L);
+                    assertThat(minute.timings().getFirst().distribution().bins().get(10)).isEqualTo(2L);
+                    assertThat(minute.timings().getLast().distribution()).isNull();
                 });
+    }
+
+    private static Measurement histogram(String name, String index, long value, long timestamp, String node) {
+        var tags = new LinkedHashMap<>(Map.of(MetricTags.JOB, Util.idToString(EXECUTION.jobId()),
+                MetricTags.EXECUTION, Util.idToString(EXECUTION.executionId()),
+                MetricTags.MEMBER, "member", MetricTags.VERTEX, "vertex", MetricTags.PROCESSOR, "processor-1",
+                NodeMetricReads.NODE, node, NodeMetricReads.START, "60000", NodeMetricReads.MODE, NodeMetricReads.Mode.EVENT.name()));
+        if (index != null) tags.put(NodeMetricReads.BUCKET_INDEX, index);
+        return Measurement.of(name, value, timestamp, tags);
     }
 
     private static Measurement point(NodeMetricReads.Part part, long value, long timestamp, String node,

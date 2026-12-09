@@ -66,12 +66,14 @@ final class NodeHistoryLane implements AutoCloseable {
                 prepared = true;
             }
             var store = cache.pipelineNodeMetrics(scope, claim, guard);
-            var minutes = sample.minutes();
+            var minutes = sample.minutes().stream()
+                    .sorted(java.util.Comparator.comparing(PipelineNodeMetrics.Minute::start).reversed())
+                    .limit(MAX_FACTS_PER_ATTEMPT).toList();
             long started = System.nanoTime();
             if (minutes.isEmpty()) {
                 store.append(sample.graph(), sample.observedThrough(), minutes, WRITE_ALLOWANCE);
             }
-            for (int offset = 0; offset < Math.min(minutes.size(), MAX_FACTS_PER_ATTEMPT);
+            for (int offset = 0; offset < minutes.size();
                     offset += MongoCacheNodeMetricsStore.MAX_APPEND) {
                 long remaining = WRITE_ALLOWANCE.toNanos() - (System.nanoTime() - started);
                 if (remaining <= 0) return;

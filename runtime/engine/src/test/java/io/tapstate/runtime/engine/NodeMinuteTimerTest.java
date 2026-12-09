@@ -92,6 +92,44 @@ class NodeMinuteTimerTest {
                 new NodeMinuteTimer.Reading(60_000, 0, 0, 1, 0, 0, 0, 1, Duration.ofSeconds(8).toNanos()));
     }
 
+    @Test
+    void distinguishesAnObservedIdleWindowFromUnprovedOrRetiredWindows() {
+        elapse(Duration.ofSeconds(65));
+        var first = new NodeMinuteTimer.Reading(0, 0, 0, 0, 0, 0);
+        var second = new NodeMinuteTimer.Reading(60_000, 0, 0, 0, 0, 0);
+        assertThat(timer.completedMinutes(true)).containsExactly(first, second);
+        assertThat(timer.completedMinutes(false)).isEmpty();
+
+        timer.stop();
+        elapse(Duration.ofMinutes(4));
+        assertThat(timer.completedMinutes(true)).isEmpty();
+    }
+
+    @Test
+    void candidateBucketsDistinguishThirtySecondsThreeMinutesAndOverflow() {
+        var measured = new NodeMinuteTimer(wallMillis::get, nanoTime::get, NodeMetricReads.Mode.EVENT, true);
+        long thirty = Duration.ofSeconds(30).toNanos();
+        long threeMinutes = Duration.ofMinutes(3).toNanos();
+        long overflow = Duration.ofMinutes(4).toNanos();
+        measured.finishAt(0, thirty, 61_000, true, 1, 1);
+        measured.finishAt(0, threeMinutes, 62_000, true, 1, 1);
+        measured.finishAt(0, overflow, 63_000, false, 1, 0);
+        elapse(Duration.ofSeconds(65));
+
+        assertThat(measured.completedMinutes()).singleElement().satisfies(reading -> {
+            var bins = reading.distribution();
+            var firstBucket = NodeDurationBuckets.bucket(thirty);
+            var secondBucket = NodeDurationBuckets.bucket(threeMinutes);
+            assertThat(firstBucket).isLessThan(secondBucket);
+            assertThat(secondBucket).isLessThan(NodeDurationBuckets.COUNT - 1);
+            assertThat(bins.success()[firstBucket]).isOne();
+            assertThat(bins.success()[secondBucket]).isOne();
+            assertThat(bins.failure()[NodeDurationBuckets.COUNT - 1]).isOne();
+            assertThat(NodeDurationBuckets.distribution(2, bins.success())).isNotNull();
+            assertThat(NodeDurationBuckets.distribution(3, bins.success())).isNull();
+        });
+    }
+
     private void elapse(Duration duration) {
         wallMillis.addAndGet(duration.toMillis());
         nanoTime.addAndGet(duration.toNanos());
