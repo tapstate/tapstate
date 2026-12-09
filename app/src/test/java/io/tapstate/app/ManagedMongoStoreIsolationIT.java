@@ -300,7 +300,8 @@ class ManagedMongoStoreIsolationIT {
                 assertThat(initialRules).extracting(rule -> rule.get("_id", Document.class).getString("id"))
                         .containsExactlyInAnyOrder("builtin-cluster.storage-unavailable",
                                 "builtin-pipeline.failed", "builtin-pipeline.observation-stale", "builtin-source.connection-failed",
-                                "builtin-cluster.config-structure-drift", "builtin-cluster.cache-structure-drift");
+                                "builtin-cluster.config-structure-drift", "builtin-cluster.cache-structure-drift",
+                                "builtin-cluster.cache-rtt-high");
                 for (var rule : initialRules) {
                     assertThat(rule.get("_id", Document.class)).containsEntry("authorityId", setup.scope().installationId())
                             .containsEntry("clusterId", setup.scope().clusterId());
@@ -3268,7 +3269,7 @@ class ManagedMongoStoreIsolationIT {
     }
     private static void assertComposedConfiguration(MongoDatabase configuration, MongoDatabase cache, String operation) {
         var schema = configuration.getCollection("schema_migrations").find(new Document("_id", "config")).first();
-        assertThat(schema).containsEntry("installedVersion", 4).containsEntry("componentVersion", 3);
+        assertThat(schema).containsEntry("installedVersion", 5).containsEntry("componentVersion", 3);
         var marker = schema.get("validation", Document.class);
         assertThat(marker).containsEntry("phase", "READY").containsEntry("initializedPipelines", 0L);
         assertThat(UUID.fromString(marker.getString("operationId")).toString()).isEqualTo(marker.getString("operationId"));

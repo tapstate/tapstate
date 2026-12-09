@@ -50,5 +50,9 @@
   "TS0350013": {
     "message": "The snapshot of chain `{chain}` reported no position for the change tail to resume from.",
     "solution": "This source cannot hand its full load over to an incremental tail; read it as snapshot only, or use a connector build that reports a stream position."
+  },
+  "TS0350014": {
+    "message": "Pipeline `{pipeline}` waited {seconds} seconds for source `{source}` to report a position with a heartbeat or change. The previous match fields and position are still in effect.",
+    "solution": "Keep the saved state. Check source connectivity and log retention, then retry when the source is active. To resume with the previous match fields, restore the previous configuration."
   }
 }

@@ -705,7 +705,7 @@ class PipelineDirectPreparationIT {
                 var discovered=new SourceTable(changedTable.name(),changedTable.fields(),changedTable.primaryKey(),changedTable.indexes(),999L);
                 f.cache.schemas(f.business(),ACTIVE).save(new DiscoveredSourceModel("input",f.source().connector(),2,new SourceModel(List.of(discovered,quiet))));
                 var rebuild=new PipelineRebuildCoordinator(new PipelineRebuildCoordinator.Stores(f.configuration.artifacts(),f.cache.schemas(f.business(),ACTIVE),
-                        f.cache,stores.consumers(),f.configuration.rebuilds(),f.cache.pipelineRebuilds(f.business(),ACTIVE)),
+                        f.cache,stores.consumers(),f.configuration.rebuilds(),f.cache.pipelineRebuilds(f.business(),ACTIVE), f.configuration.keyMoveWindows()),
                         new PipelinePrivateNoteRetirement(f.configuration.requiredNotes(),f.configuration.rebuilds(),(held,config,purpose,cluster,guard) -> {throw new AssertionError("unchanged source needs no external retirement");}),
                         () -> f.node,ACTIVE,(request,manifest) -> {assertThat(coordinator.hasScope(f.scope)).isFalse();assertThat(oldPhysical.closed).hasValue(1);},TTL,CLOCK);
                 var prepared=rebuild.rebuild(new PipelineConvergencePass(f.configuration.intents().load("flow").orElseThrow(),firstFence,f.cache,ACTIVE),Optional.empty());
@@ -1016,6 +1016,225 @@ class PipelineDirectPreparationIT {
             assertThat(f.cacheDatabase.getCollection("snapshot_orders").find().first().getLong("order")).isZero();
         });
     }
+    @Test void stoppedSnapshotSwitchVerifiesBothPrivateReadersBeforePublishing() {
+        stoppedPrivateSwitchWaitsForBothReadersAndAllocatesTheirWindowsTogether(true);
+    }
+
+    @Test void stoppedCdcOnlySwitchVerifiesBothPrivateReadersBeforePublishing() {
+        stoppedPrivateSwitchWaitsForBothReadersAndAllocatesTheirWindowsTogether(false);
+    }
+
+    private void stoppedPrivateSwitchWaitsForBothReadersAndAllocatesTheirWindowsTogether(boolean snapshot) {
+        withFixture(f -> {
+            var peer = source("peer", "second", null);
+            var parser = new io.tapstate.core.dsl.DslParser();
+            var definition = """
+                    version: tapstate/v1
+                    kind: pipeline
+                    id: flow
+                    source: [{id: input, srs: false}, {id: peer, srs: false}]
+                    settings: {read_mode: %s, start_from: latest}
+                    serve:
+                      from: [input.orders, peer.quiet]
+                      sync: [{id: copy, source: archive, on_full_load: clear}]
+                    """.formatted(snapshot ? "snapshot_and_cdc" : "cdc_only");
+            var pipeline = (PipelineResource) parser.parse(definition);
+            var candidate = (PipelineResource) parser.parse(definition.replace("id: copy,", "id: copy, match_fields: [id],"));
+            f.configuration.artifacts().create(peer);
+            f.configuration.artifacts().save(pipeline);
+            var sources = Map.of("input", f.source(), "peer", peer);
+            var tables = Map.of("orders", new SourceTable("orders", List.of(new SourceField("id", "INT")), List.of("id"), List.of()),
+                    "quiet", new SourceTable("quiet", List.of(new SourceField("id", "INT")), List.of("id"), List.of()));
+            var selectedTable = Map.of("input", "orders", "peer", "quiet");
+            for (var id : sources.keySet()) {
+                f.cache.schemas(f.business(), ACTIVE).save(new DiscoveredSourceModel(id, "mongodb", 0, new SourceModel(List.copyOf(tables.values()))));
+            }
+            var models = SourceModelSnapshot.capture("flow", sources.values(), f.cache.schemas(f.business(), ACTIVE));
+            var inputs = models.preparationInputs(f.scope, pipeline, pipeline, sources);
+            f.preparer(f.configuration, f.cache).prepare(f.scope, inputs);
+            var claims = f.cache.workloadClaims(f.business());
+            var initial = claims.readPipeline(f.scope).orElseThrow().claim();
+            var running = claims.advanceExecution(initial, 1, Set.of(OWNER.nodeId())).orElseThrow();
+            var original = WorkloadClaimFence.from(running);
+            var ports = new ConcurrentHashMap<String, DirectPort>();
+            var buffer = new SnapshotBuffer(8);
+            var channels = f.cache.directChannels(f.business(), ACTIVE);
+            var sourceViews = mock(SrsStoreViews.class, org.mockito.AdditionalAnswers.delegatesTo(f.cache));
+            var retried = new java.util.concurrent.atomic.AtomicBoolean();
+            doAnswer(call -> {
+                var actual = f.cache.directChannels(call.getArgument(0), call.getArgument(1));
+                var observed = spy(actual);
+                doAnswer(publication -> {
+                    publication.callRealMethod();
+                    // Lose the successful return before either listener can advance. Repeat the same request.
+                    Map<String, DirectChannelProgress> stopped = publication.getArgument(0);
+                    var committed = stopped.values().stream().map(row -> channels.load(row.context())).toList();
+                    publication.callRealMethod();
+                    assertThat(stopped.values().stream().map(row -> channels.load(row.context())).toList()).isEqualTo(committed);
+                    retried.set(true);
+                    return null;
+                }).when(observed).beginRetainedCaptures(anyMap(), anyMap(), any(), any());
+                return observed;
+            }).when(sourceViews).directChannels(any(), any());
+            var artifacts = ReadOnlyArtifactSnapshot.capture(f.configuration.artifacts());
+            var member = mock(HazelcastInstance.class);
+            when(member.getUserContext()).thenReturn(new ConcurrentHashMap<>());
+            try (var authorization = ExecutionAuthorization.scoped(f.business(), claims, Duration.ofSeconds(2), System::nanoTime, () -> true);
+                    var runtime = new NativeSrsCaptureRunUnit(f.business(), f.cache.srs(f.business(), ACTIVE), member);
+                    var coordinator = new ScopedPipelineCaptureCoordinator(new ScopedPipelineCaptureCoordinator.Stores(f.business(),
+                            f.cache, sourceViews, f.configuration.capturePreparations(), f.cache.capturePreparations(f.business(), ACTIVE),
+                            f.configuration.requiredNotes()), new ScopedPipelineCaptureCoordinator.Execution(() -> Optional.of(f.node),
+                                    authorization, cacheOwnership(f, OWNER), Duration.ofSeconds(10), ACTIVE, CLOCK),
+                            runtime, buffer, fixtureProvisioner(), (fixed, config, guard, preparation, stream) -> {
+                                var id = config.node().nodeId();
+                                if (preparation != null) {
+                                    var load = new NativeDirectSnapshotPort(guard, preparation, "cut-" + id, "cut-" + id, ACTIVE);
+                                    assertThat(ports.putIfAbsent(id, load.direct)).isNull();
+                                    return load;
+                                }
+                                if (stream != null) stream.prepare(Map.of(selectedTable.get(id), tables.get(selectedTable.get(id))));
+                                var port = new DirectPort("cut-" + id);
+                                assertThat(ports.putIfAbsent(id, port)).isNull();
+                                return port;
+                            });
+                    var workers = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
+                var first = coordinator.forRun(f.scope, original, new ExecutionFence(f.scope, original));
+                first.startCapture("flow", artifacts, models);
+                if (snapshot) for (var port : ports.values()) awaitStarted(port);
+                var prior = new LinkedHashMap<String, DirectChannelProgress>();
+                first.captureBindings().direct().forEach((alias, binding) -> {
+                    assertThat(channels.beginWriterRun(binding.context(), 1, "old", Map.of(
+                            selectedTable.get(alias), List.of("writer")), original)).isTrue();
+                    if (snapshot) {
+                        for (var table : binding.tables()) {
+                            assertThat(channels.advanceWriter(binding.context(), 1, "old", table, "writer",
+                                    new WriterProgress(SourceOrder.snapshotRow(1), null), original)).isTrue();
+                        }
+                    }
+                    prior.put(alias, channels.load(binding.context()));
+                });
+                assertThat(prior).containsOnlyKeys("input", "peer");
+                first.stopCapture("flow", false);
+                var sinks = f.cache.sinkPreparations(f.scope, original, ACTIVE);
+                var physical = new io.tapstate.core.common.PreparedTargetModel("orders",
+                        List.of(new io.tapstate.core.common.PreparedTargetModel.Field("id", "INT", true, null, null, null)), List.of());
+                var targets = List.of("orders", "quiet").stream().map(table -> new SinkPreparationStore.Input(
+                        new SinkPreparationStore.Key(f.scope, PipelineNode.Purpose.SYNC, "copy", table),
+                        table.equals("orders") ? physical.modelHash() : "a".repeat(64), OnFullLoad.CLEAR, snapshot)).toList();
+                sinks.prepareTargets(targets, List.of(new SinkPreparationStore.Prepared(targets.getFirst(), physical.canonical())));
+                for (var target : targets) sinks.complete(sinks.begin(target), new SinkPreparationStore.Result(false));
+                var selected = targets.stream().map(target -> new SinkPreparationStore.Input(target.key(),
+                        target.modelHash(), target.policy(), target.fullLoad(), List.of("id"), "b".repeat(64))).toList();
+                var baseline = f.cache.stoppedTargetBatch(f.scope, original, inputs, ACTIVE, selected);
+                f.configuration.artifacts().save(candidate);
+                var updated = ReadOnlyArtifactSnapshot.capture(f.configuration.artifacts());
+                assertThat(StoreBackedDagSource.retainedMatchDefinition(
+                        StoredArtifacts.requirePipeline(updated, "flow"), baseline))
+                        .isEqualTo(StoredArtifacts.requirePipeline(artifacts, "flow"));
+                var proposed = models.preparationInputs(f.scope, candidate, candidate, sources);
+                var change = new SinkPreparationStore.MatchFieldChange(baseline, proposed, selected.reversed(),
+                        SinkPreparationStore.MatchLayout.of(candidate.serve()));
+                var receipts = f.cacheDatabase.getCollection("sink_preparations");
+                var last = new Document("_id", receipts.find().sort(new Document("_id", -1)).first().get("_id"));
+                var next = WorkloadClaimFence.from(claims.advanceExecution(running, 1, Set.of(OWNER.nodeId())).orElseThrow());
+                var execution = new ExecutionFence(f.scope, next);
+                var offsets = f.cacheDatabase.getCollection("direct_channel_offsets");
+                var second = new Document("_id.sourceId", "peer");
+                for (var attempt : List.of("stop-quiet", "retire-quiet", "failed-reader",
+                        "lost-after-attach", "changed-receipt", "changed-target", "success")) {
+                    ports.clear();
+                    var checks = new java.util.concurrent.atomic.AtomicInteger();
+                    var run = coordinator.forRetainedRun(execution, change, new StoppedWriterCoverage(Map.copyOf(prior), Map.of()),
+                            checks::incrementAndGet, () -> {
+                        for (var old : prior.values()) assertThat(channels.load(old.context())).isEqualTo(old);
+                        if (attempt.equals("lost-after-attach")) {
+                            ports.get("peer").listener.get().onError(new IllegalStateException("lost after attachment"));
+                        }
+                        if (attempt.equals("changed-target")) {
+                            assertThat(receipts.updateOne(last, new Document("$set", new Document("result.created", true))).getModifiedCount()).isOne();
+                        }
+                        if (attempt.equals("changed-receipt")) {
+                            assertThat(offsets.updateOne(second, new Document("$inc", new Document("revision", 1L))).getModifiedCount()).isOne();
+                        }
+                        return Map.of();
+                    }, Duration.ofSeconds(10));
+                    var start = workers.submit(() -> run.startCapture("flow", updated, models));
+                    await().atMost(Duration.ofSeconds(10)).until(() -> start.isDone()
+                            || ports.size() == 2 && ports.values().stream().allMatch(p -> p.listener.get() != null));
+                    if (start.isDone()) start.get();
+                    assertThat(workers.submit(() -> coordinator.hasScope(f.scope)).get(2, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+                    assertThat(coordinator.hasPipelineWork("flow")).isTrue();
+                    assertThat(coordinator.hasOtherPipelineWork("flow", execution)).isFalse();
+                    var callbacks = new ArrayList<java.util.concurrent.Future<?>>();
+                    for (var id : List.of("input", "peer")) {
+                        var port = ports.get(id);
+                        assertThat(port.start.get()).isEqualTo(CaptureStart.resume(new SourcePosition("cut-" + id)));
+                        assertThat(channels.load(prior.get(id).context())).isEqualTo(prior.get(id));
+                        if (id.equals("peer") && attempt.equals("stop-quiet")) {
+                            workers.submit(() -> run.stopCapture("flow", false)).get(5, java.util.concurrent.TimeUnit.SECONDS);
+                        } else if (id.equals("peer") && attempt.equals("retire-quiet")) {
+                            assertThat(coordinator.retireExact(execution, next)).isFalse();
+                        } else if (id.equals("peer") && attempt.equals("failed-reader")) {
+                            port.listener.get().onError(new IllegalStateException("log expired"));
+                        } else {
+                            callbacks.add(workers.submit(() -> port.listener.get().onBatch(
+                                    List.of(Envelope.insert(1, selectedTable.get(id), Map.of("id", id), null)),
+                                    Optional.of(new SourcePosition("next-" + id)))));
+                        }
+                    }
+                    if (!attempt.equals("success")) {
+                        var failure = org.junit.jupiter.api.Assertions.assertThrows(java.util.concurrent.ExecutionException.class,
+                                () -> start.get(10, java.util.concurrent.TimeUnit.SECONDS));
+                        assertThat(failure.getCause()).isInstanceOfSatisfying(TapstateException.class, refused -> {
+                            if (attempt.equals("retire-quiet"))
+                                assertThat(refused.code()).isEqualTo(CaptureError.RECOVERY_PROGRESS_UNPROVEN);
+                        });
+                        for (var callback : callbacks) {
+                            assertThatThrownBy(() -> callback.get(5, java.util.concurrent.TimeUnit.SECONDS)).hasCauseInstanceOf(TapstateException.class);
+                        }
+                        if (attempt.equals("changed-receipt")) {
+                            assertThat(offsets.updateOne(second, new Document("$inc", new Document("revision", -1L))).getModifiedCount()).isOne();
+                        }
+                        if (attempt.equals("changed-target")) {
+                            assertThat(receipts.updateOne(last, new Document("$set", new Document("result.created", false))).getModifiedCount()).isOne();
+                        }
+                        assertThat(f.cache.stoppedTargetBatch(f.scope, next, inputs, ACTIVE, null)).isEqualTo(baseline);
+                        for (var old : prior.values()) assertThat(channels.load(old.context())).isEqualTo(old);
+                        assertThat(run.isCapturing("flow")).isFalse();
+                        if (attempt.equals("retire-quiet")) assertThat(coordinator.retireExact(execution, next)).isTrue();
+                        continue;
+                    }
+                    start.get(10, java.util.concurrent.TimeUnit.SECONDS);
+                    for (var callback : callbacks) callback.get(5, java.util.concurrent.TimeUnit.SECONDS);
+                    assertThat(checks).hasValue(2);
+                    assertThat(retried).isTrue();
+                    var switched = f.cache.stoppedTargetBatch(f.scope, next, proposed, ACTIVE, null);
+                    assertThat(StoreBackedDagSource.retainedMatchDefinition(pipeline, switched)).isEqualTo(candidate);
+                    assertThat(switched.modeled()).containsExactly(targets.getFirst().key());
+                    var reopened = f.cache.sinkPreparations(f.scope, next, ACTIVE);
+                    assertThat(reopened.retainedModel(targets.getFirst().key(), OnFullLoad.CLEAR, snapshot, proposed)
+                            .orElseThrow().canonical()).isEqualTo(physical.canonical());
+                    assertThat(switched.receipts()).extracting(SinkPreparationStore.Snapshot::input)
+                            .containsExactlyInAnyOrderElementsOf(selected);
+                    assertThat(switched.receipts()).usingRecursiveComparison().ignoringFields("input").isEqualTo(baseline.receipts());
+                    assertThatThrownBy(() -> f.cache.stoppedTargetBatch(f.scope, next, inputs, ACTIVE, null))
+                            .isInstanceOf(TapstateException.class);
+                    assertThat(run.loadDelivered("flow")).isTrue();
+                    run.captureBindings().direct().forEach((id, binding) -> {
+                        assertThat(binding.epoch()).isEqualTo(2);
+                        assertThat(binding.snapshotEpoch()).isEqualTo(snapshot ? 1L : 0L);
+                        assertThat(channels.load(binding.context()).resumeToken()).isEqualTo("cut-" + id);
+                        assertThat(channels.pending(binding.context(), 2)).extracting(batch -> batch.boundary().token())
+                                .containsExactly("next-" + id);
+                        var rows = buffer.drain(run.captureBindings().bufferKey(id), SrsRingbuffer.ringName(binding.context().channelId(), selectedTable.get(id)));
+                        assertThat(rows).extracting(row -> row.after().get("id")).containsExactly(id);
+                    });
+                    run.stopCapture("flow", false);
+                }
+            }
+        });
+    }
+
     @Test void actualScopedCoordinatorUsesNativePreparationNotesAndCountsAcrossAKeepStateRestart() {
         withFixture(f -> {
             var definition=(PipelineResource)new io.tapstate.core.dsl.DslParser().parse("""

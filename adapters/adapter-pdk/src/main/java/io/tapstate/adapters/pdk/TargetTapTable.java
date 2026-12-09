@@ -29,6 +29,14 @@ final class TargetTapTable {
     }
 
     static TapTable build(TargetTable target) {
+        return build(target, null);
+    }
+
+    static TapTable buildForWrite(TargetTable target) {
+        return build(target, target.matchFields());
+    }
+
+    private static TapTable build(TargetTable target, List<String> matchFields) {
         TapTable table = bare(target.name());
         int keyPos = 1;
         for (TargetField field : target.fields()) {
@@ -59,7 +67,10 @@ final class TargetTapTable {
                 }
                 column.tapType(restored);
             }
-            if (field.primaryKey()) {
+            if (matchFields != null) {
+                int selected = matchFields.indexOf(field.name());
+                if (selected >= 0) column.primaryKeyPos(selected + 1);
+            } else if (field.primaryKey()) {
                 column.primaryKeyPos(keyPos++);
             }
             table.add(column);

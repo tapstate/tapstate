@@ -157,6 +157,34 @@ class PipelineConnectorExecutionsTest {
     }
 
     @Test
+    void stoppedInspectionUsesEachNodesRetainedArtifactAndRechecksItsOrigin() {
+        var f = new Fixture();
+        var input = shared(SOURCE, CHAIN, NEW_HASH);
+        var output = privateBinding(TARGET, OLD_HASH);
+        when(f.bindings.load(SCOPE)).thenReturn(Optional.of(state(1, List.of(input, output), null)));
+        when(f.notes.origin(input.notes())).thenReturn(origin(SOURCE, NEW_HASH));
+        when(f.notes.origin(output.notes())).thenReturn(origin(TARGET, OLD_HASH));
+        when(f.connectors.resolve(CONNECTOR, NEW_HASH)).thenReturn(ref(NEW_HASH));
+        when(f.connectors.resolve(CONNECTOR, OLD_HASH)).thenReturn(ref(OLD_HASH));
+        var fence = new ExecutionFence(SCOPE, CLAIM);
+        var nodes = List.of(SOURCE, TARGET);
+        var chains = Map.of(SOURCE.id(), CHAIN);
+        var pinned = f.executions.stopped(fence, nodes, chains, ACTIVE);
+        assertThat(pinned.source(SOURCE.id()).contentHash()).isEqualTo(NEW_HASH);
+        assertThat(pinned.target(TARGET.id()).contentHash()).isEqualTo(OLD_HASH);
+        pinned.requireCurrent().run();
+        verify(f.connectors, never()).resolve(CONNECTOR);
+        verify(f.connectors, never()).resolveRetained(any(), any(), any());
+        assertThatThrownBy(() -> f.executions.stopped(fence, nodes, Map.of(SOURCE.id(), "other"), ACTIVE))
+                .isInstanceOf(TapstateException.class);
+        when(f.notes.origin(output.notes())).thenReturn(origin(SOURCE, OLD_HASH));
+        assertThatThrownBy(pinned.requireCurrent()::run).isInstanceOf(TapstateException.class);
+        assertThatThrownBy(() -> f.executions.stopped(fence, nodes, chains, ACTIVE))
+                .isInstanceOfSatisfying(TapstateException.class,
+                        failure -> assertThat(failure.code()).isEqualTo(IoError.NOTE_ORIGIN_MISMATCH));
+    }
+
+    @Test
     void retainedSinkReadinessUsesTheOriginalHashAndRejectsAChangedOrigin() {
         var f = new Fixture();
         var retained = privateBinding(TARGET, OLD_HASH);

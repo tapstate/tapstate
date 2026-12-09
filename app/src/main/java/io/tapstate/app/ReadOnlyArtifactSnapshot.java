@@ -36,6 +36,10 @@ final class ReadOnlyArtifactSnapshot implements ArtifactStore {
         return new ReadOnlyArtifactSnapshot(Objects.requireNonNull(source, "source").list(), source.managedDefaultSourceId());
     }
 
+    boolean sameInventory(ReadOnlyArtifactSnapshot other) {
+        return managedDefault.equals(other.managedDefault) && byId.equals(other.byId);
+    }
+
     static ReadOnlyArtifactSnapshot captureForStart(ArtifactStore source, String pipelineId) {
         return source.runtimeStartInventory(pipelineId)
                 .map(inventory -> new ReadOnlyArtifactSnapshot(inventory.resources(), inventory.managedDefaultSourceId()))

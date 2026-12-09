@@ -106,6 +106,8 @@ public final class OtelMetricsExport implements MetricsExport {
 
     @Override public void offerRuntime(Instant observedAt,List<MetricFact> facts) { producer.offerRuntime(observedAt,facts); }
 
+    @Override public void offerCacheRtt(Instant observedAt, List<MetricFact> facts) { producer.offerCacheRtt(observedAt, facts); }
+
     @Override
     public void forgetPipelinesOutside(Collection<String> pipelineIds) {
         producer.forgetPipelinesOutside(pipelineIds);

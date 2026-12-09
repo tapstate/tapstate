@@ -1226,6 +1226,95 @@ class ScopedEngineLifecycleActuatorTest {
         verify(fixedCapture).stopCapture("p",false); assertThat(released).containsExactly(manifest(1)); assertThat(rebuilds).isEmpty();
         assertThat(forgottenPlans).containsExactly(new ExecutionFence(SCOPE, claim(1)));
     }
+
+    @Test void aRetainedStopCannotBindThePredecessorOverALiveReplacement() {
+        held.set(claim(2));
+        when(previous.operatorManifest()).thenReturn(manifest(2));
+        var actor = stopActuator(ports());
+        var retained = new StopReservation.Subject(42L, SCOPE, claim(1));
+
+        assertThatThrownBy(() -> actor.bindStopSubject("p", retained))
+                .isInstanceOfSatisfying(TapstateException.class,
+                        failure -> assertThat(failure.code()).isEqualTo(IoError.WORKLOAD_CLAIM_FENCED));
+        verify(engine, never()).captureRun(anyString(), anyLong(), any());
+        verify(previous, never()).cancel();
+        verify(fixedCapture, never()).stopCapture(anyString(), anyBoolean());
+    }
+
+    @Test void aRetainedStopClosesTheExactOriginalAfterALocalHandleIsLost() {
+        held.set(claim(2));
+        when(engine.captureRun("p")).thenReturn(Optional.empty());
+        when(previous.jobId()).thenReturn(42L);
+        var original = new ExecutionFence(SCOPE, claim(1));
+        when(engine.captureRun("p", 42L, original)).thenReturn(Optional.of(previous));
+        when(previous.awaitTerminal()).thenReturn(true);
+        var actor = stopActuator(ports());
+        actor.bindStopSubject("p", new StopReservation.Subject(42L, SCOPE, claim(1)));
+
+        assertThat(actor.closeForStop("p", false)).isTrue();
+        var order = inOrder(previous, fixedCapture);
+        order.verify(previous).cancel();
+        order.verify(previous).awaitTerminal();
+        order.verify(fixedCapture).stopCapture("p", false);
+        assertThat(released).containsExactly(manifest(1));
+        assertThat(forgottenPlans).containsExactly(original);
+    }
+
+    @Test void aTakeoverClosesTheOriginalOwnersCaptureBeforeReportingCompletion() {
+        when(engine.captureRun("p")).thenReturn(Optional.empty());
+        var predecessor = new WorkloadClaimFence(claim(1).key(), new WorkloadOwner("other-node", "other-boot"), 2, 1, 7);
+        var original = new ExecutionFence(SCOPE, predecessor);
+        var remote = mock(ScopedEngineLifecycleActuator.OriginalCaptureStop.class);
+        var local = ports();
+        var actor = stopActuator(new ScopedEngineLifecycleActuator.Ports(local.operators(), local.releaseHot(),
+                local.rebuild(), local.plans(), local.capturePreparationLease(), local.connectorExecutions(),
+                local.capacity(), local.recovery(), local.sameCohort(), remote));
+        actor.bindStopSubject("p", new StopReservation.Subject(null, SCOPE, predecessor));
+        var pending = new TapstateException(io.tapstate.runtime.srs.CaptureError.STILL_ENDING, Map.of("pipeline", "p"), null);
+        doThrow(pending).doNothing().when(remote).close(eq(SCOPE), eq(original), eq(claim(1)), any());
+
+        assertThat(actor.closeForStop("p", false)).isFalse();
+        assertThat(forgottenPlans).isEmpty();
+        assertThat(actor.closeForStop("p", false)).isTrue();
+        verify(remote, times(2)).close(eq(SCOPE), eq(original), eq(claim(1)), any());
+        assertThat(forgottenPlans).containsExactly(original);
+    }
+
+    @Test void aStopWaitsOnTheOriginalCaptureCloseAndRetriesOnlyThatCapture() {
+        when(previous.awaitTerminal()).thenReturn(true);
+        var completion = java.util.concurrent.CompletableFuture.<Void>completedFuture(null);
+        var pending = new io.tapstate.spi.capture.SnapshotSession.PendingClose(
+                io.tapstate.runtime.srs.CaptureError.STILL_ENDING, Map.of("pipeline", "p"), null, completion);
+        var connectorEnding = new TapstateException(io.tapstate.adapters.pdk.ConnectorError.CAPTURE_FAILED,
+                Map.of(), new java.util.concurrent.TimeoutException());
+        doThrow(pending).doThrow(connectorEnding).doNothing().when(fixedCapture).stopCapture("p", false);
+        var actor = stopActuator(ports());
+
+        assertThat(actor.closeForStop("p", false)).isTrue();
+        verify(previous).cancel();
+        verify(fixedCapture, times(3)).stopCapture("p", false);
+        assertThat(released).containsExactly(manifest(1));
+    }
+
+    @Test void aFailedCaptureCloseIsPropagatedWithoutReleasingOriginalPlacements() {
+        when(previous.awaitTerminal()).thenReturn(true);
+        var failure = new IllegalStateException("original close failed");
+        var completion = java.util.concurrent.CompletableFuture.<Void>failedFuture(failure);
+        var pending = new io.tapstate.spi.capture.SnapshotSession.PendingClose(
+                io.tapstate.runtime.srs.CaptureError.STILL_ENDING, Map.of("pipeline", "p"), null, completion);
+        doThrow(pending).when(fixedCapture).stopCapture("p", false);
+
+        assertThatThrownBy(() -> stopActuator(ports()).closeForStop("p", false)).isSameAs(failure);
+        assertThat(released).isEmpty();
+        assertThat(forgottenPlans).isEmpty();
+    }
+
+    private ScopedEngineLifecycleActuator stopActuator(ScopedEngineLifecycleActuator.Ports stopPorts) {
+        var stop = new PipelineIntentSnapshot(SCOPE, 2, new DesiredState("p", PipelineState.STOPPED, "hash", false));
+        var stopPass = new PipelineConvergencePass(stop, held.get(), views, () -> {});
+        return new ScopedEngineLifecycleActuator(stopPass, engine, dags, captures, ownership, "cache",
+                ConnectorReadiness.NONE, Clock.systemUTC(), stopPorts, submissions);
+    }
     @Test void revokedAndForeignCommandsCannotEvenBindAJob() {
         active.set(false); assertThatThrownBy(this::actuator).isInstanceOf(TapstateException.class);
         verify(engine,never()).captureRun(anyString());
@@ -1334,6 +1423,7 @@ class ScopedEngineLifecycleActuatorTest {
         when(previous.awaitTerminal(any())).thenReturn(false); var actor = actuator();
         assertThatThrownBy(() -> actor.stop("p",false)).isInstanceOfSatisfying(TapstateException.class,
                 failure -> assertThat(failure.code()).isEqualTo(EngineError.JOB_STILL_ENDING));
+        assertThat(actor.closeForStop("p", false)).isFalse();
         verify(fixedCapture,never()).stopCapture(anyString(),anyBoolean()); assertThat(released).isEmpty();
     }
 

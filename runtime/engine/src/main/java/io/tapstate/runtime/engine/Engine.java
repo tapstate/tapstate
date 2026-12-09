@@ -240,6 +240,21 @@ public final class Engine {
     }
 
     /** Captures one marked job and its original placements; later operations never resolve its name again. */
+    public Optional<Run> captureRun(String pipelineId, long jobId, java.io.Serializable identity) {
+        refuseIfLost(pipelineId);
+        try {
+            var job = member.getJet().getJob(jobId);
+            if (job == null) return Optional.empty();
+            if (!pipelineId.equals(job.getName())) throw runRefused(pipelineId);
+            var manifest = requireOperatorManifest(job, job.getConfig());
+            if (!identity.equals(manifest.executionIdentity())) throw runRefused(pipelineId);
+            return Optional.of(new Run(pipelineId, identity, job, manifest));
+        } catch (com.hazelcast.jet.core.JobNotFoundException vanished) {
+            return Optional.empty();
+        }
+    }
+
+    /** Captures the current marked job and its original placements. */
     public Optional<Run> captureRun(String pipelineId) {
         try {
             Job job = jobNamed(pipelineId);

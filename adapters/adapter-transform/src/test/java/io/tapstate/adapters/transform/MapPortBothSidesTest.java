@@ -194,4 +194,38 @@ class MapPortBothSidesTest {
         assertThat(out.before()).isNull();
         assertThat(out.after()).isNull();
     }
+
+    @Test
+    @DisplayName("carried removals translate renames and strip dropped or freshly produced fields")
+    void carriedRemovalsTranslateRenamesAndStripDroppedOrPresentFields() {
+        TransformPort port = map(fields(
+                "profile_renamed", FieldRule.rename("profile"),
+                "profile_alias", FieldRule.rename("profile"),
+                "dropped_embed", FieldRule.drop(),
+                "replaced_literal", FieldRule.literal("fallback"),
+                "replaced_computed", FieldRule.computed("'computed'")));
+        Envelope update = new Envelope(Op.UPDATE, 1L, "order_doc",
+                Map.of("id", 1L, "profile", Map.of("name", "old"), "kept_optional", "old"),
+                Map.of("id", 1L), null)
+                .withRemoved(Set.of("profile", "dropped_embed", "replaced_literal", "replaced_computed", "kept_optional"));
+
+        Envelope out = port.transform(update).get(0);
+
+        assertThat(out.after())
+                .containsEntry("replaced_literal", "fallback")
+                .containsEntry("replaced_computed", "computed");
+        assertThat(out.removed()).containsExactlyInAnyOrder("profile_renamed", "profile_alias", "kept_optional");
+
+        TransformPort softDelete = StatelessTransforms.map(MapSpec.from(
+                new TransformBody.MapProjection(fields(
+                        "profile_out", FieldRule.rename("profile"),
+                        "absent_out", FieldRule.rename("absent_embed")), "is_deleted")));
+        Envelope deleted = new Envelope(Op.DELETE, 2L, "order_doc",
+                Map.of("id", 1L, "profile", Map.of("name", "old")), null, null)
+                .withRemoved(Set.of("profile", "absent_embed", "is_deleted"));
+
+        Envelope softOut = softDelete.transform(deleted).get(0);
+        assertThat(softOut.after()).containsEntry("is_deleted", true).containsKey("profile_out");
+        assertThat(softOut.removed()).containsExactly("absent_out");
+    }
 }

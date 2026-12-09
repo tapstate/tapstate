@@ -946,7 +946,7 @@
     },
     "cache-nest-missing-objects-v1": {
       "goal": "Continue only from complete original durable Nest state, including responsibility for missing object references; otherwise require explicitly scoped recovery.",
-      "entry": "Original runtime restart using its stored RootAssembly, matching lookup rows, reverse references and original source positions in the same admitted CACHE placement; storage.recovery.plan/confirm remains the only admitted rebuild entry.",
+      "entry": "Original runtime restart using its stored RootAssembly, matching lookup rows, reverse references and original source positions in the same admitted CACHE placement; for explicit keys verify original scheme and covered positions, including unfinished handovers. Unknown historical keys require verified common-cutoff initialization or a separate full rebuild. Keep unresolved CONFIG intervals protected regardless of CACHE success. Storage recovery via storage.recovery.plan/confirm remains the only admitted rebuild entry.",
       "prerequisites": [
         "Original CACHE identity, membership, full claim/fence and model/checkpoint closure are intact for continuation.",
         "Loss does not mint creation rights; isolate old writers and confirm source, model, target and scope before rebuilding.",
@@ -980,7 +980,7 @@
       "goal": "Reuse the exact original target preparation structure without treating a new MongoDB sampling observation as a changed preparation or weakening receipt integrity.",
       "entry": "Original fenced target preparation and ordinary recovery for verified sampled-source inputs; declared-only inputs keep their existing strict path.",
       "prerequisites": [
-        "The original CACHE scope, complete target roster, preparation operation and Pipeline claim remain authoritative. Input keys, original modelHash, policy, fullLoad, phase, revisions and result are unchanged.",
+        "The original CACHE scope, complete target roster, preparation operation and Pipeline claim remain authoritative. Check the complete ordered explicit key and origin digest before capture and again in the roster transaction. Legacy inferred keys omit both facts. Never infer missing historical origins from a changed definition. Input keys, original modelHash, policy, fullLoad, phase, revisions and result are unchanged.",
         "A strict row formatVersion 2 additionally retains targetModel exactly {formatVersion:1, canonical: BSON Binary subtype 0}. Canonical bytes are the unchanged ordered UTF-16 modelHash preimage; decode and exact re-encoding, name/key and SHA-256 checks bind it to both the row input and original claim manifest. No PDK objects, credentials, connection settings or row values are retained.",
         "First publication freezes every input and original model body in the same actual CACHE client/session transaction competing on the original Pipeline claim. Complete BSON rows are at most 1048576 bytes and the canonical bodies for one PipelineIntentScope total at most 8388608 bytes; all limits are checked before any publication or backfill.",
         "An existing formatVersion 1 row may gain a body only from a candidate whose complete canonical hash exactly equals the original input and manifest hash. The same fenced CACHE transaction preserves original operation, input, revision, phase, claim and result; an unknown PREPARING attempt never becomes READY or grants another destructive target call.",
@@ -1670,7 +1670,7 @@
     },
     "cache-nest-single-root-v1": {
       "atomicDomain": "CACHE",
-      "fencing": "CACHE, one original operator placement namespace and root key; the existing serialized RootAssembly is replaced with its sparse reference set in the same row. No new collection, cross-key or cross-domain transaction. Same CACHE client/session with original identity and resource-specific guard/revision. Ownership-protected writes additionally compete with the full live claim; CONFIG cannot supply a CACHE fence. Record missing identities with the missing-object emission; clear or recompute on completion, retargeting, root deletion and subsequent output. Source progress does not substitute for target confirmation."
+      "fencing": "CACHE, one original operator placement namespace and root key; the existing serialized RootAssembly is replaced with its sparse reference set in the same row. Save last emitted identities at the same grouped output boundary. Transfer history only with the original handover ticket. Keep outputs fenced until save succeeds. No new collection, cross-key or cross-domain transaction. Same CACHE client/session with original identity and resource-specific guard/revision. Ownership-protected writes additionally compete with the full live claim; CONFIG cannot supply a CACHE fence. Record missing identities with the missing-object emission; clear or recompute on completion, retargeting, root deletion and subsequent output. Source progress does not substitute for target confirmation."
     },
     "legacy-observation-retained-v2": {
       "atomicDomain": "LEGACY STORE",
@@ -1833,15 +1833,15 @@
     },
     {
       "id": "mongo.store.pipeline_state",
-      "resourceVersion": 1,
-      "proposalVersion": 1,
+      "resourceVersion": 2,
+      "proposalVersion": 2,
       "kind": "COLLECTION",
       "layer": "LEGACY",
       "database": "STORE",
       "physicalNames": [
         "pipeline_state"
       ],
-      "responsibility": "Actual durable Pipeline checkpoint/state in its original scope.",
+      "responsibility": "Actual durable Pipeline checkpoint/state in its original scope. An unscoped Stop admission retains the first admission epoch and resulting checkpoint epoch in the same compare-and-swap as the epoch advance. Consecutive admissions retain the first epoch. A replacement START recorded at an epoch covered by those admissions remains owed. An ordinary transition consumes the receipt in its checkpoint compare-and-swap. A pre-existing writer that advances the checkpoint epoch makes any old receipt ineligible. Readers accept checkpoints without a receipt.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoStateStore"
       ],
@@ -1850,9 +1850,10 @@
       ],
       "recovery": "legacy-preserve",
       "consistency": "legacy",
-      "growth": "Scales with the resource population; retain necessary history/references, reject unsupported loss instead of discarding required facts for budget.",
+      "growth": "Scales with the resource population. Retain necessary history/references, reject unsupported loss instead of discarding required facts for budget. One optional Stop admission receipt of two BSON int64 fields per Pipeline checkpoint. No extra collection, index, or attempt history.",
       "evidence": [
-        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/SystemCollectionsReconciliationIT.java"
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/SystemCollectionsReconciliationIT.java",
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoStateStoreIT.java"
       ]
     },
     {
@@ -1979,14 +1980,14 @@
     {
       "id": "mongo.store.source_schemas",
       "resourceVersion": 1,
-      "proposalVersion": 2,
+      "proposalVersion": 3,
       "kind": "COLLECTION",
       "layer": "LEGACY",
       "database": "STORE",
       "physicalNames": [
         "source_schemas"
       ],
-      "responsibility": "Discovered source schemas for authoring. Draft model workers observe newly published discovery envelopes and refresh the saved Pipelines that depend on that Source.",
+      "responsibility": "Discovered source schemas for authoring. Draft model workers observe newly published discovery envelopes and refresh the saved Pipelines that depend on that Source. Fresh discovery may record requiredUniqueKeys for complete unique indexes on named non-null columns whose connector establishes whole-table coverage. Missing evidence in older models requires rediscovery to qualify these indexes. Primary keys retain their existing meaning.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoSchemaStore"
       ],
@@ -1998,6 +1999,7 @@
       "consistency": "legacy",
       "growth": "Scales with the resource population; retain necessary history/references, reject unsupported loss instead of discarding required facts for budget.",
       "evidence": [
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSchemaStoreIT.java",
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/SystemCollectionsReconciliationIT.java"
       ]
     },
@@ -2299,14 +2301,14 @@
     {
       "id": "mongo.store.pipeline_drafts",
       "resourceVersion": 1,
-      "proposalVersion": 4,
+      "proposalVersion": 5,
       "kind": "COLLECTION",
       "layer": "LEGACY",
       "database": "STORE",
       "physicalNames": [
         "pipeline_drafts"
       ],
-      "responsibility": "Unpublished authored Pipeline drafts and publication revisions. Wizard Map transforms may carry an optional softDelete column beside their field rules. Wizard Nest relations may carry ordered alternative groups of child-to-parent field pairs. Drafts without these options retain their existing shape. The model worker subscribes to committed draft changes before reading bounded revision-only pages for restart recovery.",
+      "responsibility": "Unpublished authored Pipeline drafts and publication revisions. Wizard Map transforms may carry an optional softDelete column beside their field rules. Wizard Nest relations may carry ordered alternative groups of child-to-parent field pairs. Drafts without these options retain their existing shape. The model worker subscribes to committed draft changes before reading bounded revision-only pages for restart recovery. Target configs may store an ordered matchFields list and matchFieldsByTable overrides keyed by final target table. Omitting both preserves inferred matching for existing drafts.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoPipelineDraftStore"
       ],
@@ -2349,14 +2351,14 @@
     {
       "id": "mongo.store.derived_schemas",
       "resourceVersion": 1,
-      "proposalVersion": 7,
+      "proposalVersion": 9,
       "kind": "COLLECTION",
       "layer": "LEGACY",
       "database": "STORE",
       "physicalNames": [
         "derived_schemas"
       ],
-      "responsibility": "Published model history and execution pins keep string keys. Editable Pipelines also retain immutable model snapshots and per-revision model progress under distinct BSON document keys. An unready snapshot slot may hold an expiring, token-fenced calculation lease shared by candidate queries, previews and saved refreshes. A deleted draft retains a small revision barrier in its edit head. A recreated draft must advance the revision. Superseded progress is reclaimed in bounded Pipeline- and owner-scoped batches. A snapshot records the draft revision that acquired it and its completion time. Saved publication touches the snapshot in the same transaction as its ready progress. Once all outputs for a generation are registered, its head marks the manifest complete. The scheduled sweep checks up to 128 edit headers per page and protects both published references and inputs queued for reuse. Unreferenced snapshots have a seven-day retention period. Undated snapshots receive a full period from the first sweep. Deletion is fenced against a newer revision. Readers return completed models only. Edit rows carry the authoring Pipeline identity and never use the runtime scope.pipelineId selector. Completing a row transform may attach its reconstructible typed output. An assembly may retain the base table that downstream operators use when preparing a target in the same lease-fenced write. A saved refresh can restore the nearest matching upstream output by immutable model ID. Earlier snapshots without this optional state remain readable and their output can be calculated from the captured sources and transform definitions.",
+      "responsibility": "Published model history and execution pins keep string keys. Editable Pipelines also retain immutable model snapshots and per-revision model progress under distinct BSON document keys. An unready snapshot slot may hold an expiring, token-fenced calculation lease shared by candidate queries, previews and saved refreshes. A deleted draft retains a small revision barrier in its edit head. A recreated draft must advance the revision. Superseded progress is reclaimed in bounded Pipeline- and owner-scoped batches. A snapshot records the draft revision that acquired it and its completion time. Saved publication touches the snapshot in the same transaction as its ready progress. Once all outputs for a generation are registered, its head marks the manifest complete. The scheduled sweep checks up to 128 edit headers per page and protects both published references and inputs queued for reuse. Unreferenced snapshots have a seven-day retention period. Undated snapshots receive a full period from the first sweep. Deletion is fenced against a newer revision. Rule version 2 includes field provenance, nullability and ordered identity components in each completed edit snapshot. Equivalent output aliases are stored per component. JavaScript rule version 4 includes per-event static output evidence and bounded diagnostics, including emitted rows without an after image. No script, sample row or emitted document is retained. A rule change creates a new immutable model ID. Readers return completed models only. Edit rows carry the authoring Pipeline identity and never use the runtime scope.pipelineId selector. Completing a row transform may attach its reconstructible typed output and the positions of unavailable keys so that a restored input preserves identity order. An assembly may retain the base table that downstream operators use when preparing a target in the same lease-fenced write. A saved refresh can restore the nearest matching upstream output by immutable model ID. Earlier snapshots without this optional state remain readable and their output can be calculated from the captured sources and transform definitions.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoDerivedSchemaStore",
         "io.tapstate.adapters.mongostore.MongoDraftModelStore"
@@ -2599,15 +2601,15 @@
     },
     {
       "id": "mongo.config.schema_migrations",
-      "resourceVersion": 7,
-      "proposalVersion": 12,
+      "resourceVersion": 8,
+      "proposalVersion": 13,
       "kind": "COLLECTION",
       "layer": "CONFIG",
       "database": "CONFIG",
       "physicalNames": [
         "schema_migrations"
       ],
-      "responsibility": "Existing CONFIG composition 1/2/3 and original migration ownership. Validation marker format 2 positively records task-row-format 2 scheduled-admission coverage and one bounded controlled-upgrade operation while retaining original validation birth/scope facts. Ordinary open, startup and APIs never upgrade or repair the marker. Version two AI-only identity is explicitly recorded by one Boolean. Versions with positive Validation markers retain their established identity. Fresh CONFIG installations record pipelineKeyMoveWindowVersion=1 in the original config schema document in the same transaction as collection creation. Legacy installations without the marker remain read-only for this capability. CONFIG v4 publishes the version-1 first clearing Stop enablement and preserves the component composition in a separate effective version. Original writers must be stopped and isolated before the offline CONFIG activation; fresh authorized bootstrap publishes the gate with its schema. The original CONFIG preimage and cluster are verified in the activation transaction. Validation composition preserves the global fence and activation marker when its effective component version advances.",
+      "responsibility": "Existing CONFIG composition 1/2/3 and original migration ownership. Validation marker format 2 positively records task-row-format 2 scheduled-admission coverage and one bounded controlled-upgrade operation while retaining original validation birth/scope facts. Ordinary open, startup and APIs never upgrade or repair the marker. Version two AI-only identity is explicitly recorded by one Boolean. Versions with positive Validation markers retain their established identity. Fresh CONFIG installations record pipelineKeyMoveWindowVersion=1 in the original config schema document in the same transaction as collection creation. Legacy installations without the marker remain read-only for this capability. CONFIG v4 publishes the version-1 first clearing Stop enablement and preserves the component composition in a separate effective version. Original writers must be stopped and isolated before the offline CONFIG activation; fresh authorized bootstrap publishes the gate with its schema. The original CONFIG preimage and cluster are verified in the activation transaction. Validation composition preserves the global fence and activation marker when its effective component version advances. CONFIG installed version 5 gates durable Stop completion. Fresh installations record the new version with the original CONFIG bootstrap. For a retained installation, the existing offline CONFIG maintenance pattern checks the original cluster, bound CACHE and quiet writer set before raising the existing version in CONFIG. Preserve the effective component version and the presence or absence of first clearing Stop enablement. Startup refuses a newer installed version. The matching CONFIG gate must be active before writing Stop format in either domain.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoConfigurationDomain"
       ],
@@ -2616,7 +2618,7 @@
       ],
       "recovery": "composed-validation-alert-source-schema-v1",
       "consistency": "composed-validation-alert-source-schema-v1",
-      "growth": "One existing bounded schema aggregate per Cluster/domain; added controlled-upgrade fact <=4 KiB actual BSON and complete validation marker <=8 KiB. No new resource/index/TTL/history/lease/ACK. Original global composition versions, AI component/row format, keys, binding and CACHE schema/row formats are unchanged. One existing bounded CONFIG schema aggregate. Add one fixed Source-identity preparation slot of at most 2 KiB for original operation, identity/key binding, phase, cursor and count; preserve global version, alerting and other feature facts. No per-Source preparation log or per-operation history. Upgrade only the existing alerting component marker to version 2, retaining its original installation operation and adding one fixed authorityPreparationOperationId. Its entire alerting marker stays within 2 KiB. Initialize configuration_version.alertWriteFence and publish that marker in one actual CONFIG transaction. Preserve global installedVersion, the Source preparation slot/cursor/UUIDs and all other feature facts; no preparation history. Only the existing alerting component slot gains queryPreparation={operationId,phase,nextIndex,indexContractVersion:1}; exactly one current operation, phase PREPARING/READY and cursor 0..5, at most 2 KiB for the entire alerting marker. No preparation history. Complete capability 3 requires the exact five additional ascending non-unique indexes, with no TTL/partial filter/collation. PREPARING is unavailable for query-dependent operations; unsupported old/new record formats remain explicit and are not defaulted or backfilled. Unmarked extra/partial query indexes are refused rather than silently adopted. Index preparation changes no business row, payload, ciphertext, source identity, storage cursor or alert counter; version 1 first authority enrollment retains the already-approved counter preparation semantics. Existing version 2 counters are never reset. Explicit same-version controlled preparation with old writers stopped upgrades only the existing bounded alerting marker from query capability 3 to operational capability 4 by CONFIG CAS; retain exact query preparation identity and READY cursor. The whole marker remains at most 2 KiB. No DDL or global/Source/key/revision/counter change. Ordinary reads do not enroll or migrate. Original head format 2 remains readable without inferred operational evidence; operational heads use format 3, and unsupported readers pause rather than reinterpret. Node lifecycle capability 5 adds the separate CONFIG alert_node_lifecycles collection and one non-unique ascending scope/phase/node/boot index. Controlled same-version preparation stops old writers, marks the existing bounded query preparation as PREPARING for index-contract version 2, preserves original installation/authority/query operation identities, creates/verifies the new namespace and sixth query index outside document transactions, and publishes capability 5 with READY cursor 6 by CONFIG CAS. Interrupted preparation resumes only that original operation/phase/cursor; unmarked partial namespaces are refused. The entire alerting marker remains at most 2 KiB; ordinary opening performs no migration. Global schema, Source slot, key, authoring revision and alert counter are preserved. Explicit same-version preparation with old writers stopped conditionally advances only installed alert capability 5 to operation-domain capability 6 by CONFIG CAS. Preserve the existing original query/node preparation operation, index-contract version 2 and READY cursor 6; no DDL, extra preparation history or global/Source/key/authoring-revision/alert-counter changes. The whole component marker stays at most 2 KiB. Ordinary opening never rewrites alarm qualifiers or splits legacy heads. Unsupported older binaries pause writes and takeover. Rule evaluation revisions refer to the durable semantic binding of the original rule, independently of its authoring CAS revision. Names and severity-only edits keep the same active episode, occurrence, input frontier, timers and original frozen deliveries; actual criteria, selector, enabled-state or type changes advance the semantic binding, including semantic ABA. Numerically equal bounded decimal parameters compare by value. An evaluation command carries its expected authoring revision only in memory and checks it in the same CONFIG transaction; an older command may use its embedded rule revision only when that value actually equals the current authoring revision. Missing expected authority is not replaced with the latest value. Retain lawful original late results and never revive canceled work. Controlled same-version maintenance with old writers quiescent advances only the existing alerting marker from capability 6 to capability 7 by CONFIG CAS after verifying original CONFIG/key and exact indexes. Preserve original operation identities, READY cursor 6, index-contract version 2, global schema, Source slot, configuration revision and alert counter. The whole marker remains at most 2 KiB; no new slot, collection, index, DDL or business-row migration. New installations publish the same capability; ordinary opening never enrolls or rewrites rules. A new AI-only installation records aiOnly=true in the original CONFIG schema document. Explicit offline component-identity preparation on the original CONFIG endpoint may backfill that field once after seeing the original ordinary AI namespace and no Validation namespaces. After topology evidence, a same-client CONFIG transaction rechecks the original cluster and entire schema preimage and publishes with CAS. Ambiguous evidence requires operator intervention. Normal opening never reads the catalog or backfills identity. Validation composition clears the AI-only marker in its existing atomic schema transition. One Boolean on one existing document; existing configuration revision, payloads and CACHE data are preserved. One fixed BSON integer per new installation; no history or backfill. The first clearing Stop capability adds one bounded activation marker and one effective component version to the existing CONFIG schema row; no history, new indexes or collections. Once activated, older binaries are refused on opening. An older binary resumes only against a coordinated compatible preactivation restore, with old and new writers isolated and external effects checked.",
+      "growth": "One existing bounded schema aggregate per Cluster/domain; added controlled-upgrade fact <=4 KiB actual BSON and complete validation marker <=8 KiB. No new resource/index/TTL/history/lease/ACK. Original global composition versions, AI component/row format, keys, binding and CACHE schema/row formats are unchanged. One existing bounded CONFIG schema aggregate. Add one fixed Source-identity preparation slot of at most 2 KiB for original operation, identity/key binding, phase, cursor and count; preserve global version, alerting and other feature facts. No per-Source preparation log or per-operation history. Upgrade only the existing alerting component marker to version 2, retaining its original installation operation and adding one fixed authorityPreparationOperationId. Its entire alerting marker stays within 2 KiB. Initialize configuration_version.alertWriteFence and publish that marker in one actual CONFIG transaction. Preserve global installedVersion, the Source preparation slot/cursor/UUIDs and all other feature facts; no preparation history. Only the existing alerting component slot gains queryPreparation={operationId,phase,nextIndex,indexContractVersion:1}; exactly one current operation, phase PREPARING/READY and cursor 0..5, at most 2 KiB for the entire alerting marker. No preparation history. Complete capability 3 requires the exact five additional ascending non-unique indexes, with no TTL/partial filter/collation. PREPARING is unavailable for query-dependent operations; unsupported old/new record formats remain explicit and are not defaulted or backfilled. Unmarked extra/partial query indexes are refused rather than silently adopted. Index preparation changes no business row, payload, ciphertext, source identity, storage cursor or alert counter; version 1 first authority enrollment retains the already-approved counter preparation semantics. Existing version 2 counters are never reset. Explicit same-version controlled preparation with old writers stopped upgrades only the existing bounded alerting marker from query capability 3 to operational capability 4 by CONFIG CAS; retain exact query preparation identity and READY cursor. The whole marker remains at most 2 KiB. No DDL or global/Source/key/revision/counter change. Ordinary reads do not enroll or migrate. Original head format 2 remains readable without inferred operational evidence; operational heads use format 3, and unsupported readers pause rather than reinterpret. Node lifecycle capability 5 adds the separate CONFIG alert_node_lifecycles collection and one non-unique ascending scope/phase/node/boot index. Controlled same-version preparation stops old writers, marks the existing bounded query preparation as PREPARING for index-contract version 2, preserves original installation/authority/query operation identities, creates/verifies the new namespace and sixth query index outside document transactions, and publishes capability 5 with READY cursor 6 by CONFIG CAS. Interrupted preparation resumes only that original operation/phase/cursor; unmarked partial namespaces are refused. The entire alerting marker remains at most 2 KiB; ordinary opening performs no migration. Global schema, Source slot, key, authoring revision and alert counter are preserved. Explicit same-version preparation with old writers stopped conditionally advances only installed alert capability 5 to operation-domain capability 6 by CONFIG CAS. Preserve the existing original query/node preparation operation, index-contract version 2 and READY cursor 6; no DDL, extra preparation history or global/Source/key/authoring-revision/alert-counter changes. The whole component marker stays at most 2 KiB. Ordinary opening never rewrites alarm qualifiers or splits legacy heads. Unsupported older binaries pause writes and takeover. Rule evaluation revisions refer to the durable semantic binding of the original rule, independently of its authoring CAS revision. Names and severity-only edits keep the same active episode, occurrence, input frontier, timers and original frozen deliveries; actual criteria, selector, enabled-state or type changes advance the semantic binding, including semantic ABA. Numerically equal bounded decimal parameters compare by value. An evaluation command carries its expected authoring revision only in memory and checks it in the same CONFIG transaction; an older command may use its embedded rule revision only when that value actually equals the current authoring revision. Missing expected authority is not replaced with the latest value. Retain lawful original late results and never revive canceled work. Controlled same-version maintenance with old writers quiescent advances only the existing alerting marker from capability 6 to capability 7 by CONFIG CAS after verifying original CONFIG/key and exact indexes. Preserve original operation identities, READY cursor 6, index-contract version 2, global schema, Source slot, configuration revision and alert counter. The whole marker remains at most 2 KiB; no new slot, collection, index, DDL or business-row migration. New installations publish the same capability; ordinary opening never enrolls or rewrites rules. A new AI-only installation records aiOnly=true in the original CONFIG schema document. Explicit offline component-identity preparation on the original CONFIG endpoint may backfill that field once after seeing the original ordinary AI namespace and no Validation namespaces. After topology evidence, a same-client CONFIG transaction rechecks the original cluster and entire schema preimage and publishes with CAS. Ambiguous evidence requires operator intervention. Normal opening never reads the catalog or backfills identity. Validation composition clears the AI-only marker in its existing atomic schema transition. One Boolean on one existing document; existing configuration revision, payloads and CACHE data are preserved. One fixed BSON integer per new installation; no history or backfill. The first clearing Stop capability adds one bounded activation marker and one effective component version to the existing CONFIG schema row; no history, new indexes or collections. Once activated, older binaries are refused on opening. An older binary resumes only against a coordinated compatible preactivation restore, with old and new writers isolated and external effects checked. The Stop gate uses the existing integer version and effective component version with no new marker, history, collection or index.",
       "evidence": [
         "app/src/test/java/io/tapstate/app/ManagedMongoStoreIsolationIT.java",
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoValidationSchemaIT.java",
@@ -3110,14 +3112,14 @@
     {
       "id": "mongo.config.pipeline_drafts",
       "resourceVersion": 1,
-      "proposalVersion": 4,
+      "proposalVersion": 5,
       "kind": "COLLECTION",
       "layer": "CONFIG",
       "database": "CONFIG",
       "physicalNames": [
         "pipeline_drafts"
       ],
-      "responsibility": "Unpublished authored Pipeline drafts and publication revisions. Wizard Map transforms may carry an optional softDelete column beside their field rules. Wizard Nest relations may carry ordered alternative groups of child-to-parent field pairs. Drafts without these options retain their existing shape. The model worker subscribes to committed draft changes before reading bounded revision-only pages for restart recovery.",
+      "responsibility": "Unpublished authored Pipeline drafts and publication revisions. Wizard Map transforms may carry an optional softDelete column beside their field rules. Wizard Nest relations may carry ordered alternative groups of child-to-parent field pairs. Drafts without these options retain their existing shape. The model worker subscribes to committed draft changes before reading bounded revision-only pages for restart recovery. Target configs may store an ordered matchFields list and matchFieldsByTable overrides keyed by final target table. Omitting both preserves inferred matching for existing drafts.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoConfigurationDraftStore"
       ],
@@ -3393,15 +3395,15 @@
     },
     {
       "id": "mongo.config.pipeline_intents",
-      "resourceVersion": 1,
-      "proposalVersion": 3,
+      "resourceVersion": 2,
+      "proposalVersion": 6,
       "kind": "COLLECTION",
       "layer": "CONFIG",
       "database": "CONFIG",
       "physicalNames": [
         "pipeline_intents"
       ],
-      "responsibility": "Latest desired Pipeline intent and its current deferred first-start rejection. An optional pair of document identifier and field name for DOCUMENT_UNREADABLE is written with the rejection under the same CONFIG transaction and intent fence. Retry replaces the previous rejection. Existing records without the pair retain generic diagnostics. Upgrade requires all readers to support the optional pair before it is written. Older binaries reject intent records containing startFailureParams, so program-only rollback against retained CONFIG data containing such records is unsupported. To roll back, restore the pre-upgrade CONFIG backup together with the older binary. For a prepared active generation, an accepted clearing Stop protects its exact applied Pipeline revision and transitive authoring dependencies. The intent, scope and CONFIG authoring version authorize protection in the same transaction as artifact mutations. An old unregistered clearing intent whose root definition drifted cannot resume by applying its recorded root revision when the original dependency versions cannot be proven. The refusal leaves the original intent and generation intact and does not reserve writes to dependencies on the basis of the drifted definition. A same-revision Start may carry the clearing request until registration. Repeated clearing requests retain the current operation. The completion transaction consumes the clearing flag and lifts the authoring protection. The rule uses the existing intent fields without adding a record, field, or index.",
+      "responsibility": "Latest desired Pipeline intent and its current deferred first-start rejection. An optional pair of document identifier and field name for DOCUMENT_UNREADABLE is written with the rejection under the same CONFIG transaction and intent fence. Retry replaces the previous rejection. Existing records without the pair retain generic diagnostics. Upgrade requires all readers to support the optional pair before it is written. Older binaries reject intent records containing startFailureParams, so program-only rollback against retained CONFIG data containing such records is unsupported. To roll back, restore the pre-upgrade CONFIG backup together with the older binary. For a prepared active generation, an accepted clearing Stop protects its exact applied Pipeline revision and transitive authoring dependencies. The intent, scope and CONFIG authoring version authorize protection in the same transaction as artifact mutations. An old unregistered clearing intent whose root definition drifted cannot resume by applying its recorded root revision when the original dependency versions cannot be proven. The refusal leaves the original intent and generation intact and does not reserve writes to dependencies on the basis of the drifted definition. A same-revision Start may carry the clearing request until registration. Repeated clearing requests retain the current operation. The completion transaction consumes the clearing flag and lifts the authoring protection. The rule uses the existing intent fields without adding a record, field, or index. After the original job and capture close, a Stop completion permit is acquired against the original intent revision in a CONFIG transaction. Conflicting instructions for that Pipeline defer acceptance until CACHE commits completion or fences the original completion and CONFIG releases the same permit. Retirement checks the permit before moving the Pipeline mapping to RETIRING. Granting the permit and admitting retirement both write the same active mapping in their respective CONFIG transactions, so a restart can still find the original intent for actuation while the permit is held. Other Pipelines remain independent. A restart or takeover uses the retained intent, permit and exact CACHE record to resume. CONFIG neither performs CACHE writes within its transaction nor holds a transaction during teardown. The data version gate excludes older binaries before a permit can be written. Confirmed whole-CACHE loss recovery uses the original isolation and replacement prerequisites. Its CONFIG transaction consumes the exact permit for the verified predecessor and replaces the intent with STOPPED for the new generation. Ordinary operations against live CACHE retain their permit guard.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoPipelineIntentStore"
       ],
@@ -3410,10 +3412,12 @@
       ],
       "recovery": "configuration-backup",
       "consistency": "config",
-      "growth": "At most one pair of bounded identifiers per intent, up to 256 UTF-8 bytes each; retained and recovered with the CONFIG backup.",
+      "growth": "At most one pair of bounded identifiers per intent, up to 256 UTF-8 bytes each; retained and recovered with the CONFIG backup. At most one permit per Pipeline intent, limited to 256 bytes of encoded BSON, retaining the original intent revision, CACHE checkpoint epoch and opaque token. The permit follows the CONFIG backup. Removal is conditional on the original permit and the proven CACHE outcome.",
       "evidence": [
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoPipelineIntentStoreIT.java",
-        "app/src/test/java/io/tapstate/app/PipelineFirstStatePreparerIT.java"
+        "app/src/test/java/io/tapstate/app/PipelineFirstStatePreparerIT.java",
+        "e2e/src/test/java/io/tapstate/e2e/NativeStopCompletionIT.java",
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoCacheRecoveryStoreIT.java"
       ]
     },
     {
@@ -3493,15 +3497,17 @@
     {
       "id": "mongo.cache.workload_claims",
       "resourceVersion": 5,
-      "proposalVersion": 8,
+      "proposalVersion": 11,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "workload_claims"
       ],
-      "responsibility": "Runtime NODE/Pipeline/CAPTURE leases, epochs and write fences. Independent VALIDATION ownership per Cluster/Pipeline uses the existing complete lease/generation fence. Its original claim and validation control are born together under an independent CONFIG validation capability and a valid NODE_SESSION. Cancellation and closed-predecessor replacement preserve known counters; ordinary validation admission does not depend on production claims/state and refuses missing original state. A first manual COUNT validation claim may retain a server-timed initial owner and execution lease in the original CACHE birth transaction. Authority requires the same CONFIG preparation to be COMPLETE. For a newly prepared business scope, a reserved singleton record binds this collection to the original scope and preparation operation. Controlled new-scope preparation writes the record with the claim proof version and READY in the original CACHE transaction. Admission that can create claims uses the original session to verify the record before upsert on a protected scope. A legacy scope keeps its prior admission behavior without creating a preparation record. The exact live Pipeline claim serializes Cluster capacity reservation and retirement with execution allocation using its capacity fence. The existing CACHE claim namespace also fences recovery coordination and native membership observations. A matched Pipeline execution advance commits its successor receipt in the same transaction.",
+      "responsibility": "Runtime NODE/Pipeline/CAPTURE leases, epochs and write fences. Independent VALIDATION ownership per Cluster/Pipeline uses the existing complete lease/generation fence. Its original claim and validation control are born together under an independent CONFIG validation capability and a valid NODE_SESSION. Cancellation and closed-predecessor replacement preserve known counters; ordinary validation admission does not depend on production claims/state and refuses missing original state. A first manual COUNT validation claim may retain a server-timed initial owner and execution lease in the original CACHE birth transaction. Authority requires the same CONFIG preparation to be COMPLETE. For a newly prepared business scope, a reserved singleton record binds this collection to the original scope and preparation operation. Controlled new-scope preparation writes the record with the claim proof version and READY in the original CACHE transaction. Admission that can create claims uses the original session to verify the record before upsert on a protected scope. A legacy scope keeps its prior admission behavior without creating a preparation record. The original sink preparation roster binds optional ordered matchFields per target and checks all entries before admission. The same manifest includes a 64-hex origin digest per explicit selection. A reset after explicit matching carries a full replacement requirement in the same roster. It survives repeated resets and incomplete target preparation until all sync targets have confirmed a clearing snapshot preparation. A prepared explicit sync roster also records its node defaults and override table names. Rebuild the prior inline selections from that layout and ordered receipt fields, then require the original Pipeline hash before a stopped comparison. Missing layout permits legacy inferred keys only when the original hash agrees. A verified change replaces this layout, manifest, authoring hash, READY selections and private capture anchors together under the live Pipeline claim in CACHE. The exact live Pipeline claim serializes Cluster capacity reservation and retirement with execution allocation using its capacity fence. The existing CACHE claim namespace also fences recovery coordination and native membership observations. A matched Pipeline execution advance commits its successor receipt in the same transaction.",
       "writers": [
+        "io.tapstate.adapters.mongostore.MongoCachePipelineRebuilds",
+        "io.tapstate.adapters.mongostore.MongoSinkPreparationStore",
         "io.tapstate.adapters.mongostore.MongoWorkloadClaimStore",
         "io.tapstate.adapters.mongostore.MongoCaptureCachePreparations",
         "io.tapstate.adapters.mongostore.MongoValidationControlStore",
@@ -3512,6 +3518,8 @@
         "io.tapstate.adapters.mongostore.MongoCacheClusterRecoveryStore"
       ],
       "readers": [
+        "io.tapstate.adapters.mongostore.MongoCachePipelineRebuilds",
+        "io.tapstate.adapters.mongostore.MongoSinkPreparationStore",
         "io.tapstate.adapters.mongostore.MongoWorkloadClaimStore",
         "io.tapstate.adapters.mongostore.MongoCaptureCachePreparations",
         "io.tapstate.adapters.mongostore.MongoValidationControlStore",
@@ -3521,8 +3529,12 @@
       ],
       "recovery": "shared-srs-replacement-workload_claims",
       "consistency": "shared-srs-cache",
-      "growth": "Scales with the resource population; retain necessary history/references, reject unsupported loss instead of discarding required facts for budget. Partial shared recovery keeps the bounded current controls and quarantined old physical namespaces described by its recovery profile; no retry-generated identities or automatic old-data destruction. Manual COUNT uses the existing single claim and its existing fields, with no extra rows or lease history. Claim namespace proof uses at most one bounded record per prepared CACHE database.",
+      "growth": "Scales with the resource population; retain necessary history/references, reject unsupported loss instead of discarding required facts for budget. Partial shared recovery keeps the bounded current controls and quarantined old physical namespaces described by its recovery profile; no retry-generated identities or automatic old-data destruction. Manual COUNT uses the existing single claim and its existing fields, with no extra rows or lease history. Claim namespace proof uses at most one bounded record per prepared CACHE database. One optional replacement flag per Pipeline roster. One optional layout per active roster, bounded by the BSON claim limit. No Pipeline body or event history. Reset removes the layout.",
       "evidence": [
+        "app/src/test/java/io/tapstate/app/PipelineDirectPreparationIT.java",
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoCachePipelineRebuildsIT.java",
+        "e2e/src/test/java/io/tapstate/e2e/ExplicitTargetKeyIT.java",
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSinkPreparationStoreIT.java",
         "app/src/test/java/io/tapstate/app/ManagedMongoStoreIsolationIT.java",
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSrsConsumerStoreIT.java",
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoValidationSchemaIT.java",
@@ -3745,15 +3757,15 @@
     },
     {
       "id": "mongo.cache.pipeline_state",
-      "resourceVersion": 3,
-      "proposalVersion": 4,
+      "resourceVersion": 4,
+      "proposalVersion": 5,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "pipeline_state"
       ],
-      "responsibility": "Actual durable Pipeline checkpoint/state in its original scope. Atomically commit FAILED and the optional terminalFailure with the existing epoch compare-and-set and full execution claim proof in the same CACHE client and session. Recovery reads the original failure code, safe named parameters and optional redacted technical detail from the already-read checkpoint without reporting a new failure. List reads omit the technical detail. The existing private resume metric handoff still follows the pipeline-resume-metric-continuation profile: freeze at PAUSE, bind at the rebuilding RESUME and update the successor in the existing allocator transaction. A qualifying PAUSE adds at most one find by full observation key. Jet termination, capture admission and Job submission stay outside those transactions. An optional terminal analytics facet captures the accepted run attempt under the terminal checkpoint and original execution claim, so owner replay cannot attach a later run to the old failure or completion.",
+      "responsibility": "Actual durable Pipeline checkpoint/state in its original scope. Atomically commit FAILED and the optional terminalFailure with the existing epoch compare-and-set and full execution claim proof in the same CACHE client and session. Recovery reads the original failure code, safe named parameters and optional redacted technical detail from the already-read checkpoint without reporting a new failure. List reads omit the technical detail. The existing private resume metric handoff still follows the pipeline-resume-metric-continuation profile: freeze at PAUSE, bind at the rebuilding RESUME and update the successor in the existing allocator transaction. A qualifying PAUSE adds at most one find by full observation key. Jet termination, capture admission and Job submission stay outside those transactions. An optional terminal analytics facet captures the accepted run attempt under the terminal checkpoint and original execution claim, so owner replay cannot attach a later run to the old failure or completion. An explicit Stop or a replacement that must close its predecessor reserves work through the checkpoint epoch fence while preserving the preceding actual state and its attached evidence. The reservation binds the original physical scope, Jet job and execution identity, intent revision, rebuild stamp and completion token. A false terminal wait retains the reservation. After the original job and applicable capture subscription have closed, completion checks scope, checkpoint epoch, token and live execution claim in one CACHE client and session transaction. The matching CONFIG permit orders completion with intent replacement. Restart or takeover reads the original reservation to settle the old execution under current authority, retaining any owed rebuild and existing metric continuation rules. Superseded work may only clean up its original execution. Keeping Stop retains the position and clearing Stop uses the existing generation replacement path. The data version gate excludes older binaries before reservation writes.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoCachePipelineStateStore",
         "io.tapstate.adapters.mongostore.MongoCacheWorkloadClaimStore"
@@ -3765,12 +3777,13 @@
       ],
       "recovery": "pipeline-terminal-failure",
       "consistency": "cache",
-      "growth": "At most one terminal failure per existing Pipeline checkpoint, at most 256 KiB complete BSON including identity and optional technical detail, with at most 8 KiB for the summary and identity. Drop optional detail first and bound safe parameter values while retaining the primary error code and committing the state. Preserve the independent one MiB combined BSON limit and metric cardinality bounds for one resume metric baseline and pause candidate. Clear obsolete terminal failure on the next lifecycle transition. No new collection, index, attempt history or cleanup task. One optional fixed-size pair of UUIDs, retry count, acceptance time and up to three bounded type categories per terminal checkpoint, with its epoch and claim generations.",
+      "growth": "At most one terminal failure per existing Pipeline checkpoint, at most 256 KiB complete BSON including identity and optional technical detail, with at most 8 KiB for the summary and identity. Drop optional detail first and bound safe parameter values while retaining the primary error code and committing the state. Preserve the independent one MiB combined BSON limit and metric cardinality bounds for one resume metric baseline and pause candidate. Clear obsolete terminal failure on the next lifecycle transition. No new collection, index, attempt history or cleanup task. One optional fixed-size pair of UUIDs, retry count, acceptance time and up to three bounded type categories per terminal checkpoint, with its epoch and claim generations. At most one Stop reservation per checkpoint, limited to 4096 bytes of encoded BSON. No new collection, index or attempt history.",
       "evidence": [
         "app/src/test/java/io/tapstate/app/ManagedMongoStoreIsolationIT.java",
         "app/src/test/java/io/tapstate/app/ScopedResumeMetricsTest.java",
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoCachePipelineStoresIT.java",
-        "e2e/src/test/java/io/tapstate/e2e/AnIndependentFailureStaysFailedAfterItsDriverLeavesIT.java"
+        "e2e/src/test/java/io/tapstate/e2e/AnIndependentFailureStaysFailedAfterItsDriverLeavesIT.java",
+        "e2e/src/test/java/io/tapstate/e2e/NativeStopCompletionIT.java"
       ]
     },
     {
@@ -3805,14 +3818,14 @@
     {
       "id": "mongo.cache.source_schemas",
       "resourceVersion": 1,
-      "proposalVersion": 2,
+      "proposalVersion": 3,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "source_schemas"
       ],
-      "responsibility": "Discovered source schemas for authoring. Draft model workers observe newly published discovery envelopes and refresh the saved Pipelines that depend on that Source.",
+      "responsibility": "Discovered source schemas for authoring. Draft model workers observe newly published discovery envelopes and refresh the saved Pipelines that depend on that Source. Fresh discovery may record requiredUniqueKeys for complete unique indexes on named non-null columns whose connector establishes whole-table coverage. Missing evidence in older models requires rediscovery to qualify these indexes. The envelope publishes the table and its optional evidence together. A leading dot puts evidence outside the old Native table range. Readers require the same scope, generation, order and name.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoCacheSchemaStore"
       ],
@@ -3822,8 +3835,9 @@
       ],
       "recovery": "derived-cache",
       "consistency": "cache",
-      "growth": "Scales with the resource population; retain necessary history/references, reject unsupported loss instead of discarding required facts for budget.",
+      "growth": "Scales with the resource population; retain necessary history/references, reject unsupported loss instead of discarding required facts for budget. At most one extra row per indexed table per generation. The next discovery reclaims obsolete generations, including evidence left by an older writer.",
       "evidence": [
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSchemaStoreIT.java",
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoCacheSchemaStoreIT.java"
       ]
     },
@@ -3955,14 +3969,14 @@
     {
       "id": "mongo.cache.derived_schemas",
       "resourceVersion": 1,
-      "proposalVersion": 7,
+      "proposalVersion": 9,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "derived_schemas"
       ],
-      "responsibility": "Published model history and execution pins keep string keys. Editable Pipelines also retain immutable model snapshots and per-revision model progress under distinct BSON document keys. An unready snapshot slot may hold an expiring, token-fenced calculation lease shared by candidate queries, previews and saved refreshes. A deleted draft retains a small revision barrier in its edit head. A recreated draft must advance the revision. Superseded progress is reclaimed in bounded Pipeline- and owner-scoped batches. A snapshot records the draft revision that acquired it and its completion time. Saved publication touches the snapshot in the same transaction as its ready progress. Once all outputs for a generation are registered, its head marks the manifest complete. The scheduled sweep checks up to 128 edit headers per page and protects both published references and inputs queued for reuse. Unreferenced snapshots have a seven-day retention period. Undated snapshots receive a full period from the first sweep. Deletion is fenced against a newer revision. Readers return completed models only. Edit rows carry the authoring Pipeline identity and never use the runtime scope.pipelineId selector. Completing a row transform may attach its reconstructible typed output. An assembly may retain the base table that downstream operators use when preparing a target in the same lease-fenced write. A saved refresh can restore the nearest matching upstream output by immutable model ID. Earlier snapshots without this optional state remain readable and their output can be calculated from the captured sources and transform definitions.",
+      "responsibility": "Published model history and execution pins keep string keys. Editable Pipelines also retain immutable model snapshots and per-revision model progress under distinct BSON document keys. An unready snapshot slot may hold an expiring, token-fenced calculation lease shared by candidate queries, previews and saved refreshes. A deleted draft retains a small revision barrier in its edit head. A recreated draft must advance the revision. Superseded progress is reclaimed in bounded Pipeline- and owner-scoped batches. A snapshot records the draft revision that acquired it and its completion time. Saved publication touches the snapshot in the same transaction as its ready progress. Once all outputs for a generation are registered, its head marks the manifest complete. The scheduled sweep checks up to 128 edit headers per page and protects both published references and inputs queued for reuse. Unreferenced snapshots have a seven-day retention period. Undated snapshots receive a full period from the first sweep. Deletion is fenced against a newer revision. Rule version 2 includes field provenance, nullability and ordered identity components in each completed edit snapshot. Equivalent output aliases are stored per component. JavaScript rule version 4 includes per-event static output evidence and bounded diagnostics, including emitted rows without an after image. No script, sample row or emitted document is retained. A rule change creates a new immutable model ID. Readers return completed models only. Edit rows carry the authoring Pipeline identity and never use the runtime scope.pipelineId selector. Completing a row transform may attach its reconstructible typed output and the positions of unavailable keys so that a restored input preserves identity order. An assembly may retain the base table that downstream operators use when preparing a target in the same lease-fenced write. A saved refresh can restore the nearest matching upstream output by immutable model ID. Earlier snapshots without this optional state remain readable and their output can be calculated from the captured sources and transform definitions.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoCacheDerivedSchemaStore",
         "io.tapstate.adapters.mongostore.MongoDraftModelStore"
@@ -4035,14 +4049,14 @@
     {
       "id": "mongo.cache.nest_state",
       "resourceVersion": 1,
-      "proposalVersion": 2,
+      "proposalVersion": 4,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "nest_state"
       ],
-      "responsibility": "Write-through Nest payload state including pending parents and a v1 sparse set of slot paths, lookup namespaces and composite keys absent from the last emitted root document.",
+      "responsibility": "Write-through Nest payload state including pending parents and a v1 sparse set of slot paths, lookup namespaces and composite keys absent from the last emitted root document. Optional v1 per-target visibility, typed ordered keys, conflict values, plan identity and covered source positions travel with RootAssembly and the first parked root handover chunk. Root records encode this optional history as a versioned compact extension, sharing equal source vectors within one root. Readers also accept the original UID 2 roots and the earlier object-valued v1 history. An absent history never establishes a prior target identity.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoCacheOperatorStateStore"
       ],
@@ -4051,7 +4065,7 @@
       ],
       "recovery": "cache-nest-missing-objects-v1",
       "consistency": "cache-nest-single-root-v1",
-      "growth": "Existing Nest state growth and storage limits are retained. The added set is proportional to currently missing references of each root, contains identities rather than copied customer rows, and is cleared or recomputed after completion, retargeting, deletion or subsequent root output; no extra per-event or per-run history.",
+      "growth": "Existing Nest state growth and storage limits are retained. Bound one current output entry per explicit physical target and root by key widths and contributing source count. Omit history payloads for inferred keys. Retain complete typed values, original target identity and lossless source tokens. Count encoded history against root, handover and batch limits before release. The added set is proportional to currently missing references of each root, contains identities rather than copied customer rows, and is cleared or recomputed after completion, retargeting, deletion or subsequent root output; no extra per-event or per-run history.",
       "evidence": [
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoCacheOperatorStateStoreIT.java",
         "runtime/engine/src/main/java/io/tapstate/runtime/engine/nest/RootAssembly.java",
@@ -4236,14 +4250,14 @@
     {
       "id": "mongo.cache.sink_preparations",
       "resourceVersion": 2,
-      "proposalVersion": 2,
+      "proposalVersion": 5,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "sink_preparations"
       ],
-      "responsibility": "Original target preparation operation and READY/unknown outcome.",
+      "responsibility": "Original target preparation operation and READY/unknown outcome. The original input binds ordered matchFields when configured. Missing fields select the legacy inferred key. A different selection cannot reuse a READY receipt. Explicit fields bind a v1 SHA-256 digest of ordered source resource, binding, table and column tuples. Missing or changed origin proof cannot reuse a READY receipt. A stopped selection change requires the complete verified original roster, matching model bodies and source preparation, and an atomic change of the READY inputs with the claim roster and private successor windows. Verify an exact committed batch on retry.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoSinkPreparationStore"
       ],
@@ -4252,8 +4266,9 @@
       ],
       "recovery": "original-target-model-v2",
       "consistency": "cache",
-      "growth": "One original canonical target preparation body per scope/purpose/node/target; complete BSON row at most 1 MiB, canonical bodies at most 8 MiB per PipelineIntentScope. No restart/sample history; over-limit publication/backfill refuses atomically. Original scope retirement and receipt lifecycle remain.",
+      "growth": "One original canonical target preparation body per scope/purpose/node/target; include a 64-hex digest per explicit selection in the original input and claim roster; complete BSON row at most 1 MiB, canonical bodies at most 8 MiB per PipelineIntentScope. No restart/sample history; over-limit publication/backfill refuses atomically. Original scope retirement and receipt lifecycle remain. The layout is held once in the claim. Switching updates only existing receipt inputs.",
       "evidence": [
+        "app/src/test/java/io/tapstate/app/PipelineDirectPreparationIT.java",
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSinkPreparationStoreIT.java"
       ]
     },
@@ -4478,6 +4493,31 @@
       "growth": "Bounded download size and one spool per attempt; removed on exit.",
       "evidence": [
         "cli/src/test/java/io/tapstate/cli/PublishedConnectorArtifactsTest.java"
+      ]
+    },
+    {
+      "id": "temporary.nest-key-candidates",
+      "resourceVersion": 1,
+      "proposalVersion": 1,
+      "kind": "TEMPORARY_FILES",
+      "layer": "TEMPORARY",
+      "database": "LOCAL",
+      "physicalNames": [
+        "${java.io.tmpdir}/tapstate-nest-*.candidates"
+      ],
+      "responsibility": "Hold private candidate root bytes for one explicit stopped key comparison. Use an exclusive owner-only delete-on-close handle. Verify the complete content digest and stopped boundary before delivery. Never reopen a path or treat staged bytes as execution rights. A retry reconstructs all candidates from the original stopped task.",
+      "writers": [
+        "io.tapstate.app.StoppedNestStaging"
+      ],
+      "readers": [
+        "io.tapstate.app.StoppedNestStaging"
+      ],
+      "recovery": "temporary-files",
+      "consistency": "file-cache",
+      "growth": "One sequential file per explicit attempt, proportional to the encoded root states plus their length-prefixed UTF-16 addresses. Memory holds one root and fixed stream buffers. I/O failure, cancellation or a stale claim aborts the attempt.",
+      "evidence": [
+        "app/src/test/java/io/tapstate/app/StoppedNestStagingTest.java",
+        "e2e/src/test/java/io/tapstate/e2e/ExplicitTargetKeyIT.java"
       ]
     },
     {

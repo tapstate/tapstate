@@ -69,6 +69,82 @@ class StorageControlDispatcherTest {
         out.put("configuration", connection(value.configuration())); out.put("cache",connection(value.cache())); out.put("master",connection(value.master())); return out;
     }
     private static Map<String,Object> connection(StorageBinding.Connection value) { return Map.of("kind",value.kind().name(),"uri",value.uri(),"database",value.database()); }
+
+    @Test void preflightNegotiatesSlowResultsAndRequiresAcknowledgementBeforeSubmitting() {
+        for (var latencies : List.of(List.of(8_000_000L, 1_000_000L), List.of(1_000_000L, 55_000_000L))) {
+            var f = new Fixture();
+            var checks = new AtomicInteger();
+            f.setup.probe = profiling(new StorageConnectionProbe.CacheProfile(
+                    new StorageConnectionProbe.Ping(5, 5, 3, latencies.getFirst()),
+                    new StorageConnectionProbe.Write(latencies.getLast(), 1024), null), checks);
+            var dispatcher = f.dispatcher();
+            var request = new LinkedHashMap<>(cacheRequest());
+            assertThatThrownBy(() -> dispatcher.dispatch("storage.test", f.owner(), request))
+                    .isInstanceOfSatisfying(TapstateException.class, error ->
+                            assertThat(error.code()).isEqualTo(ControlError.STORAGE_CACHE_PROFILE_REFRESH_REQUIRED));
+            request.put("acceptCacheProfile", true);
+            var measured = dispatcher.dispatch("storage.test", f.owner(), request);
+            assertThat(JsonWriter.write(measured.get("cacheProfile"))).contains("\"status\":\"SLOW\"", "\"bsonBytes\":1024");
+            var commit = new LinkedHashMap<>(request);
+            commit.remove("layer");
+            commit.remove("acceptCacheProfile");
+            commit.put("testStamps", Map.of("CACHE", measured.get("testStamp")));
+            assertThatThrownBy(() -> dispatcher.dispatch("storage.setup.commit", f.owner(), commit))
+                    .isInstanceOfSatisfying(TapstateException.class, error ->
+                            assertThat(error.code()).isEqualTo(ControlError.STORAGE_CACHE_PROFILE_CONFIRM_REQUIRED));
+            commit.put("confirmSlowCache", true);
+            assertThat(dispatcher.dispatch("storage.setup.commit", f.owner(), commit)).containsEntry("bindingVersion", 1L);
+            assertThat(checks).hasValue(1);
+        }
+    }
+
+    @Test void healthyLegacyResponseKeepsItsFieldsAndIncompletePreflightHasNoProof() {
+        var f = new Fixture();
+        var measurement = new java.util.concurrent.atomic.AtomicReference<>(new StorageConnectionProbe.CacheProfile(
+                new StorageConnectionProbe.Ping(3, 5, 3, 4_000_000L),
+                new StorageConnectionProbe.Write(10_000_000L, 1024), null));
+        f.setup.probe = new StorageConnectionProbe() {
+            @Override public StorageBinding.Connection normalize(StorageBinding.Connection connection) { return connection; }
+            @Override public void test(StorageBinding.Connection connection) {}
+            @Override public CacheTestResult profileCache(StorageBinding.Connection connection) {
+                return new CacheTestResult(true, null, measurement.get());
+            }
+        };
+        var dispatcher = f.dispatcher();
+        assertThat(dispatcher.dispatch("storage.test", f.owner(), cacheRequest()))
+                .containsOnlyKeys("layer", "testStamp", "expiresAt", "checks");
+        var request = new LinkedHashMap<>(cacheRequest());
+        request.put("acceptCacheProfile", true);
+        for (var profile : List.of(
+                new StorageConnectionProbe.CacheProfile(new StorageConnectionProbe.Ping(2, 5, 3, null),
+                        new StorageConnectionProbe.Write(10_000_000L, 1024), null),
+                new StorageConnectionProbe.CacheProfile(null, null,
+                        new StorageConnectionProbe.UnconfirmedRollback("cache", "probe", 2, "session", 1L)))) {
+            measurement.set(profile);
+            var result = dispatcher.dispatch("storage.test", f.owner(), request);
+            assertThat(result).containsOnlyKeys("layer", "checks", "cacheProfile");
+            assertThat(JsonWriter.write(result)).contains(profile.rollback() == null ? "INSUFFICIENT_PING" : "ROLLBACK_UNCONFIRMED");
+        }
+    }
+
+    private static Map<String,Object> cacheRequest() {
+        return Map.of("operationId", SCOPE.operationId(), "generation", SCOPE.generation(),
+                "candidate", candidate(), "layer", "CACHE");
+    }
+
+    private static StorageConnectionProbe profiling(StorageConnectionProbe.CacheProfile profile, AtomicInteger permissionChecks) {
+        return new StorageConnectionProbe() {
+            @Override public StorageBinding.Connection normalize(StorageBinding.Connection connection) { return connection; }
+            @Override public void test(StorageBinding.Connection connection) {}
+            @Override public CacheTestResult testCache(StorageBinding.Connection connection) {
+                permissionChecks.incrementAndGet();
+                return CacheTestResult.emptyDatabase();
+            }
+            @Override public CacheTestResult profileCache(StorageBinding.Connection connection) {
+                return new CacheTestResult(true, null, profile);
+            }
+        };
+    }
     @Test void defaultSourceIdIsAbsentUntilTheOriginalBindingExists() {
         var f = new Fixture(); var old = f.snapshot;
         f.snapshot = new StorageControlDispatcher.Snapshot(old.mode(), old.clusterId(), old.operationId(), old.setupGeneration(),

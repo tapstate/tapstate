@@ -38,6 +38,9 @@ public interface MetricsExport extends AutoCloseable {
     /** Bounded process facts, independent of Pipeline identities and never an alarm input. */
     default void offerRuntime(Instant observedAt, List<MetricFact> facts) { }
 
+    /** Latest readings from the active CACHE publisher, or an empty list when it loses ownership. */
+    default void offerCacheRtt(Instant observedAt, List<MetricFact> facts) { }
+
     /** Drops what is held for every pipeline outside {@code pipelineIds}, which is the set that still exists. */
     void forgetPipelinesOutside(Collection<String> pipelineIds);
 

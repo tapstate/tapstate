@@ -138,5 +138,25 @@
   "TS0210035": {
     "message": "This sign-in link is no longer valid.",
     "solution": "Return to the Cloud Console and select Enter for the cluster again."
+  },
+  "TS0210036": {
+    "message": "The Cluster requires storage setup before it can list Sources and Pipelines.",
+    "solution": "Open the authorized Cluster in Tapstate Cloud, finish storage setup, then retry this operation."
+  },
+  "TS0210037": {
+    "message": "The CACHE test did not receive enough ping responses.",
+    "solution": "Check the CACHE network connection and run the storage test again."
+  },
+  "TS0210038": {
+    "message": "The CACHE test could not confirm that its transaction ended.",
+    "solution": "Have your database administrator verify that the test transaction has ended, then run the test again."
+  },
+  "TS0210039": {
+    "message": "The CACHE latency result has not been confirmed.",
+    "solution": "Review the measurements and explicitly confirm initialization, or change the candidate and test again."
+  },
+  "TS0210040": {
+    "message": "CACHE is slow and this client cannot confirm the result.",
+    "solution": "Refresh the setup page and test CACHE again before confirming initialization."
   }
 }

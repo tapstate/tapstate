@@ -23,7 +23,7 @@ import java.util.Optional;
  * hook lets a test slip a competing writer in just before a compare-and-swap, staging the artificial
  * failover that a single node never produces on its own.
  */
-final class InMemoryStateStore implements StateStore {
+final class InMemoryStateStore implements StateStore, StateStore.UnscopedStopAdmissions {
     @Override
     public void delete(String pipelineId) {
         throw new UnsupportedOperationException("removal is not exercised by this double");
@@ -32,6 +32,7 @@ final class InMemoryStateStore implements StateStore {
 
     private final Map<String, CheckpointDoc> docs = new HashMap<>();
     private final Map<String, PendingPipelineResume> resumes = new HashMap<>();
+    private final Map<String, Long> stopAdmissions = new HashMap<>();
     private Runnable beforeSwap = () -> {};
     private int swapAttempts = 0;
     WorkloadClaimFence liveFence;
@@ -39,6 +40,23 @@ final class InMemoryStateStore implements StateStore {
     @Override
     public Optional<CheckpointDoc> read(String pipelineId) {
         return Optional.ofNullable(docs.get(pipelineId));
+    }
+
+    @Override
+    public Optional<Reading> readForStopAdmission(String pipelineId) {
+        return read(pipelineId).map(checkpoint -> new Reading(checkpoint, stopAdmissions.get(pipelineId)));
+    }
+
+    @Override
+    public CasOutcome admitStop(Reading original, Instant at) {
+        var checkpoint = original.checkpoint();
+        String id = checkpoint.pipelineId();
+        var outcome = compareAndSwap(id, checkpoint.epoch(), checkpoint.stateJson(), at);
+        if (outcome instanceof CasOutcome.Applied) {
+            long first = original.firstAdmissionEpoch() == null ? checkpoint.epoch() : original.firstAdmissionEpoch();
+            stopAdmissions.put(id, first);
+        }
+        return outcome;
     }
 
     @Override
@@ -74,6 +92,7 @@ final class InMemoryStateStore implements StateStore {
         CasOutcome outcome = EpochCas.swap(current, expectedEpoch, nextStateJson, touchTime);
         if (outcome instanceof CasOutcome.Applied applied) {
             docs.put(pipelineId, applied.next());
+            stopAdmissions.remove(pipelineId);
         }
         return outcome;
     }

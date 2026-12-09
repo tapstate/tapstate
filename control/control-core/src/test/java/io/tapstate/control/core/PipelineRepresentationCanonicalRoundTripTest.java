@@ -20,7 +20,8 @@ class PipelineRepresentationCanonicalRoundTripTest {
         PipelineInput input = new PipelineInput(
                 "orders_sync", null, List.of("mysql_orders"), null, null,
                 Map.of("from", "orders", "sync", List.of(
-                        Map.of("source", "mongodb_target"),
+                        Map.of("source", "mongodb_target", "matchFields", List.of("tenant_id", "order_no"),
+                                "matchFieldsByTable", Map.of("archive_orders", List.of("tenant_id", "external_no"))),
                         Map.of("id", "warehouse", "source", "archive_target"),
                         Map.of("source", "audit_target"))),
                 null, null);
@@ -41,5 +42,17 @@ class PipelineRepresentationCanonicalRoundTripTest {
                         authoredIds, readbackIds)
                 .isEqualTo(storedHash);
         assertThat(readback).isEqualTo(model);
+        SyncElement configured = ((ServeBlock.Inline) readback.serve()).sync().getFirst();
+        assertThat(configured.matchFields()).containsExactly("tenant_id", "order_no");
+        assertThat(configured.matchFieldsByTable()).containsEntry("archive_orders",
+                List.of("tenant_id", "external_no"));
+
+        Map<String, Object> projected = new PipelineRepresentation().toView(model, storedHash,
+                List.of(new PipelineSourceSummary("mysql_orders", null, "mysql"))).serve();
+        @SuppressWarnings("unchecked")
+        List<Map<String, Object>> projectedSync = (List<Map<String, Object>>) projected.get("sync");
+        assertThat(projectedSync.getFirst()).containsEntry("matchFields", List.of("tenant_id", "order_no"))
+                .containsEntry("matchFieldsByTable", Map.of("archive_orders", List.of("tenant_id", "external_no")));
+        assertThat(projectedSync.get(1)).doesNotContainKeys("matchFields", "matchFieldsByTable");
     }
 }

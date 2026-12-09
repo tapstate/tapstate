@@ -1,6 +1,7 @@
 package io.tapstate.runtime.engine;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.hazelcast.config.Config;
 import com.hazelcast.config.SerializerConfig;
@@ -10,22 +11,29 @@ import com.hazelcast.jet.core.Watermark;
 import com.hazelcast.jet.core.test.TestInbox;
 import com.hazelcast.jet.core.test.TestOutbox;
 import com.hazelcast.jet.core.test.TestProcessorContext;
+import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.common.TapstateType;
+import io.tapstate.core.event.ChainPosition;
 import io.tapstate.core.event.Envelope;
 import io.tapstate.core.event.Op;
 import io.tapstate.core.event.SourceOrder;
+import io.tapstate.spi.sink.SinkWriter;
 import io.tapstate.spi.sink.TargetKeyConstraints;
+import io.tapstate.spi.sink.WriteResult;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class SinkLaneRouterTest {
     private static final ChainAxes AXES = ChainAxes.assign(List.of("orders"));
@@ -45,6 +53,82 @@ class SinkLaneRouterTest {
     static void stopMembers() {
         if (second != null) second.shutdown();
         if (first != null) first.shutdown();
+    }
+
+    @Test
+    void selectedMatchFieldsRequireOneCompletePhysicalUniqueKeyAtPreparation() {
+        var key = List.of("tenant", "order_no");
+        var target = new SinkTarget("archive_orders", key, true);
+        var types = Map.of("tenant", TapstateType.STRING, "order_no", TapstateType.INT64);
+        var reversed = List.of("order_no", "tenant");
+        for (var constraints : List.of(
+                TargetKeyConstraints.unknown(),
+                new TargetKeyConstraints(List.of(List.of("_id")), true, true, types, true),
+                new TargetKeyConstraints(List.of(List.of("tenant"), List.of("order_no")), true, false, types, true),
+                new TargetKeyConstraints(List.of(List.of("tenant", "order_no", "region")), true, false, types, true),
+                new TargetKeyConstraints(List.of(reversed), false, false, types, true),
+                new TargetKeyConstraints(List.of(reversed), true, false, types),
+                new TargetKeyConstraints(List.of(reversed), true, false, Map.of("tenant", TapstateType.STRING), true))) {
+            assertThatThrownBy(() -> new SinkLaneRouter("copy", Map.of("src", target),
+                    Map.of("src", constraints), null, Map.of()))
+                    .isInstanceOfSatisfying(TapstateException.class, e -> {
+                        assertThat(e.code()).isEqualTo(EngineError.TARGET_KEY_ORDER_UNKNOWN);
+                        assertThat(e.args()).containsEntry("stream", "src").containsEntry("node", "copy");
+                    });
+        }
+    }
+
+    @Test
+    void reversedPhysicalIndexSupportsTheSelectedTupleWithoutReservingOrdinaryInserts() throws Exception {
+        var target = new SinkTarget("archive_orders", List.of("tenant", "order_no"), true);
+        var constraints = new TargetKeyConstraints(List.of(List.of("order_no", "tenant")), true, false,
+                Map.of("tenant", TapstateType.STRING, "order_no", TapstateType.INT64), true);
+        try (var f = fixture(Map.of("orders", target), Map.of("orders", constraints), 16)) {
+            var row = Envelope.insert(1, "orders", Map.of("tenant", "A", "order_no", 1), null);
+            f.router.process(0, new TestInbox(List.of(row)));
+            assertThat(f.drain(SinkRouter.BY_KEY)).containsExactly(row);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void aCompositeKeyMoveWaitsForBothSecondaryOwnersWhileTheOtherTenantContinues(boolean emailFirst) throws Exception {
+        var match = List.of("tenant", "order_no");
+        var target = new SinkTarget("archive_orders", match, true);
+        var constraints = new TargetKeyConstraints(List.of(match, List.of("email"), List.of("ref")), true, false,
+                Map.of("tenant", TapstateType.STRING, "order_no", TapstateType.INT64,
+                        "email", TapstateType.STRING, "ref", TapstateType.STRING), true);
+        var emailOwner = Map.<String, Object>of("tenant", "A", "order_no", 1, "email", "needed", "ref", "free1");
+        var refOwner = Map.<String, Object>of("tenant", "A", "order_no", 2, "email", "free2", "ref", "needed");
+        var releaseEmail = Envelope.delete(1, "orders", emailOwner, null);
+        var releaseRef = Envelope.delete(2, "orders", refOwner, null);
+        var before = Map.<String, Object>of("tenant", "A", "order_no", 3, "email", "old", "ref", "old");
+        var after = Map.<String, Object>of("tenant", "A", "order_no", 4, "email", "needed", "ref", "needed");
+        var move = Envelope.update(3, "orders", before, after, null);
+        var other = Map.<String, Object>of("tenant", "B", "order_no", 3, "email", "other", "ref", "other");
+        var ordinary = Envelope.update(4, "orders", other,
+                Map.of("tenant", "B", "order_no", 3, "email", "other", "ref", "other", "value", 9), null);
+        try (var f = fixture(Map.of("orders", target), Map.of("orders", constraints), 24)) {
+            f.router.process(0, new TestInbox(List.of(releaseEmail, releaseRef, move, ordinary)));
+            var initial = f.drain(SinkRouter.BY_KEY);
+            assertThat(initial).hasSize(3);
+            assertThat(initial.getLast()).isSameAs(ordinary);
+            f.ack((SinkLaneCommand.Fence) initial.get(0));
+            var firstRelease = f.onlyMove();
+            f.ack((SinkLaneCommand.Fence) initial.get(1));
+            var secondRelease = f.onlyMove();
+            assertThat(List.of(firstRelease.row(), secondRelease.row())).containsExactly(releaseEmail, releaseRef);
+            f.ack(emailFirst ? firstRelease : secondRelease);
+            assertThat(f.drain(SinkRouter.BY_KEY)).isEmpty();
+            f.ack(emailFirst ? secondRelease : firstRelease);
+            var fences = f.drain(SinkRouter.BY_KEY);
+            assertThat(fences).hasSize(2);
+            fences.forEach(fence -> f.ack((SinkLaneCommand.Fence) fence));
+            var applied = f.onlyMove();
+            assertThat(applied.row()).isSameAs(move);
+            f.ack(applied);
+            assertThat(f.router.complete()).isTrue();
+        }
     }
 
     @Test
@@ -110,7 +194,7 @@ class SinkLaneRouterTest {
     void an_omitted_old_unique_value_orders_only_its_own_table(Op op) throws Exception {
         var keys = List.of(List.of("id"), List.of("email"), List.of("_id"));
         var constraints = new TargetKeyConstraints(keys, true, true,
-                Map.of("id", TapstateType.INT64, "email", TapstateType.STRING));
+                Map.of("id", TapstateType.INT64, "email", TapstateType.STRING), true);
         var targets = Map.of("orders", TARGET, "lines", new SinkTarget("lines", List.of("id")));
         try (var f = fixture(targets, Map.of("orders", constraints, "lines", constraints), 32)) {
             var earlier = update(10, 1, "old", 1, "released");
@@ -151,7 +235,7 @@ class SinkLaneRouterTest {
         var primary = List.of("id", "region");
         var target = new SinkTarget("orders", primary);
         var constraints = new TargetKeyConstraints(List.of(primary, List.of("email")), true, false,
-                Map.of("id", TapstateType.INT64, "region", TapstateType.STRING, "email", TapstateType.STRING));
+                Map.of("id", TapstateType.INT64, "region", TapstateType.STRING, "email", TapstateType.STRING), true);
         try (var f = fixture(Map.of("orders", target), Map.of("orders", constraints), 8)) {
             var partial = Envelope.delete(11, "orders", Map.of("id", 2), null);
             org.assertj.core.api.Assertions.assertThatThrownBy(() -> f.router.process(0, new TestInbox(List.of(partial))))
@@ -170,6 +254,48 @@ class SinkLaneRouterTest {
                     .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class,
                             error -> assertThat(error.code()).isEqualTo(EngineError.TARGET_KEY_ORDER_UNKNOWN));
             assertThat(f.drain(SinkRouter.BY_KEY)).isEmpty();
+        }
+    }
+
+    @Test
+    void assembledExplicitMatchMoveWithOmittedTargetOnlySecondaryKeyUsesTableOrdering() throws Exception {
+        var match = List.of("tenant", "order_no");
+        var target = new SinkTarget("orders", match, true);
+        var constraints = new TargetKeyConstraints(
+                List.of(match, List.of("invoice_code"), List.of("_id")), true, true,
+                Map.of("tenant", TapstateType.STRING, "order_no", TapstateType.INT64, "invoice_code", TapstateType.STRING),
+                true);
+        var move = Envelope.update(10, "order_doc",
+                Map.of("tenant", "t1", "order_no", 10L),
+                Map.of("tenant", "t1", "order_no", 11L, "invoice_code", "INV-2"), null)
+                .withOrder(new SourceOrder(1, 10));
+        var later = Envelope.update(11, "order_doc",
+                Map.of("tenant", "t1", "order_no", 99L, "invoice_code", "INV-9"),
+                Map.of("tenant", "t1", "order_no", 99L, "invoice_code", "INV-9"), null)
+                .withOrder(new SourceOrder(1, 11));
+
+        // Non-assembled stream still refuses omitted old secondary values on a key move.
+        try (var plain = fixture(Map.of("order_doc", target), Map.of("order_doc", constraints),
+                AXES, Map.of(0, List.of("orders")), 8, Set.of())) {
+            org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                    plain.router.process(0, new TestInbox(List.of(move))))
+                    .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class,
+                            error -> assertThat(error.code()).isEqualTo(EngineError.TARGET_KEY_ORDER_UNKNOWN));
+        }
+
+        // Assembled explicit-match stream serializes the move via table-ordered fencing.
+        try (var f = fixture(Map.of("order_doc", target), Map.of("order_doc", constraints),
+                AXES, Map.of(0, List.of("orders")), 8, Set.of("order_doc"))) {
+            f.router.process(0, new TestInbox(List.of(move, later)));
+            var initial = f.drain(SinkRouter.BY_KEY);
+            assertThat(initial).isNotEmpty().allSatisfy(item -> assertThat(item).isInstanceOf(SinkLaneCommand.Fence.class));
+            for (var fence : initial) f.ack((SinkLaneCommand.Fence) fence);
+            var moveCmd = f.onlyMove();
+            assertThat(moveCmd.row()).isSameAs(move);
+            f.ack(moveCmd);
+            var afterMove = f.drain(SinkRouter.BY_KEY);
+            assertThat(afterMove).containsExactly(later);
+            assertThat(f.router.complete()).isTrue();
         }
     }
 
@@ -210,6 +336,123 @@ class SinkLaneRouterTest {
                                 error -> assertThat(error.code()).isEqualTo(EngineError.TARGET_KEY_ORDER_UNKNOWN));
                 assertThat(f.drain(SinkRouter.BY_KEY)).isEmpty();
             }
+        }
+    }
+
+    @Test
+    void aLateFenceReceiptCannotForgetOrdinaryWritesAfterTheOldPrefixWasCleared() {
+        var prior = new PriorSinkWrites(first.getPartitionService());
+        var claims = new SinkLaneClaims("copy", "orders", TARGET, new TargetKeyConstraints(
+                List.of(List.of("id"), List.of("email")), true, true, Map.of("id", TapstateType.INT64, "email", TapstateType.STRING), true));
+        var ordinary = update(1, 10, "claimed", 10, "claimed");
+        var lane = RoutingKeys.writerLane("copy", TARGET, ordinary, ordinary.after());
+        var firstAck = new SinkLaneAcks.Ticket(UUID.randomUUID(), UUID.randomUUID(), 1);
+        var late = new SinkLaneAcks.Ticket(firstAck.member(), firstAck.mailbox(), 2);
+        claims.rememberOrdinary(ordinary, prior);
+        prior.sent(lane, firstAck);
+        prior.sent(lane, late);
+        prior.confirmed(firstAck);
+        var move = claims.describe(update(3, 22, "old", 22, "claimed"), true);
+        assertThat(prior.fences(move)).doesNotContain(lane);
+        claims.rememberOrdinary(ordinary, prior);
+        prior.confirmed(late);
+        assertThat(prior.fences(move)).contains(lane);
+    }
+
+    @Test
+    void aLaterMoveCannotClaimTheSecondaryValueOfAnEarlierOrdinaryWriter() throws Exception {
+        var prior = update(1, 10, "claimed", 10, "claimed");
+        var move = update(2, 22, "old", 22, "claimed");
+        String ordinaryLane = RoutingKeys.writerLane("copy", TARGET, prior, prior.after());
+        String movingLane = RoutingKeys.writerLane("copy", TARGET, move, move.after());
+        assertThat(first.getPartitionService().getPartition(ordinaryLane).getPartitionId())
+                .isNotEqualTo(first.getPartitionService().getPartition(movingLane).getPartitionId());
+        try (var f = fixture(true, 32)) {
+            f.router.process(0, new TestInbox(List.of(prior, move)));
+            var sent = f.drain(SinkRouter.BY_KEY);
+            assertThat(sent.getFirst()).isSameAs(prior);
+            var fences = sent.stream().filter(SinkLaneCommand.Fence.class::isInstance)
+                    .map(SinkLaneCommand.Fence.class::cast).toList();
+            assertThat(fences).extracting(SinkLaneCommand.Fence::lane).containsExactlyInAnyOrder(ordinaryLane, movingLane);
+            f.ack(fences.stream().filter(fence -> movingLane.equals(fence.lane())).findFirst().orElseThrow());
+            assertThat(f.drain(SinkRouter.BY_KEY)).isEmpty();
+            f.ack(fences.stream().filter(fence -> ordinaryLane.equals(fence.lane())).findFirst().orElseThrow());
+            assertThat(f.onlyMove().row()).isSameAs(move);
+        }
+    }
+
+    @Test
+    void aReverseMoveReusesConfirmedOwnersWhileIndependentUpdatesKeepBatching() throws Exception {
+        try (var f = fixture(true, 32)) {
+            var forward = update(1, 1, "one", 2, "one");
+            var reverse = update(3, 2, "one", 1, "one");
+            confirmFirstMove(f, forward);
+            var ordinary = update(2, 9, "nine", 9, "nine");
+            f.router.process(0, new TestInbox(List.of(ordinary, reverse)));
+            assertThat(f.drain(SinkRouter.BY_KEY)).satisfiesExactly(
+                    row -> assertThat(row).isSameAs(ordinary),
+                    row -> assertThat(((SinkLaneCommand.Move) row).row()).isSameAs(reverse));
+        }
+    }
+
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"primary", "secondary", "snapshot"})
+    void aReverseMoveMustFenceAgainAfterAnyInterveningClaimOrSnapshot(String conflict) throws Exception {
+        try (var f = fixture(true, 32)) {
+            confirmFirstMove(f, update(1, 1, "old", 2, "new"));
+            var earlier = switch (conflict) {
+                case "primary" -> update(2, 1, "free", 1, "free");
+                case "secondary" -> update(2, 9, "old", 9, "old");
+                default -> Envelope.read(2, "orders", image(8, "eight"), null);
+            };
+            var reverse = update(3, 2, "new", 1, "old");
+            f.router.process(0, new TestInbox(List.of(earlier, reverse)));
+            var emitted = f.drain(SinkRouter.BY_KEY);
+            var fences = emitted.stream().filter(SinkLaneCommand.Fence.class::isInstance)
+                    .map(SinkLaneCommand.Fence.class::cast).toList();
+            assertThat(emitted).noneMatch(SinkLaneCommand.Move.class::isInstance);
+            assertThat(fences).hasSizeGreaterThanOrEqualTo(2);
+            fences.forEach(f::ack);
+            assertThat(f.onlyMove().row()).isSameAs(reverse);
+        }
+    }
+
+    private static void confirmFirstMove(Fixture f, Envelope move) {
+        f.router.process(0, new TestInbox(List.of(move)));
+        var fences = f.drain(SinkRouter.BY_KEY);
+        assertThat(fences).hasSize(2);
+        fences.forEach(fence -> f.ack((SinkLaneCommand.Fence) fence));
+        f.ack(f.onlyMove());
+    }
+
+    @Test
+    void aQueuedMoveHoldsItsDestinationUntilBothMovesCommit() throws Exception {
+        try (var f = fixture(false, 32)) {
+            var firstMove = update(1, 1, "one", 2, "one");
+            var secondMove = update(2, 2, "one", 3, "one");
+            var follower = update(3, 3, "one", 3, "one");
+            var independent = insert(4, 9, "nine");
+            f.router.process(0, new TestInbox(List.of(firstMove, secondMove, follower, independent)));
+            var initial = f.drain(SinkRouter.BY_KEY);
+            assertThat(initial).hasSize(3);
+            assertThat(initial.getLast()).isSameAs(independent);
+            f.ack((SinkLaneCommand.Fence) initial.getFirst());
+            f.ack((SinkLaneCommand.Fence) initial.get(1));
+            var firstCommand = f.onlyMove();
+            assertThat(firstCommand.row()).isSameAs(firstMove);
+            f.ack(firstCommand);
+
+            var fences = f.drain(SinkRouter.BY_KEY);
+            assertThat(fences).hasSize(2);
+            fences.forEach(fence -> f.ack((SinkLaneCommand.Fence) fence));
+            var secondCommand = f.onlyMove();
+            assertThat(secondCommand.row()).isSameAs(secondMove);
+            var released = insert(5, 1, "replacement");
+            f.router.process(0, new TestInbox(List.of(released)));
+            assertThat(f.drain(SinkRouter.BY_KEY)).containsExactly(released);
+            f.ack(secondCommand);
+            assertThat(f.drain(SinkRouter.BY_KEY)).containsExactly(follower);
+            assertThat(f.router.complete()).isTrue();
         }
     }
 
@@ -318,6 +561,158 @@ class SinkLaneRouterTest {
     }
 
     @Test
+    void aFilteredPositionLetsUnrelatedWritesThroughWithoutAdvancingPastThePendingMove() throws Exception {
+        try (var f = fixture(false, 16)) {
+            var move = update(10, 1, "one", 2, "one");
+            var filtered = new SettledPositions(Map.of("orders", new ChainPosition(new SourceOrder(1, 11), "p11")));
+            var independent = update(12, 9, "nine", 9, "nine");
+            var reuse = insert(13, 1, "replacement");
+            var input = new TestInbox(List.of(move, filtered, independent, reuse));
+            f.router.process(0, input);
+
+            assertThat(input).as("the position-only message must not block following rows").isEmpty();
+            var dispatched = f.drain(SinkRouter.BY_KEY);
+            assertThat(dispatched).hasSize(4);
+            assertThat(dispatched.subList(2, 4)).containsExactly(filtered, independent);
+            var fences = dispatched.subList(0, 2).stream().map(SinkLaneCommand.Fence.class::cast).toList();
+            byte axis = AXES.axisOf("orders");
+            var bound = new Watermark(FrontierOrders.pack("orders", new SourceOrder(1, 13)), axis);
+            assertThat(f.router.tryProcessWatermark(0, bound)).isTrue();
+            assertThat(f.drain(SinkRouter.BY_KEY)).containsExactly(new Watermark(
+                    FrontierOrders.pack("orders", new SourceOrder(1, 10)) - 1, axis));
+            f.drain(SinkRouter.SPREAD);
+
+            fences.forEach(f::ack);
+            var applying = f.onlyMove();
+            assertThat(applying.row()).isSameAs(move);
+            assertThat(f.router.complete()).isFalse();
+            assertThat(f.drain(SinkRouter.BY_KEY)).isEmpty();
+
+            f.ack(applying);
+            assertThat(f.drain(SinkRouter.BY_KEY)).containsExactly(reuse, bound);
+            assertThat(f.router.complete()).isTrue();
+        }
+    }
+
+    @Test
+    void aMoveFencesItsOldKeyOnAnotherInputToTheSamePhysicalTable() throws Exception {
+        var target = new SinkTarget("merged", List.of("id"), true);
+        var columns = Map.of("id", TapstateType.INT64, "email", TapstateType.STRING);
+        var evidence = new TargetKeyConstraints(List.of(List.of("id"), List.of("email")), true, false, columns, true);
+        var axes = ChainAxes.assign(List.of("orders", "archive"));
+        var chains = Map.of(0, List.of("orders"), 1, List.of("archive"));
+        try (var f = fixture(Map.of("orders", target, "archive", target), Map.of("orders", evidence, "archive", evidence),
+                axes, chains, 16)) {
+            var move = update(10, 1, "old", 2, "new");
+            var conflict = Envelope.update(4, "archive", image(1, "old"), image(1, "old"), null)
+                    .withOrder(new SourceOrder(1, 4));
+            var independent = Envelope.update(5, "archive", image(9, "other"), image(9, "other"), null)
+                    .withOrder(new SourceOrder(1, 5));
+            f.router.process(0, new TestInbox(List.of(move)));
+            f.router.process(1, new TestInbox(List.of(conflict, independent)));
+
+            var dispatched = f.drain(SinkRouter.BY_KEY);
+            assertThat(dispatched).hasSize(3);
+            assertThat(dispatched.getLast()).isSameAs(independent);
+            var fences = dispatched.subList(0, 2).stream().map(SinkLaneCommand.Fence.class::cast).toList();
+            var ordersBound = new Watermark(FrontierOrders.pack("orders", new SourceOrder(1, 10)), axes.axisOf("orders"));
+            var archiveBound = new Watermark(FrontierOrders.pack("archive", new SourceOrder(1, 5)), axes.axisOf("archive"));
+            f.router.tryProcessWatermark(0, ordersBound);
+            f.router.tryProcessWatermark(1, archiveBound);
+            assertThat(f.drain(SinkRouter.BY_KEY)).containsExactly(
+                    new Watermark(ordersBound.timestamp() - 1, ordersBound.key()),
+                    new Watermark(FrontierOrders.pack("archive", new SourceOrder(1, 4)) - 1, archiveBound.key()));
+            f.drain(SinkRouter.SPREAD);
+
+            fences.forEach(f::ack);
+            var applying = f.onlyMove();
+            assertThat(applying.row()).isSameAs(move);
+            assertThat(f.router.complete()).isFalse();
+            f.ack(applying);
+            var released = f.drain(SinkRouter.BY_KEY);
+            assertThat(released.getFirst()).isSameAs(conflict);
+            assertThat(released.subList(1, released.size())).containsExactlyInAnyOrder(ordersBound, archiveBound);
+            assertThat(f.router.complete()).isTrue();
+        }
+    }
+
+    @Test
+    void anUnknownOldUniqueValueOrdersOtherInputsToTheSameTable() throws Exception {
+        var target = new SinkTarget("merged", List.of("id"), true);
+        var columns = Map.of("id", TapstateType.INT64, "email", TapstateType.STRING);
+        var evidence = new TargetKeyConstraints(List.of(List.of("id"), List.of("email")), true, false, columns, true);
+        var separate = new SinkTarget("other", List.of("id"));
+        try (var f = fixture(Map.of("orders", target, "archive", target, "elsewhere", separate),
+                Map.of("orders", evidence, "archive", evidence, "elsewhere", evidence), 16)) {
+            var partial = Envelope.update(10, "orders", Map.of("id", 1), image(1, "new"), null);
+            var sameTable = Envelope.update(4, "archive", image(9, "other"), image(9, "other"), null);
+            var otherTable = Envelope.update(5, "elsewhere", image(9, "other"), image(9, "other"), null);
+            f.router.process(0, new TestInbox(List.of(partial, sameTable, otherTable)));
+
+            var dispatched = f.drain(SinkRouter.BY_KEY);
+            assertThat(dispatched).hasSize(2);
+            assertThat(dispatched.getLast()).isSameAs(otherTable);
+            f.ack((SinkLaneCommand.Fence) dispatched.getFirst());
+            var applying = f.onlyMove();
+            assertThat(applying.row()).isSameAs(partial);
+            assertThat(f.router.complete()).isFalse();
+            f.ack(applying);
+            assertThat(f.drain(SinkRouter.BY_KEY)).containsExactly(sameTable);
+        }
+    }
+
+    @Test
+    void inputsWithDifferentUniqueConstraintsCannotCoordinateOnePhysicalTable() {
+        var target = new SinkTarget("merged", List.of("id"), true);
+        var columns = Map.of("id", TapstateType.INT64, "email", TapstateType.STRING);
+        var full = new TargetKeyConstraints(List.of(List.of("id"), List.of("email")), true, false, columns, true);
+        var incomplete = new TargetKeyConstraints(List.of(List.of("id")), true, false, columns, true);
+        assertThatThrownBy(() -> fixture(Map.of("orders", target, "archive", target),
+                Map.of("orders", full, "archive", incomplete), 16))
+                .isInstanceOfSatisfying(TapstateException.class,
+                        failure -> assertThat(failure.code()).isEqualTo(EngineError.TARGET_KEY_ORDER_UNKNOWN));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void oneRemoteWriteOrFenceGroupReturnsItsTicketsInOneMemberCall(boolean fences) throws Exception {
+        var executor = first.getExecutorService("tapstate-sink-lanes");
+        long started = executor.getLocalExecutorStats().getStartedTaskCount();
+        try (var replies = new SinkLaneAcks(first)) {
+            var tickets = List.of(replies.reserve(), replies.reserve(), replies.reserve());
+            var input = new TestInbox();
+            for (int i = 0; i < tickets.size(); i++) {
+                var row = Envelope.insert(i + 1L, "orders", image(i + 1, "email" + i), null);
+                input.add(fences ? new SinkLaneCommand.Fence("lane" + i, tickets.get(i))
+                        : new SinkLaneCommand.Move("lane" + i, row, tickets.get(i)));
+            }
+            var writer = new SinkWriter() {
+                @Override public CompletableFuture<WriteResult> write(List<Envelope> rows) {
+                    assertThat(fences).isFalse();
+                    assertThat(rows).hasSize(tickets.size());
+                    return CompletableFuture.completedFuture(new WriteResult(rows.size()));
+                }
+                @Override public void close() {}
+            };
+            var sink = new SinkProcessor(writer, 1, 32).withLaneCoordination()
+                    .withNativeTargets(Map.of("orders", new SinkTarget("orders", List.of("id"), true)));
+            sink.withLaneAcknowledgments(batch -> SinkLaneAcks.acknowledge(second, batch));
+            sink.init(new TestOutbox(16), new TestProcessorContext());
+            sink.process(0, input);
+            assertThat(input.isEmpty()).isTrue();
+            assertThat(sink.complete()).isTrue();
+            var pending = new ArrayList<>(tickets);
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while (!pending.isEmpty() && System.nanoTime() < deadline) {
+                pending.removeIf(replies::take);
+                if (!pending.isEmpty()) TimeUnit.MILLISECONDS.sleep(5);
+            }
+            assertThat(pending).isEmpty();
+            assertThat(executor.getLocalExecutorStats().getStartedTaskCount() - started).isEqualTo(1);
+        }
+    }
+
+    @Test
     void aCommandAndItsAcknowledgmentCrossActualMemberBoundaries() throws Exception {
         try (var f = fixture(false, 32)) {
             var move = update(10, 1, "one", 2, "one");
@@ -326,14 +721,14 @@ class SinkLaneRouterTest {
             try {
                 for (Object item : f.drain(SinkRouter.BY_KEY)) {
                     wire.put((SinkLaneCommand) item);
-                    SinkLaneAcks.acknowledge(second, wire.take().reply());
+                    SinkLaneAcks.acknowledge(second, List.of(wire.take().reply()));
                 }
                 var applying = f.awaitMove();
                 wire.put(applying);
                 var read = (SinkLaneCommand.Move) wire.take();
                 assertThat(read.row()).isEqualTo(move);
                 assertThat(read.lane()).isEqualTo(applying.lane());
-                SinkLaneAcks.acknowledge(second, read.reply());
+                SinkLaneAcks.acknowledge(second, List.of(read.reply()));
                 long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
                 while (!f.router.complete() && System.nanoTime() < deadline) TimeUnit.MILLISECONDS.sleep(5);
                 assertThat(f.router.complete()).isTrue();
@@ -347,7 +742,7 @@ class SinkLaneRouterTest {
         var keys = secondary ? List.of(List.of("id"), List.of("email"), List.of("_id"))
                 : List.of(List.of("id"), List.of("_id"));
         return fixture(new TargetKeyConstraints(keys, true, true,
-                Map.of("id", TapstateType.INT64, "email", TapstateType.STRING)), capacity);
+                Map.of("id", TapstateType.INT64, "email", TapstateType.STRING), true), capacity);
     }
 
     private static Fixture fixture(TargetKeyConstraints constraints, int capacity) throws Exception {
@@ -356,7 +751,17 @@ class SinkLaneRouterTest {
 
     private static Fixture fixture(Map<String, SinkTarget> targets, Map<String, TargetKeyConstraints> constraints,
             int capacity) throws Exception {
-        var router = new SinkLaneRouter("copy", targets, constraints, AXES, Map.of(0, List.of("orders")));
+        return fixture(targets, constraints, AXES, Map.of(0, List.of("orders")), capacity);
+    }
+
+    private static Fixture fixture(Map<String, SinkTarget> targets, Map<String, TargetKeyConstraints> constraints,
+            ChainAxes axes, Map<Integer, List<String>> chains, int capacity) throws Exception {
+        return fixture(targets, constraints, axes, chains, capacity, Set.of());
+    }
+
+    private static Fixture fixture(Map<String, SinkTarget> targets, Map<String, TargetKeyConstraints> constraints,
+            ChainAxes axes, Map<Integer, List<String>> chains, int capacity, Set<String> assembledStreams) throws Exception {
+        var router = new SinkLaneRouter("copy", targets, constraints, axes, chains, assembledStreams);
         var out = new TestOutbox(new int[] {capacity, capacity}, capacity);
         router.openReplies(first);
         router.init(out, new TestProcessorContext());
@@ -371,7 +776,7 @@ class SinkLaneRouterTest {
         }
 
         void ack(SinkLaneCommand command) {
-            SinkLaneAcks.acknowledge(first, command.reply());
+            SinkLaneAcks.acknowledge(first, List.of(command.reply()));
             router.tryProcess();
         }
 

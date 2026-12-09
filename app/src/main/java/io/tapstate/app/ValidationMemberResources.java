@@ -91,11 +91,12 @@ final class ValidationMemberResources implements AutoCloseable {
         Probe admitProbe(){return admitProbe(false);}
         /** A blocking metadata consumer is a third paid worker; native query and decode retain their own slots. */
         Probe admitProbeWithConsumer(){return admitProbe(true);}
-        private Probe admitProbe(boolean consumer){
+        private Probe admitProbe(boolean consumer){return admitRead(consumer,16L*1024*1024);}
+        Probe admitRead(boolean consumer, long bytes){
             var frame=admitWorkMetadata();Unbound allocation=null;
             try{
                 int workers=consumer?3:2;
-                allocation=reserve(new ValidationLocalBudget.Amount(16L*1024*1024,workers,1,1),0);var probe=new Probe(this,frame,allocation,workers);
+                allocation=reserve(new ValidationLocalBudget.Amount(bytes,workers,1,1),0);var probe=new Probe(this,frame,allocation,workers);
                 synchronized(ValidationMemberResources.this){if(closed||retired)throw invalid("resources.contextClosed");probes.add(probe);}
                 return probe;
             }

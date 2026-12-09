@@ -36,12 +36,16 @@ final class ScopedEngineLifecycleActuator implements LifecycleActuator {
         void prepare(OperatorRunManifest original, Collection<OperatorMapCapacity> capacities,
                 Collection<String> members, Runnable requireActive);
     }
+    @FunctionalInterface interface OriginalCaptureStop {
+        void close(io.tapstate.spi.store.PipelineIntentScope scope, ExecutionFence original,
+                WorkloadClaimFence command, Runnable requireActive);
+    }
     record Ports(Operators operators, Consumer<OperatorRunManifest> releaseHot,
             BiConsumer<PipelineConvergencePass,Optional<OperatorRunManifest>> rebuild,
             BiFunction<ExecutionFence,WorkloadClaimFence,ExecutionPlanRecorder> plans,
             java.util.function.Predicate<ExecutionFence> capturePreparationLease, PipelineConnectorExecutions connectorExecutions,
             io.tapstate.spi.store.ClusterCapacityStore capacity, DurableClusterRebuildAdmission recovery,
-            java.util.function.Predicate<List<NativeMember>> sameCohort) {
+            java.util.function.Predicate<List<NativeMember>> sameCohort, OriginalCaptureStop originalCaptureStop) {
         Ports(Operators operators, Consumer<OperatorRunManifest> releaseHot,
                 BiConsumer<PipelineConvergencePass,Optional<OperatorRunManifest>> rebuild,
                 BiFunction<ExecutionFence,WorkloadClaimFence,ExecutionPlanRecorder> plans,
@@ -49,7 +53,7 @@ final class ScopedEngineLifecycleActuator implements LifecycleActuator {
                 PipelineConnectorExecutions connectorExecutions, io.tapstate.spi.store.ClusterCapacityStore capacity,
                 DurableClusterRebuildAdmission recovery) {
             this(operators, releaseHot, rebuild, plans, capturePreparationLease, connectorExecutions, capacity, recovery,
-                    ignored -> false);
+                    ignored -> false, null);
         }
         Ports(Operators operators, Consumer<OperatorRunManifest> releaseHot,
                 BiConsumer<PipelineConvergencePass,Optional<OperatorRunManifest>> rebuild,
@@ -57,6 +61,15 @@ final class ScopedEngineLifecycleActuator implements LifecycleActuator {
                 java.util.function.Predicate<ExecutionFence> capturePreparationLease,
                 PipelineConnectorExecutions connectorExecutions, io.tapstate.spi.store.ClusterCapacityStore capacity) {
             this(operators, releaseHot, rebuild, plans, capturePreparationLease, connectorExecutions, capacity, null);
+        }
+        Ports(Operators operators, Consumer<OperatorRunManifest> releaseHot,
+                BiConsumer<PipelineConvergencePass,Optional<OperatorRunManifest>> rebuild,
+                BiFunction<ExecutionFence,WorkloadClaimFence,ExecutionPlanRecorder> plans,
+                java.util.function.Predicate<ExecutionFence> capturePreparationLease,
+                PipelineConnectorExecutions connectorExecutions, io.tapstate.spi.store.ClusterCapacityStore capacity,
+                DurableClusterRebuildAdmission recovery, java.util.function.Predicate<List<NativeMember>> sameCohort) {
+            this(operators, releaseHot, rebuild, plans, capturePreparationLease, connectorExecutions, capacity, recovery,
+                    sameCohort, null);
         }
         Ports(Operators operators, Consumer<OperatorRunManifest> releaseHot,
                 BiConsumer<PipelineConvergencePass,Optional<OperatorRunManifest>> rebuild,
@@ -123,6 +136,7 @@ final class ScopedEngineLifecycleActuator implements LifecycleActuator {
     private OperatorRunManifest manifest;
     private ExecutionFence original;
     private PipelineCaptureCoordinator capture;
+    private PipelineConvergencePass.RetainedSwitch openingNest;
     private boolean checkingStart;
     private boolean recoveringSource;
     private long progressStartRevision;
@@ -130,6 +144,7 @@ final class ScopedEngineLifecycleActuator implements LifecycleActuator {
     private boolean stoppedForStampedStart;
     private PendingPipelineResume activeResume;
     private Engine.OrdinaryResume ordinaryResume;
+    private boolean reservedStop;
 
     ScopedEngineLifecycleActuator(PipelineConvergencePass pass,Engine engine,DagSource dags,
             PipelineCaptureCoordinator captures,PipelineActuationOwnership ownership,String defaultDatabase,
@@ -315,7 +330,7 @@ final class ScopedEngineLifecycleActuator implements LifecycleActuator {
             if (continuingAllocation) {
                 execution = new PipelineActuationOwnership.Execution(
                         true, new ExecutionFence(pass.scope(), command), command.topologyRevision(), command);
-                bindExecution(prepared, originalBeforeStart, execution);
+                bindExecution(prepared, originalBeforeStart, execution, command);
             } else {
                 execution = advanceStartClaim(prepared, originalBeforeStart);
                 if (activeResume != null) activeResume = activeResume.withSuccessor(command.executionGeneration());
@@ -481,25 +496,36 @@ final class ScopedEngineLifecycleActuator implements LifecycleActuator {
             ExecutionFence originalBeforeStart) {
         PipelineActuationOwnership.Execution execution;
         try (var timing = PipelineDiagnostics.phase(Phase.PIPELINE_EXECUTION_CLAIM)) {
+            var prior = command;
             boolean resumeExecution = shouldResumeExecution();
             execution = during(PipelineRunStage.RUN_RESOURCES_PREPARING, () -> resumeExecution
                     ? ownership.beginExecution(pass.scope(), command, pass.intent().intentRevision())
                     : ownership.beginExecution(pass.scope(), command));
             if (!execution.allowed()) throw fenced();
             pass.advancedSubmission(execution); command = execution.claimFence(); requireLocal();
-            bindExecution(prepared, originalBeforeStart, execution);
+            bindExecution(prepared, originalBeforeStart, execution, prior);
         }
         return execution;
     }
 
     private void bindExecution(DagSource.StartPreparation prepared, ExecutionFence originalBeforeStart,
-            PipelineActuationOwnership.Execution execution) {
+            PipelineActuationOwnership.Execution execution, WorkloadClaimFence prior) {
         original = execution.fence(); manifest = prepared.operatorPlan().orElseThrow().bind(original);
         if (captures instanceof ScopedPipelineCaptureCoordinator scoped) {
             if (recoveringSource) scoped.carryDirectRetries(originalBeforeStart, original);
             else scoped.clearDirectRetries(pass.scope());
         }
-        run = null; capture = boundCapture(original);
+        run = null;
+        var change = pass.takeRetainedSwitch(prior);
+        if (change == null) capture = boundCapture(original);
+        else if (change.prepareNest() != null) {
+            openingNest = change;
+            capture = null;
+        }
+        else if (captures instanceof ScopedPipelineCaptureCoordinator scoped) {
+            capture = scoped.forRetainedRun(original, change.change(), change.stopped(),
+                    change.requireCurrent(), change.verifyTargets(), Duration.ofSeconds(30));
+        } else throw fenced();
         PipelineDiagnostics.execution(original);
     }
 
@@ -544,7 +570,30 @@ final class ScopedEngineLifecycleActuator implements LifecycleActuator {
         }
     }
 
+    private void prepareOperatorMaps(DagSource.StartPreparation prepared, List<String> members) {
+        try (var timing = PipelineDiagnostics.phase(Phase.PIPELINE_OPERATOR_MAPS)) {
+            during(PipelineRunStage.RUN_RESOURCES_PREPARING, () -> {
+                ports.operators().prepare(manifest, prepared.operatorPlan().orElseThrow().capacities(), members, this::require);
+                return null;
+            });
+        }
+    }
+
     private boolean openCapture(DagSource.StartPreparation prepared, List<String> members) {
+        if (openingNest == null) return openCapture(prepared, members, false);
+        var change = openingNest;
+        openingNest = null;
+        if (!(captures instanceof ScopedPipelineCaptureCoordinator scoped)) throw fenced();
+        // The prior execution is fenced. Acquire the new map leases only after the root image,
+        // target receipts and capture windows have committed together.
+        try (var image = change.prepareNest().get()) {
+            capture = scoped.forRetainedRun(original, change.change().withNest(image.replacement()), change.stopped(),
+                    change.requireCurrent(), change.verifyTargets(), Duration.ofSeconds(30));
+            return openCapture(prepared, members, true);
+        }
+    }
+
+    private boolean openCapture(DagSource.StartPreparation prepared, List<String> members, boolean deferMaps) {
         Runnable openCapture;
         try (var captureInputs = new PipelineStartWork<Runnable>()) {
             var captureClaim = command;
@@ -552,12 +601,7 @@ final class ScopedEngineLifecycleActuator implements LifecycleActuator {
                     captureClaim, () -> capture.prepareCaptureStart(id(),
                             prepared.artifactSnapshot().orElseThrow(), prepared.sourceModels().orElseThrow()));
             captureInputs.tryStart(PipelineDiagnostics.branch(Phase.PIPELINE_CAPTURE_INPUTS, prepareCapture));
-            try (var timing = PipelineDiagnostics.phase(Phase.PIPELINE_OPERATOR_MAPS)) {
-                during(PipelineRunStage.RUN_RESOURCES_PREPARING, () -> {
-                    ports.operators().prepare(manifest, prepared.operatorPlan().orElseThrow().capacities(), members, this::require);
-                    return null;
-                });
-            }
+            if (!deferMaps) prepareOperatorMaps(prepared, members);
             openCapture = captureInputs.awaitOrRun(() ->
                     PipelineDiagnostics.measure(id(), Phase.PIPELINE_CAPTURE_INPUTS, prepareCapture));
         }
@@ -579,6 +623,7 @@ final class ScopedEngineLifecycleActuator implements LifecycleActuator {
             waitForCapture();
             return false;
         }
+        if (deferMaps) prepareOperatorMaps(prepared, members);
         signal(PipelineRunStage.WAITING_FOR_CAPTURE, PipelineRunProgressEvents.Edge.LEFT);
         return true;
     }
@@ -703,9 +748,11 @@ final class ScopedEngineLifecycleActuator implements LifecycleActuator {
                         "Could not reconcile the key move interval before stopping {0}: {1}", id(), unavailable.code().code());
             }
         }
-        if (run == null && pass.displacedExecution() > 0 && captures instanceof ScopedPipelineCaptureCoordinator scoped) {
-            // An absent Jet handle cannot supply the old capture fence. The successor may retire only
-            // local sessions in the original scope at or below its admitted fence.
+        boolean displacedCapture = run == null && pass.displacedCaptureFenceUnknown(original);
+        if (displacedCapture && reservedStop && ports.originalCaptureStop() != null) {
+            // With no exact owner, each member checks this scope within the admitted command's fence.
+            ports.originalCaptureStop().close(pass.scope(), null, command, this::require);
+        } else if (displacedCapture && captures instanceof ScopedPipelineCaptureCoordinator scoped) {
             stopStep(trackOnStopWorker, "ScopedPipelineCaptureCoordinator.retireScope",
                     () -> scoped.retireScope(pass.scope(), command));
             require();
@@ -714,6 +761,11 @@ final class ScopedEngineLifecycleActuator implements LifecycleActuator {
                 stopStep(true, "PipelineCaptureCoordinator.stopCapture", this::awaitCaptureClose);
                 require();
             } else if (capture.stopCaptureIfPresent(id(), false) || !checkingStart) require();
+        }
+        if (reservedStop && !displacedCapture && original != null && ports.originalCaptureStop() != null
+                && (!command.owner().nodeId().equals(original.ownerNodeId())
+                    || !command.owner().bootId().equals(original.ownerBootId()))) {
+            ports.originalCaptureStop().close(original.scope(), original, command, this::require);
         }
         if (manifest != null && !engine.isLost()) {
             stopStep(trackOnStopWorker, "releaseHot", () -> ports.releaseHot().accept(manifest));
@@ -769,6 +821,14 @@ final class ScopedEngineLifecycleActuator implements LifecycleActuator {
     }
 
     @Override public void stop(String pipeline,boolean purge) {
+        try {
+            stopAndRelease(pipeline, purge);
+        } catch (HazelcastOperatorReadiness.OriginalCapturePendingException pending) {
+            throw pending.asRefusal();
+        }
+    }
+
+    private void stopAndRelease(String pipeline, boolean purge) {
         requireId(pipeline);
         if (captures instanceof ScopedPipelineCaptureCoordinator scoped) scoped.clearDirectRetries(pass.scope());
         boolean requestedStop = pass.intent().desired().targetState() == PipelineState.STOPPED;
@@ -778,6 +838,47 @@ final class ScopedEngineLifecycleActuator implements LifecycleActuator {
             if (ports.connectorExecutions() != null) ports.connectorExecutions().stopped(pass.intent(), command, this::require);
         } finally { if (purge) invalidated = true; }
         if (purge) rebuildStopped();
+    }
+
+    @Override public boolean closeForStop(String pipeline, boolean purge) {
+        try {
+            stopAndRelease(pipeline, purge);
+            return true;
+        } catch (io.tapstate.spi.capture.SnapshotSession.PendingClose
+                | HazelcastOperatorReadiness.OriginalCapturePendingException pending) {
+            return false;
+        } catch (TapstateException pending) {
+            if (pending.code() == EngineError.JOB_STILL_ENDING || pending.code() == io.tapstate.runtime.srs.CaptureError.STILL_ENDING
+                    || pending.code() == io.tapstate.adapters.pdk.ConnectorError.CAPTURE_FAILED
+                            && pending.getCause() instanceof java.util.concurrent.TimeoutException) return false;
+            throw pending;
+        }
+    }
+
+    @Override public io.tapstate.spi.store.StopReservation.Subject stopSubject(String pipeline) {
+        requireId(pipeline);
+        engine.refuseIfLost(pipeline);
+        if (original == null) return new io.tapstate.spi.store.StopReservation.Subject(null, pass.scope(), null);
+        var key = new io.tapstate.spi.store.WorkloadClaimKey(original.scope().clusterId(),
+                io.tapstate.spi.store.WorkloadClaimType.PIPELINE_ACTUATION, id());
+        var owner = new io.tapstate.spi.store.WorkloadOwner(original.ownerNodeId(), original.ownerBootId());
+        var fence = new WorkloadClaimFence(key, owner, original.claimGeneration(),
+                original.executionGeneration(), original.topologyRevision());
+        return new io.tapstate.spi.store.StopReservation.Subject(run == null ? null : run.jobId(), original.scope(), fence);
+    }
+
+    @Override public void bindStopSubject(String pipeline, io.tapstate.spi.store.StopReservation.Subject subject) {
+        requireId(pipeline);
+        reservedStop = true;
+        if (subject.equals(stopSubject(pipeline))) return;
+        var fixed = subject.execution() == null ? null : new ExecutionFence(subject.scope(), subject.execution());
+        if (fixed != null) requireEarlier(fixed);
+        // A live replacement is never closed by a reservation for its predecessor.
+        if (run != null && run.isCarryingAJob() && !Objects.equals(original, fixed)) throw fenced();
+        run = subject.jobId() == null ? null : engine.captureRun(id(), subject.jobId(), fixed).orElse(null);
+        manifest = run == null ? null : run.operatorManifest();
+        original = fixed;
+        capture = fixed == null ? null : boundCapture(fixed);
     }
 
     @Override public Optional<DeliveryReading> stoppedDelivery() { return stoppedDelivery; }
@@ -829,6 +930,12 @@ final class ScopedEngineLifecycleActuator implements LifecycleActuator {
         run.suspend();
         require();
     }
+    @Override public boolean requiresResumeTeardown(String pipeline) {
+        requireId(pipeline);
+        return !isCurrentRun() || run == null || capture == null
+                || (coldResume != null ? coldResume : !capture.loadDelivered(pipeline));
+    }
+
     @Override public synchronized void resume(String pipeline) {
         requireId(pipeline);
         if (!isCurrentRun() || run == null || capture == null ||

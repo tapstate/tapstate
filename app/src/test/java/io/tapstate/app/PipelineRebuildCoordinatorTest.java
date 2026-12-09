@@ -12,6 +12,48 @@ import static org.assertj.core.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
 class PipelineRebuildCoordinatorTest {
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void resetCannotReclaimTheSourceEvidenceOfAnUnconfirmedMove(boolean resuming) {
+        var scope = new PipelineIntentScope("cluster", 1, "cache", "flow", 1);
+        var artifacts = mock(ArtifactStore.class);
+        var pipeline = new PipelineResource("flow", null, List.of(), null, null, null, null, null);
+        when(artifacts.list()).thenReturn(List.of(pipeline));
+        var views = mock(PipelineStoreViews.class);
+        var state = mock(StateStore.class);
+        when(views.pipelineStates(scope)).thenReturn(state);
+        when(views.pipelineStates(eq(scope), any(), any())).thenReturn(state);
+        when(state.read("flow")).thenReturn(Optional.of(CheckpointDoc.initial("flow", "STOPPED", Instant.EPOCH)));
+        var claim = new WorkloadClaimFence(new WorkloadClaimKey("cluster", WorkloadClaimType.PIPELINE_ACTUATION, "flow"),
+                new WorkloadOwner("node", "boot"), 1, 1, 1);
+        var intent = new PipelineIntentSnapshot(scope, 1, new DesiredState("flow", PipelineState.STOPPED, CanonicalHash.of(pipeline), true));
+        var pass = new PipelineConvergencePass(intent, claim, views, () -> {});
+        var configuration = mock(PipelineStateRebuilds.class);
+        var pending = mock(PipelineRebuildPreparation.class);
+        var request = mock(PipelineRebuildRequest.class);
+        when(request.originalScope()).thenReturn(scope);
+        when(pending.request()).thenReturn(request);
+        when(configuration.pending(eq("flow"), any(), any())).thenReturn(Optional.of(pending));
+        var windows = mock(PipelineKeyMoveWindows.class, CALLS_REAL_METHODS);
+        when(windows.read("flow")).thenReturn(Optional.of(mock(PipelineKeyMoveWindows.Window.class)));
+        var cache = mock(PipelineCacheRebuilds.class);
+        var notes = mock(PipelinePrivateNoteRetirement.class);
+        var coordinator = new PipelineRebuildCoordinator(new PipelineRebuildCoordinator.Stores(
+                artifacts, mock(SchemaStore.class), views, mock(SrsConsumerStore.class),
+                configuration, cache, windows), notes, () -> mock(WorkloadClaimFence.class),
+                () -> {}, (original, manifest) -> {}, Duration.ofSeconds(30), Clock.systemUTC());
+
+        assertThatThrownBy(() -> {
+            if (resuming) coordinator.resume(scope, Optional.empty());
+            else coordinator.rebuild(pass, Optional.empty());
+        })
+                .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class,
+                        failure -> assertThat(failure.code()).isEqualTo(IoError.KEY_MOVE_RECOVERY_UNCERTAIN));
+        verifyNoInteractions(cache, notes);
+        verify(configuration, never()).begin(any());
+        verify(configuration, never()).complete(any());
+    }
+
     @Test void ordinaryCacheRebuildKeepsNecessaryPrivateIdentityEvenWhenTheNodeIsNoLongerDrawn() {
         var scope=new PipelineIntentScope("cluster",1,"cache","flow",1);var owner=new WorkloadOwner("node","boot");
         var claim=new WorkloadClaimFence(new WorkloadClaimKey("cluster",WorkloadClaimType.PIPELINE_ACTUATION,"flow"),owner,1,1,1);
@@ -31,7 +73,7 @@ class PipelineRebuildCoordinatorTest {
         when(retirement.scope()).thenReturn(token);when(retirement.origin()).thenReturn(Optional.of(new RequiredNoteOrigin("original","a".repeat(64),new byte[]{1})));
         when(notes.retirements(eq(scope),anyString())).thenReturn(List.of(retirement));
         var releases=new AtomicInteger();var privateNotes=new PipelinePrivateNoteRetirement(notes,configuration,(held,config,purpose,cluster,guard) -> {releases.incrementAndGet();return Optional.empty();});
-        var coordinator=new PipelineRebuildCoordinator(new PipelineRebuildCoordinator.Stores(artifacts,mock(SchemaStore.class),views,consumers,configuration,cache),
+        var coordinator=new PipelineRebuildCoordinator(new PipelineRebuildCoordinator.Stores(artifacts,mock(SchemaStore.class),views,consumers,configuration,cache,mock(PipelineKeyMoveWindows.class)),
                 privateNotes,() -> node,() -> {},(original,manifest) -> {},Duration.ofSeconds(30),Clock.systemUTC());
         coordinator.rebuild(pass,Optional.empty());
         assertThat(releases).hasValue(0);verify(retirement,never()).completeAfterVerifiedRelease();verify(cache,never()).reclaim(any(),any());
@@ -90,7 +132,7 @@ class PipelineRebuildCoordinatorTest {
         var releases=new AtomicInteger();
         var privateNotes=new PipelinePrivateNoteRetirement(notes,configuration,(id,settings) -> origin,
                 (held,config,purpose,cluster,guard) -> {if(!wasDirect)throw new AssertionError("bounded capture has no original PostgreSQL slot");releases.incrementAndGet();return Optional.empty();});
-        var coordinator=new PipelineRebuildCoordinator(new PipelineRebuildCoordinator.Stores(artifacts,schemas,views,consumers,configuration,cache),
+        var coordinator=new PipelineRebuildCoordinator(new PipelineRebuildCoordinator.Stores(artifacts,schemas,views,consumers,configuration,cache,mock(PipelineKeyMoveWindows.class)),
                 privateNotes,() -> node,() -> {},(original,manifest) -> {},Duration.ofSeconds(30),Clock.systemUTC());
         assertThatCode(() -> coordinator.rebuild(pass,Optional.empty())).doesNotThrowAnyException();
         assertThat(releases).hasValue(wasDirect?1:0);

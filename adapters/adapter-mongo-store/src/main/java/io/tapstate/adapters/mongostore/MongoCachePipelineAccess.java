@@ -759,7 +759,7 @@ final class MongoCachePipelineAccess {
         verifyOriginalClaim(session, false);
     }
 
-    void verifyOriginalClaim(ClientSession session, boolean structureChecked) {
+    Document verifyOriginalClaim(ClientSession session, boolean structureChecked) {
         if (original == null) throw fenced();
         if (!structureChecked) MongoCacheWorkloadClaimStore.requireCollection(database);
         var table = SystemCollections.CACHE_WORKLOAD_CLAIMS.on(database);
@@ -768,6 +768,7 @@ final class MongoCachePipelineAccess {
         Document row = table.find(session, filter).first();
         if (row == null) throw claimFenced();
         new MongoWorkloadClaimStore(table).inStrictSession(session).decodeStored(row);
+        return row;
     }
 
     void proveClaim(ClientSession session) { proveClaim(session, false); }
@@ -804,6 +805,15 @@ final class MongoCachePipelineAccess {
     /** This real write also serializes an observation with replacement of the current state scope. */
     void updateState(ClientSession session, Document current, Document values, boolean advanceEpoch) {
         MongoCachePipelineStateStore.advanceFence(database, session, current, values, advanceEpoch);
+    }
+
+    void retireStopReservation(ClientSession session, Document current) {
+        retireStopReservation(session, current, new Document(), false);
+    }
+
+    void retireStopReservation(ClientSession session, Document current, Document values, boolean advanceEpoch) {
+        MongoCachePipelineStateStore.advanceFence(database, session, current, values, advanceEpoch,
+                new Document(MongoStopReservation.RESERVATION, ""));
     }
 
     void verifyStructures() {

@@ -63,6 +63,36 @@ class MongoCacheRecoveryStoreIT {
         });
     }
 
+    @Test void verifiedWholeCacheRecoveryRebindsAnIntentWithAnOldStopPermit() {
+        var captured = new java.util.concurrent.atomic.AtomicReference<PipelineIntentSnapshot>();
+        var token = UUID.randomUUID();
+        fixture(f -> {
+            var intent = f.domain.intents().load("a").orElseThrow();
+            captured.set(intent);
+            var permit = new StopReservation.StopPermit(intent.intentRevision(), 4, token);
+            assertThat(f.domain.intents().acquireStopCompletion(intent, permit)).isTrue();
+            assertThat(f.domain.intents().stopCompletionPermit(intent)).contains(permit);
+        }, f -> {
+            var confirmed = f.confirmed();
+            var changes = f.domain.cacheRecoveries().stageCluster(confirmed);
+            var recovered = changes.stream().filter(change -> change.targetScope().pipelineId().equals("a"))
+                    .findFirst().orElseThrow();
+            var current = f.domain.intents().load("a").orElseThrow();
+            assertThat(recovered.previousScope()).isEqualTo(captured.get().scope());
+            assertThat(current.scope()).isEqualTo(recovered.targetScope());
+            assertThat(current.desired().targetState()).isEqualTo(PipelineState.STOPPED);
+            assertThat(current.intentRevision()).isEqualTo(2);
+            assertThat(SystemCollections.PIPELINE_INTENTS.on(f.config).find(new Document("_id", "a")).first())
+                    .doesNotContainKey(MongoStopReservation.PERMIT);
+            var previous = captured.get();
+            var permit = new StopReservation.StopPermit(previous.intentRevision(), 4, token);
+            assertThat(f.domain.intents().acquireStopCompletion(previous, permit)).isFalse();
+            f.domain.intents().releaseStopCompletion(previous, permit);
+            assertThat(f.domain.cacheRecoveries().stageCluster(confirmed)).isEqualTo(changes);
+            assertThat(f.domain.intents().load("a")).contains(current);
+        });
+    }
+
     @Test void oneTransactionRebindsAllPipelinesStoppedWithoutCreatingRuntimeHistory() {
         fixture(f -> {
             var changes = f.domain.cacheRecoveries().inspectCluster(f.current());

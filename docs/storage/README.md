@@ -330,13 +330,29 @@ Run the new server binary in maintenance mode with the original installation set
 ```
 
 The command checks retained storage identity and leases. The operator verifies process isolation
-across the deployment. Activation commits CONFIG version 4, which older binaries refuse to open.
+across the deployment. Activation brings CONFIG to at least version 4, which older binaries refuse to open.
 After activation, returning to an older binary requires another full stop and restoration of the
 compatible backup. Check that the restored source positions and target effects agree before running work.
 
 If a first clearing Stop reports that the result could not be confirmed, keep the pipeline's original
 state and save its status and available logs. A deployment administrator can compare the original
 CONFIG intent and preparation with the bound CACHE evidence using the pipeline ID.
+
+### Enable durable Stop completion on an existing installation
+
+Fresh installations use CONFIG version 5. For an existing installation, isolate every old writer
+and take the paired pre-upgrade backup described above. Run the upgraded binary with the original
+installation settings.
+
+```sh
+./bin/tapstate-server migrate --enable-stop-completion
+```
+
+The command verifies the original CONFIG and bound CACHE and checks that CACHE has no active
+business writers. It advances the CONFIG version while preserving the component version and
+first clearing Stop setting. Restart with the upgraded binaries once the command succeeds.
+Older binaries refuse to open CONFIG version 5. Rollback requires another full stop and restoration
+of the paired pre-upgrade backup. Verify restored positions and target effects before restarting work.
 
 ## Transfer selected configuration
 

@@ -471,7 +471,7 @@ final class TwoMemberCluster implements AutoCloseable {
         }
     }
 
-    private static List<String> arguments(String clusterId, String nodeId, int memberPort, String seeds,
+    static List<String> arguments(String clusterId, String nodeId, int memberPort, String seeds,
             int httpPort, String bindAddress, Duration nodeSessionTtl) {
         List<String> arguments = new ArrayList<>(List.of(
                 // Also the name of the member protocol's cluster, which is why it carries this run's own.

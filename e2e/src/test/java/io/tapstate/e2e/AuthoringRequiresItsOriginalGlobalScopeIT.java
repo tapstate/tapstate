@@ -21,9 +21,10 @@ class AuthoringRequiresItsOriginalGlobalScopeIT {
 
     @Test
     void missingGlobalScopeKeepsItsDiagnosticAndRollsBackTheWholeHttpBatch(@TempDir Path directory) throws Exception {
+        // Keep background CACHE samples from advancing the separate alert write fence.
         try (var storage = PreparedNativeStore.create();
                 var config = MongoClients.create(storage.configurationUri());
-                var server = InProcessServer.startPrepared(storage)) {
+                var server = InProcessServer.startPrepared(storage, List.of("--tapstate.storage.cache-rtt.enabled=false"))) {
             var control = new ControlPlane(server.baseUrl());
             storage.loginAndAwaitBusiness(control);
             control.registerConnector(E2eConnectorJar.CONNECTOR_ID,

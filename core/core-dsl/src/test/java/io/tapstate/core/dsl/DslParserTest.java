@@ -1,6 +1,8 @@
 package io.tapstate.core.dsl;
 
+import io.tapstate.core.model.PipelineResource;
 import io.tapstate.core.model.Resource;
+import io.tapstate.core.model.ServeBlock;
 import io.tapstate.core.model.SourceMode;
 import io.tapstate.core.model.SourceResource;
 import io.tapstate.core.model.TableRef;
@@ -396,5 +398,71 @@ class DslParserTest {
         DslException ex = (DslException) t;
         assertThat(ex.path()).isEqualTo("srs");
         assertThat(ex.line()).isZero();
+    }
+
+    @Test
+    void parsesOrderedTargetMatchFieldsAndFinalTableOverrides() {
+        PipelineResource pipeline = (PipelineResource) parser.parse("""
+                version: tapstate/v1
+                kind: pipeline
+                id: orders_sync
+                source: orders
+                serve:
+                  from: orders
+                  sync:
+                    - source: warehouse
+                      match_fields: [tenant_id, order_no]
+                      match_fields_by_table:
+                        archive_orders: [tenant_id, external_order_no]
+                """);
+        io.tapstate.core.model.SyncElement sync =
+                ((io.tapstate.core.model.ServeBlock.Inline) pipeline.serve()).sync().getFirst();
+
+        assertThat(sync.matchFields()).containsExactly("tenant_id", "order_no");
+        assertThat(sync.matchFieldsByTable()).containsEntry("archive_orders",
+                List.of("tenant_id", "external_order_no"));
+        assertThat(sync.matchFieldsForTable("archive_orders")).contains(List.of("tenant_id", "external_order_no"));
+        assertThat(sync.matchFieldsForTable("archive_shipments")).contains(List.of("tenant_id", "order_no"));
+    }
+
+    @Test
+    void requiresStringScalarsForMatchFieldNamesAndTableNames() {
+        for (String selection : List.of(
+                "match_fields: [12]",
+                "match_fields: [null]",
+                "match_fields_by_table: { 12: [order_no] }",
+                "match_fields_by_table: { orders: [12] }")) {
+            Throwable thrown = catchThrowable(() -> parser.parse("""
+                    version: tapstate/v1
+                    kind: pipeline
+                    id: orders_sync
+                    source: orders
+                    serve:
+                      from: orders
+                      sync:
+                        - source: warehouse
+                          %s
+                    """.formatted(selection)));
+
+            assertThat(thrown).isInstanceOf(DslException.class);
+            assertThat(((DslException) thrown).code()).isEqualTo(DslError.ILLEGAL_VALUE);
+        }
+
+        PipelineResource quoted = (PipelineResource) parser.parse("""
+                version: tapstate/v1
+                kind: pipeline
+                id: quoted_names
+                source: orders
+                serve:
+                  from: orders
+                  sync:
+                    - source: warehouse
+                      match_fields: ["12"]
+                      match_fields_by_table: { "12": ["34"] }
+                """);
+        io.tapstate.core.model.SyncElement sync =
+                ((ServeBlock.Inline) quoted.serve()).sync().getFirst();
+        assertThat(sync.matchFields()).containsExactly("12");
+        assertThat(sync.matchFieldsByTable()).containsEntry("12", List.of("34"));
     }
 }
