@@ -6,8 +6,10 @@ import com.mongodb.client.MongoDatabase;
 import com.mongodb.client.model.ReplaceOptions;
 import io.tapstate.core.alerting.AlarmKey;
 import io.tapstate.core.alerting.AlertSnapshot;
+import io.tapstate.core.alerting.AlertStateRecord;
 import io.tapstate.core.alerting.AlertUpdate;
 import io.tapstate.core.common.TapstateException;
+import io.tapstate.spi.store.AlertStore;
 import io.tapstate.spi.store.IoError;
 import java.util.List;
 import java.util.Map;
@@ -203,6 +205,25 @@ final class MongoAlertStateStore {
         catch (OwnershipWindowClosed expired) { return Stage.CONFLICT; }
     }
 
+    /** Apply the verified CONFIG handoff to the trigger while preserving the sample frontier and evaluator lease. */
+    boolean settleValidationTrigger(ClientSession session, AlertStore.Stored<AlertStateRecord.Head> original,
+            long fullSequence) {
+        var before = original.value();
+        var snapshot = before.snapshot();
+        requireContext(session, snapshot.rule().key());
+        if (snapshot.status() != AlertSnapshot.Status.PENDING && snapshot.status() != AlertSnapshot.Status.CLEAR)
+            throw new IllegalArgumentException("validation trigger already opened an episode");
+
+        var cleared = new AlertSnapshot(snapshot.rule(), snapshot.enabled(), AlertSnapshot.Status.CLEAR, snapshot.quality(),
+                snapshot.lastSequence(), snapshot.lastObservedAt(), null, null, snapshot.episodeSequence(), snapshot.episode());
+        var candidate = new AlertStateRecord.Head(cleared, before.deployment(), before.owner(), before.retiredAt(),
+                before.summariesHandedOff(), before.episode(), before.binding(), before.operationalEvidence(),
+                before.validationFault().recovered(fullSequence));
+        var expected = MongoAlertStateEnvelope.head(before, original.revision());
+        var replacement = MongoAlertStateEnvelope.head(candidate, Math.incrementExact(original.revision()));
+        return heads.replaceOne(session, MongoAlertMaintenance.versionFilter(expected), replacement).getMatchedCount() == 1;
+    }
+
     private static final class OwnershipWindowClosed extends IllegalArgumentException {
         private static final long serialVersionUID = 1L;
         OwnershipWindowClosed(String message) { super(message); }
@@ -266,6 +287,7 @@ final class MongoAlertStateStore {
                 && io.tapstate.core.alerting.AlertLifecycle.tick(before.snapshot(),now).snapshot().equals(next)
                 && Objects.equals(candidate.episode(),before.episode()) && Objects.equals(candidate.binding(),before.binding())
                 && Objects.equals(candidate.operationalEvidence(),before.operationalEvidence())
+                && Objects.equals(candidate.validationFault(),before.validationFault())
                 && Objects.equals(candidate.retiredAt(),before.retiredAt()) && candidate.summariesHandedOff()==before.summariesHandedOff();
         if (!retainedClock && next.lastObservedAt() != null && next.lastObservedAt().isAfter(now) || candidate.retiredAt() != null && candidate.retiredAt().isAfter(now)) {
             throw new IllegalArgumentException("state evidence is in the future");

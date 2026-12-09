@@ -154,20 +154,65 @@ class NativeValidationRunsIT {
             }
         }finally{blocked.set(false);}
     }
+    @Test void confirmedAdmissionRefusalHasACommandAndNoAdmittedRun()throws Exception{
+        try(var f=NativeValidationOwnerReservationsIT.Fixture.withSuccessHandoff();
+                var facts=new NativeValidationAlertFacts(f.configuration,()->{},new io.tapstate.core.logging.SecretRedactor())){
+            var config=f.raw.getDatabase(f.configName);
+            var quota=config.getCollection("validation_success_handoffs");
+            assertThat(quota.updateOne(new org.bson.Document("_id","quota"),new org.bson.Document("$set",
+                    new org.bson.Document("reservations",4096))).getModifiedCount()).isOne();
+            f.owners.close();
+            try(var owners=f.owner(f.resources,facts);var runs=new NativeValidationRuns(owners,f.resources,f.process,f.timers)){
+                var request=f.request("FULL",1);var accepted=owners.reserve(request);
+                assertThat(accepted.outcome()).isEqualTo(ValidationOwnerRouter.Outcome.ACCEPTED);
+                var start=owners.original(request,accepted.owner());
+                runs.start(start,new ValidationRunLifecycle.Activation(){
+                    @Override public ValidationRunLifecycle.Readiness readiness(){return ValidationRunLifecycle.Readiness.READY;}
+                    @Override public ValidationRunLifecycle.Execution create(){throw new AssertionError("refused permission cannot create work");}
+                });
+                await(()->facts.snapshot().complete()&&facts.snapshot().failures().size()==1);
+                var fact=facts.snapshot().failures().getFirst();
+                assertThat(fact.runId()).isNull();
+                assertThat(fact.occurrence().task()).isEqualTo(f.task);
+                assertThat(fact.occurrence().command()).isEqualTo(start.commandId());
+                assertThat(fact.errorCode()).isEqualTo(ValidationError.VALUE_LIMIT_EXCEEDED.code());
+                assertThat(fact.localDiagnosis().params()).containsEntry("limit","validation.successHandoffReservations");
+                assertThat(config.getCollection("validation_reports").countDocuments()).isZero();
+                assertThat(f.tasks.read("flow","task").orElseThrow().full().nextStartSequence()).isEqualTo(1);
+            }
+        }
+    }
+
     @Test void nativeActivationFailureRetainsTheRedactedFirstCauseAndObservationWindow()throws Exception{
         var redactor=new io.tapstate.core.logging.SecretRedactor();redactor.replace("input",List.of("sentinel-password"));
         var clock=java.time.Clock.fixed(java.time.Instant.EPOCH.plusSeconds(10),java.time.ZoneOffset.UTC);
-        try(var f=new NativeValidationOwnerReservationsIT.Fixture();var runs=new NativeValidationRuns(f.owners,f.resources,f.process,f.timers,clock,redactor)){
-            var request=f.request("FULL",1);var accepted=f.owners.reserve(request);var spec=new ValidationRunSpec(f.comparison,ValidationMode.FULL,ValidationMethod.COUNT);
-            var identity=new ValidationRunIdentity(accepted.owner(),"task",request.run(),spec.mode(),spec.fingerprint(),1,"rules");var start=new ValidationReportAdmission.Start(f.task,1,1,request.command().toString(),identity);
-            runs.start(start,new ValidationRunLifecycle.Activation(){public ValidationRunLifecycle.Readiness readiness(){return ValidationRunLifecycle.Readiness.READY;}
-                public ValidationRunLifecycle.Execution create(){redactor.remove("input");throw new io.tapstate.core.common.TapstateException(ValidationError.READ_FAILED,Map.of("table","orders"),new IllegalArgumentException("sentinel-password"));}});
-            var reports=f.configuration.validationReports(()->{});var reference=new ValidationReports.Reference("flow","task",ValidationMode.FULL,identity.runId(),f.task.generation(),1);
-            await(()->reports.find(reference).map(report->report.terminal()==ValidationRunState.FAILED&&report.failure()!=null).orElse(false));
-            await(()->f.resources.snapshot().metadataFrames()==0);var report=reports.find(reference).orElseThrow();
-            assertThat(report.failure().code()).isEqualTo(ValidationError.READ_FAILED.code());assertThat(report.failure().technical()).contains("IllegalArgumentException","********").doesNotContain("sentinel-password");
-            assertThat(report.window()).isEqualTo(new ValidationReportMetadata.Window(clock.instant(),clock.instant()));
-            assertThat(f.resources.snapshot().processReserved().isEmpty()).isTrue();assertThat(f.member.getJet().getJobs()).isEmpty();
+        try(var f=new NativeValidationOwnerReservationsIT.Fixture();
+                var facts=new NativeValidationAlertFacts(f.configuration,()->{},redactor)){
+            f.owners.close();
+            try(var owners=f.owner(f.resources,facts);var runs=new NativeValidationRuns(owners,f.resources,f.process,f.timers,clock,redactor)){
+                var request=f.request("FULL",1);var accepted=owners.reserve(request);var spec=new ValidationRunSpec(f.comparison,ValidationMode.FULL,ValidationMethod.COUNT);
+                var identity=new ValidationRunIdentity(accepted.owner(),"task",request.run(),spec.mode(),spec.fingerprint(),1,"rules");var start=new ValidationReportAdmission.Start(f.task,1,1,request.command().toString(),identity);
+                runs.start(start,new ValidationRunLifecycle.Activation(){public ValidationRunLifecycle.Readiness readiness(){return ValidationRunLifecycle.Readiness.READY;}
+                    public ValidationRunLifecycle.Execution create(){redactor.remove("input");throw new io.tapstate.core.common.TapstateException(ValidationError.READ_FAILED,Map.of("table","orders"),new IllegalArgumentException("sentinel-password"));}});
+                var reports=f.configuration.validationReports(()->{});var reference=new ValidationReports.Reference("flow","task",ValidationMode.FULL,identity.runId(),f.task.generation(),1);
+                await(()->reports.find(reference).map(report->report.terminal()==ValidationRunState.FAILED&&report.failure()!=null).orElse(false));
+                await(()->f.resources.snapshot().metadataFrames()==0);var report=reports.find(reference).orElseThrow();
+                assertThat(report.failure().code()).isEqualTo(ValidationError.READ_FAILED.code());assertThat(report.failure().technical()).contains("IllegalArgumentException","********").doesNotContain("sentinel-password");
+                assertThat(report.window()).isEqualTo(new ValidationReportMetadata.Window(clock.instant(),clock.instant()));
+                assertThat(f.resources.snapshot().processReserved().isEmpty()).isTrue();assertThat(f.member.getJet().getJobs()).isEmpty();
+                await(()->facts.snapshot().complete()&&facts.snapshot().failures().size()==1);
+                var original=facts.snapshot().failures().getFirst();
+                facts.schedule(f.task,1,clock.instant(),start.commandId(),ValidationError.READ_FAILED.code(),null);
+                await(()->facts.snapshot().complete());
+                assertThat(facts.snapshot().failures()).containsExactly(original);
+                assertThat(facts.snapshot().failures()).singleElement().satisfies(failure->{
+                    assertThat(failure.source()).isEqualTo(NativeValidationAlertFacts.Source.ORIGINAL_RUN);
+                    assertThat(failure.runId()).isEqualTo(identity.runId());
+                    assertThat(failure.errorCode()).isEqualTo(ValidationError.READ_FAILED.code());
+                    assertThat(failure.localDiagnosis()).isEqualTo(report.failure());
+                    assertThat(failure.occurredAt()).isEqualTo(report.endedAt());
+                });
+            }
         }
     }
 

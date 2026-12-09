@@ -301,6 +301,7 @@ class ManagedMongoStoreIsolationIT {
                         .containsExactlyInAnyOrder("builtin-cluster.storage-unavailable",
                                 "builtin-pipeline.failed", "builtin-pipeline.observation-stale", "builtin-source.connection-failed",
                                 "builtin-cluster.config-structure-drift", "builtin-cluster.cache-structure-drift",
+                                "builtin-cluster.engine-unavailable", "builtin-validation.failed",
                                 "builtin-cluster.cache-rtt-high");
                 for (var rule : initialRules) {
                     assertThat(rule.get("_id", Document.class)).containsEntry("authorityId", setup.scope().installationId())
@@ -1407,6 +1408,7 @@ class ManagedMongoStoreIsolationIT {
         Path trace=work.resolve("disconnect-target-tests"),seeds=Files.createDirectory(work.resolve("disconnect-setup-seeds"));
         Path artifact=io.tapstate.adapters.pdk.SyntheticSinkJars.registeredStorageProbe(work.resolve("disconnect-probe"),trace,"mongodb-atlas","mongodb://");
         Files.copy(artifact,seeds.resolve("mongodb-atlas.jar"));
+        Files.copy(io.tapstate.adapters.pdk.SyntheticSinkJars.registeredStorageProbe(work.resolve("disconnect-probe-mongodb"),trace,"mongodb","mongodb://"),seeds.resolve("mongodb.jar"));
         var paused=new java.util.concurrent.CountDownLatch(1); var publish=new java.util.concurrent.CountDownLatch(1);
         var childRef=new AtomicReference<ConfigurableApplicationContext>(); var ownerRef=new AtomicReference<NativeBusinessContext>();
         var assemblies=new java.util.concurrent.atomic.AtomicInteger(); var response=new DisconnectedResponse();
@@ -1438,8 +1440,8 @@ class ManagedMongoStoreIsolationIT {
             })) {
                 String temporary=exchangeCookie(application,"old"); var root=application.getBean(StorageRoot.class);
                 var original=root.runtime().requireConfiguration().setupStates().load().scope();
-                var candidate=Map.of("cache",Map.of("kind","ATLAS","uri",uri(customerUser,cacheDb)+"&tls=true&authMechanism=SCRAM-SHA-256","database",cacheDb,"caPem",TLS.ca()),
-                        "master",Map.of("kind","ATLAS","uri",uri(customerUser,masterDb)+"&tls=true&authMechanism=SCRAM-SHA-256","database",masterDb,"caPem",TLS.ca()));
+                var candidate=Map.of("cache",Map.of("kind","MONGODB","uri",uri(customerUser,cacheDb)+"&tls=true&authMechanism=SCRAM-SHA-256","database",cacheDb,"caPem",TLS.ca()),
+                        "master",Map.of("kind","MONGODB","uri",uri(customerUser,masterDb)+"&tls=true&authMechanism=SCRAM-SHA-256","database",masterDb,"caPem",TLS.ca()));
                 var stamps=new LinkedHashMap<String,Object>();
                 for (var layer:List.of(io.tapstate.control.core.StorageSetupService.Layer.CACHE)) {
                     var tested=cloudPost(application,temporary,"/api/storage/test",Map.of("operationId",original.operationId(),"generation",original.generation(),
@@ -1621,6 +1623,8 @@ class ManagedMongoStoreIsolationIT {
         Path trace = work.resolve("target-tests"), seeds = Files.createDirectory(work.resolve("setup-seeds"));
         Path artifact = io.tapstate.adapters.pdk.SyntheticSinkJars.registeredStorageProbe(work.resolve("probe-build"), trace, "mongodb-atlas", "mongodb://");
         Files.copy(artifact, seeds.resolve("mongodb-atlas.jar"));
+        Files.copy(io.tapstate.adapters.pdk.SyntheticSinkJars.registeredStorageProbe(work.resolve("probe-build-mongodb"), trace,
+                "mongodb", "mongodb://"), seeds.resolve("mongodb.jar"));
         try (MongoClient admin = MongoClients.create(uri("root", "admin"))) {
             createUser(admin, configUser, List.of(configDb)); createUser(admin, customerUser, List.of(cacheDb, masterDb));
             var settings = new io.tapstate.adapters.mongostore.MongoConnectionSettings(uri(configUser, configDb), null, Duration.ofSeconds(5));
@@ -1655,8 +1659,8 @@ class ManagedMongoStoreIsolationIT {
                 var original = configuration.setupStates().load().scope();
                 String cacheUri = uri(customerUser, cacheDb) + "&tls=true&authMechanism=SCRAM-SHA-256";
                 String masterUri = uri(customerUser, masterDb) + "&tls=true&authMechanism=SCRAM-SHA-256";
-                var candidate = Map.of("cache", Map.of("kind", "ATLAS", "uri", cacheUri, "database", cacheDb, "caPem", TLS.ca()),
-                        "master", Map.of("kind", "ATLAS", "uri", masterUri, "database", masterDb, "caPem", TLS.ca()));
+                var candidate = Map.of("cache", Map.of("kind", "MONGODB", "uri", cacheUri, "database", cacheDb, "caPem", TLS.ca()),
+                        "master", Map.of("kind", "MONGODB", "uri", masterUri, "database", masterDb, "caPem", TLS.ca()));
                 var stamps = new java.util.LinkedHashMap<String,Object>();
                 for (var layer : List.of(io.tapstate.control.core.StorageSetupService.Layer.CACHE)) {
                     var tested = cloudPost(application, temporary, "/api/storage/test", Map.of("operationId", original.operationId(),
