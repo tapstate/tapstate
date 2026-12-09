@@ -114,6 +114,9 @@ def collect(inputs, artifacts, attempt, job_results, *, jobs=(), artifact_index=
             measurements.append(payload)
             accepted_artifacts[str(index)] = artifact_name
     reference, baseline_status = read_baseline(inputs, run, manifest)
+    if run.get("cdc_pacing_trace"):
+        reference = None
+        baseline_status = {**baseline_status, "status": "unavailable", "reason": "diagnostic-run"}
     if manifest and not manifest["unallocated"] and not seed_failure:
         batch_conditions = {
             int(index): {key: evidence[key] for key in ("cpu", "runner_image", "mongo_images", "cpu_count", "architecture", "memory_mib", "java") if key in evidence}

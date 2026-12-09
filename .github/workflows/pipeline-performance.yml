@@ -418,7 +418,7 @@ jobs:
         env:
           STOP_AT: ${{ steps.budget.outputs.stop-at }}
           JOIN_WIDE_LATENCY_PROBE: ${{ github.event_name == 'workflow_dispatch' && inputs.join_wide_latency_probe }}
-          TAPSTATE_BENCHMARK_CDC_PACING_TRACE: ${{ github.event_name == 'workflow_dispatch' && inputs.cdc_pacing_trace }}
+          TAPSTATE_BENCHMARK_CDC_PACING_TRACE: ${{ github.event_name == 'workflow_dispatch' && inputs.daily-batch-run == '' && inputs.cdc_pacing_trace }}
         shell: bash
         run: |
           set -euo pipefail

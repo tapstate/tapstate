@@ -24,7 +24,7 @@ def require(condition, message):
         raise ValueError(message)
 
 
-def candidate_version(previous, candidate, measurement, source):
+def candidate_version(previous, candidate, measurement, source, *, calibration=None):
     require(candidate["kind"] == "accepted" and candidate["schema_version"] == baseline.SOURCE_SCHEMA
             and candidate["environment"] == previous["environment"] == measurement["environment"]
             and candidate["code_sha"] == source["sha"] == measurement["identity"]["code_sha"]
@@ -44,6 +44,7 @@ def candidate_version(previous, candidate, measurement, source):
     for case_id in sorted(changes):
         check_case(case_id, before.get(case_id), after[case_id], measurement, source)
     require(baseline.valid_cases(candidate, published=True) and baseline.valid_source_memory_limits(candidate), "The candidate is not a readable baseline.")
+    check_memory_calibration(candidate, measurement, source, calibration)
 
 
 def memory_limits_for(previous, measurement, source):
@@ -66,6 +67,40 @@ def memory_limits_for(previous, measurement, source):
         budgets[0] = replacement
         seen.add(key)
     return limits
+
+
+def check_memory_calibration(candidate, measurement, source, calibration):
+    updates = source.get("approved_snapshot_memory_limits", [])
+    if not updates:
+        return
+    require(calibration and calibration["identity"] == measurement["identity"]
+            and calibration["environment"] == measurement["environment"]
+            and calibration["github_attempt"] != measurement["github_attempt"]
+            and not calibration.get("workflow", {}).get("cdc_pacing_trace"),
+            "Use an independent uninstrumented measurement of the same source to calibrate Snapshot memory.")
+    mib = 1024 ** 2
+    for update in updates:
+        case_id, name, budget = update["case_id"], update["arm"], update["budget"]
+        reference = candidate["cases"][case_id]["current"]
+        peaks = []
+        for run in (measurement, calibration):
+            rows = [row for row in run["results"] if row["case_id"] == case_id]
+            require(len(rows) == 3 and {row["repeat"] for row in rows} == {1, 2, 3},
+                    f"{case_id}/{name}: memory calibration requires three repeats from each run.")
+            batch = run["batch_evidence"][str(run["case_context"][case_id]["batch"])]
+            for row in rows:
+                observed = {**row, "runner": report.runner_identity(row, batch, snapshot=True)}
+                arm = report.arms_for(row)[name]
+                require(row["status"] == "completed" and not row.get("memory_failures")
+                        and report.snapshot_qualified(arm) and report.matches_snapshot_tier(observed, reference),
+                        f"{case_id}/{name}: the calibration repeat does not match the qualified Snapshot conditions.")
+                samples = [int(value) for metric, value, binding in report.source_metrics(arm)
+                           if metric == "snapshot.rss_peak_bytes" and report.metric_binding_matches(budget, binding)]
+                require(len(samples) == 1, f"{case_id}/{name}: the calibration repeat lacks matching Snapshot RSS.")
+                peaks.extend(samples)
+        ceiling = ((max(peaks) * 6 + 5 * mib - 1) // (5 * mib)) * mib
+        require(budget["limit"] == ceiling,
+                f"{case_id}/{name}: the approved limit must be the qualified peak plus 20 percent, rounded up to MiB.")
 
 
 def check_case(case_id, previous, case, measurement, source):
@@ -137,6 +172,8 @@ def github(repo, suffix, *, raw=False, pages=False):
 
 
 def verify(source, body, measurement, *, pr_number=None):
+    require(not measurement.get("workflow", {}).get("cdc_pacing_trace"),
+            "A source pacing trace is diagnostic and cannot publish a baseline.")
     repo = baseline.REPOSITORY
     sha = baseline.sha(source["sha"], 40)
     issue = source["issue"]
@@ -210,6 +247,7 @@ def main():
     parser.add_argument("candidate", type=Path, help="Complete baseline candidate from the baseline generator")
     parser.add_argument("--pr", type=int)
     parser.add_argument("--data-commit")
+    parser.add_argument("--calibration-report", type=Path, help="Independent report for approved Snapshot RSS limits")
     args = parser.parse_args()
     try:
         require(bool(args.pr) == bool(args.data_commit), "Supply the PR number and pushed data commit together.")
@@ -222,7 +260,24 @@ def main():
             return 0
         payload = args.candidate.read_bytes()
         candidate = json.loads(payload)
-        candidate_version(remote["previous"], candidate, measurement, source)
+        calibration = None
+        if source.get("approved_snapshot_memory_limits"):
+            require(args.calibration_report, "Supply the accepted Snapshot memory calibration report.")
+            calibration_bytes = args.calibration_report.read_bytes()
+            receipt = source["snapshot_memory_calibration"]
+            require(hashlib.sha256(calibration_bytes).hexdigest() == receipt["sha256"],
+                    "The memory calibration report digest differs from its accepted source.")
+            calibration = json.loads(calibration_bytes)
+            attempt = calibration["github_attempt"]
+            require(attempt == {"run_id": receipt["run_id"], "attempt": receipt["attempt"]},
+                    "The memory calibration report belongs to a different attempt.")
+            run = github("tapstate/tapstate", f"actions/runs/{attempt['run_id']}/attempts/{attempt['attempt']}")
+            require(run["head_branch"] == "main" and run["head_sha"] == source["sha"]
+                    and run["run_attempt"] == attempt["attempt"] and run["status"] == "completed"
+                    and run["event"] == "workflow_dispatch"
+                    and run["path"].partition("@")[0] == ".github/workflows/pipeline-performance.yml",
+                    "Use a completed standalone main run for the memory calibration.")
+        candidate_version(remote["previous"], candidate, measurement, source, calibration=calibration)
         result = readback(candidate, payload, remote["existing"], args.data_commit, remote["receipt"], source["cases"]) if args.pr else {
             "previous": remote["receipt"], "version": candidate["version"],
             "pr_lines": [f"Performance issue: {source['issue']}", f"{EVIDENCE_MARKER}{source['sha']}"]}
