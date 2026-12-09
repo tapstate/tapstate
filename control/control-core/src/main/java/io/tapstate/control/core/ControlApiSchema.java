@@ -60,7 +60,10 @@ public final class ControlApiSchema {
         bind(refs, "source.get", "SourceGet");
         bind(refs, "source.reveal-config", "SourceRevealConfig");
         bind(refs, "source.create", "SourceCreate");
+        bind(refs, "source.update", "SourceUpdate");
         bind(refs, "source.draft", "SourceDraft");
+        bind(refs, "source.schema", "SourceSchema");
+        bind(refs, "source.discover-schema", "SourceDiscoverSchema");
         bind(refs, "connection.test", "ConnectionTest");
         bind(refs, "connection.test-result", "ConnectionTestResult");
         bind(refs, "connection.discover-schema", "ConnectionDiscoverSchema");
@@ -70,6 +73,7 @@ public final class ControlApiSchema {
         bind(refs, "artifact.delete", "ArtifactDelete");
         bind(refs, "artifact.get", "ArtifactGet");
         bind(refs, "pipeline.list", "PipelineList");
+        bind(refs, "pipeline.preview", "PipelinePreview");
         bind(refs, "pipeline.start", "PipelineStart");
         bind(refs, "pipeline.start-checks", "PipelineStartChecks");
         bind(refs, "pipeline.stop", "PipelineStop");
@@ -140,14 +144,7 @@ public final class ControlApiSchema {
                                 "config", object(List.of(), Map.of(), true)),
                         false));
 
-        Map<String, Object> sourceProperties = new LinkedHashMap<>();
-        sourceProperties.put("id", id);
-        sourceProperties.put("metadata", object(List.of(), Map.of(
-                "labels", Map.of("type", "object", "additionalProperties", Map.of("type", "string")),
-                "description", string("Free-text Source description")), false));
-        sourceProperties.put("connector", string("Registered connector id"));
-        sourceProperties.put("config", object(List.of(), Map.of(), true));
-        sourceProperties.put("mode", enumString("snapshot", "cdc", "stream", "file", "api"));
+        Map<String, Object> sourceMode = enumString("snapshot", "cdc", "stream", "file", "api");
         Map<String, Object> table = object(List.of("type"), Map.of(
                 "type", enumString("literal", "regex", "spec"),
                 "name", string("Literal table name"),
@@ -155,25 +152,66 @@ public final class ControlApiSchema {
                 "filter", string("Row filter expression"),
                 "pk", array(string("Primary-key field name")),
                 "options", opaque), false);
-        sourceProperties.put("tables", array(table));
-        sourceProperties.put("options", opaque);
-        sourceProperties.put("srs", object(List.of(), Map.of(
+        Map<String, Object> sourceSrs = object(List.of(), Map.of(
                 "key", string("Shared Record Store key"),
                 "retention", string("Shared Record Store retention duration"),
                 "schemaEvolution", enumString("track", "ignore"),
                 "queryable", Map.of("type", "boolean"),
-                "enabled", Map.of("type", "boolean")), false));
-        sourceProperties.put("execution", execution());
+                "enabled", Map.of("type", "boolean")), false);
+        Map<String, Object> sourceExecution = execution();
+        Map<String, Object> sourceClearSecrets = array(string("Config secret field to clear"));
+
+        Map<String, Object> sourceProperties = new LinkedHashMap<>();
+        sourceProperties.put("id", id);
+        sourceProperties.put("metadata", sourceMetadata);
+        sourceProperties.put("connector", string("Registered connector id"));
+        sourceProperties.put("config", object(List.of(), Map.of(), true));
+        sourceProperties.put("mode", sourceMode);
+        sourceProperties.put("tables", array(table));
+        sourceProperties.put("options", opaque);
+        sourceProperties.put("srs", sourceSrs);
+        sourceProperties.put("execution", sourceExecution);
         sourceProperties.put("experimental", opaque);
-        sourceProperties.put("clearSecrets", array(string("Config secret field to clear")));
+        sourceProperties.put("clearSecrets", sourceClearSecrets);
         Map<String, Object> sourceRequest =
                 object(List.of("id", "connector", "config"), sourceProperties, false);
         pair(defs, "SourceCreate", sourceRequest, opaque);
+
+        Map<String, Object> sourceUpdateProperties = new LinkedHashMap<>();
+        sourceUpdateProperties.put("id", id);
+        sourceUpdateProperties.put("expectedContentHash",
+                string("Current Source contentHash from source_get, source_create, or artifact_get"));
+        Map<String, Object> sourceUpdateMetadata = withDescription(object(List.of(), Map.of(
+                "labels", nullable(Map.of("type", "object", "additionalProperties", Map.of("type", "string"))),
+                "description", nullable(Map.of("type", "string",
+                        "description", "Free-text Source description; pass null or empty string to clear"))), false),
+                "Updated Source metadata; omitted nested fields keep their current values. Pass null to clear metadata.");
+        sourceUpdateProperties.put("metadata", nullable(sourceUpdateMetadata));
+        sourceUpdateProperties.put("connector",
+                string("Registered connector id; omit to keep the current connector. Changing connector requires supplying config."));
+        sourceUpdateProperties.put("config", withDescription(object(List.of(), Map.of(), true),
+                "Updated connector connection settings including user-supplied credentials; required when "
+                        + "changing connector, or omit to keep current settings and secrets for the same "
+                        + "connector. When supplied for the same connector, omitted secret fields remain "
+                        + "preserved unless listed in clearSecrets."));
+        sourceUpdateProperties.put("mode", nullable(sourceMode));
+        sourceUpdateProperties.put("tables", nullable(array(table)));
+        sourceUpdateProperties.put("options", nullable(opaque));
+        sourceUpdateProperties.put("srs", nullable(sourceSrs));
+        sourceUpdateProperties.put("execution", nullable(sourceExecution));
+        sourceUpdateProperties.put("experimental", nullable(opaque));
+        sourceUpdateProperties.put("clearSecrets", sourceClearSecrets);
+        pair(defs, "SourceUpdate",
+                object(List.of("id", "expectedContentHash"), sourceUpdateProperties, false),
+                opaque);
+
         pair(defs, "SourceDraft", sourceRequest, object(
                 List.of("yaml"),
                 Map.of("yaml", string("Canonical tapstate/v1 Source YAML"),
                         "pipelineInputHint", string("Guidance for using a Source without a mode as a Pipeline input")),
                 false));
+        pair(defs, "SourceSchema", object(List.of("id"), Map.of("id", id), false), opaque);
+        pair(defs, "SourceDiscoverSchema", object(List.of("id"), Map.of("id", id), false), opaque);
 
         Map<String, Object> connectionProperties = new LinkedHashMap<>();
         connectionProperties.put("id", id);
@@ -234,6 +272,7 @@ public final class ControlApiSchema {
 
         Map<String, Object> pipelineId = object(List.of("id"), Map.of("id", id), false);
         pair(defs, "PipelineList", listRequest, opaque);
+        pair(defs, "PipelinePreview", pipelinePreviewRequest(draft, opaque), pipelinePreviewResult(opaque));
         // A start carries the answers to its start checks, and the definition they were given against.
         // Neither is required, because a start with nothing to answer is a bare one; answers without the
         // precondition are refused, because an answer belongs to the definition its report was evaluated on.
@@ -315,6 +354,62 @@ public final class ControlApiSchema {
                 opaque);
         defs.putAll(StorageOperationSchemas.definitions());
         return immutableMap(defs);
+    }
+
+    private static Map<String, Object> pipelinePreviewRequest(
+            Map<String, Object> draft, Map<String, Object> opaque) {
+        Map<String, Object> sampleId = new LinkedHashMap<>(string(
+                "Optional sample cache key to reuse sampled input rows across repeated previews"));
+        sampleId.put("maxLength", PipelinePreviewService.MAX_SAMPLE_ID_LENGTH);
+        Map<String, Object> drafts = new LinkedHashMap<>(array(draft));
+        drafts.put("maxItems", PipelinePreviewService.MAX_DRAFTS);
+        drafts.put("description", "Optional uncommitted tapstate/v1 YAML workspace drafts to preview without "
+                + "saving or applying. Omit or pass empty to preview the already-applied Pipeline identified "
+                + "by pipelineId using its stored definition and referenced Sources.");
+        Map<String, Object> draftModel = object(
+                List.of("nodeId", "revision"),
+                Map.of(
+                        "nodeId", string("Selected Builder draft node identifier"),
+                        "revision", positiveInteger("Selected Builder draft revision"),
+                        "candidate", withDescription(opaque, "Optional unsaved Builder draft candidate object")),
+                false);
+        Map<String, Object> properties = new LinkedHashMap<>();
+        properties.put("pipelineId", string("Identifier of the Pipeline to preview"));
+        properties.put("outputId", string(
+                "Target view or sync output identifier; optional when the Pipeline defines a single previewable output"));
+        properties.put("rootLimit", integer(1, PipelinePreviewService.MAX_ROOT_LIMIT,
+                "Maximum root rows to sample, capped by the server. Absent reads "
+                        + PipelinePreviewService.DEFAULT_ROOT_LIMIT
+                        + "; pass a smaller value such as 5-20 for concise previews."));
+        properties.put("sampleId", immutableMap(sampleId));
+        properties.put("drafts", immutableMap(drafts));
+        properties.put("draftModel", withDescription(draftModel, "Optional Builder draft model selection"));
+        return object(List.of("pipelineId"), properties, false);
+    }
+
+    private static Map<String, Object> pipelinePreviewResult(Map<String, Object> opaque) {
+        Map<String, Object> properties = new LinkedHashMap<>();
+        properties.put("status", withDescription(enumString("completed"), "Terminal preview run status"));
+        properties.put("runId", string("Preview run identifier"));
+        properties.put("pipelineId", string("Previewed Pipeline identifier"));
+        properties.put("candidateHash", string("Content hash of the compiled candidate closure"));
+        properties.put("outputId", string("Selected preview output identifier"));
+        properties.put("outputKind", withDescription(enumString("view", "sync"), "Selected preview output kind"));
+        properties.put("rootLimit", integer(1, PipelinePreviewService.MAX_ROOT_LIMIT,
+                "Effective root row sample limit"));
+        properties.put("consistency", string("Preview consistency guarantee"));
+        properties.put("rowCount", withDescription(nonNegativeInteger(),
+                "Number of output documents produced by the preview"));
+        properties.put("sample", withDescription(opaque,
+                "Bounded sampling statistics (sampleId, cacheHit, rootRows, inputRows, rootTruncated, etc.)"));
+        properties.put("result", withDescription(opaque,
+                "Preview output payload (format, documents, logicalDocuments, complete, rowCount, rootRows, "
+                        + "truncated, and optional models)"));
+        properties.put("steps", withDescription(array(opaque),
+                "Per-step execution trace summaries and bounded node samples"));
+        properties.put("identities", withDescription(array(opaque),
+                "Resolved target identity projections, when present"));
+        return object(List.of("status", "pipelineId", "rowCount", "steps"), properties, false);
     }
 
     private static Map<String, Object> historyRequest(Map<String, Object> id) {

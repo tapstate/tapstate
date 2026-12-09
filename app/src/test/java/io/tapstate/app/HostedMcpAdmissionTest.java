@@ -8,7 +8,6 @@ import io.tapstate.control.core.PipelineViewService;
 import io.tapstate.control.core.SourceProjectionService;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.hostedmcp.HostedMcpCredentialVerifier;
-import io.tapstate.hostedmcp.HostedMcpSourceProfiles;
 import java.time.Clock;
 import java.time.Instant;
 import java.util.List;
@@ -44,7 +43,7 @@ class HostedMcpAdmissionTest {
         var root = mock(StorageRoot.class, RETURNS_DEEP_STUBS);
         when(root.phase()).thenReturn(phase);
         when(root.runtime().business()).thenReturn(Optional.empty());
-        var access = new HostedMcpRuntimeConfiguration().hostedMcpAccess(root, HostedMcpSourceProfiles.empty());
+        var access = new HostedMcpRuntimeConfiguration().hostedMcpAccess(root);
 
         var failure = catchThrowable(() -> access.execute(READ_REQUEST, ControlOperations.SOURCE_LIST, Map.of()));
 
@@ -79,8 +78,7 @@ class HostedMcpAdmissionTest {
             ReflectionTestUtils.setField(business, "memberStorage", storage);
             var active = (AtomicBoolean) ReflectionTestUtils.getField(business, "active");
             active.set(true);
-            business.hostedMcpCall(READ_REQUEST, ControlOperations.SOURCE_LIST, Map.of(),
-                    HostedMcpSourceProfiles.empty(), Clock.systemUTC());
+            business.hostedMcpCall(READ_REQUEST, ControlOperations.SOURCE_LIST, Map.of(), Clock.systemUTC());
             verify(sources).list();
             clearInvocations(sources, bound);
 
@@ -90,8 +88,7 @@ class HostedMcpAdmissionTest {
                 when(storage.nodeActive()).thenReturn(false);
             }
             var failure = catchThrowable(() -> business.hostedMcpCall(
-                    READ_REQUEST, ControlOperations.SOURCE_LIST, Map.of(),
-                    HostedMcpSourceProfiles.empty(), Clock.systemUTC()));
+                    READ_REQUEST, ControlOperations.SOURCE_LIST, Map.of(), Clock.systemUTC()));
             assertThat(active).isTrue();
             assertThat(child.isActive()).isTrue();
             assertThat(failure).isInstanceOf(TapstateException.class);
@@ -101,7 +98,7 @@ class HostedMcpAdmissionTest {
     }
 
     @Test
-    void hostedMcpPropertiesBindsProfilesWithoutExposingSecretsInStrings() {
+    void hostedMcpPropertiesToleratesLegacyProfileBindingsWithoutExposingSecretsInStrings() {
         var profile = new HostedMcpProperties.SourceProfile();
         profile.setConnector("mysql");
         profile.setDescription("Pilot orders");
@@ -110,21 +107,112 @@ class HostedMcpAdmissionTest {
         properties.setEnabled(true);
         properties.setSourceProfiles(Map.of("pilot-mysql", profile));
 
-        HostedMcpSourceProfiles resolved = properties.toSourceProfiles();
-        assertThat(resolved.find("pilot-mysql")).isPresent().get().satisfies(entry -> {
-            assertThat(entry.connector()).isEqualTo("mysql");
-            assertThat(entry.toString()).doesNotContain("internal-secret-host", "super-secret-password");
-        });
+        assertThat(properties.isEnabled()).isTrue();
+        assertThat(properties.getSourceProfiles()).containsKey("pilot-mysql");
         assertThat(properties.toString()).doesNotContain("internal-secret-host", "super-secret-password");
         assertThat(profile.toString()).doesNotContain("internal-secret-host", "super-secret-password");
-        assertThat(resolved.toString()).doesNotContain("internal-secret-host", "super-secret-password");
-        assertThat(resolved.summaries().toString()).doesNotContain("internal-secret-host", "super-secret-password");
 
         var emptyProperties = new HostedMcpProperties();
         emptyProperties.setSourceProfiles(null);
         assertThat(emptyProperties.isEnabled()).isFalse();
         assertThat(emptyProperties.getSourceProfiles()).isEmpty();
-        assertThat(emptyProperties.toSourceProfiles().isEmpty()).isTrue();
+    }
+
+    @Test
+    void hostedMcpWriteExtensionsEnforcesWriteScopeDeadlineAndNarrowAllowlist() {
+        var root = mock(StorageRoot.class, RETURNS_DEEP_STUBS);
+        when(root.phase()).thenReturn(StorageRoot.Phase.SETUP_REQUIRED);
+        when(root.runtime().business()).thenReturn(Optional.empty());
+        var dispatcher = mock(org.springframework.beans.factory.ObjectProvider.class);
+        var servletContext = mock(org.springframework.beans.factory.ObjectProvider.class);
+        Clock fixed = Clock.fixed(Instant.parse("2026-12-09T00:00:00Z"), java.time.ZoneOffset.UTC);
+        @SuppressWarnings("unchecked")
+        var writeExtensions = new HostedMcpRuntimeConfiguration().hostedMcpWriteExtensions(
+                root, dispatcher, servletContext, fixed);
+
+        var readOnly = new HostedMcpCredentialVerifier.VerifiedRequest(
+                "user", "org", "cluster", "call-r", Set.of("workload:read"),
+                fixed.instant().plusSeconds(20));
+        var writeReq = new HostedMcpCredentialVerifier.VerifiedRequest(
+                "user", "org", "cluster", "call-w", Set.of("workload:read", "workload:write"),
+                fixed.instant().plusSeconds(20));
+        var expiredWrite = new HostedMcpCredentialVerifier.VerifiedRequest(
+                "user", "org", "cluster", "call-exp", Set.of("workload:read", "workload:write"),
+                fixed.instant());
+
+        assertThat(catchThrowable(() -> writeExtensions.execute(
+                readOnly, ControlOperations.SOURCE_DISCOVER_SCHEMA, Map.of("id", "orders"))))
+                .isInstanceOfSatisfying(TapstateException.class,
+                        err -> assertThat(err.code()).isEqualTo(ControlError.FORBIDDEN));
+        assertThat(catchThrowable(() -> writeExtensions.execute(
+                writeReq, ControlOperations.PIPELINE_START, Map.of("id", "orders"))))
+                .isInstanceOfSatisfying(TapstateException.class,
+                        err -> assertThat(err.code()).isEqualTo(ControlError.FORBIDDEN));
+        assertThat(catchThrowable(() -> writeExtensions.execute(
+                expiredWrite, ControlOperations.CONNECTION_TEST, Map.of("id", "orders"))))
+                .isInstanceOfSatisfying(TapstateException.class,
+                        err -> assertThat(err.code()).isEqualTo(ControlError.UNAUTHENTICATED));
+        assertThat(catchThrowable(() -> writeExtensions.execute(
+                writeReq, ControlOperations.SOURCE_DISCOVER_SCHEMA, Map.of("id", "orders"))))
+                .isInstanceOfSatisfying(TapstateException.class,
+                        err -> assertThat(err.code()).isEqualTo(ControlError.STORAGE_SETUP_REQUIRED));
+
+        // Read extensions enforce business availability and servlet availability cleanly.
+        var readExtensions = new HostedMcpRuntimeConfiguration().hostedMcpReadExtensions(
+                root, dispatcher, servletContext);
+        assertThat(catchThrowable(() -> readExtensions.execute(
+                readOnly, ControlOperations.CONNECTOR_LIST, Map.of())))
+                .isInstanceOfSatisfying(TapstateException.class,
+                        err -> assertThat(err.code()).isEqualTo(ControlError.STORAGE_SETUP_REQUIRED));
+
+        var readyRoot = mock(StorageRoot.class, RETURNS_DEEP_STUBS);
+        var bound = mock(StorageRuntime.Bound.class);
+        var nativeStorage = mock(NativeMemberStorage.class);
+        var membership = mock(ClusterMembershipGate.class);
+        when(nativeStorage.nodeActive()).thenReturn(true);
+        when(membership.businessEligible()).thenReturn(true);
+        try (var child = new GenericApplicationContext()) {
+            child.registerBean(ClusterMembershipGate.class, () -> membership);
+            child.refresh();
+            var business = new NativeBusinessContext(readyRoot, bound, child);
+            ReflectionTestUtils.setField(business, "context", child);
+            ReflectionTestUtils.setField(business, "memberStorage", nativeStorage);
+            ((AtomicBoolean) ReflectionTestUtils.getField(business, "active")).set(true);
+            when(readyRoot.runtime().business()).thenReturn(Optional.of(business));
+
+            // Missing DispatcherServlet / ServletContext fails closed with STORAGE_UNAVAILABLE.
+            var readWithMissingServlet = new HostedMcpRuntimeConfiguration().hostedMcpReadExtensions(
+                    readyRoot, dispatcher, servletContext);
+            assertThat(catchThrowable(() -> readWithMissingServlet.execute(
+                    readOnly, ControlOperations.CONNECTOR_LIST, Map.of())))
+                    .isInstanceOfSatisfying(TapstateException.class,
+                            err -> assertThat(err.code()).isEqualTo(ControlError.STORAGE_UNAVAILABLE));
+
+            // Non-active business context also fails closed with STORAGE_UNAVAILABLE.
+            when(nativeStorage.nodeActive()).thenReturn(false);
+            assertThat(catchThrowable(() -> readWithMissingServlet.execute(
+                    readOnly, ControlOperations.CONNECTOR_LIST, Map.of())))
+                    .isInstanceOfSatisfying(TapstateException.class,
+                            err -> assertThat(err.code()).isEqualTo(ControlError.STORAGE_UNAVAILABLE));
+
+            // Present DispatcherServlet + ServletContext dispatches in-process cleanly.
+            when(nativeStorage.nodeActive()).thenReturn(true);
+            var servlet = mock(org.springframework.web.servlet.DispatcherServlet.class);
+            var sc = mock(jakarta.servlet.ServletContext.class);
+            when(servlet.getServletConfig()).thenReturn(mock(jakarta.servlet.ServletConfig.class));
+            when(dispatcher.getIfAvailable()).thenReturn(servlet);
+            when(servletContext.getIfAvailable()).thenReturn(sc);
+            var readDispatched = new HostedMcpRuntimeConfiguration().hostedMcpReadExtensions(
+                    readyRoot, dispatcher, servletContext);
+            var result = readDispatched.execute(readOnly, ControlOperations.CONNECTOR_LIST, Map.of());
+            assertThat(result.error()).isFalse();
+
+            var writeDispatched = new HostedMcpRuntimeConfiguration().hostedMcpWriteExtensions(
+                    readyRoot, dispatcher, servletContext, fixed);
+            var writeResult = writeDispatched.execute(writeReq, ControlOperations.SOURCE_DISCOVER_SCHEMA,
+                    Map.of("id", "orders"));
+            assertThat(writeResult.error()).isFalse();
+        }
     }
 
     @Test
