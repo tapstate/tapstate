@@ -94,5 +94,17 @@
   "TS0300024": {
     "message": "Full validation cannot replay the script at {node} with bounded execution and emissions.",
     "solution": "Use a reproducible rule supported by validation, or wait until bounded script replay is available."
+  },
+  "TS0300025": {
+    "message": "The current table listing for {node} does not include {table}.",
+    "solution": "Check the selected namespace, table mapping and read permission, then evaluate again."
+  },
+  "TS0300026": {
+    "message": "Node {node} has no registered ordered query for table {table}.",
+    "solution": "Choose a connector with ordered full reads or select a method that can count the final records directly."
+  },
+  "TS0300027": {
+    "message": "Node {node} cannot read related rows from {table}.",
+    "solution": "Use a connector with complete relationship queries or an applicable full read, then evaluate again."
   }
 }

@@ -69,14 +69,15 @@ final class NativeValidationMetadata {
             var known=new HashSet<String>();for(var mapping:scope.selected.mappings())known.add(mapping.mapping().mappingId());
             for(var mapping:scope.selected.operatorMappings())known.add(mapping.mappingId());
             if(!known.containsAll(projections.keySet()))throw invalid("projectionMapping");
+            if (inspectMetadata && method == ValidationMethod.COUNT) scope.inspectDirectCounts(scope.selected.mappings());
             var sharedModels=new HashMap<ValidationTaskSpec.Table,Side>();
             for(var declared:scope.selected.mappings()){
                 scope.require();
                 if(method!=ValidationMethod.COUNT)NativeValidationPdkRows.requireStaticScope(scope.selected.output(declared.mapping().outputId()),declared);
-                if (!inspectMetadata) continue;
+                if (!inspectMetadata || method == ValidationMethod.COUNT) continue;
                 var projection=projections.get(declared.mapping().mappingId());
-                var source=scope.read(declared.mapping().source(),declared,projection==null?List.of():projection.source(),method==ValidationMethod.COUNT);
-                var target=scope.read(declared.mapping().target(),null,projection==null?List.of():projection.target(),method==ValidationMethod.COUNT);
+                var source=scope.read(declared.mapping().source(),declared,projection==null?List.of():projection.source());
+                var target=scope.read(declared.mapping().target(),null,projection==null?List.of():projection.target());
                 scope.results.add(new Mapping(declared.mapping().mappingId(),source,target));
                 if(method==ValidationMethod.FULL_COLUMN||projection==null){
                     if(source.model()!=null)sharedModels.put(physical(declared.mapping().source()),source);
@@ -101,10 +102,11 @@ final class NativeValidationMetadata {
         if(borrowed==null)throw new IllegalStateException("startup metadata retired");
         try(var scope=new Scope(borrowed,clock.instant().plusSeconds(4),method)){
             scope.artifactStore=saved.artifacts();
-            for(var declared:declarations){
-                var mapping=declared.mapping();
-                requireNativeCount(mapping.source(),scope.read(mapping.source(),declared,List.of(),true));
-                requireNativeCount(mapping.target(),scope.read(mapping.target(),null,List.of(),true));
+            scope.inspectDirectCounts(declarations);
+            for (int i = 0; i < declarations.size(); i++) {
+                var mapping = declarations.get(i).mapping();
+                requireNativeCount(mapping.source(), scope.results.get(i).source());
+                requireNativeCount(mapping.target(), scope.results.get(i).target());
             }
         }
     }
@@ -129,6 +131,8 @@ final class NativeValidationMetadata {
         private final Map<String,ConnectorRef> artifacts=new HashMap<>();private final List<Mapping> results=new ArrayList<>();
         private final Map<String,ValidationRelationEvidence> relations=new HashMap<>();
         private final Map<ValidationTaskSpec.Table,Optional<SchemaStore.TableObservation>> cachedModels = new HashMap<>();
+        private final Map<String,List<ValidationEvaluation.Input>> operatorInputs = new HashMap<>();
+        List<ValidationEvaluation.Input> inputs(String id) { require(); return operatorInputs.getOrDefault(id,List.of()); }
         private long artifactBytes,modelBytes,relationshipBytes;private boolean closed,returned;
         private Scope(ValidationMemberResources.Metadata frame,Instant deadline,ValidationMethod method){this.frame=frame;this.deadline=deadline;this.method=method;}
         void require(){
@@ -147,7 +151,8 @@ final class NativeValidationMetadata {
             relations.put(mapping,evidence);
         }
         private void inspectOperators(Map<ValidationTaskSpec.Table,Side> shared){
-            // Structural discovery may sample rows. No operator input triggers a connector probe here.
+            inspectOperatorInputs();
+            // Model discovery can sample rows. Only explicit metadata functions may probe an operator input.
             for(var mapping:selected.operatorMappings()){
                 require();
                 var output=selected.output(mapping.outputId());
@@ -181,6 +186,115 @@ final class NativeValidationMetadata {
                 var evidence = inputs.size() == tables.size() ? ValidationJoinPreflight.inspect(step, mapping, tables, inputs)
                         : withDiscovery(ValidationJoinPreflight.declarations(step, tables), tables);
                 retainRelations(mapping.mappingId(),evidence);
+            }
+        }
+        private void inspectOperatorInputs() {
+            var groups = new LinkedHashMap<String,Set<String>>();
+            var byMapping = new LinkedHashMap<String,List<ValidationTaskSpec.Table>>();
+            long bytes = 0;
+            for (var mapping : selected.operatorMappings()) {
+                var output = selected.output(mapping.outputId());
+                if (output.steps().values().stream().anyMatch(step -> step.body() instanceof io.tapstate.core.model.TransformBody.Js)) continue;
+                var tables = new LinkedHashSet<ValidationTaskSpec.Table>();
+                tables.add(physical(mapping.source()));
+                for (var route : output.routes()) {
+                    if (route.table() == null) continue;
+                    var resource = StoredArtifacts.requireSource(artifactStore,route.source());
+                    tables.add(physical(ValidationSelectedDeclarations.table(resource.id(),resource,route.table())));
+                }
+                var ordered = new ArrayList<>(tables);
+                ordered.add(physical(mapping.target()));
+                for (var table : ordered) {
+                    bytes += 512L + 2L * (table.sourceId().length() + table.table().length());
+                    if (bytes > 4L * 1024 * 1024) throw limit("operatorInputs");
+                    groups.computeIfAbsent(table.sourceId(), ignored -> new LinkedHashSet<>()).add(table.table());
+                }
+                byMapping.put(mapping.mappingId(), ordered);
+            }
+            var observed = new HashMap<String,PdkValidationCounts.Inputs>();
+            for (var group : groups.entrySet()) {
+                require();
+                if (group.getValue().size() > ValidationTaskSpec.MAX_MAPPINGS) throw limit("operatorTables");
+                var resource = StoredArtifacts.requireSource(artifactStore,group.getKey());
+                var facts = probeInputs(resource, group.getValue(), null);
+                for (var table : facts.tables().values()) for (var index : table.declaredKeys()) {
+                    for (var field : index.fields()) bytes += 128L + 2L*field.length();
+                }
+                if (bytes > 4L * 1024 * 1024) throw limit("operatorInputs");
+                observed.put(group.getKey(),facts);
+            }
+            for (var entry : byMapping.entrySet()) {
+                var inputs = new ArrayList<ValidationEvaluation.Input>();
+                for (var table : entry.getValue()) {
+                    var facts = observed.get(table.sourceId());
+                    var item = facts.tables().get(table.table());
+                    var resource = StoredArtifacts.requireSource(artifactStore,table.sourceId());
+                    var keys = item.declaredKeys().stream().map(index -> new ValidationEvaluation.Index(index.fields(),index.primary())).toList();
+                    String role = inputs.size() == entry.getValue().size()-1 ? "TARGET" : inputs.isEmpty() ? "SOURCE" : "DEPENDENCY";
+                    for (var index : keys) for (var field : index.fields()) bytes += 128L + 2L*field.length();
+                    if (bytes > 8L * 1024 * 1024) throw limit("operatorInputs");
+                    inputs.add(new ValidationEvaluation.Input(role,table.sourceId(),table.database(),table.schema(),table.table(),
+                            artifact(resource).contentHash(),item.present(),facts.partitionCount(),facts.batchCount(),
+                            facts.batchRead(),facts.advancedQuery(),facts.indexQuery(),keys,
+                            ValidationInputPlan.candidate(method,role,item.present(),facts)));
+                }
+                operatorInputs.put(entry.getKey(), List.copyOf(inputs));
+            }
+        }
+
+        private void inspectDirectCounts(List<ValidationDirectMappings.Declared> declarations) {
+            var groups = new LinkedHashMap<String,Set<String>>();
+            var selectors = new HashMap<String,List<ValidationDirectMappings.Declared>>();
+            for (var declared : declarations) {
+                var mapping = declared.mapping();
+                selectors.computeIfAbsent(mapping.source().sourceId(),key -> new ArrayList<>()).add(declared);
+                for (var table : List.of(mapping.source(),mapping.target())) {
+                    groups.computeIfAbsent(table.sourceId(),key -> new LinkedHashSet<>()).add(table.table());
+                }
+            }
+            var sides = new HashMap<String,Side>();
+            for (var group : groups.entrySet()) {
+                require();
+                var resource = StoredArtifacts.requireSource(artifactStore,group.getKey());
+                var selectedSources = selectors.getOrDefault(group.getKey(),List.of());
+                var facts = probeInputs(resource,group.getValue(),selectedSources);
+                var operation = facts.partitionCount() ? PdkValidationCounts.Operation.PARTITION_FILTER : null;
+                var capabilities = new PdkValidationCounts.Capabilities(operation,facts.batchRead(),facts.advancedQuery());
+                sides.put(group.getKey(),new Side(null,operation,artifact(resource).contentHash(),capabilities));
+            }
+            for (var declared : declarations) {
+                var mapping = declared.mapping();
+                results.add(new Mapping(mapping.mappingId(),sides.get(mapping.source().sourceId()),sides.get(mapping.target().sourceId())));
+            }
+        }
+
+        private PdkValidationCounts.Inputs probeInputs(SourceResource resource, Set<String> tables,
+                                                      List<ValidationDirectMappings.Declared> directSources) {
+            var ref = artifact(resource);
+            var connection = new ConnectionConfig(resource.id(), resource.connector(), resource.config());
+            var probe = member.admitProbe();
+            synchronized(this){if(closed){probe.close();throw invalid("scopeClosed");}active.add(probe);}
+            probe.released().whenComplete((ignored,failed)->{if(failed!=null)record(failed);synchronized(Scope.this){active.remove(probe);}releaseIfDone();});
+            try {
+                var reader = new PdkValidationCounts(connection, ref, new PdkValidationCounts.Request(tables.iterator().next()),
+                        () -> { require(); probe.require(); }, name -> {
+                            if (directSources != null) for (var declared : directSources)
+                                ValidationDirectMappings.requireObservedSourceTable(declared,name);
+                        });
+                var drained = new CompletableFuture<Void>();
+                try { probe.retain(()->{try{reader.close();}finally{if(reader.drained())drained.complete(null);}},reader.callExited(),drained); }
+                catch(RuntimeException|Error refused){closeUnsubmitted(reader,refused);throw refused;}
+                var call = probe.queryExecutor().submit(() -> {
+                    try {
+                        return directSources == null ? reader.inspectInputs(tables, method != ValidationMethod.COUNT)
+                                : reader.inspectRequiredTables(tables);
+                    }
+                    finally { if(reader.drained())drained.complete(null); }
+                });
+                return await(call);
+            } finally {
+                probe.close();
+                await(probe.released().toCompletableFuture());
             }
         }
         private ValidationRelationEvidence withDiscovery(ValidationRelationEvidence declaration, Map<String,ValidationTaskSpec.Table> tables) {
@@ -219,6 +333,10 @@ final class NativeValidationMetadata {
             return new ValidationRelationEvidence(result, declaration.findings());
         }
 
+        Optional<SchemaStore.TableObservation> modelFor(ValidationTaskSpec.Table table) {
+            if (schemas == null || method == ValidationMethod.COUNT) return Optional.empty();
+            return cachedModel(table);
+        }
         private Optional<SchemaStore.TableObservation> cachedModel(ValidationTaskSpec.Table table) {
             require();
             return cachedModels.computeIfAbsent(physical(table), key -> {
@@ -256,24 +374,14 @@ final class NativeValidationMetadata {
         }
         // Probe takes each original handle and its retry/drain receipts before worker submission.
         @SuppressWarnings("java:S2095")
-        private Side read(ValidationTaskSpec.Table side,ValidationDirectMappings.Declared selectedSource,List<String> fields,boolean nativeCount){
+        private Side read(ValidationTaskSpec.Table side,ValidationDirectMappings.Declared selectedSource,List<String> fields){
             require();
             var resource=StoredArtifacts.requireSource(artifactStore,side.sourceId());var artifact=artifact(resource);
-            var connection=nativeCount?new ConnectionConfig(resource.id(),resource.connector(),resource.config()):NativeValidationPdkRows.rowConnection(resource,artifact);
-            var probe=nativeCount?member.admitProbe():member.admitProbeWithConsumer();
+            var connection=NativeValidationPdkRows.rowConnection(resource,artifact);
+            var probe=member.admitProbeWithConsumer();
             synchronized(this){if(closed){probe.close();throw invalid("scopeClosed");}active.add(probe);}
             probe.released().whenComplete((ignored,failed)->{if(failed!=null)record(failed);synchronized(Scope.this){active.remove(probe);}releaseIfDone();});
             try{
-                if(nativeCount){
-                    var reader=new PdkValidationCounts(connection,artifact,new PdkValidationCounts.Request(side.table()),
-                            ()->{require();probe.require();},name->{if(selectedSource!=null)ValidationDirectMappings.requireObservedSourceTable(selectedSource,name);});
-                    var drained=new CompletableFuture<Void>();
-                    try{probe.retain(()->{try{reader.close();}finally{if(reader.drained())drained.complete(null);}},reader.callExited(),drained);}
-                    catch(RuntimeException|Error refused){closeUnsubmitted(reader,refused);throw refused;}
-                    var future=probe.queryExecutor().submit(()->{try{return reader.inspectCapabilities();}finally{if(reader.drained())drained.complete(null);}});
-                    var capabilities=await(future);require();
-                    return new Side(null,capabilities.nativeOperation(),artifact.contentHash(),capabilities);
-                }
                 var projection=method==ValidationMethod.FULL_COLUMN?List.<String>of():fields;
                 var reader=PdkValidationReads.inspect(connection,artifact,CanonicalHash.of(resource),side.table(),projection,
                         PdkValidationReads.ModelScope.STRUCTURAL,()->{require();probe.require();},probe.queryExecutor(),probe.decodeExecutor(),ROW);
@@ -323,7 +431,7 @@ final class NativeValidationMetadata {
             retiring.forEach(ValidationMemberResources.Probe::close);releaseIfDone();
         }
         private void releaseIfDone(){
-            boolean release;synchronized(this){release=closed&&!returned&&active.isEmpty();if(release){returned=true;selected=null;artifactStore=null;projections=Map.of();artifacts.clear();results.clear();relations.clear();cachedModels.clear();}}
+            boolean release;synchronized(this){release=closed&&!returned&&active.isEmpty();if(release){returned=true;selected=null;artifactStore=null;projections=Map.of();artifacts.clear();results.clear();relations.clear();cachedModels.clear();operatorInputs.clear();}}
             if(release){frame.close();var failed=failure.get();if(failed==null)released.complete(null);else released.completeExceptionally(failed);}
         }
     }

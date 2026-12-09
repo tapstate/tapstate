@@ -59,6 +59,13 @@ public final class ValidationErrorDefinitions {
     public static final ProductErrorDefinition FULL_REPLAY_UNAVAILABLE =
             DEFINITIONS.define(24, Severity.ERROR, Set.of("node"));
 
+    public static final ProductErrorDefinition FULL_TABLE_MISSING =
+            DEFINITIONS.define(25, Severity.ERROR, Set.of("node", "table"));
+    public static final ProductErrorDefinition FULL_KEY_STREAM_UNAVAILABLE =
+            DEFINITIONS.define(26, Severity.ERROR, Set.of("node", "table"));
+    public static final ProductErrorDefinition FULL_RELATION_READ_INCOMPLETE =
+            DEFINITIONS.define(27, Severity.ERROR, Set.of("node", "table"));
+
     private ValidationErrorDefinitions() {}
 
     public static List<ProductErrorDefinition> registered() {

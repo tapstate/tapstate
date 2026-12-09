@@ -11,6 +11,45 @@ import java.util.concurrent.atomic.AtomicInteger;
 import static org.assertj.core.api.Assertions.*;
 
 class ValidationMemberResourcesTest {
+    @Test void countAdmissionReservesThePeakBeforeOpeningAParentAndItsSequentialLookup() {
+        var hash = "a".repeat(64);
+        var key = List.of(new ValidationKeyBinding.Component(List.of("id"),ValidationKey.Kind.EXACT_NUMBER,Set.of("exact-number")));
+        var source = new ValidationTaskSpec.Table("input","source","db",null,"orders","model","codec");
+        var target = new ValidationTaskSpec.Table("sink","target","db",null,"orders","model","codec");
+        var child = new ValidationTaskSpec.Table("child","source","db",null,"lines","model","codec");
+        var relation = new ValidationOperatorBinding.Relation("line",null,List.of("lines"),ValidationOperatorBinding.Shape.ARRAY,
+                child,key,key,key,key,hash,hash);
+        var scan = new ValidationOperatorBinding.Side(ValidationOperatorBinding.Strategy.ORDERED_SCAN,key,hash,hash);
+        var nativeCount = new ValidationOperatorBinding.Side(ValidationOperatorBinding.Strategy.NATIVE_COUNT,List.of(),hash,hash);
+        var nested = new ValidationOperatorBinding.Relation("allocation","line",List.of("lines","allocations"),
+                ValidationOperatorBinding.Shape.ARRAY,child,key,key,key,key,hash,hash);
+        var sibling = new ValidationOperatorBinding.Relation("return",null,List.of("returns"),
+                ValidationOperatorBinding.Shape.ARRAY,child,key,key,key,key,hash,hash);
+        var binding = new ValidationOperatorBinding(scan,nativeCount,List.of(),List.of(relation,nested,sibling),List.of());
+        var mappings = List.of(new ValidationTaskSpec.Mapping("orders",ValidationTaskSpec.OutputKind.SYNC,"sink",source,target,null,binding));
+        var task = new ValidationTaskSpec("flow",Map.of("flow",hash,"source",hash,"target",hash),1,"rules",mappings);
+        var spec = new ValidationRunSpec(task,ValidationMode.FULL,ValidationMethod.COUNT);
+        var required = NativeValidationOwnerReservations.executionBudget(spec,1);
+        assertThat(required.workers()).isEqualTo(15);
+        assertThat(required.reads()).isEqualTo(3);
+        assertThat(required.connections()).isEqualTo(3);
+        try (var process = new ValidationMemberResources()) {
+            var member = process.bind("cluster","node","boot",4,()->{});
+            int capacity = member.snapshot().data().capacity().workers();
+            try (var occupied = member.reserve(new ValidationLocalBudget.Amount(0,capacity-required.workers()+1,0,0),0)) {
+                assertThatThrownBy(() -> member.reserve(required,1)).isInstanceOfSatisfying(TapstateException.class,
+                        failure -> assertThat(failure.code()).isEqualTo(ValidationError.VALUE_LIMIT_EXCEEDED));
+                assertThat(member.snapshot().processReserved().reads()).isZero();
+                assertThat(member.snapshot().processors()).isZero();
+            }
+            try (var occupied = member.reserve(new ValidationLocalBudget.Amount(0,capacity-required.workers(),0,0),0);
+                 var granted = member.reserve(required,1)) {
+                assertThat(member.snapshot().processReserved().workers()).isEqualTo(capacity);
+            }
+            assertThat(member.snapshot().processReserved().isEmpty()).isTrue();
+        }
+    }
+
     @Test void aFencedQueuedControlReportsItsFailureWithoutEscapingTheWorker() throws Exception {
         var entered = new CountDownLatch(4);
         var release = new CountDownLatch(1);

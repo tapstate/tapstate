@@ -64,13 +64,26 @@ public abstract class ValidationEvaluation implements AutoCloseable {
     }
     /** Definition provenance for a replay that still requires its own execution gate. */
     public record ReplayRule(String node,String kind,String digest) {}
+    /** Registered functions and positively observed index declarations for one physical input. */
+    public record Index(List<String> fields, boolean primary) {
+        public Index { fields = List.copyOf(fields); }
+    }
+    public record Input(String role, String sourceId, String database, String schema, String table,
+                        String artifactHash, Boolean present, boolean partitionCount, boolean batchCount,
+                        boolean batchRead, boolean advancedQuery, boolean indexQuery, List<Index> declaredKeys, String readCandidate) {
+        public Input { declaredKeys = List.copyOf(declaredKeys); }
+    }
     public record Mapping(String id,Side source,Side target,Readiness readiness,List<Finding> findings,List<Relation> relations,
-                          List<ReplayRule> replayRules) {
+                          List<ReplayRule> replayRules,List<Input> inputs) {
         public Mapping(String id,Side source,Side target) { this(id,source,target,Readiness.NOT_CHECKED,List.of()); }
         public Mapping(String id,Side source,Side target,Readiness readiness,List<Finding> findings) {
-            this(id,source,target,readiness,findings,List.of(),List.of());
+            this(id,source,target,readiness,findings,List.of(),List.of(),List.of());
         }
-        public Mapping { findings=List.copyOf(findings);relations=List.copyOf(relations);replayRules=List.copyOf(replayRules); }
+        public Mapping(String id, Side source, Side target, Readiness readiness, List<Finding> findings,
+                       List<Relation> relations, List<ReplayRule> replayRules) {
+            this(id, source, target, readiness, findings, relations, replayRules, List.of());
+        }
+        public Mapping { findings=List.copyOf(findings);relations=List.copyOf(relations);replayRules=List.copyOf(replayRules);inputs=List.copyOf(inputs); }
     }
     public record View(String method,String configurationRevision,String mappingRevision,String fingerprint,List<Mapping> mappings,
             String premise,String conclusionScope,ValidationOperation.Context context) {

@@ -71,6 +71,7 @@ final class ValidationSelectedDeclarations {
                         route.source().equals(choice.sourceId())&&(route.table()==null||route.table().equals(choice.table())))){
                     throw invalid("sourceTableScope");
                 }
+                requireOutputRoot(inspection,choice,artifacts);
                 if(!operatorScopes.add(List.of(choice.outputId(),choice.sourceId(),choice.table())))throw invalid("duplicateOperatorScope");
                 operators.add(mapping);
             } else draft.add(mapping);
@@ -83,6 +84,24 @@ final class ValidationSelectedDeclarations {
         }
         return new ValidationSelectedDeclarations(original,artifacts,mappings,inspections,operators);
     }
+    private static void requireOutputRoot(ValidationDeclarations.Inspection output, Choice choice, ArtifactStore artifacts) {
+        var step = singleOperator(output).orElse(null);
+        if (step == null) return;
+        String alias;
+        if (step.body() instanceof TransformBody.Nest nest) {
+            alias = nest.root().from();
+        } else if (step.body() instanceof TransformBody.Join join) {
+            try {
+                alias = io.tapstate.core.sql.SqlFrontEnd.factSource(join.sql()).declared();
+            } catch (io.tapstate.core.sql.SqlFrontEndException unresolved) {
+                return;
+            }
+        } else return;
+        var root = physicalAliases(output,step,artifacts).map(tables -> tables.get(alias)).orElse(null);
+        if (root != null && (!root.sourceId().equals(choice.sourceId()) || !root.table().equals(choice.table())))
+            throw invalid("sourceTableScope");
+    }
+
     static Optional<Step.Inline> singleOperator(ValidationDeclarations.Inspection output) {
         if(output.view()!=null||!output.pending().isEmpty()||output.steps().size()!=1)return Optional.empty();
         return output.steps().values().stream().findFirst();

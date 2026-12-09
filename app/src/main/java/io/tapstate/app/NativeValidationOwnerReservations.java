@@ -601,7 +601,35 @@ final class NativeValidationOwnerReservations implements ValidationOwnerRouter.L
     private static boolean needsQuota(ValidationRunSpec spec){return spec.mode()!=ValidationMode.FULL||spec.method()!=ValidationMethod.COUNT;}
     private ValidationLocalBudget.Amount envelope(ValidationTaskStore.Snapshot saved, ValidationRunSpec spec) {
         int tables = spec.mode() == ValidationMode.FULL ? Math.min(saved.settings().full().maxConcurrentTables(), spec.task().mappings().size()) : 1;
+        return executionBudget(spec, tables);
+    }
+
+    static ValidationLocalBudget.Amount executionBudget(ValidationRunSpec spec, int tables) {
         boolean count = spec.method() == ValidationMethod.COUNT;
+        if (count) {
+            int cursors = 0;
+            for (var mapping : spec.task().mappings()) {
+                var binding = mapping.operator();
+                if (binding == null) continue;
+                if (binding.target().strategy() == ValidationOperatorBinding.Strategy.ORDERED_SCAN) cursors = Math.max(cursors,1);
+                if (binding.source().strategy() == ValidationOperatorBinding.Strategy.ORDERED_SCAN) {
+                    // A recursive lookup retains its parent until the child returns. Siblings are serial.
+                    var depth = new HashMap<String,Integer>();
+                    cursors = Math.max(cursors,1);
+                    for (var relation : binding.relations()) {
+                        int parent = relation.parentId() == null ? 1 : depth.get(relation.parentId());
+                        depth.put(relation.id(), parent + 1);
+                        cursors = Math.max(cursors, parent + 1);
+                    }
+                }
+            }
+            if (cursors > 0) {
+                // Each reader retains two worker slots and dispatches a query and a decoder.
+                int slots = Math.multiplyExact(Math.max(2,cursors),tables);
+                return new ValidationLocalBudget.Amount(Math.multiplyExact((16L + 16L * cursors) * 1024 * 1024, tables),
+                        Math.multiplyExact(3 + 4 * cursors,tables),slots,slots);
+            }
+        }
         // Scalar plans still retain their fixed metadata and independently admitted connector buffers.
         return new ValidationLocalBudget.Amount(Math.multiplyExact(count ? 32L * 1024 * 1024 : 64L * 1024 * 1024, tables),
                 Math.multiplyExact(count ? 3 : 20, tables), Math.multiplyExact(count ? 2 : 8, tables), Math.multiplyExact(count ? 2 : 8, tables));

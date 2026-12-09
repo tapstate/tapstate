@@ -29,11 +29,15 @@ class NativeValidationApiIT {
     @Container static final MongoDBContainer MONGO=NativeValidationOwnerReservationsIT.MONGO;
     @TempDir Path work;
     @Test @Timeout(120) void fullMethodsAndObservedDifferencesUseTheActiveChildAndRealRegisteredPdk()throws Exception{
-        verify(false);
+        verify(false, false);
     }
 
     @Test @Timeout(90) void uriOnlyCountUsesTheRegisteredPdkWithoutAnArtifactCapabilityOverride() throws Exception {
-        verify(true);
+        verify(true, false);
+    }
+
+    @Test @Timeout(120) void operatorPreflightTracksIndexChangesWithoutReadingBusinessRows() throws Exception {
+        verify(false, true);
     }
 
     private void verifyOperatorGate(ArtifactStore artifacts,RestClient http,String write,
@@ -71,6 +75,29 @@ class NativeValidationApiIT {
             assertThat(denied.getValue().get("finding").toString()).contains("TS0300020");
             assertThat(tasks.read(flow.id(),task)).isEmpty();
         }
+        var missing = new PipelineResource("missing_target_flow",null,List.of(SourceRef.spec("validation_input",false)),
+                List.of(step),null,new ServeBlock.Inline("serve",FromRef.literal("filtered"),List.of(
+                new SyncElement("out","validation_target",null,new RenameSpec(null,null,"missing_",null),null)),null,null),null,null);
+        artifacts.create(missing);
+        var draft = Map.of("pipelineId",missing.id(),"taskId","missing_target","expectedRevision","0","method","COUNT",
+                "mappings",List.of(Map.of("mappingId","orders","outputId","out","sourceId","validation_input","table","orders")),
+                "confirmations",Map.of());
+        var evaluated = http.post().uri("/api/validation:evaluate").header("Authorization","Bearer "+write)
+                .contentType(MediaType.APPLICATION_JSON).body(draft).retrieve().body(Map.class);
+        var unavailable = (Map<?,?>)((List<?>)evaluated.get("mappings")).getFirst();
+        assertThat(unavailable.get("readiness")).isEqualTo("UNAVAILABLE");
+        var reason = Map.of("code",ValidationError.FULL_TABLE_MISSING.code(),
+                "params",Map.of("node","validation_target","table","missing_orders"));
+        assertThat((List<Map>)unavailable.get("findings")).contains(reason);
+        var rejected = http.post().uri("/api/validation:save").header("Authorization","Bearer "+write)
+                .contentType(MediaType.APPLICATION_JSON).body(Map.of("input",draft,"fingerprint","a".repeat(64),
+                        "commandId",UUID.randomUUID().toString(),"historyLimit",10,"scheduleEnabled",false))
+                .exchange((request,response)->{
+                    assertThat(response.getStatusCode().value()).isEqualTo(409);
+                    return response.bodyTo(Map.class);
+                });
+        assertThat(rejected).containsEntry("finding",reason).containsEntry("outcome","PRECHECK_REQUIRED");
+        assertThat(tasks.read(missing.id(),"missing_target")).isEmpty();
         assertThat(child.getBean(com.hazelcast.core.HazelcastInstance.class).getJet().getJobs()).hasSize(before);
     }
 
@@ -102,6 +129,8 @@ class NativeValidationApiIT {
                 .contentType(MediaType.APPLICATION_JSON).body(Map.of("id","validation_nest_input","connectorId",connector,
                         "settings",Map.of("uri",MONGO.getReplicaSetUrl(sourceDb),"isUri",true))).retrieve().body(Map.class);
         assertThat(discovery.get("tables")).isInstanceOf(List.class);
+        var indexName = source.getCollection("nest_lines").createIndex(new Document("local_id",1).append("order_id",1),
+                new com.mongodb.client.model.IndexOptions().unique(true));
         var sink=data.getDatabase(targetDb);
         source.runCommand(new Document("profile",2));
         sink.runCommand(new Document("profile",2));
@@ -132,6 +161,27 @@ class NativeValidationApiIT {
                 }
                 var mapping=(Map<?,?>)((List<?>)result.get("mappings")).getFirst();
                 assertThat(mapping.get("readiness")).isEqualTo("WRITE_DISABLED");
+                var facts = (List<Map<String,Object>>) mapping.get("inputs");
+                assertThat(facts).hasSize(5).allSatisfy(inputTable -> {
+                    assertThat(inputTable.get("present")).isEqualTo(true);
+                    assertThat(inputTable.get("advancedQuery")).isEqualTo(true);
+                    assertThat(inputTable.get("artifactHash").toString()).matches("[0-9a-f]{64}");
+                });
+                var targetInput = facts.getLast();
+                assertThat(targetInput.get("readCandidate")).isEqualTo(method.equals("COUNT") ? "NATIVE_COUNT" : "ORDERED_SCAN");
+                if (!method.equals("COUNT")) {
+                    assertThat((String)((Map<?,?>)mapping.get("source")).get("modelVersion")).startsWith("discovery:");
+                }
+                var linesInput = facts.stream().filter(item -> "nest_lines".equals(item.get("table"))).findFirst().orElseThrow();
+                var observedIndexes = (List<Map<String,Object>>)linesInput.get("declaredKeys");
+                if (method.equals("UNIQUE_KEY")) {
+                    assertThat(observedIndexes).anySatisfy(index -> assertThat(index.get("fields")).isEqualTo(List.of("local_id","order_id")));
+                    source.runCommand(new Document("profile",0));
+                    source.getCollection("nest_lines").dropIndex(indexName);
+                    source.runCommand(new Document("profile",2));
+                } else {
+                    assertThat(observedIndexes).noneSatisfy(index -> assertThat(index.get("fields")).isEqualTo(List.of("local_id","order_id")));
+                }
                 assertThat((List<?>)mapping.get("relations")).hasSize(3);
                 var relations=new HashMap<List<?>,Map<?,?>>();
                 for(var item:(List<?>)mapping.get("relations")){
@@ -174,8 +224,11 @@ class NativeValidationApiIT {
                     .map(row->row.get("command",Document.class)).filter(Objects::nonNull).toList();
             var operations=commands.stream().filter(command->command.values().stream()
                     .anyMatch(value->value instanceof String name&&tables.contains(name))).toList();
-            assertThat(operations).as("preflight must not run business or discovery reads on the operator tables").isEmpty();
-            System.out.println("Validation operator preflight commands on its business tables: " + operations.size());
+            assertThat(operations).hasSize(database == source ? 10 : 3).allSatisfy(command -> {
+                assertThat(command).containsKey("listIndexes");
+                assertThat(command.getString("listIndexes")).isNotIn("inventory","checked_inventory");
+            });
+            System.out.println("Validation metadata-only index inspections: " + operations.size());
         }
     }
 
@@ -217,7 +270,7 @@ class NativeValidationApiIT {
         }
     }
 
-    private void verify(boolean countOnly) throws Exception {
+    private void verify(boolean countOnly, boolean operatorOnly) throws Exception {
         var storage=NativeAppStorage.createOnPremWithAdmin(MONGO,"validation_http","admin","validation-password");
         try(var schema=io.tapstate.adapters.mongostore.MongoConfigurationDomain.prepareValidationSchema(
                 new io.tapstate.adapters.mongostore.MongoConnectionSettings(storage.configurationUri(),null,Duration.ofSeconds(5)),storage.clusterId(),UUID.randomUUID());
@@ -260,6 +313,11 @@ class NativeValidationApiIT {
                 assertThat(http.post().uri("/api/validation:evaluate").header("Authorization","Bearer "+token).contentType(MediaType.APPLICATION_JSON).body(input)
                         .<Integer>exchange((request,response)->response.getStatusCode().value())).isEqualTo(403);
                 var write=child.getBean(TokenService.class).create(Scope.WRITE);
+                if (operatorOnly) {
+                    verifyOperatorGate(artifacts,http,write,child);
+                    verifyNestPreflight(artifacts,http,write,connector,observer,sourceDb,targetDb);
+                    return;
+                }
                 var response=http.post().uri("/api/validation:evaluate").header("Authorization","Bearer "+write).contentType(MediaType.APPLICATION_JSON).body(input)
                         .retrieve().toEntity(Map.class);var evaluated=response.getBody();assertThat(evaluated).isNotNull();
                 assertThat(response.getHeaders().getCacheControl()).isEqualTo("no-store");assertThat(evaluated.get("fingerprint")).isInstanceOf(String.class);
@@ -331,8 +389,6 @@ class NativeValidationApiIT {
                 assertThat(report).containsEntry("method","COUNT").containsEntry("result","COMPLETE_NO_ISSUES_OBSERVED").containsEntry("physicalDrain","UNKNOWN").containsEntry("premiseVerifiedBySystem",false);
                 var counts=(List<?>)report.get("counts");var count=(Map<?,?>)counts.getFirst();assertThat(count.get("source")).isEqualTo("1");assertThat(count.get("target")).isEqualTo("1");assertThat(count.get("difference")).isEqualTo("0");
                 if (countOnly) return;
-                verifyOperatorGate(artifacts,http,write,child);
-                verifyNestPreflight(artifacts,http,write,connector,observer,sourceDb,targetDb);
                 var occupied=ValidationMetadataSlots.acquire(child.getBean(ValidationMemberResources.Member.class),4,Duration.ofSeconds(2));
                 try{
                     assertThat(http.post().uri("/api/validation:progress").header("Authorization","Bearer "+token).contentType(MediaType.APPLICATION_JSON).body(operation)

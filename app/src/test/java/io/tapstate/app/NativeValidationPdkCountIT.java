@@ -8,6 +8,9 @@ import io.tapstate.core.model.*;
 import io.tapstate.core.model.canonical.CanonicalHash;
 import io.tapstate.core.validation.*;
 import io.tapstate.runtime.engine.validation.ValidationProcessorRegistry;
+import io.tapstate.runtime.engine.validation.ValidationCountScan;
+import io.tapstate.runtime.engine.validation.ValidationFullScan;
+import io.tapstate.runtime.engine.validation.ValidationLocalBudget;
 import io.tapstate.spi.store.*;
 import io.tapstate.testsupport.RequiresDocker;
 import java.nio.file.Files;
@@ -39,6 +42,128 @@ class NativeValidationPdkCountIT {
     @Test @Timeout(180) void mysqlSavedMappingsRunThroughTheProductionFullColumnFactory()throws Exception{verify(true,ValidationMethod.FULL_COLUMN);}
     @Test @Timeout(180) void postgresSavedMappingsRunThroughTheProductionFullColumnFactory()throws Exception{verify(false,ValidationMethod.FULL_COLUMN);}
     @Test @Timeout(180) void canonicalLookingStringsCannotPassAsNativeGeneratedIdentifiers()throws Exception{verify(true,ValidationMethod.FULL_COLUMN,true);}
+    @Test @Timeout(120)
+    void lostReceiptAfterBothOrderedScansCannotRereadOrCompleteTheTable() throws Exception {
+        var artifact = artifact("mongodb");
+        try (var f = new NativeValidationOwnerReservationsIT.Fixture();
+             var runs = new NativeValidationRuns(f.owners, f.resources, f.process, f.timers);
+             var registry = new ValidationProcessorRegistry(f.member, () -> {})) {
+            var spec = new ValidationRunSpec(f.comparison, ValidationMode.FULL, ValidationMethod.COUNT);
+            var mapping = f.comparison.mappings().getFirst();
+            var source = seedScan(f, mapping.source(), 350);
+            var target = seedScan(f, mapping.target(), 349);
+            var request = f.request("FULL", 1);
+            var accepted = f.owners.reserve(request);
+            assertThat(accepted.outcome()).isEqualTo(ValidationOwnerRouter.Outcome.ACCEPTED);
+            var identity = new ValidationRunIdentity(accepted.owner(), "task", request.run(), ValidationMode.FULL,
+                    spec.fingerprint(), 1, "rules");
+            var start = new ValidationReportAdmission.Start(f.task, 1, 1, request.command().toString(), identity);
+            var reservation = f.owners.take(start);
+            var access = reservation.access();
+            var store = access.results();
+            var committed = new java.util.concurrent.atomic.AtomicReference<ValidationResultStore.CountWrite>();
+            var calls = new java.util.concurrent.atomic.AtomicInteger();
+            var intercepted = org.mockito.Mockito.mock(ValidationResultStore.class, org.mockito.AdditionalAnswers.delegatesTo(store));
+            org.mockito.Mockito.doAnswer(invocation -> {
+                ValidationResultStore.CountWrite write = invocation.getArgument(0);
+                assertThat(store.publishCount(write)).isEqualTo(ValidationResultStore.Publication.APPLIED);
+                assertThat(committed.compareAndSet(null, write)).isTrue();
+                throw new io.tapstate.core.common.TapstateException(ValidationError.READ_FAILED,Map.of("table","lost-count-receipt"),null);
+            }).when(intercepted).publishCount(org.mockito.Mockito.any());
+            var fault = org.mockito.Mockito.mock(io.tapstate.adapters.mongostore.MongoConfigurationDomain.ValidationAccess.class,
+                    org.mockito.AdditionalAnswers.delegatesTo(access));
+            org.mockito.Mockito.doReturn(intercepted).when(fault).results();
+            reservation.access = fault;
+            var scanSide = new ValidationOperatorBinding.Side(ValidationOperatorBinding.Strategy.ORDERED_SCAN,
+                    mapping.keys().source(),artifact.contentHash(),"b".repeat(64));
+            var binding = new ValidationOperatorBinding(scanSide,scanSide,List.of(),List.of(),List.of());
+            var selected = new ValidationTaskSpec.Mapping(mapping.mappingId(),mapping.outputKind(),mapping.outputId(),
+                    mapping.source(),mapping.target(),null,binding);
+            var scanTask = new ValidationTaskSpec("flow",spec.task().dependencyHashes(),1,"rules",List.of(selected));
+            var scanSpec = new ValidationRunSpec(scanTask, ValidationMode.FULL, ValidationMethod.COUNT);
+            reservation.dataEnvelope = NativeValidationOwnerReservations.executionBudget(scanSpec,1);
+            // The isolated plan uses real readers under the original job. No saved scan is enabled by this fixture.
+            runs.start(start, new NativeValidationFullJob(reservation, registry, f.member, f.process, runs,
+                    original -> new NativeValidationFullJob.Plan() {
+                private volatile boolean closed;
+                public List<ValidationFullScan.Mapping> mappings() { throw new AssertionError("unexpected root publication"); }
+                public List<ValidationCountScan.Mapping> counts() {
+                    return List.of(new ValidationCountScan.Mapping(mapping.mappingId(),
+                            guard -> scanCount(source, mapping.source(), artifact, original, calls, guard),
+                            guard -> scanCount(target, mapping.target(), artifact, original, calls, guard)));
+                }
+                public void close() { closed = true; }
+                public boolean drained() { return closed; }
+            }));
+            var reference = new ValidationReports.Reference("flow","task",ValidationMode.FULL,identity.runId(),f.task.generation(),1);
+            org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(60)).until(() ->
+                    access.reports().find(reference).filter(row -> row.closed() && row.terminal()!=null).isPresent());
+            var report = access.reports().find(reference).orElseThrow();
+            assertThat(committed.get()).as("original report failure: %s",report.failure()).isNotNull();
+            var check = committed.get().check();
+            assertThat(check.sourceCount()).isEqualTo(350);
+            assertThat(check.targetCount()).isEqualTo(349);
+            assertThat(report.terminal()).isEqualTo(ValidationRunState.FAILED);
+            assertThat(report.counts()).containsExactly(check);
+            assertThat(calls).hasValue(2);
+            assertThat(report.rootCount()).isZero();
+            assertThat(f.member.getJet().getJobs()).hasSize(1);
+            NativeValidationFullJobIT.await(() -> f.resources.snapshot().metadataFrames()==0 && f.resources.snapshot().processReserved().isEmpty());
+        }
+    }
+
+    private static SourceResource seedScan(NativeValidationOwnerReservationsIT.Fixture f, ValidationTaskSpec.Table table, int count) {
+        String database = "receipt_" + f.suffix + "_" + table.sourceId();
+        var collection = f.raw.getDatabase(database).getCollection(table.table());
+        collection.insertMany(java.util.stream.LongStream.rangeClosed(1,count).mapToObj(id -> new Document("id",id)).toList());
+        return new SourceResource(table.sourceId(),null,"mongodb",Map.of("uri",MONGO.getReplicaSetUrl(database),"isUri",true),
+                SourceMode.SNAPSHOT,List.of(TableRef.literal(table.table())),null,null);
+    }
+
+    private static ValidationCountScan.Scalar scanCount(SourceResource source, ValidationTaskSpec.Table table,
+            ConnectorRef artifact, NativeValidationOwnerReservations.Reservation original,
+            java.util.concurrent.atomic.AtomicInteger calls, Runnable guard) {
+        guard.run();
+        calls.incrementAndGet();
+        var connection = new ConnectionConfig(source.id(),source.connector(),source.config());
+        var limits = new ValidationValues.Limits(64 * 1024,8192,32);
+        var key = new ValidationKeyBinding.Component(List.of("id"),ValidationKey.Kind.EXACT_NUMBER,Set.of("exact-number"));
+        var query = original.resources().queryExecutor();
+        var decode = original.resources().decodeExecutor();
+        try (var lease = original.resources().budget().reserve(new ValidationLocalBudget.Amount(16L * 1024 * 1024,2,1,1))) {
+            PdkValidationReads.Binding binding;
+            try (var metadata = PdkValidationReads.inspect(connection,artifact,CanonicalHash.of(source),table.table(),
+                    List.of("id"),guard,query,decode,limits)) {
+                binding = metadata.result().binding();
+                metadata.close();
+                metadata.workersExited().toCompletableFuture().join();
+                metadata.rowsReleased().toCompletableFuture().join();
+                metadata.cleanupCompleted().toCompletableFuture().join();
+            }
+            var begin = java.time.Instant.now();
+            long count = 0;
+            var reader = PdkValidationReads.scan(connection,artifact,CanonicalHash.of(source),table.table(),binding,
+                    List.of(key),false,guard,query,decode,2,limits);
+            try (reader) {
+                while (true) {
+                    guard.run();
+                    var next = reader.next();
+                    if (next.isEmpty()) break;
+                    try (var row = next.orElseThrow()) {
+                        assertThat(row.values().fields()).containsKey("id");
+                        count = Math.incrementExact(count);
+                    }
+                }
+            } finally {
+                reader.workersExited().toCompletableFuture().join();
+                reader.rowsReleased().toCompletableFuture().join();
+                PdkValidationReads.cleanupCompleted(reader).toCompletableFuture().join();
+            }
+            return new ValidationCountScan.Scalar(table,count,new ValidationCheckEvent.ReadBoundary(
+                    UUID.randomUUID().toString(),"ordered-scan",begin,java.time.Instant.now()));
+        }
+    }
+
     private void verify(boolean mysql,ValidationMethod method)throws Exception{
         verify(mysql,method,false);
     }

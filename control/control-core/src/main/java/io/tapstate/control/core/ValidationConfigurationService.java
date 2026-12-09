@@ -29,7 +29,12 @@ public final class ValidationConfigurationService {
             String countOperation,List<Field> fields,List<Candidate> candidates,boolean pipelineWriteKeyUnknown) {}
     public record Finding(String code,Map<String,String> params) {}
     public record Mapping(String id,Side source,Side target,String readiness,List<Finding> findings,
-                          List<ValidationEvaluation.Relation> relations,List<ValidationEvaluation.ReplayRule> replayRules) {}
+                          List<ValidationEvaluation.Relation> relations,List<ValidationEvaluation.ReplayRule> replayRules,List<ValidationEvaluation.Input> inputs) {
+        public Mapping(String id, Side source, Side target, String readiness, List<Finding> findings,
+                       List<ValidationEvaluation.Relation> relations, List<ValidationEvaluation.ReplayRule> replayRules) {
+            this(id,source,target,readiness,findings,relations,replayRules,List.of());
+        }
+    }
     public record View(String method,String configurationRevision,String mappingRevision,String fingerprint,String comparisonFingerprint,List<Mapping> mappings,
             String premise,String conclusionScope,ValidationExecutionService.Context context) {}
     /** Owns all projected metadata until HTTP serialization has completed or failed. */
@@ -39,7 +44,7 @@ public final class ValidationConfigurationService {
             view=new View(value.method(),value.configurationRevision(),value.mappingRevision(),value.fingerprint(),owner.comparison().map(ValidationTaskSpec::fingerprint).orElse(null),value.mappings().stream()
                     .map(mapping->new Mapping(mapping.id(),side(mapping.source()),side(mapping.target()),mapping.readiness().name(),
                             mapping.findings().stream().map(finding->new Finding(finding.code(),finding.params())).toList(),
-                            mapping.relations(),mapping.replayRules())).toList(),value.premise(),value.conclusionScope(),ValidationExecutionService.Context.from(value.context()));}
+                            mapping.relations(),mapping.replayRules(),mapping.inputs())).toList(),value.premise(),value.conclusionScope(),ValidationExecutionService.Context.from(value.context()));}
         public View view(){owner.requireCurrent();return view;}
         @Override public void close(){view=null;owner.close();}
     }
@@ -99,9 +104,13 @@ public final class ValidationConfigurationService {
             boolean replay=previous!=null&&id.equals(previous.commandId());
             try(var evaluated=evaluations.evaluate(request(checked,previous,!replay))){
                 if(evaluated.comparison().isEmpty()){
-                    var finding=evaluated.view().mappings().stream().flatMap(mapping->mapping.findings().stream())
-                            .filter(item->ValidationError.FULL_WRITE_DISABLED.code().equals(item.code())
-                                    ||ValidationError.FULL_EXACT_COUNT_UNAVAILABLE.code().equals(item.code())).findFirst();
+                    var mappings = evaluated.view().mappings();
+                    var finding = mappings.stream().filter(mapping -> mapping.readiness() == ValidationEvaluation.Readiness.UNAVAILABLE)
+                            .flatMap(mapping -> mapping.findings().stream())
+                            .filter(item -> !item.code().equals(ValidationError.FULL_WRITE_DISABLED.code())
+                                    && !item.code().equals(ValidationError.FULL_BINDING_UNVERIFIED.code())).findFirst()
+                            .or(() -> mappings.stream().flatMap(mapping -> mapping.findings().stream())
+                                    .filter(item -> item.code().equals(ValidationError.FULL_WRITE_DISABLED.code())).findFirst());
                     return new Saved("PRECHECK_REQUIRED",null,null,finding.map(item->new Finding(item.code(),item.params())).orElse(null));
                 }
                 var view=evaluated.view();if(!command.fingerprint().equals(view.fingerprint()))return new Saved("CONFLICT",view.fingerprint(),null);

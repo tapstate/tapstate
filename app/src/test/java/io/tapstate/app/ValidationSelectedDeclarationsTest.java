@@ -59,6 +59,21 @@ class ValidationSelectedDeclarationsTest {
         assertThatThrownBy(()->ValidationSelectedDeclarations.inspect(inputs("serve: { from: input.orders, sync: [{ id: out, source: target }] }",true),List.of(choice("orders"))))
                 .isInstanceOf(TapstateException.class).hasMessageContaining("dependencyClosure");
     }
+    @Test void aSelectedDependencyCannotReplaceTheDeclaredNestRootOrJoinFact() {
+        for (var rule : List.of(
+                "type: nest, root: {from: o, key: [id], embed: [{from: i, on: {order_id: id}, as: array, path: items, arrayKey: [id]}]}",
+                "type: join, engine: builtin, sql: 'SELECT o.id FROM o LEFT JOIN i ON o.id = i.order_id'")) {
+            var definition = inputs("transforms: [{id: assembled, from: {o: input.orders, i: input.items}, " + rule
+                    + "}]\nserve: {from: assembled, sync: [{id: out, source: target}]}",false);
+            var selected = ValidationSelectedDeclarations.preflight(definition,List.of(choice("orders")));
+            assertThat(selected.operatorMappings()).singleElement().satisfies(mapping ->
+                    assertThat(mapping.target().table()).isEqualTo("orders"));
+            assertThatThrownBy(() -> ValidationSelectedDeclarations.preflight(definition,List.of(choice("items"))))
+                    .isInstanceOfSatisfying(TapstateException.class,failure ->
+                            assertThat(failure.args()).containsEntry("field","selection.sourceTableScope"));
+        }
+    }
+
     private static ValidationSelectedDeclarations.Choice choice(String table){return new ValidationSelectedDeclarations.Choice("mapping_"+table,"out","input",table);}
     private static ValidationTaskStore.DeclarationInputs inputs(String body,boolean extra){
         var input=new SourceResource("input",null,"fixture",Map.of("database","source_db","schema","source_schema","password","source-secret"),

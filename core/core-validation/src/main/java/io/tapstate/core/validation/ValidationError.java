@@ -33,7 +33,10 @@ public enum ValidationError implements TapstateErrorCode {
     FULL_BINDING_UNVERIFIED(ValidationErrorDefinitions.FULL_BINDING_UNVERIFIED),
     FULL_EXACT_COUNT_UNAVAILABLE(ValidationErrorDefinitions.FULL_EXACT_COUNT_UNAVAILABLE),
     FULL_NATIVE_COUNT_REQUIRED(ValidationErrorDefinitions.FULL_NATIVE_COUNT_REQUIRED),
-    FULL_REPLAY_UNAVAILABLE(ValidationErrorDefinitions.FULL_REPLAY_UNAVAILABLE);
+    FULL_REPLAY_UNAVAILABLE(ValidationErrorDefinitions.FULL_REPLAY_UNAVAILABLE),
+    FULL_TABLE_MISSING(ValidationErrorDefinitions.FULL_TABLE_MISSING),
+    FULL_KEY_STREAM_UNAVAILABLE(ValidationErrorDefinitions.FULL_KEY_STREAM_UNAVAILABLE),
+    FULL_RELATION_READ_INCOMPLETE(ValidationErrorDefinitions.FULL_RELATION_READ_INCOMPLETE);
 
     private final ProductErrorDefinition definition;
 

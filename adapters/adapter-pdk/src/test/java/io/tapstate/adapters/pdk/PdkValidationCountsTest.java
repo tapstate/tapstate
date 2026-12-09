@@ -209,6 +209,24 @@ class PdkValidationCountsTest {
             assertThat((AtomicInteger)refused.get("counts")).hasValue(0);assertThat(reader.drained()).isTrue();
         }
     }
+    @Test void oneTraversalCoversSeveralSelectedTablesWithoutExecutingAnyCount() {
+        var values = settings("catalog");
+        try (var reader = read(values)) {
+            var facts = reader.inspectInputs(java.util.Set.of("records","other_records","absent"),true);
+            assertThat(facts.tables().get("records").present()).isTrue();
+            assertThat(facts.tables().get("other_records").present()).isTrue();
+            assertThat(facts.tables().get("absent").present()).isFalse();
+            assertThat(facts.tables().get("records").declaredKeys()).isEmpty();
+            assertThat(facts.indexQuery()).isFalse();
+            assertThat(facts.partitionCount()).isTrue();
+            assertThat(facts.batchCount()).isTrue();
+            assertThat((AtomicInteger)values.get("inits")).hasValue(1);
+            assertThat((AtomicInteger)values.get("metadata")).hasValue(1);
+            assertThat((AtomicInteger)values.get("counts")).hasValue(0);
+            assertThat(reader.drained()).isTrue();
+        }
+    }
+
     @Test void explicitInspectionCanSeeOtherNativeTables(){
         var values=settings("catalog");var seen=new java.util.ArrayList<String>();
         try(var reader=new PdkValidationCounts(new ConnectionConfig("source","fixture",values),artifact,

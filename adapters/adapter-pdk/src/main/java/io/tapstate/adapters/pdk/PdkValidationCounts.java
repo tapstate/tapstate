@@ -8,6 +8,11 @@ import io.tapstate.core.validation.ValidationFailureLatch;
 import io.tapstate.spi.store.ConnectionConfig;
 import java.util.List;
 import java.util.Map;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Set;
+import io.tapdata.entity.schema.TapIndex;
 import java.util.Objects;
 import java.util.OptionalLong;
 import java.util.concurrent.CompletableFuture;
@@ -79,8 +84,37 @@ public final class PdkValidationCounts implements AutoCloseable {
     /** Inspect registered alternatives without starting a count, query or discovery of row values. */
     public Capabilities inspectCapabilities() {return attempt(true,true).capabilities();}
 
-    private record Outcome(Operation operation,Long count,Capabilities capabilities) {}
+    public record Index(List<String> fields, boolean primary) {
+        public Index { fields = List.copyOf(fields); }
+    }
+    public record TableFacts(Boolean present, List<Index> declaredKeys) {
+        public TableFacts { declaredKeys = List.copyOf(declaredKeys); }
+    }
+    public record Inputs(boolean partitionCount, boolean batchCount, boolean batchRead, boolean advancedQuery,
+                         boolean indexQuery, Map<String,TableFacts> tables) {
+        public Inputs { tables = Map.copyOf(tables); }
+    }
+    /** One namespace enumeration and optional named-table index inspection. No value discovery or data reads. */
+    public Inputs inspectInputs(Set<String> tables, boolean inspectIndexes) {
+        if (tables.isEmpty() || tables.size() > 1024) throw invalid("selectedTables");
+        tables.forEach(Request::new);
+        return attempt(true,true,Set.copyOf(tables),inspectIndexes).inputs();
+    }
+
+    /** Direct counts retain strict existence checks including unselected rename conflicts. */
+    public Inputs inspectRequiredTables(Set<String> tables) {
+        if (tables.isEmpty() || tables.size() > 2048) throw invalid("selectedTables");
+        tables.forEach(Request::new);
+        return attempt(true,false,Set.copyOf(tables),false).inputs();
+    }
+
+    private record Outcome(Operation operation,Long count,Capabilities capabilities,Inputs inputs) {
+        Outcome(Operation operation, Long count, Capabilities capabilities) { this(operation,count,capabilities,null); }
+    }
     private Outcome attempt(boolean metadataOnly, boolean optional) {
+        return attempt(metadataOnly, optional, Set.of(), false);
+    }
+    private Outcome attempt(boolean metadataOnly, boolean optional, Set<String> tables, boolean inspectIndexes) {
         synchronized (state) {
             if(cancelled)throw new TapstateException(ValidationError.READ_CANCELLED,Map.of("table",request.table()),null);
             if (started || returned) throw invalid("alreadyAttempted");
@@ -95,6 +129,7 @@ public final class PdkValidationCounts implements AutoCloseable {
             outcome=opened.underLoader(() -> {
                 check(); opened.connector().init(opened.context()); check();
                 // COUNT never discovers value models: schema discovery may sample business rows.
+                if (!tables.isEmpty()) return new Outcome(null,null,null,inputs(opened,tables,inspectIndexes,!optional));
                 var table = new TapTable(request.table());
                 if (metadataOnly) requireTable(opened);
                 var function = opened.functions().getCountByPartitionFilterFunction();
@@ -132,6 +167,75 @@ public final class PdkValidationCounts implements AutoCloseable {
         }
         if(failures.get()!=null)throw failure();
         return Objects.requireNonNull(outcome,"count outcome");
+    }
+
+    private Inputs inputs(PdkConnector opened, Set<String> selected, boolean inspectIndexes, boolean requireAll) throws Throwable {
+        var functions = opened.functions();
+        var enumerate = functions.getGetTableNamesFunction();
+        if (requireAll && enumerate == null) throw missing("table-names");
+        var indexes = functions.getQueryIndexesFunction();
+        var names = new Names(selected);
+        if (enumerate != null) {
+            try { enumerate.tableNames(opened.context(),64,names::accept); }
+            finally { names.seal(); }
+        }
+        var result = new HashMap<String,TableFacts>();
+        long remaining = 512 * 1024;
+        for (var name : selected.stream().sorted().toList()) {
+            check();
+            Boolean present = enumerate == null ? null : names.observed.contains(name);
+            if (requireAll && !Boolean.TRUE.equals(present))
+                throw new TapstateException(ValidationError.READ_PROTOCOL_VIOLATION, Map.of("table",name), null);
+            var keys = new IndexBatch(remaining);
+            if (inspectIndexes && indexes != null && Boolean.TRUE.equals(present)) {
+                try { indexes.query(opened.context(), new TapTable(name), keys::accept); }
+                finally { keys.seal(); }
+            }
+            remaining -= keys.bytes;
+            result.put(name, new TableFacts(present, keys.result));
+        }
+        check();
+        return new Inputs(functions.getCountByPartitionFilterFunction()!=null, functions.getBatchCountFunction()!=null,
+                functions.getBatchReadFunction()!=null, functions.getQueryByAdvanceFilterFunction()!=null, indexes!=null, result);
+    }
+
+    private final class IndexBatch {
+        private final long budget;
+        private final List<Index> result = new ArrayList<>();
+        private int seen;
+        private long bytes;
+        private boolean sealed;
+        IndexBatch(long budget) { this.budget = budget; }
+        synchronized void seal() { sealed = true; }
+        synchronized void accept(List<TapIndex> batch) {
+            try {
+                check();
+                if (sealed || batch == null) throw protocol();
+                if (batch.size() > 128 - seen) throw indexLimit();
+                seen += batch.size();
+                for (var index : batch) {
+                    check();
+                    if (index == null) throw protocol();
+                    boolean primary = Boolean.TRUE.equals(index.getPrimary());
+                    if (!primary && !Boolean.TRUE.equals(index.getUnique())) continue;
+                    var components = index.getIndexFields();
+                    if (components == null || components.isEmpty()) continue;
+                    if (components.size() > 32) throw indexLimit();
+                    var fields = new ArrayList<String>();
+                    for (var component : components) {
+                        if (component == null || component.getName() == null || component.getName().isBlank()
+                                || component.getName().length() > 512 || fields.contains(component.getName())) throw protocol();
+                        bytes += 128L + 2L * component.getName().length();
+                        if (bytes > budget) throw indexLimit();
+                        fields.add(component.getName());
+                    }
+                    result.add(new Index(fields, primary));
+                }
+            } catch (RuntimeException | Error failed) { record(failed); throw failed; }
+        }
+        private TapstateException indexLimit() {
+            return new TapstateException(ValidationError.VALUE_LIMIT_EXCEEDED,Map.of("limit","validation.indexMetadata"),null);
+        }
     }
 
     /** Actual host invocation exit, including cleanup. This does not certify opaque plugin threads. */
@@ -172,13 +276,16 @@ public final class PdkValidationCounts implements AutoCloseable {
     private void requireTable(PdkConnector opened) throws Throwable {
         var function = opened.functions().getGetTableNamesFunction();
         if (function == null) throw missing("table-names");
-        var names = new Names();
+        var names = new Names(Set.of(request.table()));
         try { function.tableNames(opened.context(), 64, names::accept); }
         finally { names.seal(); }
         names.requireFound();
     }
     private final class Names {
-        private boolean sealed, found;
+        private final Set<String> selected;
+        private final Set<String> observed = new HashSet<>();
+        private boolean sealed;
+        Names(Set<String> selected) { this.selected=selected; }
         private int seen;
         synchronized void accept(List<String> names) {
             try {
@@ -188,13 +295,13 @@ public final class PdkValidationCounts implements AutoCloseable {
                     if (name == null || name.isBlank() || name.length() > 512) throw protocol();
                     if (++seen > 16384) throw new TapstateException(ValidationError.VALUE_LIMIT_EXCEEDED,
                             Map.of("limit", "validation.countTableNames"), null);
-                    if (request.table().equals(name)) { if (found) throw protocol(); found = true; }
+                    if (selected.contains(name) && !observed.add(name)) throw protocol();
                     admitTable.accept(name);check();
                 }
             } catch (RuntimeException | Error failed) { record(failed); throw failed; }
         }
         synchronized void seal() { sealed = true; }
-        synchronized void requireFound() { check(); if (!found) throw protocol(); }
+        synchronized void requireFound() { check(); if (!observed.contains(request.table())) throw protocol(); }
     }
 
     private void check() {

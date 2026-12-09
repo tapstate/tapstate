@@ -88,7 +88,10 @@ public final class ValidationFullScan {
                 if (failed == null) failed = lateFailure;
             }
             check();
-            if (failed != null) publishFailure.accept(mapping.id(), failed);
+            if (failed != null) {
+                if (declared.operator() != null) throw failed.diagnosis();
+                publishFailure.accept(mapping.id(), failed);
+            }
             completedMappings=index+1;readingMapping=null;
         }
         check();complete=true;

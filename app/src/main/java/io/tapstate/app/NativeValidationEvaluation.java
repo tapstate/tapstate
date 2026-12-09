@@ -57,9 +57,25 @@ final class NativeValidationEvaluation implements ValidationEvaluationProbe {
                 findings.add(writesDisabled(request.selection().pipelineId()));
                 if(request.inspectMetadata())findings.add(new ValidationEvaluation.Finding(ValidationError.FULL_BINDING_UNVERIFIED.code(),
                         Map.of("node",output.output().id(),"field","output")));
-                var observed=actual.get(mapping.mappingId());
-                var source=side(mapping.source(),observed==null?null:observed.source(),true);
-                var target=side(mapping.target(),observed==null?null:observed.target(),false);
+                var inputs=scope.inputs(mapping.mappingId());
+                var source=operatorSide(scope,mapping.source(),inputs.isEmpty() ? null : inputs.getFirst(),true);
+                var target=operatorSide(scope,mapping.target(),inputs.isEmpty() ? null : inputs.getLast(),false);
+                var confirmation = request.confirmations().get(mapping.mappingId());
+                if (confirmation != null) {
+                    for (var pair : confirmation.fields()) {
+                        requireObservedField(source,pair.source(),findings);
+                        requireObservedField(target,pair.target(),findings);
+                    }
+                }
+                boolean unavailable = false;
+                for (var input : inputs) {
+                    projected += ValidationInputPlan.bytes(input);
+                    var reason = ValidationInputPlan.refusal(request.method(),input);
+                    if (reason != null) {
+                        findings.add(new ValidationEvaluation.Finding(reason.code(),Map.of("node",input.sourceId(),"table",input.table())));
+                        unavailable = true;
+                    }
+                }
                 var evidence=scope.relations(mapping.mappingId());
                 var relations=evidence==null?List.<ValidationEvaluation.Relation>of():evidence.relations();
                 var replayRules=request.inspectMetadata()?replayRules(output,findings):List.<ValidationEvaluation.ReplayRule>of();
@@ -71,7 +87,7 @@ final class NativeValidationEvaluation implements ValidationEvaluationProbe {
                 if(projected>8L*1024*1024)throw new io.tapstate.core.common.TapstateException(ValidationError.VALUE_LIMIT_EXCEEDED,
                         Map.of("limit","validation.evaluationProjection"),null);
                 mappings.add(new ValidationEvaluation.Mapping(mapping.mappingId(),source,target,
-                        ValidationEvaluation.Readiness.WRITE_DISABLED,findings,relations,replayRules));
+                        unavailable?ValidationEvaluation.Readiness.UNAVAILABLE:ValidationEvaluation.Readiness.WRITE_DISABLED,findings,relations,replayRules,inputs));
             }
             var byId=new HashMap<String,ValidationEvaluation.Mapping>();mappings.forEach(mapping->byId.put(mapping.id(),mapping));
             var ordered=request.choices().stream().map(choice->byId.get(choice.mappingId())).toList();
@@ -115,6 +131,38 @@ final class NativeValidationEvaluation implements ValidationEvaluationProbe {
         @Override public UUID parentGeneration(){requireCurrent();return scope.declarations().original().parentGeneration();}
         @Override public void requireCurrent(){scope.require();}
         @Override public void close(){retained=null;comparison=null;scope.close();}
+    }
+    private static void requireObservedField(ValidationEvaluation.Side side, String field, List<ValidationEvaluation.Finding> findings) {
+        if (side.fields().stream().noneMatch(value -> value.name().equals(field) && value.keyDomain() != null)) {
+            findings.add(new ValidationEvaluation.Finding(ValidationError.FULL_BINDING_UNVERIFIED.code(),
+                    Map.of("node",side.nodeId(),"field",field)));
+        }
+    }
+
+    private static ValidationEvaluation.Side operatorSide(NativeValidationMetadata.Scope scope, ValidationTaskSpec.Table table,
+                                                           ValidationEvaluation.Input input, boolean source) {
+        if (input == null || !Boolean.TRUE.equals(input.present())) return side(table,null,source);
+        var observed = scope.modelFor(table);
+        if (observed.isEmpty()) {
+            String count = "NATIVE_COUNT".equals(input.readCandidate()) ? input.partitionCount() ? "PARTITION_FILTER" : "BATCH_COUNT" : null;
+            return new ValidationEvaluation.Side(table.nodeId(),table.sourceId(),table.database(),table.schema(),table.table(),
+                    null,null,count,List.of(),List.of(),!source);
+        }
+        var discovery = observed.orElseThrow();
+        var model = discovery.table();
+        var rules = ValidationKeyMetadata.describe(model);
+        var fields = model.fields().stream().map(field -> new ValidationEvaluation.Field(field.name(),field.type().name(),
+                rules.fields().containsKey(field.name()) ? rules.fields().get(field.name()).domain().name() : null,
+                rules.unavailable().get(field.name()))).toList();
+        var candidates = new ArrayList<ValidationEvaluation.Candidate>();
+        for (var index : input.declaredKeys()) {
+            var issues = new ArrayList<String>();
+            if (!index.primary()) issues.add(ValidationKeyRecommendations.Issue.INDEX_COVERAGE_REQUIRED.name());
+            if (!rules.fields().keySet().containsAll(index.fields())) issues.add(ValidationKeyRecommendations.Issue.KEY_RULE_REQUIRED.name());
+            candidates.add(new ValidationEvaluation.Candidate(index.primary() ? "PRIMARY_KEY" : "UNIQUE_INDEX",index.fields(),issues));
+        }
+        return new ValidationEvaluation.Side(table.nodeId(),table.sourceId(),table.database(),table.schema(),table.table(),
+                "discovery:" + discovery.generation(),null,null,fields,candidates,!source);
     }
     private static ValidationEvaluation.Side side(ValidationTaskSpec.Table table,NativeValidationMetadata.Side observed,boolean source){
         if (observed == null) return new ValidationEvaluation.Side(table.nodeId(), table.sourceId(), table.database(), table.schema(),
