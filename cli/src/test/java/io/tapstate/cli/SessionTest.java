@@ -59,7 +59,7 @@ class SessionTest {
     void authenticateRecordsTheCredentialAndPrincipalAndFlipsAuthenticated() {
         Session session = new Session();
         session.connect(List.of(NODE1), NODE1);
-        session.authenticate("jwt-abc", "alice", null, List.of(NODE1));
+        session.authenticate("jwt-abc", "alice", null, List.of(NODE1), "urn:tapstate:cluster:test-cluster");
         assertThat(session.isAuthenticated()).isTrue();
         assertThat(session.credential()).isEqualTo("jwt-abc");
         assertThat(session.principal()).isEqualTo("alice");
@@ -72,7 +72,7 @@ class SessionTest {
         Session session = new Session();
         session.connect(List.of(URI.create("http://seed:7900")), URI.create("http://seed:7900"));
         List<URI> discovered = List.of(NODE1, NODE2);
-        session.authenticate("tok", "svc", "prod", discovered);
+        session.authenticate("tok", "svc", "prod", discovered, "urn:tapstate:cluster:test-cluster");
         assertThat(session.clusterName()).isEqualTo("prod");
         assertThat(session.members()).containsExactlyElementsOf(discovered);
     }
@@ -81,7 +81,7 @@ class SessionTest {
     void logoutClearsAuthenticationButKeepsTheConnection() {
         Session session = new Session();
         session.connect(List.of(NODE1), NODE1);
-        session.authenticate("jwt", "alice", null, List.of(NODE1));
+        session.authenticate("jwt", "alice", null, List.of(NODE1), "urn:tapstate:cluster:test-cluster");
         session.logout();
         assertThat(session.isAuthenticated()).isFalse();
         assertThat(session.credential()).isNull();
@@ -97,7 +97,7 @@ class SessionTest {
     void disconnectClearsAuthenticationAndConnection() {
         Session session = new Session();
         session.connect(List.of(NODE1), NODE1);
-        session.authenticate("jwt", "alice", null, List.of(NODE1));
+        session.authenticate("jwt", "alice", null, List.of(NODE1), "urn:tapstate:cluster:test-cluster");
         session.disconnect();
         assertThat(session.isConnected()).isFalse();
         assertThat(session.isAuthenticated()).isFalse();
@@ -113,7 +113,7 @@ class SessionTest {
         // a fresh connect is a new transport target; a credential issued by the old node must not carry over
         Session session = new Session();
         session.connect(List.of(NODE1), NODE1);
-        session.authenticate("jwt-from-node1", "alice", "prod", List.of(NODE1));
+        session.authenticate("jwt-from-node1", "alice", "prod", List.of(NODE1), "urn:tapstate:cluster:test-cluster");
         session.connect(List.of(NODE2), NODE2);
         assertThat(session.isConnected()).isTrue();
         assertThat(session.landingNode()).isEqualTo(NODE2);
@@ -128,7 +128,7 @@ class SessionTest {
         // discovered members are session-scoped; after logout the failover set is the seeds again
         Session session = new Session();
         session.connect(List.of(NODE1), NODE1);
-        session.authenticate("t", "u", "c", List.of(NODE1, NODE2));   // discovered set wider than the seeds
+        session.authenticate("t", "u", "c", List.of(NODE1, NODE2), "urn:tapstate:cluster:test-cluster");   // discovered set wider than the seeds
         session.logout();
         assertThat(session.members()).containsExactly(NODE1);
     }
@@ -139,7 +139,7 @@ class SessionTest {
         Session session = new Session();
         List<URI> seeds = List.of(NODE1, NODE2);
         session.connect(seeds, NODE1);
-        session.authenticate("jwt", "alice", null, seeds);
+        session.authenticate("jwt", "alice", null, seeds, "urn:tapstate:cluster:test-cluster");
         session.reland(NODE2);
         assertThat(session.landingNode()).isEqualTo(NODE2);
         assertThat(session.isAuthenticated()).isTrue();
@@ -169,7 +169,7 @@ class SessionTest {
         Session session = new Session();
         session.connect(List.of(NODE1), NODE1);
         List<URI> discovered = new ArrayList<>(List.of(NODE1));
-        session.authenticate("t", "u", null, discovered);
+        session.authenticate("t", "u", null, discovered, "urn:tapstate:cluster:test-cluster");
         discovered.add(URI.create("http://intruder:9999"));
         assertThat(session.members()).containsExactly(NODE1);
         assertThatThrownBy(() -> session.members().add(URI.create("http://x:1")))
