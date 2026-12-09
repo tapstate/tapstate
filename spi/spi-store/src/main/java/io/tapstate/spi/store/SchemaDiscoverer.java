@@ -21,5 +21,8 @@ public interface SchemaDiscoverer extends ExecutionPort {
     default Observation discoverWithArtifact(ConnectionConfig config) {
         return new Observation(discover(config), null);
     }
-    record Observation(SourceModel model, String artifactHash) {}
+    record Observation(SourceModel model, String artifactHash, java.util.Map<String,String> validationModels) {
+        public Observation(SourceModel model, String artifactHash) { this(model, artifactHash, java.util.Map.of()); }
+        public Observation { validationModels = java.util.Map.copyOf(validationModels); }
+    }
 }

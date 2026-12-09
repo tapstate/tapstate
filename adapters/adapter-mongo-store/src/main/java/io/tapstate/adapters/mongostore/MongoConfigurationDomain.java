@@ -495,6 +495,16 @@ public final class MongoConfigurationDomain implements AutoCloseable {
         return new MongoSourceIdentityPreparation(connection.client(), connection.database(), clusterId,
                 configurationKey.refresh(budget), this::requireOpen).step(operationId, budget);
     }
+    public boolean operatorValidationWritesEnabled() {
+        requireOpen();
+        return MongoValidationTaskCodec.canWrite(connection.database());
+    }
+
+    AutoCloseable permitOperatorValidation(MongoCacheDomain cache) {
+        requireOpen();
+        return cache.permitOperatorValidation(connection.database());
+    }
+
     public String databaseName() { requireOpen(); return connection.database().getName(); }
 
     static MongoStorageBindingStore maintenanceBindings(MongoConnection connection, String cluster) {

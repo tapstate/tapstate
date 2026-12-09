@@ -1,0 +1,156 @@
+package io.tapstate.app;
+
+import io.tapstate.core.model.FieldRule;
+import io.tapstate.core.model.WriteMode;
+import io.tapstate.core.dsl.ValidationDeclarations;
+import io.tapstate.core.model.TransformBody;
+import io.tapstate.core.model.canonical.CanonicalHash;
+import io.tapstate.core.validation.*;
+import io.tapstate.runtime.probe.ValidationEvaluation;
+import java.util.*;
+
+import static io.tapstate.core.validation.ValidationOperatorBinding.Strategy.*;
+
+/** Resolve selected physical keys and actual read strategies without discovering or sampling business rows. */
+final class ValidationOperatorCompiler {
+    private ValidationOperatorCompiler() {}
+
+    static ValidationTaskCompiler.Compiled compile(NativeValidationMetadata.Scope scope,
+            Map<String,ValidationTaskCompiler.Confirmation> confirmations, ValidationTaskSpec previous, List<String> order) {
+        var selected = scope.declarations();
+        var hashes = selected.original().dependencyHashes();
+        var pipeline = selected.original().selection().pipelineId();
+        if (previous != null && !previous.pipelineId().equals(pipeline)) return null;
+        var count = scope.method() == ValidationMethod.COUNT;
+        if (count ? !confirmations.isEmpty() : !confirmations.keySet().equals(Set.copyOf(order))) return null;
+        var mappings = new HashMap<String,ValidationTaskSpec.Mapping>();
+        if (!selected.mappings().isEmpty()) {
+            var direct = ValidationTaskCompiler.compileDeclaration(scope,confirmations,previous,null);
+            for (var item : direct.comparison().mappings()) mappings.put(item.mappingId(),item);
+        }
+        for (var draft : selected.operatorMappings()) {
+            scope.require();
+            var output = selected.output(draft.outputId());
+            var inputs = scope.inputs(draft.mappingId());
+            var nest=ValidationNestPreflight.declare(output,draft,selected.artifacts()).orElse(null);
+            if (inputs.size()<2 || !output.pending().isEmpty()) return null;
+            if (nest==null && (inputs.size()!=2 || output.routes().size()!=1)) return null;
+            if (nest==null && output.steps().values().stream().anyMatch(step -> !(step.body() instanceof TransformBody.MapProjection
+                    || step.body() instanceof TransformBody.Filter))) return null;
+            if (nest==null) ValidationLinearRules.compile(output,ValidationOperatorProgram.LIMITS);
+            var confirmed = confirmations.get(draft.mappingId());
+            if (!preservesIdentity(scope,output,draft,inputs.getFirst(),confirmed)) return null;
+            boolean preservesRoots = output.steps().values().stream().noneMatch(step -> step.body() instanceof TransformBody.Filter);
+            var source = side(scope,draft.source(),inputs.getFirst(),count && preservesRoots,
+                    count ? null : confirmed.fields().stream().map(ValidationTaskCompiler.Pair::source).toList());
+            var target = side(scope,draft.target(),inputs.getLast(),count,
+                    count ? null : confirmed.fields().stream().map(ValidationTaskCompiler.Pair::target).toList());
+            if (source == null || target == null) return null;
+            var rules = ValidationOperatorProgram.confirmed(ValidationOperatorProgram.rules(output,hashes.get(pipeline)),
+                    confirmed==null?null:confirmed.id());
+            var keys = count ? List.<ValidationOperatorBinding.Component>of() : source.binding.physicalKey().stream()
+                    .map(field -> new ValidationOperatorBinding.Component(ValidationOperatorBinding.Origin.FIELD,null,field)).toList();
+            var relations = new ArrayList<ValidationOperatorBinding.Relation>();
+            if (nest!=null && !count) {
+                var evidence=scope.relations(draft.mappingId());
+                if (evidence==null || !evidence.findings().isEmpty()) return null;
+                var paths=new HashMap<List<String>,String>();
+                for (var relation : evidence.relations()) {
+                    if (!relation.shape().equals("ARRAY") && !relation.shape().equals("OBJECT")) return null;
+                    var table=nest.inputs().get(relation.alias());
+                    var facts=inputs.stream().filter(item->item.sourceId().equals(table.sourceId()) && item.table().equals(table.table())
+                            && !item.role().equals("TARGET")).findFirst().orElse(null);
+                    if (facts==null || relation.physicalIdentity().isEmpty()) return null;
+                    var child=side(scope,table,facts,false,relation.physicalIdentity());
+                    if (child==null) return null;
+                    var parent=scope.operatorModel(nest.inputs().get(relation.parentAlias()));
+                    var parentFields=ValidationKeyMetadata.describe(parent.model().model()).fields();
+                    var childFields=ValidationKeyMetadata.describe(scope.operatorModel(table).model().model()).fields();
+                    var member=relation.memberIdentity().stream().map(childFields::get).toList();
+                    var path=relation.path();
+                    String id="relation-"+relations.size();
+                    String parentId=path.size()==1?null:paths.get(path.subList(0,path.size()-1));
+                    if (path.size()>1 && parentId==null) return null;
+                    paths.put(path,id);
+                    var sourceKey=relation.lookup().stream().map(pair->childFields.get(pair.sourceField())).toList();
+                    if (sourceKey.stream().anyMatch(field->field.domain()!=ValidationKey.Kind.EXACT_NUMBER)) return null;
+                    relations.add(new ValidationOperatorBinding.Relation(id,parentId,List.of(path.getLast()),
+                            ValidationOperatorBinding.Shape.valueOf(relation.shape()),child.table,
+                            relation.lookup().stream().map(pair->parentFields.get(pair.parentField())).toList(),
+                            sourceKey,member,member,child.binding.artifactHash(),child.binding.capabilityHash(),child.binding.physicalKey()));
+                }
+            }
+            var binding = new ValidationOperatorBinding(source.binding,target.binding,keys,relations,rules);
+            mappings.put(draft.mappingId(),new ValidationTaskSpec.Mapping(draft.mappingId(),draft.outputKind(),
+                    draft.outputId(),source.table,target.table,null,binding));
+        }
+        var ordered = order.stream().map(mappings::get).toList();
+        long revision = previous == null ? 1 : previous.mappingRevision();
+        if (previous != null && !ordered.equals(previous.mappings())) revision++;
+        var spec = new ValidationTaskSpec(pipeline,hashes,revision,"operator-full-v1",ordered);
+        spec.requireFor(scope.method(),ValidationMode.FULL);
+        scope.require();
+        return new ValidationTaskCompiler.Compiled(spec,ValidationTaskCompiler.fingerprint(spec,scope.method(),
+                List.of(), selected.original().parentGeneration()),scope.method());
+    }
+
+    private static boolean preservesIdentity(NativeValidationMetadata.Scope scope,ValidationDeclarations.Inspection output,
+            ValidationTaskSpec.Mapping draft, ValidationEvaluation.Input input, ValidationTaskCompiler.Confirmation confirmed) {
+        if (output.sync().writeMode()==WriteMode.APPEND && confirmed==null) return true;
+        var source=scope.operatorModel(draft.source());
+        if (source==null) return false;
+        var primary=source.model().model().primaryKey();
+        if (primary.isEmpty() || input.declaredKeys().stream().noneMatch(index->index.fields().equals(primary))) return false;
+        var projected=new ArrayList<>(primary);
+        for (var step:output.routes().getFirst().steps()) {
+            if (!(step.body() instanceof TransformBody.MapProjection projection)) continue;
+            if (projection.softDelete()!=null) return false;
+            var fields=projection.outputFields();
+            for(int i=0;i<projected.size();i++) {
+                String key=projected.get(i);
+                var renames=fields.entrySet().stream()
+                        .filter(entry->entry.getValue() instanceof FieldRule.Rename rename && rename.sourceField().equals(key))
+                        .map(Map.Entry::getKey).toList();
+                if(renames.size()==1)projected.set(i,renames.getFirst());
+                else if(!renames.isEmpty() || fields.containsKey(key))return false;
+            }
+        }
+        var explicit=output.sync().matchFieldsForTable(draft.target().table());
+        if (explicit.isPresent() && !projected.equals(explicit.get()))return false;
+        return confirmed==null || primary.equals(confirmed.fields().stream().map(ValidationTaskCompiler.Pair::source).toList())
+                && projected.equals(confirmed.fields().stream().map(ValidationTaskCompiler.Pair::target).toList());
+    }
+
+    private record Side(ValidationTaskSpec.Table table,ValidationOperatorBinding.Side binding) {}
+
+    private static Side side(NativeValidationMetadata.Scope scope, ValidationTaskSpec.Table table,
+                             ValidationEvaluation.Input input, boolean nativeAllowed, List<String> confirmed) {
+        if (!Boolean.TRUE.equals(input.present()) || !input.table().equals(table.table())
+                || !input.sourceId().equals(table.sourceId())) return null;
+        if (nativeAllowed && input.partitionCount())
+            return new Side(table,new ValidationOperatorBinding.Side(NATIVE_COUNT,List.of(),input.artifactHash(),
+                    CanonicalHash.ofText("partition-count-v1")));
+        if (!input.advancedQuery() || !input.indexQuery()) return null;
+        var observed = scope.operatorModel(table);
+        if (observed == null) return null;
+        var model = observed.model().model();
+        var index = input.declaredKeys().stream().filter(key -> confirmed == null || confirmed.equals(key.fields()))
+                .filter(key -> key.primary() || model.primaryKey().equals(key.fields()) || model.requiredUniqueKeys().contains(key.fields()))
+                .sorted(Comparator.comparing(ValidationEvaluation.Index::primary).reversed()
+                        .thenComparing(key -> String.join("\\n",key.fields()))).findFirst().orElse(null);
+        if (index == null) return null;
+        var fields = ValidationKeyMetadata.describe(model).fields();
+        var keys = new ArrayList<ValidationKeyBinding.Component>();
+        for (var name : index.fields()) {
+            var field = fields.get(name);
+            if (field == null || field.domain() != ValidationKey.Kind.EXACT_NUMBER
+                    || field.numericPolicy() != ValidationKeyBinding.NumericPolicy.EXACT_ONLY) return null;
+            keys.add(field);
+        }
+        var bound = observed.model().binding();
+        var actual = new ValidationTaskSpec.Table(table.nodeId(),table.sourceId(),table.database(),table.schema(),
+                table.table(),bound.modelVersion(),bound.codecBinding());
+        return new Side(actual,new ValidationOperatorBinding.Side(ORDERED_SCAN,keys,input.artifactHash(),
+                CanonicalHash.ofText("ordered-v1/" + index.primary() + "/" + String.join("/",index.fields()))));
+    }
+}

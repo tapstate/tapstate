@@ -62,6 +62,7 @@ final class RowScript {
     }
 
     private final Context context;
+    private final ValidationScript.Budget budget;
     private final String previewExecutionId;
     private final Value process;
     private final Value filter;
@@ -73,10 +74,16 @@ final class RowScript {
     }
 
     RowScript(String source, String previewExecutionId) {
+        this(source,previewExecutionId,null);
+    }
+
+    RowScript(String source, String previewExecutionId, ValidationScript.Budget budget) {
+        this.budget = budget;
         this.previewExecutionId = previewExecutionId;
         this.context = Context.newBuilder("js").engine(ENGINE).allowHostAccess(HostAccess.EXPLICIT).build();
         PreviewJsExecutionRegistry.register(previewExecutionId, context);
         try {
+            if (budget != null) budget.attach(context);
             try {
                 context.eval("js", source);
             } catch (PolyglotException e) {
@@ -91,6 +98,7 @@ final class RowScript {
             Value declaredFilter = bindings.getMember("filter");
             this.filter = declaredFilter != null && declaredFilter.canExecute() ? declaredFilter : null;
         } catch (RuntimeException | Error failure) {
+            if (budget != null) budget.detach();
             closeAfterConstructionFailure();
             throw failure;
         }
@@ -105,6 +113,7 @@ final class RowScript {
             }
             Sink sink = new Sink();
             Value returned = process.execute(record, sink);
+            if (budget != null) budget.charge(64L + 16L * sink.emitted.size());
             List<Envelope> out = new ArrayList<>(sink.emitted.size() + 1);
             // Emitted records were snapshotted at emit time (see Sink.emit), so re-emitting one mutable
             // record across a loop yields one output per state, not the final state repeated.
@@ -112,6 +121,7 @@ final class RowScript {
                 out.add(toEnvelope(emitted, event));
             }
             if (returned != null && !returned.isNull()) {
+                if (budget != null) budget.output();
                 out.add(toEnvelope(fromGuest(returned), event));
             }
             return out;
@@ -208,6 +218,7 @@ final class RowScript {
     // becomes the 64-bit integer, anything wider a double), and a Java value that reached the guest as
     // an opaque host object returns as-is.
     private Object fromGuest(Value value) {
+        if (budget != null) budget.charge(128);
         if (value == null || value.isNull()) {
             return null;
         }
@@ -227,7 +238,9 @@ final class RowScript {
             return value.asBoolean();
         }
         if (value.isString()) {
-            return value.asString();
+            var text = value.asString();
+            if (budget != null) budget.charge(2L * text.length());
+            return text;
         }
         if (value.isNumber()) {
             // A whole number leaves in the row's own integer width rather than the narrowest box that
@@ -242,7 +255,12 @@ final class RowScript {
             return value.asInstant();
         }
         if (value.hasArrayElements()) {
-            int size = (int) value.getArraySize();
+            long length = value.getArraySize();
+            if (budget != null) {
+                if (length > 65536) throw TransformErrors.scriptOutputInvalid("validation replay array limit");
+                budget.charge(32 + 16 * length);
+            }
+            int size = (int) length;
             List<Object> list = new ArrayList<>(size);
             for (int i = 0; i < size; i++) {
                 list.add(fromGuest(value.getArrayElement(i)));
@@ -264,12 +282,14 @@ final class RowScript {
     }
 
     private Map<String, Object> fromBacking(GuestObject object) {
+        if (budget != null) budget.charge(64L + 128L * object.backing.size());
         LinkedHashMap<String, Object> map = new LinkedHashMap<>();
         object.backing.forEach((key, value) -> map.put(key, fromBacking(value)));
         return map;
     }
 
     private List<Object> fromBacking(GuestArray array) {
+        if (budget != null) budget.charge(32L + 16L * array.backing.size());
         List<Object> list = new ArrayList<>(array.backing.size());
         for (Object value : array.backing) {
             list.add(fromBacking(value));
@@ -452,6 +472,7 @@ final class RowScript {
         @HostAccess.Export
         public void emit(Value record) {
             if (record != null && !record.isNull()) {
+                if (budget != null) budget.output();
                 emitted.add(fromGuest(record));
             }
         }

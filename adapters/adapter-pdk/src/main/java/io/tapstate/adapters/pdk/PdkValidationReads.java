@@ -84,6 +84,10 @@ public final class PdkValidationReads {
             Objects.requireNonNull(modelVersion); Objects.requireNonNull(codecBinding);
         }
     }
+    /** Derive the codec from the exact discovered model, retained artifact and CONFIG revision. */
+    public static Binding discoveredBinding(ConnectorRef artifact, String configurationHash, String version) {
+        return new Binding(version, PdkValidationModelVersion.codecBinding(artifact, configurationHash, version));
+    }
     public record Metadata(SourceTable model, Binding binding) {
         public Metadata { Objects.requireNonNull(model); Objects.requireNonNull(binding); }
     }
@@ -207,6 +211,49 @@ public final class PdkValidationReads {
                 new PdkValidationSession.Scan(table,fields,projection,Math.min(capacity,64)),
                 (model,codecs)->decoder(model,codecs,artifact,configurationHash,expected,confirmed,rowLimits,requireTextModel),
                 requireCurrent,submit,decode,capacity,rowLimits,nativeFieldLimit));
+    }
+
+    /** One native equality lookup in physical row order. No scan fallback or key reconstruction. */
+    public static ValidationReadHandle relation(ConnectionConfig connection, ConnectorRef artifact, String configurationHash,
+            String table, Binding expected, List<ValidationKeyBinding.Component> physical,
+            List<ValidationKeyBinding.Component> lookup, ValidationKey parent, Runnable guard,
+            ExecutorService query, ExecutorService decode, int capacity, ValidationValues.Limits limits) {
+        inputs(connection,artifact,configurationHash);
+        var identity = List.copyOf(physical);
+        var fields = fields(lookup);
+        var match = new ValidationKeyBinding("relation-match",lookup,Set.of(),limits);
+        var request = new PdkValidationSession.Lookup(table,fields(identity),List.of(),Math.min(64,capacity),match,parent);
+        return deferred(table,query,decode,submit -> PdkValidationSession.lookup(connection.connectorId(),artifact,
+                connection.settings(),expected.codecBinding(),request,(model,codecs) ->
+                        decoder(model,codecs,artifact,configurationHash,expected,identity,limits,true),
+                (model,codecs,key) -> {
+                    var values = new LinkedHashMap<String,Object>();
+                    for (int i = 0; i < fields.size(); i++) {
+                        String field = fields.get(i);
+                        var column = model.getNameFieldMap().get(field);
+                        if (column == null) throw codecs.unavailable(field);
+                        var part = key.parts().get(i);
+                        var type = column.getTapType();
+                        if (part.kind() == ValidationKey.Kind.EXACT_NUMBER && type instanceof io.tapdata.entity.schema.type.TapNumber)
+                            {
+                            // The PDK numeric carrier is a Double. Preserve the exact native domain instead.
+                            var number = (java.math.BigDecimal) part.value();
+                            switch (PdkTypeMapping.resolve(type).type()) {
+                                case INT64 -> {
+                                    try { values.put(field,number.longValueExact()); }
+                                    catch (ArithmeticException outside) { throw codecs.unavailable(field); }
+                                }
+                                case DECIMAL -> values.put(field,number);
+                                default -> throw codecs.unavailable(field);
+                            }
+                        }
+                        else if (part.kind() == ValidationKey.Kind.TEXT && type instanceof io.tapdata.entity.schema.type.TapString
+                                && match.components().get(i).logicalTypes().equals(Set.of("text")))
+                            values.put(field,new io.tapdata.entity.schema.value.TapStringValue((String)part.value()));
+                        else throw codecs.unavailable(field);
+                    }
+                    return values;
+                },guard,submit,decode,capacity,limits));
     }
 
     /**

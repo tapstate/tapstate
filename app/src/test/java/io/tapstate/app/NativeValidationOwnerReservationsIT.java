@@ -599,7 +599,13 @@ class NativeValidationOwnerReservationsIT {
         ValidationOwnerRouter.Request request(String mode, long sequence) { return new ValidationOwnerRouter.Request("flow", "task", task.generation(), 1, sequence, mode, UUID.randomUUID(), UUID.randomUUID().toString()); }
         NativeValidationOwnerReservations owner(ValidationMemberResources.Member resources) {
             return new NativeValidationOwnerReservations(member, configuration, cache, scope, () -> WorkloadClaimFence.from(node), gate, resources, process, timers,
-                    () -> localGuard.run(), ownerTtl,ownerTtl.compareTo(Duration.ofSeconds(15))>=0?Duration.ofSeconds(5):ownerTtl.dividedBy(3), maxPipelines, maxOperations, handoffClock,(saved,spec)->startup.inspect(saved,spec));
+                    () -> localGuard.run(), ownerTtl,ownerTtl.compareTo(Duration.ofSeconds(15))>=0?Duration.ofSeconds(5):ownerTtl.dividedBy(3), maxPipelines, maxOperations, handoffClock,new NativeValidationOwnerReservations.Startup(){
+                        @Override public NativeValidationOwnerReservations.StartupGate inspect(ValidationSavedDeclarations saved,ValidationRunSpec spec) {
+                            return startup.inspect(saved,spec);
+                        }
+                        @Override public NativeValidationOwnerReservations.StartupGate inspect(ValidationSavedDeclarations saved,ValidationRunSpec spec,
+                                ValidationMemberResources.Metadata retained) { return startup.inspect(saved,spec,retained); }
+                    });
         }
         @Override public void close() {
             Throwable failure = runCleanup(null, owners::close, resources::close,

@@ -29,6 +29,10 @@ final class NativeValidationEvaluation implements ValidationEvaluationProbe {
             }
             ValidationTaskCompiler.Compiled compiled=!hasOperators&&canCompile
                     ?ValidationTaskCompiler.compileDeclaration(scope,confirmations,request.previous(),request.previousMethod()):null;
+            boolean enabled=hasOperators && scope.writesEnabled();
+            if(enabled && request.inspectMetadata() && canCompile)
+                compiled=ValidationOperatorCompiler.compile(scope,confirmations,request.previous(),
+                        request.choices().stream().map(ValidationEvaluation.Choice::mappingId).toList());
             var mappings=new ArrayList<ValidationEvaluation.Mapping>();long projected=0;
             var actual=new HashMap<String,NativeValidationMetadata.Mapping>();scope.mappings().forEach(value->actual.put(value.id(),value));
             for(var declared:scope.declarations().mappings()){
@@ -54,8 +58,8 @@ final class NativeValidationEvaluation implements ValidationEvaluationProbe {
             for(var mapping:scope.declarations().operatorMappings()){
                 var output=scope.declarations().output(mapping.outputId());
                 var findings=new ArrayList<ValidationEvaluation.Finding>();
-                findings.add(writesDisabled(request.selection().pipelineId()));
-                if(request.inspectMetadata())findings.add(new ValidationEvaluation.Finding(ValidationError.FULL_BINDING_UNVERIFIED.code(),
+                if(!enabled)findings.add(writesDisabled(request.selection().pipelineId()));
+                if(request.inspectMetadata() && compiled==null)findings.add(new ValidationEvaluation.Finding(ValidationError.FULL_BINDING_UNVERIFIED.code(),
                         Map.of("node",output.output().id(),"field","output")));
                 var inputs=scope.inputs(mapping.mappingId());
                 var source=operatorSide(scope,mapping.source(),inputs.isEmpty() ? null : inputs.getFirst(),true);
@@ -87,7 +91,9 @@ final class NativeValidationEvaluation implements ValidationEvaluationProbe {
                 if(projected>8L*1024*1024)throw new io.tapstate.core.common.TapstateException(ValidationError.VALUE_LIMIT_EXCEEDED,
                         Map.of("limit","validation.evaluationProjection"),null);
                 mappings.add(new ValidationEvaluation.Mapping(mapping.mappingId(),source,target,
-                        unavailable?ValidationEvaluation.Readiness.UNAVAILABLE:ValidationEvaluation.Readiness.WRITE_DISABLED,findings,relations,replayRules,inputs));
+                        unavailable?ValidationEvaluation.Readiness.UNAVAILABLE:compiled!=null?ValidationEvaluation.Readiness.AVAILABLE:
+                                !enabled?ValidationEvaluation.Readiness.WRITE_DISABLED:!canCompile?ValidationEvaluation.Readiness.KEY_CONFIRMATION_REQUIRED:
+                                ValidationEvaluation.Readiness.NOT_CHECKED,findings,relations,replayRules,inputs));
             }
             var byId=new HashMap<String,ValidationEvaluation.Mapping>();mappings.forEach(mapping->byId.put(mapping.id(),mapping));
             var ordered=request.choices().stream().map(choice->byId.get(choice.mappingId())).toList();

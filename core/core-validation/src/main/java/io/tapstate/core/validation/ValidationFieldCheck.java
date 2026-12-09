@@ -149,6 +149,7 @@ public final class ValidationFieldCheck {
                 } else {
                     if (!generatedId.orElseThrow().requirement.test(target.fields().get("_id"))) {
                         record(root, Kind.TARGET_TYPE, id, sourceSample, targetSample);
+                        root.operands(new Finding(Kind.TARGET_TYPE, id), source, target, List.of("_id"));
                         requiredDifferences++;
                     }
                     var fields = new LinkedHashMap<>(target.fields()); fields.remove("_id");
@@ -164,7 +165,9 @@ public final class ValidationFieldCheck {
                     case MISSING_SOURCE -> Kind.TARGET_EXTRA;
                     case MISSING_TARGET -> Kind.TARGET_MISSING;
                 };
-                record(root, kind, new Location(parent.root(), field), sourceSample, targetSample);
+                var fieldLocation = new Location(parent.root(), field);
+                record(root, kind, fieldLocation, sourceSample, targetSample);
+                root.operands(new Finding(kind, fieldLocation), source, target, difference.path());
             });
             return new Result(requiredDifferences + differences, exempt);
         } catch (RuntimeException | Error failure) {

@@ -34,6 +34,18 @@ final class MongoValidationObservationCodec {
                 .append("samplesTruncated", check.samplesTruncated()).append("confirmation", "LOCAL_OBSERVATION");
     }
 
+    static Document operatorPayload(ValidationRootCheck check) {
+        return encode(check).append("evidenceVersion", 2).append("noSourceRow", false).append("sourceExhausted", false)
+                .append("operands", check.operands().stream().map(fact -> new Document("finding", finding(fact.finding()))
+                        .append("ruleStepId", fact.ruleStepId()).append("source", operand(fact.source()))
+                        .append("target", operand(fact.target()))).toList()).append("unboundMembers", List.of());
+    }
+
+    private static Document operand(ValidationRootCheck.Operand operand) {
+        return new Document("state", operand.state().name()).append("logicalType", operand.logicalType())
+                .append("value", operand.value() == null ? null : value(operand.value(), 0));
+    }
+
     private static List<Document> findings(ValidationRootCheck check) {
         var ordered = new TreeMap<String, Document>();
         for (var entry : check.findings().entrySet()) {

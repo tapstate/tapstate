@@ -39,7 +39,14 @@ public interface SchemaStore {
         }
     }
 
-    record TableObservation(SourceTable table, String generation, Provenance provenance) {}
+    record TableObservation(SourceTable table, String generation, Provenance provenance, String modelVersion) {
+        public TableObservation(SourceTable table, String generation, Provenance provenance) {
+            this(table, generation, provenance, null);
+        }
+    }
+    default void save(DiscoveredSourceModel discovered, Provenance provenance, java.util.Map<String,String> validationModels) {
+        save(discovered, provenance);
+    }
 
     default void save(DiscoveredSourceModel discovered, Provenance provenance) {
         save(discovered);

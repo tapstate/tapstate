@@ -70,7 +70,7 @@ final class ValidationDirectMappings {
             var selected = Objects.requireNonNull(inspections.apply(mapping));
             if (mapping.outputKind() != ValidationTaskSpec.OutputKind.SYNC || selected.sync() == null
                     || selected.view() != null) throw unsupported(mapping.outputId(), "from", "direct.source-to-destination-required");
-            if (!selected.steps().isEmpty()) {
+            if (!selected.steps().isEmpty() && mapping.operator() == null) {
                 var step = selected.steps().values().stream().sorted(java.util.Comparator.comparing(value -> value.id())).findFirst().orElseThrow();
                 throw unsupported(step.id(), "type", "direct.transform-" + step.body().type());
             }

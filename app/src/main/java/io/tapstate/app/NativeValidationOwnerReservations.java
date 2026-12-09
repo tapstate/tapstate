@@ -200,7 +200,7 @@ final class NativeValidationOwnerReservations implements ValidationOwnerRouter.L
                             configuration.bindings().load().orElseThrow(() -> unauthorized(request.pipeline())).defaultSourceId());
                 }
                 var saved = operation.declarations.original().task();
-                if(request.mode().equals("FULL")&&saved.comparison().hasOperatorBindings())
+                if(request.mode().equals("FULL")&&saved.comparison().hasOperatorBindings()&&!configuration.operatorValidationWritesEnabled())
                     throw new TapstateException(ValidationError.FULL_WRITE_DISABLED,Map.of("pipeline",request.pipeline()),null);
                 operation.spec = new ValidationRunSpec(saved.comparison(), ValidationMode.valueOf(request.mode()),
                         request.mode().equals("FULL") ? saved.settings().full().method() : ValidationMethod.FULL_COLUMN);

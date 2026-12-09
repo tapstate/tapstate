@@ -89,8 +89,50 @@ final class NativeValidationMetadata {
         }catch(RuntimeException|Error failed){scope.record(failed);scope.close();throw failed;}
     }
 
+    private void requireOperators(ValidationSavedDeclarations saved, ValidationMethod method,
+                                  ValidationMemberResources.Metadata retained) {
+        var task = saved.original().task();
+        var comparison = task.comparison();
+        var selections = new ArrayList<ValidationSelectedDeclarations.Choice>();
+        var confirmations = new LinkedHashMap<String,ValidationTaskCompiler.Confirmation>();
+        for (var mapping : comparison.mappings()) {
+            selections.add(new ValidationSelectedDeclarations.Choice(mapping.mappingId(),mapping.outputId(),
+                    mapping.source().sourceId(),mapping.source().table()));
+            if (method == ValidationMethod.COUNT) continue;
+            var keys = ValidationOperatorProgram.keys(mapping);
+            var pairs = new ArrayList<ValidationTaskCompiler.Pair>();
+            for (int i=0;i<keys.sourcePaths().size();i++)
+                pairs.add(new ValidationTaskCompiler.Pair(keys.sourcePaths().get(i).getFirst(),keys.targetPaths().get(i).getFirst()));
+            var id = mapping.operator()==null ? UUID.fromString(keys.confirmationId())
+                    : UUID.fromString(mapping.operator().rules().getFirst().version());
+            confirmations.put(mapping.mappingId(),new ValidationTaskCompiler.Confirmation(id,pairs));
+        }
+        var selection = new ValidationTaskStore.Selection(comparison.pipelineId(),selections.stream()
+                .map(ValidationSelectedDeclarations.Choice::outputId).distinct().toList());
+        var inputs = new ValidationTaskStore.DeclarationInputs(selection,saved.original().configurationRevision(),
+                comparison.dependencyHashes(),saved.original().canonicalResources(),task.task().generation());
+        retained.requireRetained(member);
+        var borrowed=retained.retainIfAlive();
+        if (borrowed==null) throw invalid("startupMetadata");
+        try (var scope=new Scope(borrowed,clock.instant().plusSeconds(4),method)) {
+            scope.selected=ValidationSelectedDeclarations.preflight(inputs,selections);
+            scope.artifactStore=scope.selected.artifacts();
+            scope.inspectOperators(Map.of());
+            var current=ValidationOperatorCompiler.compile(scope,confirmations,comparison,
+                    selections.stream().map(ValidationSelectedDeclarations.Choice::mappingId).toList());
+            if (current==null || !comparison.equals(current.comparison()))
+                throw new TapstateException(ValidationError.FULL_BINDING_UNVERIFIED,
+                        Map.of("node",comparison.pipelineId(),"field","startup"),null);
+        }
+    }
+
     void requireSavedFull(ValidationSavedDeclarations saved,ValidationMethod method,ValidationMemberResources.Metadata retained){
         var declarations=ValidationDirectMappings.declare(saved);
+        if(saved.original().task().comparison().hasOperatorBindings()) {
+            requireOperators(saved,method,retained);
+            declarations=declarations.stream().filter(item->item.mapping().operator()==null).toList();
+            if(declarations.isEmpty())return;
+        }
         if(method!=ValidationMethod.COUNT){
             for(var mapping:declarations)NativeValidationPdkRows.requireStaticScope(saved.mapping(mapping.mapping().mappingId()),mapping);
             return;
@@ -286,7 +328,7 @@ final class NativeValidationMetadata {
                 catch(RuntimeException|Error refused){closeUnsubmitted(reader,refused);throw refused;}
                 var call = probe.queryExecutor().submit(() -> {
                     try {
-                        return directSources == null ? reader.inspectInputs(tables, method != ValidationMethod.COUNT)
+                        return directSources == null ? reader.inspectInputs(tables, method != ValidationMethod.COUNT || writesEnabled())
                                 : reader.inspectRequiredTables(tables);
                     }
                     finally { if(reader.drained())drained.complete(null); }
@@ -333,6 +375,16 @@ final class NativeValidationMetadata {
             return new ValidationRelationEvidence(result, declaration.findings());
         }
 
+        boolean writesEnabled() { return configuration.operatorValidationWritesEnabled(); }
+        Side operatorModel(ValidationTaskSpec.Table table) {
+            if (schemas == null) return null;
+            var found = cachedModel(table).orElse(null);
+            if (found == null || found.modelVersion() == null) return null;
+            var resource = StoredArtifacts.requireSource(artifactStore,table.sourceId());
+            var ref = artifact(resource);
+            var binding = PdkValidationReads.discoveredBinding(ref,found.provenance().configurationHash(),found.modelVersion());
+            return new Side(new PdkValidationReads.Metadata(found.table(),binding),null,ref.contentHash());
+        }
         Optional<SchemaStore.TableObservation> modelFor(ValidationTaskSpec.Table table) {
             if (schemas == null || method == ValidationMethod.COUNT) return Optional.empty();
             return cachedModel(table);
@@ -356,6 +408,7 @@ final class NativeValidationMetadata {
             var observed=new LinkedHashMap<String,Side>();
             inputs.forEach((alias,table)->{
                 var model=shared.get(physical(table));
+                if(model==null && writesEnabled()) model=operatorModel(table);
                 if(model!=null)observed.put(alias,model);
             });
             return observed;

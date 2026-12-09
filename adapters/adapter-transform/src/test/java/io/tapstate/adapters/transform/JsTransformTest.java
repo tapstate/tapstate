@@ -24,6 +24,30 @@ import org.junit.jupiter.api.Test;
  */
 class JsTransformTest {
 
+    @Test
+    void validationReplaySnapshotsEachEmitAndRejectsUnknownFactsAndOverBudgetOutputs() {
+        var source = "function process(r,ctx){r.after.n=1;ctx.emit(r);r.after.n=2;ctx.emit(r);return null;}";
+        var input = Map.<String,Object>of("id",7L,"items",List.of(Map.of("value",42L)));
+        try (var replay = new ValidationScript(source,()->{},65536,2)) {
+            assertThat(replay.replay("orders",input)).extracting(row -> row.after().get("n")).containsExactly(1L,2L);
+            assertThat(input).doesNotContainKey("n");
+        }
+        for (long bytes : List.of(1024L,65536L)) {
+            try (var limited = new ValidationScript(source,()->{},bytes,1)) {
+                assertThatThrownBy(() -> limited.replay("orders",input)).isInstanceOf(TapstateException.class);
+            }
+        }
+        for (String fact : List.of("r.ts","r.before","r.op","Math.random()","Date.now()","r['ts']"))
+            assertThatThrownBy(() -> new ValidationScript("function process(r){r.after.x="+fact+";return r;}",()->{},65536,2))
+                    .isInstanceOf(TapstateException.class);
+    }
+
+    @Test
+    void replayRejectsUnboundedStringGrowthBeforeExecutingGuestAssignments() {
+        var growth = "function process(r){" + "r.after.x = r.after.x + r.after.x;".repeat(12) + "return r;}";
+        assertThatThrownBy(() -> new ValidationScript(growth,()->{},2048,1)).isInstanceOf(TapstateException.class);
+    }
+
     private static TransformPort js(String script) {
         return StatelessTransforms.js(script);
     }

@@ -64,6 +64,10 @@ final class MongoCacheSchemaStore implements SchemaStore {
     }
 
     @Override public void save(DiscoveredSourceModel discovered, Provenance provenance) {
+        save(discovered, provenance, Map.of());
+    }
+
+    @Override public void save(DiscoveredSourceModel discovered, Provenance provenance, Map<String,String> validationModels) {
         Objects.requireNonNull(discovered, "discovered");
         String id = discovered.connectionId(); ownedKeys(id);
         String generation = UUID.randomUUID().toString();
@@ -88,7 +92,7 @@ final class MongoCacheSchemaStore implements SchemaStore {
                 List<Document> batch = List.copyOf(tables.subList(at, Math.min(at + INSERT_BATCH, tables.size())));
                 access.writeBatch(id, () -> rows.insertMany(batch));
             }
-            publish(discovered, generation, provenance);
+            publish(discovered, generation, provenance, validationModels);
         } catch (RuntimeException failure) {
             try { release(id, generation); }
             catch (RuntimeException releaseFailure) { failure.addSuppressed(releaseFailure); }
@@ -114,14 +118,19 @@ final class MongoCacheSchemaStore implements SchemaStore {
         });
     }
 
-    private void publish(DiscoveredSourceModel discovered, String generation, Provenance provenance) {
+    private void publish(DiscoveredSourceModel discovered, String generation, Provenance provenance, Map<String,String> validationModels) {
+        var versions = new Document();
         String id = discovered.connectionId();
         var tables = discovered.model().tables();
         var directory = new Document();
         boolean publishDirectory = provenance != null && tables.size() <= MAX_LOOKUP_TABLES;
         if (publishDirectory) {
             for (int order = 0; order < tables.size(); order++) {
-                directory.merge(CanonicalHash.ofText(tables.get(order).name()), order, (first, duplicate) -> -1);
+                var name = tables.get(order).name();
+                var hash = CanonicalHash.ofText(name);
+                directory.merge(hash, order, (first, duplicate) -> -1);
+                var version = validationModels.get(name);
+                if (version != null && version.matches("[a-z0-9-]{1,128}:[0-9a-f]{64}")) versions.put(hash, version);
             }
         }
         access.write(session -> {
@@ -139,6 +148,7 @@ final class MongoCacheSchemaStore implements SchemaStore {
                 var witness = access.stamp(new Document("_id", key).append(GENERATION, generation)
                         .append("configurationHash", provenance.configurationHash()).append("artifactHash", provenance.artifactHash())
                         .append("ordinals", directory));
+                if (!versions.isEmpty()) witness.append("validationModels", versions);
                 rows.replaceOne(session, new Document("_id", key), witness, new com.mongodb.client.model.ReplaceOptions().upsert(true));
             }
             return null;
@@ -160,7 +170,7 @@ final class MongoCacheSchemaStore implements SchemaStore {
             var witness = scoped(new Document("_id", provenanceKey(id)).append(GENERATION, generation)
                     .append("configurationHash", expected.configurationHash()).append("artifactHash", expected.artifactHash()));
             var hash = CanonicalHash.ofText(name);
-            var projected = rows.find(session, witness).projection(new Document("_id", 0).append("ordinals." + hash, 1)).first();
+            var projected = rows.find(session, witness).projection(new Document("_id", 0).append("ordinals." + hash, 1).append("validationModels." + hash, 1)).first();
             if (projected == null || !(projected.get("ordinals") instanceof Document ordinals)
                     || !ordinals.containsKey(hash)) return Optional.empty();
             var order = ordinals.getInteger(hash);
@@ -179,7 +189,8 @@ final class MongoCacheSchemaStore implements SchemaStore {
             // A cached observation supplies structure. A current unique index needs independent verification.
             var decoded = MongoSchemaStore.toTable(table, id);
             if (!MongoSchemaStore.tableDocument(decoded).equals(table)) throw unreadable(id);
-            return Optional.of(new TableObservation(decoded, generation, expected));
+            var version = projected.get("validationModels") instanceof Document versions ? versions.getString(hash) : null;
+            return Optional.of(new TableObservation(decoded, generation, expected, version));
         });
     }
 

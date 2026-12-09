@@ -129,7 +129,7 @@ final class ValidationTaskCompiler {
         var selected=rules.fields().get(field);if(selected==null)throw unsupported(mapping,field,rules.unavailable().getOrDefault(field,"key-field-missing"));return selected;
     }
     static String fingerprint(ValidationTaskSpec comparison,ValidationMethod method,List<NativeValidationMetadata.Mapping> observed){return fingerprint(comparison,method,observed,null);}
-    private static String fingerprint(ValidationTaskSpec comparison,ValidationMethod method,List<NativeValidationMetadata.Mapping> observed,UUID parent){
+    static String fingerprint(ValidationTaskSpec comparison,ValidationMethod method,List<NativeValidationMetadata.Mapping> observed,UUID parent){
         try{
             var hash=MessageDigest.getInstance("SHA-256");
             try(var data=new DataOutputStream(new DigestOutputStream(OutputStream.nullOutputStream(),hash))){

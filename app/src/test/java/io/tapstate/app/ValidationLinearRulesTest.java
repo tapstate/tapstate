@@ -10,6 +10,8 @@ import io.tapstate.core.model.PipelineResource;
 import io.tapstate.core.model.Resource;
 import io.tapstate.core.validation.*;
 import io.tapstate.runtime.engine.validation.ValidationRootReader;
+import io.tapstate.runtime.engine.validation.ValidationOrderedGroups;
+import io.tapstate.runtime.engine.validation.ValidationOrderedMerge;
 import io.tapstate.spi.store.ValidationRowCursor;
 import java.time.Clock;
 import java.time.Instant;
@@ -231,6 +233,64 @@ class ValidationLinearRulesTest {
                     + " } }]\nserve: { from: change_tail, sync: [{ id: output, source: target }] }\n");
             assertThatThrownBy(() -> rules.classify(row(Map.of("first", 7, "second", 11)), physical, observation, identity, () -> {}))
                     .isInstanceOfSatisfying(TapstateException.class, error -> assertThat(error.args()).containsEntry("field", List.of("second")));
+        }
+    }
+
+    @Test
+    void scanCountsOnlyIncludedRowsAndRejectsReplayMissingFactsAndOverflow() {
+        var rules = compile(CHAIN);
+        var key = binding(List.of("id"));
+        var cursor = new Cursor(List.of(row(Map.of("id", 1, "amount", 2)), row(Map.of("id", 2, "amount", 10))));
+        assertThat(ValidationOperatorScan.count(cursor, key, rules, "orders", () -> {})).isOne();
+        assertThat(cursor.closedRows).isEqualTo(2);
+        var repeated = row(Map.of("id", 1, "amount", 20));
+        for (var rows : List.of(List.of(repeated, repeated), List.of(row(Map.of("id", 2)), repeated),
+                List.of(row(Map.of("id", 1))))) {
+            var broken = new Cursor(rows);
+            assertThatThrownBy(() -> ValidationOperatorScan.count(broken, key, rules, "orders", () -> {}))
+                    .isInstanceOf(TapstateException.class);
+            assertThat(broken.closedRows).isEqualTo(broken.index);
+        }
+        assertThat(ValidationOperatorScan.add(Long.MAX_VALUE - 1, 1)).isEqualTo(Long.MAX_VALUE);
+        assertThatThrownBy(() -> ValidationOperatorScan.add(Long.MAX_VALUE, 1))
+                .isInstanceOfSatisfying(TapstateException.class, error -> assertThat(error.code()).isEqualTo(ValidationError.VALUE_LIMIT_EXCEEDED));
+    }
+
+    @Test
+    void orderedChainRetainsOriginalRowsAndChecksParticipationDuplicatesAndBothTails() {
+        var rules = compile(CHAIN);
+        var included = row(Map.of("id", 7, "amount", 20));
+        var target = row(Map.of("id", 7, "total", 20, "tag", "checked"));
+        assertThat(ordered(rules, List.of(included), List.of(target)).observedAgreement()).isTrue();
+        assertThat(ordered(rules, List.of(included), List.of()).counts()).containsEntry(ValidationRootCheck.Kind.TARGET_MISSING, 1L);
+        assertThat(ordered(rules, List.of(), List.of(target)).counts()).containsEntry(ValidationRootCheck.Kind.TARGET_EXTRA, 1L);
+        assertThat(ordered(rules, List.of(row(Map.of("id", 7, "amount", 4))), List.of(target)).counts())
+                .containsEntry(ValidationRootCheck.Kind.TARGET_EXTRA, 1L);
+        assertThat(ordered(rules, List.of(included, included), List.of(target)).counts())
+                .containsEntry(ValidationRootCheck.Kind.SOURCE_DUPLICATE, 1L);
+        assertThat(ordered(rules, List.of(row(Map.of("id", 7))), List.of(target)).counts())
+                .containsExactly(Map.entry(ValidationRootCheck.Kind.SOURCE_FIELD_MISSING, 1L));
+        assertThat(ordered(rules, List.of(included), List.of(target, target)).counts())
+                .containsEntry(ValidationRootCheck.Kind.TARGET_DUPLICATE, 1L);
+        var wrong = ordered(rules, List.of(included), List.of(row(Map.of("id", 7, "total", 19, "tag", "checked"))));
+        assertThat(wrong.observedAgreement()).isFalse();
+        assertThat(wrong.samples().getFirst().source().orElseThrow().row().fields()).containsEntry("amount", 20);
+    }
+
+    private static ValidationRootCheck ordered(ValidationLinearRules rules, List<ValidationValues.Row> source,
+                                                List<ValidationValues.Row> target) {
+        var observation = observation();
+        var key = binding(List.of("id"));
+        var identity = new ValidationLinearRules.Identity(observation.run(), "mapping", "output", key, key);
+        try (var merge = new ValidationOrderedMerge(
+                new ValidationOrderedGroups("source", new Cursor(source), row -> new ValidationOrderedGroups.Key(key(), identity("src")), ROW.bytes()),
+                new ValidationOrderedGroups("target", new Cursor(target), row -> new ValidationOrderedGroups.Key(key(), identity("target")), ROW.bytes()));
+             var pair = merge.next().orElseThrow()) {
+            return ValidationOperatorScan.check(observation, ValidationMethod.FULL_COLUMN, pair,
+                    new ValidationRootCheck.Limits(1048576, 100, 100, 20, 2), rules, identity, () -> {},
+                    (values, root) -> ValidationFieldCheck.check(observation, List.of(), values.source().working(), values.target().working(),
+                            values.sourceSample(), values.targetSample(), Optional.empty(), String::equals,
+                            new ValidationValueComparison.TraversalLimits(ROW, 10000), root));
         }
     }
 

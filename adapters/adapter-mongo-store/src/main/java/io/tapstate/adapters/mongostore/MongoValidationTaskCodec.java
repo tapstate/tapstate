@@ -12,6 +12,7 @@ import org.bson.codecs.EncoderContext;
 import org.bson.io.BasicOutputBuffer;
 import java.time.Instant;
 import java.util.*;
+import com.mongodb.client.MongoDatabase;
 
 /** Explicit configuration encoding. Resource ids are values, never dynamic BSON field names. */
 final class MongoValidationTaskCodec {
@@ -23,11 +24,34 @@ final class MongoValidationTaskCodec {
     static final List<String> CONTROL_FIELDS = List.of("taskGeneration", "modes", "closed", "lastMutationId", "schedulingRevision", "schedulingCommandId");
     private MongoValidationTaskCodec() {}
 
+    // Permissions are bound to exact live database handles, never to names, settings or client input.
+    private static final Set<MongoDatabase> writers = Collections.newSetFromMap(new IdentityHashMap<>());
+
+    static synchronized boolean canWrite(MongoDatabase database) {
+        return writers.contains(database);
+    }
+
+    static synchronized AutoCloseable permit(MongoDatabase config, MongoDatabase cache) {
+        if (config == null || cache == null || config == cache || writers.contains(config) || writers.contains(cache))
+            throw new IllegalStateException("validation database pair already in use or missing");
+        writers.add(config);
+        writers.add(cache);
+        return () -> {
+            synchronized (MongoValidationTaskCodec.class) {
+                writers.remove(config);
+                writers.remove(cache);
+            }
+        };
+    }
+
     record Definition(ValidationTaskSpec comparison, ValidationTaskStore.Settings settings) {}
 
     static Document initial(ValidationTaskStore.Create command) { return initial(command, true); }
     static Document initial(ValidationTaskStore.Create command, boolean covered) {
-        requireWritable(command.comparison());
+        return initial(command, covered, null);
+    }
+    static Document initial(ValidationTaskStore.Create command, boolean covered, MongoDatabase database) {
+        requireWritable(command.comparison(), database);
         return new Document("_id", MongoValidationAdmissionStore.taskId(command.task())).append("formatVersion", covered ? 2 : 1)
                 .append("taskGeneration", command.task().generation().toString()).append("revision", 1L).append("closed", false)
                 .append("modes", new Document("full", initialMode(covered, 1L)).append("incremental", new Document("nextStartSequence", 1L)))
@@ -36,7 +60,10 @@ final class MongoValidationTaskCodec {
     }
 
     static Document update(Document previous, ValidationTaskStore.Snapshot current, ValidationTaskStore.Update command) {
-        requireWritable(command.comparison());
+        return update(previous, current, command, null);
+    }
+    static Document update(Document previous, ValidationTaskStore.Snapshot current, ValidationTaskStore.Update command, MongoDatabase database) {
+        requireWritable(command.comparison(), database);
         var next = revise(previous,current,command.commandId(),definition(command.comparison(),command.settings()));
         if (command.settings().incremental().firstCheckDelayMillis() != current.settings().incremental().firstCheckDelayMillis())
             next.append("schedulingRevision", current.schedulingRevision() + 1).append("schedulingCommandId", command.commandId().toString());
@@ -145,12 +172,20 @@ final class MongoValidationTaskCodec {
     }
 
     static void requireWritable(ValidationTaskSpec spec) {
-        if (spec.hasOperatorBindings()) throw writesDisabled(spec.pipelineId());
+        requireWritable(spec, null);
+    }
+
+    static void requireWritable(ValidationTaskSpec spec, MongoDatabase database) {
+        if (spec.hasOperatorBindings() && !canWrite(database)) throw writesDisabled(spec.pipelineId());
     }
 
     static void requireWritableReport(Document report, String pipelineId) {
+        requireWritableReport(report, pipelineId, null);
+    }
+
+    static void requireWritableReport(Document report, String pipelineId, MongoDatabase database) {
         if (report.get("specSnapshot") instanceof Document snapshot && snapshot.get("comparison") instanceof Document comparison
-                && Integer.valueOf(OPERATOR_FORMAT).equals(comparison.get("formatVersion"))) throw writesDisabled(pipelineId);
+                && Integer.valueOf(OPERATOR_FORMAT).equals(comparison.get("formatVersion")) && !canWrite(database)) throw writesDisabled(pipelineId);
     }
 
     private static TapstateException writesDisabled(String pipelineId) {

@@ -122,7 +122,7 @@ final class MongoValidationControlStore implements ValidationControlStore,Valida
         if (validation != null) record.append("validationSubject", MongoValidationPreparationFacts.encode(validation.subject()));
         if (validation != null) record.append("admission", MongoValidationAdmissionStore.identity(run.admission()));
         if (run.snapshot() != null) {
-            MongoValidationTaskCodec.requireWritable(run.snapshot().task());
+            MongoValidationTaskCodec.requireWritable(run.snapshot().task(), database);
             record.append("specSnapshot", MongoValidationTaskCodec.run(run.snapshot()));
         }
         if(state.terminal())record.put("endedAt",java.time.Instant.now().toString());

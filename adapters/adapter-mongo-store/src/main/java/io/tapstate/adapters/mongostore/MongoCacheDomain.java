@@ -33,6 +33,10 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
     private final MongoConnection connection;
     private final com.mongodb.client.MongoClient client;
     private final com.mongodb.client.MongoDatabase database;
+    AutoCloseable permitOperatorValidation(com.mongodb.client.MongoDatabase config) {
+        businessActive();
+        return MongoValidationTaskCodec.permit(config, database);
+    }
     private final MongoClaimOperations claimOperations;
     private final MongoStructureProof structures = new MongoStructureProof();
     private final java.util.concurrent.atomic.AtomicReference<Set<SystemCollections>> inspectedCollections =

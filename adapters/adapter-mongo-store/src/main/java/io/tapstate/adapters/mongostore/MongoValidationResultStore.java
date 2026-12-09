@@ -221,8 +221,13 @@ final class MongoValidationResultStore implements ValidationResultStore,Validati
     @Override public Publication publish(RootWrite write) {
         Objects.requireNonNull(write); requireCluster(write.report()); admission.checkActive();
         if (admission.closing()) return Publication.CLOSED_OR_EXPIRED;
-        var payload = MongoValidationObservationCodec.encode(write.check());
+        var observed = write.check().observation().root();
+        boolean operator = write.snapshot() != null && write.snapshot().task().mappings().stream().anyMatch(mapping ->
+                mapping.mappingId().equals(observed.mappingId()) && mapping.operator() != null);
+        var payload = operator ? MongoValidationObservationCodec.operatorPayload(write.check())
+                : MongoValidationObservationCodec.encode(write.check());
         var root = MongoValidationObservationCodec.root(write.check().observation().root());
+        if (operator) MongoValidationStoredObservation.validate(root, payload, write.snapshot());
         var id = new Document("report", MongoValidationAdmissionStore.reportId(write.report().run())).append("rootHash", new Binary(hash(encoded(root))));
         var next = new Document("_id", id).append("formatVersion", 1).append("openVersion", write.report().openVersion())
                 .append("root", root).append("revision", write.check().observation().revision()).append("payload", payload).append("bytes", 0L);
@@ -233,7 +238,12 @@ final class MongoValidationResultStore implements ValidationResultStore,Validati
             if (report == null || report.getBoolean("closed")) return Publication.CLOSED_OR_EXPIRED;
             var start = MongoValidationAdmissionStore.decodeIdentity(report.get("admission", Document.class));
             if (!admission.bornInTransaction(session, start)) return Publication.CLOSED_OR_EXPIRED;
-            MongoValidationTaskCodec.requireWritableReport(report, start.task().pipelineId());
+            MongoValidationTaskCodec.requireWritableReport(report, start.task().pipelineId(), database);
+            var comparison = report.get("specSnapshot", Document.class);
+            if (comparison != null && Integer.valueOf(MongoValidationTaskCodec.OPERATOR_FORMAT).equals(
+                    comparison.get("comparison", Document.class).get("formatVersion"))
+                    && (write.snapshot() == null || !MongoValidationTaskCodec.run(write.snapshot()).equals(comparison)))
+                throw invalid("report.rootSnapshot");
             var previous = differences.find(session, new Document("_id", id)).first(); long oldBytes = 0;
             if (previous != null) {
                 if (!Integer.valueOf(1).equals(previous.get("formatVersion")) || !root.equals(previous.get("root"))
@@ -294,7 +304,7 @@ final class MongoValidationResultStore implements ValidationResultStore,Validati
             if (report == null || report.getBoolean("closed")) return Publication.CLOSED_OR_EXPIRED;
             var start = MongoValidationAdmissionStore.decodeIdentity(report.get("admission", Document.class));
             if (!admission.bornInTransaction(session, start)) return Publication.CLOSED_OR_EXPIRED;
-            MongoValidationTaskCodec.requireWritableReport(report, start.task().pipelineId());
+            MongoValidationTaskCodec.requireWritableReport(report, start.task().pipelineId(), database);
             admission.fenceCountWrite(session, start);
             if (!MongoValidationTaskCodec.run(write.snapshot()).equals(report.get("specSnapshot")))
                 throw new TapstateException(ValidationError.INVALID_CONTRACT, Map.of("field", "report.countSnapshot"), null);
@@ -361,7 +371,7 @@ final class MongoValidationResultStore implements ValidationResultStore,Validati
             if (report == null || report.getBoolean("closed")) return Publication.CLOSED_OR_EXPIRED;
             var start = MongoValidationAdmissionStore.decodeIdentity(report.get("admission", Document.class));
             if (!admission.bornInTransaction(session, start)) return Publication.CLOSED_OR_EXPIRED;
-            MongoValidationTaskCodec.requireWritableReport(report, start.task().pipelineId());
+            MongoValidationTaskCodec.requireWritableReport(report, start.task().pipelineId(), database);
             admission.fenceCountWrite(session, start);
             if (!MongoValidationTaskCodec.run(spec).equals(report.get("specSnapshot")))
                 throw invalid("report.tableFailureSnapshot");

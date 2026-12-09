@@ -3,6 +3,9 @@ package io.tapstate.app;
 import io.tapstate.adapters.pdk.ConnectorProvisioner;
 import io.tapstate.adapters.pdk.ConnectorRef;
 import io.tapstate.adapters.pdk.PdkValidationCounts;
+import io.tapstate.adapters.pdk.PdkValidationReads;
+import io.tapstate.core.model.canonical.CanonicalHash;
+import io.tapstate.spi.store.ValidationReadHandle;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.model.SourceResource;
 import io.tapstate.core.validation.*;
@@ -28,7 +31,15 @@ final class NativeValidationPdkPlans implements NativeValidationFullJob.Factory 
         if(saved.original().task().settings().full().maxConcurrentTables()!=1)throw invalid("tableConcurrency");
         var declarations=ValidationDirectMappings.declare(saved);var artifacts=new LinkedHashMap<String,ConnectorRef>();
         var resolved=new HashMap<String,ConnectorRef>();long metadataBytes=0;
-        for(var mapping:declarations)for(var source:List.of(mapping.source(),mapping.target())){
+        var sources=new LinkedHashMap<String,SourceResource>();
+        for(var declared:declarations) {
+            sources.put(declared.source().id(),declared.source());
+            sources.put(declared.target().id(),declared.target());
+            var op=declared.mapping().operator();
+            if(op!=null)for(var relation:op.relations())sources.computeIfAbsent(relation.source().sourceId(),
+                    id->StoredArtifacts.requireSource(saved.artifacts(),id));
+        }
+        for(var source:sources.values()){
             if(artifacts.containsKey(source.id()))continue;
             var known=resolved.get(source.connector());
             if(known!=null){artifacts.put(source.id(),known);continue;}
@@ -55,11 +66,14 @@ final class NativeValidationPdkPlans implements NativeValidationFullJob.Factory 
         private final List<ValidationCountScan.Mapping> mappings;
         private final String nodeId;
         private final Set<Owned> owned=new HashSet<>();
+        private final Map<String,ValidationLinearRules> programs;
+        private final java.util.concurrent.atomic.AtomicReference<ValidationReadHandle> scan = new java.util.concurrent.atomic.AtomicReference<>();
         private final AtomicBoolean reading=new AtomicBoolean();
         private volatile boolean closed;
         Counts(NativeValidationOwnerReservations.Reservation original,ValidationSavedDeclarations saved,
                 List<ValidationDirectMappings.Declared> declarations,Map<String,ConnectorRef> artifacts){
             this.original=original;this.saved=saved;this.artifacts=artifacts;this.declarations=declarations;
+            programs = ValidationOperatorProgram.compile(saved, artifacts);
             nodeId=original.resources().budget().identity().owner().nodeId();
             var compiled=new ArrayList<ValidationCountScan.Mapping>();
             for(int index=0;index<declarations.size();index++){
@@ -82,6 +96,12 @@ final class NativeValidationPdkPlans implements NativeValidationFullJob.Factory 
                 SourceResource resource=StoredArtifacts.requireSource(saved.artifacts(),table.sourceId());
                 var artifact=artifacts.get(resource.id());
                 if(artifact==null)throw invalid("artifactScope");
+                var op=declared.mapping().operator();
+                if (op!=null) {
+                    var side=source?op.source():op.target();
+                    if (side.strategy()==ValidationOperatorBinding.Strategy.ORDERED_SCAN)
+                        return scan(resource,artifact,table,side,source?programs.get(declared.mapping().mappingId()):null,guard);
+                }
                 var connection = new ConnectionConfig(resource.id(), resource.connector(), resource.config());
                 // Charge the independent context and its work before any native initialization.
                 var lease=original.resources().budget().reserve(new ValidationLocalBudget.Amount(COUNT_WORK_BYTES,0,1,1));
@@ -108,9 +128,42 @@ final class NativeValidationPdkPlans implements NativeValidationFullJob.Factory 
                 try{if(current!=null)current.releaseIfDrained();}finally{reading.set(false);clearDrainedMetadata();}
             }
         }
+        private ValidationCountScan.Scalar scan(SourceResource resource, ConnectorRef artifact, ValidationTaskSpec.Table table,
+                ValidationOperatorBinding.Side side, ValidationLinearRules program, Runnable guard) {
+            Runnable active=()->{require();guard.run();};
+            active.run();
+            var allocation=original.resources();
+            var limits=ValidationOperatorProgram.ROW;
+            var key=new ValidationKeyBinding("count-physical",side.physicalKey(),Set.of(),limits);
+            long bytes=NativeValidationPdkRows.rowReadBytes(artifact);
+            var envelope=allocation.budget().envelope();
+            long required=Math.addExact(bytes,12L*1024*1024);
+            if(required>envelope.bytes())allocation.growTo(new ValidationLocalBudget.Amount(required,
+                    envelope.workers(),envelope.connections(),envelope.reads()),1);
+            try(var lease=allocation.budget().reserve(new ValidationLocalBudget.Amount(bytes,2,1,1))){
+                var begin=clock.instant();
+                var handle=PdkValidationReads.scan(NativeValidationPdkRows.rowConnection(resource,artifact),artifact,
+                        CanonicalHash.of(resource),table.table(),new PdkValidationReads.Binding(table.modelVersion(),table.codecBinding()),
+                        side.physicalKey(),program!=null,active,allocation.queryExecutor(),allocation.decodeExecutor(),2,limits);
+                scan.set(handle);
+                long total;
+                try(handle){
+                    total=ValidationOperatorScan.count(handle,key,program,table.table(),active);
+                }finally{
+                    java.util.concurrent.CompletableFuture.allOf(handle.workersExited().toCompletableFuture(),
+                            handle.rowsReleased().toCompletableFuture(),PdkValidationReads.cleanupCompleted(handle).toCompletableFuture()).join();
+                    scan.compareAndSet(handle,null);
+                }
+                active.run();
+                return new ValidationCountScan.Scalar(table,total,new ValidationCheckEvent.ReadBoundary(
+                        UUID.randomUUID().toString(),"pdk-ordered-count-v1",begin,clock.instant()));
+            }
+        }
         @Override public void close(){
             closed=true;List<Owned> retiring;synchronized(owned){retiring=List.copyOf(owned);}
             var failed=new ValidationFailureLatch();
+            var cursor=scan.get();
+            if(cursor!=null)try{cursor.close();}catch(RuntimeException|Error cleanup){failed.record(cleanup);}
             for(var value:retiring){
                 try{value.reader.close();}catch(RuntimeException|Error cleanup){failed.record(cleanup);ValidationFailureLatch.addContext(failed.get(),cleanup);}
                 finally{value.releaseIfDrained();}

@@ -1,0 +1,105 @@
+package io.tapstate.app;
+
+import io.tapstate.core.common.TapstateException;
+import io.tapstate.core.model.EmbedAs;
+import io.tapstate.core.model.TransformBody;
+import io.tapstate.core.validation.*;
+import io.tapstate.runtime.engine.validation.*;
+import io.tapstate.spi.store.ValidationRowCursor;
+import java.time.Clock;
+import java.util.*;
+
+import static io.tapstate.app.ValidationOperatorProgram.ROW;
+
+/** Per-output tree over frozen physical sources. Each child opens its own bounded equality lookup. */
+final class ValidationNestedProgram {
+    @FunctionalInterface interface Open {
+        ValidationRowCursor read(ValidationOperatorBinding.Relation relation, ValidationKey key);
+    }
+    private final ValidationNestRelations.Plan plan;
+    private final ValidationTaskSpec.Mapping mapping;
+    private final ValidationStaticMap identity;
+    private final Map<List<String>,ValidationOperatorBinding.Relation> paths = new HashMap<>();
+
+    ValidationNestedProgram(ValidationSavedDeclarations saved, ValidationTaskSpec.Mapping mapping) {
+        this.mapping = mapping;
+        var declaration = ValidationNestPreflight.declare(saved.mapping(mapping.mappingId()),mapping,saved.artifacts())
+                .orElseThrow(ValidationNestedProgram::invalid);
+        var metadata = new HashMap<String,ValidationNestRelations.Metadata>();
+        metadata.put(declaration.nest().root().from(),metadata(mapping.operator().source().physicalKey()));
+        var prefixes = new HashMap<String,List<String>>();
+        for (var relation : mapping.operator().relations()) {
+            var table = relation.source();
+            var alias = table.nodeId();
+            var expected = declaration.inputs().get(alias);
+            if (expected==null || !table.sourceId().equals(expected.sourceId()) || !table.table().equals(expected.table())
+                    || !Objects.equals(table.database(),expected.database()) || !Objects.equals(table.schema(),expected.schema()))
+                throw invalid();
+            metadata.put(alias,metadata(relation.sourcePhysicalKey()));
+            var path = new ArrayList<String>();
+            if (relation.parentId()!=null) path.addAll(prefixes.get(relation.parentId()));
+            path.addAll(relation.path());
+            prefixes.put(relation.id(),List.copyOf(path));
+            if (paths.put(List.copyOf(path),relation)!=null) throw invalid();
+        }
+        plan = ValidationNestRelations.compile(declaration.step().id(),declaration.nest().root(),declaration.inputs().keySet(),
+                metadata,new ValidationNestRelations.Limits(64,32,512*1024));
+        identity = ValidationStaticMap.compile(plan.node(),new TransformBody.MapProjection(Map.of()),ROW);
+    }
+
+    private static ValidationNestRelations.Metadata metadata(List<ValidationKeyBinding.Component> fields) {
+        return new ValidationNestRelations.Metadata(fields.stream().map(key->key.path().getFirst()).toList(),List.of());
+    }
+
+    ValidationRootCheck check(ValidationObservation root, ValidationOrderedMerge.Pair pair, ValidationMethod method,
+                              Clock clock, Runnable guard, Open open, Optional<ValidationFieldCheck.GeneratedId> generated) {
+        var bindings = new LinkedHashMap<List<String>, ValidationNestTree.Binding>();
+        bind(plan.children(),bindings,open);
+        if (bindings.size()!=paths.size()) throw invalid();
+        var source=key(mapping.operator().source().physicalKey());
+        var target=key(mapping.operator().target().physicalKey());
+        var tree=new ValidationNestTree(new ValidationNestObjectProjection.Scope(root.run(),mapping.mappingId(),mapping.outputId()),
+                plan,new ValidationNestObjectProjection.RootKeys(source,source),bindings,
+                new ValidationNestTree.Limits(ROW, 16L*1024*1024, 64L*1024*1024,100000,256,4096,32,4096,
+                        new ValidationRootCheck.Limits(256L*1024,256,256,256,8)),Set.of("object","json","array"),String::equals,generated);
+        return tree.readOrdered(root,pair,method,clock,guard,(context,raw)->row(mapping.source(),source,raw),
+                raw->new ValidationRootReader.Target(raw,physical(mapping.target(),target,raw)));
+    }
+
+    private void bind(List<ValidationNestRelations.Relation> children, Map<List<String>,ValidationNestTree.Binding> bindings, Open open) {
+        for (var child : children) {
+            var relation=paths.get(child.treePath());
+            if (relation==null || !relation.source().nodeId().equals(child.alias())
+                    || !relation.shape().name().equals(child.shape().name())) throw invalid();
+            var lookup=new ValidationNestLookupBinding(plan.node(),child,relation.parentKey(),key(relation.lookupKey()),ROW);
+            var physical=key(relation.sourcePhysicalKey());
+            var array=child.shape()==EmbedAs.ARRAY ? Optional.of(new ValidationNestTree.ArrayKeys(physical,
+                    key(relation.sourceMemberKey()),key(relation.targetMemberKey()),Optional.of(physical))) :
+                    Optional.<ValidationNestTree.ArrayKeys>empty();
+            bindings.put(child.treePath(),new ValidationNestTree.Binding(lookup,request->
+                    new ValidationRootReader.Query(UUID.randomUUID().toString(),"pdk-relation-v1",()->open.read(relation,request.key())),
+                    (context,raw)->row(relation.source(),physical,raw),array));
+            bind(child.children(),bindings,open);
+        }
+    }
+
+    private ValidationNestTree.Row row(ValidationTaskSpec.Table table,ValidationKeyBinding binding,ValidationValues.Row raw) {
+        var view=identity.apply(raw,List.of());
+        return new ValidationNestTree.Row(new ValidationRootReader.Source(new ValidationRelationReader.Evaluation(
+                ValidationRelationRows.Disposition.INCLUDED,view.row(),Optional.of(physical(table,binding,raw))),List.of()),view);
+    }
+
+    private static ValidationPhysicalIdentity physical(ValidationTaskSpec.Table table,ValidationKeyBinding binding,ValidationValues.Row raw) {
+        if (!(binding.read(raw) instanceof ValidationKeyBinding.Bound bound)) throw invalid();
+        return new ValidationPhysicalIdentity(table.sourceId(),table.database(),table.schema(),table.table(),
+                binding.components().stream().map(ValidationKeyBinding.Component::path).toList(),bound.key());
+    }
+
+    private static ValidationKeyBinding key(List<ValidationKeyBinding.Component> fields) {
+        return new ValidationKeyBinding("nest-input",fields,Set.of(),ROW);
+    }
+
+    private static TapstateException invalid() {
+        return new TapstateException(ValidationError.INVALID_CONTRACT,Map.of("field","nest.binding"),null);
+    }
+}

@@ -8,6 +8,7 @@ import io.tapstate.core.model.*;
 import io.tapstate.core.model.canonical.CanonicalHash;
 import io.tapstate.core.validation.*;
 import io.tapstate.runtime.engine.validation.ValidationProcessorRegistry;
+import io.tapstate.runtime.probe.ValidationEvaluation;
 import io.tapstate.runtime.engine.validation.ValidationCountScan;
 import io.tapstate.runtime.engine.validation.ValidationFullScan;
 import io.tapstate.runtime.engine.validation.ValidationLocalBudget;
@@ -109,6 +110,187 @@ class NativeValidationPdkCountIT {
             assertThat(report.rootCount()).isZero();
             assertThat(f.member.getJet().getJobs()).hasSize(1);
             NativeValidationFullJobIT.await(() -> f.resources.snapshot().metadataFrames()==0 && f.resources.snapshot().processReserved().isEmpty());
+        }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.EnumSource(value=ValidationMethod.class, names={"COUNT","UNIQUE_KEY","FULL_COLUMN"})
+    @Timeout(180)
+    void isolatedFilterMapUsesSavedOperatorBindingsAndIndependentNativeTarget(ValidationMethod method) throws Exception {
+        verifyOperators(method,false);
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.EnumSource(value=ValidationMethod.class, names={"COUNT","UNIQUE_KEY","FULL_COLUMN"})
+    @Timeout(180)
+    void isolatedNestedArraysReadEachPhysicalRelationship(ValidationMethod method) throws Exception {
+        verifyOperators(method,true);
+    }
+
+    private static void verifyOperators(ValidationMethod method, boolean nested) throws Exception {
+        var artifact = artifact("mongodb");
+        try (var f = new NativeValidationOwnerReservationsIT.Fixture();
+             var runs = new NativeValidationRuns(f.owners, f.resources, f.process, f.timers);
+             var registry = new ValidationProcessorRegistry(f.member, () -> {})) {
+            assertThat(f.member.getCluster().getMembers()).hasSize(1);
+            assertThat(f.configuration.operatorValidationWritesEnabled()).isFalse();
+            var sourceDb = "linear_src_" + f.suffix;
+            var input = new SourceResource("input",null,"mongodb",Map.of("uri",MONGO.getReplicaSetUrl(sourceDb),"isUri",true),
+                    SourceMode.SNAPSHOT,nested ? List.of(TableRef.literal("orders"),TableRef.literal("items"),TableRef.literal("parts"),
+                            TableRef.literal("tags")) : List.of(TableRef.literal("orders")),null,null);
+            var sourceRows = f.raw.getDatabase(sourceDb).getCollection("orders");
+            if (nested) {
+                var db=f.raw.getDatabase(sourceDb);
+                sourceRows.insertOne(new Document("_id",102L));
+                db.getCollection("items").insertMany(List.of(new Document("_id",11L).append("order_id",102L),
+                        new Document("_id",12L).append("order_id",102L)));
+                db.getCollection("parts").insertMany(List.of(new Document("_id",501L).append("item_id",11L).append("amount",349L),
+                        new Document("_id",502L).append("item_id",12L).append("amount",22L)));
+                db.getCollection("tags").insertOne(new Document("_id",77L).append("order_id",102L));
+            } else sourceRows.insertMany(java.util.stream.LongStream.rangeClosed(1,350)
+                    .mapToObj(id -> new Document("_id", id).append("amount",id)).toList());
+            var database = "linear_" + f.suffix;
+            var target = new SourceResource("dest", null, "mongodb", Map.of("uri", MONGO.getReplicaSetUrl(database),
+                    "isUri", true), null, null, null, null);
+            if (nested) {
+                var items=List.of(new Document("_id",12L).append("order_id",102L).append("parts",List.of(
+                                new Document("_id",502L).append("item_id",12L).append("amount",22L))),
+                        new Document("_id",11L).append("order_id",102L).append("parts",List.of(
+                                new Document("_id",501L).append("item_id",11L).append("amount",999L))));
+                f.raw.getDatabase(database).getCollection("orders").insertOne(new Document("_id",102L).append("items",items)
+                        .append("tags",List.of(new Document("_id",77L).append("order_id",102L))));
+            } else f.raw.getDatabase(database).getCollection("orders").insertMany(List.of(
+                    new Document("_id", 349L).append("price", 999L), new Document("_id", 351L).append("price", 351L)));
+            var pipeline = (PipelineResource) new io.tapstate.core.dsl.DslParser().parse(nested ? """
+                    version: tapstate/v1
+                    kind: pipeline
+                    id: flow
+                    source: input
+                    transforms:
+                      - id: assembled
+                        type: nest
+                        from: { o: input.orders, i: input.items, p: input.parts, t: input.tags }
+                        root:
+                          from: o
+                          key: [_id]
+                          embed:
+                            - from: i
+                              key: [_id]
+                              on: { order_id: _id }
+                              as: array
+                              path: items
+                              arrayKey: [_id]
+                              embed:
+                                - { from: p, key: [_id], on: { item_id: _id }, as: array, path: parts, arrayKey: [_id] }
+                            - { from: t, key: [_id], on: { order_id: _id }, as: array, path: tags, arrayKey: [_id] }
+                    serve: { from: assembled, sync: [{ id: out, source: dest }] }
+                    """ : """
+                    version: tapstate/v1
+                    kind: pipeline
+                    id: flow
+                    source: input
+                    transforms:
+                      - { id: priced, from: input.orders, type: map, fields: { price: $amount } }
+                      - { id: eligible, from: priced, type: filter, expr: "after.price >= 348" }
+                    serve: { from: eligible, sync: [{ id: out, source: dest }] }
+                    """);
+            var store = f.configuration.artifacts();
+            assertThat(store.replace("input",CanonicalHash.of(store.get("input").orElseThrow()),input)).isEqualTo(ArtifactMutation.REPLACED);
+            assertThat(store.create(target)).isEqualTo(ArtifactMutation.CREATED);
+            assertThat(store.replace("flow",CanonicalHash.of(store.get("flow").orElseThrow()),pipeline)).isEqualTo(ArtifactMutation.REPLACED);
+            var selected = ValidationSelectedDeclarations.preflight(f.tasks.declarations(new ValidationTaskStore.Selection("flow",List.of("out"))),
+                    List.of(new ValidationSelectedDeclarations.Choice("orders","out","input","orders")));
+            var schemas = f.cache.schemas(f.scope,()->{});
+            for (var resource : List.of(input,target)) {
+                var discovered = new io.tapstate.adapters.pdk.PdkSchemaDiscoverer(id->artifact).discoverWithArtifact(
+                        new ConnectionConfig(resource.id(),resource.connector(),resource.config()));
+                var provenance = new SchemaStore.Provenance(CanonicalHash.of(resource),artifact.contentHash());
+                schemas.save(new DiscoveredSourceModel(resource.id(),resource.connector(),System.currentTimeMillis(),discovered.model()),
+                        provenance,discovered.validationModels());
+                assertThat(schemas.observedTable(resource.id(),"orders",provenance,Duration.ofSeconds(5)).orElseThrow().modelVersion()).isNotBlank();
+            }
+            boolean count = method == ValidationMethod.COUNT;
+            ValidationTaskSpec comparison;
+            ValidationTaskStore.Update update;
+            try (var permit=io.tapstate.adapters.mongostore.IsolatedValidationWrites.open(MONGO,f.suffix,f.configuration,f.cache)) {
+                var metadata = new NativeValidationMetadata(f.configuration,f.resources,id->artifact,Clock.systemUTC(),()->schemas);
+                if (!nested && count) {
+                    var collapsed = (PipelineResource) new io.tapstate.core.dsl.DslParser().parse("""
+                            version: tapstate/v1
+                            kind: pipeline
+                            id: flow
+                            source: input
+                            transforms:
+                              - { id: collapsed, from: input.orders, type: map, fields: { _id: 1 } }
+                            serve: { from: collapsed, sync: [{ id: out, source: dest, match_fields: [_id] }] }
+                            """);
+                    assertThat(store.replace("flow",CanonicalHash.of(pipeline),collapsed)).isEqualTo(ArtifactMutation.REPLACED);
+                    try (var check = new NativeValidationEvaluation(metadata).evaluate(new ValidationEvaluation.Request(
+                            selected.original().selection(),List.of(new ValidationEvaluation.Choice("orders","out","input","orders")),
+                            method,Map.of(),f.comparison,java.time.Instant.now().plusSeconds(30)))) {
+                        assertThat(check.comparison()).as("constant upsert key cannot certify raw source count").isEmpty();
+                    }
+                    assertThat(store.replace("flow",CanonicalHash.of(collapsed),pipeline)).isEqualTo(ArtifactMutation.REPLACED);
+                }
+                f.startup=new NativeValidationStartup(org.mockito.Mockito.mock(io.tapstate.runtime.engine.Engine.class),
+                        org.mockito.Mockito.mock(ValidationPipelineInitials.class),f.configuration,f.cache,f.scope,()->{},metadata);
+                var evaluator = new NativeValidationEvaluation(metadata);
+                var confirmations = count ? Map.<String,ValidationEvaluation.Confirmation>of() :
+                        Map.of("orders",new ValidationEvaluation.Confirmation(UUID.randomUUID(),List.of(new ValidationEvaluation.Pair("_id","_id"))));
+                try (var evaluation=evaluator.evaluate(new ValidationEvaluation.Request(selected.original().selection(),
+                        List.of(new ValidationEvaluation.Choice("orders","out","input","orders")),method,confirmations,
+                        f.comparison,java.time.Instant.now().plusSeconds(30)))) {
+                    assertThat(evaluation.comparison()).as("primary: %s, observations: %s",
+                            schemas.observedTable(input.id(),"orders",new SchemaStore.Provenance(CanonicalHash.of(input),artifact.contentHash()),
+                                    Duration.ofSeconds(3)).orElseThrow().table().primaryKey(),evaluation.view().mappings()).isPresent();
+                    comparison=evaluation.comparison().orElseThrow();
+                    update=new ValidationTaskStore.Update(f.task,1,comparison,ValidationTaskStore.Settings.defaults(method,1000),UUID.randomUUID());
+                }
+                assertThat(f.tasks.update(update)).isEqualTo(ValidationTaskStore.Write.APPLIED);
+                assertThat(f.tasks.read("flow","task").orElseThrow().comparison()).isEqualTo(comparison);
+                var request=new ValidationOwnerRouter.Request("flow","task",f.task.generation(),2,1,"FULL",UUID.randomUUID(),UUID.randomUUID().toString());
+                var accepted=f.owners.reserve(request);
+                assertThat(accepted.outcome()).isEqualTo(ValidationOwnerRouter.Outcome.ACCEPTED);
+                var spec=new ValidationRunSpec(comparison,ValidationMode.FULL,method);
+                var identity=new ValidationRunIdentity(accepted.owner(),"task",request.run(),ValidationMode.FULL,spec.fingerprint(),2,comparison.comparisonRulesVersion());
+                var start=new ValidationReportAdmission.Start(f.task,2,1,request.command().toString(),identity);
+                var reservation=f.owners.take(start);
+                var access=reservation.access();
+                runs.start(start,new NativeValidationFullJob(reservation,registry,f.member,f.process,runs,
+                        new NativeValidationPdkPlans(id->artifact, Clock.systemUTC())));
+                var reference=new ValidationReports.Reference("flow","task",ValidationMode.FULL,identity.runId(),f.task.generation(),1);
+                org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(60)).until(() ->
+                        access.reports().find(reference).filter(row -> row.closed() && row.terminal()!=null).isPresent());
+                var report=access.reports().find(reference).orElseThrow();
+                assertThat(report.terminal()).as("run failure: %s",report.failure()).isEqualTo(ValidationRunState.COMPLETED);
+                assertThat(report.specification()).isEqualTo(spec);
+                if (count) {
+                assertThat(report.rootCount()).isZero();
+                assertThat(report.counts()).singleElement().satisfies(check -> {
+                    assertThat(check.sourceCount()).isEqualTo(nested?1:3);
+                    assertThat(check.targetCount()).isEqualTo(nested?1:2);
+                });
+                } else {
+                    assertThat(report.rootCount()).isEqualTo(nested ? (method==ValidationMethod.UNIQUE_KEY ? 0 : 1) : method==ValidationMethod.UNIQUE_KEY ? 3 : 4);
+                    var differences=f.raw.getDatabase(f.configName).getCollection("validation_differences").find().into(new ArrayList<>());
+                    assertThat(differences).hasSize((int)report.rootCount());
+                    boolean sawValue=false;
+                    for (var difference : differences) {
+                        var payload = difference.get("payload",Document.class);
+                        assertThat(payload.getInteger("evidenceVersion")).isEqualTo(2);
+                        if (payload.get("counts",Document.class).containsKey("TARGET_VALUE")) {
+                            sawValue=true;
+                            var comparisonValue = payload.getList("operands",Document.class).getFirst();
+                            if(nested)assertThat(comparisonValue.get("finding",Document.class).toJson()).contains("items","parts","501","amount");
+                            assertThat(comparisonValue.get("source",Document.class).toJson()).contains("349");
+                            assertThat(comparisonValue.get("target",Document.class).toJson()).contains("999");
+                        }
+                    }
+                    assertThat(sawValue).isEqualTo(method==ValidationMethod.FULL_COLUMN);
+                }
+                NativeValidationFullJobIT.await(()->f.resources.snapshot().metadataFrames()==0&&f.resources.snapshot().processReserved().isEmpty());
+            }
+            assertThat(f.configuration.operatorValidationWritesEnabled()).isFalse();
         }
     }
 

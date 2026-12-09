@@ -26,10 +26,13 @@ public interface ValidationResultStore {
             if (openVersion < 1) throw invalid("report.openVersion");
         }
     }
-    record RootWrite(Report report, ValidationRootCheck check) {
+    record RootWrite(Report report, ValidationRootCheck check, ValidationRunSpec snapshot) {
+        public RootWrite(Report report, ValidationRootCheck check) { this(report, check, null); }
         public RootWrite {
             Objects.requireNonNull(report, "report"); Objects.requireNonNull(check, "check");
             if (!report.run().equals(check.observation().run())) throw invalid("report.run");
+            if (snapshot != null && (!report.run().specHash().equals(snapshot.fingerprint()) || check.method() != snapshot.method()))
+                throw invalid("report.rootScope");
         }
     }
     /** COUNT is a bounded table summary, never a synthetic problem root or a row comparison. */

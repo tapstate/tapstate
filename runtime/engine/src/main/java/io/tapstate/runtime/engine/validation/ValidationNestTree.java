@@ -102,6 +102,27 @@ public final class ValidationNestTree {
     public ValidationRootCheck read(ValidationObservation root, ValidationRootReader.Query sourceQuery,
             ValidationRootReader.Query targetQuery, Clock clock, Runnable requireAuthorized, Rule rootRule,
             Function<ValidationValues.Row, ValidationRootReader.Target> targetRule) {
+        return read(root,sourceQuery,targetQuery,clock,requireAuthorized,rootRule,targetRule,ValidationMethod.FULL_COLUMN,false);
+    }
+
+    /** Consume the complete ordered root groups once. Only child predicates open independent native lookups. */
+    public ValidationRootCheck readOrdered(ValidationObservation root, ValidationOrderedMerge.Pair pair, ValidationMethod method,
+            Clock clock, Runnable guard, Rule source, Function<ValidationValues.Row, ValidationRootReader.Target> target) {
+        if (pair.source().map(group -> group.occurrences() > 1).orElse(false)
+                || pair.target().map(group -> group.occurrences() > 1).orElse(false))
+            return ValidationRootReader.readOrderedDirect(root,method,pair,limits.result(),guard,
+                    (values,result) -> { throw invalid("duplicateContent"); });
+        return read(root,ordered(pair.source(),pair.sourceRead()),ordered(pair.target(),pair.targetRead()),
+                clock,guard,source,target,method,true);
+    }
+
+    private static ValidationRootReader.Query ordered(Optional<ValidationOrderedGroups.Group> group, ValidationCheckEvent.ReadBoundary read) {
+        return new ValidationRootReader.Query(read.readId(),read.contractVersion(),()->new ValidationRelationReader.OrderedRow(group,read));
+    }
+
+    private ValidationRootCheck read(ValidationObservation root, ValidationRootReader.Query sourceQuery,
+            ValidationRootReader.Query targetQuery, Clock clock, Runnable requireAuthorized, Rule rootRule,
+            Function<ValidationValues.Row, ValidationRootReader.Target> targetRule, ValidationMethod method, boolean ordered) {
         if (!root.run().equals(scope.run()) || !root.root().mappingId().equals(scope.mapping())
                 || !root.root().outputId().equals(scope.output()) || !root.root().ancestors().isEmpty()) throw invalid("root");
         Objects.requireNonNull(rootRule, "rootRule"); Objects.requireNonNull(targetRule, "targetRule");
@@ -109,7 +130,7 @@ public final class ValidationNestTree {
         var session = new Session(root, sourceQuery.readId(), clock, requireAuthorized);
         try {
             var nodes = new IdentityHashMap<ValidationValues.Row, Node>();
-            return ValidationRootReader.read(root, ValidationMethod.FULL_COLUMN, session.query(sourceQuery, true), session.query(targetQuery, false),
+            return ValidationRootReader.read(root, method, session.query(sourceQuery, true), session.query(targetQuery, false),
                     new ValidationRelationRows.Limits(limits.bytes(), limits.row()), limits.result(), clock, requireAuthorized, raw -> {
                         session.budget.row(root); session.budget.reserve(raw.accountedBytes());
                         var classified = session.classify(rootRule, new ValidationNestScope(root), sourceQuery.readId(), raw);
@@ -137,6 +158,7 @@ public final class ValidationNestTree {
                         if (node == null || node.view.row() != pair.source().working()) throw invalid("rootNode");
                         var physical = new ValidationCheckEvent.Side(pair.target().physical().orElseThrow(() -> invalid("targetIdentity")),
                                 pair.target().original(), 1, ValidationCheckEvent.GroupStatus.COMPLETE, pair.targetRead());
+                        if (ordered) result.comparisonRule(plan.node());
                         session.check(node, pair.target().working(), physical, result);
                     });
         } catch (RuntimeException | Error error) { session.budget.abort(error); throw error; }
@@ -374,7 +396,7 @@ public final class ValidationNestTree {
                 }
             }
             budget.operations(limits.checkOperations());
-            ValidationFieldCheck.checkComposed(node.scope, node.view.row(), target, Optional.of(node.original), Optional.empty(),
+            if (result.method() == ValidationMethod.FULL_COLUMN) ValidationFieldCheck.checkComposed(node.scope, node.view.row(), target, Optional.of(node.original), Optional.empty(),
                     node.scope.observation().root().ancestors().isEmpty() && node.scope.objectPath().isEmpty() ? generatedId : Optional.empty(), compatible,
                     new ValidationValueComparison.TraversalLimits(limits.row(), limits.checkOperations()), node.view.unavailablePaths(), node.view.definedFields(), checked, result);
             authorized.run();

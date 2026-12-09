@@ -180,7 +180,7 @@ final class NativeValidationFullJob implements ValidationRunLifecycle.Activation
         }
         void publishRoot(ValidationRootCheck check){
             if(check.observedAgreement())return;
-            var write=new ValidationResultStore.RootWrite(new ValidationResultStore.Report(identity,original.request.startSequence()),check);
+            var write=new ValidationResultStore.RootWrite(new ValidationResultStore.Report(identity,original.request.startSequence()),check,spec.task().hasOperatorBindings()?spec:null);
             while(true){
                 require();var admitted=runs.publishRoot(write);
                 if(admitted.isEmpty()){

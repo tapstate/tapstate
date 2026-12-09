@@ -73,7 +73,7 @@ public final class SchemaDiscoveryService {
                         DiscoveredSourceModel discovered =
                                 new DiscoveredSourceModel(config.id(), config.connectorId(), clock.millis(), model);
                         if (resolved.configurationHash() != null && observation.artifactHash() != null) {
-                            schemaStore.save(discovered, new SchemaStore.Provenance(resolved.configurationHash(), observation.artifactHash()));
+                            schemaStore.save(discovered, new SchemaStore.Provenance(resolved.configurationHash(), observation.artifactHash()), observation.validationModels());
                         } else {
                             schemaStore.save(discovered);
                         }
