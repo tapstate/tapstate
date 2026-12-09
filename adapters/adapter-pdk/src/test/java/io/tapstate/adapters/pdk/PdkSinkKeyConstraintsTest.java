@@ -265,49 +265,21 @@ class PdkSinkKeyConstraintsTest {
     }
 
     @Test
-    void mongoKeyMoveUsesCodedErrorsAndNeverUnsetsFieldsPresentInAfter(@TempDir Path directory) throws Throwable {
-        var target = new TargetTable("orders", TARGET.fields(), TARGET.indexes(), null, List.of("owner"));
-        var badEvent = io.tapdata.entity.event.dml.TapUpdateRecordEvent.create()
-                .table("orders").before(Map.of("owner", 1.5d)).after(Map.of("owner", "ok"));
-        assertThatThrownBy(() -> PdkMongoKeyMove.changes("mongodb", target, badEvent))
-                .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class, failure -> {
-                    assertThat(failure.code()).isEqualTo(ConnectorError.TARGET_IDENTITY_CHECK_FAILED);
-                    assertThat(failure.args()).containsEntry("connector", "mongodb").containsEntry("table", "orders");
-                });
-
-        var captured = new ArrayList<Map<String, Object>>();
-        try (var connector = PdkConnector.open("mongodb", IdentityConnectorFixture.ref(directory), Map.of())) {
-            connector.functions().supportExecuteCommandFunction((context, command, out) -> {
-                captured.add(command.getParams());
-                out.accept(new ExecuteResult<>().result(1L));
-            });
-            var presentAfter = io.tapdata.entity.event.dml.TapUpdateRecordEvent.create()
-                    .table("orders")
-                    .before(Map.of("owner", "old"))
-                    .after(Map.of("owner", "new", "tag", "fresh"))
-                    .removedFields(List.of("owner", "tag", "stale"));
-            var result = PdkMongoKeyMove.execute(connector, target, presentAfter);
-            assertThat(result).isEqualTo(new io.tapstate.spi.sink.WriteResult(1L, 1L));
-            assertThat(captured).singleElement().satisfies(params -> {
-                @SuppressWarnings("unchecked")
-                var opObject = (Map<String, Object>) params.get("opObject");
-                assertThat(opObject.get("$unset")).isEqualTo(Map.of("stale", 1));
-            });
-
-            connector.functions().supportExecuteCommandFunction((context, command, out) ->
-                    out.accept(new ExecuteResult<>().result(0L)));
-            assertThat(PdkMongoKeyMove.execute(connector, target, presentAfter))
-                    .isEqualTo(new io.tapstate.spi.sink.WriteResult(0L, 0L));
-
-            var unsetMatch = io.tapdata.entity.event.dml.TapUpdateRecordEvent.create()
-                    .table("orders")
-                    .before(Map.of("owner", "old"))
-                    .after(Map.of("id", 1L))
-                    .removedFields(List.of("owner"));
-            assertThatThrownBy(() -> PdkMongoKeyMove.execute(connector, target, unsetMatch))
-                    .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class, failure ->
-                            assertThat(failure.code()).isEqualTo(ConnectorError.TARGET_IDENTITY_CHECK_FAILED));
+    void validatesMongoMatchFieldNamesEvenForNonUniqueTargets() {
+        for (String bad : List.of("a.b", "$owner", "a\0b")) {
+            var nonUnique = new TargetTable("orders",
+                    List.of(new TargetField(bad, "string", false, TapstateType.STRING)),
+                    List.of(), null, List.of(bad), null, false, false);
+            assertThatThrownBy(() -> PdkSinkKeyConstraints.validateMatchFieldNames("mongodb", nonUnique))
+                    .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class, failure -> {
+                        assertThat(failure.code()).isEqualTo(ConnectorError.TARGET_IDENTITY_CHECK_FAILED);
+                        assertThat(failure.args()).containsEntry("connector", "mongodb").containsEntry("table", "orders");
+                    });
         }
+        var jdbcDot = new TargetTable("orders",
+                List.of(new TargetField("a.b", "varchar", false, TapstateType.STRING)),
+                List.of(), null, List.of("a.b"), null, false, false);
+        PdkSinkKeyConstraints.validateMatchFieldNames("postgres", jdbcDot);
     }
 
     @Test

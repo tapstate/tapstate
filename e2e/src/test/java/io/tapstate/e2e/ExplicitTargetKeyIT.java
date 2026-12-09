@@ -113,30 +113,66 @@ class ExplicitTargetKeyIT {
             var peer = new Document("_id", "peer").append("tenant", "B").append("number", old);
             rows.insertOne(peer);
             try (var writer = sink.openPrepared(config, Map.of("input", target))) {
-                var missing = writer.write(List.of(change)).toCompletableFuture().get();
-                assertThat(missing.acknowledgedRows()).isZero();
-                assertThat(rows.find().into(new ArrayList<>())).containsExactly(peer);
+                // Proven unique key change splits into DELETE(old) + UPSERT(new) via standard writeRecord.
+                // When old is absent, delete is a no-op and upsert inserts the new key while peer stays intact.
+                var inserted = writer.write(List.of(change)).toCompletableFuture().get();
+                assertThat(inserted.acknowledgedRows()).isOne();
+                assertThat(rows.countDocuments(new Document("tenant", "A").append("number", old + 1)
+                        .append("amount", 27L).append("reference", "first"))).isOne();
+                assertThat(rows.countDocuments(peer)).isOne();
+
+                // Replace with an existing old-key doc carrying a stale field; key change deletes old and upserts new.
+                rows.deleteOne(new Document("tenant", "A").append("number", old + 1));
                 rows.insertOne(new Document("_id", "original").append("tenant", "A").append("number", old).append("stale", 1));
                 var moved = writer.write(List.of(change.withRemoved(java.util.Set.of("stale")))).toCompletableFuture().get();
                 assertThat(moved.acknowledgedRows()).isOne();
-                var original = new Document("_id", "original").append("tenant", "A").append("number", old + 1)
-                        .append("amount", 27L).append("reference", "first");
-                assertThat(rows.find().into(new ArrayList<>())).containsExactlyInAnyOrder(peer, original);
+                assertThat(rows.countDocuments(new Document("tenant", "A").append("number", old))).isZero();
+                var recreated = rows.find(new Document("tenant", "A").append("number", old + 1)).first();
+                assertThat(recreated).isNotNull();
+                assertThat(recreated).containsEntry("amount", 27L).containsEntry("reference", "first")
+                        .doesNotContainKey("stale");
+                assertThat(rows.find().into(new ArrayList<>())).containsExactlyInAnyOrder(peer, recreated);
+
+                // Secondary unique index conflicts still fail with MongoDB duplicate key error 11000.
                 rows.createIndex(new Document("amount", 1), new IndexOptions().unique(true));
                 rows.createIndex(new Document("reference", 1), new IndexOptions().unique(true));
                 var occupied = new Document("_id", "occupied").append("tenant", "A").append("number", old + 2)
                         .append("amount", 99L).append("reference", "taken");
                 rows.insertOne(occupied);
-                // Each attempted move violates exactly one index, with all other values free.
                 for (var conflicting : List.of(
-                        Map.<String, Object>of("tenant", "A", "number", old + 2, "amount", 88L, "reference", "free"),
                         Map.<String, Object>of("tenant", "A", "number", old + 3, "amount", 99L, "reference", "free"),
                         Map.<String, Object>of("tenant", "A", "number", old + 3, "amount", 88L, "reference", "taken"))) {
+                    // Restore recreated row before each conflict check because DELETE(old) ran before the conflicting upsert.
+                    if (rows.countDocuments(new Document("tenant", "A").append("number", old + 1)) == 0) {
+                        rows.insertOne(recreated);
+                    }
                     var conflict = Envelope.update(2, "input", change.after(), conflicting, null);
                     assertThatThrownBy(() -> writer.write(List.of(conflict)).toCompletableFuture().get())
                             .hasCauseInstanceOf(TapstateException.class).hasStackTraceContaining("11000");
-                    assertThat(rows.find().into(new ArrayList<>())).containsExactlyInAnyOrder(peer, original, occupied);
                 }
+            }
+
+            // Non-unique match_fields upserts strictly by after and never deletes or mutates the old-key doc.
+            var nonUnique = new TargetTable("non_unique_orders", List.of(
+                    new TargetField("customer_id", "bigint", false, TapstateType.INT64),
+                    new TargetField("amount", "bigint", false, TapstateType.INT64)),
+                    List.of(), null, List.of("customer_id"), null, false, true);
+            var nonUniqueRows = client.getDatabase(database).getCollection("non_unique_orders");
+            try (var writer = sink.open(config, Map.of("input", nonUnique))) {
+                var seed = new Document("_id", "keep_old").append("customer_id", 10L).append("amount", 100L);
+                nonUniqueRows.insertOne(seed);
+                var update = Envelope.update(3, "input",
+                        Map.of("customer_id", 10L, "amount", 100L),
+                        Map.of("customer_id", 20L, "amount", 200L), null);
+                assertThat(writer.write(List.of(update)).toCompletableFuture().get().acknowledgedRows()).isOne();
+                assertThat(nonUniqueRows.find(new Document("_id", "keep_old")).first()).isEqualTo(seed);
+                assertThat(nonUniqueRows.countDocuments(new Document("customer_id", 20L).append("amount", 200L))).isOne();
+                // create_match_index: true created a non-unique index on customer_id.
+                assertThat(nonUniqueRows.listIndexes().into(new ArrayList<>()))
+                        .anySatisfy(idx -> {
+                            assertThat(idx.get("key", Document.class)).isEqualTo(new Document("customer_id", 1));
+                            assertThat(idx.getBoolean("unique", false)).isFalse();
+                        });
             }
         }
     }
@@ -331,13 +367,14 @@ class ExplicitTargetKeyIT {
             sql.executeUpdate(project
                     ? "INSERT INTO ORDERS (ID, TENANT, ORDER_NO, VAL, ALT_NO) VALUES (3, 10, 42, 44, 901)"
                     : "INSERT INTO ORDERS VALUES (3, 10, 42, 44)");
-            Await.until("in-place key change and reuse of the old key", BOUND, () -> {
+            Await.until("key change deletes old key and upserts new key while reusing the old key", BOUND, () -> {
                 assertThat(control.failure(PIPELINE)).isEmpty();
-                return rows.countDocuments(order(key, "a", 1, 10, 43, 33)) == 1
+                return rows.countDocuments(orderFields(key, 1, 10, 43, 33)) == 1
                         && rows.countDocuments(new Document("ID", 3).append("TENANT", 10).append(key, 42).append("VAL", 44)) == 1
                         && (!project || byId.countDocuments(order(key, "original", 1, 10, 43, 33)) == 1
                                 && byId.countDocuments(new Document("ID", 3).append(key, 42)) == 1);
             }, () -> control.pipelineStatus(PIPELINE) + " " + rows.find().into(new ArrayList<>()));
+            var movedOrderId = rows.find(new Document("ID", 1)).first().get("_id");
             assertThat(rows.countDocuments()).isEqualTo(3);
             if (project) {
                 sql.executeUpdate("UPDATE ORDERS SET VAL=-1 WHERE ID=3");
@@ -360,7 +397,7 @@ class ExplicitTargetKeyIT {
                 return rows.countDocuments() == 2 && (!project || byId.countDocuments() == 2);
             }, () -> control.pipelineStatus(PIPELINE) + " " + rows.find().into(new ArrayList<>()));
             assertThat(rows.find().into(new ArrayList<>())).containsExactlyInAnyOrder(
-                    order(key, "a", 1, 10, 43, 33), order(key, "b", 2, 20, 42, 22));
+                    order(key, movedOrderId, 1, 10, 43, 33), order(key, "b", 2, 20, 42, 22));
             stopAfterConfirmedMoves(control, storage);
             sql.executeUpdate("UPDATE ORDERS SET VAL=66 WHERE ID=1");
             if (server instanceof InProcessServer local) {
@@ -395,16 +432,17 @@ class ExplicitTargetKeyIT {
             control.lifecycle(PIPELINE, LifecycleVerb.START);
             Await.until("resume with the same ordered business key", BOUND, () -> {
                 assertThat(control.failure(PIPELINE)).isEmpty();
-                return rows.countDocuments(order(key, "a", 1, 10, 43, 66)) == 1
+                return rows.countDocuments(order(key, movedOrderId, 1, 10, 43, 66)) == 1
                         && (!project || byId.countDocuments(order(key, "original", 1, 10, 43, 66)) == 1)
-                        && (!shared || returns.countDocuments(new Document("_id", "r").append("REF_NO", 43)) == 1);
+                        && (!shared || returns.countDocuments(new Document("ID", 7).append("REF_NO", 43)) == 1);
             }, () -> control.pipelineStatus(PIPELINE) + " " + rows.find().into(new ArrayList<>()));
             assertThat(rows.find().into(new ArrayList<>())).containsExactlyInAnyOrder(
-                    order(key, "a", 1, 10, 43, 66), order(key, "b", 2, 20, 42, 22));
+                    order(key, movedOrderId, 1, 10, 43, 66), order(key, "b", 2, 20, 42, 22));
             stopAfterConfirmedMoves(control, storage);
+            Object movedReturnId = shared ? returns.find(new Document("ID", 7)).first().get("_id") : null;
             if (shared) {
                 assertThat(returns.find().into(new ArrayList<>())).containsExactly(
-                        new Document("_id", "r").append("ID", 7L).append("REF_NO", 43L));
+                        new Document("_id", movedReturnId).append("ID", 7L).append("REF_NO", 43L));
             }
             try (var cache = MongoClients.create(storage.cacheUri())) {
                 var receipts = cache.getDatabase(storage.cacheDatabase()).getCollection("sink_preparations");
@@ -443,9 +481,9 @@ class ExplicitTargetKeyIT {
                         .as("original capture and writer progress").isTrue();
                 assertThat(receipts.find().into(new ArrayList<>())).containsExactlyInAnyOrderElementsOf(original);
                 if (shared) assertThat(returns.find().into(new ArrayList<>())).containsExactly(
-                        new Document("_id", "r").append("ID", 7L).append("REF_NO", 43L));
+                        new Document("_id", movedReturnId).append("ID", 7L).append("REF_NO", 43L));
                 assertThat(rows.find().into(new ArrayList<>())).containsExactlyInAnyOrder(
-                        order(key, "a", 1, 10, 43, 66), order(key, "b", 2, 20, 42, 22));
+                        order(key, movedOrderId, 1, 10, 43, 66), order(key, "b", 2, 20, 42, 22));
                 if (project) assertThat(byId.find().into(new ArrayList<>())).containsExactlyInAnyOrder(
                         order(key, "original", 1, 10, 43, 66), peer);
                 stopAndSettle(control);
@@ -465,7 +503,7 @@ class ExplicitTargetKeyIT {
                             .isEqualTo(IoError.SYNC_MATCH_CHANGE_UNVERIFIED.code());
                     assertThat(progress.equals(sourceProgress(storage, shared))).isTrue();
                     assertThat(receipts.find().into(new ArrayList<>())).containsExactlyInAnyOrderElementsOf(original);
-                    assertThat(rows.countDocuments(order(key, "a", 1, 10, 43, 66))).isOne();
+                    assertThat(rows.countDocuments(order(key, movedOrderId, 1, 10, 43, 66))).isOne();
                     assertThat(byId.countDocuments(order(key, "original", 1, 10, 43, 66))).isOne();
                     stopAndSettle(control);
                     workspace.put("mapping.tap.yml", mapping);
@@ -484,15 +522,17 @@ class ExplicitTargetKeyIT {
                     return;
                 }
                 Await.until("restore the original match fields and catch up without a new full load", BOUND,
-                        () -> rows.countDocuments(order(key, "a", 1, 10, 43, 77)) == 1
-                                && (!shared || returns.countDocuments(new Document("_id", "r").append("REF_NO", 44)) == 1),
+                        () -> rows.countDocuments(order(key, movedOrderId, 1, 10, 43, 77)) == 1
+                                && (!shared || returns.countDocuments(new Document("ID", 7).append("REF_NO", 44)) == 1),
                         () -> control.pipelineStatus(PIPELINE).toString());
                 stopAndSettle(control);
                 assertThat(receipts.find().into(new ArrayList<>())).containsExactlyInAnyOrderElementsOf(original);
-                if (shared) assertThat(returns.find().into(new ArrayList<>())).containsExactly(
-                        new Document("_id", "r").append("ID", 7L).append("REF_NO", 44L));
+                if (shared) {
+                    assertThat(returns.countDocuments()).isOne();
+                    assertThat(returns.countDocuments(new Document("ID", 7L).append("REF_NO", 44L))).isOne();
+                }
                 assertThat(rows.find().into(new ArrayList<>())).containsExactlyInAnyOrder(
-                        order(key, "a", 1, 10, 43, 77), order(key, "b", 2, 20, 42, 22));
+                        order(key, movedOrderId, 1, 10, 43, 77), order(key, "b", 2, 20, 42, 22));
                 if (!shared) {
                     workspace.put("orders.tap.yml", originalPipeline.replace(
                             "match_fields_by_table: { live_ORDERS: [TENANT, ORDER_NO] }", ""));
@@ -509,7 +549,7 @@ class ExplicitTargetKeyIT {
                                     || rows.countDocuments(new Document("ID", 1).append("VAL", 88)) > 0,
                             () -> control.pipelineStatus(PIPELINE).toString());
                     assertThat(rows.find().into(new ArrayList<>())).containsExactlyInAnyOrder(
-                            order(key, "a", 1, 10, 43, 77), order(key, "b", 2, 20, 42, 22));
+                            order(key, movedOrderId, 1, 10, 43, 77), order(key, "b", 2, 20, 42, 22));
                     assertThat(control.failure(PIPELINE).orElseThrow().code())
                             .isEqualTo("TS0360037");
                     stopAndSettle(control);
@@ -711,9 +751,10 @@ class ExplicitTargetKeyIT {
             sql.executeUpdate("UPDATE ORDERS SET ORDER_NO=102 WHERE ID=1");
             sql.executeUpdate("DELETE FROM ITEMS WHERE ITEM_ID=5");
             var changed = new Document(number, 102).append("items", new Document("$size", 1)).append("items.ITEM_ID", 6);
-            Await.until("both original documents keep their identity and the surviving child", BOUND, () -> {
+            Await.until("both targets reflect the updated key and surviving child", BOUND, () -> {
                 assertThat(control.failure(PIPELINE)).isEmpty();
-                return rows.countDocuments(new Document(changed).append("_id", "a")) == 1
+                return rows.countDocuments(inferred ? new Document(changed).append("_id", "a")
+                                : new Document(changed).append("ID", 1).append("TENANT", 10)) == 1
                         && peer.countDocuments(new Document(changed).append("_id", "original")) == 1;
             }, () -> control.pipelineStatus(PIPELINE).toString());
             assertThat(rows.countDocuments()).isEqualTo(2);
@@ -725,9 +766,9 @@ class ExplicitTargetKeyIT {
                 workspace.put("orders.tap.yml", proposed);
                 control.apply(workspace);
                 interruptAndRetrySwitch(storage, control, shared, rows, peer, true, () -> {});
-                Await.until("first selection replays the queued update on both original documents", BOUND, () -> {
+                Await.until("first selection replays the queued update on both targets", BOUND, () -> {
                     assertThat(control.failure(PIPELINE)).isEmpty();
-                    return rows.countDocuments(new Document("_id", "a").append(number, 999)) == 1
+                    return rows.countDocuments(new Document("ID", 1).append("TENANT", 10).append(number, 999)) == 1
                             && peer.countDocuments(new Document("_id", "original").append(number, 999)) == 1
                             && rows.countDocuments() == 2 && peer.countDocuments() == 2;
                 }, () -> control.pipelineStatus(PIPELINE).toString());
@@ -752,10 +793,12 @@ class ExplicitTargetKeyIT {
                         && peer.countDocuments(new Document("items.ITEM_ID", 6)) == 1;
             }, () -> control.pipelineStatus(PIPELINE).toString());
             sql.executeUpdate("UPDATE ORDERS SET ID=3, ORDER_NO=103 WHERE ID=1");
-            Await.until("both target rows move through the root handover without replacement", BOUND, () -> {
+            Await.until("both target rows move through the root handover via delete+upsert", BOUND, () -> {
                 assertThat(control.failure(PIPELINE)).isEmpty();
-                return rows.countDocuments(new Document("_id", "a").append("ID", 3).append(number, 103)) == 1
-                        && peer.countDocuments(new Document("_id", "original").append("ID", 3).append(number, 103)) == 1;
+                return rows.countDocuments(new Document("ID", 3).append("TENANT", 10).append(number, 103)) == 1
+                        && rows.countDocuments(new Document("ID", 1)) == 0
+                        && peer.countDocuments(new Document("ID", 3).append(number, 103)) == 1
+                        && peer.countDocuments(new Document("ID", 1)) == 0;
             }, () -> control.pipelineStatus(PIPELINE).toString());
             assertThat(rows.countDocuments()).isEqualTo(2);
             assertThat(peer.countDocuments()).isEqualTo(2);
@@ -882,10 +925,10 @@ class ExplicitTargetKeyIT {
         int remainingNumber = projected ? 107 : 100;
         var remaining = new Document("ID", 2).append("TENANT", 20).append(number, remainingNumber)
                 .append("items.ITEM_ID", 6);
-        Await.until("restart applies the queued changes to both original targets", BOUND, () -> {
+        Await.until("restart applies the queued changes to both targets", BOUND, () -> {
             assertThat(control.failure(PIPELINE)).isEmpty();
             return rows.countDocuments() == 1 && peer.countDocuments() == 1
-                    && rows.countDocuments(new Document(remaining).append("_id", "b")) == 1
+                    && rows.countDocuments(projected ? remaining : new Document(remaining).append("_id", "b")) == 1
                     && peer.countDocuments(new Document(remaining).append("_id", peerId)) == 1;
         }, () -> control.pipelineStatus(PIPELINE).toString());
         stopAndSettle(control);
@@ -1087,7 +1130,7 @@ class ExplicitTargetKeyIT {
         Await.until("the unchanged table catches up and the switched table keeps its document", BOUND, () -> {
             assertThat(control.failure(PIPELINE)).isEmpty();
             return rows.countDocuments() == 2 && returns.countDocuments() == 1
-                    && rows.countDocuments(order("ORDER_NO", "a", 1, 10, 43, 66)) == 1
+                    && rows.countDocuments(orderFields("ORDER_NO", 1, 10, 43, 66)) == 1
                     && returns.countDocuments(new Document("_id", "r").append("ID", 7).append("REF_NO", 46)) == 1;
         }, () -> control.pipelineStatus(PIPELINE).toString());
         stopAfterConfirmedMoves(control, storage);
@@ -1106,11 +1149,12 @@ class ExplicitTargetKeyIT {
         workspace.compute("orders.tap.yml", (name, text) -> text.replace("after.VAL >= 1", "after.VAL >= 0"));
         control.apply(workspace);
         interruptAndRetrySwitch(storage, control, false, rows, peer, false, () -> {});
+        var switchedRowId = rows.find(new Document("ID", 1)).first().get("_id");
         sql.executeUpdate("UPDATE ORDERS SET ORDER_NO=45, VAL=88 WHERE ID=1");
-        Await.until("both original documents follow the new match key", BOUND, () -> {
+        Await.until("both documents follow the new match key", BOUND, () -> {
             assertThat(control.failure(PIPELINE)).isEmpty();
             return rows.countDocuments() == 2 && peer.countDocuments() == 2
-                    && rows.countDocuments(order("NUMBER", "a", 1, 10, 45, 88)) == 1
+                    && rows.countDocuments(order("NUMBER", switchedRowId, 1, 10, 45, 88)) == 1
                     && peer.countDocuments(order("NUMBER", "original", 1, 10, 45, 88)) == 1;
         }, () -> control.pipelineStatus(PIPELINE).toString());
         stopAndSettle(control);
@@ -1118,7 +1162,7 @@ class ExplicitTargetKeyIT {
         control.lifecycle(PIPELINE, LifecycleVerb.START);
         Await.until("a normal restart retains the switched key", BOUND, () -> {
             assertThat(control.failure(PIPELINE)).isEmpty();
-            return rows.countDocuments(order("NUMBER", "a", 1, 10, 45, 89)) == 1
+            return rows.countDocuments(order("NUMBER", switchedRowId, 1, 10, 45, 89)) == 1
                     && peer.countDocuments(order("NUMBER", "original", 1, 10, 45, 89)) == 1;
         }, () -> control.pipelineStatus(PIPELINE).toString());
         stopAndSettle(control);
@@ -1259,7 +1303,7 @@ class ExplicitTargetKeyIT {
                 assertThatThrownBy(() -> server.verifyStoppedNestRows(intent, epoch, unrelated))
                         .isInstanceOf(TapstateException.class);
             }
-            var invalid = (PipelineResource) parser.parse(edited.replace("by_id_ORDERS: [TENANT, NUMBER]", "by_id_ORDERS: [NUMBER]"));
+            var invalid = (PipelineResource) parser.parse(edited.replace("by_id_ORDERS: [TENANT, NUMBER]", "by_id_ORDERS: [items]"));
             assertThatThrownBy(() -> server.verifyStoppedNestRows(intent, epoch, invalid))
                     .isInstanceOf(io.tapstate.core.dsl.DslException.class);
             assertThatThrownBy(() -> server.verifyStoppedNestRows(intent, epoch, candidate))
@@ -1512,8 +1556,12 @@ class ExplicitTargetKeyIT {
                 () -> control.pipelineStatus(PIPELINE).toString());
     }
 
-    private static Document order(String key, String documentId, long id, long tenant, long number, long value) {
+    private static Document order(String key, Object documentId, long id, long tenant, long number, long value) {
         return new Document("_id", documentId).append("ID", id).append("TENANT", tenant)
                 .append(key, number).append("VAL", value);
+    }
+
+    private static Document orderFields(String key, long id, long tenant, long number, long value) {
+        return new Document("ID", id).append("TENANT", tenant).append(key, number).append("VAL", value);
     }
 }

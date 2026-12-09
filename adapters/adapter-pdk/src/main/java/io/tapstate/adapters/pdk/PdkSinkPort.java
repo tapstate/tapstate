@@ -280,6 +280,7 @@ public final class PdkSinkPort implements SinkPort {
                 Map<String, TargetIdentityPlan> identities = PdkTargetIdentityPlanner.assess(connector, config, targets,operationObserver);
                 identities.values().forEach(TargetIdentityProjection::requireUsable);
                 PdkTargetIdentityPlanner.requireSame(config, plannedIdentities, identities);
+                targets.values().forEach(target -> PdkSinkKeyConstraints.validateMatchFieldNames(connector.connectorId(), target));
                 var missing = selectedKeys.isEmpty() ? java.util.Set.<String>of()
                         : PdkSinkKeyConstraints.checkExisting(connector, targets, selectedKeys, preparations,
                                 pass == PreparationPass.FINISH, catalogFallback);

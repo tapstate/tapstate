@@ -392,7 +392,13 @@ final class TargetModelResolver {
             Map<String, TargetTable> targets, Iterable<String> streams, SyncElement sync,
             Map<String, String> sourceIdByTable) {
         var renamed = renameAll(targets, streams, sync.rename(), sourceIdByTable);
-        if (sync.matchFields() == null && sync.matchFieldsByTable() == null) return renamed;
+        boolean createMatchIndex = sync.createsMatchIndex();
+        if (!sync.hasMatchFields()) {
+            if (!createMatchIndex) return renamed;
+            var indexed = new LinkedHashMap<String, TargetTable>();
+            renamed.forEach((stream, table) -> indexed.put(stream, table.withCreateMatchIndex(true)));
+            return Collections.unmodifiableMap(indexed);
+        }
         var unmatched = new LinkedHashSet<String>();
         if (sync.matchFieldsByTable() != null) unmatched.addAll(sync.matchFieldsByTable().keySet());
         var resolved = new LinkedHashMap<String, TargetTable>();
@@ -400,7 +406,8 @@ final class TargetModelResolver {
         renamed.forEach((stream, table) -> {
             unmatched.remove(table.name());
             var selected = sync.matchFieldsForTable(table.name());
-            resolved.put(stream, selected.map(fields -> selectedKey(node, table, fields)).orElse(table));
+            resolved.put(stream, selected.map(fields -> selectedKey(node, table, fields, createMatchIndex))
+                    .orElseGet(() -> createMatchIndex ? table.withCreateMatchIndex(true) : table));
         });
         requireMatchedTables(node, unmatched);
         return Collections.unmodifiableMap(resolved);
@@ -413,12 +420,14 @@ final class TargetModelResolver {
         }
     }
 
-    private static TargetTable selectedKey(String node, TargetTable table, List<String> fields) {
+    private static TargetTable selectedKey(String node, TargetTable table, List<String> fields, boolean createMatchIndex) {
         var missing = new LinkedHashSet<>(fields);
         table.fields().forEach(field -> missing.remove(field.name()));
         requireMatchedFields(node, table.name(), missing);
         // Selection names the write key. It supplies no new constraint on the output or physical table.
-        return new TargetTable(table.name(), table.fields(), table.indexes(), table.unwindIdentity(), fields);
+        // Default uniqueMatchKey to false until VerifiedMatchPlan.bind proves uniqueness.
+        return new TargetTable(table.name(), table.fields(), table.indexes(), table.unwindIdentity(),
+                fields, null, false, createMatchIndex);
     }
 
     static void requireMatchedFields(String node, String table, Set<String> missing) {

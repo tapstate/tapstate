@@ -165,6 +165,27 @@ class EveryChangeOfARowIsRoutedByTheRowItChangesTest {
         }
     }
 
+    @Test
+    void nonUniqueMatchFieldsRouteStrictlyByAfterWithoutRejectingKeyChangesOrMissingBefore() {
+        var before = row("eu", 7, "new");
+        var after = row("us", 8, "paid");
+        var keyChange = Envelope.update(1L, "orders", before, after, null);
+        var missingBefore = Envelope.update(2L, "orders", null, after, null);
+        var nullMatchKey = Envelope.update(3L, "orders", before, Map.of("status", "orphan"), null);
+        var nonUnique = new SinkTarget("orders", REGION_AND_ID, false, true);
+
+        var rowRoute = RoutingKeys.forSink("sink", Map.of("orders", nonUnique), false);
+        Object expectedAfterLane = rowRoute.apply(Envelope.insert(4L, "orders", after, null));
+        assertThat(rowRoute.apply(keyChange)).isEqualTo(expectedAfterLane);
+        assertThat(rowRoute.apply(missingBefore)).isEqualTo(expectedAfterLane);
+        // Nullable or conditional match fields route cleanly to the table's fallback lane rather than failing.
+        assertThat(rowRoute.apply(nullMatchKey)).isNotNull();
+        // Deletes still route by before when present.
+        assertThat(rowRoute.apply(Envelope.delete(5L, "orders", before, null)))
+                .isEqualTo(rowRoute.apply(Envelope.insert(6L, "orders", before, null)));
+        assertThat(RoutingKeys.selectedKeyChanges("sink", nonUnique, keyChange)).isFalse();
+    }
+
     private static Map<String, Object> row(String region, int id, String status) {
         Map<String, Object> row = new LinkedHashMap<>();
         row.put("region", region);

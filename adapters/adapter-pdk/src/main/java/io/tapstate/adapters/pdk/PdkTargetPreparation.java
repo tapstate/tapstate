@@ -35,6 +35,7 @@ import java.util.concurrent.locks.LockSupport;
 final class PdkTargetPreparation {
     private static final Set<String> MONGO_TARGETS = Set.of(
             "mongodb", "mongodb-atlas", "aliyun-db-mongodb", "tencent-db-mongodb");
+    private final String connectorId;
     private final TapConnectorContext context;
     private final ConnectorFunctions functions;
     private final OnFullLoad onFullLoad;
@@ -45,6 +46,7 @@ final class PdkTargetPreparation {
     private final boolean mongoTarget;
     private final Runnable requireActive;
     private final Set<String> prepared = new HashSet<>();
+    private final Set<String> missingCreateIndexWarned = new HashSet<>();
     private final Set<TargetTable> verifiedReady = new HashSet<>();
     private final PdkSinkPreparations receipts;
 
@@ -104,6 +106,7 @@ final class PdkTargetPreparation {
             OnFullLoad onFullLoad,boolean fullLoad,PipelineNode node,KeyedStateStore stateStore,
             boolean preparedAhead,PipelineNode.Purpose purpose,Runnable requireActive,PdkSinkPreparations receipts) {
         if(receipts!=null)receipts.requireInputs(node,purpose,onFullLoad,fullLoad);
+        this.connectorId = connectorId;
         this.receipts=receipts;
         this.requireActive = java.util.Objects.requireNonNull(requireActive, "requireActive");
         this.context = context;
@@ -180,14 +183,7 @@ final class PdkTargetPreparation {
                 stateStore.save(namespace, target.name(), new byte[] {(byte) (created ? 2 : 1)});
             }
         }
-        if (functions.getCreateIndexFunction() != null) {
-            var event = TargetTapTable.createIndexEvent(target, primaryKeyAlreadyCreated);
-            if (event != null) {
-                event.setTableId(table.getId());
-                requireActive.run();
-                operation(table.getId(),SourceOperationObserver.Capability.TARGET_WRITE,()->{functions.getCreateIndexFunction().createIndex(context, table, event);return null;});
-            }
-        }
+        createIndexes(target, table, primaryKeyAlreadyCreated);
         // A failed index call is not success: retry it before the next write without clearing again.
         prepared.add(target.name());
     }
@@ -262,11 +258,27 @@ final class PdkTargetPreparation {
                 requireActive.run();boolean confirmedCreated=created;PdkSinkPreparations.host(() -> {receipts.complete(original,confirmedCreated);return null;});
             }
         }
-        if(functions.getCreateIndexFunction()!=null) {
-            var event=TargetTapTable.createIndexEvent(target,created);
-            if(event!=null){event.setTableId(table.getId());requireActive.run();operation(table.getId(),SourceOperationObserver.Capability.TARGET_WRITE,()->{functions.getCreateIndexFunction().createIndex(context,table,event);return null;});}
-        }
+        createIndexes(target, table, created);
         requireActive.run();prepared.add(target.name());
+    }
+
+    private void createIndexes(TargetTable target, TapTable table, boolean primaryKeyAlreadyCreated) throws Throwable {
+        if (functions.getCreateIndexFunction() != null) {
+            var event = TargetTapTable.createIndexEvent(target, primaryKeyAlreadyCreated);
+            if (event != null) {
+                event.setTableId(table.getId());
+                requireActive.run();
+                operation(table.getId(), SourceOperationObserver.Capability.TARGET_WRITE, () -> {
+                    functions.getCreateIndexFunction().createIndex(context, table, event);
+                    return null;
+                });
+            }
+        } else if (target.createMatchIndex() && !target.writeKey().isEmpty()
+                && missingCreateIndexWarned.add((connectorId == null ? "" : connectorId) + ":" + target.name())) {
+            org.slf4j.LoggerFactory.getLogger(getClass()).warn(
+                    "Connector {} does not provide CreateIndexFunction; skipping create_match_index on target table {} for {}",
+                    connectorId == null ? "(unknown)" : connectorId, target.name(), target.writeKey());
+        }
     }
 
     private boolean create(TapTable table) throws Throwable {

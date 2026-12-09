@@ -221,6 +221,33 @@ class AssistantWizardJsonTest {
                     .isInstanceOf(IllegalArgumentException.class)
                     .hasMessageContaining("destinationMatchFieldsByTable");
         }
+
+        // destinationCreateMatchIndex round-trip: hydrates snake_case/camelCase, writes camelCase only when true, clears when false.
+        Map<String, Object> indexedWizard = Map.of(
+                "root", baseWizard.get("root"),
+                "related", List.of(),
+                "transforms", List.of(),
+                "output", Map.of("kind", "atlas", "config", Map.of(
+                        "sourceId", "target", "table", "view", "inputTable", "orders",
+                        "writeMode", "upsert", "create_match_index", true)));
+        Map<String, Object> indexedView = AssistantWizardJson.view(indexedWizard);
+        assertThat(indexedView).containsEntry("destinationCreateMatchIndex", true);
+        assertThatCode(() -> AssistantWizardJson.validateViewShape(indexedView)).doesNotThrowAnyException();
+        Map<String, Object> wiredEnabled = AssistantWizardJson.object(
+                AssistantWizardJson.object(AssistantWizardJson.wire(indexedView, indexedWizard).get("output")).get("config"));
+        assertThat(wiredEnabled).containsEntry("createMatchIndex", true).doesNotContainKey("create_match_index");
+
+        Map<String, Object> disabledView = new LinkedHashMap<>(indexedView);
+        disabledView.put("destinationCreateMatchIndex", false);
+        Map<String, Object> wiredDisabled = AssistantWizardJson.object(
+                AssistantWizardJson.object(AssistantWizardJson.wire(disabledView, indexedWizard).get("output")).get("config"));
+        assertThat(wiredDisabled).doesNotContainKeys("createMatchIndex", "create_match_index");
+
+        Map<String, Object> badCreateIndex = new LinkedHashMap<>(indexedView);
+        badCreateIndex.put("destinationCreateMatchIndex", "yes");
+        assertThatThrownBy(() -> AssistantWizardJson.validateViewShape(badCreateIndex))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("destinationCreateMatchIndex");
     }
 
     @Test void acceptsRelationsWithCanonicalPrimaryKeyAndNoLegacyArrayKey() {

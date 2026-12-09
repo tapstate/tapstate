@@ -25,6 +25,22 @@ class TargetIdentityResolverTest {
         assertThat(plan.target().fields()).extracting(TargetField::name)
                 .containsExactly(PRESERVED, "position", "value");
         assertThat(plan.target().indexes()).containsExactly(new TargetIndex(List.of(PRESERVED, "position"), true));
+
+        // Automatic identity projection preserves explicit matchFields (renamed), uniqueMatchKey, and createMatchIndex.
+        var base = expanded("_id", PRESERVED);
+        var withMatch = new TargetTable(base.name(), base.fields(), base.indexes(), base.unwindIdentity(),
+                List.of("_id", "position"), "a".repeat(64), false, true);
+        var matchPlan = TargetIdentityResolver.resolve(withMatch, document());
+        assertThat(matchPlan.status()).isEqualTo(TargetIdentityPlan.AUTOMATIC);
+        assertThat(matchPlan.target().matchFields()).containsExactly(PRESERVED, "position");
+        assertThat(matchPlan.target().matchOriginHash()).isEqualTo("a".repeat(64));
+        assertThat(matchPlan.target().uniqueMatchKey()).isFalse();
+        assertThat(matchPlan.target().createMatchIndex()).isTrue();
+
+        var withIndexOnly = base.withCreateMatchIndex(true);
+        var indexOnlyPlan = TargetIdentityResolver.resolve(withIndexOnly, document());
+        assertThat(indexOnlyPlan.target().matchFields()).isNull();
+        assertThat(indexOnlyPlan.target().createMatchIndex()).isTrue();
     }
 
     @Test

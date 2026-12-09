@@ -1335,7 +1335,7 @@ class DraftModelSaveRefreshIT {
         assertThat(writeCommands(refused)).isZero();
         assertThat(refused.body().get("code")).isEqualTo("TS0010009");
         assertThat(refused.body().get("params")).isEqualTo(Map.of("path", "documents.orders.match_fields",
-                "value", "_id", "expected", "a required non-null scalar output field with a known type"));
+                "value", "_id", "expected", "a top-level non-container output field"));
         assertThat(store.artifacts().get("public_fields")).contains(original);
         assertThat(commands(refused, "find", "source_schemas")).isEqualTo(2);
         var valid = definition.replace("type: map", "type: filter").replace("fields: {id: false}", "expr: 'true'");

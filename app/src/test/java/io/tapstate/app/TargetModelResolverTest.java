@@ -65,14 +65,29 @@ class TargetModelResolverTest {
     void restoringPhysicalPreparationKeepsTheBindingMatchKey() {
         var physical = new TargetTable("orders", List.of(new TargetField("id", "bigint", true),
                 new TargetField("number", "bigint", false)));
-        var selected = new SyncElement("sync", "dest", null, null, null, null, null, List.of("number"), null);
+        var selected = new SyncElement("sync", "dest", null, null, null, null, null, List.of("number"), null, Boolean.TRUE);
         var planned = TargetModelResolver.syncTargets(Map.of("input", physical), List.of("input"), selected, Map.of()).get("input");
+        assertThat(planned.uniqueMatchKey()).isFalse();
+        assertThat(planned.createMatchIndex()).isTrue();
         var body = io.tapstate.adapters.pdk.PdkSinkPreparations.model(planned).canonical();
         assertThat(body).isEqualTo(io.tapstate.adapters.pdk.PdkSinkPreparations.model(physical).canonical());
 
-        var restored = StoreBackedDagSource.PdkSinkWriterBinder.restoreLogical(planned, body);
-        assertThat(restored.fields()).isEqualTo(physical.fields());
-        assertThat(restored.writeKey()).containsExactly("number");
+        var nonUniqueBound = new TargetTable(planned.name(), planned.fields(), planned.indexes(),
+                planned.unwindIdentity(), planned.matchFields(), "0".repeat(64), false, true);
+        var restoredNonUnique = StoreBackedDagSource.PdkSinkWriterBinder.restoreLogical(nonUniqueBound, body);
+        assertThat(restoredNonUnique.fields()).isEqualTo(physical.fields());
+        assertThat(restoredNonUnique.writeKey()).containsExactly("number");
+        assertThat(restoredNonUnique.matchOriginHash()).isEqualTo("0".repeat(64));
+        assertThat(restoredNonUnique.uniqueMatchKey()).isFalse();
+        assertThat(restoredNonUnique.createMatchIndex()).isTrue();
+
+        var uniqueBound = new TargetTable(planned.name(), planned.fields(), planned.indexes(),
+                planned.unwindIdentity(), planned.matchFields(), "1".repeat(64), true, false);
+        var restoredUnique = StoreBackedDagSource.PdkSinkWriterBinder.restoreLogical(uniqueBound, body);
+        assertThat(restoredUnique.writeKey()).containsExactly("number");
+        assertThat(restoredUnique.matchOriginHash()).isEqualTo("1".repeat(64));
+        assertThat(restoredUnique.uniqueMatchKey()).isTrue();
+        assertThat(restoredUnique.createMatchIndex()).isFalse();
     }
 
     @Test

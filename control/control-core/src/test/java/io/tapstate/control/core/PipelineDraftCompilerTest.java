@@ -1158,18 +1158,35 @@ class PipelineDraftCompilerTest {
         var sync = ((ServeBlock.Inline) stored.serve()).sync().getFirst();
         assertThat(sync.matchFieldsForTable("orders_out")).contains(List.of("tenant", "order_no"));
         assertThat(sync.matchFieldsForTable("archive_out")).contains(List.of("ref", "tenant"));
+        assertThat(sync.createsMatchIndex()).isFalse();
     }
 
     @Test
-    void wizardCandidateAndPublicationKeepTheSameOrderedTargetFields() {
+    void wizardCandidateAndPublicationKeepTheSameOrderedTargetFieldsAndCreateMatchIndex() {
         var template = wizardDraft();
         var output = new PipelineDraft.Output("atlas", Map.of("sourceId", "atlas", "table", "archive",
-                "match_fields", List.of("tenant", "ref")));
+                "match_fields", List.of("tenant", "ref"), "create_match_index", true));
         var wizard = withWizard(template, template.wizard().root(), List.of(), List.of(), output);
         var candidate = compiler.compileCandidate(wizard);
         var published = compiler.compile(wizard);
         assertThat(((ServeBlock.Inline) candidate.serve()).sync()).isEqualTo(((ServeBlock.Inline) published.serve()).sync());
-        assertThat(((ServeBlock.Inline) published.serve()).sync().getFirst().matchFields()).containsExactly("tenant", "ref");
+        var sync = ((ServeBlock.Inline) published.serve()).sync().getFirst();
+        assertThat(sync.matchFields()).containsExactly("tenant", "ref");
+        assertThat(sync.createsMatchIndex()).isTrue();
+
+        // CamelCase createMatchIndex takes precedence over stale snake_case alias and omits when false.
+        var camelOverrides = withWizard(template, template.wizard().root(), List.of(), List.of(),
+                new PipelineDraft.Output("atlas", Map.of("sourceId", "atlas", "table", "archive",
+                        "createMatchIndex", false, "create_match_index", true)));
+        assertThat(((ServeBlock.Inline) compiler.compile(camelOverrides).serve()).sync().getFirst().createsMatchIndex())
+                .isFalse();
+
+        // createMatchIndex: true is rejected in append mode.
+        var appendWithIndex = withWizard(template, template.wizard().root(), List.of(), List.of(),
+                new PipelineDraft.Output("atlas", Map.of("sourceId", "atlas", "table", "archive",
+                        "writeMode", "append", "createMatchIndex", true)));
+        assertThatThrownBy(() -> compiler.compile(appendWithIndex))
+                .isInstanceOf(io.tapstate.core.dsl.DslException.class);
     }
 
     @Test

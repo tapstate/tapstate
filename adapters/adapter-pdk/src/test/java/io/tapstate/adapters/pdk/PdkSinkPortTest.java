@@ -216,30 +216,128 @@ class PdkSinkPortTest {
     }
 
     @Test
-    void onlyOnePositiveDatabaseReplyCanConfirmAnIsolatedMove(@TempDir Path dir) throws Exception {
+    void uniqueMatchKeyChangeSplitsIntoDeleteAndAfterUpsertWithLogicalRowConfirmation(@TempDir Path dir) throws Exception {
         var ref = provisioner(Synthetic.countingSink(dir), "synthetic.CountingSink").resolve("demo");
         var connector = PdkConnector.open("mongodb-atlas", ref, Map.of());
-        var target = new TargetTable("live_orders", List.of(new TargetField("number", "int", true)), List.of(), null, List.of("number"));
-        var row = Map.<String, Object>of("number", 7);
-        var change = Envelope.update(1L, "orders", row, Map.of("number", 8), null);
-        var unchanged = Envelope.update(2L, "orders", row, row, null);
-        var batches = new java.util.ArrayList<Integer>();
+        var target = new TargetTable("live_orders", List.of(
+                new TargetField("number", "int", true),
+                new TargetField("tag", "varchar", false),
+                new TargetField("stale", "varchar", false)),
+                List.of(), null, List.of("number"), null, true, false);
+        var oldRow = Map.<String, Object>of("number", 7, "tag", "old", "stale", "drop_me");
+        var newRow = Map.<String, Object>of("number", 8, "tag", "fresh");
+        var change = Envelope.update(1L, "orders", oldRow, newRow, null)
+                .withRemoved(java.util.Set.of("number", "tag", "stale"));
+        var unchanged = Envelope.update(2L, "orders", oldRow, oldRow, null);
+        var batches = new java.util.ArrayList<List<io.tapdata.entity.event.dml.TapRecordEvent>>();
         try (var writer = new PdkSinkWriter(connector, (context, events, table, result) -> {
-            batches.add(events.size());
-            result.accept(new io.tapdata.pdk.apis.entity.WriteListResult<>((long) events.size(), 0L, 0L));
+            batches.add(List.copyOf(events));
+            result.accept(new io.tapdata.pdk.apis.entity.WriteListResult<>(0L, (long) events.size(), 0L));
         }, WriteMode.UPSERT, DdlPolicy.FAIL, Map.of("orders", target))) {
-            assertThatThrownBy(() -> await(writer, List.of(unchanged, change))).hasStackTraceContaining("isolated write");
-            for (var replies : List.of(List.<Long>of(), List.of(1L, 1L), List.of(2L), List.of(-1L))) {
-                connector.functions().supportExecuteCommandFunction((context, command, out) -> {
-                    assertThat(command.getParams()).containsEntry("collection", "live_orders")
-                            .containsEntry("filter", "{\"number\":7}").containsEntry("multi", false).containsEntry("upsert", false);
-                    for (Long reply : replies) out.accept(new io.tapdata.pdk.apis.entity.ExecuteResult<Long>().result(reply));
-                });
-                assertThatThrownBy(() -> await(writer, List.of(change))).hasStackTraceContaining("conditional update receipt");
+            var splitResult = await(writer, List.of(change));
+            assertThat(splitResult.acknowledgedRows()).isEqualTo(1L);
+            assertThat(splitResult.written()).isEqualTo(2L);
+            assertThat(batches).singleElement().satisfies(events -> {
+                assertThat(events).hasSize(2);
+                assertThat(events.get(0)).isInstanceOfSatisfying(
+                        io.tapdata.entity.event.dml.TapDeleteRecordEvent.class,
+                        delete -> assertThat(delete.getBefore()).containsEntry("number", 7));
+                assertThat(events.get(1)).isInstanceOfSatisfying(
+                        io.tapdata.entity.event.dml.TapUpdateRecordEvent.class,
+                        upsert -> {
+                            assertThat(upsert.getBefore()).isNull();
+                            assertThat(upsert.getAfter()).containsEntry("number", 8).containsEntry("tag", "fresh");
+                            assertThat(upsert.getRemovedFields()).containsExactly("stale");
+                        });
+            });
+
+            var mixedResult = await(writer, List.of(unchanged, change));
+            assertThat(mixedResult.acknowledgedRows()).isEqualTo(2L);
+            assertThat(batches.get(1)).hasSize(3);
+            assertThat(batches.get(1).get(0)).isInstanceOf(io.tapdata.entity.event.dml.TapUpdateRecordEvent.class);
+            assertThat(batches.get(1).get(1)).isInstanceOf(io.tapdata.entity.event.dml.TapDeleteRecordEvent.class);
+            assertThat(batches.get(1).get(2)).isInstanceOf(io.tapdata.entity.event.dml.TapUpdateRecordEvent.class);
+        }
+    }
+
+    @Test
+    void nonUniqueMatchKeyUpdateAlwaysUpsertsByAfterWithoutTouchingOldKey(@TempDir Path dir) throws Exception {
+        var ref = provisioner(Synthetic.countingSink(dir), "synthetic.CountingSink").resolve("demo");
+        var connector = PdkConnector.open("mongodb-atlas", ref, Map.of());
+        var target = new TargetTable("orders_enriched", List.of(
+                new TargetField("id", "int", true),
+                new TargetField("customer_id", "int", false),
+                new TargetField("note", "varchar", false)),
+                List.of(), null, List.of("customer_id"), null, false, false);
+        var update = Envelope.update(1L, "orders",
+                Map.of("id", 1, "customer_id", 10, "note", "old"),
+                Map.of("id", 1, "customer_id", 20), null).withRemoved(java.util.Set.of("note", "customer_id"));
+        var delete = Envelope.delete(2L, "orders", Map.of("id", 1, "customer_id", 20), null);
+        var recorded = new java.util.ArrayList<io.tapdata.entity.event.dml.TapRecordEvent>();
+        try (var writer = new PdkSinkWriter(connector, (context, events, table, result) -> {
+            recorded.addAll(events);
+            result.accept(new io.tapdata.pdk.apis.entity.WriteListResult<>(0L, (long) events.size(), 0L));
+        }, WriteMode.UPSERT, DdlPolicy.FAIL, Map.of("orders", target))) {
+            var res = await(writer, List.of(update, delete));
+            assertThat(res.acknowledgedRows()).isEqualTo(2L);
+            assertThat(recorded).hasSize(2);
+            assertThat(recorded.get(0)).isInstanceOfSatisfying(
+                    io.tapdata.entity.event.dml.TapUpdateRecordEvent.class,
+                    upsert -> {
+                        assertThat(upsert.getBefore()).isNull();
+                        assertThat(upsert.getAfter()).containsEntry("customer_id", 20);
+                        assertThat(upsert.getRemovedFields()).containsExactly("note");
+                    });
+            assertThat(recorded.get(1)).isInstanceOfSatisfying(
+                    io.tapdata.entity.event.dml.TapDeleteRecordEvent.class,
+                    del -> assertThat(del.getBefore()).containsEntry("customer_id", 20));
+
+            // Non-unique MongoDB updates still reject immutable _id changes or removals before writing.
+            int beforeGuardCalls = recorded.size();
+            var idChanged = Envelope.update(3L, "orders",
+                    Map.of("_id", "doc-1", "id", 1, "customer_id", 20),
+                    Map.of("_id", "doc-2", "id", 1, "customer_id", 20), null);
+            var idRemoved = Envelope.update(4L, "orders",
+                    Map.of("_id", "doc-1", "id", 1, "customer_id", 20),
+                    Map.of("_id", "doc-1", "id", 1, "customer_id", 20), null)
+                    .withRemoved(java.util.Set.of("_id"));
+            for (var invalid : List.of(idChanged, idRemoved)) {
+                assertThatThrownBy(() -> await(writer, List.of(invalid)))
+                        .hasStackTraceContaining("cannot change or remove immutable _id");
             }
-            assertThat(batches).isEmpty();
-            await(writer, List.of(unchanged, unchanged));
-            assertThat(batches).containsExactly(2);
+            assertThat(recorded).hasSize(beforeGuardCalls);
+        }
+    }
+
+    @Test
+    void createMatchIndexCreatesExpectedIndexAndSkipsGracefullyWithoutCreateIndexFunction(@TempDir Path dir) throws Throwable {
+        var jar = Synthetic.countingSink(dir);
+        var ref = provisioner(jar, "synthetic.CountingSink").resolve("demo");
+        var nonUniqueIndexed = new TargetTable("orders", List.of(
+                new TargetField("id", "int", true),
+                new TargetField("customer_id", "int", false)),
+                List.of(), null, List.of("customer_id"), null, false, true);
+        var createdIndexes = new java.util.ArrayList<io.tapdata.entity.schema.TapIndex>();
+        var connector = PdkConnector.open("demo", ref, Map.of());
+        connector.functions().supportCreateIndex((context, table, event) -> createdIndexes.addAll(event.getIndexList()));
+        try (var writer = new PdkSinkWriter(connector, (context, events, table, result) ->
+                result.accept(new io.tapdata.pdk.apis.entity.WriteListResult<>(1L, 0L, 0L)),
+                configWithTarget(nonUniqueIndexed), Map.of("orders", nonUniqueIndexed), null)) {
+            await(writer, List.of(Envelope.insert(1L, "orders", Map.of("id", 1, "customer_id", 7), null)));
+        }
+        assertThat(createdIndexes).singleElement().satisfies(idx -> {
+            assertThat(idx.getUnique()).isFalse();
+            assertThat(idx.getIndexFields()).extracting(io.tapdata.entity.schema.TapIndexField::getName)
+                    .containsExactly("customer_id");
+        });
+
+        // Connector without CreateIndexFunction skips cleanly without failing start/write.
+        var noIndexConnector = PdkConnector.open("demo", ref, Map.of());
+        try (var writer = new PdkSinkWriter(noIndexConnector, (context, events, table, result) ->
+                result.accept(new io.tapdata.pdk.apis.entity.WriteListResult<>(1L, 0L, 0L)),
+                configWithTarget(nonUniqueIndexed), Map.of("orders", nonUniqueIndexed), null)) {
+            assertThat(await(writer, List.of(Envelope.insert(1L, "orders", Map.of("id", 1, "customer_id", 7), null)))
+                    .acknowledgedRows()).isEqualTo(1L);
         }
     }
 

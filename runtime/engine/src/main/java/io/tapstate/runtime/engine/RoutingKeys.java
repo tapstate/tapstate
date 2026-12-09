@@ -91,6 +91,14 @@ final class RoutingKeys {
         if (event.op() == Op.DDL || !target.keyed()) {
             return lane(target.table(), "");
         }
+        if (target.nonUniqueMatchFields()) {
+            if (orderChangesByTable && event.op() != Op.READ) {
+                return lane(target.table(), "");
+            }
+            Map<String, Object> image = event.op() == Op.DELETE ? event.before() : event.after();
+            JoinKey key = keyFrom(image, target.keyColumns());
+            return lane(target.table(), key == null ? "" : key.name());
+        }
         boolean byTable = orderChangesByTable && event.op() != Op.READ;
         String key = rowKey(node, event.src(), target.keyColumns(), event, !byTable,
                 target.explicitMatchFields());

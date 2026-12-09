@@ -24,14 +24,24 @@ class JsModelParserTest {
                     assertThat(refused.column).isEqualTo(19);
                 });
         refused("throw new Error('top-level sentinel'); function process(r) {return r;}", Diagnostic.UNSUPPORTED);
+        refused("let mutableTop = 1; function process(r) {return r;}", Diagnostic.UNSUPPORTED);
+        refused("var hoistedTop = 1; function process(r) {return r;}", Diagnostic.UNSUPPORTED);
         refused("async function process(r) {return r;}", Diagnostic.UNSUPPORTED);
         refused("function process(r){} function process(r){return r;}", Diagnostic.UNSUPPORTED);
     }
 
-    @Test void acceptsTopLevelEmptySemicolonsBesideEntryPoints() {
-        var functions = JsModelParser.parse(";function filter(r){return true;};function process(r){return r;};");
+    @Test void acceptsTopLevelEmptySemicolonsHelpersAndConstantsBesideEntryPoints() {
+        var functions = JsModelParser.parse("""
+                ;
+                const PREFIX = 'ord_';
+                function normalize(v) { return String(v).trim(); }
+                function filter(r){return true;};
+                function process(r){return r;};
+                """);
         assertThat(functions.filter().getName()).isEqualTo("filter");
         assertThat(functions.process().getName()).isEqualTo("process");
+        assertThat(functions.helpers()).containsOnlyKeys("normalize");
+        assertThat(functions.topLevelVars()).hasSize(1);
     }
 
     @Test void boundsSourceSizeAndAstTraversal() {

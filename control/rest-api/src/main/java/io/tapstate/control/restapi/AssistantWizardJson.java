@@ -51,6 +51,9 @@ final class AssistantWizardJson {
     private static final String MATCH_FIELDS_SNAKE = "match_fields";
     private static final String MATCH_FIELDS_BY_TABLE = "matchFieldsByTable";
     private static final String MATCH_FIELDS_BY_TABLE_SNAKE = "match_fields_by_table";
+    private static final String DESTINATION_CREATE_MATCH_INDEX = "destinationCreateMatchIndex";
+    private static final String CREATE_MATCH_INDEX = "createMatchIndex";
+    private static final String CREATE_MATCH_INDEX_SNAKE = "create_match_index";
     private AssistantWizardJson() { }
     static void validateViewShape(Map<String, Object> view) {
         requireList(view, "relations");
@@ -58,6 +61,7 @@ final class AssistantWizardJson {
         validateDestinationOnFullLoad(view);
         validateDestinationMatchFields(view);
         validateDestinationMatchFieldsByTable(view);
+        validateDestinationCreateMatchIndex(view);
         Map<String, Object> root = requireObject(view.get("root"));
         requireList(root, "keys");
         requireList(root, "columns");
@@ -91,6 +95,13 @@ final class AssistantWizardJson {
                 throw new IllegalArgumentException("invalid " + DESTINATION_MATCH_FIELDS_BY_TABLE);
             }
             validateMatchFieldList(entry.getValue(), DESTINATION_MATCH_FIELDS_BY_TABLE + "." + table, false);
+        }
+    }
+
+    private static void validateDestinationCreateMatchIndex(Map<String, Object> view) {
+        Object raw = view.get(DESTINATION_CREATE_MATCH_INDEX);
+        if (raw != null && !(raw instanceof Boolean)) {
+            throw new IllegalArgumentException("invalid " + DESTINATION_CREATE_MATCH_INDEX);
         }
     }
 
@@ -178,6 +189,10 @@ final class AssistantWizardJson {
                 targetOption(config, MATCH_FIELDS_BY_TABLE, MATCH_FIELDS_BY_TABLE_SNAKE));
         if (!matchFieldsByTable.isEmpty()) {
             value.put(DESTINATION_MATCH_FIELDS_BY_TABLE, matchFieldsByTable);
+        }
+        Object createMatchIndex = targetOption(config, CREATE_MATCH_INDEX, CREATE_MATCH_INDEX_SNAKE);
+        if (Boolean.TRUE.equals(createMatchIndex)) {
+            value.put(DESTINATION_CREATE_MATCH_INDEX, true);
         }
         return value;
     }
@@ -277,6 +292,7 @@ final class AssistantWizardJson {
         }
         writeDestinationMatchFields(view, output);
         writeDestinationMatchFieldsByTable(view, output);
+        writeDestinationCreateMatchIndex(view, output);
         var nextRoot = Map.<String, Object>of("id", rootId, SOURCE_ID, text(root.get(SOURCE)),
                 TABLE, text(root.get(TABLE)), "key", list(root.get("keys")),
                 PRE_TRANSFORMS, writeTransforms(root.get(TRANSFORMS)));
@@ -312,6 +328,17 @@ final class AssistantWizardJson {
             Map<String, Object> copy = new LinkedHashMap<>();
             byTable.forEach((table, fields) -> copy.put(table, List.copyOf(list(fields))));
             output.put(MATCH_FIELDS_BY_TABLE, copy);
+        }
+    }
+
+    private static void writeDestinationCreateMatchIndex(Map<String, Object> view, Map<String, Object> output) {
+        Object raw = view.get(DESTINATION_CREATE_MATCH_INDEX);
+        if (raw == null) return;
+        output.remove(CREATE_MATCH_INDEX_SNAKE);
+        if (Boolean.TRUE.equals(raw)) {
+            output.put(CREATE_MATCH_INDEX, true);
+        } else {
+            output.remove(CREATE_MATCH_INDEX);
         }
     }
 

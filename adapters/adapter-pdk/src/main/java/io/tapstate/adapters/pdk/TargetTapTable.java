@@ -94,9 +94,6 @@ final class TargetTapTable {
     static TapCreateIndexEvent createIndexEvent(TargetTable target, boolean newlyCreated) {
         List<String> primaryKey = target.fields().stream().filter(TargetField::primaryKey)
                 .map(TargetField::name).toList();
-        if (target.indexes().isEmpty()) {
-            return null;
-        }
         List<TapIndex> indexes = new ArrayList<>();
         for (TargetIndex index : target.indexes()) {
             if (newlyCreated && index.unique() && index.fields().equals(primaryKey)) {
@@ -107,6 +104,22 @@ final class TargetTapTable {
                 tapIndex.indexField(new TapIndexField().name(field).fieldAsc(true));
             }
             indexes.add(tapIndex);
+        }
+        if (target.createMatchIndex()) {
+            List<String> writeKey = target.writeKey();
+            if (!writeKey.isEmpty()) {
+                boolean unique = target.matchFields() == null || target.uniqueMatchKey();
+                boolean coveredByNewPk = newlyCreated && unique && writeKey.equals(primaryKey);
+                boolean coveredByDeclared = target.indexes().stream().anyMatch(index ->
+                        index.fields().equals(writeKey) && (!unique || index.unique()));
+                if (!coveredByNewPk && !coveredByDeclared) {
+                    TapIndex matchIndex = new TapIndex().unique(unique);
+                    for (String field : writeKey) {
+                        matchIndex.indexField(new TapIndexField().name(field).fieldAsc(true));
+                    }
+                    indexes.add(matchIndex);
+                }
+            }
         }
         return indexes.isEmpty() ? null : new TapCreateIndexEvent().indexList(indexes);
     }

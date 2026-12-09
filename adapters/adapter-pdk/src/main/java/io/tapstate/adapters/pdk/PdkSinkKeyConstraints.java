@@ -59,6 +59,17 @@ final class PdkSinkKeyConstraints {
         return checkExisting(connector, targets, checks, preparations, previouslyVerified, null);
     }
 
+    /** Rejects MongoDB match-field names containing dots, leading $, or NUL for both unique and non-unique keys. */
+    static void validateMatchFieldNames(String connectorId, TargetTable target) {
+        if (target != null && target.matchFields() != null
+                && PdkTargetIdentityPlanner.hasFlexibleColumns(connectorId)
+                && !target.matchFields().stream().allMatch(MongoIdentityKeys::validFieldName)) {
+            throw new TapstateException(ConnectorError.TARGET_IDENTITY_CHECK_FAILED,
+                    Map.of("connector", connectorId, "table", target.name(),
+                            "detail", "match_fields must name top-level MongoDB fields without dots, leading $ or NUL"), null);
+        }
+    }
+
     /** Check all selected existing collections before preparation can clear or index any collection. */
     static Set<String> checkExisting(PdkConnector connector, Map<String, TargetTable> targets,
             Map<String, java.util.function.Consumer<TargetKeyConstraints>> checks,
@@ -68,12 +79,7 @@ final class PdkSinkKeyConstraints {
         for (String stream : checks.keySet()) {
             var target = targets.get(stream);
             String table = target.name();
-            if (target.matchFields() != null && PdkTargetIdentityPlanner.hasFlexibleColumns(connector.connectorId())
-                    && !target.matchFields().stream().allMatch(MongoIdentityKeys::validFieldName)) {
-                throw new TapstateException(ConnectorError.TARGET_IDENTITY_CHECK_FAILED,
-                        Map.of("connector", connector.connectorId(), "table", table,
-                                "detail", "match_fields must name top-level MongoDB fields without dots, leading $ or NUL"), null);
-            }
+            validateMatchFieldNames(connector.connectorId(), target);
             if (table.startsWith("system.")) throw new IllegalArgumentException("reserved target collection " + table);
             missing.add(table);
         }

@@ -4,15 +4,15 @@
   "files": {
     "pipeline-semantics.txt": {
       "source": "skills/dsl-authoring/references/pipeline-semantics.md",
-      "sha256": "b1f88c8cb59266a722c981aa1b2ee72965fc09d3c20be9201a0787f41e3f9d43"
+      "sha256": "f90f6c614c6fd5e373a8ab0c5aa43bb5dcde910d4c3d4c7fa4decdc634f5f9a9"
     },
     "runtime-support.txt": {
       "source": "skills/dsl-authoring/references/runtime-support.md",
-      "sha256": "79c2dae2a4b653cab1f97efeeb506c8c699c1e9a2f45ac370900e29e190b4110"
+      "sha256": "892819a81e344efab0118db060f17a9ddfeecc6cc9470d970b7c29b2a037d435"
     },
     "tapstate-v1.schema.json": {
       "source": "skills/dsl-authoring/references/tapstate-v1.schema.json",
-      "sha256": "7809b65ec7f8e3c0ad04608bd9f40dc995df7794f4b5d00b7f2082ff49adc6e3"
+      "sha256": "50d44d57c4bc7b462b8abb7e6f13e06b005fded7013b85d957db972236011321"
     },
     "LICENSE.txt": {
       "source": "LICENSE",

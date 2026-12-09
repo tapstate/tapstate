@@ -31,6 +31,45 @@ class TargetTapTableTest {
     }
 
     @Test
+    void createMatchIndexEmitsUniqueOrNonUniqueIndexAndAvoidsDuplicates() {
+        var fields = List.of(
+                new TargetField("native_id", "bigint", true),
+                new TargetField("tenant", "varchar", false),
+                new TargetField("number", "bigint", false));
+        // Unique match key with createMatchIndex=true emits a unique index.
+        var uniqueSelected = new TargetTable("orders", fields, List.of(), null,
+                List.of("tenant", "number"), null, true, true);
+        assertThat(TargetTapTable.createIndexEvent(uniqueSelected, true).getIndexList()).singleElement()
+                .satisfies(index -> {
+                    assertThat(index.getUnique()).isTrue();
+                    assertThat(index.getIndexFields()).extracting(f -> f.getName()).containsExactly("tenant", "number");
+                });
+
+        // Non-unique match key with createMatchIndex=true emits a non-unique index (never unique).
+        var nonUniqueSelected = new TargetTable("orders", fields, List.of(), null,
+                List.of("tenant"), null, false, true);
+        assertThat(TargetTapTable.createIndexEvent(nonUniqueSelected, true).getIndexList()).singleElement()
+                .satisfies(index -> {
+                    assertThat(index.getUnique()).isFalse();
+                    assertThat(index.getIndexFields()).extracting(f -> f.getName()).containsExactly("tenant");
+                });
+
+        // Already-declared index covering the same columns avoids duplicate emission.
+        var alreadyCovered = new TargetTable("orders", fields, List.of(new TargetIndex(List.of("tenant"), false)),
+                null, List.of("tenant"), null, false, true);
+        assertThat(TargetTapTable.createIndexEvent(alreadyCovered, true).getIndexList()).hasSize(1);
+
+        // Newly created PK avoids duplicate emission when createMatchIndex=true with inferred key.
+        var inferredWithFlag = new TargetTable("orders", fields, List.of(), null, null, null, false, true);
+        assertThat(TargetTapTable.createIndexEvent(inferredWithFlag, true)).isNull();
+        assertThat(TargetTapTable.createIndexEvent(inferredWithFlag, false).getIndexList()).singleElement()
+                .satisfies(index -> {
+                    assertThat(index.getUnique()).isTrue();
+                    assertThat(index.getIndexFields()).extracting(f -> f.getName()).containsExactly("native_id");
+                });
+    }
+
+    @Test
     void conflictingNumericAttributesCannotChangeAnExactDecimalToFloatingPoint() {
         var approximate = new io.tapstate.core.common.NumericType(64, false, false, null,
                 java.math.BigDecimal.ZERO, java.math.BigDecimal.TEN, 10, 2);

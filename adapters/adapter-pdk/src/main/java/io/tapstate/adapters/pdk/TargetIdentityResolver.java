@@ -42,8 +42,12 @@ public final class TargetIdentityResolver {
                 column.numericType(), column.stringType())).toList();
         List<TargetIndex> indexes = input.indexes().stream().map(index -> new TargetIndex(
                 index.fields().stream().map(rename).toList(), index.unique(), index.constrainsEveryRow())).toList();
+        List<String> matchFields = input.matchFields() == null ? null
+                : input.matchFields().stream().map(rename).toList();
         return new TargetIdentityPlan(TargetIdentityPlan.AUTOMATIC, "generated-target-identity",
-                new TargetTable(input.name(), fields, indexes), field, preserved, projectedKey, !facts.flexibleColumns(), facts.flexibleColumns());
+                new TargetTable(input.name(), fields, indexes, null, matchFields, input.matchOriginHash(),
+                        input.uniqueMatchKey(), input.createMatchIndex()),
+                field, preserved, projectedKey, !facts.flexibleColumns(), facts.flexibleColumns());
     }
 
     /** Reconciles actual destination contracts while leaving unused expansion settings alone. */

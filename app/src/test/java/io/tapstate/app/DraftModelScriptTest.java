@@ -110,7 +110,7 @@ class DraftModelScriptTest {
                 id: opaque_agg
                 source: input
                 transforms:
-                  - { id: js, from: input, type: js, script: "function process(r){ if(r.after){ r.after.x = r.after.amount + 1; } return r; }" }
+                  - { id: js, from: input, type: js, script: "function process(r){ if(r.after){ helper(r); } return r; }" }
                   - id: agg
                     from: js
                     type: aggregate
@@ -126,6 +126,14 @@ class DraftModelScriptTest {
         assertThat(aggResult.derivation().nodes().get("js").authoredOutput().known()).isFalse();
         assertThat(aggResult.outputs().get("agg").uncertainty()).isEqualTo(NodeModelEvidence.Reason.UNKNOWN_OUTPUT);
         assertThat(aggResult.outputs().get("agg").scripts()).containsKey("js");
+
+        // 1b. Arithmetic JS expressions now derive known output models and retain upstream keys.
+        var arithmeticDraft = linearDraft("arith_js",
+                "function process(r){ if(r.after){ r.after.x = r.after.amount + 1; } return r; }");
+        var arithmeticJson = (Map<?, ?>) JsonReader.parse(new DraftModelPlanner(store).plan(arithmeticDraft, Set.of("target")).getFirst().deriveJson().get());
+        assertThat(arithmeticJson.get("modelUncertainty")).isNull();
+        assertThat(((Map<?, ?>) arithmeticJson.get("fieldEvidence")).keySet()).isEqualTo(Set.of("id", "order_no", "amount", "x"));
+        assertThat((List<?>) arithmeticJson.get("candidateKeys")).isNotEmpty();
 
         // 2. Dynamic JS overwriting PK type and writing unknown keys strips indexes and updates TargetField type.
         var dynamicDraft = linearDraft("dynamic_js",
@@ -231,6 +239,78 @@ class DraftModelScriptTest {
         assertThat(restoredLegacyExit.diagnostic()).isEqualTo(io.tapstate.core.dsl.JsNodeModel.Diagnostic.SYNTAX);
         assertThat(restoredLegacyExit.line()).isNull();
         assertThat(restoredLegacyExit.column()).isNull();
+    }
+
+    @Test void flattenNestedCustomerAfterNestRetainsCompositePrimaryKeyAndExposesExtractedFields() {
+        var store = new InMemoryStorePort();
+        store.artifacts().save(new SourceResource("tpcc", null, "mysql", Map.of("host", "fixture"), SourceMode.CDC,
+                List.of(TableRef.literal("orders"), TableRef.literal("customer")), null, null));
+        store.schemas().save(new DiscoveredSourceModel("tpcc", "mysql", 1, new SourceModel(List.of(
+                new SourceTable("orders", List.of(
+                        new SourceField("o_w_id", "int", TapstateType.INT64),
+                        new SourceField("o_d_id", "int", TapstateType.INT64),
+                        new SourceField("o_id", "int", TapstateType.INT64),
+                        new SourceField("o_c_id", "int", TapstateType.INT64)),
+                        List.of("o_w_id", "o_d_id", "o_id"), List.of()),
+                new SourceTable("customer", List.of(
+                        new SourceField("c_w_id", "int", TapstateType.INT64),
+                        new SourceField("c_d_id", "int", TapstateType.INT64),
+                        new SourceField("c_id", "int", TapstateType.INT64),
+                        new SourceField("c_first", "varchar", TapstateType.STRING),
+                        new SourceField("c_last", "varchar", TapstateType.STRING),
+                        new SourceField("c_phone", "varchar", TapstateType.STRING)),
+                        List.of("c_w_id", "c_d_id", "c_id"), List.of())))));
+
+        String flattenScript = """
+                function process(record, ctx) {
+                  if (record.op !== 'd' && record.op !== 'ddl' && record.after && record.after.customer) {
+                    var c = record.after.customer;
+                    if (c.c_id != null) record.after.customer_id = c.c_id;
+                    if (c.c_first != null) record.after.customer_first = c.c_first;
+                    if (c.c_last != null) record.after.customer_last = c.c_last;
+                    if (c.c_phone != null) record.after.customer_phone = c.c_phone;
+                  }
+                  return record;
+                }
+                """;
+        var graph = new PipelineDraft.Graph(List.of(
+                new PipelineDraft.Node("ordersSrc", "source", "tpcc", "orders", Map.of(), Map.of()),
+                new PipelineDraft.Node("customerSrc", "source", "tpcc", "customer", Map.of(), Map.of()),
+                new PipelineDraft.Node("nestOrders", "nest", null, null, Map.of(
+                        "from", Map.of("o", "tpcc.orders", "c", "tpcc.customer"),
+                        "root", Map.of(
+                                "from", "o",
+                                "key", List.of("o_w_id", "o_d_id", "o_id"),
+                                "embed", List.of(Map.of(
+                                        "from", "c",
+                                        "as", "object",
+                                        "path", "customer",
+                                        "on", Map.of("o_w_id", "c_w_id", "o_d_id", "c_d_id", "o_c_id", "c_id"),
+                                        "key", List.of("c_w_id", "c_d_id", "c_id"))))), Map.of()),
+                new PipelineDraft.Node("flattenCustomer", "js", null, null, Map.of("script", flattenScript), Map.of()),
+                new PipelineDraft.Node("target", "target", null, "orders_enriched", Map.of(), Map.of())),
+                List.of(
+                        new PipelineDraft.Edge("e1", "ordersSrc", "nestOrders"),
+                        new PipelineDraft.Edge("e2", "customerSrc", "nestOrders"),
+                        new PipelineDraft.Edge("e3", "nestOrders", "flattenCustomer"),
+                        new PipelineDraft.Edge("e4", "flattenCustomer", "target")),
+                new PipelineDraft.Viewport(0, 0, 1));
+        var draft = new PipelineDraft("nest_flatten_customer", 1, 1, PipelineDraft.Mode.DAG, "nest_flatten_customer",
+                null, graph, null, null, null, null, Instant.EPOCH, Instant.EPOCH, "author");
+
+        var plans = new DraftModelPlanner(store).plan(draft, Set.of("target"));
+        assertThat(plans).hasSize(1);
+        assertThat(plans.getFirst().diagnostic()).isNull();
+        var json = (Map<?, ?>) JsonReader.parse(plans.getFirst().deriveJson().get());
+        assertThat(json.get("modelUncertainty")).isNull();
+        assertThat(((Map<?, ?>) json.get("fieldEvidence")).keySet()).isEqualTo(Set.of(
+                "o_w_id", "o_d_id", "o_id", "o_c_id", "customer",
+                "customer_id", "customer_first", "customer_last", "customer_phone"));
+        assertThat((List<?>) json.get("candidateKeys")).singleElement().satisfies(entry -> {
+            var key = (Map<?, ?>) entry;
+            assertThat(key.get("unavailable")).isNull();
+            assertThat(key.get("outputNames")).isEqualTo(List.of(List.of("o_w_id"), List.of("o_d_id"), List.of("o_id")));
+        });
     }
 
     private static PipelineDraft linearDraft(String id, String script) {

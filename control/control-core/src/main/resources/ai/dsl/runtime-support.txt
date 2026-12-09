@@ -105,11 +105,13 @@ build before applying. Check server support independently.
 ## Matching and recovery
 
 A change to a key value during CDC differs from changing which columns identify
-a row. For a supported Atlas move, the writer uses the old key to update one
-document in place and retains its original `_id`. Require confirmation of
-exactly one modification. Stop for missing old values, an unmatched old key,
-a conflicting new key or another unique-index conflict. Inspect the source
-images, target constraints and affected documents before retrying.
+a row. For a proven unique explicit match key, a key change splits into a delete
+of the old key followed by an upsert of the new key via standard connector writes
+(no in-place key update; target documents receive a new `_id` when recreated).
+Non-unique top-level scalar match fields execute as plain upserts keyed on the
+`after` image and never touch or delete old-key rows. Stop for missing old values
+on coordinated unique moves, unconfirmed writes, or target unique-index conflicts.
+Inspect the source images, target constraints and affected documents before retrying.
 
 Nest can combine several changes into one document. Compare the new output
 with the last emitted key per root and destination. A delete needs that saved
@@ -188,7 +190,7 @@ The current assembly uses only part of the accepted surface:
 | `source.options`, table `filter`, `pk`, and table `options` | Accepted but ignored by the current capture translation. Only the selected table name is carried. |
 | Transform `options` and `experimental` | Accepted but ignored by the current stateless transform binding. |
 | `serve.sync.source`, `write_mode`, `ddl`, `on_full_load`, `execution` | Used by sink assembly (`serve.sync` has no `options` member in `tapstate/v1`). |
-| `serve.sync.rename`, `match_fields`, `match_fields_by_table` | Apply the exact final-table override, then the default, then the inferred key. Verify connector constraints independently. |
+| `serve.sync.rename`, `match_fields`, `match_fields_by_table`, `create_match_index` | Apply the exact final-table override, then the default, then the inferred key. Proven unique keys split key changes into delete+upsert; non-unique scalar keys upsert by `after`. Optional `create_match_index: true` creates a unique or non-unique index on the effective write key during target preparation. |
 | View storage/schema and serve query/push options | Accepted but no runtime surface consumes them. |
 
 Do not convert an ignored field into a run claim. Preserve it as authored intent

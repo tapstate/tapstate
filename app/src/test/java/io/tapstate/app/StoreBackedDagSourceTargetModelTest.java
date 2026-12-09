@@ -74,8 +74,11 @@ class StoreBackedDagSourceTargetModelTest {
                     assertThat(failure.code()).isEqualTo(ActuationError.SYNC_MATCH_PLAN_UNVERIFIED);
                     assertThat(failure.args()).containsEntry("pipeline", "p").containsEntry("node", "sync_1");
                 });
+        // Non-unique container field is still rejected before recording or binding.
+        var containerFields = List.of(new SourceField("external_order_no", "json", TapstateType.JSON),
+                new SourceField("id", "bigint", TapstateType.INT64));
         store.schemas().save(discovered("orders_src", "mysql",
-                new SourceTable("orders", fields, List.of("id"), List.of())));
+                new SourceTable("orders", containerFields, List.of("id"), List.of())));
         assertThatThrownBy(() -> source.prepareStart("p", "default"))
                 .isInstanceOfSatisfying(DslException.class, failure -> {
                     assertThat(failure.path()).endsWith("orders.match_fields");
@@ -83,6 +86,11 @@ class StoreBackedDagSourceTargetModelTest {
                 });
         assertThat(store.derivedSchemas().latest("p", "orders_src.orders")).isEmpty();
         assertThat(bound).isEmpty();
+
+        // Non-unique top-level scalar field is accepted as plain-upsert match key.
+        store.schemas().save(discovered("orders_src", "mysql",
+                new SourceTable("orders", fields, List.of("id"), List.of())));
+        source.prepareStart("p", "default");
     }
 
     @Test
@@ -96,8 +104,15 @@ class StoreBackedDagSourceTargetModelTest {
         store.schemas().save(discovered("orders_src", "mysql",
                 new SourceTable("orders", fields, List.of("number"), List.of())));
         assertThat(source.previewDag(pipeline, "samples", "rows", null, "preview")).isNotNull();
+        // Partial/non-unique scalar match field is allowed in standalone preview too.
         store.schemas().save(discovered("orders_src", "mysql",
                 new SourceTable("orders", fields, List.of("tenant", "number"), List.of())));
+        assertThat(source.previewDag(pipeline, "samples", "rows", null, "preview")).isNotNull();
+        // Container match field is still refused before writing any derived schema.
+        store.schemas().save(discovered("orders_src", "mysql", new SourceTable("orders",
+                List.of(new SourceField("number", "json", TapstateType.MAP),
+                        new SourceField("tenant", "bigint", TapstateType.INT64)),
+                List.of("tenant"), List.of())));
         assertThatThrownBy(() -> source.previewDag(pipeline, "samples", "rows", null, "preview"))
                 .isInstanceOfSatisfying(DslException.class, failure ->
                         assertThat(failure.path()).isEqualTo("sync_1.orders.match_fields"));
@@ -115,6 +130,8 @@ class StoreBackedDagSourceTargetModelTest {
                 new SourceField("number", "long", TapstateType.INT64));
         var original = new SourceTable("orders", fields, List.of("id"), List.of());
         var current = new SourceTable("orders", fields, List.of("number"), List.of());
+        var withoutId = new SourceTable("orders", List.of(new SourceField("number", "long", TapstateType.INT64)),
+                List.of("number"), List.of());
         store.schemas().save(discovered(src.id(), src.connector(), current));
         var pipeline = (PipelineResource) new DslParser().parse("""
                 version: tapstate/v1
@@ -147,10 +164,218 @@ class StoreBackedDagSourceTargetModelTest {
         assertThatThrownBy(() -> root.prepareStart(pass, "default"))
                 .isInstanceOfSatisfying(TapstateException.class,
                         failure -> assertThat(failure.code()).isEqualTo(ActuationError.SYNC_MATCH_PLAN_UNVERIFIED));
-        retained.put("orders", current);
+        retained.put("orders", withoutId);
         assertThatThrownBy(() -> root.prepareStart(pass, "default"))
                 .isInstanceOfSatisfying(DslException.class,
                         failure -> assertThat(failure.path()).isEqualTo("sync_1.archive.match_fields"));
+    }
+
+    @Test
+    void nestWithJsFlattenCustomerSupportsNonUniqueDerivedFieldUniquePkAndCreateMatchIndex() {
+        var store = new InMemoryStorePort();
+        store.artifacts().save(new SourceResource("tpcc", null, "mysql", Map.of("host", "h"),
+                SourceMode.CDC, List.of(TableRef.literal("orders"), TableRef.literal("customer")), null, null));
+        store.artifacts().save(new SourceResource("mongo_dst", null, "mongodb-atlas", Map.of("uri", "u"),
+                null, null, null, null));
+        store.artifacts().save(new SourceResource("pg_dst", null, "postgres", Map.of("host", "pg"),
+                null, null, null, null));
+        store.schemas().save(new DiscoveredSourceModel("tpcc", "mysql", 1, new SourceModel(List.of(
+                new SourceTable("orders", List.of(
+                        new SourceField("o_w_id", "int", TapstateType.INT64),
+                        new SourceField("o_d_id", "int", TapstateType.INT64),
+                        new SourceField("o_id", "int", TapstateType.INT64),
+                        new SourceField("o_c_id", "int", TapstateType.INT64)),
+                        List.of("o_w_id", "o_d_id", "o_id"), List.of()),
+                new SourceTable("customer", List.of(
+                        new SourceField("c_w_id", "int", TapstateType.INT64),
+                        new SourceField("c_d_id", "int", TapstateType.INT64),
+                        new SourceField("c_id", "int", TapstateType.INT64),
+                        new SourceField("c_first", "varchar", TapstateType.STRING)),
+                        List.of("c_w_id", "c_d_id", "c_id"), List.of())))));
+
+        String baseYaml = """
+                version: tapstate/v1
+                kind: pipeline
+                id: %s
+                source: [{id: tpcc, srs: true}]
+                transforms:
+                  - id: nest_orders
+                    from: {o: tpcc.orders, c: tpcc.customer}
+                    type: nest
+                    root:
+                      from: o
+                      key: [o_w_id, o_d_id, o_id]
+                      embed:
+                        - from: c
+                          as: object
+                          path: customer
+                          on: {c_w_id: o_w_id, c_d_id: o_d_id, c_id: o_c_id}
+                          key: [c_w_id, c_d_id, c_id]
+                  - id: flatten_customer
+                    from: nest_orders
+                    type: js
+                    script: |
+                      function process(record, ctx) {
+                        if (record.op !== 'd' && record.op !== 'ddl' && record.after && record.after.customer) {
+                          var c = record.after.customer;
+                          if (c.c_id != null) record.after.customer_id = c.c_id;
+                          if (c.c_first != null) record.after.customer_first = c.c_first;
+                        }
+                        return record;
+                      }
+                serve:
+                  from: flatten_customer
+                  sync:
+                    - id: sync_out
+                      source: %s
+                      rename: {map: {orders: orders_enriched}}
+                      match_fields: %s
+                      create_match_index: true
+                """;
+
+        // 1. JS-derived non-unique scalar field (customer_id) succeeds in writeTargets, previewDag, and prepareStart.
+        var nonUniquePipeline = (PipelineResource) new DslParser().parse(
+                baseYaml.formatted("p_non_unique", "mongo_dst", "[customer_id]"));
+        store.artifacts().save(nonUniquePipeline);
+        OpenRingGenerations.forSources(store, "tpcc");
+        var boundNonUnique = new ArrayList<Map<String, TargetTable>>();
+        var dagSource = new StoreBackedDagSource(store, mapCapturingBinder(boundNonUnique));
+        assertThat(dagSource.writeTargets(nonUniquePipeline)).hasSize(1);
+        assertThat(dagSource.previewDag(nonUniquePipeline, "samples", "rows", null, "prev")).isNotNull();
+        var pass = mock(PipelineConvergencePass.class);
+        var owner = new io.tapstate.spi.store.WorkloadOwner("node", "boot");
+        var nonUniqueClaim = new io.tapstate.spi.store.WorkloadClaimFence(
+                new io.tapstate.spi.store.WorkloadClaimKey("cluster-a", io.tapstate.spi.store.WorkloadClaimType.PIPELINE_ACTUATION, "p_non_unique"),
+                owner, 1L, 1L, 1L);
+        var nonUniqueScope = new io.tapstate.spi.store.PipelineIntentScope("cluster-a", 1, "cache-a", "p_non_unique", 1L);
+        when(pass.claim()).thenReturn(nonUniqueClaim);
+        when(pass.scope()).thenReturn(nonUniqueScope);
+        when(pass.intent()).thenReturn(new io.tapstate.spi.store.PipelineIntentSnapshot(nonUniqueScope, 1,
+                new io.tapstate.core.lifecycle.DesiredState("p_non_unique",
+                        io.tapstate.core.lifecycle.PipelineState.RUNNING, CanonicalHash.of(nonUniquePipeline))));
+        when(pass.derivedSchemas()).thenReturn(store.derivedSchemas());
+        when(pass.sinkPreparations(org.mockito.ArgumentMatchers.any()))
+                .thenReturn(mock(io.tapstate.spi.store.SinkPreparationStore.class));
+        when(pass.nestShapes(org.mockito.ArgumentMatchers.anyString())).thenReturn(new io.tapstate.spi.store.NestShapeStore() {
+            @Override public java.util.Optional<java.util.Set<String>> read(String step) { return java.util.Optional.empty(); }
+            @Override public java.util.Optional<java.util.Set<String>> recordIfAbsent(String step, java.util.Set<String> paths) { return java.util.Optional.empty(); }
+        });
+        when(pass.guardOriginal(nonUniqueClaim)).thenReturn(() -> {});
+        var nonUniquePrepared = dagSource.prepareStart(pass, "default");
+        stubCapturedBindings(nonUniquePrepared, pass, nonUniqueScope, nonUniqueClaim);
+        var plannedNonUnique = nonUniquePrepared.plan()
+                .dagBuilder().apply(new ExecutionFence(nonUniqueScope, nonUniqueClaim));
+        assertThat(plannedNonUnique.shape().sinkTargetsOf("serve.sync_out").values()).singleElement()
+                .satisfies(sinkTarget -> {
+                    assertThat(sinkTarget.explicitMatchFields()).isFalse();
+                    assertThat(sinkTarget.nonUniqueMatchFields()).isTrue();
+                    assertThat(sinkTarget.keyColumns()).containsExactly("customer_id");
+                });
+        assertThat(boundNonUnique).last().satisfies(targets -> {
+            assertThat(targets.values()).singleElement().satisfies(table -> {
+                assertThat(table.matchFields()).containsExactly("customer_id");
+                assertThat(table.uniqueMatchKey()).isFalse();
+                assertThat(table.createMatchIndex()).isTrue();
+            });
+        });
+        // Direct unscoped plannedDagFor also preserves VerifiedMatchPlan (streams, routing, uniqueMatchKey=false).
+        var unscopedNonUnique = dagSource.plannedDagFor("p_non_unique", null);
+        assertThat(unscopedNonUnique.shape().sinkTargetsOf("serve.sync_out").values()).singleElement()
+                .satisfies(sinkTarget -> {
+                    assertThat(sinkTarget.explicitMatchFields()).isFalse();
+                    assertThat(sinkTarget.nonUniqueMatchFields()).isTrue();
+                    assertThat(sinkTarget.keyColumns()).containsExactly("customer_id");
+                });
+        assertThat(boundNonUnique).last().satisfies(targets -> {
+            assertThat(targets.values()).singleElement().satisfies(table -> {
+                assertThat(table.matchFields()).containsExactly("customer_id");
+                assertThat(table.uniqueMatchKey()).isFalse();
+                assertThat(table.createMatchIndex()).isTrue();
+            });
+        });
+
+        // 2. Proven unique composite PK after Nest + JS on MongoDB and JDBC targets succeeds too.
+        for (String dest : List.of("mongo_dst", "pg_dst")) {
+            String pid = "p_unique_" + dest;
+            var uniquePipeline = (PipelineResource) new DslParser().parse(
+                    baseYaml.formatted(pid, dest, "[o_w_id, o_d_id, o_id]"));
+            store.artifacts().save(uniquePipeline);
+            var uniqueClaim = new io.tapstate.spi.store.WorkloadClaimFence(
+                    new io.tapstate.spi.store.WorkloadClaimKey("cluster-a", io.tapstate.spi.store.WorkloadClaimType.PIPELINE_ACTUATION, pid),
+                    owner, 1L, 1L, 1L);
+            var uniqueScope = new io.tapstate.spi.store.PipelineIntentScope("cluster-a", 1, "cache-a", pid, 1L);
+            when(pass.claim()).thenReturn(uniqueClaim);
+            when(pass.scope()).thenReturn(uniqueScope);
+            when(pass.intent()).thenReturn(new io.tapstate.spi.store.PipelineIntentSnapshot(uniqueScope, 1,
+                    new io.tapstate.core.lifecycle.DesiredState(pid,
+                            io.tapstate.core.lifecycle.PipelineState.RUNNING, CanonicalHash.of(uniquePipeline))));
+            when(pass.guardOriginal(uniqueClaim)).thenReturn(() -> {});
+            var uniquePrepared = dagSource.prepareStart(pass, "default");
+            stubCapturedBindings(uniquePrepared, pass, uniqueScope, uniqueClaim);
+            var plannedUnique = uniquePrepared.plan()
+                    .dagBuilder().apply(new ExecutionFence(uniqueScope, uniqueClaim));
+            assertThat(plannedUnique.shape().sinkTargetsOf("serve.sync_out").values()).singleElement()
+                    .satisfies(sinkTarget -> {
+                        assertThat(sinkTarget.keyColumns()).containsExactly("o_w_id", "o_d_id", "o_id");
+                        assertThat(sinkTarget.explicitMatchFields()).isFalse();
+                        assertThat(sinkTarget.nonUniqueMatchFields()).isFalse();
+                    });
+            assertThat(boundNonUnique).last().satisfies(targets -> {
+                assertThat(targets.values()).singleElement().satisfies(table -> {
+                    assertThat(table.matchFields()).containsExactly("o_w_id", "o_d_id", "o_id");
+                    assertThat(table.uniqueMatchKey()).isTrue();
+                    assertThat(table.createMatchIndex()).isTrue();
+                });
+            });
+            // Uncoordinated unique selections also succeed on direct unscoped plannedDagFor with safe routing.
+            var unscopedUnique = dagSource.plannedDagFor(pid, null);
+            assertThat(unscopedUnique.shape().sinkTargetsOf("serve.sync_out").values()).singleElement()
+                    .satisfies(sinkTarget -> {
+                        assertThat(sinkTarget.keyColumns()).containsExactly("o_w_id", "o_d_id", "o_id");
+                        assertThat(sinkTarget.explicitMatchFields()).isFalse();
+                        assertThat(sinkTarget.nonUniqueMatchFields()).isFalse();
+                    });
+            assertThat(boundNonUnique).last().satisfies(targets -> {
+                assertThat(targets.values()).singleElement().satisfies(table -> {
+                    assertThat(table.matchFields()).containsExactly("o_w_id", "o_d_id", "o_id");
+                    assertThat(table.uniqueMatchKey()).isTrue();
+                    assertThat(table.createMatchIndex()).isTrue();
+                });
+            });
+        }
+
+        // 3. Container field (customer: MAP) and absent field are still rejected with DslException.
+        for (String badMatch : List.of("[customer]", "[missing_field]")) {
+            var badPipeline = (PipelineResource) new DslParser().parse(
+                    baseYaml.formatted("p_bad", "mongo_dst", badMatch));
+            store.artifacts().save(badPipeline);
+            assertThatThrownBy(() -> dagSource.writeTargets(badPipeline))
+                    .isInstanceOfSatisfying(DslException.class, failure ->
+                            assertThat(failure.path()).isEqualTo("sync_out.orders_enriched.match_fields"));
+        }
+    }
+
+    private static void stubCapturedBindings(DagSource.StartPreparation prepared, PipelineConvergencePass pass,
+            io.tapstate.spi.store.PipelineIntentScope scope, io.tapstate.spi.store.WorkloadClaimFence claim) {
+        var artifacts = prepared.artifactSnapshot().orElseThrow();
+        var pipeline = (PipelineResource) artifacts.get(scope.pipelineId()).orElseThrow();
+        var sources = new LinkedHashMap<String, PipelineCaptureBindings.LoggedSource>();
+        for (String id : pipeline.sourceIds()) {
+            var source = (SourceResource) artifacts.get(id).orElseThrow();
+            var resolution = SourceCaptureResolution.forPipeline(pipeline, source,
+                    prepared.sourceModels().orElseThrow().model(source)).orElseThrow();
+            var context = new io.tapstate.spi.store.SrsConsumerContext(
+                    new io.tapstate.spi.store.SrsConsumerKey(resolution.chainId().value(), pipeline.id(), id),
+                    scope.stateGeneration());
+            var membership = new io.tapstate.spi.store.SrsConsumerMembership(
+                    context, 1, false, java.util.Set.copyOf(resolution.tables()), claim);
+            var floors = new LinkedHashMap<String, Long>();
+            resolution.tables().forEach(table -> floors.put(table, -1L));
+            sources.put(id, new PipelineCaptureBindings.LoggedSource(
+                    io.tapstate.spi.store.SrsConsumerRun.of(scope, membership), 1, floors));
+        }
+        when(pass.captureBindings(claim)).thenReturn(
+                new PipelineCaptureBindings(new ExecutionFence(scope, claim), sources, true));
     }
 
     @Test

@@ -446,11 +446,24 @@ final class StoreBackedDagSource implements DagSource {
     /** Refuse an explicit key before capture or model recording can start under an inferred key. */
     private record MatchTarget(String node, String table) {}
 
-    private record VerifiedKey(List<String> fields, String origin) {}
+    private record VerifiedKey(List<String> fields, String origin, boolean unique) {}
 
     private record VerifiedMatchPlan(Map<String, TargetTable> streams, Map<MatchTarget, VerifiedKey> keys,
-            Set<String> sourceColumns) {
-        static final VerifiedMatchPlan EMPTY = new VerifiedMatchPlan(Map.of(), Map.of(), Set.of());
+            Set<String> sourceColumns, boolean coordinated) {
+        static final VerifiedMatchPlan EMPTY = new VerifiedMatchPlan(Map.of(), Map.of(), Set.of(), false);
+
+        boolean hasUniqueKeys() {
+            return keys.values().stream().anyMatch(VerifiedKey::unique);
+        }
+
+        boolean isUnique(String node, String table) {
+            var key = keys.get(new MatchTarget(node, table));
+            return key != null && key.unique();
+        }
+
+        VerifiedMatchPlan uncoordinated() {
+            return coordinated ? new VerifiedMatchPlan(streams, keys, Set.of(), false) : this;
+        }
 
         Map<String, TargetTable> bind(String node, Map<String, TargetTable> tables) {
             if (keys.isEmpty()) return tables;
@@ -465,7 +478,7 @@ final class StoreBackedDagSource implements DagSource {
                     throw MatchFieldsRules.unavailableOutput(node, table.name(), "write-key-changed-after-validation");
                 }
                 bound.put(stream, new TargetTable(table.name(), table.fields(), table.indexes(),
-                        table.unwindIdentity(), key.fields(), key.origin()));
+                        table.unwindIdentity(), key.fields(), key.origin(), key.unique(), table.createMatchIndex()));
             });
             return java.util.Collections.unmodifiableMap(bound);
         }
@@ -491,12 +504,49 @@ final class StoreBackedDagSource implements DagSource {
         var verified = validateMatchFields(pipeline, artifacts(), DraftModelInputs.forStart(artifacts(), modelInputs),
                 retainedTargets);
         var element = selection.orElseThrow();
-        if (pass == null || !supportsSelectedKeys(pipeline, serve)
-                || (pass.scope().stateGeneration() > 1 && !replacesPreviousTargets(pipeline, serve))) {
+        if (!verified.hasUniqueKeys()) {
+            if (pass != null && pass.scope().stateGeneration() > 1 && !replacesPreviousTargets(pipeline, serve)
+                    && pass.sinkPreparations(pass.claim()).requiresFullReplacement()) {
+                throw new TapstateException(ActuationError.SYNC_MATCH_PLAN_UNVERIFIED,
+                        Map.of("pipeline", pipeline.id(), "node", syncNodeId(element)), null);
+            }
+            return verified.uncoordinated();
+        }
+        if (!supportsSelectedKeys(pipeline, serve)) {
+            if (allowsUncoordinatedUniqueSelection(pipeline, serve)) {
+                if (pass != null && pass.scope().stateGeneration() > 1 && !replacesPreviousTargets(pipeline, serve)
+                        && pass.sinkPreparations(pass.claim()).requiresFullReplacement()) {
+                    throw new TapstateException(ActuationError.SYNC_MATCH_PLAN_UNVERIFIED,
+                            Map.of("pipeline", pipeline.id(), "node", syncNodeId(element)), null);
+                }
+                return verified.uncoordinated();
+            }
+            throw new TapstateException(ActuationError.SYNC_MATCH_PLAN_UNVERIFIED,
+                    Map.of("pipeline", pipeline.id(), "node", syncNodeId(element)), null);
+        }
+        if (pass == null) {
+            throw new TapstateException(ActuationError.SYNC_MATCH_PLAN_UNVERIFIED,
+                    Map.of("pipeline", pipeline.id(), "node", syncNodeId(element)), null);
+        }
+        if (pass.scope().stateGeneration() > 1 && !replacesPreviousTargets(pipeline, serve)) {
             throw new TapstateException(ActuationError.SYNC_MATCH_PLAN_UNVERIFIED,
                     Map.of("pipeline", pipeline.id(), "node", syncNodeId(element)), null);
         }
         return verified;
+    }
+
+    private boolean allowsUncoordinatedUniqueSelection(PipelineResource pipeline, ServeBlock.Inline serve) {
+        if (pipeline.sources().size() > 1
+                && new HashSet<>(pipeline.sourceIds()).size() != pipeline.sources().size()) {
+            return false;
+        }
+        boolean hasNonMongoTarget = serve.sync().stream().anyMatch(element ->
+                !SELECTED_MONGO_CONNECTORS.contains(StoredArtifacts.requireSource(artifacts(), element.source()).connector()));
+        boolean hasNonReplayableTransform = pipeline.transforms() != null && pipeline.transforms().stream().anyMatch(step ->
+                !(step instanceof Step.Inline inline) || !(inline.body() instanceof TransformBody.MapProjection
+                        || inline.body() instanceof TransformBody.Filter
+                        || inline.body() instanceof TransformBody.Nest));
+        return hasNonMongoTarget || hasNonReplayableTransform;
     }
 
     // A replacement generation has no proof of the old matching scheme. Only a snapshot
@@ -1093,8 +1143,11 @@ final class StoreBackedDagSource implements DagSource {
                         .put(target.key().target(), target);
             }
         }
+        var inferredNestPeers = new HashSet<MatchTarget>();
+        boolean anyUniqueExplicit = false;
         // One Nest emission carries the old image for all writers, including peers using the
-        // inferred root identity. Bind them to the same conditional move and recovery protocol.
+        // inferred root identity. Bind them to the same conditional move and recovery protocol
+        // when at least one explicit target is proven unique.
         for (var sync : nested ? serve.sync() : selected) {
             String node = syncNodeId(sync);
             var unmatched = new LinkedHashSet<String>();
@@ -1112,11 +1165,10 @@ final class StoreBackedDagSource implements DagSource {
                     if (keyless != null) throw io.tapstate.core.dsl.WriteKeyRules.noKey(keyless.table(), keyless.artifactId());
                     continue;
                 }
-                // Row identity on one stream cannot prove uniqueness over another stream's rows.
-                if (shared.getOrDefault(node, Set.of()).contains(table)) {
-                    throw MatchFieldsRules.unavailableOutput(node, table, "target-namespace-not-proven-distinct");
-                }
-                if (!seen.add(table)) throw MatchFieldsRules.unavailableOutput(node, table, "cross-stream-uniqueness-unproven");
+                // Row identity on one stream cannot prove uniqueness over another writer or stream.
+                // When uniqueness across the physical table is unproven, treat the target as non-unique.
+                boolean tableShared = shared.getOrDefault(node, Set.of()).contains(table);
+                boolean duplicateStream = !seen.add(table);
                 var prior = remaining == null ? null : remaining.remove(table);
                 if (!retainedTargets.isEmpty() && prior == null) {
                     throw unverifiedSelection(pipeline.id(), node, table);
@@ -1125,15 +1177,28 @@ final class StoreBackedDagSource implements DagSource {
                 var producer = plan.derive().get();
                 var ordered = fields.orElseGet(producer.table()::writeKey);
                 var evidence = producer.output().evidence();
-                MatchFieldsRules.validateOutput(node, table, ordered, evidence);
-                String hash = matchOriginHash(node, table, ordered, evidence, streams.owners().get(stream), resources);
+                boolean provenUnique = MatchFieldsRules.validateOutput(node, table, ordered, evidence);
+                boolean keyUnique = provenUnique && !tableShared && !duplicateStream;
+                var matchTarget = new MatchTarget(node, table);
+                if (duplicateStream) {
+                    var existing = keys.get(matchTarget);
+                    if (existing != null && existing.unique()) {
+                        keys.put(matchTarget, new VerifiedKey(existing.fields(), existing.origin(), false));
+                    }
+                }
+                String hash = matchOriginHash(node, table, ordered, evidence, streams.owners().get(stream), resources, keyUnique);
                 // A later explicit selection of the same columns still needs a verified cutoff.
-                if (fields.isEmpty()) hash = CanonicalHash.ofText("nest-inferred-v1/" + hash);
+                if (fields.isEmpty()) {
+                    hash = CanonicalHash.ofText("nest-inferred-v1/" + hash);
+                    inferredNestPeers.add(matchTarget);
+                } else if (keyUnique) {
+                    anyUniqueExplicit = true;
+                }
                 if (prior != null && (!ordered.equals(prior.matchFields()) || !hash.equals(prior.matchOriginHash()))) {
                     throw unverifiedSelection(pipeline.id(), node, table);
                 }
-                keys.put(new MatchTarget(node, table), new VerifiedKey(ordered, hash));
-                if (nested) sourceColumns.addAll(SourceMoveColumns.nestRootColumns(producer.table(), ordered, evidence));
+                keys.put(matchTarget, new VerifiedKey(ordered, hash, keyUnique));
+                if (nested && keyUnique) sourceColumns.addAll(SourceMoveColumns.nestRootColumns(producer.table(), ordered, evidence));
                 verified.putIfAbsent(stream, producer.table());
             }
             if (!unmatched.isEmpty()) throw new TapstateException(ActuationError.SYNC_MATCH_TABLE_UNKNOWN,
@@ -1142,22 +1207,35 @@ final class StoreBackedDagSource implements DagSource {
                 throw unverifiedSelection(pipeline.id(), node, remaining.keySet().iterator().next());
             }
         }
-        return new VerifiedMatchPlan(Map.copyOf(verified), Map.copyOf(keys), Set.copyOf(sourceColumns));
+        if (nested && !inspectInferredNest && !anyUniqueExplicit) {
+            keys.keySet().removeAll(inferredNestPeers);
+            sourceColumns.clear();
+        }
+        boolean coordinated = keys.values().stream().anyMatch(VerifiedKey::unique);
+        return new VerifiedMatchPlan(Map.copyOf(verified), Map.copyOf(keys), Set.copyOf(sourceColumns), coordinated);
     }
 
     private static String matchOriginHash(String node, String table, List<String> ordered,
-            NodeModelEvidence evidence, String binding, Map<String, String> resources) {
+            NodeModelEvidence evidence, String binding, Map<String, String> resources, boolean unique) {
         // Field evidence names the physical artifact. The graph owns its (possibly aliased) binding.
         var resource = resources.get(binding);
         var origins = new ArrayList<List<String>>();
+        boolean allResolved = resource != null;
         for (String field : ordered) {
             var origin = evidence.fields().get(field).origin();
             if (origin == null || !origin.source().equals(resource)) {
-                throw MatchFieldsRules.unavailableOutput(node, table, "unverified-match-origin");
+                allResolved = false;
+                break;
             }
             origins.add(List.of(resource, binding, origin.table(), origin.field()));
         }
-        return CanonicalHash.ofText(JsonWriter.write(List.of("match-origin-v1", origins)));
+        if (allResolved) {
+            return CanonicalHash.ofText(JsonWriter.write(List.of("match-origin-v1", origins)));
+        }
+        if (!unique) {
+            return CanonicalHash.ofText(JsonWriter.write(List.of("match-non-unique-v1", node, table, ordered)));
+        }
+        throw MatchFieldsRules.unavailableOutput(node, table, "unverified-match-origin");
     }
 
     static TapstateException unverifiedSelection(String pipeline, String node, String table) {
@@ -1461,7 +1539,8 @@ final class StoreBackedDagSource implements DagSource {
     private Function<ExecutionFence,PlannedDag> plannedTopology(
             String pipelineId, PipelineResource pipeline, boolean freshFullLoad, PreparedOperators operators,
             VerifiedMatchPlan verified) {
-        if (operators == null) requireVerifiedMatchPlan(pipeline, null, List.of());
+        VerifiedMatchPlan verifiedPlan = operators == null
+                ? requireVerifiedMatchPlan(pipeline, null, List.of()) : verified;
         // Expanded before anything reads the blocks, so every later step - target resolution included -
         // sees one shape rather than having to know a reference from a body.
         Map<String, SourceVertex> sourceVertices = sourceVertices(pipeline);
@@ -1521,7 +1600,7 @@ final class StoreBackedDagSource implements DagSource {
         TerminalTargets serving = terminalTargets(pipelineId, pipeline,
                 pipeline.serve() instanceof ServeBlock.Inline serve && serve.sync() != null && !serve.sync().isEmpty()
                         ? serve.from() : null,
-                bySourceTable, assembled, sourceVertices, sourceColumns, verified.streams());
+                bySourceTable, assembled, sourceVertices, sourceColumns, verifiedPlan.streams());
         TerminalTargets viewing = terminalTargets(pipelineId, pipeline,
                 pipeline.view() instanceof ViewBlock.Inline view ? FromClause.list(view.from()) : null,
                 bySourceTable, assembled, sourceVertices, sourceColumns, Map.of());
@@ -1562,7 +1641,7 @@ final class StoreBackedDagSource implements DagSource {
                                 targets,
                                 serveLanding,
                                 viewLanding,
-                                sourceIdByTable(pipeline, sourceVertices), verified));
+                                sourceIdByTable(pipeline, sourceVertices), verifiedPlan));
         return new PlannedTopology(
                 planned,
                 fence -> {
@@ -1606,7 +1685,7 @@ final class StoreBackedDagSource implements DagSource {
                                             capturedSources,
                                             scopedSources,
                                             scopedDirect,
-                                            targetPreparations, verified),
+                                            targetPreparations, verifiedPlan),
                                     FencedSinkAckFactory.heldTo(
                                             initialReceipts.apply(
                                                     fence,
@@ -1727,8 +1806,13 @@ final class StoreBackedDagSource implements DagSource {
                 Map<String, SinkTarget> lands = new LinkedHashMap<>();
                 String node = syncNodeId(element);
                 TargetModelResolver.syncTargets(targets, serveStreams, element, sourceIdByTable)
-                        .forEach((stream, table) -> lands.put(stream, new SinkTarget(table.name(), table.writeKey(),
-                                verified.keys().containsKey(new MatchTarget(node, table.name())))));
+                        .forEach((stream, table) -> {
+                            boolean unique = verified.isUnique(node, table.name());
+                            boolean uniqueCoordinated = verified.coordinated() && unique;
+                            boolean nonUniqueMatch = table.matchFields() != null && !unique;
+                            lands.put(stream, new SinkTarget(table.name(), table.writeKey(), uniqueCoordinated,
+                                    nonUniqueMatch));
+                        });
                 sinks.add(new ExecutionShapes.Sink(
                         PipelineDagBuilder.serveVertex(element, index), element.execution(), lands));
             }
@@ -3236,7 +3320,7 @@ final class StoreBackedDagSource implements DagSource {
         for (var writer : serve.sync()) {
             MatchFieldsRules.validateElement(writer, syncNodeId(writer));
             var stripped = new SyncElement(writer.id(), writer.source(), writer.writeMode(), writer.rename(),
-                    writer.ddl(), writer.onFullLoad(), writer.execution());
+                    writer.ddl(), writer.onFullLoad(), writer.execution(), null, null, writer.createMatchIndex());
             var node = syncNodeId(stripped);
             var layout = layouts.remove(node);
             if (layout == null) {
@@ -3254,7 +3338,7 @@ final class StoreBackedDagSource implements DagSource {
             writers.add(new SyncElement(stripped.id(), stripped.source(), stripped.writeMode(), stripped.rename(),
                     stripped.ddl(), stripped.onFullLoad(), stripped.execution(),
                     layout.defaults().isEmpty() ? null : layout.defaults(),
-                    overrides.isEmpty() ? null : overrides));
+                    overrides.isEmpty() ? null : overrides, stripped.createMatchIndex()));
         }
         var restored = new PipelineResource(saved.id(), saved.metadata(), saved.sources(), saved.transforms(),
                 saved.view(), new ServeBlock.Inline(serve.id(), serve.from(), writers, serve.query(), serve.push()),
@@ -3277,7 +3361,7 @@ final class StoreBackedDagSource implements DagSource {
         for (var writer : serve.sync()) {
             MatchFieldsRules.validateElement(writer, syncNodeId(writer));
             writers.add(restore.apply(new SyncElement(writer.id(), writer.source(), writer.writeMode(), writer.rename(),
-                    writer.ddl(), writer.onFullLoad(), writer.execution())));
+                    writer.ddl(), writer.onFullLoad(), writer.execution(), null, null, writer.createMatchIndex())));
         }
         var stripped = new ServeBlock.Inline(serve.id(), serve.from(), writers, serve.query(), serve.push());
         return new PipelineResource(pipeline.id(), pipeline.metadata(), pipeline.sources(), pipeline.transforms(),
@@ -3329,7 +3413,7 @@ final class StoreBackedDagSource implements DagSource {
             Map<String, NestBinding.CompiledStep> steps, VerifiedMatchPlan verified, PipelineResource pipeline,
             Map<String, String> owners, Function<FromRef, List<String>> producers,
             Map<String, Set<String>> moveColumns, boolean streaming) {
-        if (steps.isEmpty() || verified.keys().isEmpty()) return steps;
+        if (steps.isEmpty() || !verified.coordinated()) return steps;
         var step = (Step.Inline) pipeline.transforms().getFirst();
         var nest = (TransformBody.Nest) step.body();
         var compiled = steps.get(step.id());
@@ -6088,8 +6172,13 @@ final class StoreBackedDagSource implements DagSource {
         Map<String, TargetTable> bySourceTable = sourceTargets(vertices);
         Map<String, TargetTable> assembled = assembledTargets(
                 pipeline, bySourceTable, vertices, compiledJoins(pipeline, sourceTablesByName(vertices)));
+        Map<String, TargetTable> verified = Map.of();
+        if (serve.sync().stream().anyMatch(SyncElement::hasMatchFields)) {
+            verified = validateMatchFields(pipeline, artifacts(), DraftModelInputs.forStart(artifacts(), modelInputs),
+                    List.of()).streams();
+        }
         TerminalTargets terminal = terminalTargets(pipeline.id(), pipeline, serve.from(), bySourceTable,
-                assembled, vertices, this::discoveredColumns, Map.of());
+                assembled, vertices, this::discoveredColumns, verified);
         String definedIn = definition.serve() instanceof ServeBlock.Use use ? use.use() : null;
         for (SyncElement element : serve.sync()) {
             io.tapstate.core.model.OnFullLoad policy = element.onFullLoad() == null
@@ -6479,7 +6568,8 @@ final class StoreBackedDagSource implements DagSource {
             java.util.function.UnaryOperator<String> rename=name -> Objects.equals(name,original)?logical:name;
             return new TargetTable(physical.name(),physical.fields().stream().map(field -> new io.tapstate.spi.sink.TargetField(
                     rename.apply(field.name()),field.type(),field.primaryKey(),field.inferredType(),field.numericType(),field.stringType())).toList(),
-                    physical.indexes().stream().map(index -> new io.tapstate.spi.sink.TargetIndex(index.fields().stream().map(rename).toList(),index.unique(),index.constrainsEveryRow())).toList(),identity, observed.matchFields(), observed.matchOriginHash());
+                    physical.indexes().stream().map(index -> new io.tapstate.spi.sink.TargetIndex(index.fields().stream().map(rename).toList(),index.unique(),index.constrainsEveryRow())).toList(),
+                    identity, observed.matchFields(), observed.matchOriginHash(), observed.uniqueMatchKey(), observed.createMatchIndex());
         }
 
         @Override
