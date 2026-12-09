@@ -798,6 +798,77 @@ class PdkSinkPortTest {
     }
 
     @Test
+    void uniqueMatchKeyMoveHandlesNonEmptyBatchContractAndFailsClosedWhenLookupConnectorStops(@TempDir Path dir)
+            throws Throwable {
+        var ref = provisioner(Synthetic.countingSink(dir), "synthetic.CountingSink").resolve("demo");
+        var connector = PdkConnector.open("mongodb-atlas", ref, Map.of());
+        var target = new TargetTable("live_orders", List.of(
+                new TargetField("number", "int", true),
+                new TargetField("tag", "varchar", false),
+                new TargetField("untouched", "varchar", false)),
+                List.of(), null, List.of("number"), null, true, false);
+        var stored = new java.util.LinkedHashMap<Object, Map<String, Object>>();
+        stored.put(7, new java.util.LinkedHashMap<>(Map.of("number", 7, "tag", "owner-7", "untouched", "keep-7")));
+        stored.put(9, new java.util.LinkedHashMap<>(Map.of("number", 9, "tag", "owner-9", "untouched", "keep-9")));
+        var stopOnLookup = new java.util.concurrent.atomic.AtomicBoolean();
+        // Mirrors real PDK connectors: invoke consumer only when matching rows exist (0 callbacks on empty match).
+        connector.functions().supportQueryByAdvanceFilter((ctx, filter, table, consumer) -> {
+            if (stopOnLookup.get()) {
+                connector.cancelDrive();
+                return;
+            }
+            Object key = filter.getMatch() == null ? null : filter.getMatch().get("number");
+            Map<String, Object> row = stored.get(key);
+            if (row != null) {
+                var res = new io.tapdata.pdk.apis.entity.FilterResults();
+                res.setResults(List.of(new java.util.LinkedHashMap<>(row)));
+                consumer.accept(res);
+            }
+        });
+        var batches = new java.util.ArrayList<List<io.tapdata.entity.event.dml.TapRecordEvent>>();
+        try (var writer = new PdkSinkWriter(connector, (ctx, events, table, result) -> {
+            batches.add(List.copyOf(events));
+            for (var event : events) {
+                if (event instanceof io.tapdata.entity.event.dml.TapDeleteRecordEvent del && del.getBefore() != null) {
+                    stored.remove(del.getBefore().get("number"));
+                } else if (event instanceof io.tapdata.entity.event.dml.TapUpdateRecordEvent upd && upd.getAfter() != null) {
+                    stored.computeIfAbsent(upd.getAfter().get("number"), ignored -> new java.util.LinkedHashMap<>())
+                            .putAll(upd.getAfter());
+                }
+            }
+            result.accept(new WriteListResult<>(0L, (long) events.size(), 0L));
+        }, WriteMode.UPSERT, DdlPolicy.FAIL, Map.of("orders", target))) {
+            // Destination 8 matches 0 rows (0 callbacks), source 7 matches 1 row -> succeeds and preserves untouched.
+            var move7to8 = Envelope.update(1L, "orders",
+                    Map.of("number", 7, "tag", "owner-7"), Map.of("number", 8, "tag", "moved-7"), null);
+            assertThat(await(writer, List.of(move7to8)).acknowledgedRows()).isEqualTo(1L);
+            assertThat(stored).doesNotContainKey(7);
+            assertThat(stored.get(8)).containsEntry("tag", "moved-7").containsEntry("untouched", "keep-7");
+
+            // Occupied destination 8 invokes consumer with 1 row -> fails closed and preserves both 9 and 8.
+            int writesBeforeCollision = batches.size();
+            var collide9to8 = Envelope.update(2L, "orders",
+                    Map.of("number", 9, "tag", "owner-9"), Map.of("number", 8, "tag", "moved-9"), null);
+            assertThatThrownBy(() -> await(writer, List.of(collide9to8)))
+                    .hasCauseInstanceOf(TapstateException.class)
+                    .hasStackTraceContaining("destination already exists");
+            assertThat(batches).hasSize(writesBeforeCollision);
+            assertThat(stored.get(8)).containsEntry("tag", "moved-7").containsEntry("untouched", "keep-7");
+            assertThat(stored.get(9)).containsEntry("tag", "owner-9").containsEntry("untouched", "keep-9");
+
+            // A stopped connector returning with 0 callbacks fails closed instead of treating the lookup as empty.
+            stopOnLookup.set(true);
+            var abortedMove = Envelope.update(3L, "orders",
+                    Map.of("number", 9, "tag", "owner-9"), Map.of("number", 10, "tag", "moved-9"), null);
+            assertThatThrownBy(() -> await(writer, List.of(abortedMove)))
+                    .hasCauseInstanceOf(TapstateException.class)
+                    .hasStackTraceContaining("did not complete on an active connector");
+            assertThat(batches).hasSize(writesBeforeCollision);
+            assertThat(stored.get(9)).containsEntry("tag", "owner-9").containsEntry("untouched", "keep-9");
+        }
+    }
+
+    @Test
     void invalidBatchRejectsBeforeAnyLookupDrivenFlush(@TempDir Path dir) throws Throwable {
         var ref = provisioner(Synthetic.countingSink(dir), "synthetic.CountingSink").resolve("demo");
         var connector = PdkConnector.open("mongodb-atlas", ref, Map.of());

@@ -278,11 +278,13 @@ public final class JsOutputAnalysis {
 
     private static final class CatchScope {
         final int startScopeId;
+        final int finallyDepth;
         final List<Path> entries = new ArrayList<>();
         final List<Integer> floors = new ArrayList<>();
 
-        CatchScope(int startScopeId, Path initial) {
+        CatchScope(int startScopeId, int finallyDepth, Path initial) {
             this.startScopeId = startScopeId;
+            this.finallyDepth = finallyDepth;
             this.entries.add(initial);
             this.floors.add(0);
         }
@@ -478,7 +480,8 @@ public final class JsOutputAnalysis {
     private record ContextRef() implements Binding {
         @Override public boolean isEventAlias() { return true; }
     }
-    private record ImageRef(String image) implements Binding {
+    private record ImageRef(String image, boolean maybeUndefined) implements Binding {
+        ImageRef(String image) { this(image, false); }
         @Override public boolean alwaysTruthy() { return false; }
         @Override public boolean isEventAlias() { return true; }
     }
@@ -552,6 +555,18 @@ public final class JsOutputAnalysis {
             this.definitelyEmpty = definitelyEmpty;
             this.elements = elements;
         }
+    }
+
+    /** Internal control-flow signal when all paths of a helper call escape via an explicit throw into an enclosing catch. */
+    private static final class HelperThrowSignal extends RuntimeException {
+        HelperThrowSignal() {
+            super(null, null, false, false);
+        }
+    }
+
+    @FunctionalInterface
+    private interface BindingAction {
+        Binding run();
     }
 
     private static final RecordRef RECORD_REF = new RecordRef();
@@ -862,6 +877,9 @@ public final class JsOutputAnalysis {
                     && bindingsMergeCompatible(a.before, b.before, seen, leftToRight, rightToLeft)
                     && bindingsMergeCompatible(a.after, b.after, seen, leftToRight, rightToLeft);
         }
+        if (left instanceof ImageRef a && right instanceof ImageRef b && a.image().equals(b.image())) {
+            return true;
+        }
         if (hasLiveAlias(left) || hasLiveAlias(right)) {
             return left.equals(right);
         }
@@ -891,10 +909,10 @@ public final class JsOutputAnalysis {
         target.deferredReturn = joinBinding(target.deferredReturn, other.deferredReturn, memo, leftPaired, rightPaired);
         var keys = new LinkedHashSet<>(target.bindings.keySet());
         keys.addAll(other.bindings.keySet());
-        // Merge regular bindings before expression-result keys (:v:) so alias collisions mark the expression result.
+        // Merge regular bindings before expression-result (:v:) and callback-return (:cb:...:ret) keys.
         var deferredKeys = new ArrayList<String>();
         for (var key : keys) {
-            if (key.startsWith(":v:")) {
+            if (key.startsWith(":v:") || isCallbackReturnKey(key)) {
                 deferredKeys.add(key);
             } else {
                 mergeBindingEntry(target, other, key, memo, leftPaired, rightPaired);
@@ -903,6 +921,10 @@ public final class JsOutputAnalysis {
         for (var key : deferredKeys) {
             mergeBindingEntry(target, other, key, memo, leftPaired, rightPaired);
         }
+    }
+
+    private static boolean isCallbackReturnKey(String key) {
+        return key.startsWith(":cb:") && key.endsWith(":ret");
     }
 
     private void mergeBindingEntry(Path target, Path other, String key, Map<IdentityPair, Binding> memo,
@@ -923,6 +945,20 @@ public final class JsOutputAnalysis {
         }
         if (left == null || right == null) {
             var present = left != null ? left : right;
+            if (isCallbackReturnKey(key)) {
+                var paired = left != null ? leftPaired : rightPaired;
+                if (isMutableContainer(present) && paired.containsKey(present)) {
+                    var pair = left != null
+                            ? new IdentityPair(present, paired.get(present))
+                            : new IdentityPair(paired.get(present), present);
+                    target.bindings.put(key, memo.getOrDefault(pair, AMBIGUOUS_REF));
+                } else if (isMutableContainer(present) && anyReachable(present, paired::containsKey)) {
+                    target.bindings.put(key, AMBIGUOUS_REF);
+                } else {
+                    target.bindings.put(key, present);
+                }
+                return;
+            }
             boolean aliasedContainer = isMutableContainer(present)
                     && (left != null ? leftPaired.containsKey(present) : rightPaired.containsKey(present));
             if (aliasedContainer) {
@@ -1022,6 +1058,15 @@ public final class JsOutputAnalysis {
             return new ValueRef(field, str, bool, num, joinNullKind(a.nullKind(), b.nullKind()));
         }
         if (left.equals(right)) return left;
+        if (left instanceof ImageRef a && right instanceof ImageRef b && a.image().equals(b.image())) {
+            return new ImageRef(a.image(), a.maybeUndefined() || b.maybeUndefined());
+        }
+        if (left instanceof ImageRef img && isDefinitelyUndefined(right)) {
+            return new ImageRef(img.image(), true);
+        }
+        if (right instanceof ImageRef img && isDefinitelyUndefined(left)) {
+            return new ImageRef(img.image(), true);
+        }
         if (left instanceof NestedFieldRef a && right instanceof NestedFieldRef b
                 && a.image().equals(b.image()) && a.rootField().equals(b.rootField())) {
             boolean root = a.root() && b.root();
@@ -1651,21 +1696,26 @@ public final class JsOutputAnalysis {
                 if (path.halted()) {
                     next.add(path);
                 } else {
-                    recordThrowSite(path);
-                    if (statement instanceof IfNode branch) {
-                        next.addAll(walkIf(branch, path, fn));
-                    } else if (statement instanceof SwitchNode sw) {
-                        next.addAll(walkSwitch(sw, path, fn));
-                    } else if (statement instanceof ForNode loop) {
-                        next.addAll(walkFor(loop, path, fn));
-                    } else if (statement instanceof WhileNode loop) {
-                        next.addAll(walkWhile(loop, path, fn));
-                    } else if (statement instanceof TryNode tryNode) {
-                        next.addAll(walkTry(tryNode, path, fn));
-                    } else if (statement instanceof BlockStatement nested) {
-                        next.addAll(walk(nested.getBlock(), List.of(path), fn));
-                    } else {
-                        apply(statement, path, fn);
+                    try {
+                        recordThrowSite(path);
+                        if (statement instanceof IfNode branch) {
+                            next.addAll(walkIf(branch, path, fn));
+                        } else if (statement instanceof SwitchNode sw) {
+                            next.addAll(walkSwitch(sw, path, fn));
+                        } else if (statement instanceof ForNode loop) {
+                            next.addAll(walkFor(loop, path, fn));
+                        } else if (statement instanceof WhileNode loop) {
+                            next.addAll(walkWhile(loop, path, fn));
+                        } else if (statement instanceof TryNode tryNode) {
+                            next.addAll(walkTry(tryNode, path, fn));
+                        } else if (statement instanceof BlockStatement nested) {
+                            next.addAll(walk(nested.getBlock(), List.of(path), fn));
+                        } else {
+                            apply(statement, path, fn);
+                            next.add(path);
+                        }
+                    } catch (HelperThrowSignal ignored) {
+                        path.thrown = true;
                         next.add(path);
                     }
                 }
@@ -1724,7 +1774,14 @@ public final class JsOutputAnalysis {
                 var test = cases.get(i).getTest();
                 var nextUnmatched = new ArrayList<Path>();
                 for (var u : unmatched) {
-                    var caseVal = eval(test, u, fn);
+                    Binding caseVal;
+                    try {
+                        caseVal = eval(test, u, fn);
+                    } catch (HelperThrowSignal ignored) {
+                        u.thrown = true;
+                        results.add(u);
+                        continue;
+                    }
                     Truth match = compareBindings(u.bindings.get(selKey), caseVal, true, u);
                     if (match == Truth.TRUE) {
                         results.addAll(runSwitchFrom(cases, i, u, fn));
@@ -1852,8 +1909,13 @@ public final class JsOutputAnalysis {
             var passIn = new ArrayList<Path>(frontier.size());
             for (var p : frontier) {
                 var clone = fork(p);
-                if (perIterationSetup != null) perIterationSetup.accept(clone);
-                passIn.add(clone);
+                try {
+                    if (perIterationSetup != null) perIterationSetup.accept(clone);
+                    passIn.add(clone);
+                } catch (HelperThrowSignal ignored) {
+                    clone.thrown = true;
+                    exits.add(clone);
+                }
             }
             var afterBody = walk(body, passIn, fn);
             var nextContinuing = new ArrayList<Path>();
@@ -1865,16 +1927,23 @@ public final class JsOutputAnalysis {
                     exits.add(p);
                 } else {
                     p.continued = false;
-                    if (modify != null) eval(modify, p, fn);
-                    if (p.maxEmissions > baseMax) {
-                        // Any emission inside a loop can execute multiple times; cap at baseMax + 2 for convergence.
-                        p.maxEmissions = baseMax + 2;
+                    Truth nextTest;
+                    try {
+                        if (modify != null) eval(modify, p, fn);
+                        if (p.maxEmissions > baseMax) {
+                            // Any emission inside a loop can execute multiple times; cap at baseMax + 2 for convergence.
+                            p.maxEmissions = baseMax + 2;
+                        }
+                        if (p.minEmissions > baseMin && !doWhile) {
+                            p.minEmissions = baseMin;
+                        }
+                        // Evaluate loop condition on every continuing pass so side effects in test are always observed.
+                        nextTest = test == null ? Truth.UNKNOWN : truth(test, p, fn);
+                    } catch (HelperThrowSignal ignored) {
+                        p.thrown = true;
+                        exits.add(p);
+                        continue;
                     }
-                    if (p.minEmissions > baseMin && !doWhile) {
-                        p.minEmissions = baseMin;
-                    }
-                    // Evaluate loop condition on every continuing pass so side effects in test are always observed.
-                    Truth nextTest = test == null ? Truth.UNKNOWN : truth(test, p, fn);
                     if (nextTest == Truth.FALSE) {
                         exits.add(p);
                     } else if (nextTest == Truth.TRUE) {
@@ -1984,9 +2053,9 @@ public final class JsOutputAnalysis {
         boolean hasFinally = tryNode.getFinallyBody() != null;
         var catches = tryNode.getCatches();
         boolean hasCatch = catches != null && !catches.isEmpty();
-        CatchScope catchScope = hasCatch ? new CatchScope(nextScopeId, fork(path)) : null;
         List<Path> afterTry;
         if (hasFinally) finallyDepth++;
+        CatchScope catchScope = hasCatch ? new CatchScope(nextScopeId, finallyDepth, fork(path)) : null;
         if (catchScope != null) catchScopes.add(catchScope);
         try {
             afterTry = walk(tryNode.getBody(), List.of(path), fn);
@@ -2036,6 +2105,9 @@ public final class JsOutputAnalysis {
                                 bindPattern(catchTarget, UNKNOWN_VAL, cPath, fn, true);
                             }
                             walked = walk(catchNode.getBody(), List.of(cPath), fn);
+                        } catch (HelperThrowSignal ignored) {
+                            cPath.thrown = true;
+                            walked = List.of(cPath);
                         } finally {
                             if (scopeId >= 0) popLexicalScope(scopeId);
                         }
@@ -2121,6 +2193,24 @@ public final class JsOutputAnalysis {
         if (otherVal != null) other.bindings.put(key, otherVal);
         joinTwo(base, other);
         return base.bindings.remove(key);
+    }
+
+    private Binding joinForkedOrSkip(Path base, Binding baseVal, Path forked, BindingAction forkedEval) {
+        try {
+            return joinTwoWithValue(base, baseVal, forked, forkedEval.run());
+        } catch (HelperThrowSignal ignored) {
+            return baseVal;
+        }
+    }
+
+    private static void copyPathState(Path target, Path source) {
+        if (target == source) return;
+        target.before = source.before;
+        target.after = source.after;
+        target.bindings.clear();
+        target.bindings.putAll(source.bindings);
+        target.minEmissions = source.minEmissions;
+        target.maxEmissions = source.maxEmissions;
     }
 
     private void apply(Statement statement, Path path, Function fn) {
@@ -2209,8 +2299,7 @@ public final class JsOutputAnalysis {
             } else {
                 exploredAlternatives = true;
                 var fallbackPath = fork(path);
-                var fallback = eval(assign.getRhs(), fallbackPath, fn);
-                boundValue = joinTwoWithValue(path, source, fallbackPath, fallback);
+                boundValue = joinForkedOrSkip(path, source, fallbackPath, () -> eval(assign.getRhs(), fallbackPath, fn));
             }
             if (resolvedBase != null) {
                 writeResolvedTarget(resolvedBase, boundValue, path, fn);
@@ -2452,14 +2541,7 @@ public final class JsOutputAnalysis {
             return evalBinary(binary, path, fn);
         }
         if (expr instanceof TernaryNode ternary) {
-            Truth cond = truth(ternary.getTest(), path, fn);
-            if (cond == Truth.TRUE) return eval(ternary.getTrueExpression(), path, fn);
-            if (cond == Truth.FALSE) return eval(ternary.getFalseExpression(), path, fn);
-            exploredAlternatives = true;
-            var truePath = fork(path);
-            var left = eval(ternary.getTrueExpression(), truePath, fn);
-            var right = eval(ternary.getFalseExpression(), path, fn);
-            return joinTwoWithValue(path, right, truePath, left);
+            return evalTernary(ternary, path, fn);
         }
         if (expr instanceof CallNode call) {
             return evalCall(call, path, fn);
@@ -2472,6 +2554,29 @@ public final class JsOutputAnalysis {
             return last;
         }
         throw unsupported("unsupported value expression");
+    }
+
+    private Binding evalTernary(TernaryNode ternary, Path path, Function fn) {
+        Truth cond = truth(ternary.getTest(), path, fn);
+        if (cond == Truth.TRUE) return eval(ternary.getTrueExpression(), path, fn);
+        if (cond == Truth.FALSE) return eval(ternary.getFalseExpression(), path, fn);
+        exploredAlternatives = true;
+        var truePath = fork(path);
+        Binding left = null;
+        boolean leftThrew = false;
+        try {
+            left = eval(ternary.getTrueExpression(), truePath, fn);
+        } catch (HelperThrowSignal ignored) {
+            leftThrew = true;
+        }
+        try {
+            var right = eval(ternary.getFalseExpression(), path, fn);
+            return leftThrew ? right : joinTwoWithValue(path, right, truePath, left);
+        } catch (HelperThrowSignal ex) {
+            if (leftThrew) throw ex;
+            copyPathState(path, truePath);
+            return left;
+        }
     }
 
     private FreshArrayRef evalArrayLiteral(List<Expression> rawElements, Path path, Function fn) {
@@ -2691,9 +2796,11 @@ public final class JsOutputAnalysis {
         exploredAlternatives = true;
         var takenPath = fork(path);
         if (target.ownerKey() != null) path.bindings.remove(target.ownerKey());
-        var rhs = eval(rhsExpr, takenPath, fn);
-        writeResolvedTarget(target, rhs, takenPath, fn);
-        return joinTwoWithValue(path, leftVal, takenPath, rhs);
+        return joinForkedOrSkip(path, leftVal, takenPath, () -> {
+            var rhs = eval(rhsExpr, takenPath, fn);
+            writeResolvedTarget(target, rhs, takenPath, fn);
+            return rhs;
+        });
     }
 
     private Binding evalLogicalBinary(BinaryNode binary, boolean isAnd, Path path, Function fn) {
@@ -2704,8 +2811,7 @@ public final class JsOutputAnalysis {
         if (leftTruth == shortCircuit.negate()) return eval(binary.getRhs(), path, fn);
         exploredAlternatives = true;
         var rightPath = fork(path);
-        var rightVal = eval(binary.getRhs(), rightPath, fn);
-        return joinTwoWithValue(path, leftVal, rightPath, rightVal);
+        return joinForkedOrSkip(path, leftVal, rightPath, () -> eval(binary.getRhs(), rightPath, fn));
     }
 
     private Binding evalNullishCoalesce(BinaryNode binary, Path path, Function fn) {
@@ -2718,7 +2824,12 @@ public final class JsOutputAnalysis {
         }
         exploredAlternatives = true;
         var rightPath = fork(path);
-        var rightVal = eval(binary.getRhs(), rightPath, fn);
+        Binding rightVal;
+        try {
+            rightVal = eval(binary.getRhs(), rightPath, fn);
+        } catch (HelperThrowSignal ignored) {
+            return leftVal;
+        }
         var rightField = toAssignedField(rightVal, rightPath);
         boolean nonNull = rightField.nulls() == Nulls.NON_NULL;
         if (leftVal instanceof NestedFieldRef nested && !hasLiveAlias(rightVal)) {
@@ -2930,7 +3041,7 @@ public final class JsOutputAnalysis {
     }
 
     private void installRecordImage(String image, Binding value, Path path) {
-        if (value instanceof ImageRef img && img.image().equals(image)) {
+        if (value instanceof ImageRef img && !img.maybeUndefined() && img.image().equals(image)) {
             return;
         }
         if (isReachableInPath(path, b -> b instanceof ImageRef img && img.image().equals(image))) {
@@ -3027,8 +3138,8 @@ public final class JsOutputAnalysis {
             var nonNullPath = fork(path);
             path.bindings.remove(optKey);
             var nonNullOwner = nonNullPath.bindings.remove(optKey);
-            Binding result = evalMemberReadResolved(base, nonNullOwner, true, nonNullPath, fn);
-            return joinTwoWithValue(path, UNDEFINED_VAL, nonNullPath, result);
+            return joinForkedOrSkip(path, UNDEFINED_VAL, nonNullPath,
+                    () -> evalMemberReadResolved(base, nonNullOwner, true, nonNullPath, fn));
         }
         return evalMemberReadResolved(base, owner, optional, path, fn);
     }
@@ -3280,8 +3391,8 @@ public final class JsOutputAnalysis {
                 var nonNullPath = fork(path);
                 path.bindings.remove(optKey);
                 var nonNullReceiver = nonNullPath.bindings.remove(optKey);
-                Binding result = evalMemberCallResolved(nonNullReceiver, method, args, true, nonNullPath, fn);
-                return joinTwoWithValue(path, UNDEFINED_VAL, nonNullPath, result);
+                return joinForkedOrSkip(path, UNDEFINED_VAL, nonNullPath,
+                        () -> evalMemberCallResolved(nonNullReceiver, method, args, true, nonNullPath, fn));
             }
             return evalMemberCallResolved(receiver, method, args, optional, path, fn);
         }
@@ -3536,17 +3647,20 @@ public final class JsOutputAnalysis {
                     target.dropRetainedAndOpen();
                     widenOpenRefs(target.aliases, targetRefs, targetImage != null);
                 }
-                boolean preserveRetained = targetImage == null || srcImg.image().equals(targetImage);
+                boolean preserveRetained = !srcImg.maybeUndefined()
+                        && (targetImage == null || srcImg.image().equals(targetImage));
                 materialize(srcShape).forEach((k, v) -> {
                     Field existing = target.get(k);
-                    mergeFieldIntoShape(target, k, v, preserveRetained);
+                    Field eff = srcImg.maybeUndefined()
+                            ? new Field(v.type(), Presence.CONDITIONAL, v.nulls(), null) : v;
+                    mergeFieldIntoShape(target, k, eff, preserveRetained);
                     Binding incomingRef = srcShape.aliases.get(k);
                     if (incomingRef == null && targetRefs != null && v.nulls() != Nulls.NULL_ONLY
                             && NESTED_READ_TYPES.contains(v.type())) {
-                        boolean nonNull = v.presence() == Presence.REQUIRED && v.nulls() == Nulls.NON_NULL;
+                        boolean nonNull = eff.presence() == Presence.REQUIRED && eff.nulls() == Nulls.NON_NULL;
                         incomingRef = new NestedFieldRef(srcImg.image(), k, true, nonNull, v.type());
                     }
-                    mergeAssignedRef(target.aliases, targetRefs, k, existing, v, incomingRef, targetImage != null);
+                    mergeAssignedRef(target.aliases, targetRefs, k, existing, eff, incomingRef, targetImage != null);
                 });
             } else if (src instanceof ValueRef vr && vr.nullOrUndefined()) {
                 // Object.assign ignores null and undefined sources.
@@ -3701,19 +3815,26 @@ public final class JsOutputAnalysis {
                         cbArgs.add(UNKNOWN_VAL);
                     }
                 }
-                Binding ret = invokeFunction(cb, cbArgs, clone);
-                Binding prevRet = clone.bindings.get(retKey);
-                clone.bindings.put(retKey, prevRet == null ? ret : joinBinding(prevRet, ret));
-                if (isReduce) {
-                    clone.bindings.put(accKey, joinBinding(clone.bindings.get(accKey), ret));
+                try {
+                    Binding ret = invokeFunction(cb, cbArgs, clone);
+                    if (!(M_FLAT_MAP.equals(method) && ret instanceof FreshArrayRef fa && fa.definitelyEmpty)) {
+                        Binding item = M_FLAT_MAP.equals(method) ? flattenOneLevel(ret) : ret;
+                        Binding prevRet = clone.bindings.get(retKey);
+                        clone.bindings.put(retKey, prevRet == null ? item : joinBinding(prevRet, item));
+                    }
+                    if (isReduce) {
+                        clone.bindings.put(accKey, joinBinding(clone.bindings.get(accKey), ret));
+                    }
+                    if (clone.maxEmissions > baseMax) {
+                        clone.maxEmissions = baseMax + 2;
+                    }
+                    if (clone.minEmissions > baseMin) {
+                        clone.minEmissions = baseMin;
+                    }
+                    passOut.add(clone);
+                } catch (HelperThrowSignal ignored) {
+                    // Thrown path was already recorded in the enclosing catch scope.
                 }
-                if (clone.maxEmissions > baseMax) {
-                    clone.maxEmissions = baseMax + 2;
-                }
-                if (clone.minEmissions > baseMin) {
-                    clone.minEmissions = baseMin;
-                }
-                passOut.add(clone);
             }
             var combined = new ArrayList<Path>(accumulated.size() + passOut.size());
             for (var p : accumulated) combined.add(fork(p));
@@ -3791,7 +3912,10 @@ public final class JsOutputAnalysis {
         if (PURE_ARRAY_METHODS.contains(method)) {
             return switch (method) {
                 case "split" -> new FreshArrayRef(new ValueRef(definite(TapstateType.STRING), null, null, null, NullKind.NONE), false);
-                case "map", M_FLAT_MAP -> new FreshArrayRef(cbRet == null ? UNKNOWN_VAL : cbRet, false);
+                case "map" -> new FreshArrayRef(cbRet == null ? UNKNOWN_VAL : cbRet, false);
+                case M_FLAT_MAP -> cbRet == null
+                        ? new FreshArrayRef(null, false, true)
+                        : new FreshArrayRef(cbRet, false);
                 case "toSpliced" -> {
                     Binding alias = receiver instanceof FreshArrayRef fa && fa.definitelyEmpty ? null : elementOf(receiver);
                     for (int i = 2; i < argVals.size(); i++) alias = joinArrayElement(alias, argVals.get(i));
@@ -3810,6 +3934,23 @@ public final class JsOutputAnalysis {
             };
         }
         throw unsupported("unresolved method call: " + method);
+    }
+
+    private Binding flattenOneLevel(Binding cbRet) {
+        if (cbRet == null) return UNKNOWN_VAL;
+        if (cbRet instanceof FreshArrayRef fa) {
+            return fa.elementAlias == null ? UNKNOWN_VAL : fa.elementAlias;
+        }
+        if (cbRet instanceof NestedFieldRef nested) {
+            return elementOf(nested);
+        }
+        if (cbRet instanceof AmbiguousRef) {
+            return AMBIGUOUS_REF;
+        }
+        if (cbRet instanceof ValueRef vr) {
+            return CONCAT_SPREADABLE_TYPES.contains(vr.field().type()) ? UNKNOWN_VAL : vr;
+        }
+        return cbRet;
     }
 
     private Binding evalMutatingArrayMethod(Binding receiver, String method, List<Binding> argVals, boolean hasSpread,
@@ -3983,8 +4124,28 @@ public final class JsOutputAnalysis {
             var results = walkFunctionBody(ref.node().getBody(), List.of(path), meta);
             unwindCatchCall(prefix, topLevelScope, meta);
             Path joinedPath = null;
+            Path joinedThrown = null;
+            boolean acrossFinally = !catchScopes.isEmpty() && this.finallyDepth > catchScopes.getLast().finallyDepth;
             for (var out : results) {
-                if (out.thrown) throw unsupported("uncaught throw in helper function");
+                if (out.thrown) {
+                    if (catchScopes.isEmpty()) {
+                        throw unsupported("uncaught throw in helper function");
+                    }
+                    restoreCallerBindings(out.bindings, out.bindings, prefix, topLevelScope, meta);
+                    out.ended = false;
+                    out.broken = false;
+                    out.continued = false;
+                    out.thrown = false;
+                    out.deferredReturn = null;
+                    var scope = catchScopes.getLast();
+                    stripTransientKeys(out.bindings, scope.startScopeId);
+                    if (!acrossFinally) {
+                        addCatchEntry(scope, fork(out));
+                    }
+                    if (joinedThrown == null) joinedThrown = out;
+                    else joinedThrown = joinTwo(joinedThrown, out);
+                    continue;
+                }
                 Binding ret = out.ended && out.returnValue != null ? out.returnValue : UNDEFINED_VAL;
                 out.ended = savedEnded;
                 out.broken = savedBroken;
@@ -3994,6 +4155,18 @@ public final class JsOutputAnalysis {
                 out.deferredReturn = savedDeferred;
                 if (joinedPath == null) joinedPath = out;
                 else joinedPath = joinTwo(joinedPath, out);
+            }
+            if (joinedPath == null && joinedThrown != null) {
+                copyPathState(path, joinedThrown);
+                path.ended = savedEnded;
+                path.broken = savedBroken;
+                path.continued = savedContinued;
+                path.returnValue = savedReturn;
+                path.deferredReturn = savedDeferred;
+                throw new HelperThrowSignal();
+            }
+            if (acrossFinally && joinedThrown != null) {
+                throw unsupported("conditional helper throw across finally block");
             }
             Binding joinedReturn = joinedPath != null ? joinedPath.returnValue : UNDEFINED_VAL;
             if (joinedPath != null && joinedPath != path) {
@@ -4065,6 +4238,7 @@ public final class JsOutputAnalysis {
             return definite(TapstateType.ARRAY);
         }
         if (binding instanceof ImageRef img) {
+            if (img.maybeUndefined()) return UNKNOWN;
             return path.image(img.image()) == null ? NULL : definite(TapstateType.MAP);
         }
         if (binding instanceof NestedFieldRef nested) {
@@ -4085,7 +4259,12 @@ public final class JsOutputAnalysis {
 
     private NullKind nullKindOf(Binding binding, Path path) {
         if (binding instanceof ValueRef vr) return vr.nullKind();
-        if (binding instanceof ImageRef img) return path.image(img.image()) == null ? NullKind.NULL : NullKind.NONE;
+        if (binding instanceof ImageRef img) {
+            if (path.image(img.image()) == null) {
+                return img.maybeUndefined() ? NullKind.NULL_OR_UNDEFINED : NullKind.NULL;
+            }
+            return NullKind.NONE;
+        }
         return NullKind.NONE;
     }
 
@@ -4103,14 +4282,14 @@ public final class JsOutputAnalysis {
             return vr.nullKind() == NullKind.NULL
                     || (vr.nullKind() == NullKind.NONE && vr.field().nulls() == Nulls.NON_NULL);
         }
-        if (binding instanceof ImageRef) return true;
+        if (binding instanceof ImageRef img) return !img.maybeUndefined();
         if (binding instanceof NestedFieldRef nested) return nested.nonNull();
         return binding.alwaysTruthy();
     }
 
     private boolean isDefinitelyNonNull(Binding binding, Path path) {
         if (binding instanceof ValueRef vr) return !vr.nullOrUndefined() && vr.field().nulls() == Nulls.NON_NULL;
-        if (binding instanceof ImageRef img) return path.image(img.image()) != null;
+        if (binding instanceof ImageRef img) return !img.maybeUndefined() && path.image(img.image()) != null;
         if (binding instanceof NestedFieldRef nested) return nested.nonNull();
         return binding != null && binding.alwaysTruthy();
     }
@@ -4150,9 +4329,13 @@ public final class JsOutputAnalysis {
             if (left == shortCircuit.negate()) return truth(binary.getRhs(), path, fn);
             exploredAlternatives = true;
             var rightPath = fork(path);
-            Truth right = truth(binary.getRhs(), rightPath, fn);
-            joinTwo(path, rightPath);
-            return right == shortCircuit ? shortCircuit : Truth.UNKNOWN;
+            try {
+                Truth right = truth(binary.getRhs(), rightPath, fn);
+                joinTwo(path, rightPath);
+                return right == shortCircuit ? shortCircuit : Truth.UNKNOWN;
+            } catch (HelperThrowSignal ignored) {
+                return shortCircuit;
+            }
         }
         if (expr instanceof BinaryNode comparison && EQUALITY_OPS.contains(comparison.tokenType())) {
             return evalEquality(comparison.getLhs(), comparison.getRhs(), comparison.tokenType(), path, fn);
@@ -4202,7 +4385,10 @@ public final class JsOutputAnalysis {
     }
 
     private Truth truthOfBinding(Binding value, Path path) {
-        if (value instanceof ImageRef img) return Truth.of(path.image(img.image()) != null);
+        if (value instanceof ImageRef img) {
+            if (path.image(img.image()) == null) return Truth.FALSE;
+            return img.maybeUndefined() ? Truth.UNKNOWN : Truth.TRUE;
+        }
         if (value.alwaysTruthy()) return Truth.TRUE;
         if (value instanceof ValueRef vr) {
             if (vr.nullOrUndefined()) return Truth.FALSE;
@@ -4265,7 +4451,7 @@ public final class JsOutputAnalysis {
 
     private Shape toImageShape(Binding binding, Path path) {
         if (binding == null || isDefinitelyNullOrUndefined(binding, path)) return null;
-        if (binding instanceof ImageRef img) return path.image(img.image());
+        if (binding instanceof ImageRef img && !img.maybeUndefined()) return path.image(img.image());
         if (binding instanceof ObjectShapeRef objRef) {
             var aliases = new HashMap<String, Binding>(objRef.shape.aliases);
             for (var entry : objRef.refProps.entrySet()) {

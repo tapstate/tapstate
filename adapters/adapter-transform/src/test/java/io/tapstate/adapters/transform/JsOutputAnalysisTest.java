@@ -2230,6 +2230,403 @@ class JsOutputAnalysisTest {
         assertRefused("function process(r){ if(r.after){ function* bad(){} } return r; }", Diagnostic.UNSUPPORTED);
     }
 
+    @Test void helperThrowPropagationIntoCallerCatchAndFlatMapFlatteningBehaveSoundly() {
+        var row = Map.of(
+                "id", ID,
+                "vip", VIP,
+                "name", new Field(TapstateType.STRING, Presence.REQUIRED, Nulls.NON_NULL, new Slot(Role.AFTER, "name")),
+                "opt", new Field(TapstateType.STRING, Presence.REQUIRED, Nulls.MAY_BE_NULL, new Slot(Role.AFTER, "opt")),
+                "items", new Field(TapstateType.ARRAY, Presence.REQUIRED, Nulls.NON_NULL, new Slot(Role.AFTER, "items")));
+        var old = Map.of(
+                "id", OLD.get("id"),
+                "vip", OLD.get("vip"),
+                "name", new Field(TapstateType.STRING, Presence.REQUIRED, Nulls.NON_NULL, new Slot(Role.BEFORE, "name")),
+                "opt", new Field(TapstateType.STRING, Presence.REQUIRED, Nulls.MAY_BE_NULL, new Slot(Role.BEFORE, "opt")),
+                "items", new Field(TapstateType.ARRAY, Presence.REQUIRED, Nulls.NON_NULL, new Slot(Role.BEFORE, "items")));
+
+        // Helper throw caught by caller: unconditional throw skips subsequent try statements and runs catch.
+        String caughtHelperThrowScript = """
+                function h() { throw new Error('x'); }
+                function process(r, c) {
+                  if (r.after) {
+                    try {
+                      h();
+                      r.after.never = 1;
+                    } catch (e) {
+                      r.after.tag = 'caught';
+                    }
+                  }
+                  return r;
+                }
+                """;
+        var caughtHelper = io.tapstate.core.dsl.JsNodeModel.derive(caughtHelperThrowScript, row, old, JsOutputAnalysis::analyze);
+        assertThat(caughtHelper.complete()).isTrue();
+        assertThat(caughtHelper.retainedRowFields()).containsExactlyInAnyOrder("id", "vip", "name", "items");
+        assertThat(caughtHelper.rows().fields())
+                .containsEntry("tag", new Field(TapstateType.STRING, Presence.REQUIRED, Nulls.NON_NULL, null))
+                .doesNotContainKey("never");
+
+        // Helper mutates r.after before throwing: catch sees pre-throw effects and drops retained id.
+        String helperMutatesBeforeThrowScript = """
+                function h(r) {
+                  r.after.id = 0;
+                  r.after.before_throw = true;
+                  throw new Error('x');
+                }
+                function process(r, c) {
+                  if (r.after) {
+                    try {
+                      h(r);
+                      r.after.never = 1;
+                    } catch (e) {
+                      r.after.tag = 'caught';
+                    }
+                  }
+                  return r;
+                }
+                """;
+        var mutatedBeforeThrow = io.tapstate.core.dsl.JsNodeModel.derive(
+                helperMutatesBeforeThrowScript, row, old, JsOutputAnalysis::analyze);
+        assertThat(mutatedBeforeThrow.complete()).isTrue();
+        assertThat(mutatedBeforeThrow.retainedRowFields()).containsExactlyInAnyOrder("vip", "name", "items");
+        assertThat(mutatedBeforeThrow.rows().fields())
+                .containsEntry("tag", new Field(TapstateType.STRING, Presence.REQUIRED, Nulls.NON_NULL, null))
+                .containsEntry("before_throw", new Field(TapstateType.BOOLEAN, Presence.CONDITIONAL, Nulls.NON_NULL, null))
+                .doesNotContainKey("never");
+
+        // Nested helper calling throwing helper and closure mutating outer variable before throwing.
+        String nestedHelperThrowScript = """
+                function inner(r) { r.after.id = 0; throw new Error('boom'); }
+                function outer(r) { inner(r); r.after.never = 1; }
+                function process(r, c) {
+                  if (r.after) {
+                    try {
+                      outer(r);
+                    } catch (e) {
+                      r.after.tag = 'caught';
+                    }
+                  }
+                  return r;
+                }
+                """;
+        var nestedHelperThrow = io.tapstate.core.dsl.JsNodeModel.derive(
+                nestedHelperThrowScript, row, old, JsOutputAnalysis::analyze);
+        assertThat(nestedHelperThrow.complete()).isTrue();
+        assertThat(nestedHelperThrow.retainedRowFields()).containsExactlyInAnyOrder("vip", "name", "items");
+        assertThat(nestedHelperThrow.rows().fields())
+                .containsEntry("tag", new Field(TapstateType.STRING, Presence.REQUIRED, Nulls.NON_NULL, null))
+                .doesNotContainKey("never");
+
+        var closureMutateBeforeThrow = io.tapstate.core.dsl.JsNodeModel.derive("""
+                function process(r) {
+                  if (r.after) {
+                    let row = {};
+                    function h() { row = r.after; throw new Error('x'); }
+                    try { h(); } catch (e) { row.id = 0; }
+                  }
+                  return r;
+                }
+                """, row, old, JsOutputAnalysis::analyze);
+        assertThat(closureMutateBeforeThrow.complete()).isTrue();
+        assertThat(closureMutateBeforeThrow.retainedRowFields()).containsExactlyInAnyOrder("vip", "name", "items");
+
+        // Pre-throw closure state propagates into an enclosing try/finally before reaching the outer catch.
+        String throwIntoFinallyScript = """
+                function process(r) {
+                  if (r.after) {
+                    let row = {};
+                    function h() { row = r.after; throw new Error('x'); }
+                    try {
+                      try { h(); } finally { row.id = 0; }
+                    } catch (e) {
+                      r.after.tag = 'caught';
+                    }
+                  }
+                  return r;
+                }
+                """;
+        var throwIntoFinally = io.tapstate.core.dsl.JsNodeModel.derive(
+                throwIntoFinallyScript, row, old, JsOutputAnalysis::analyze);
+        assertThat(throwIntoFinally.complete()).isTrue();
+        assertThat(throwIntoFinally.retainedRowFields()).containsExactlyInAnyOrder("vip", "name", "items");
+
+        // Unconditional helper throw across inner finally sees post-finally variable state in outer catch;
+        // finally returning r overrides the throw, and conditional helper throw across inner finally fails closed.
+        String unconditionalFinallyFlagScript = """
+                function h() { throw new Error('x'); }
+                function process(r) {
+                  if (r.after) {
+                    var ok = true;
+                    try {
+                      try { h(); } finally { ok = false; }
+                    } catch (e) {
+                      if (!ok) r.after.id = 0;
+                    }
+                  }
+                  return r;
+                }
+                """;
+        var unconditionalFinallyFlag = io.tapstate.core.dsl.JsNodeModel.derive(
+                unconditionalFinallyFlagScript, row, old, JsOutputAnalysis::analyze);
+        assertThat(unconditionalFinallyFlag.complete()).isTrue();
+        assertThat(unconditionalFinallyFlag.retainedRowFields()).containsExactlyInAnyOrder("vip", "name", "items");
+
+        String finallyOverridesHelperThrowScript = """
+                function h() { throw new Error('x'); }
+                function process(r) {
+                  if (r.after) {
+                    try {
+                      try { h(); } finally { r.after.fin_ret = true; return r; }
+                    } catch (e) {
+                      r.after.caught = true;
+                    }
+                  }
+                  return r;
+                }
+                """;
+        var finallyOverridesHelperThrow = io.tapstate.core.dsl.JsNodeModel.derive(
+                finallyOverridesHelperThrowScript, row, old, JsOutputAnalysis::analyze);
+        assertThat(finallyOverridesHelperThrow.complete()).isTrue();
+        assertThat(finallyOverridesHelperThrow.rows().fields())
+                .containsEntry("fin_ret", new Field(TapstateType.BOOLEAN, Presence.CONDITIONAL, Nulls.NON_NULL, null));
+
+        String conditionalFinallyThrowScript = """
+                function h(r) { if (r.after.vip) throw new Error('x'); }
+                function process(r) {
+                  if (r.after) {
+                    var ok = true;
+                    try {
+                      try { h(r); } finally { ok = false; }
+                    } catch (e) {
+                      if (!ok) r.after.id = 0;
+                    }
+                  }
+                  return r;
+                }
+                """;
+        assertRefused(conditionalFinallyThrowScript, Diagnostic.UNSUPPORTED);
+        var conditionalFinallyDerived = io.tapstate.core.dsl.JsNodeModel.derive(
+                conditionalFinallyThrowScript, row, old, JsOutputAnalysis::analyze);
+        assertThat(conditionalFinallyDerived.retainedRowFields()).isSubsetOf("vip", "name", "items");
+
+        // Conditional helper throw models both normal continuation and catch path.
+        var conditionalHelperThrow = io.tapstate.core.dsl.JsNodeModel.derive("""
+                function h(r) {
+                  if (r.after.vip) {
+                    r.after.err_mark = true;
+                    throw new Error('x');
+                  }
+                  r.after.ok_mark = true;
+                }
+                function process(r) {
+                  if (r.after) {
+                    try {
+                      h(r);
+                      r.after.after_ok = true;
+                    } catch (e) {
+                      r.after.caught = true;
+                    }
+                  }
+                  return r;
+                }
+                """, row, old, JsOutputAnalysis::analyze);
+        assertThat(conditionalHelperThrow.complete()).isTrue();
+        assertThat(conditionalHelperThrow.rows().fields())
+                .containsEntry("err_mark", new Field(TapstateType.BOOLEAN, Presence.CONDITIONAL, Nulls.NON_NULL, null))
+                .containsEntry("ok_mark", new Field(TapstateType.BOOLEAN, Presence.CONDITIONAL, Nulls.NON_NULL, null))
+                .containsEntry("after_ok", new Field(TapstateType.BOOLEAN, Presence.CONDITIONAL, Nulls.NON_NULL, null))
+                .containsEntry("caught", new Field(TapstateType.BOOLEAN, Presence.CONDITIONAL, Nulls.NON_NULL, null));
+
+        // Helper throw inside expression contexts (assignment RHS, ternaries, logical, nullish, switch, loops, callbacks).
+        var exprThrows = io.tapstate.core.dsl.JsNodeModel.derive("""
+                function fail() { throw new Error('x'); }
+                function process(r) {
+                  if (r.after) {
+                    try { r.after.never_assign = fail(); } catch (e) { r.after.c1 = true; }
+                    try { r.after.t1 = r.after.vip ? fail() : 'ok'; } catch (e) { r.after.c2 = true; }
+                    try { r.after.t2 = r.after.vip ? 'ok' : fail(); } catch (e) { r.after.c3 = true; }
+                    try { r.after.never_t3 = r.after.vip ? fail() : fail(); } catch (e) { r.after.c4 = true; }
+                    try { const x = r.after.vip && fail(); r.after.l1 = x; } catch (e) { r.after.c5 = true; }
+                    try { const x = r.after.opt ?? fail(); r.after.n1 = x; } catch (e) { r.after.c6 = true; }
+                    try { if (r.after.vip && fail()) { r.after.never_if = 1; } } catch (e) { r.after.c7 = true; }
+                    try { [1].forEach(() => fail()); } catch (e) { r.after.c8 = true; }
+                    try { switch (r.after.id) { case fail(): r.after.never_sw = 1; break; } } catch (e) { r.after.c9 = true; }
+                    try { for (const [a = fail()] of [[]]) { r.after.never_loop_a = a; } } catch (e) { r.after.c10 = true; }
+                    try { for (let i = 0; i < 1; fail()) { r.after.loop_b = true; } } catch (e) { r.after.c11 = true; }
+                    try { try { fail(); } catch ({ [fail()]: m }) { r.after.never_catch = 1; } } catch (e) { r.after.c12 = true; }
+                  }
+                  return r;
+                }
+                """, row, old, JsOutputAnalysis::analyze);
+        assertThat(exprThrows.complete()).isTrue();
+        assertThat(exprThrows.rows().fields())
+                .containsEntry("c1", new Field(TapstateType.BOOLEAN, Presence.REQUIRED, Nulls.NON_NULL, null))
+                .containsEntry("c4", new Field(TapstateType.BOOLEAN, Presence.REQUIRED, Nulls.NON_NULL, null))
+                .containsEntry("c12", new Field(TapstateType.BOOLEAN, Presence.REQUIRED, Nulls.NON_NULL, null))
+                .containsEntry("t1", new Field(TapstateType.STRING, Presence.CONDITIONAL, Nulls.NON_NULL, null))
+                .containsEntry("t2", new Field(TapstateType.STRING, Presence.CONDITIONAL, Nulls.NON_NULL, null))
+                .doesNotContainKeys("never_assign", "never_t3", "never_if", "never_sw", "never_loop_a", "never_catch");
+
+        // Uncaught helper throw outside try/catch (or in try/finally without catch) remains refused.
+        assertRefused("function h(){ throw new Error('x'); } function process(r){ h(); return r; }", Diagnostic.UNSUPPORTED);
+        assertRefused("function h(){ throw new Error('x'); } function process(r, c){ try { h(); } finally { c.log('f'); } return r; }",
+                Diagnostic.UNSUPPORTED);
+
+        // flatMap flattens callback returns by one level: preserves ImageRef mutation and field types.
+        String flatMapMutateScript = """
+                function process(r) {
+                  if (r.after) {
+                    const ys = [r.after].flatMap(x => [x]);
+                    if (ys[0]) ys[0].id = 1;
+                  }
+                  return r;
+                }
+                """;
+        var flatMapMutate = io.tapstate.core.dsl.JsNodeModel.derive(flatMapMutateScript, row, old, JsOutputAnalysis::analyze);
+        assertThat(flatMapMutate.complete()).isTrue();
+        assertThat(flatMapMutate.retainedRowFields()).containsExactlyInAnyOrder("vip", "name", "items");
+
+        String flatMapReadTypeScript = """
+                function process(r) {
+                  if (r.after) {
+                    const ys = [r.after].flatMap(x => [x]);
+                    if (ys[0]) r.after.x = ys[0].name;
+                  }
+                  return r;
+                }
+                """;
+        var flatMapReadType = io.tapstate.core.dsl.JsNodeModel.derive(flatMapReadTypeScript, row, old, JsOutputAnalysis::analyze);
+        assertThat(flatMapReadType.complete()).isTrue();
+        assertThat(flatMapReadType.retainedRowFields()).containsExactlyInAnyOrder("id", "vip", "name", "items");
+        assertThat(flatMapReadType.rows().fields())
+                .containsEntry("x", new Field(TapstateType.STRING, Presence.CONDITIONAL, Nulls.NON_NULL, null));
+
+        // flatMap keeps non-array returns as single elements, flattens nested arrays once, and handles double-wrap/empty/nested.
+        String flatMapNestedScript = """
+                function process(r) {
+                  if (r.after) {
+                    const ys = [[r.after]].flatMap(x => x);
+                    if (ys[0]) ys[0].id = 1;
+                  }
+                  return r;
+                }
+                """;
+        var flatMapNested = io.tapstate.core.dsl.JsNodeModel.derive(flatMapNestedScript, row, old, JsOutputAnalysis::analyze);
+        assertThat(flatMapNested.complete()).isTrue();
+        assertThat(flatMapNested.retainedRowFields()).containsExactlyInAnyOrder("vip", "name", "items");
+
+        String flatMapDoubleWrapScript = """
+                function process(r) {
+                  if (r.after) {
+                    const ys = [r.after].flatMap(x => [[x]]);
+                    for (const inner of ys) {
+                      if (inner[0]) inner[0].id = 1;
+                    }
+                    const nestedNums = [1].flatMap(x => [[x]]);
+                    for (const inner of nestedNums) {
+                      r.after.arr = inner;
+                    }
+                  }
+                  return r;
+                }
+                """;
+        var flatMapDoubleWrap = io.tapstate.core.dsl.JsNodeModel.derive(flatMapDoubleWrapScript, row, old, JsOutputAnalysis::analyze);
+        assertThat(flatMapDoubleWrap.complete()).isTrue();
+        assertThat(flatMapDoubleWrap.retainedRowFields()).containsExactlyInAnyOrder("vip", "name", "items");
+        assertThat(flatMapDoubleWrap.rows().fields())
+                .containsEntry("arr", new Field(TapstateType.ARRAY, Presence.CONDITIONAL, Nulls.NON_NULL, null));
+
+        var flatMapScalarAndEmpty = io.tapstate.core.dsl.JsNodeModel.derive("""
+                function process(r) {
+                  if (r.after) {
+                    const nums = [1].flatMap(x => x + 1);
+                    const strs = [1].flatMap(x => 'ok');
+                    const empty = [r.after].flatMap(x => []);
+                    const fromNested = [r.after].flatMap(x => x.items);
+                    const fromUnknown = [1].flatMap(() => JSON.parse(r.after.name));
+                    const copy = { ...([r.after].flatMap(x => [x])[0]) };
+                    r.after.n = nums[0];
+                    r.after.s = strs[0];
+                    r.after.c_name = copy.name;
+                    for (const e of empty) { r.after.never_empty = 1; }
+                    for (const item of fromNested) { r.after.nested_item = item; }
+                    r.after.unk = fromUnknown[0];
+                    if (empty[0]) { r.after.never_empty2 = 1; }
+                  }
+                  return r;
+                }
+                """, row, old, JsOutputAnalysis::analyze);
+        assertThat(flatMapScalarAndEmpty.complete()).isTrue();
+        assertThat(flatMapScalarAndEmpty.rows().fields())
+                .containsEntry("s", new Field(TapstateType.STRING, Presence.REQUIRED, Nulls.MAY_BE_NULL, null))
+                .containsEntry("c_name", new Field(TapstateType.STRING, Presence.REQUIRED, Nulls.MAY_BE_NULL, null))
+                .doesNotContainKeys("never_empty", "never_empty2");
+
+        // Soundness of maybe-undefined ImageRef from flatMap: absence branch explored, copy does not retain, direct image install refused.
+        for (String mustDropId : List.of(
+                "function process(r){ if(r.after){ const ys = [r.after].flatMap(x => [x]); if (!ys[0]) r.after.id = 0; } return r; }",
+                "function process(r){ if(r.after){ const ys = [r.after].flatMap(x => x.vip ? [x] : x); if (ys[0]) ys[0].id = 1; } return r; }",
+                "function process(r){ if(r.after){ const ys = [r.after].flatMap(x => [x]); const [a = (r.after.id = 0)] = ys; } return r; }",
+                "function process(r){ if(r.after){ const ys = [r.after].flatMap(x => [x]); return { ...r, after: { ...ys[0] } }; } return r; }",
+                "function process(r){ if(r.after){ const ys = [r.after].flatMap(x => [x]); r.after.assigned = ys[0]; if (ys[0] === undefined) r.after.id = 0; } return r; }",
+                "function process(r){ if(r.after){ const x = r.after.vip ? undefined : r.after; if (!x) r.after.id = 0; } return r; }",
+                "function process(r){ if(r.after){ const obj = {}; const ys = [obj].flatMap(x => [x]); obj.ref = r.after; for (const y of ys) { if (y.ref) y.ref.id = 0; } } return r; }",
+                "function process(r){ if(r.after){ const obj = {}; const ys = [obj].flatMap(x => [[x]]); obj.ref = r.after; for (const inner of ys) { if (inner[0] && inner[0].ref) inner[0].ref.id = 0; } } return r; }"
+        )) {
+            var derived = io.tapstate.core.dsl.JsNodeModel.derive(mustDropId, row, old, JsOutputAnalysis::analyze);
+            assertThat(derived.retainedRowFields())
+                    .as("script must not retain id: %s", mustDropId)
+                    .isSubsetOf("vip", "name", "items");
+        }
+        assertRefused("function process(r){ if(r.after){ const ys = [r.after].flatMap(x => [x]); return { ...r, after: ys[0] }; } return r; }",
+                Diagnostic.UNSUPPORTED);
+        assertRefused("function process(r){ if(r.after){ const ys = [r.after].flatMap(x => [x]); r.after = ys[0]; } return r; }",
+                Diagnostic.UNSUPPORTED);
+
+        // Runtime cross-checks via StatelessTransforms.js.
+        var runtimeInput = io.tapstate.core.event.Envelope.insert(1L, "t",
+                Map.of("id", 7L, "vip", true, "name", "alice", "items", List.of("a")), null);
+        try (var js = StatelessTransforms.js(caughtHelperThrowScript)) {
+            var out = js.transform(runtimeInput).getFirst().after();
+            assertThat(out).containsEntry("tag", "caught").containsEntry("id", 7L).doesNotContainKey("never");
+        }
+        try (var js = StatelessTransforms.js(helperMutatesBeforeThrowScript)) {
+            var out = js.transform(runtimeInput).getFirst().after();
+            assertThat(out).containsEntry("tag", "caught").containsEntry("before_throw", true).containsEntry("id", 0L);
+        }
+        try (var js = StatelessTransforms.js(nestedHelperThrowScript)) {
+            var out = js.transform(runtimeInput).getFirst().after();
+            assertThat(out).containsEntry("tag", "caught").containsEntry("id", 0L).doesNotContainKey("never");
+        }
+        try (var js = StatelessTransforms.js(throwIntoFinallyScript)) {
+            var out = js.transform(runtimeInput).getFirst().after();
+            assertThat(out).containsEntry("tag", "caught").containsEntry("id", 0L);
+        }
+        try (var js = StatelessTransforms.js(unconditionalFinallyFlagScript)) {
+            assertThat(js.transform(runtimeInput).getFirst().after()).containsEntry("id", 0L);
+        }
+        try (var js = StatelessTransforms.js(finallyOverridesHelperThrowScript)) {
+            var out = js.transform(runtimeInput).getFirst().after();
+            assertThat(out).containsEntry("fin_ret", true).containsEntry("id", 7L).doesNotContainKey("caught");
+        }
+        try (var js = StatelessTransforms.js(conditionalFinallyThrowScript)) {
+            assertThat(js.transform(runtimeInput).getFirst().after()).containsEntry("id", 0L);
+        }
+        try (var js = StatelessTransforms.js(flatMapMutateScript)) {
+            assertThat(js.transform(runtimeInput).getFirst().after()).containsEntry("id", 1L);
+        }
+        try (var js = StatelessTransforms.js(flatMapReadTypeScript)) {
+            assertThat(js.transform(runtimeInput).getFirst().after()).containsEntry("x", "alice").containsEntry("id", 7L);
+        }
+        try (var js = StatelessTransforms.js(flatMapNestedScript)) {
+            assertThat(js.transform(runtimeInput).getFirst().after()).containsEntry("id", 1L);
+        }
+        try (var js = StatelessTransforms.js(flatMapDoubleWrapScript)) {
+            var out = js.transform(runtimeInput).getFirst().after();
+            assertThat(out).containsEntry("id", 1L).containsKey("arr");
+        }
+    }
+
     private static void assertRefused(String script, Diagnostic expected) {
         assertRefused(script, UPDATE, expected);
     }

@@ -834,9 +834,19 @@ final class PdkSinkWriter implements SinkWriter {
         List<Map<String, Object>> found = new ArrayList<>(2);
         Throwable[] failure = new Throwable[1];
         connector.requireActive();
+        // PDK QueryByAdvanceFilterFunction connectors invoke the consumer only for non-empty batches
+        // and make zero callbacks when zero rows match. Guard against silent early exit from a
+        // stopped, fenced, or interrupted connector by rechecking activity and liveness on return.
         query.query(connector.context(), filter, writeTable, results -> collectKeyMoveLookup(results, found, failure));
         if (failure[0] != null) {
             throw failure[0];
+        }
+        connector.requireActive();
+        if (!connector.isAlive()) {
+            throw new TapstateException(ConnectorError.TARGET_IDENTITY_CHECK_FAILED,
+                    Map.of(PARAM_CONNECTOR, connector.connectorId(), PARAM_TABLE, writeTable.getId(),
+                            PARAM_DETAIL, "unique match_fields key move lookup did not complete on an active connector"),
+                    null);
         }
         return found;
     }
