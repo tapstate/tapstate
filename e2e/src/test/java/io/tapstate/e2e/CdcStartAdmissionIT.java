@@ -347,8 +347,9 @@ class CdcStartAdmissionIT {
         }
     }
 
-    @Test
-    void aFreshEarliestReaderRefusesIncompatibleHistoryFromTheServingSrsWriter(@TempDir Path directory) throws Exception {
+    @ParameterizedTest
+    @ValueSource(strings = {"NONE", "PARTIAL", "FULL"})
+    void aFreshEarliestReaderUsesTheServingSrsWritersOwnEvidence(String before, @TempDir Path directory) throws Exception {
         String recording = "tapstate.test.cdc-admission." + UUID.randomUUID();
         var args = List.of("--" + ServerHandle.ALSO_ACCEPT_IDS_SETTING + "=" + CONNECTOR);
         try (var storage = PreparedNativeStore.create()) {
@@ -360,31 +361,31 @@ class CdcStartAdmissionIT {
                 storage.loginAndAwaitBusiness(control);
                 control.registerConnector(CONNECTOR, Files.readAllBytes(connectorJar(directory)));
                 control.registerConnector("mongodb", ConnectorJars.bytesFor("mongodb"));
-                var source = endpoint("source_none", "NONE", recording, false);
+                String root = "history_source";
+                var source = endpoint(root, before, recording, false);
                 var sink = target(storage);
                 var childConfig = new LinkedHashMap<String, Object>(sourceConfig("FULL", recording + ".child"));
                 childConfig.put("table", "children");
                 var child = fileSource("child_full", childConfig, true).replace("tables: [orders]", "tables: [children]");
                 control.apply(Map.of("source.tap.yml", source, "target.tap.yml", sink, "child.tap.yml", child));
                 control.discoverSchema("child_full", CONNECTOR, childConfig);
-                control.discoverSchema("source_none", CONNECTOR,
-                        sourceConfig("NONE", recording));
+                control.discoverSchema(root, CONNECTOR, sourceConfig(before, recording));
                 var seed = """
                         version: tapstate/v1
                         kind: pipeline
                         id: seed
-                        source: [{ id: source_none, srs: true }]
+                        source: [{ id: %s, srs: true }]
                         settings: { read_mode: cdc_only }
                         serve:
                           from: orders
                           sync: [{ source: target, write_mode: upsert, rename: { prefix: seed_ } }]
-                        """;
-                var consumer = pipeline("flow_history", "source_none")
+                        """.formatted(root);
+                var consumer = pipeline("flow_history", root)
                         .replace("srs: false", "srs: true")
                         .replace("read_mode: cdc_only", "read_mode: cdc_only, start_from: earliest");
-                var nested = nestPipeline("nest_history", "source_none")
-                        .replace("id: source_none, srs: false", "id: source_none, srs: true")
-                        .replace("source_none.parents", "source_none.orders")
+                var nested = nestPipeline("nest_history", root)
+                        .replace("srs: false", "srs: true")
+                        .replace(root + ".parents", root + ".orders")
                         .replace("read_mode: cdc_only", "read_mode: cdc_only, start_from: earliest");
                 control.apply(Map.of("source.tap.yml", source, "target.tap.yml", sink, "child.tap.yml", child,
                         "seed.tap.yml", seed, "history.tap.yml", consumer, "nest_history.tap.yml", nested));
@@ -396,33 +397,37 @@ class CdcStartAdmissionIT {
                         () -> target.getDatabase(storage.masterDatabase()).getCollection("seed_orders").countDocuments() == 1,
                         () -> control.pipelineStatus("seed").toString());
                 var preview = control.startChecks("flow_history");
-                assertCdcBlock(findings(preview), "source_none");
-                assertThat(findings(preview)).anySatisfy(row -> {
-                    assertThat(row.get("check")).isEqualTo(CdcStartCheck.ID);
-                    assertThat(row.get("behavior")).isEqualTo("BLOCK");
-                    assertThat(((Map<?, ?>) row.get("params")).get("first")).isNotNull();
-                });
+                var unwind = findings(preview);
+                var nest = findings(control.startChecks("nest_history"));
+                if ("FULL".equals(before)) {
+                    assertHistoryFinding(unwind, root, "expanded", "WARN");
+                    assertThat(nest).noneMatch(row -> CdcStartCheck.ID.equals(row.get("check"))
+                            && root.equals(((Map<?, ?>) row.get("params")).get("source")));
+                    assertThat(server.stopPublishingObservations()).isOne();
+                    var allowed = control.start("flow_history", List.of(), null);
+                    assertThat(allowed.status()).as("SRS FULL START: %s", allowed.body()).isEqualTo(200);
+                    return;
+                }
+                assertHistoryFinding(unwind, root, "expanded", "BLOCK");
                 var refused = control.start("flow_history", List.of(), null);
                 assertThat(refused.status()).as("SRS START: %s", refused.body()).isEqualTo(409);
-                assertCdcBlock(refused.findings(), "source_none");
+                assertCdcBlock(refused.findings(), root);
                 assertNoDesired(storage, "flow_history");
                 assertNoTargetWrites(storage);
-                assertThat(findings(control.startChecks("nest_history"))).anySatisfy(row -> {
-                    assertThat(row.get("check")).isEqualTo(CdcStartCheck.ID);
-                    assertThat(row.get("behavior")).isEqualTo("BLOCK");
-                    var params = (Map<?, ?>) row.get("params");
-                    assertThat(params.get("source")).isEqualTo("source_none");
-                    assertThat(params.get("step")).isEqualTo("assembled");
-                    assertThat(params.get("first")).isNotNull();
-                });
+                if ("PARTIAL".equals(before)) {
+                    assertHistoryFinding(nest, root, "assembled", "WARN");
+                    assertThat(nest).noneMatch(row -> CdcStartCheck.ID.equals(row.get("check")) && "BLOCK".equals(row.get("behavior")));
+                    return;
+                }
+                assertHistoryFinding(nest, root, "assembled", "BLOCK");
                 var refusedNest = control.start("nest_history", List.of(), null);
                 assertThat(refusedNest.status()).as("Nest SRS START: %s", refusedNest.body()).isEqualTo(409);
-                assertThat(refusedNest.findings()).anySatisfy(row -> assertNestFinding(row, "source_none", "BLOCK",
+                assertThat(refusedNest.findings()).anySatisfy(row -> assertNestFinding(row, root, "BLOCK",
                         StartCheckCode.CDC_BEFORE_IMAGE_REFUSED, TABLE));
                 assertNoDesired(storage, "nest_history");
                 try (var cache = MongoClients.create(storage.cacheUri())) {
                     var database = cache.getDatabase(storage.cacheDatabase());
-                    var profile = profiledHistoryChecks(database, control);
+                    var profile = profiledHistoryChecks(database, control, root);
                     var events = SystemCollections.SRS_EVENTS.on(database);
                     var event = events.find().first();
                     assertThat(event).isNotNull();
@@ -432,7 +437,7 @@ class CdcStartAdmissionIT {
                                     new Document("ring", "cdc-unrelated-fixture").append("seq", seq)))
                             .toList();
                     events.insertMany(unrelated);
-                    assertThat(profiledHistoryChecks(database, control)).isEqualTo(profile);
+                    assertThat(profiledHistoryChecks(database, control, root)).isEqualTo(profile);
                     var evidence = SystemCollections.SRS_CDC_CAPABILITIES.on(database).find().into(new ArrayList<>());
                     assertThat(evidence).isNotEmpty();
                     assertThat(evidence.toString()).doesNotContain(probeSecret(recording), "fixture-offset", "seed-order");
@@ -617,7 +622,7 @@ class CdcStartAdmissionIT {
         }
     }
 
-    private static List<Long> profiledHistoryChecks(MongoDatabase database, ControlPlane control) {
+    private static List<Long> profiledHistoryChecks(MongoDatabase database, ControlPlane control, String source) {
         String collection = SystemCollections.SRS_CDC_CAPABILITIES.collectionName();
         var selected = new Document("$or", List.of(new Document("command.find", collection),
                 new Document("command.collection", collection).append("op", "getmore")));
@@ -626,7 +631,7 @@ class CdcStartAdmissionIT {
         long before;
         try {
             before = profile.countDocuments(selected);
-            assertCdcBlock(findings(control.startChecks("flow_history")), "source_none");
+            assertCdcBlock(findings(control.startChecks("flow_history")), source);
         } finally {
             database.runCommand(new Document("profile", 0).append("filter", "unset"));
         }
@@ -759,6 +764,18 @@ class CdcStartAdmissionIT {
                   from: assembled
                   sync: [{ source: target, write_mode: upsert }]
                 """.formatted(id, rootSource, rootSource);
+    }
+
+    private static void assertHistoryFinding(List<Map<String, Object>> report, String source, String step, String behavior) {
+        assertThat(report).anySatisfy(row -> {
+            assertThat(row.get("check")).isEqualTo(CdcStartCheck.ID);
+            assertThat(row.get("behavior")).isEqualTo(behavior);
+            var params = (Map<?, ?>) row.get("params");
+            assertThat(params.get("source")).isEqualTo(source);
+            assertThat(params.get("step")).isEqualTo(step);
+            assertThat(params.get("operation")).isEqualTo("UPDATE");
+            assertThat(params.get("first")).isNotNull();
+        });
     }
 
     private static void assertSlowSourceWarning(Map<String, Object> row) {
