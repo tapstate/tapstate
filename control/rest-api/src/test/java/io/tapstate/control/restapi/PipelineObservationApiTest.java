@@ -778,6 +778,20 @@ class PipelineObservationApiTest {
         assertThat(body.code()).isEqualTo("TS0210003");
     }
 
+    @Test
+    void nodeHistoryUsesTheSameReadAuthorizationAsOutputHistory() {
+        String request = "/api/pipelines/pl1/metrics/node-history?from=2026-11-24T14:00:00Z&to=2026-11-24T15:00:00Z";
+        client().get().uri(request).exchange((ignored, response) -> {
+            assertThat(response.getStatusCode()).isEqualTo(HttpStatus.UNAUTHORIZED);
+            return null;
+        });
+        var response = client().get().uri(request)
+                .header("Authorization", "Bearer " + machineToken(Scope.READ)).retrieve()
+                .toEntity(new ParameterizedTypeReference<Map<String, Object>>() {});
+        assertThat(response.getBody()).containsEntry("status", "UNAVAILABLE");
+        assertThat(response.getHeaders().getCacheControl()).isEqualTo("no-store");
+    }
+
     // ---- the read endpoints are a derivation of the registry ----
 
     @Test
@@ -800,7 +814,7 @@ class PipelineObservationApiTest {
                 .as("every pipeline face imported here projects onto the authenticated /api surface")
                 .containsExactlyInAnyOrder("pipeline.status", "pipeline.metrics", "pipeline.snapshot",
                         "pipeline.run-progress",
-                        "pipeline.metrics.history", "pipeline.explain",
+                        "pipeline.metrics.history", "pipeline.metrics.history", "pipeline.explain",
                         "pipeline.position", "pipeline.set-position");
     }
 

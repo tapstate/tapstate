@@ -255,8 +255,12 @@ final class ScopedEngineLifecycleActuator implements LifecycleActuator {
             try (var timing = PipelineDiagnostics.phase(Phase.PIPELINE_JET_SUBMIT)) {
                 require();
                 submissions.attempting(manifest); submissionAttempted = true;
-                run = during(PipelineRunStage.ENGINE_JOB_SUBMITTING,
-                        () -> engine.submitRun(id(), built.dag(), prepared.capacity().mapDatabases(), prepared.capacity().settings(), manifest));
+                var definition = built.planned().metricsDefinition();
+                run = during(PipelineRunStage.ENGINE_JOB_SUBMITTING, () -> definition == null
+                        ? engine.submitRun(id(), built.dag(), prepared.capacity().mapDatabases(),
+                                prepared.capacity().settings(), manifest)
+                        : engine.submitRun(id(), built.dag(), prepared.capacity().mapDatabases(),
+                                prepared.capacity().settings(), manifest, definition));
                 submissions.returned(manifest); require();
                 signal(PipelineRunStage.WAITING_FOR_ENGINE, PipelineRunProgressEvents.Edge.ENTERED);
                 PipelineDiagnostics.job(run.jobId());

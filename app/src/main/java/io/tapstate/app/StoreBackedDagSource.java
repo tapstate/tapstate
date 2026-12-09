@@ -1630,7 +1630,8 @@ final class StoreBackedDagSource implements DagSource {
                             planned,
                             nodeBatches(pipeline, runSources),
                             drawn.byNode(),
-                            drawn.feedingByNode());
+                            drawn.feedingByNode(),
+                            drawn.metricsDefinition(CanonicalHash.of(pipeline), shape.plannedMembers()));
                 });
     }
 

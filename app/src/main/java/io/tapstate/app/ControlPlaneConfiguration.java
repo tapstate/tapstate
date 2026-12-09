@@ -912,6 +912,12 @@ class ControlPlaneConfiguration {
     }
 
     @Bean
+    io.tapstate.control.core.PipelineNodeHistoryQuery pipelineNodeHistoryQuery(
+            ArtifactQueryService artifacts, StorePort store, Clock clock) {
+        return new NativeNodeHistoryQuery(artifacts, store instanceof ThreeLayerStorePort scoped ? scoped : null, clock);
+    }
+
+    @Bean
     PipelineExplainService pipelineExplainService(
             ArtifactQueryService artifactQueryService, StorePort storePort, Clock clock,
             ObjectProvider<HazelcastInstance> member) {

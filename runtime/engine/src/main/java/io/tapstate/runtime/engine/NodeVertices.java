@@ -1,5 +1,6 @@
 package io.tapstate.runtime.engine;
 
+import io.tapstate.core.lifecycle.PipelineNodeMetrics;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -19,6 +20,19 @@ public final class NodeVertices {
 
     private final Map<String, List<String>> byNode = new LinkedHashMap<>();
     private final Map<String, List<String>> feeding = new LinkedHashMap<>();
+
+    private List<PipelineNodeMetrics.Node> logicalNodes = List.of();
+    private List<PipelineNodeMetrics.Edge> logicalEdges = List.of();
+
+    void rememberLogicalGraph(List<PipelineNodeMetrics.Node> nodes, List<PipelineNodeMetrics.Edge> edges) {
+        logicalNodes = List.copyOf(nodes);
+        logicalEdges = List.copyOf(edges);
+    }
+
+    public PipelineNodeMetrics.Definition metricsDefinition(String revision, int plannedMembers) {
+        return logicalNodes.isEmpty() ? null : new PipelineNodeMetrics.Definition(revision, logicalNodes, logicalEdges,
+                plannedMembers);
+    }
 
     /** Notes that {@code vertex} runs at {@code node}'s width. */
     void add(String node, String vertex) {

@@ -43,6 +43,7 @@ final class ProcessObservationWriter implements AutoCloseable {
     private static final long BATCH_BYTES = 4L * 1024 * 1024;
     private static final long HISTORY_ALLOWANCE_NANOS = Duration.ofSeconds(2).toNanos();
     private final MongoCacheDomain cache;
+    private final NodeHistoryLane nodeHistory;
     private final Map<String, Stage> pending = new LinkedHashMap<>();
     private final ArrayDeque<History> pendingHistory = new ArrayDeque<>();
     private final Map<String, Long> historyAttempts = new LinkedHashMap<>();
@@ -63,17 +64,24 @@ final class ProcessObservationWriter implements AutoCloseable {
     private int retainedHistoryEntries;
     private boolean closed;
 
-    ProcessObservationWriter(MongoCacheDomain cache, Duration interval) { this(cache, interval, true, System::nanoTime); }
+    ProcessObservationWriter(MongoCacheDomain cache, Duration interval) {
+        this(cache, interval, true, System::nanoTime, null);
+    }
 
-    ProcessObservationWriter(MongoCacheDomain cache, boolean scheduled) { this(cache, Duration.ofSeconds(1), scheduled, System::nanoTime); }
+    ProcessObservationWriter(MongoCacheDomain cache, Duration interval, io.tapstate.runtime.engine.Engine engine) {
+        this(cache, interval, true, System::nanoTime, new NodeHistoryLane(cache, engine));
+    }
+
+    ProcessObservationWriter(MongoCacheDomain cache, boolean scheduled) { this(cache, Duration.ofSeconds(1), scheduled, System::nanoTime, null); }
 
     ProcessObservationWriter(MongoCacheDomain cache, boolean scheduled, java.util.function.LongSupplier nanoTime) {
-        this(cache, Duration.ofSeconds(1), scheduled, nanoTime);
+        this(cache, Duration.ofSeconds(1), scheduled, nanoTime, null);
     }
 
     private ProcessObservationWriter(MongoCacheDomain cache, Duration interval, boolean scheduled,
-            java.util.function.LongSupplier nanoTime) {
+            java.util.function.LongSupplier nanoTime, NodeHistoryLane nodeHistory) {
         this.nanoTime = nanoTime;
+        this.nodeHistory = nodeHistory;
         this.cache = java.util.Objects.requireNonNull(cache, "cache");
         observationTimer = timer("pipeline-observation-writer");
         observationWorkers = Executors.newThreadPerTaskExecutor(task -> ShutdownAwait.virtual(task, "pipeline-observation-batch"));
@@ -213,6 +221,10 @@ final class ProcessObservationWriter implements AutoCloseable {
             failed.run();
         }
         return accepted;
+    }
+
+    void offerNodeHistory(PipelineIntentScope scope, WorkloadClaimFence original, Instant observedAt, Runnable guard) {
+        if (nodeHistory != null) nodeHistory.offer(scope, original, observedAt, guard);
     }
 
     /** Already committed synchronous publications hand off only their compact sample. */
@@ -549,6 +561,7 @@ final class ProcessObservationWriter implements AutoCloseable {
     }
 
     @Override public void close() {
+        if (nodeHistory != null) nodeHistory.close();
         synchronized (pending) {
             closed = true;
             for (Stage stage : pending.values()) retainedBytes -= stage.bytes;

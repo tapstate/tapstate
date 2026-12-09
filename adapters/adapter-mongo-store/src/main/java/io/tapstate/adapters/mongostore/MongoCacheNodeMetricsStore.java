@@ -128,6 +128,55 @@ public final class MongoCacheNodeMetricsStore {
         });
     }
 
+    public record Selection(List<GraphEntry> executions, GraphEntry selected, List<Minute> minutes, boolean truncated) {
+        public Selection {
+            executions = List.copyOf(executions);
+            minutes = List.copyOf(minutes);
+        }
+    }
+
+    /** One authorized CACHE transaction, independent of the number of selected nodes. */
+    public Selection select(Instant from, Instant to, Execution execution, List<String> requestedNodes, int nodeLimit,
+            Duration allowance) {
+        requireRange(from, to, MAX_MINUTE_PAGE, MAX_MINUTE_PAGE);
+        if (nodeLimit < 1 || nodeLimit > MAX_GRAPH_PAGE || requestedNodes.size() > nodeLimit) {
+            throw new IllegalArgumentException("node history selected too many nodes");
+        }
+        var historyFilter = new Document(ID_SCOPE, scope()).append(STARTED, new Document("$lt", Date.from(to)))
+                .append(OBSERVED, new Document("$gte", Date.from(from)));
+        var budget = new MongoReadBudget(allowance);
+        return access.nodeMetricsTransaction(budget, false, session -> {
+            var graphs = SystemCollections.CACHE_PIPELINE_EXECUTION_GRAPHS.on(access.database);
+            var candidates = page(graphs.find(session, historyFilter)
+                    .sort(new Document(STARTED, -1).append(ID, -1)).limit(MAX_GRAPH_PAGE + 1)
+                    .map(this::decodeGraph).into(new ArrayList<>()), MAX_GRAPH_PAGE);
+            GraphEntry selected = candidates.entries().stream()
+                    .filter(entry -> execution == null || execution.equals(entry.graph().execution())).findFirst().orElse(null);
+            if (selected == null && execution != null && candidates.hasMore()) {
+                selected = graphs.find(session, new Document(historyFilter).append(ID, executionKey(execution)))
+                        .map(this::decodeGraph).first();
+            }
+            if (selected == null) return new Selection(candidates.entries(), null, List.of(), candidates.hasMore());
+            var graph = selected.graph();
+            List<String> graphNodes = graph.nodes().stream().map(Node::id).toList();
+            List<String> nodes = requestedNodes.isEmpty()
+                    ? graphNodes.stream().limit(nodeLimit).toList()
+                    : requestedNodes.stream().filter(graphNodes::contains).distinct().toList();
+            if (nodes.isEmpty()) return new Selection(candidates.entries(), selected, List.of(), candidates.hasMore());
+            // Read minute positions that overlap the requested interval, including its first partial minute.
+            Instant firstMinute = from.truncatedTo(java.time.temporal.ChronoUnit.MINUTES);
+            var filter = new Document(ID_SCOPE, scope()).append(ID_EXECUTION, execution(graph.execution()))
+                    .append(ID_NODE, new Document("$in", nodes))
+                    .append(ID_MINUTE, new Document("$gte", Date.from(firstMinute)).append("$lt", Date.from(to)));
+            var rows = SystemCollections.CACHE_PIPELINE_NODE_MINUTES.on(access.database);
+            var facts = page(rows.find(session, filter).sort(new Document(ID_NODE, 1).append(ID_MINUTE, 1).append(ID_COLLECTOR, 1))
+                    .limit(MAX_MINUTE_PAGE + 1).map(this::decodeMinute).into(new ArrayList<>()), MAX_MINUTE_PAGE);
+            boolean omittedNodes = requestedNodes.isEmpty() && graphNodes.size() > nodes.size();
+            return new Selection(candidates.entries(), selected, facts.entries(),
+                    candidates.hasMore() || facts.hasMore() || omittedNodes);
+        });
+    }
+
     private Document executionKey(Execution execution) {
         return new Document("scope", scope()).append("execution", execution(execution));
     }

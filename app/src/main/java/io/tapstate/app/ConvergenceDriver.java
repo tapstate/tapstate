@@ -1056,7 +1056,11 @@ final class ConvergenceDriver implements AutoCloseable {
             return pass.state().read(pipelineId).filter(checkpoint::equals).isPresent() && admitted.getAsBoolean();
         };
         alert(() -> scoped.alerts().publishedPeriodic(pass, published, alertCurrent));
-        if (scoped.writes() == null) sample(reading, pass);
+        if (scoped.writes() == null) {
+            sample(reading, pass);
+        } else if (reading.measured() && published.state() == PipelineState.RUNNING) {
+            scoped.writes().offerNodeHistory(pass.scope(), original, published.observedAt(), pass.guardOriginal(original));
+        }
         if (current.getAsBoolean()) export(published, admitted);
     }
 

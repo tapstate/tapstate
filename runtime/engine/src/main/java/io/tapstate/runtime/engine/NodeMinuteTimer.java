@@ -24,11 +24,13 @@ final class NodeMinuteTimer {
 
     private final LongSupplier wallMillis;
     private final LongSupplier nanoTime;
+    private final long observingSinceMillis;
     private final Slot[] slots = new Slot[RETAINED_MINUTES];
 
     NodeMinuteTimer(LongSupplier wallMillis, LongSupplier nanoTime) {
         this.wallMillis = wallMillis;
         this.nanoTime = nanoTime;
+        this.observingSinceMillis = wallMillis.getAsLong();
         for (int index = 0; index < slots.length; index++) {
             slots[index] = new Slot();
         }
@@ -49,15 +51,17 @@ final class NodeMinuteTimer {
     void collect(String logicalNode, MetricDescriptor descriptor, MetricsCollectionContext context) {
         for (var reading : completedMinutes()) {
             var minute = descriptor.copy().withTag(MetricTags.USER, "true")
-                    .withTag("logicalNode", logicalNode).withTag("windowStart", Long.toString(reading.startMillis()));
-            context.collect(minute, "node.processing.success.count", ProbeLevel.INFO, ProbeUnit.COUNT,
+                    .withTag(NodeMetricReads.NODE, logicalNode).withTag(NodeMetricReads.START, Long.toString(reading.startMillis()));
+            context.collect(minute, NodeMetricReads.Part.COVERED_FROM.metric, ProbeLevel.INFO, ProbeUnit.MS,
+                    Math.max(observingSinceMillis, reading.startMillis()));
+            context.collect(minute, NodeMetricReads.Part.SUCCEEDED.metric, ProbeLevel.INFO, ProbeUnit.COUNT,
                     reading.successfulInputs());
-            context.collect(minute, "node.processing.success.duration", ProbeLevel.INFO, ProbeUnit.NS,
+            context.collect(minute, NodeMetricReads.Part.SUCCESS_NANOS.metric, ProbeLevel.INFO, ProbeUnit.NS,
                     reading.successfulDurationNanos());
-            context.collect(minute, "node.processing.output.count", ProbeLevel.INFO, ProbeUnit.COUNT, reading.outputs());
-            context.collect(minute, "node.processing.failure.count", ProbeLevel.INFO, ProbeUnit.COUNT,
+            context.collect(minute, NodeMetricReads.Part.OUTPUTS.metric, ProbeLevel.INFO, ProbeUnit.COUNT, reading.outputs());
+            context.collect(minute, NodeMetricReads.Part.FAILED.metric, ProbeLevel.INFO, ProbeUnit.COUNT,
                     reading.failedAttempts());
-            context.collect(minute, "node.processing.failure.duration", ProbeLevel.INFO, ProbeUnit.NS,
+            context.collect(minute, NodeMetricReads.Part.FAILURE_NANOS.metric, ProbeLevel.INFO, ProbeUnit.NS,
                     reading.failedDurationNanos());
         }
     }

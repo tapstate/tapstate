@@ -1,5 +1,6 @@
 package io.tapstate.core.lifecycle;
 
+import java.io.Serializable;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.HashSet;
@@ -24,18 +25,33 @@ public final class PipelineNodeMetrics {
 
     public enum NodeKind { SOURCE, TRANSFORM, JOIN, NEST, MERGE, SINK }
 
-    public record Node(String id, NodeKind kind) {
+    public record Node(String id, NodeKind kind) implements Serializable {
         public Node {
             requireText(id, "node");
             Objects.requireNonNull(kind, "kind");
         }
     }
 
-    public record Edge(String from, String to) {
+    public record Edge(String from, String to) implements Serializable {
         public Edge {
             requireText(from, "upstream node");
             requireText(to, "downstream node");
             if (from.equals(to)) throw new IllegalArgumentException("an edge must connect different nodes");
+        }
+    }
+
+    /** A definition pinned when compiling the graph, before Jet allocates an attempt. */
+    public record Definition(String revision, List<Node> nodes, List<Edge> edges, int plannedMembers)
+            implements Serializable {
+        public Definition {
+            requireText(revision, "definition");
+            nodes = List.copyOf(nodes);
+            edges = List.copyOf(edges);
+            if (plannedMembers < 1) throw new IllegalArgumentException("an execution graph needs a member");
+        }
+
+        public Graph forExecution(Execution execution, Instant startedAt) {
+            return new Graph(execution, revision, startedAt, nodes, edges);
         }
     }
 

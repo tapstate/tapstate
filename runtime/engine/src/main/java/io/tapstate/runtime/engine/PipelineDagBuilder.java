@@ -7,6 +7,7 @@ import com.hazelcast.jet.core.Processor;
 import com.hazelcast.jet.core.ProcessorMetaSupplier;
 import com.hazelcast.jet.core.ProcessorSupplier;
 import com.hazelcast.jet.core.Vertex;
+import io.tapstate.core.lifecycle.PipelineNodeMetrics;
 import io.tapstate.core.dsl.aggregate.AggregateDefinition;
 import io.tapstate.core.dsl.aggregate.AggregateStepSpec;
 import io.tapstate.core.event.Envelope;
@@ -385,6 +386,7 @@ public final class PipelineDagBuilder {
         Map<Vertex, Integer> inboundOrdinal = new HashMap<>();
         PipelineChains chains = frontier == null ? null : new PipelineChains();
 
+        Map<String, String> metricsSourceNodes = new LinkedHashMap<>();
         for (String sourceId : pipeline.sourceBindings()) {
             List<String> sourceKeys = bindings.sourceKeys().apply(sourceId);
             if (sourceKeys == null || sourceKeys.isEmpty()) {
@@ -394,6 +396,7 @@ public final class PipelineDagBuilder {
                 Vertex source = dag.newVertex(sourceKey, bindings.sourceVertices().apply(sourceKey));
                 byKey.put(sourceKey, source);
                 drawn.add(sourceKey, sourceKey);
+                metricsSourceNodes.put(sourceKey, "source:" + sourceId);
                 attachTrace(dag, sourceKey, source, trace, outboundOrdinal, inboundOrdinal, shape);
                 // Per vertex rather than per source: a source reading several tables reads several chains,
                 // and a bound carrying one of their names for all of them would say how far one table had
@@ -410,6 +413,7 @@ public final class PipelineDagBuilder {
         // and another at a source would have unrelated promises combined as though they were one.
         ChainAxes axes = frontier == null ? null : frontier.axes();
         List<SinkNode> logicalSinks = guardPeerClears(sinkNodes(pipeline, bindings), shape);
+        rememberMetricsGraph(pipeline, bindings, logicalSinks, metricsSourceNodes, drawn);
         var selected = selectedPaths(pipeline, bindings, logicalSinks, rawSources, shape, trace);
         var assembledStages = new HashMap<String, String>();
         if (trace == null && bindings.nest() != null) {
@@ -647,6 +651,39 @@ public final class PipelineDagBuilder {
             if (!replaced.contains(step.id())) required.addAll(inputs.get(step.id()));
         }
         return new SelectedPaths(inputs, bySink, replaced);
+    }
+
+    private static void rememberMetricsGraph(PipelineResource pipeline, DagBindings bindings, List<SinkNode> sinks,
+            Map<String, String> sourceNodes, NodeVertices drawn) {
+        Map<String, PipelineNodeMetrics.NodeKind> nodes = new LinkedHashMap<>();
+        Map<String, List<String>> upstream = new LinkedHashMap<>();
+        sourceNodes.values().forEach(id -> nodes.put(id, PipelineNodeMetrics.NodeKind.SOURCE));
+        if (pipeline.transforms() != null) for (Step step : pipeline.transforms()) {
+            if (!(step instanceof Step.Inline inline)) return;
+            var kind = switch (inline.body()) {
+                case TransformBody.Nest ignored -> PipelineNodeMetrics.NodeKind.NEST;
+                case TransformBody.Join ignored -> PipelineNodeMetrics.NodeKind.JOIN;
+                case TransformBody.Union ignored -> PipelineNodeMetrics.NodeKind.MERGE;
+                default -> PipelineNodeMetrics.NodeKind.TRANSFORM;
+            };
+            if (nodes.put(step.id(), kind) != null) return;
+            upstream.put(step.id(), step.from() instanceof FromClause.Aliases
+                    ? nestUpstream(step.from(), bindings) : resolveClause(step.from(), bindings));
+        }
+        for (var sink : sinks) {
+            if (nodes.put(sink.name(), PipelineNodeMetrics.NodeKind.SINK) != null) return;
+            upstream.put(sink.name(), sink.upstream());
+        }
+        var edges = new LinkedHashSet<PipelineNodeMetrics.Edge>();
+        for (var entry : upstream.entrySet()) {
+            for (String physical : entry.getValue()) {
+                var logical = sourceNodes.getOrDefault(physical, physical);
+                if (!nodes.containsKey(logical) || logical.equals(entry.getKey())) return;
+                edges.add(new PipelineNodeMetrics.Edge(logical, entry.getKey()));
+            }
+        }
+        drawn.rememberLogicalGraph(nodes.entrySet().stream()
+                .map(entry -> new PipelineNodeMetrics.Node(entry.getKey(), entry.getValue())).toList(), List.copyOf(edges));
     }
 
     private static List<SinkNode> wireTargetInputs(DAG dag, SelectedPaths selected, NodeVertices drawn, DagBindings bindings,

@@ -1320,10 +1320,10 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
                 }
             };
         }
-        @Bean(destroyMethod = "close") ProcessObservationWriter processObservationWriter(NativeBusinessContext owner,
+        @Bean(destroyMethod = "close") ProcessObservationWriter processObservationWriter(NativeBusinessContext owner, Engine engine,
                 @org.springframework.beans.factory.annotation.Value("${tapstate.converge.interval-ms:1000}") String interval) {
             return new ProcessObservationWriter(owner.original.cache(),
-                    org.springframework.boot.convert.DurationStyle.detectAndParse(interval, java.time.temporal.ChronoUnit.MILLIS));
+                    org.springframework.boot.convert.DurationStyle.detectAndParse(interval, java.time.temporal.ChronoUnit.MILLIS), engine);
         }
         @Bean(destroyMethod = "close") PeriodicObservations periodicObservations() {
             return new PeriodicObservations();

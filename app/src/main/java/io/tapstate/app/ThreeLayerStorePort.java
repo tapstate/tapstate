@@ -881,6 +881,18 @@ final class ThreeLayerStorePort implements StorePort {
             @Override public void delete(String pipeline) { throw refused(); }
         };
     }
+    io.tapstate.adapters.mongostore.MongoCacheNodeMetricsStore.Selection selectNodeHistory(
+            String pipeline, Instant from, Instant to, io.tapstate.core.lifecycle.PipelineNodeMetrics.Execution execution,
+            List<String> nodes, int limit, Duration allowance) {
+        var original = scope(pipeline);
+        if (unprepared(pipeline)) return new io.tapstate.adapters.mongostore.MongoCacheNodeMetricsStore.Selection(
+                List.of(), null, List.of(), false);
+        var result = bound.cache().pipelineNodeMetrics(original, null, this::active)
+                .select(from, to, execution, nodes, limit, allowance);
+        if (!original.equals(scope(pipeline))) throw refused();
+        return result;
+    }
+
     @Override public RateHistoryStore rateHistory() {
         if (pass != null) return pass.rateHistory();
         return new RateHistoryStore() {
