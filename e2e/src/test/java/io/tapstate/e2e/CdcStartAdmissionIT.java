@@ -5,6 +5,7 @@ import com.mongodb.client.MongoDatabase;
 import io.tapstate.adapters.mongostore.MongoConfigurationDomain;
 import io.tapstate.adapters.mongostore.MongoConnectionSettings;
 import io.tapstate.adapters.mongostore.SystemCollections;
+import io.tapstate.adapters.transform.TransformError;
 import io.tapstate.control.core.CdcStartCheck;
 import io.tapstate.control.core.StartCheckCode;
 import io.tapstate.e2e.cdcfixture.CdcCapabilityConnector;
@@ -13,6 +14,8 @@ import org.bson.Document;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -471,6 +474,75 @@ class CdcStartAdmissionIT {
                 System.clearProperty(recording + key);
             }
         }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void anAdmittedReaderDoesNotAcknowledgeAnIdentityOnlyUnwindUpdate(boolean shared, @TempDir Path directory) throws Exception {
+        String recording = "tapstate.test.cdc-admission." + UUID.randomUUID();
+        String flow = "flow_guard";
+        var args = List.of("--" + ServerHandle.ALSO_ACCEPT_IDS_SETTING + "=" + CONNECTOR);
+        try (var storage = PreparedNativeStore.create()) {
+            MongoConfigurationDomain.enableStartAdmission(new MongoConnectionSettings(storage.configurationUri(), null,
+                    Duration.ofSeconds(5)), storage.clusterId());
+            try (var server = InProcessServer.startPrepared(storage, args);
+                    var target = MongoClients.create(storage.masterUri());
+                    var cache = MongoClients.create(storage.cacheUri())) {
+                var control = new ControlPlane(server.baseUrl());
+                storage.loginAndAwaitBusiness(control);
+                control.registerConnector(CONNECTOR, Files.readAllBytes(connectorJar(directory)));
+                control.registerConnector("mongodb", ConnectorJars.bytesFor("mongodb"));
+                var resources = new LinkedHashMap<String, String>();
+                resources.put("source.tap.yml", endpoint("source_full", "FULL", recording, false));
+                resources.put("target.tap.yml", target(storage));
+                control.apply(resources);
+                control.discoverSchema("source_full", CONNECTOR, sourceConfig("FULL", recording));
+                String definition = pipeline(flow, "source_full");
+                resources.put("pipeline.tap.yml", shared ? definition.replace("srs: false", "srs: true") : definition);
+                control.apply(resources);
+                awaitTargetCheck(control, flow);
+                System.setProperty(recording + ".allowReader", "true");
+                System.setProperty(recording + ".seedOne", "true");
+                var admitted = control.start(flow, List.of(), null);
+                assertThat(admitted.status()).as("admitted Unwind START: %s", admitted.body()).isEqualTo(200);
+                var rows = target.getDatabase(storage.masterDatabase()).getCollection(TABLE);
+                Await.until("the complete INSERT to reach the sink", Duration.ofSeconds(40),
+                        () -> rows.countDocuments(new Document("items", "one")) == 1,
+                        () -> control.pipelineStatus(flow).toString());
+                String position = Await.answered("the complete INSERT to be acknowledged", Duration.ofSeconds(20),
+                        () -> control.durablePosition(flow, TABLE));
+                var database = cache.getDatabase(storage.cacheDatabase());
+                var initial = shared ? storedSrsConfirmation(database) : null;
+                System.setProperty(recording + ".identityOnly", "true");
+                Await.until("the existing Unwind image guard to refuse the UPDATE", Duration.ofSeconds(30),
+                        () -> control.failureCode(flow).filter(TransformError.UNWIND_NEEDS_A_COMPLETE_BEFORE_IMAGE.code()::equals)
+                                .isPresent(),
+                        () -> control.pipelineStatus(flow).toString());
+                assertThat(control.durablePosition(flow, TABLE)).contains(position);
+                assertThat(rows.find(new Document("id", "seed-order")).into(new ArrayList<>()))
+                        .singleElement().satisfies(row -> assertThat(row.get("items")).isEqualTo("one"));
+                if (shared) {
+                    assertThat(storedSrsConfirmation(database)).isEqualTo(initial);
+                    assertThat(SystemCollections.SRS_EVENTS.on(database).countDocuments(new Document("op", "u")))
+                            .isOne();
+                }
+            }
+        } finally {
+            for (String key : List.of(".allowReader", ".seedOne", ".identityOnly", ".probe", ".reader", ".writes", ".teardown")) {
+                System.clearProperty(recording + key);
+            }
+        }
+    }
+
+    private static List<Object> storedSrsConfirmation(MongoDatabase database) {
+        var cursors = SystemCollections.CACHE_SRS_CONSUMER_OFFSETS.on(database).find().into(new ArrayList<>());
+        assertThat(cursors).hasSize(1);
+        var cursor = cursors.getFirst();
+        var floor = cursor.getList("ringDoneThrough", Document.class);
+        var confirmed = cursor.get("progress", Document.class).getList("sinkAckedByTable", Document.class);
+        assertThat(floor).isNotEmpty();
+        assertThat(confirmed).isNotEmpty();
+        return List.of(floor, confirmed);
     }
 
     @Test

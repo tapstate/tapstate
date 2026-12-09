@@ -2,6 +2,7 @@ package io.tapstate.e2e.cdcfixture;
 
 import io.tapdata.entity.codec.TapCodecsRegistry;
 import io.tapdata.entity.event.dml.TapInsertRecordEvent;
+import io.tapdata.entity.event.dml.TapUpdateRecordEvent;
 import io.tapdata.entity.schema.TapField;
 import io.tapdata.entity.schema.TapTable;
 import io.tapdata.pdk.apis.TapConnector;
@@ -68,7 +69,15 @@ public final class CdcCapabilityConnector implements TapConnector {
                         .referenceTime(System.currentTimeMillis())
                         .after(Map.of("id", "seed-order", "items", List.of("one")))), "fixture-offset-1");
             }
+            boolean sentIdentityOnly = false;
             while (running && !Thread.currentThread().isInterrupted()) {
+                if (!sentIdentityOnly && Boolean.getBoolean(key(context) + ".identityOnly")) {
+                    sentIdentityOnly = true;
+                    consumer.accept(List.of(TapUpdateRecordEvent.create().table("orders")
+                            .referenceTime(System.currentTimeMillis())
+                            .before(Map.of("id", "seed-order"))
+                            .after(Map.of("id", "seed-order", "items", List.of("replacement")))), "fixture-offset-2");
+                }
                 java.util.concurrent.locks.LockSupport.parkNanos(10_000_000L);
             }
         });
