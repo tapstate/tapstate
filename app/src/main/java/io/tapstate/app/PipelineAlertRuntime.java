@@ -144,6 +144,9 @@ final class PipelineAlertRuntime implements PipelineAlertFeed, AutoCloseable {
                 : cached.isPresent() ? evaluator.tick(binding, cached.orElseThrow().row()) : evaluator.tick(binding));
     }
     private final String runtimeId = UUID.randomUUID().toString();
+    private final AtomicReference<BooleanSupplier> cacheRttOwner = new AtomicReference<>(() -> false);
+
+    void cacheRttOwner(BooleanSupplier selected) { cacheRttOwner.set(selected); }
 
     PipelineAlertRuntime(Supplier<Services> open, PipelineIntentStore intents,
             BiFunction<PipelineIntentScope, WorkloadClaimFence, Optional<Runnable>> claimProof, Runnable active, Clock clock) {
@@ -468,11 +471,15 @@ final class PipelineAlertRuntime implements PipelineAlertFeed, AutoCloseable {
                 if (resourceSlots.get(resource) != slot) return;
                 for (var entry : slot.bindings.entrySet()) {
                     var previous = entry.getValue();
+                    boolean cacheRtt = CacheRtt.TYPE.equals(previous.definition().typeId());
+                    if (cacheRtt && !cacheRttOwner.get().getAsBoolean()) continue;
                     var current = rules.get().definitions().stream().filter(rule -> rule.header().identity().equals(previous.definition().header().identity())
                             && rule.matches(entry.getKey())).findFirst();
                     if (current.isEmpty()) continue;
                     var binding = new AlertEvaluationHost.Binding(current.orElseThrow(), previous.resource(), previous.producer(),
-                            previous.sourceBindingRevision(), active, () -> null, previous.domainToken());
+                            previous.sourceBindingRevision(), cacheRtt ? this::requireCacheRttOwner : active,
+                            cacheRtt ? () -> AlertStore.EvaluationProof.operation(this::requireCacheRttOwner) : () -> null,
+                            previous.domainToken());
                     entry.setValue(binding);tickBinding(round, binding);
                 }
             } finally { slot.tickQueued.set(false); } }, () -> slot.tickQueued.set(false), null, TIMER_TASK_LIMIT);
@@ -573,8 +580,12 @@ final class PipelineAlertRuntime implements PipelineAlertFeed, AutoCloseable {
             var slot=resourceSlots.get(key.resource());if(slot!=null && slot.bindings.containsKey(key))continue;
             var definition=all.stream().filter(rule->rule.header().identity().equals(head.binding().ruleIdentity()) && rule.matches(key)).findFirst();
             if(definition.isEmpty())continue;
+            boolean cacheRtt = CacheRtt.TYPE.equals(key.typeId());
+            if (cacheRtt && !cacheRttOwner.get().getAsBoolean()) continue;
             var binding=new AlertEvaluationHost.Binding(definition.orElseThrow(),key.resource(),head.snapshot().rule().producerIncarnation(),
-                    head.binding().sourceBindingRevision(),active,()->null,AlertOperationDomain.token(head.binding().ruleIdentity().incarnation(),key));
+                    head.binding().sourceBindingRevision(),cacheRtt ? this::requireCacheRttOwner : active,
+                    cacheRtt ? () -> AlertStore.EvaluationProof.operation(this::requireCacheRttOwner) : () -> null,
+                    AlertOperationDomain.token(head.binding().ruleIdentity().incarnation(),key));
             var result=resolved.evaluator().tick(binding,Optional.of(row));
             if(result==AlertEvaluationHost.Result.CONFLICT)throw refused("retained-resource-contention");
         }
@@ -657,26 +668,36 @@ final class PipelineAlertRuntime implements PipelineAlertFeed, AutoCloseable {
             resourceInputAdmitted(resource,"cluster.storage-unavailable",0,producer,guard,active,input,()->{},false,input);
         } finally {inputAdmission.leave();}
     }
-    private void resourceInput(AlarmKey.Resource resource,String typeId,long sourceRevision,String producer,
+
+    boolean cacheRttInput(AlarmKey.Resource resource, Runnable publisher, AlertInput.CacheLatency input) {
+        if (servicesReady.getCount() != 0) return false;
+        return resourceInput(resource, CacheRtt.TYPE, 0, resource.incarnation(), publisher, publisher, input, () -> {}, true);
+    }
+
+    private void requireCacheRttOwner() {
+        active.run();
+        if (!cacheRttOwner.get().getAsBoolean()) throw StorageRuntime.unavailable();
+    }
+    private boolean resourceInput(AlarmKey.Resource resource,String typeId,long sourceRevision,String producer,
             Runnable originalGuard,Runnable localProof,AlertInput input,Runnable settled,boolean shared) {
-        if(!inputAdmission.enter()){if(originalGuard instanceof PipelineGuard owner)owner.failed();settled.run();return;}
-        try {resourceInputAdmitted(resource,typeId,sourceRevision,producer,originalGuard,localProof,input,settled,shared,null);}
+        if(!inputAdmission.enter()){if(originalGuard instanceof PipelineGuard owner)owner.failed();settled.run();return false;}
+        try {return resourceInputAdmitted(resource,typeId,sourceRevision,producer,originalGuard,localProof,input,settled,shared,null);}
         finally{inputAdmission.leave();}
     }
-    private void resourceInputAdmitted(AlarmKey.Resource resource,String typeId,long sourceRevision,String producer,
+    private boolean resourceInputAdmitted(AlarmKey.Resource resource,String typeId,long sourceRevision,String producer,
             Runnable originalGuard,Runnable localProof,AlertInput input,Runnable settled,boolean shared,AlertInput.Operational cacheSample) {
         var owner=originalGuard instanceof PipelineGuard owned ? owned : null;
         var successful=new AtomicBoolean();var released=new AtomicBoolean();
-        if(owner!=null && !owner.admission.enter()){settled.run();return;}
+        if(owner!=null && !owner.admission.enter()){settled.run();return false;}
         Runnable completion=()->{
             if(!released.compareAndSet(false,true))return;
             if(owner!=null){if(!successful.get())owner.failed();owner.admission.leave();}
             settled.run();
         };
-        if(closed.get()){completion.run();return;}
+        if(closed.get()){completion.run();return false;}
         ResourceSlot slot;
         synchronized(objectAdmission){
-            if(!resourceSlots.containsKey(resource)&&resourceSlots.size()+slots.size()>=MAX_OBJECTS){reject(null,"object-budget");completion.run();return;}
+            if(!resourceSlots.containsKey(resource)&&resourceSlots.size()+slots.size()>=MAX_OBJECTS){reject(null,"object-budget");completion.run();return false;}
             slot=resourceSlots.computeIfAbsent(resource,ignored->new ResourceSlot());
         }
         var snapshot=rules.get();
@@ -685,16 +706,18 @@ final class PipelineAlertRuntime implements PipelineAlertFeed, AutoCloseable {
         var trace = input instanceof AlertInput.Operational op ? op.trace()
                 : input instanceof AlertInput.Conditions conditions ? conditions.trace() : null;
         int inputSize=512+(trace==null?0:trace.text().getBytes(java.nio.charset.StandardCharsets.UTF_8).length);
-        submitResourceAdmitted(slot,inputSize,()->{try{
+        return submitResourceAdmitted(slot,inputSize,()->{try{
             if(resourceSlots.get(resource)!=slot)throw refused("retired-resource");
             active.run();originalGuard.run();var resolved=services.get();
             if(resolved==null)throw refused("storage-not-ready");
-            var matching=captured.stream().filter(r->r.typeId().equals(typeId)&&r.resources().matches(resource)).toList();
+            var definitions = CacheRtt.TYPE.equals(typeId) ? rules.get().definitions() : captured;
+            var matching=definitions.stream().filter(r->r.typeId().equals(typeId)&&r.resources().matches(resource)).toList();
             if(matching.size()>MAX_MATCHES)throw refused("matching-rule-budget");
             for(var rule:matching){
                 String domain=input instanceof AlertInput.Operational op?op.domainToken():null;
                 Runnable current=()->{active.run();localProof.run();};
                 java.util.function.Supplier<AlertStore.EvaluationProof> proof=domain==null?()->null:()->AlertStore.EvaluationProof.operation(current);
+                if (CacheRtt.TYPE.equals(typeId)) proof = () -> AlertStore.EvaluationProof.operation(current);
                 if(owner!=null&&domain!=null)proof=()->AlertStore.EvaluationProof.operation(
                         (AlertStore.EvaluationProof.PipelineOperationGuard)()->{active.run();originalGuard.run();localProof.run();});
                 var binding=new AlertEvaluationHost.Binding(rule,resource,producer,sourceRevision,current,proof,domain);
@@ -742,8 +765,8 @@ final class PipelineAlertRuntime implements PipelineAlertFeed, AutoCloseable {
         if(!inputAdmission.enter()){refused.run();return;}
         try {submitResourceAdmitted(slot,bytes,action,refused,null);}finally{inputAdmission.leave();}
     }
-    private void submitResourceAdmitted(ResourceSlot slot,int bytes,Runnable action,Runnable refused,AlertInput.Operational cacheSample){
-        submitResourceReserved(slot,bytes,action,refused,cacheSample,QUEUE_SIZE);
+    private boolean submitResourceAdmitted(ResourceSlot slot,int bytes,Runnable action,Runnable refused,AlertInput.Operational cacheSample){
+        return submitResourceReserved(slot,bytes,action,refused,cacheSample,QUEUE_SIZE);
     }
     private boolean submitResourceReserved(ResourceSlot slot,int bytes,Runnable action,Runnable refused,AlertInput.Operational cacheSample,int taskLimit){
         if(closed.get()){refused.run();return false;}
