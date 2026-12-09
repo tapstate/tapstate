@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import com.mongodb.client.MongoClients;
 import io.tapstate.adapters.mongostore.MongoConfigurationDomain;
 import io.tapstate.adapters.mongostore.MongoConnectionSettings;
+import io.tapstate.adapters.mongostore.MongoFindGate;
 import io.tapstate.adapters.mongostore.MongoHttpDiagnosticsScope;
 import io.tapstate.adapters.mongostore.SystemCollections;
 import io.tapstate.control.core.MonitorError;
@@ -43,6 +44,7 @@ import org.springframework.context.annotation.Configuration;
 class ClearingStopKeepsItsDefinitionIT {
     private static final Duration BOUND = Duration.ofSeconds(45);
     private static final String PIPELINE = "clearing_pipeline";
+    private static final String SNAPSHOT_PATH = "/api/pipelines/" + PIPELINE + "/snapshot";
     private static final String STOP_PATH = "/api/pipelines/" + PIPELINE + ":stop";
     private static final String PAUSE_PATH = "/api/pipelines/" + PIPELINE + ":pause";
     private static final String PIPELINE_FILE = PIPELINE + ".tap.yml";
@@ -63,9 +65,9 @@ class ClearingStopKeepsItsDefinitionIT {
         var source = EndpointAddress.uri(fixture.source().toString());
         var target = EndpointAddress.uri(fixture.target().toString());
         Files.createDirectory(directory.resolve("cli-home"));
-        try (var mongo = ClearStateCompletionInterleaving.startMongo("--setParameter", "enableTestCommands=1");
+        try (var mongo = ClearStateCompletionInterleaving.startMongo();
                 var storage = PreparedNativeStore.createOn(mongo);
-                var server = InProcessServer.startPrepared(storage);
+                var server = InProcessServer.startPrepared(storage, List.of("--spring.main.sources=" + SnapshotCommands.class.getName()));
                 var config = inspection(storage)) {
             var control = startFixture(storage, server, fixture);
             var original = Map.of("orders", new TableSnapshot(1, 1L, 100, true));
@@ -83,7 +85,7 @@ class ClearingStopKeepsItsDefinitionIT {
             assertThat(files.fetch(target, "orders", Map.of("id", 5L))).isPresent();
 
             files.seed(target, "orders", List.of());
-            assertSnapshotOverlappingClearingStart(server, config, control, storage, directory.resolve("cli-home"), replacement);
+            assertSnapshotOverlappingClearingStart(server, config, control, directory.resolve("cli-home"), replacement);
             driveUntil(server, control, "the second replacement load to land",
                     () -> files.count(target, "orders") == 2 && control.snapshotTables(PIPELINE).equals(replacement));
             assertThat(files.count(target, "orders")).isEqualTo(2);
@@ -91,28 +93,42 @@ class ClearingStopKeepsItsDefinitionIT {
     }
 
     private static void assertSnapshotOverlappingClearingStart(InProcessServer server, MongoConfigurationDomain config,
-            ControlPlane control, PreparedNativeStore storage, Path home, Map<String, TableSnapshot> previous) throws Exception {
-        try (var mongo = MongoClients.create(storage.cacheUri())) {
-            var admin = mongo.getDatabase("admin");
-            String namespace = storage.cacheDatabase() + "." + SystemCollections.CACHE_PIPELINE_OBSERVATION.collectionName();
-            var delay = new Document("failCommands", List.of("find")).append("namespace", namespace)
-                    .append("blockConnection", true).append("blockTimeMS", 10_000);
-            long entered = admin.runCommand(new Document("configureFailPoint", "failCommand")
-                    .append("mode", new Document("times", 1)).append("data", delay)).get("count", Number.class).longValue();
-            try {
-                var read = CompletableFuture.supplyAsync(() -> control.sourceResponse("GET",
-                        "/api/pipelines/" + PIPELINE + "/snapshot?view=current", null, null));
-                admin.runCommand(new Document("waitForFailPoint", "failCommand")
-                        .append("timesEntered", entered + 1).append("maxTimeMS", BOUND.toMillis()));
-                assertSnapshotDuringClearingStart(server, config, control, home, previous);
-                assertThat(read).as("the current snapshot was still reading CACHE at Start admission").isNotDone();
-                var response = read.get(BOUND.toSeconds(), TimeUnit.SECONDS);
-                assertThat(response.statusCode()).isEqualTo(200);
-                assertThat(response.body()).isEqualTo("{\"pipelineId\":\"" + PIPELINE
-                        + "\",\"snapshot\":{},\"snapshotView\":\"current\"}");
-            } finally {
-                admin.runCommand(new Document("configureFailPoint", "failCommand").append("mode", "off"));
-            }
+            ControlPlane control, Path home, Map<String, TableSnapshot> previous) throws Exception {
+        var gate = new MongoFindGate(SystemCollections.CACHE_PIPELINE_OBSERVATION.collectionName());
+        SnapshotCommands.NEXT_READ.set(gate);
+        // The request spans two CLI processes that can each wait up to two minutes.
+        var read = CompletableFuture.supplyAsync(() -> control.sourceResponse("GET",
+                SNAPSHOT_PATH + "?view=current", null, null, Duration.ofMinutes(8)));
+        try {
+            assertThat(gate.awaitEntry(BOUND)).as("the current snapshot reached its CACHE find").isTrue();
+            assertSnapshotDuringClearingStart(server, config, control, home, previous);
+            assertThat(read).as("the current snapshot was still reading CACHE at Start admission").isNotDone();
+        } finally {
+            SnapshotCommands.NEXT_READ.set(null);
+            gate.release();
+        }
+        var response = read.get(BOUND.toSeconds(), TimeUnit.SECONDS);
+        assertThat(response.statusCode()).isEqualTo(200);
+        assertThat(response.body()).isEqualTo("{\"pipelineId\":\"" + PIPELINE
+                + "\",\"snapshot\":{},\"snapshotView\":\"current\"}");
+    }
+
+    @Configuration(proxyBeanMethods = false)
+    public static class SnapshotCommands {
+        private static final AtomicReference<MongoFindGate> NEXT_READ = new AtomicReference<>();
+
+        @Bean FilterRegistrationBean<Filter> gateSnapshotRead() {
+            var registration = new FilterRegistrationBean<Filter>((request, response, chain) -> {
+                var gate = "current".equals(request.getParameter("view")) ? NEXT_READ.getAndSet(null) : null;
+                if (gate == null) {
+                    chain.doFilter(request, response);
+                } else {
+                    gate.doFilter(request, response, chain);
+                }
+            });
+            registration.addUrlPatterns(SNAPSHOT_PATH);
+            registration.setOrder(Integer.MIN_VALUE);
+            return registration;
         }
     }
 
