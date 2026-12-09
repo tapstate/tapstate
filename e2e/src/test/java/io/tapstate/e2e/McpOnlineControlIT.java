@@ -16,6 +16,7 @@ import org.slf4j.LoggerFactory;
 
 import java.io.BufferedReader;
 import java.io.IOException;
+import java.io.OutputStream;
 import java.io.OutputStreamWriter;
 import java.io.UncheckedIOException;
 import java.io.Writer;
@@ -230,9 +231,13 @@ class McpOnlineControlIT {
         AtomicBoolean watchdogTerminatedChild = new AtomicBoolean();
         var watchdog = Executors.newSingleThreadScheduledExecutor();
         try {
-            try (BufferedReader output = process.inputReader(StandardCharsets.UTF_8);
+            try (Writer input = process.outputWriter(StandardCharsets.UTF_8);
+                    BufferedReader output = process.inputReader(StandardCharsets.UTF_8);
                     McpProcessCleanup cleanup = new McpProcessCleanup(process)) {
                 assertThat(receive(output).get("ready")).isEqualTo(true);
+                send(input, """
+                        {"jsonrpc":"2.0","id":1,"method":"tools/list"}
+                        """);
                 watchdog.schedule(() -> {
                     watchdogTerminatedChild.set(true);
                     process.destroyForcibly();
@@ -254,10 +259,10 @@ class McpOnlineControlIT {
     }
 
     public static final class StalledMcpChild {
-        public static void main(String[] arguments) throws InterruptedException {
+        public static void main(String[] arguments) throws IOException {
             System.out.println("{\"ready\":true}");
             System.out.flush();
-            Thread.sleep(Duration.ofSeconds(30));
+            System.in.transferTo(OutputStream.nullOutputStream());
         }
     }
 
