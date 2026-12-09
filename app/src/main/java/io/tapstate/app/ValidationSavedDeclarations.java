@@ -16,6 +16,9 @@ import java.util.*;
  */
 final class ValidationSavedDeclarations {
     private static final long MAX_DECLARATION_BYTES = 8L * 1024 * 1024;
+    private final Map<String,io.tapstate.core.sql.JoinPlan> joins = new HashMap<>();
+    void bindJoins(Map<String,io.tapstate.core.sql.JoinPlan> plans) { joins.putAll(plans); }
+    io.tapstate.core.sql.JoinPlan join(String mapping) { return joins.get(mapping); }
     private final ValidationTaskStore.Inputs original;
     private final ReadOnlyArtifactSnapshot artifacts;
     private final Map<String, ValidationDeclarations.Inspection> mappings;

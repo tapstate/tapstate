@@ -33,14 +33,28 @@ final class ValidationOperatorCompiler {
             var output = selected.output(draft.outputId());
             var inputs = scope.inputs(draft.mappingId());
             var nest=ValidationNestPreflight.declare(output,draft,selected.artifacts()).orElse(null);
+            var join=scope.join(draft.mappingId());
+            var aliases=join==null?null:ValidationSelectedDeclarations.physicalAliases(output,
+                    ValidationSelectedDeclarations.singleOperator(output).orElseThrow(),selected.artifacts()).orElseThrow();
+            boolean union=ValidationSelectedDeclarations.singleOperator(output).map(step->step.body() instanceof TransformBody.Union).orElse(false);
+            boolean linear=nest==null && join==null && !union;
+            if (union && (scope.method()==ValidationMethod.FULL_COLUMN || output.routes().size()<2
+                    || output.routes().size()>4 || inputs.size()!=output.routes().size()+1))return null;
             if (inputs.size()<2 || !output.pending().isEmpty()) return null;
-            if (nest==null && (inputs.size()!=2 || output.routes().size()!=1)) return null;
-            if (nest==null && output.steps().values().stream().anyMatch(step -> !(step.body() instanceof TransformBody.MapProjection
+            if (linear && (inputs.size()!=2 || output.routes().size()!=1)) return null;
+            if (linear && output.steps().values().stream().anyMatch(step -> !(step.body() instanceof TransformBody.MapProjection
                     || step.body() instanceof TransformBody.Filter))) return null;
-            if (nest==null) ValidationLinearRules.compile(output,ValidationOperatorProgram.LIMITS);
+            if (linear) ValidationLinearRules.compile(output,ValidationOperatorProgram.LIMITS);
             var confirmed = confirmations.get(draft.mappingId());
             if (!preservesIdentity(scope,output,draft,inputs.getFirst(),confirmed)) return null;
             boolean preservesRoots = output.steps().values().stream().noneMatch(step -> step.body() instanceof TransformBody.Filter);
+            if(union)preservesRoots=output.sync().writeMode()==WriteMode.APPEND;
+            if (join!=null) {
+                var fact=join.factSource();
+                if (scope.relations(draft.mappingId()).relations().stream().anyMatch(rel->!fact.declared().equals(rel.parentAlias()))) return null;
+                if (confirmed!=null && confirmed.fields().stream().anyMatch(pair->!pair.target().equals(join.publishedAs(fact.name(),pair.source()))))return null;
+                preservesRoots=scope.relations(draft.mappingId()).relations().stream().allMatch(rel->"LEFT".equals(rel.direction()));
+            }
             var source = side(scope,draft.source(),inputs.getFirst(),count && preservesRoots,
                     count ? null : confirmed.fields().stream().map(ValidationTaskCompiler.Pair::source).toList());
             var target = side(scope,draft.target(),inputs.getLast(),count,
@@ -51,19 +65,40 @@ final class ValidationOperatorCompiler {
             var keys = count ? List.<ValidationOperatorBinding.Component>of() : source.binding.physicalKey().stream()
                     .map(field -> new ValidationOperatorBinding.Component(ValidationOperatorBinding.Origin.FIELD,null,field)).toList();
             var relations = new ArrayList<ValidationOperatorBinding.Relation>();
-            if (nest!=null && !count) {
+            var branches=new ArrayList<ValidationOperatorBinding.Branch>();
+            if (union) {
+                for(var route:output.routes()) {
+                    if(route.table()==null || !io.tapstate.core.model.TableRename.apply(route.table(),output.sync().rename())
+                            .equals(draft.target().table()))return null;
+                    if(route.source().equals(draft.source().sourceId()) && route.table().equals(draft.source().table()))continue;
+                    var resource=StoredArtifacts.requireSource(selected.artifacts(),route.source());
+                    if(!SourceTableSelection.selectsTableName(resource,route.table()))return null;
+                    var table=ValidationSelectedDeclarations.table(route.source(),resource,route.table());
+                    var facts=inputs.stream().filter(input->input.sourceId().equals(route.source()) && input.table().equals(route.table())
+                            && !input.role().equals("TARGET")).findFirst().orElse(null);
+                    if (facts==null)return null;
+                    var part=side(scope,table,facts,count && preservesRoots,count && preservesRoots?null:
+                            source.binding.physicalKey().stream().map(field->field.path().getFirst()).toList());
+                    if (part==null || part.binding.strategy()!=source.binding.strategy()
+                            || !part.binding.physicalKey().equals(source.binding.physicalKey()))return null;
+                    branches.add(new ValidationOperatorBinding.Branch(part.table,part.binding));
+                }
+                if(branches.isEmpty())return null;
+            }
+            if (!union && !linear && (!count || !preservesRoots)) {
+                var tables = nest!=null?nest.inputs():aliases;
                 var evidence=scope.relations(draft.mappingId());
                 if (evidence==null || !evidence.findings().isEmpty()) return null;
                 var paths=new HashMap<List<String>,String>();
                 for (var relation : evidence.relations()) {
-                    if (!relation.shape().equals("ARRAY") && !relation.shape().equals("OBJECT")) return null;
-                    var table=nest.inputs().get(relation.alias());
+                    if (!relation.shape().equals("ARRAY") && !relation.shape().equals("OBJECT") && !relation.shape().equals("JOIN")) return null;
+                    var table=tables.get(relation.alias());
                     var facts=inputs.stream().filter(item->item.sourceId().equals(table.sourceId()) && item.table().equals(table.table())
                             && !item.role().equals("TARGET")).findFirst().orElse(null);
                     if (facts==null || relation.physicalIdentity().isEmpty()) return null;
                     var child=side(scope,table,facts,false,relation.physicalIdentity());
                     if (child==null) return null;
-                    var parent=scope.operatorModel(nest.inputs().get(relation.parentAlias()));
+                    var parent=scope.operatorModel(tables.get(relation.parentAlias()));
                     var parentFields=ValidationKeyMetadata.describe(parent.model().model()).fields();
                     var childFields=ValidationKeyMetadata.describe(scope.operatorModel(table).model().model()).fields();
                     var member=relation.memberIdentity().stream().map(childFields::get).toList();
@@ -80,7 +115,7 @@ final class ValidationOperatorCompiler {
                             sourceKey,member,member,child.binding.artifactHash(),child.binding.capabilityHash(),child.binding.physicalKey()));
                 }
             }
-            var binding = new ValidationOperatorBinding(source.binding,target.binding,keys,relations,rules);
+            var binding = new ValidationOperatorBinding(source.binding,target.binding,keys,relations,rules,branches);
             mappings.put(draft.mappingId(),new ValidationTaskSpec.Mapping(draft.mappingId(),draft.outputKind(),
                     draft.outputId(),source.table,target.table,null,binding));
         }
@@ -118,7 +153,7 @@ final class ValidationOperatorCompiler {
         var explicit=output.sync().matchFieldsForTable(draft.target().table());
         if (explicit.isPresent() && !projected.equals(explicit.get()))return false;
         return confirmed==null || primary.equals(confirmed.fields().stream().map(ValidationTaskCompiler.Pair::source).toList())
-                && projected.equals(confirmed.fields().stream().map(ValidationTaskCompiler.Pair::target).toList());
+                && (scope.join(draft.mappingId())!=null || projected.equals(confirmed.fields().stream().map(ValidationTaskCompiler.Pair::target).toList()));
     }
 
     private record Side(ValidationTaskSpec.Table table,ValidationOperatorBinding.Side binding) {}

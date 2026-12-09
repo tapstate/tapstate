@@ -135,6 +135,12 @@ public record ValidationTaskSpec(String pipelineId, Map<String, String> dependen
                 }
             }
             if (mapping.operator() != null) {
+                var branches = new HashSet<List<Object>>();
+                branches.add(List.of(mapping.source().sourceId(),tableIdentity(mapping.source())));
+                for (var branch : mapping.operator().branches()) {
+                    if (!dependencyHashes.containsKey(branch.table().sourceId())
+                            || !branches.add(List.of(branch.table().sourceId(),tableIdentity(branch.table())))) throw ValidationError.invalid("spec.operator.branchScope");
+                }
                 for (var relation : mapping.operator().relations()) {
                     if (!dependencyHashes.containsKey(relation.source().sourceId()))
                         throw ValidationError.invalid("spec.operator.unpinnedSource");
@@ -201,7 +207,7 @@ public record ValidationTaskSpec(String pipelineId, Map<String, String> dependen
                     }
                 }
                 for (var mapping : mappings) {
-                    if (mapping.operator() != null) mapping.operator().writeDistinctPhysicalKeys(data, mapping.mappingId());
+                    if (mapping.operator() != null) mapping.operator().writeExtensions(data, mapping.mappingId());
                 }
             }
             return HexFormat.of().formatHex(digest.digest());
@@ -236,7 +242,7 @@ public record ValidationTaskSpec(String pipelineId, Map<String, String> dependen
         };
         try (var data = new DataOutputStream(counter)) {
             mapping.operator().write(data);
-            mapping.operator().writeDistinctPhysicalKeys(data, mapping.mappingId());
+            mapping.operator().writeExtensions(data, mapping.mappingId());
             return counter.bytes;
         } catch (IOException impossible) {
             throw new IllegalStateException("validation binding could not be counted", impossible);

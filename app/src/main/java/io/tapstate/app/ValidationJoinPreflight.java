@@ -36,6 +36,11 @@ final class ValidationJoinPreflight {
 
     static ValidationRelationEvidence inspect(Step.Inline step, ValidationTaskSpec.Mapping mapping,
             Map<String, ValidationTaskSpec.Table> inputs, Map<String, Model> observed) {
+        return inspect(step,mapping,inputs,observed,ignored -> {});
+    }
+
+    static ValidationRelationEvidence inspect(Step.Inline step, ValidationTaskSpec.Mapping mapping,
+            Map<String, ValidationTaskSpec.Table> inputs, Map<String, Model> observed, java.util.function.Consumer<JoinPlan> compiled) {
         var findings = new ArrayList<ValidationEvaluation.Finding>();
         var relations = new ArrayList<ValidationEvaluation.Relation>();
         if (!(step.body() instanceof TransformBody.Join join) || !observed.keySet().equals(inputs.keySet())) {
@@ -84,6 +89,7 @@ final class ValidationJoinPreflight {
             findings.add(unverified(step.id(), "join.factKey"));
         }
         visit(step.id(), plan.from(), inputs, observed, relations, findings);
+        if (findings.isEmpty()) compiled.accept(plan);
         return new ValidationRelationEvidence(relations,findings);
     }
 

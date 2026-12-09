@@ -113,7 +113,13 @@ public final class ValidationFullScan {
                 ValidationRoot root;
                 try(var pair=next.orElseThrow()) {
                     var source=pair.source();var target=pair.target();
-                    source.ifPresent(group->physical(group.key().physical(),declared.source()));
+                    source.ifPresent(group->{
+                        var actual=group.key().physical();
+                        if(declared.operator()!=null && declared.operator().branches().stream().anyMatch(branch ->
+                                matches(actual,branch.table()) && actual.keyFields().equals(branch.read().physicalKey().stream()
+                                        .map(ValidationKeyBinding.Component::path).toList())))return;
+                        physical(actual,declared.source());
+                    });
                     target.ifPresent(group->physical(group.key().physical(),declared.target()));
                     var key=source.isPresent()?source.orElseThrow().key().comparison():target.orElseThrow().key().comparison();
                     root=new ValidationRoot(declared.mappingId(),declared.outputId(),key,List.of());
@@ -141,8 +147,11 @@ public final class ValidationFullScan {
         check();publish.accept(result);check();
     }
     private static void physical(ValidationPhysicalIdentity actual,ValidationTaskSpec.Table expected) {
-        if(!actual.sourceId().equals(expected.sourceId())||!Objects.equals(actual.database(),expected.database())
-                ||!Objects.equals(actual.schema(),expected.schema())||!actual.table().equals(expected.table()))throw invalid("physicalTable");
+        if(!matches(actual,expected))throw invalid("physicalTable");
+    }
+    private static boolean matches(ValidationPhysicalIdentity actual,ValidationTaskSpec.Table expected) {
+        return actual.sourceId().equals(expected.sourceId()) && Objects.equals(actual.database(),expected.database())
+                && Objects.equals(actual.schema(),expected.schema()) && actual.table().equals(expected.table());
     }
     private void record(Throwable failed){failure.record(failed);ValidationFailureLatch.addContext(failure.get(),failed);}
     private void throwFailure(){if(failure.get() instanceof Error fatal)throw fatal;if(failure.get() instanceof RuntimeException failed)throw failed;}

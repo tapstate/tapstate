@@ -34,6 +34,7 @@ final class NativeValidationPdkRows implements NativeValidationFullJob.Plan {
     private Map<String,ConnectorRef> artifacts;
     private final List<ValidationFullScan.Mapping> mappings;
     private final long sortBytes;
+    private final Map<String,ValidationJoinProgram> joins=new HashMap<>();
     private final Map<String,ValidationNestedProgram> trees=new HashMap<>();
     private final Map<String,ValidationLinearRules> programs;
     private final Set<Read> reads=new HashSet<>();
@@ -59,7 +60,9 @@ final class NativeValidationPdkRows implements NativeValidationFullJob.Plan {
         var mappings=new ArrayList<ValidationFullScan.Mapping>();
         for(int index=0;index<declarations.size();index++){
             int selected=index;var declared=declarations.get(index);requireStaticScope(saved,declared);
-            if (declared.mapping().operator()!=null && !programs.containsKey(declared.mapping().mappingId()))
+            var join=saved.join(declared.mapping().mappingId());
+            if(join!=null) joins.put(declared.mapping().mappingId(),new ValidationJoinProgram(join,declared.mapping().operator()));
+            else if (declared.mapping().operator()!=null && declared.mapping().operator().branches().isEmpty() && !programs.containsKey(declared.mapping().mappingId()))
                 trees.put(declared.mapping().mappingId(),new ValidationNestedProgram(saved,declared.mapping()));
             var keys=ValidationOperatorProgram.keys(declared.mapping());
             if (!keys.deferred()) requireKeyDomains(keys);
@@ -80,6 +83,9 @@ final class NativeValidationPdkRows implements NativeValidationFullJob.Plan {
         for(var declared:declarations) {
             var op=declared.mapping().operator();
             if(op==null)continue;
+            long branches=0;
+            for(var branch:op.branches())branches=Math.addExact(branches,rowReadBytes(artifacts.get(branch.table().sourceId())));
+            peak=Math.max(peak,branches);
             var depths=new HashMap<String,Long>();
             for(var relation:op.relations()){
                 long amount=Math.addExact(relation.parentId()==null?0:depths.get(relation.parentId()),rowReadBytes(artifacts.get(relation.source().sourceId())));
@@ -203,6 +209,23 @@ final class NativeValidationPdkRows implements NativeValidationFullJob.Plan {
         var mapping=declarations.get(index).mapping();var side=source?mapping.source():mapping.target();
         var keys=keyBinding(current.keys(),source);
         ValidationRowCursor rows=reader(index,source,guard);
+        if(source && mapping.operator()!=null && !mapping.operator().branches().isEmpty()) {
+            var branches=new ArrayList<ValidationUnionRows.Input>();
+            branches.add(new ValidationUnionRows.Input(side,keys,rows));
+            try {
+                for(var branch:mapping.operator().branches()){
+                    var table=branch.table();
+                    var physical=new ValidationKeyBinding("union",branch.read().physicalKey(),Set.of(),ROW);
+                    branches.add(new ValidationUnionRows.Input(table,physical,branch(table,physical,guard)));
+                }
+                var union=new ValidationUnionRows(branches,declarations.get(index).sync().writeMode()!=io.tapstate.core.model.WriteMode.APPEND,
+                        ()->{require();guard.run();});
+                return new ValidationOrderedGroups(UUID.randomUUID().toString(),union,unused->union.key(),ROW.bytes(),clock);
+            }catch(RuntimeException|Error failed){
+                for(var input:branches)try{input.cursor().close();}catch(RuntimeException|Error cleanup){record(cleanup);}
+                throw failed;
+            }
+        }
         if(sortLocally)rows=new ValidationSortedRows(rows,row->boundForSide(keys,row,source),ROW,
                 ()->{require();guard.run();},ValidationSortedRows.CHUNK_BYTES);
         return new ValidationOrderedGroups(UUID.randomUUID().toString(),rows,row->{
@@ -243,6 +266,26 @@ final class NativeValidationPdkRows implements NativeValidationFullJob.Plan {
             throwFailure();
             if (failed instanceof RuntimeException runtime) throw tableFailure(runtime, side(source));
             throw (Error) failed;
+        }finally{read.opened();}
+    }
+
+    private ValidationRowCursor branch(ValidationTaskSpec.Table table,ValidationKeyBinding key,Runnable guard){
+        var source=resource(table);
+        var ref=artifact(source);
+        var read=admit(rowReadBytes(ref),ValidationTableFailure.Side.SOURCE);
+        ValidationReadHandle raw=null;
+        try{
+            raw=PdkValidationReads.scan(connection(table,source),ref,CanonicalHash.of(source),table.table(),binding(table),
+                    key.components(),false,()->{require();guard.run();},original.resources().queryExecutor(),original.resources().decodeExecutor(),2,ROW);
+            var handle=raw;
+            read.attach(handle::close,handle.workersExited(),handle.rowsReleased(),PdkValidationReads.cleanupCompleted(handle));
+            return new ValidationRowCursor(){
+                public Optional<Row> next(){require();guard.run();return handle.next();}
+                public void close(){read.close();}
+            };
+        }catch(RuntimeException|Error failed){
+            if(raw==null)read.unopened();
+            read.close();throw failed;
         }finally{read.opened();}
     }
 
@@ -298,6 +341,17 @@ final class NativeValidationPdkRows implements NativeValidationFullJob.Plan {
             var tree=trees.get(mapping.mappingId());
             if(tree!=null)return tree.check(observation,ordered,original.spec().method(),clock,()->{require();guard.run();},
                     (relation,key)->relation(relation,key,guard),generated);
+            var join=joins.get(mapping.mappingId());
+            if(join!=null)return ValidationOperatorScan.check(observation,original.spec().method(),ordered,
+                    new ValidationRootCheck.Limits(256L*1024,256,256,128,2),
+                    source->join.classify(observation,source.key().physical(),source.sampleValues(),
+                            (relation,key)->relation(relation,key,guard),clock,()->{require();guard.run();}),
+                    ()->{require();guard.run();},(pair,result)->{
+                        result.comparisonRule(mapping.operator().rules().getLast().stepId());
+                        if(full())ValidationFieldCheck.check(observation,List.of(),pair.source().working(),pair.target().working(),
+                                pair.sourceSample(),pair.targetSample(),Optional.empty(),String::equals,
+                                new ValidationValueComparison.TraversalLimits(ROW,100000),result);
+                    });
             var program=programs.get(mapping.mappingId());
             if (program!=null) {
                 var identity=new ValidationLinearRules.Identity(observation.run(),mapping.mappingId(),mapping.outputId(),

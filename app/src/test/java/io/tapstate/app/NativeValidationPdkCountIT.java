@@ -117,17 +117,32 @@ class NativeValidationPdkCountIT {
     @org.junit.jupiter.params.provider.EnumSource(value=ValidationMethod.class, names={"COUNT","UNIQUE_KEY","FULL_COLUMN"})
     @Timeout(180)
     void isolatedFilterMapUsesSavedOperatorBindingsAndIndependentNativeTarget(ValidationMethod method) throws Exception {
-        verifyOperators(method,false);
+        verifyOperators(method,false,null);
     }
 
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.EnumSource(value=ValidationMethod.class, names={"COUNT","UNIQUE_KEY","FULL_COLUMN"})
     @Timeout(180)
     void isolatedNestedArraysReadEachPhysicalRelationship(ValidationMethod method) throws Exception {
-        verifyOperators(method,true);
+        verifyOperators(method,true,null);
     }
 
-    private static void verifyOperators(ValidationMethod method, boolean nested) throws Exception {
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.EnumSource(value=ValidationMethod.class, names={"COUNT","UNIQUE_KEY","FULL_COLUMN"})
+    @Timeout(180)
+    void isolatedInnerJoinRecomputesParticipation(ValidationMethod method) throws Exception {
+        verifyOperators(method,false,"INNER");
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.EnumSource(value=ValidationMethod.class, names={"COUNT","UNIQUE_KEY"})
+    @Timeout(180)
+    void isolatedUnionCombinesOverlappingUpsertIdentities(ValidationMethod method) throws Exception {
+        verifyOperators(method,false,"UNION");
+    }
+
+    private static void verifyOperators(ValidationMethod method, boolean nested, String join) throws Exception {
+        boolean union="UNION".equals(join);
         var artifact = artifact("mongodb");
         try (var f = new NativeValidationOwnerReservationsIT.Fixture();
              var runs = new NativeValidationRuns(f.owners, f.resources, f.process, f.timers);
@@ -136,10 +151,16 @@ class NativeValidationPdkCountIT {
             assertThat(f.configuration.operatorValidationWritesEnabled()).isFalse();
             var sourceDb = "linear_src_" + f.suffix;
             var input = new SourceResource("input",null,"mongodb",Map.of("uri",MONGO.getReplicaSetUrl(sourceDb),"isUri",true),
-                    SourceMode.SNAPSHOT,nested ? List.of(TableRef.literal("orders"),TableRef.literal("items"),TableRef.literal("parts"),
+                    SourceMode.SNAPSHOT,join!=null?List.of(TableRef.literal("orders"),TableRef.literal("items")):nested ? List.of(TableRef.literal("orders"),TableRef.literal("items"),TableRef.literal("parts"),
                             TableRef.literal("tags")) : List.of(TableRef.literal("orders")),null,null);
             var sourceRows = f.raw.getDatabase(sourceDb).getCollection("orders");
-            if (nested) {
+            if (union) {
+                sourceRows.insertMany(List.of(new Document("_id",1L),new Document("_id",2L)));
+                f.raw.getDatabase(sourceDb).getCollection("items").insertMany(List.of(new Document("_id",2L),new Document("_id",3L)));
+            } else if (join!=null) {
+                sourceRows.insertMany(List.of(new Document("_id",1L).append("item_id",11L),new Document("_id",2L).append("item_id",12L)));
+                f.raw.getDatabase(sourceDb).getCollection("items").insertOne(new Document("_id",11L).append("amount",349L));
+            } else if (nested) {
                 var db=f.raw.getDatabase(sourceDb);
                 sourceRows.insertOne(new Document("_id",102L));
                 db.getCollection("items").insertMany(List.of(new Document("_id",11L).append("order_id",102L),
@@ -152,7 +173,10 @@ class NativeValidationPdkCountIT {
             var database = "linear_" + f.suffix;
             var target = new SourceResource("dest", null, "mongodb", Map.of("uri", MONGO.getReplicaSetUrl(database),
                     "isUri", true), null, null, null, null);
-            if (nested) {
+            if(join!=null) {
+                f.raw.getDatabase(database).getCollection("orders").insertMany(List.of(
+                        new Document("_id",1L).append("price",999L),new Document("_id",2L).append("price",null)));
+            } else if (nested) {
                 var items=List.of(new Document("_id",12L).append("order_id",102L).append("parts",List.of(
                                 new Document("_id",502L).append("item_id",12L).append("amount",22L))),
                         new Document("_id",11L).append("order_id",102L).append("parts",List.of(
@@ -161,7 +185,27 @@ class NativeValidationPdkCountIT {
                         .append("tags",List.of(new Document("_id",77L).append("order_id",102L))));
             } else f.raw.getDatabase(database).getCollection("orders").insertMany(List.of(
                     new Document("_id", 349L).append("price", 999L), new Document("_id", 351L).append("price", 351L)));
-            var pipeline = (PipelineResource) new io.tapstate.core.dsl.DslParser().parse(nested ? """
+            var pipeline = (PipelineResource) new io.tapstate.core.dsl.DslParser().parse(union ? """
+                    version: tapstate/v1
+                    kind: pipeline
+                    id: flow
+                    source: input
+                    transforms:
+                      - { id: merged, type: union, from: [input.orders, input.items] }
+                    serve: { from: merged, sync: [{ id: out, source: dest, rename: { map: { items: orders } } }] }
+                    """ : join!=null ? """
+                    version: tapstate/v1
+                    kind: pipeline
+                    id: flow
+                    source: input
+                    transforms:
+                      - id: assembled
+                        type: join
+                        engine: builtin
+                        from: { o: input.orders, i: input.items }
+                        sql: 'SELECT o._id, i.amount AS price FROM o %s JOIN i ON o.item_id = i._id'
+                    serve: { from: assembled, sync: [{ id: out, source: dest }] }
+                    """.formatted(join) : nested ? """
                     version: tapstate/v1
                     kind: pipeline
                     id: flow
@@ -214,7 +258,7 @@ class NativeValidationPdkCountIT {
             ValidationTaskStore.Update update;
             try (var permit=io.tapstate.adapters.mongostore.IsolatedValidationWrites.open(MONGO,f.suffix,f.configuration,f.cache)) {
                 var metadata = new NativeValidationMetadata(f.configuration,f.resources,id->artifact,Clock.systemUTC(),()->schemas);
-                if (!nested && count) {
+                if (!nested && join==null && count) {
                     var collapsed = (PipelineResource) new io.tapstate.core.dsl.DslParser().parse("""
                             version: tapstate/v1
                             kind: pipeline
@@ -267,11 +311,11 @@ class NativeValidationPdkCountIT {
                 if (count) {
                 assertThat(report.rootCount()).isZero();
                 assertThat(report.counts()).singleElement().satisfies(check -> {
-                    assertThat(check.sourceCount()).isEqualTo(nested?1:3);
+                    assertThat(check.sourceCount()).isEqualTo(union ? 3 : nested || join!=null?1:3);
                     assertThat(check.targetCount()).isEqualTo(nested?1:2);
                 });
                 } else {
-                    assertThat(report.rootCount()).isEqualTo(nested ? (method==ValidationMethod.UNIQUE_KEY ? 0 : 1) : method==ValidationMethod.UNIQUE_KEY ? 3 : 4);
+                    assertThat(report.rootCount()).isEqualTo(join!=null ? (method==ValidationMethod.UNIQUE_KEY ? 1 : 2) : nested ? (method==ValidationMethod.UNIQUE_KEY ? 0 : 1) : method==ValidationMethod.UNIQUE_KEY ? 3 : 4);
                     var differences=f.raw.getDatabase(f.configName).getCollection("validation_differences").find().into(new ArrayList<>());
                     assertThat(differences).hasSize((int)report.rootCount());
                     boolean sawValue=false;

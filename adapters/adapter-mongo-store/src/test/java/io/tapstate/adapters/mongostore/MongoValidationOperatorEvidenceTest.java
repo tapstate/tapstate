@@ -31,6 +31,27 @@ class MongoValidationOperatorEvidenceTest {
     private static final String HASH = "a".repeat(64);
 
     @Test
+    void optionalUnionInputsPinPhysicalTableArtifactAndKeysWithoutChangingSingleSourceBytes() throws IOException {
+        var direct=MongoValidationTaskCodec.snapshot(legacyTask(),"cluster").comparison();
+        var task=comparison(direct,ValidationOperatorBinding.Origin.DECLARATION);
+        var mapping=task.mappings().getFirst();
+        var binding=mapping.operator();
+        var source=mapping.source();
+        var branch=new ValidationTaskSpec.Table("other",source.sourceId(),source.database(),source.schema(),"extra","model","codec");
+        var operator=new ValidationOperatorBinding(binding.source(),binding.target(),binding.comparisonKey(),binding.relations(),
+                binding.rules(),List.of(new ValidationOperatorBinding.Branch(branch,binding.source())));
+        var combined=new ValidationTaskSpec(task.pipelineId(),task.dependencyHashes(),task.mappingRevision(),task.comparisonRulesVersion(),
+                List.of(new ValidationTaskSpec.Mapping(mapping.mappingId(),mapping.outputKind(),mapping.outputId(),source,mapping.target(),null,operator)));
+        var row=MongoValidationTaskCodec.comparison(combined);
+        assertThat(MongoValidationTaskCodec.comparison(copy(row))).isEqualTo(combined);
+        assertThat(task.fingerprint()).isNotEqualTo(combined.fingerprint());
+        assertThat(MongoValidationTaskCodec.comparison(task).toJson()).doesNotContain("branches");
+        row.getList("mappings",Document.class).getFirst().get("operator",Document.class)
+                .getList("branches",Document.class).getFirst().get("read",Document.class).put("artifactHash","b".repeat(64));
+        unreadable(()->MongoValidationTaskCodec.comparison(row));
+    }
+
+    @Test
     void readsV3ConfigurationAndRunSnapshotsButTaskBirthCannotWriteV3() throws IOException {
         var witness = legacyTask();
         var original = MongoValidationTaskCodec.snapshot(witness, "cluster");

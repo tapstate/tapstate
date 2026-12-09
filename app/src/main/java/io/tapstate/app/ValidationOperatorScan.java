@@ -16,6 +16,16 @@ final class ValidationOperatorScan {
 
     static long count(ValidationRowCursor cursor, ValidationKeyBinding physical, ValidationLinearRules rules,
                       String table, Runnable guard) {
+        return fold(cursor,physical,table,guard,row->{
+            if (rules==null) return 1;
+            var evaluated=rules.evaluate(row,guard);
+            if (evaluated.problem()!=null) throw new TapstateException(ValidationError.READ_FAILED,Map.of("table",table),null);
+            return evaluated.disposition()==ValidationRelationRows.Disposition.INCLUDED ? 1 : 0;
+        });
+    }
+
+    static long fold(ValidationRowCursor cursor, ValidationKeyBinding physical,String table,Runnable guard,
+                     java.util.function.ToLongFunction<ValidationValues.Row> contribution) {
         long count = 0;
         long ordinal = 0;
         ValidationKey previous = null;
@@ -35,13 +45,7 @@ final class ValidationOperatorScan {
                 var key = bound.key();
                 if (previous != null && previous.compareTo(key) >= 0) throw protocol(table);
                 previous = key;
-                if (rules != null) {
-                    var evaluated = rules.evaluate(values, guard);
-                    if (evaluated.problem() != null)
-                        throw new TapstateException(ValidationError.READ_FAILED, Map.of("table", table), null);
-                    if (evaluated.disposition() == ValidationRelationRows.Disposition.EXCLUDED) continue;
-                }
-                count = add(count, 1);
+                count = add(count, contribution.applyAsLong(values));
             }
         }
     }
@@ -59,6 +63,14 @@ final class ValidationOperatorScan {
     static ValidationRootCheck check(ValidationObservation observation, ValidationMethod method,
             ValidationOrderedMerge.Pair pair, Limits limits, ValidationLinearRules rules,
             ValidationLinearRules.Identity identity, Runnable guard, ValidationRootReader.ContentCheck content) {
+        return check(observation,method,pair,limits,source -> rules.classify(source.sampleValues(),source.key().physical(),
+                observation,identity,guard),guard,content);
+    }
+
+    static ValidationRootCheck check(ValidationObservation observation, ValidationMethod method,
+            ValidationOrderedMerge.Pair pair, Limits limits,
+            java.util.function.Function<ValidationOrderedGroups.Group,ValidationRootReader.Source> classify,
+            Runnable guard, ValidationRootReader.ContentCheck content) {
         guard.run();
         var source = pair.source().orElse(null);
         var target = pair.target().orElse(null);
@@ -71,7 +83,8 @@ final class ValidationOperatorScan {
                 var duplicate = new Finding(Kind.SOURCE_DUPLICATE, whole, Optional.of(new Multiplicity(source.occurrences(), true)));
                 return uncertain(root, duplicate, original, whole, guard);
             }
-            var classified = rules.classify(source.sampleValues(), source.key().physical(), observation, identity, guard);
+            var classified = classify.apply(source);
+            for (var read : classified.evidence().reads()) root.read(Side.SOURCE,read);
             if (!classified.uncertainty().isEmpty())
                 return uncertain(root, classified.uncertainty().getFirst(), original, whole, guard);
             boolean included = classified.row().disposition() == ValidationRelationRows.Disposition.INCLUDED;

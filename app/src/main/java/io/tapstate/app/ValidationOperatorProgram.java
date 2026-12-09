@@ -20,6 +20,10 @@ final class ValidationOperatorProgram {
 
     static List<ValidationOperatorBinding.Rule> rules(ValidationDeclarations.Inspection output, String definition) {
         var single=ValidationSelectedDeclarations.singleOperator(output).orElse(null);
+        if (single!=null && single.body() instanceof TransformBody.Union)
+            return List.of(new ValidationOperatorBinding.Rule(single.id(),"union","union-v1",CanonicalHash.ofText(definition+"/"+single.id())));
+        if (single!=null && single.body() instanceof TransformBody.Join)
+            return List.of(new ValidationOperatorBinding.Rule(single.id(),"join","join-v1",CanonicalHash.ofText(definition+"/"+single.id())));
         if (single!=null && single.body() instanceof TransformBody.Nest)
             return List.of(new ValidationOperatorBinding.Rule(single.id(),"nest","nest-v1",CanonicalHash.ofText(definition+"/"+single.id())));
         if (!output.pending().isEmpty() || output.routes().size() != 1) throw invalid("route");
@@ -50,12 +54,18 @@ final class ValidationOperatorProgram {
             if (!binding.rules().equals(expected)) throw invalid("rules");
             requireSide(mapping.source(), binding.source(), artifacts);
             requireSide(mapping.target(), binding.target(), artifacts);
-            if (ValidationNestPreflight.declare(output,mapping,saved.artifacts()).isPresent()) {
+            if (!binding.branches().isEmpty()) {
+                if (!(ValidationSelectedDeclarations.singleOperator(output).orElseThrow().body() instanceof TransformBody.Union))
+                    throw invalid("unionShape");
+                for(var branch:binding.branches()) requireSide(branch.table(),branch.read(),artifacts);
+                continue;
+            }
+            if (saved.join(mapping.mappingId())!=null || ValidationNestPreflight.declare(output,mapping,saved.artifacts()).isPresent()) {
                 for (var relation : binding.relations()) {
                     var ref=artifacts.get(relation.source().sourceId());
                     if (ref==null || !ref.contentHash().equals(relation.artifactHash())) throw invalid("relationArtifact");
                 }
-                if (saved.original().task().settings().full().method()==ValidationMethod.COUNT
+                if (saved.join(mapping.mappingId())==null && saved.original().task().settings().full().method()==ValidationMethod.COUNT
                         && binding.source().strategy()!=NATIVE_COUNT) throw invalid("nestCount");
                 continue;
             }

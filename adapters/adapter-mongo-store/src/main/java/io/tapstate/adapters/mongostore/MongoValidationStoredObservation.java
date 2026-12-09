@@ -75,9 +75,23 @@ final class MongoValidationStoredObservation {
                 var relation = relation(scope, binding);
                 if (row.get("source") != null) {
                     if (relation == null && Boolean.TRUE.equals(payload.get("noSourceRow"))) throw unreadable();
-                    var identity = sample(document(row, "source"), ValidationRootCheck.Side.SOURCE, reads,
-                            relation == null ? mapping.source() : relation.source(),
-                            relation == null ? binding.source().physicalKey() : relation.sourcePhysicalKey());
+                    var table = relation == null ? mapping.source() : relation.source();
+                    var key = relation == null ? binding.source().physicalKey() : relation.sourcePhysicalKey();
+                    var sample = document(row,"source");
+                    if (relation==null && !binding.branches().isEmpty()) {
+                        var physical=document(sample,"identity");
+                        for (var branch : binding.branches()) {
+                            var candidate=branch.table();
+                            if (candidate.sourceId().equals(physical.get("sourceId")) && candidate.table().equals(physical.get("table"))
+                                    && Objects.equals(candidate.database(),physical.get("database")) && Objects.equals(candidate.schema(),physical.get("schema"))) {
+                                table=candidate;
+                                key=branch.read().physicalKey();
+                                break;
+                            }
+                        }
+                    }
+                    var identity = sample(sample,ValidationRootCheck.Side.SOURCE,reads,table,key);
+                    if(relation==null && !binding.branches().isEmpty() && !identity.identity().actualKey().equals(root.rootKey()))throw unreadable();
                     if (relation != null) {
                         var member = scope.ancestors().getLast().key();
                         if (relation.hasDistinctPhysicalKey()) {

@@ -12,7 +12,21 @@ import static io.tapstate.core.validation.ValidationTaskSpec.text;
 
 /** Facts pinned for one output that requires an operator or an explicitly selected scan. */
 public record ValidationOperatorBinding(Side source, Side target, List<Component> comparisonKey,
-                                        List<Relation> relations, List<Rule> rules) {
+                                        List<Relation> relations, List<Rule> rules, List<Branch> branches) {
+    public ValidationOperatorBinding(Side source, Side target, List<Component> comparisonKey,
+                                     List<Relation> relations, List<Rule> rules) {
+        this(source,target,comparisonKey,relations,rules,List.of());
+    }
+
+    public record Branch(ValidationTaskSpec.Table table, Side read) {
+        public Branch {
+            Objects.requireNonNull(table);
+            Objects.requireNonNull(read);
+            if (read.strategy()==Strategy.ORDERED_SCAN && (read.physicalKey().isEmpty()
+                    || table.modelVersion()==null || table.codecBinding()==null))
+                throw ValidationError.invalid("spec.operator.branchInput");
+        }
+    }
     public static final int MAX_RELATIONS = 64;
     public static final int MAX_RULES = 128;
 
@@ -92,6 +106,7 @@ public record ValidationOperatorBinding(Side source, Side target, List<Component
         Objects.requireNonNull(source);
         Objects.requireNonNull(target);
         comparisonKey = bounded(comparisonKey, ValidationKey.MAX_COMPONENTS, "spec.operator.comparisonKey");
+        branches = bounded(branches, MAX_RELATIONS, "spec.operator.branches");
         relations = bounded(relations, MAX_RELATIONS, "spec.operator.relations");
         rules = bounded(rules, MAX_RULES, "spec.operator.rules");
         var steps = new HashSet<String>();
@@ -108,6 +123,10 @@ public record ValidationOperatorBinding(Side source, Side target, List<Component
     }
 
     void requireFor(ValidationMethod method, ValidationMode mode) {
+        if (method != ValidationMethod.COUNT) for (var branch : branches) {
+            if (branch.read().strategy()!=Strategy.ORDERED_SCAN) throw ValidationError.invalid("spec.operator.branchMethod");
+            compatible(source.physicalKey(),branch.read().physicalKey());
+        }
         if (mode != ValidationMode.FULL) throw ValidationError.invalid("spec.operator.mode");
         if (method != ValidationMethod.COUNT && (comparisonKey.isEmpty()
                 || source.strategy() != Strategy.ORDERED_SCAN || target.strategy() != Strategy.ORDERED_SCAN))
@@ -150,7 +169,16 @@ public record ValidationOperatorBinding(Side source, Side target, List<Component
         }
     }
 
-    void writeDistinctPhysicalKeys(DataOutputStream output, String mappingId) throws IOException {
+    void writeExtensions(DataOutputStream output, String mappingId) throws IOException {
+        if (!branches.isEmpty()) {
+            text(output,"union-inputs-v1");
+            text(output,mappingId);
+            output.writeInt(branches.size());
+            for (var branch : branches) {
+                table(output,branch.table());
+                writeSide(output,branch.read());
+            }
+        }
         for (var relation : relations) {
             if (relation.hasDistinctPhysicalKey()) {
                 text(output, "relation-source-physical-key-v1");

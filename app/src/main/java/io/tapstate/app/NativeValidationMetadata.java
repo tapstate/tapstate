@@ -123,6 +123,7 @@ final class NativeValidationMetadata {
             if (current==null || !comparison.equals(current.comparison()))
                 throw new TapstateException(ValidationError.FULL_BINDING_UNVERIFIED,
                         Map.of("node",comparison.pipelineId(),"field","startup"),null);
+            saved.bindJoins(scope.joins);
         }
     }
 
@@ -172,6 +173,8 @@ final class NativeValidationMetadata {
         private Map<String,Projection> projections=Map.of();
         private final Map<String,ConnectorRef> artifacts=new HashMap<>();private final List<Mapping> results=new ArrayList<>();
         private final Map<String,ValidationRelationEvidence> relations=new HashMap<>();
+        private final Map<String,io.tapstate.core.sql.JoinPlan> joins=new HashMap<>();
+        io.tapstate.core.sql.JoinPlan join(String id) { return joins.get(id); }
         private final Map<ValidationTaskSpec.Table,Optional<SchemaStore.TableObservation>> cachedModels = new HashMap<>();
         private final Map<String,List<ValidationEvaluation.Input>> operatorInputs = new HashMap<>();
         List<ValidationEvaluation.Input> inputs(String id) { require(); return operatorInputs.getOrDefault(id,List.of()); }
@@ -215,6 +218,7 @@ final class NativeValidationMetadata {
                 var inputs = new LinkedHashMap<String,ValidationJoinPreflight.Model>();
                 for (var entry : tables.entrySet()) {
                     var live = shared.get(physical(entry.getValue()));
+                    if(live==null && writesEnabled())live=operatorModel(entry.getValue());
                     if (live != null) {
                         var metadata = live.model();
                         inputs.put(entry.getKey(), new ValidationJoinPreflight.Model(metadata.model(), metadata.binding().modelVersion(),
@@ -225,7 +229,7 @@ final class NativeValidationMetadata {
                                         found.provenance().artifactHash(), false)));
                     }
                 }
-                var evidence = inputs.size() == tables.size() ? ValidationJoinPreflight.inspect(step, mapping, tables, inputs)
+                var evidence = inputs.size() == tables.size() ? ValidationJoinPreflight.inspect(step, mapping, tables, inputs, plan->joins.put(mapping.mappingId(),plan))
                         : withDiscovery(ValidationJoinPreflight.declarations(step, tables), tables);
                 retainRelations(mapping.mappingId(),evidence);
             }

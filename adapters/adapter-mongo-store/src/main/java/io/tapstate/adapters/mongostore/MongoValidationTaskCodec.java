@@ -248,12 +248,15 @@ final class MongoValidationTaskCodec {
     }
 
     private static Document operator(ValidationOperatorBinding binding) {
-        return new Document("source", side(binding.source())).append("target", side(binding.target()))
+        var document = new Document("source", side(binding.source())).append("target", side(binding.target()))
                 .append("comparisonKey", binding.comparisonKey().stream().map(component -> new Document("origin", component.origin().name())
                         .append("stepId", component.stepId()).append("binding", keys(List.of(component.binding())).getFirst())).toList())
                 .append("relations", binding.relations().stream().map(MongoValidationTaskCodec::relation).toList())
                 .append("rules", binding.rules().stream().map(rule -> new Document("stepId", rule.stepId())
                         .append("kind", rule.kind()).append("version", rule.version()).append("digest", rule.digest())).toList());
+        if (!binding.branches().isEmpty()) document.append("branches",binding.branches().stream()
+                .map(branch->new Document("table",table(branch.table())).append("read",side(branch.read()))).toList());
+        return document;
     }
 
     private static Document relation(ValidationOperatorBinding.Relation relation) {
@@ -281,7 +284,10 @@ final class MongoValidationTaskCodec {
                 .map(entry -> new ValidationOperatorBinding.Rule(entry.getString("stepId"), entry.getString("kind"),
                         entry.getString("version"), entry.getString("digest"))).toList();
         return new ValidationOperatorBinding(side(value.get("source", Document.class)), side(value.get("target", Document.class)),
-                components, relations, rules);
+                components, relations, rules, value.containsKey("branches") ?
+                documents(value,"branches",ValidationOperatorBinding.MAX_RELATIONS).stream().map(entry->
+                        new ValidationOperatorBinding.Branch(table(entry.get("table",Document.class)),
+                                side(entry.get("read",Document.class)))).toList() : List.of());
     }
 
     private static Document side(ValidationOperatorBinding.Side value) {

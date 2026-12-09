@@ -106,6 +106,8 @@ final class ValidationDirectMappings {
                     continue;
                 }
                 if (route.source().equals(source.id()) && route.table().equals(mapping.source().table())) continue;
+                if (mapping.operator()!=null && mapping.operator().branches().stream().anyMatch(branch->
+                        branch.table().sourceId().equals(route.source()) && branch.table().table().equals(route.table()))) continue;
                 if (TableRename.apply(route.table(), selected.sync().rename()).equals(mapping.target().table()))
                     throw unsupported(mapping.outputId(), "table", "direct.target-fan-in");
             }

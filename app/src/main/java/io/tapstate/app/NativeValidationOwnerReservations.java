@@ -615,7 +615,7 @@ final class NativeValidationOwnerReservations implements ValidationOwnerRouter.L
                 if (binding.source().strategy() == ValidationOperatorBinding.Strategy.ORDERED_SCAN) {
                     // A recursive lookup retains its parent until the child returns. Siblings are serial.
                     var depth = new HashMap<String,Integer>();
-                    cursors = Math.max(cursors,1);
+                    cursors = Math.max(cursors,1 + binding.branches().size());
                     for (var relation : binding.relations()) {
                         int parent = relation.parentId() == null ? 1 : depth.get(relation.parentId());
                         depth.put(relation.id(), parent + 1);
