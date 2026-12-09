@@ -137,8 +137,10 @@ class TargetModelResolverTest {
                 new TargetField("code", "text", false, TapstateType.STRING)),
                 List.of(new io.tapstate.spi.sink.TargetIndex(List.of("id"), true)),
                 null, List.of("id"), null, false, false);
-        var merged = TargetModelResolver.reconcileSharedPhysicalTables("sync_1",
-                Map.of("orders_a", a, "orders_b", b), false);
+        var ordered = new java.util.LinkedHashMap<String, TargetTable>();
+        ordered.put("orders_a", a);
+        ordered.put("orders_b", b);
+        var merged = TargetModelResolver.reconcileSharedPhysicalTables("sync_1", ordered, false);
         assertThat(merged.get("orders_a")).isEqualTo(merged.get("orders_b"));
         assertThat(merged.get("orders_a").fields()).extracting(TargetField::name)
                 .containsExactly("id", "tag", "code", "note");
@@ -176,6 +178,17 @@ class TargetModelResolverTest {
                 new TargetTable("t", List.of(new TargetField("b", "bigint", true))),
                 true);
         assertThat(appended.fields()).extracting(TargetField::name).containsExactly("a", "b");
+
+        // Non-match_fields streams keep per-stream unwindIdentity untouched for identity checks.
+        var unwindA = new TargetTable("orders", List.of(new TargetField("_id", "varchar", true)),
+                List.of(), new io.tapstate.spi.sink.UnwindIdentity(List.of("_id"), "original_a"));
+        var unwindB = new TargetTable("orders", List.of(new TargetField("_id", "varchar", true)),
+                List.of(), new io.tapstate.spi.sink.UnwindIdentity(List.of("_id"), "original_b"));
+        var untouched = TargetModelResolver.reconcileSharedPhysicalTables("sync_1",
+                Map.of("orders_a", a, "orders_b", b, "u_a", unwindA, "u_b", unwindB), false);
+        assertThat(untouched.get("u_a").unwindIdentity()).isEqualTo(unwindA.unwindIdentity());
+        assertThat(untouched.get("u_b").unwindIdentity()).isEqualTo(unwindB.unwindIdentity());
+        assertThat(untouched.get("orders_a")).isEqualTo(untouched.get("orders_b"));
     }
 
 

@@ -392,18 +392,15 @@ final class TargetModelResolver {
             Map<String, TargetTable> targets, Iterable<String> streams, SyncElement sync,
             Map<String, String> sourceIdByTable) {
         var renamed = renameAll(targets, streams, sync.rename(), sourceIdByTable);
-        String node = PipelineConnectorNodes.syncNodeId(sync);
-        boolean append = sync.writeMode() == io.tapstate.core.model.WriteMode.APPEND;
         boolean createMatchIndex = sync.createsMatchIndex();
         if (!sync.hasMatchFields()) {
-            Map<String, TargetTable> base = renamed;
-            if (createMatchIndex) {
-                var indexed = new LinkedHashMap<String, TargetTable>();
-                renamed.forEach((stream, table) -> indexed.put(stream, table.withCreateMatchIndex(true)));
-                base = indexed;
-            }
-            return reconcileSharedPhysicalTables(node, base, append);
+            if (!createMatchIndex) return renamed;
+            var indexed = new LinkedHashMap<String, TargetTable>();
+            renamed.forEach((stream, table) -> indexed.put(stream, table.withCreateMatchIndex(true)));
+            return Collections.unmodifiableMap(indexed);
         }
+        String node = PipelineConnectorNodes.syncNodeId(sync);
+        boolean append = sync.writeMode() == io.tapstate.core.model.WriteMode.APPEND;
         var unmatched = new LinkedHashSet<String>();
         if (sync.matchFieldsByTable() != null) unmatched.addAll(sync.matchFieldsByTable().keySet());
         var resolved = new LinkedHashMap<String, TargetTable>();
@@ -419,13 +416,18 @@ final class TargetModelResolver {
 
     /**
      * Resolves one compatible preparation model per physical target table when multiple streams write
-     * into the same physical table, keeping the returned map keyed by stream for routing.
+     * into the same physical table using explicit {@code match_fields}, keeping the returned map keyed
+     * by stream for routing while leaving non-{@code match_fields} streams untouched for per-stream
+     * identity checks.
      */
     static Map<String, TargetTable> reconcileSharedPhysicalTables(
             String node, Map<String, TargetTable> resolved, boolean append) {
         Map<String, TargetTable> byPhysicalTable = new LinkedHashMap<>();
         boolean shared = false;
         for (TargetTable table : resolved.values()) {
+            if (table.matchFields() == null) {
+                continue;
+            }
             TargetTable previous = byPhysicalTable.get(table.name());
             if (previous == null) {
                 byPhysicalTable.put(table.name(), table);
@@ -438,7 +440,8 @@ final class TargetModelResolver {
             return Collections.unmodifiableMap(resolved);
         }
         Map<String, TargetTable> unified = new LinkedHashMap<>(resolved.size());
-        resolved.forEach((stream, table) -> unified.put(stream, byPhysicalTable.get(table.name())));
+        resolved.forEach((stream, table) -> unified.put(stream,
+                table.matchFields() == null ? table : byPhysicalTable.get(table.name())));
         return Collections.unmodifiableMap(unified);
     }
 
@@ -508,8 +511,11 @@ final class TargetModelResolver {
         if (first == null) {
             return second;
         }
-        if (second == null || first.equalsIgnoreCase(second)) {
+        if (second == null) {
             return first;
+        }
+        if (first.equalsIgnoreCase(second)) {
+            return first.compareTo(second) <= 0 ? first : second;
         }
         return null;
     }
