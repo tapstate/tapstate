@@ -43,6 +43,7 @@ import org.springframework.context.annotation.Configuration;
 
 class ClearingStopKeepsItsDefinitionIT {
     private static final Duration BOUND = Duration.ofSeconds(45);
+    private static final Duration SNAPSHOT_OVERLAP_TIMEOUT = Duration.ofMinutes(8);
     private static final String PIPELINE = "clearing_pipeline";
     private static final String SNAPSHOT_PATH = "/api/pipelines/" + PIPELINE + "/snapshot";
     private static final String STOP_PATH = "/api/pipelines/" + PIPELINE + ":stop";
@@ -65,7 +66,10 @@ class ClearingStopKeepsItsDefinitionIT {
         var source = EndpointAddress.uri(fixture.source().toString());
         var target = EndpointAddress.uri(fixture.target().toString());
         Files.createDirectory(directory.resolve("cli-home"));
-        try (var mongo = ClearStateCompletionInterleaving.startMongo();
+        // Allow transaction work before the gate is reached and after it is released.
+        long transactionLifetimeSeconds = SNAPSHOT_OVERLAP_TIMEOUT.plusMinutes(2).toSeconds();
+        try (var mongo = ClearStateCompletionInterleaving.startMongo("--setParameter",
+                "transactionLifetimeLimitSeconds=" + transactionLifetimeSeconds);
                 var storage = PreparedNativeStore.createOn(mongo);
                 var server = InProcessServer.startPrepared(storage, List.of("--spring.main.sources=" + SnapshotCommands.class.getName()));
                 var config = inspection(storage)) {
@@ -96,11 +100,12 @@ class ClearingStopKeepsItsDefinitionIT {
 
     private static void assertSnapshotOverlappingClearingStart(InProcessServer server, MongoConfigurationDomain config,
             ControlPlane control, Path home, Map<String, TableSnapshot> previous) throws Exception {
-        var gate = new MongoFindGate(SystemCollections.CACHE_PIPELINE_OBSERVATION.collectionName());
+        var gate = new MongoFindGate(SystemCollections.CACHE_PIPELINE_OBSERVATION.collectionName(),
+                SNAPSHOT_OVERLAP_TIMEOUT);
         SnapshotCommands.NEXT_READ.set(gate);
         // The request spans two CLI processes that can each wait up to two minutes.
         var read = CompletableFuture.supplyAsync(() -> control.sourceResponse("GET",
-                SNAPSHOT_PATH + "?view=current", null, null, Duration.ofMinutes(8)));
+                SNAPSHOT_PATH + "?view=current", null, null, SNAPSHOT_OVERLAP_TIMEOUT));
         try {
             assertThat(gate.awaitEntry(BOUND)).as("the current snapshot reached its CACHE find").isTrue();
             assertSnapshotDuringClearingStart(server, config, control, home, previous);
@@ -110,6 +115,7 @@ class ClearingStopKeepsItsDefinitionIT {
             gate.release();
         }
         var response = read.get(BOUND.toSeconds(), TimeUnit.SECONDS);
+        assertThat(gate.timedOut()).as("the test released the CACHE find before its timeout").isFalse();
         assertThat(response.statusCode()).isEqualTo(200);
         assertThat(response.body()).isEqualTo("{\"pipelineId\":\"" + PIPELINE
                 + "\",\"snapshot\":{},\"snapshotView\":\"current\"}");

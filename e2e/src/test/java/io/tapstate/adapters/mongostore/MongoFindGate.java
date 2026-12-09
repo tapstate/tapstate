@@ -10,14 +10,17 @@ import java.time.Duration;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
-/** Holds the selected request at the driver's find command until the test releases it. */
+/** Holds the selected request at the driver's find command until release or timeout. */
 public final class MongoFindGate implements Filter {
     private final String collection;
+    private final Duration timeout;
     private final CountDownLatch entered = new CountDownLatch(1);
     private final CountDownLatch released = new CountDownLatch(1);
+    private volatile boolean timedOut;
 
-    public MongoFindGate(String collection) {
+    public MongoFindGate(String collection, Duration timeout) {
         this.collection = collection;
+        this.timeout = timeout;
     }
 
     public boolean awaitEntry(Duration bound) throws InterruptedException {
@@ -28,6 +31,10 @@ public final class MongoFindGate implements Filter {
         released.countDown();
     }
 
+    public boolean timedOut() {
+        return timedOut;
+    }
+
     @Override
     public void doFilter(ServletRequest request, ServletResponse response, FilterChain chain)
             throws IOException, ServletException {
@@ -36,7 +43,9 @@ public final class MongoFindGate implements Filter {
             if ("find".equals(command) && collection.equals(target)) {
                 entered.countDown();
                 try {
-                    released.await();
+                    if (!released.await(timeout.toMillis(), TimeUnit.MILLISECONDS)) {
+                        timedOut = true;
+                    }
                 } catch (InterruptedException interrupted) {
                     Thread.currentThread().interrupt();
                     throw new AssertionError(interrupted);
