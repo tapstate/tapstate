@@ -77,7 +77,7 @@ class NativeCdcStartAssessmentTest {
             released.await();
             return Optional.empty();
         });
-        when(store.startReadsSameCapture(scope, a.selection(), "artifact")).thenReturn(true);
+        when(store.startReadsSameCapture(scope, a.selection(), a.selection(), "artifact")).thenReturn(true);
         var consumers = mock(SrsConsumerStore.class);
         var log = mock(SrsLogStore.class);
         when(store.startPlanningSrs()).thenReturn(new SrsStores(mock(io.tapstate.spi.store.SrsChainStore.class),

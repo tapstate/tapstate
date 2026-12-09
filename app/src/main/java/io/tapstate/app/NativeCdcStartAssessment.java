@@ -98,7 +98,8 @@ final class NativeCdcStartAssessment {
         var resolved = selected.orElseThrow();
         // A new connector selection can open a new physical chain even with the same source settings.
         if (!(connectors instanceof LocalConnectorArtifacts local)
-                || !store.startReadsSameCapture(scope, resolved, local.resolve(resolved.config().connectorId()).contentHash())) {
+                || !store.startReadsSameCapture(scope, resolved, first.selection(),
+                        local.resolve(resolved.config().connectorId()).contentHash())) {
             return unknown(inputs);
         }
         String chain = resolved.chainId().value();
@@ -106,23 +107,40 @@ final class NativeCdcStartAssessment {
         var planning = srs.consumers().planningProgress(scope, chain, Set.of(binding));
         Optional<SrsConsumerProgress> progress = planning.flatMap(snapshot -> snapshot.consumers().stream()
                 .filter(consumer -> consumer.context().key().sourceId().equals(binding)).findFirst());
-        if (progress.isEmpty()) return unknown(inputs);
-        long epoch = planning.orElseThrow().chain().epoch();
-        var confirmed = progress.orElseThrow().ringDoneThrough();
+        if (planning.isEmpty()) return unknown(inputs);
+        var chainState = planning.orElseThrow().chain();
+        if (!chainState.miningChainId().equals(chain) || chainState.epoch() < 1) return unknown(inputs);
+        long epoch = chainState.epoch();
+        var confirmed = progress.map(SrsConsumerProgress::ringDoneThrough).orElseGet(Map::of);
+        boolean changesOnly = pipeline.settings() != null && pipeline.settings().readMode() == ReadMode.CDC_ONLY;
+        var initial = progress.isEmpty() && changesOnly ? ScopedPipelineCaptureCoordinator.sourceStart(pipeline) : null;
         var tables = new LinkedHashMap<String, List<StoreBackedDagSource.CdcStartInput>>();
         inputs.forEach(input -> tables.computeIfAbsent(input.table(), ignored -> new ArrayList<>()).add(input));
         var pending = new LinkedHashMap<List<StoreBackedDagSource.CdcStartInput>, Future<List<StartFinding>>>();
         var findings = new ArrayList<StartFinding>();
         tables.forEach((table, selectedInputs) -> {
             Long floor = confirmed.get(table);
-            if (floor == null || !resolved.tables().contains(table)) {
+            boolean resolvedInitial = (initial instanceof CaptureStart.Earliest || initial instanceof CaptureStart.Present)
+                    && chainState.servingTables().contains(table);
+            if ((floor == null && !resolvedInitial) || !resolved.tables().contains(table)) {
                 findings.addAll(unknown(selectedInputs));
             } else {
                 pending.put(selectedInputs, executor.submit(() -> {
                     String ring = resolved.ringName(table);
-                    var window = CdcStartReplay.read(srs.log(), ring, floor, verify);
+                    CdcStartReplay.Window window;
+                    if (floor == null) {
+                        if (srs.models().publishedForNewSnapshot(chain, Map.of(table, ring)).isEmpty()) {
+                            return unknown(selectedInputs);
+                        }
+                        var bounds = srs.log().bounds(ring);
+                        window = initial instanceof CaptureStart.Present
+                                ? new CdcStartReplay.Window(bounds.largestSequence(), bounds.largestSequence(), List.of())
+                                : CdcStartReplay.read(srs.log(), ring, bounds.trimmedThrough(), verify);
+                    } else {
+                        window = CdcStartReplay.read(srs.log(), ring, floor, verify);
+                    }
                     var history = selectedInputs.stream().map(input -> historyDecision(input, window)).toList();
-                    if (!store.startReadsSameCapture(scope, resolved,
+                    if (!store.startReadsSameCapture(scope, resolved, first.selection(),
                             local.resolve(resolved.config().connectorId()).contentHash())) return unknown(selectedInputs);
                     for (int index = 0; index < selectedInputs.size(); index++) {
                         var replay = history.get(index);

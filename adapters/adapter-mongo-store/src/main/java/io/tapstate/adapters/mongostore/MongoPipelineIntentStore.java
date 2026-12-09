@@ -918,6 +918,7 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
 
     static void admitDeferredEffects(ClientSession session, MongoDatabase database, PendingStart pending) {
         if (!StartAdmission.WAITING.equals(pending.intent().startAdmission())) return;
+        if (!MongoStartAdmissionSchema.enabled(session, database)) throw fenced();
         var original = pendingFilter(pending).append(ADMISSION_PHASE, StartAdmission.Phase.WAITING.name());
         var update = new Document("$set", new Document(MongoStartAdmission.FIELD,
                 MongoStartAdmission.encode(StartAdmission.EFFECTS_POSSIBLE)));
@@ -991,6 +992,7 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
         var scope = original.scope();
         var encoded = MongoStartAdmission.encode(next);
         return transaction(session -> {
+            if (!MongoStartAdmissionSchema.enabled(session, database)) return false;
             var current = intents.find(session, withoutStopPermit(scope.pipelineId(), original.intentRevision())
                     .append(ADMISSION_PHASE, StartAdmission.Phase.WAITING.name())
                     .append(FAILURE, new Document("$exists", false))).first();

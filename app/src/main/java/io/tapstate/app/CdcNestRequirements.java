@@ -2,7 +2,9 @@ package io.tapstate.app;
 
 import io.tapstate.control.core.CdcStartEvidence.PathEvidence;
 import io.tapstate.control.core.CdcStartEvidence.Requirement;
+import io.tapstate.core.dsl.RowExpressions;
 import io.tapstate.core.event.Op;
+import io.tapstate.core.model.FieldRule;
 import io.tapstate.core.model.FromClause;
 import io.tapstate.core.model.FromRef;
 import io.tapstate.core.model.Step;
@@ -58,25 +60,22 @@ final class CdcNestRequirements {
         for (var step : graph) {
             if (steps.putIfAbsent(step.id(), step) != null) throw new IllegalArgumentException("duplicate compiled step id");
         }
-        var sourcesByAlias = new LinkedHashMap<String, Map<String, Boolean>>();
         var result = new ArrayList<Required>();
         for (var guard : guards) {
             if (guard.columns().isEmpty()) continue;
-            var sources = sourcesByAlias.computeIfAbsent(guard.alias(), alias -> {
-                var reference = aliases.aliases().get(alias);
-                if (reference == null) throw new IllegalStateException("compiled Nest alias has no input binding");
-                var resolved = new LinkedHashMap<String, Boolean>();
-                for (String producer : upstreams.apply(reference)) {
-                    collectSources(producer, true, steps, upstreams, new LinkedHashSet<>(), resolved);
-                }
-                return resolved;
-            });
-            sources.forEach((stream, unchanged) -> {
-                PathEvidence path = !unchanged ? PathEvidence.UNKNOWN : columnsProven.test(stream, guard.columns())
-                        ? PathEvidence.AVAILABLE : PathEvidence.SPARSE_UNPROVEN;
+            var reference = aliases.aliases().get(guard.alias());
+            if (reference == null) throw new IllegalStateException("compiled Nest alias has no input binding");
+            var sources = new LinkedHashMap<String, Demand>();
+            for (String producer : upstreams.apply(reference)) {
+                collectSources(producer, new Demand(guard.columns(), PathEvidence.AVAILABLE),
+                        steps, upstreams, new LinkedHashSet<>(), sources);
+            }
+            sources.forEach((stream, demand) -> {
+                PathEvidence path = demand.path() == PathEvidence.AVAILABLE && !columnsProven.test(stream, demand.columns())
+                        ? PathEvidence.SPARSE_UNPROVEN : demand.path();
                 var subject = new CdcUnwindRequirements.Subject(stream, nestStep.id(), Op.UPDATE,
-                        String.join(", ", guard.columns()), Requirement.OLD_COLUMNS, path);
-                result.add(new Required(subject, guard.alias(), guard.columns(), guard.reason()));
+                        String.join(", ", demand.columns()), Requirement.OLD_COLUMNS, path);
+                result.add(new Required(subject, guard.alias(), demand.columns(), guard.reason()));
             });
         }
         return List.copyOf(result);
@@ -86,24 +85,65 @@ final class CdcNestRequirements {
         Guard { columns = List.copyOf(columns); }
     }
 
-    private static void collectSources(String producer, boolean unchanged, Map<String, Step> steps,
-            Function<FromRef, List<String>> upstreams, Set<String> visiting, Map<String, Boolean> sources) {
+    private record Demand(List<String> columns, PathEvidence path) {
+        Demand { columns = List.copyOf(columns); }
+
+        static Demand merge(Demand first, Demand next) {
+            var combined = new LinkedHashSet<>(first.columns());
+            combined.addAll(next.columns());
+            return new Demand(List.copyOf(combined),
+                    first.path() == next.path() ? first.path() : PathEvidence.UNKNOWN);
+        }
+    }
+
+    private static void collectSources(String producer, Demand required, Map<String, Step> steps,
+            Function<FromRef, List<String>> upstreams, Set<String> visiting, Map<String, Demand> sources) {
         var step = steps.get(producer);
         if (step == null) {
-            sources.merge(producer, unchanged, Boolean::logicalAnd);
+            sources.merge(producer, required, Demand::merge);
             return;
         }
         if (!visiting.add(producer)) throw new IllegalStateException("compiled CDC producer graph contains a cycle");
-        boolean preservesRows = step instanceof Step.Inline inline && inline.body() instanceof TransformBody.Union;
+        var earlier = step instanceof Step.Inline inline ? earlier(inline.body(), required)
+                : new Demand(required.columns(), PathEvidence.UNKNOWN);
         Collection<FromRef> references = switch (step.from()) {
             case FromClause.Flow flow -> flow.refs();
             case FromClause.Aliases aliases -> aliases.aliases().values();
         };
         for (var reference : references) {
             for (String upstream : upstreams.apply(reference)) {
-                collectSources(upstream, unchanged && preservesRows, steps, upstreams, visiting, sources);
+                collectSources(upstream, earlier, steps, upstreams, visiting, sources);
             }
         }
         visiting.remove(producer);
+    }
+
+    private static Demand earlier(TransformBody step, Demand demand) {
+        if (step instanceof TransformBody.Union) return demand;
+        if (!(step instanceof TransformBody.MapProjection projection) || projection.softDelete() != null) {
+            return new Demand(demand.columns(), PathEvidence.UNKNOWN);
+        }
+        if (demand.path() != PathEvidence.AVAILABLE) return demand;
+        var columns = new LinkedHashSet<String>();
+        for (String field : demand.columns()) {
+            switch (projection.fields().get(field)) {
+                case FieldRule.Rename rename -> columns.add(rename.sourceField());
+                case FieldRule.Computed computed -> {
+                    String earlier = RowExpressions.movedAfterColumn(computed.celExpr());
+                    if (earlier == null) return new Demand(demand.columns(), PathEvidence.UNKNOWN);
+                    columns.add(earlier);
+                }
+                case FieldRule.Drop ignored -> { return new Demand(demand.columns(), PathEvidence.MISSING); }
+                case FieldRule.Literal ignored -> { return new Demand(demand.columns(), PathEvidence.UNKNOWN); }
+                case null -> {
+                    if (projection.fields().values().stream().anyMatch(rule ->
+                            rule instanceof FieldRule.Rename rename && rename.sourceField().equals(field))) {
+                        return new Demand(demand.columns(), PathEvidence.MISSING);
+                    }
+                    columns.add(field);
+                }
+            }
+        }
+        return new Demand(List.copyOf(columns), PathEvidence.AVAILABLE);
     }
 }

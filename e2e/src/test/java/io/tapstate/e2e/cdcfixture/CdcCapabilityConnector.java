@@ -21,6 +21,8 @@ import java.util.function.Consumer;
 /** Exact capability evidence on the normal registration, discovery and startup paths. */
 @TapConnectorClass("cdc-capability-spec.json")
 public final class CdcCapabilityConnector implements TapConnector {
+    private volatile boolean running;
+    private boolean heldReader;
     @Override
     public void registerCapabilities(ConnectorFunctions functions, TapCodecsRegistry codecs) {
         functions.supportCdcEventCapabilities((context, request) -> {
@@ -37,7 +39,15 @@ public final class CdcCapabilityConnector implements TapConnector {
         });
         functions.supportStreamRead((context, tables, offset, size, consumer) -> {
             System.setProperty(key(context) + ".reader", "opened");
-            throw new AssertionError("a refused admission opened CDC");
+            if (!Boolean.getBoolean(key(context) + ".allowReader")) {
+                throw new AssertionError("a refused admission opened CDC");
+            }
+            heldReader = true;
+            running = true;
+            consumer.streamReadStarted();
+            while (running && !Thread.currentThread().isInterrupted()) {
+                java.util.concurrent.locks.LockSupport.parkNanos(10_000_000L);
+            }
         });
         functions.supportTimestampToStreamOffset((context, timestamp) -> "fixture-offset");
         functions.supportWriteRecord((context, events, table, consumer) -> {
@@ -50,7 +60,10 @@ public final class CdcCapabilityConnector implements TapConnector {
     }
 
     @Override public void init(TapConnectionContext context) {}
-    @Override public void stop(TapConnectionContext context) {}
+    @Override public void stop(TapConnectionContext context) {
+        if (heldReader) System.setProperty(key(context) + ".teardown", "stopped");
+        running = false;
+    }
 
     @Override
     public void discoverSchema(TapConnectionContext context, List<String> tables, int size,

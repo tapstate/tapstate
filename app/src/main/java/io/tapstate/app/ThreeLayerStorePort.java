@@ -249,12 +249,25 @@ final class ThreeLayerStorePort implements StorePort {
                 .map(CapturePreparation::captureId);
     }
 
-    boolean startReadsSameCapture(PipelineIntentScope scope, SourceCaptureResolution selected, String artifactHash) {
+    boolean startReadsSameCapture(PipelineIntentScope scope, SourceCaptureResolution selected,
+            SourceCaptureResolution canonical, String artifactHash) {
         active();
         var binding = captureBinding(scope, selected);
-        return binding != null && artifactHash.equals(binding.sha256())
-                && selected.config().connectorId().equals(binding.connectorId())
-                && selected.chainId().value().equals(binding.chainId());
+        if (binding != null) {
+            return artifactHash.equals(binding.sha256()) && selected.config().connectorId().equals(binding.connectorId())
+                    && selected.chainId().value().equals(binding.chainId());
+        }
+        String canonicalChain = canonical.chainId().value();
+        var capture = io.tapstate.core.model.canonical.SourceCaptureIdentity.sharedCapture(canonicalChain);
+        var preparation = configuration.startPlanningCapture(scope, business(), capture);
+        if (preparation.isEmpty() || !canonicalChain.equals(preparation.orElseThrow().canonicalChainId())
+                || !selected.chainId().value().equals(preparation.orElseThrow().chainId())) return false;
+        var notes = startPlanningNotes();
+        var owner = new io.tapstate.spi.store.RequiredNoteOwner(scope.bindingVersion(), "pdk.chain." + canonicalChain,
+                io.tapstate.spi.store.RequiredNoteOwner.Kind.CHAIN, canonicalChain, 0);
+        return notes.originIfPresent(notes.open(owner)).filter(origin ->
+                io.tapstate.adapters.pdk.ConnectorNoteOrigin.matches(origin, selected.config().connectorId(),
+                        artifactHash, selected.config().settings(), selected.config().nodeConfig())).isPresent();
     }
 
     private ConnectorRunBindings.Binding captureBinding(PipelineIntentScope scope, SourceCaptureResolution canonical) {
