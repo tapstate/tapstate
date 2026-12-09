@@ -87,6 +87,11 @@ public record NodeWidth(String node, int local, int plannedMembers, BatchSpec ba
         return isNative() ? vertex.localParallelism(local) : vertex;
     }
 
+    /** Notes one metric-bearing vertex, excluding routers and other auxiliary vertices. */
+    public void measured() {
+        if (drawn != null) drawn.measured(node, isNative() ? Math.multiplyExact(local, plannedMembers) : 1);
+    }
+
     public void buffer(Vertex vertex, VertexBufferBound bound) {
         if (drawn != null) drawn.buffer(vertex.getName(), bound);
     }

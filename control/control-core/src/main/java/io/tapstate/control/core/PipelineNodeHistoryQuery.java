@@ -20,9 +20,14 @@ public interface PipelineNodeHistoryQuery {
         }
     }
 
-    // Collectors are deliberately omitted from the public result. Coverage can remain partial.
+    // Collector identities stay private. An absent expected count means completeness cannot be established.
     record Point(String node, Instant from, Instant to, Instant coveredFrom, Instant coveredTo, int collectors,
-            PipelineNodeMetrics.Counts counts, List<PipelineNodeMetrics.Timing> timings) {}
+            PipelineNodeMetrics.Counts counts, List<PipelineNodeMetrics.Timing> timings, Integer expectedCollectors) {
+        public Point(String node, Instant from, Instant to, Instant coveredFrom, Instant coveredTo, int collectors,
+                PipelineNodeMetrics.Counts counts, List<PipelineNodeMetrics.Timing> timings) {
+            this(node, from, to, coveredFrom, coveredTo, collectors, counts, timings, null);
+        }
+    }
 
     record View(Status status, Instant from, Instant to, Instant retentionCutoff, String resolution,
             List<Graph> executions, String selectedExecution, List<Point> points, boolean truncated) {

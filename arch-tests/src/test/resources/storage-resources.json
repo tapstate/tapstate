@@ -1835,7 +1835,7 @@
     {
       "id": "mongo.cache.pipeline_execution_graphs",
       "resourceVersion": 1,
-      "proposalVersion": 1,
+      "proposalVersion": 2,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
@@ -1850,11 +1850,12 @@
       "physicalNames": [
         "pipeline_execution_graphs"
       ],
-      "responsibility": "A bounded logical graph and its covered lifetime for one concrete execution attempt, independently of subsequent configuration edits.",
-      "growth": "One graph per retained execution attempt. Graph structure is bounded by its admitted logical nodes and edges. Expiration follows the newest retained observation from that execution so the graph remains available while its minutes are retained.",
+      "responsibility": "A bounded logical graph and its covered lifetime for one concrete execution attempt, with optional expected collector counts fixed by its admitted topology. Older graphs without this evidence remain readable with uncertain collector coverage.",
+      "growth": "One graph per retained execution attempt. Graph structure is bounded by its admitted logical nodes and edges, with at most one expected collector count per logical node. Expiration follows the newest retained observation from that execution so the graph remains available while its minutes are retained.",
       "evidence": [
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/SystemCollectionsReconciliationIT.java",
-        "runtime/engine/src/test/java/io/tapstate/runtime/engine/TransformDagRunTest.java"
+        "runtime/engine/src/test/java/io/tapstate/runtime/engine/TransformDagRunTest.java",
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoCacheRateHistoryStoreIT.java"
       ]
     },
   {

@@ -85,6 +85,7 @@ public final class NestDag {
                     : chainsByProducer(frontier, rootAlias, sources.size());
             Vertex passthrough = width.sized(dag.newVertex(nodeId,
                     width.metaSupplier(nodeId, PassthroughProcessor.processors(axes, chains), axes, chains)));
+            width.measured();
             int ordinal = 0;
             for (Vertex source : sources) {
                 draw(dag, source, passthrough, ordinal++, passthroughKey, nextOutbound, width);
@@ -100,6 +101,7 @@ public final class NestDag {
             Vertex vertex = width.sized(dag.newVertex(spec.name(), width.metaSupplier(spec.name(),
                     processorsFor(spec, topology, binding, nodeId, outputStream, frontier, chains),
                     frontier == null ? null : frontier.axes(), chains)));
+            if (spec.isAssembler()) width.measured();
             width.buffer(vertex, stagingBound(spec, topology, binding.settings()));
             built.put(spec.pathId(), vertex);
             for (NestInbound edge : spec.inbound()) {

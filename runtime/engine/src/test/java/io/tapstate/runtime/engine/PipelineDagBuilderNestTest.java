@@ -86,6 +86,25 @@ class PipelineDagBuilderNestTest {
     }
 
     @Test
+    void nest_collector_roster_excludes_resolvers_and_lookup_vertices() {
+        var step = nestStep("doc", tree(), "customer", "customers", "policy", "policies",
+                "claim", "claims", "profile", "profiles");
+        var pipeline = new PipelineResource("p", null,
+                List.of(SourceRef.bare("customers"), SourceRef.bare("policies"),
+                        SourceRef.bare("claims"), SourceRef.bare("profiles")),
+                List.of(step), null,
+                new ServeBlock.Inline("serve", FromRef.literal("doc"),
+                        List.of(new SyncElement("sync_1", "dest", null, null, null)), null, null), null, null);
+        var drawn = new NodeVertices();
+
+        PipelineDagBuilder.build(pipeline, bindings(), null, null, ExecutionShape.totalOne(), drawn);
+
+        assertThat(drawn.byNode().get("doc")).hasSizeGreaterThan(1);
+        assertThat(drawn.metricsDefinition("revision", 1).expectedCollectors())
+                .containsExactlyInAnyOrderEntriesOf(Map.of("doc", 1));
+    }
+
+    @Test
     void aNestStepDrawsOneResolverPerNonLeafEmbedAndOneAssembler() {
         DAG dag = buildWith(tree(),
                 "customer", "customers", "policy", "policies", "claim", "claims", "profile", "profiles");

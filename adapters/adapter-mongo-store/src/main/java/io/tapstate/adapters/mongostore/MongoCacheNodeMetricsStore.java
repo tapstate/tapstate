@@ -203,11 +203,17 @@ public final class MongoCacheNodeMetricsStore {
     }
 
     private static Document encode(Graph graph) {
-        return new Document("definition", graph.definition())
+        var fact = new Document("definition", graph.definition())
                 .append("nodes", graph.nodes().stream().map(node -> new Document("id", node.id())
                         .append("kind", node.kind().name())).toList())
                 .append("edges", graph.edges().stream().map(edge -> new Document("from", edge.from())
                         .append("to", edge.to())).toList());
+        if (!graph.expectedCollectors().isEmpty()) {
+            var collectors = graph.expectedCollectors().entrySet().stream().sorted(java.util.Map.Entry.comparingByKey())
+                    .map(entry -> new Document("node", entry.getKey()).append("count", entry.getValue())).toList();
+            fact.append("expectedCollectors", collectors);
+        }
+        return fact;
     }
 
     private static Document encode(Minute minute) {
@@ -245,7 +251,10 @@ public final class MongoCacheNodeMetricsStore {
                     .map(node -> new Node(node.getString("id"), PipelineNodeMetrics.NodeKind.valueOf(node.getString("kind")))).toList();
             var edges = fact.getList("edges", Document.class).stream()
                     .map(edge -> new Edge(edge.getString("from"), edge.getString("to"))).toList();
-            var graph = new Graph(readExecution(row), fact.getString("definition"), row.getDate(STARTED).toInstant(), nodes, edges);
+            var expected = fact.getList("expectedCollectors", Document.class, List.of()).stream()
+                    .collect(Collectors.toMap(collector -> collector.getString("node"), collector -> collector.getInteger("count"),
+                            (first, second) -> { throw new IllegalArgumentException("duplicate graph collector count"); }));
+            var graph = new Graph(readExecution(row), fact.getString("definition"), row.getDate(STARTED).toInstant(), nodes, edges, expected);
             var observed = row.getDate(OBSERVED).toInstant();
             if (!fact.equals(encode(graph)) || observed.isBefore(graph.startedAt())) throw access.unreadable("node-metrics-graph");
             return new GraphEntry(graph, observed);

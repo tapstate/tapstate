@@ -75,7 +75,7 @@ class MongoCacheRateHistoryStoreIT {
             var end = start.plus(PipelineNodeMetrics.WINDOW);
             var execution = new PipelineNodeMetrics.Execution(1, 2);
             var node = new PipelineNodeMetrics.Node("map", PipelineNodeMetrics.NodeKind.TRANSFORM);
-            var graph = new PipelineNodeMetrics.Graph(execution, "config-1", start, List.of(node), List.of());
+            var graph = new PipelineNodeMetrics.Graph(execution, "config-1", start, List.of(node), List.of(), Map.of(node.id(), 2));
             var counts = new PipelineNodeMetrics.Counts(3L, 2L, 0L, null, null);
             var timing = new PipelineNodeMetrics.Timing(PipelineNodeMetrics.Metric.PROCESSING,
                     PipelineNodeMetrics.Unit.EVENT, PipelineNodeMetrics.Outcome.SUCCESS, 2, 12_000L,
@@ -109,6 +109,7 @@ class MongoCacheRateHistoryStoreIT {
             var selected = reader.select(start.plusSeconds(5), end.plusSeconds(2), execution,
                     List.of(node.id(), "unrelated"), 8, allowance);
             assertThat(selected.selected().graph()).isEqualTo(graph);
+            assertThat(selected.selected().graph().expectedCollectors()).containsEntry(node.id(), 2);
             assertThat(selected.executions()).extracting(MongoCacheNodeMetricsStore.GraphEntry::graph)
                     .containsExactly(nextGraph, graph);
             assertThat(selected.minutes()).containsExactly(first, second);

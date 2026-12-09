@@ -43,21 +43,32 @@ public final class PipelineNodeMetrics {
 
     /** A definition pinned when compiling the graph, before Jet allocates an attempt. */
     public record Definition(String revision, List<Node> nodes, List<Edge> edges, int plannedMembers,
-            Map<String, String> sourceNodes) implements Serializable {
+            Map<String, String> sourceNodes, Map<String, Integer> expectedCollectors) implements Serializable {
+        public Definition(String revision, List<Node> nodes, List<Edge> edges, int plannedMembers,
+                Map<String, String> sourceNodes) {
+            this(revision, nodes, edges, plannedMembers, sourceNodes, Map.of());
+        }
+
         public Definition {
             requireText(revision, "definition");
             nodes = List.copyOf(nodes);
             edges = List.copyOf(edges);
             sourceNodes = Map.copyOf(sourceNodes == null ? Map.of() : sourceNodes);
+            expectedCollectors = Map.copyOf(expectedCollectors == null ? Map.of() : expectedCollectors);
             if (plannedMembers < 1) throw new IllegalArgumentException("an execution graph needs a member");
         }
 
         public Graph forExecution(Execution execution, Instant startedAt) {
-            return new Graph(execution, revision, startedAt, nodes, edges);
+            return new Graph(execution, revision, startedAt, nodes, edges, expectedCollectors);
         }
     }
 
-    public record Graph(Execution execution, String definition, Instant startedAt, List<Node> nodes, List<Edge> edges) {
+    public record Graph(Execution execution, String definition, Instant startedAt, List<Node> nodes, List<Edge> edges,
+            Map<String, Integer> expectedCollectors) {
+        public Graph(Execution execution, String definition, Instant startedAt, List<Node> nodes, List<Edge> edges) {
+            this(execution, definition, startedAt, nodes, edges, Map.of());
+        }
+
         public Graph {
             Objects.requireNonNull(execution, "execution");
             requireText(definition, "definition");
@@ -65,6 +76,10 @@ public final class PipelineNodeMetrics {
             nodes = List.copyOf(nodes);
             edges = List.copyOf(edges);
             Set<String> ids = nodes.stream().map(Node::id).collect(Collectors.toSet());
+            expectedCollectors = Map.copyOf(expectedCollectors);
+            if (!ids.containsAll(expectedCollectors.keySet()) || expectedCollectors.values().stream().anyMatch(count -> count < 1)) {
+                throw new IllegalArgumentException("invalid execution graph collector counts");
+            }
             if (ids.isEmpty() || ids.size() != nodes.size() || new HashSet<>(edges).size() != edges.size()
                     || edges.stream().anyMatch(edge -> !ids.contains(edge.from()) || !ids.contains(edge.to()))) {
                 throw new IllegalArgumentException("invalid logical execution graph");

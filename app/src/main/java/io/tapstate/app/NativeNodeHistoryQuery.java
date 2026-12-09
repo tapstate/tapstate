@@ -60,7 +60,7 @@ final class NativeNodeHistoryQuery implements PipelineNodeHistoryQuery {
         var selected = found.selected();
         var executions = new ArrayList<>(found.executions().stream().map(NativeNodeHistoryQuery::graph).toList());
         if (selected != null && found.executions().stream().noneMatch(selected::equals)) executions.add(graph(selected));
-        var points = points(found.minutes());
+        var points = selected == null ? List.<Point>of() : points(found.minutes(), selected.graph().expectedCollectors());
         return new View(selected == null ? Status.NO_RETAINED_SAMPLES : Status.AVAILABLE, begin, end, cutoff, "PT1M",
                 List.copyOf(executions), selected == null ? null : Graph.key(selected.graph().execution()), points, found.truncated());
     }
@@ -74,13 +74,14 @@ final class NativeNodeHistoryQuery implements PipelineNodeHistoryQuery {
     private record Position(String node, Instant start) {}
     private record Series(PipelineNodeMetrics.Metric metric, PipelineNodeMetrics.Unit unit, PipelineNodeMetrics.Outcome result) {}
 
-    static List<Point> points(List<Minute> source) {
+    static List<Point> points(List<Minute> source, Map<String, Integer> expectedCollectors) {
         var byPosition = new LinkedHashMap<Position, Aggregate>();
         for (var minute : source) {
             var key = new Position(minute.node(), minute.start());
             byPosition.computeIfAbsent(key, ignored -> new Aggregate()).add(minute);
         }
-        return byPosition.entrySet().stream().map(entry -> entry.getValue().view(entry.getKey())).toList();
+        return byPosition.entrySet().stream().map(entry -> entry.getValue().view(entry.getKey(),
+                expectedCollectors.get(entry.getKey().node()))).toList();
     }
 
     private static final class Aggregate {
@@ -108,11 +109,11 @@ final class NativeNodeHistoryQuery implements PipelineNodeHistoryQuery {
             }
         }
 
-        Point view(Position key) {
+        Point view(Position key, Integer expectedCollectors) {
             boolean sharedCoverage = commonFrom.isBefore(commonTo);
             return new Point(key.node(), key.start(), key.start().plus(PipelineNodeMetrics.WINDOW),
                     sharedCoverage ? commonFrom : null, sharedCoverage ? commonTo : null,
-                    collectors, counts, List.copyOf(timings.values()));
+                    collectors, counts, List.copyOf(timings.values()), expectedCollectors);
         }
 
         private static Long add(Long left, Long right) {

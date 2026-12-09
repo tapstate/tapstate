@@ -105,6 +105,7 @@ public final class JoinDag {
                 plan, pipelineId, nodeId, factKeyColumns, dimensionRowKeyColumns,
                 Map.copyOf(sourceByOrdinal), stores, displaced, false, axes, chainsByOrdinal),
                 axes, chainsByOrdinal)));
+        width.measured();
         long dimensions = sourceByOrdinal.size() - 1L;
         // One recompute reads a bounded page window. During an input batch the driver keeps the
         // input, primed mirror data and the old/new fact changelog for that batch only.

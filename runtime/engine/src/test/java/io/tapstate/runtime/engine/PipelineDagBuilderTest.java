@@ -400,6 +400,65 @@ class PipelineDagBuilderTest {
         assertThat(drawn.byNode()).containsEntry("shape_orders", List.of("shape_orders"));
     }
 
+    @Test
+    void collector_roster_counts_measured_processors_not_auxiliary_vertices() {
+        var drawn = new NodeVertices();
+        var nodes = new java.util.LinkedHashMap<String, NodeParallelism>();
+        nodes.put("j", new NodeParallelism("j", 3, NodeParallelism.Origin.EXPLICIT,
+                NodeParallelism.Scope.NATIVE, 2, 3, 6, List.of()));
+        nodes.put("serve.sync_1", new NodeParallelism("serve.sync_1", 4, NodeParallelism.Origin.EXPLICIT,
+                NodeParallelism.Scope.NATIVE, 2, 4, 8, List.of()));
+        var shape = new ExecutionShape(2, nodes, Map.of(),
+                Map.of("serve.sync_1", Map.of("j", new SinkTarget("orders", List.of("id")))));
+
+        PipelineDagBuilder.build(joinPipeline(null), joinBindings(), member -> null, null, shape, drawn);
+
+        assertThat(drawn.metricsDefinition("revision", 2).expectedCollectors())
+                .containsExactlyInAnyOrderEntriesOf(Map.of("j", 6, "serve.sync_1", 8));
+    }
+
+    @Test
+    void collector_roster_covers_standalone_transforms_and_union_but_not_opaque_sources() {
+        PipelineResource pipeline = new PipelineResource("p", null,
+                List.of(SourceRef.bare("orders_src")),
+                List.of(filter("f", "true", FromRef.literal("orders_src")),
+                        map("m", FromRef.literal("f")), js("script", FromRef.literal("m")),
+                        union("u", FromRef.literal("script"))),
+                null, serve(FromRef.literal("u"), sync("sync_1", "dest")), null, null);
+        Map<FromRef, List<String>> upstreams = Map.of(FromRef.literal("orders_src"), List.of("orders_src"),
+                FromRef.literal("f"), List.of("f"), FromRef.literal("m"), List.of("m"),
+                FromRef.literal("script"), List.of("script"), FromRef.literal("u"), List.of("u"));
+        var drawn = new NodeVertices();
+
+        PipelineDagBuilder.build(pipeline, bindings(upstreams), member -> null, null,
+                ExecutionShape.totalOne(), drawn);
+
+        assertThat(drawn.metricsDefinition("revision", 1).expectedCollectors())
+                .containsExactlyInAnyOrderEntriesOf(Map.of("f", 1, "m", 1, "script", 1, "u", 1,
+                        "serve.sync_1", 1));
+    }
+
+    @Test
+    void source_preflight_prefix_has_unknown_roster_even_when_its_main_vertex_is_known() {
+        PipelineResource pipeline = new PipelineResource("p", null,
+                List.of(SourceRef.bare("orders_src")),
+                List.of(map("m", FromRef.literal("orders_src"))),
+                null, serve(FromRef.literal("m"), sync("sync_1", "dest")), null, null);
+        var nodes = Map.of("serve.sync_1", new NodeParallelism("serve.sync_1", 2,
+                NodeParallelism.Origin.EXPLICIT, NodeParallelism.Scope.NATIVE, 2, 2, 4, List.of()));
+        var shape = new ExecutionShape(2, nodes, Map.of(),
+                Map.of("serve.sync_1", Map.of("m", new SinkTarget("orders", List.of("id")))));
+        var drawn = new NodeVertices();
+
+        PipelineDagBuilder.build(pipeline, bindings(Map.of(
+                FromRef.literal("orders_src"), List.of("orders_src"),
+                FromRef.literal("m"), List.of("m"))), member -> null, null, shape, drawn);
+
+        assertThat(drawn.byNode()).containsKey("m");
+        assertThat(drawn.metricsDefinition("revision", 2).expectedCollectors())
+                .containsExactlyInAnyOrderEntriesOf(Map.of("serve.sync_1", 4));
+    }
+
     private static PipelineResource joinPipeline(io.tapstate.core.model.ExecutionSpec execution) {
         return new PipelineResource(
                 "p", null,

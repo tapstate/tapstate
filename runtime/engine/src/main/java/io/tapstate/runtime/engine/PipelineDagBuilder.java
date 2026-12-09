@@ -550,6 +550,7 @@ public final class PipelineDagBuilder {
                         chains == null ? null : chains.perOrdinal(upstream), shape);
                 byKey.put(step.id(), vertex);
                 drawn.add(step.id(), vertex.getName());
+                drawn.measured(step.id(), collectorCount(shape, step.id()));
                 if (chains != null) {
                     chains.derived(step.id(), upstream);
                 }
@@ -568,6 +569,9 @@ public final class PipelineDagBuilder {
         boolean startsTheRun = sinkAck != null && writersByChain != null;
         for (SinkNode sink : sinks) {
             verticesOf(sink.upstream(), byKey).forEach(upstream -> drawn.feeds(sink.name(), upstream.getName()));
+            if (sinkAck != null) {
+                drawn.measured(sink.name(), collectorCount(shape, sink.name()));
+            }
             if (shape.isNative(sink.name())) {
                 drawNativeSink(dag, sink, sinkAck, axes, chains, assembledStreams, shape, byKey, outboundOrdinal, inboundOrdinal,
                         startsTheRun ? roster : null);
@@ -593,7 +597,7 @@ public final class PipelineDagBuilder {
             connect(dag, verticesOf(sink.upstream(), byKey), vertex, outboundOrdinal, inboundOrdinal, shape);
         }
 
-        bindSourcePreflights(dag, pipeline, rawSources, sinks, logicalSinks, shape, serialPorts, sourceBranches, selected.inputs());
+        bindSourcePreflights(dag, pipeline, rawSources, sinks, logicalSinks, shape, serialPorts, sourceBranches, selected.inputs(), drawn);
         // Only once every sink is known: what a source's changes wait for depends on every sink its rows reach.
         // Held against the durable record the acks write, so a graph whose sinks record nothing holds nothing.
         boolean readsSnapshot = pipeline.settings() == null || pipeline.settings().readMode() != ReadMode.CDC_ONLY;
@@ -796,7 +800,7 @@ public final class PipelineDagBuilder {
     private static void bindSourcePreflights(DAG dag, PipelineResource pipeline, Set<String> rawSources, List<SinkNode> sinks,
             List<SinkNode> logicalSinks, ExecutionShape shape, Map<String, SourcePreflightStart.SerialPort> serialPorts,
             Map<String, List<SelectedFilterBranches.SourceTarget>> sourceBranches,
-            Map<String, List<String>> upstreams) {
+            Map<String, List<String>> upstreams, NodeVertices drawn) {
         var sinkInputs = new LinkedHashMap<String, List<String>>();
         logicalSinks.forEach(sink -> sinkInputs.put(sink.name(), sink.upstream()));
         var coveredSinks = new LinkedHashSet<String>();
@@ -829,10 +833,13 @@ public final class PipelineDagBuilder {
             var projections = sourceBranches.getOrDefault(source, List.of());
             boolean preparesTargets = !targets.isEmpty()
                     || projections.stream().anyMatch(branch -> branch.coordination() != null);
+            boolean hasPrefix = !prefix.ports().isEmpty()
+                    && (!routes.isEmpty() || !targets.isEmpty() || !selected.isEmpty());
+            // A connector may attach this prefix to every source processor. Its supplier owns that width.
+            if (hasPrefix) prefix.ports().forEach(port -> drawn.unknownCollectors(port.node()));
             dag.getVertex(source).updateMetaSupplier(delegate -> {
                 var checked = SourcePreflightStart.of(delegate, routes, targets, selected,
-                        prefix.ports().isEmpty() || routes.isEmpty() && targets.isEmpty() && selected.isEmpty()
-                                ? null : prefix,
+                        hasPrefix ? prefix : null,
                         sourceImages.get(source), projections);
                 return preparesTargets ? PlannedMembersGuard.of(checked, shape.plannedMembers()) : checked;
             });
@@ -1108,6 +1115,10 @@ public final class PipelineDagBuilder {
             outputs.put(sink.name(), streams);
         }
         return outputs;
+    }
+
+    private static int collectorCount(ExecutionShape shape, String node) {
+        return shape.isNative(node) ? shape.effectiveOf(node) : 1;
     }
 
     /**
