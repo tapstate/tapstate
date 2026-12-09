@@ -22,6 +22,7 @@ class NodeMetricReadsTest {
         for (var part : NodeMetricReads.Part.values()) {
             long value = switch (part) {
                 case COVERED_FROM -> 69_000;
+                case INPUTS -> 3;
                 case SUCCEEDED -> 2;
                 case SUCCESS_NANOS -> 12_000;
                 case OUTPUTS -> 0;
@@ -51,6 +52,7 @@ class NodeMetricReadsTest {
         return Measurement.of(part.metric, value, timestamp,
                 Map.of(MetricTags.JOB, Util.idToString(EXECUTION.jobId()), MetricTags.EXECUTION, Util.idToString(attempt),
                         MetricTags.MEMBER, "member", MetricTags.VERTEX, "vertex", MetricTags.PROCESSOR, processor,
-                        NodeMetricReads.NODE, node, NodeMetricReads.START, "60000"));
+                        NodeMetricReads.NODE, node, NodeMetricReads.START, "60000",
+                        NodeMetricReads.MODE, NodeMetricReads.Mode.EVENT.name()));
     }
 }

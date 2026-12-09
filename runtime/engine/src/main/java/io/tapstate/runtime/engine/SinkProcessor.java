@@ -86,6 +86,8 @@ public final class SinkProcessor extends AbstractProcessor implements Staged, Dy
         if (supplied instanceof JetDeliveryGauge jobGauge) {
             jobGauge.collectCdcDelivery(descriptor, context);
         }
+        NodeMinuteTimer measured = acknowledgementTiming;
+        if (measured != null) measured.collect(writerOf, descriptor, context);
     }
 
     @Override
@@ -101,6 +103,8 @@ public final class SinkProcessor extends AbstractProcessor implements Staged, Dy
     public boolean isCooperative() {
         return sinkAck == null;
     }
+
+    private volatile NodeMinuteTimer acknowledgementTiming;
 
     // One write in flight by default: a batch is applied to completion before the next is issued, so a
     // key's events can never be applied out of their arrival order. Raising this pipelines writes and
@@ -459,6 +463,9 @@ public final class SinkProcessor extends AbstractProcessor implements Staged, Dy
             ack = sinkAck.forWriter(writerId(writerOf, totalOne ? 0 : context.globalProcessorIndex()));
         }
         HazelcastInstance instance = context.hazelcastInstance();
+        if (writerOf != null && instance != null) {
+            acknowledgementTiming = new NodeMinuteTimer(clock, nanoClock, NodeMetricReads.Mode.ACK);
+        }
         if (laneCoordination && laneAcknowledgments == null) {
             laneAcknowledgments = tickets -> SinkLaneAcks.acknowledge(instance, tickets);
         }
@@ -666,8 +673,8 @@ public final class SinkProcessor extends AbstractProcessor implements Staged, Dy
             if (queuedMove != null && canDispatchMove()) {
                 if (!inFlight.isEmpty()) return wrote;
                 var batch = queuedMove.rows();
-                inFlight.add(new InFlightBatch(settlementOf(batch), positionsOf(batch), DeliveredRows.of(batch),
-                        queuedMove.order(), queuedMove.replies(), EngineError.KEY_MOVE_WRITE_UNCONFIRMED));
+                inFlight.add(dispatch(batch, positionsOf(batch), DeliveredRows.of(batch), queuedMove.order(),
+                        queuedMove.replies(), EngineError.KEY_MOVE_WRITE_UNCONFIRMED));
                 queuedMove = null;
                 return true;
             }
@@ -690,7 +697,7 @@ public final class SinkProcessor extends AbstractProcessor implements Staged, Dy
             // write; this keeps one number per table and operation in it instead.
             var positions = positionsOf(batch);
             var delivered = DeliveredRows.of(batch);
-            inFlight.add(new InFlightBatch(settlementOf(batch), positions, delivered, firstOrder, List.of(),
+            inFlight.add(dispatch(batch, positions, delivered, firstOrder, List.of(),
                     laneCoordination ? EngineError.KEY_MOVE_WRITE_UNCONFIRMED : EngineError.SINK_WRITE_UNCONFIRMED));
         }
         // A saturated in-flight set leaves the queues as they are, and once they are full the inbox too; Jet
@@ -969,11 +976,15 @@ public final class SinkProcessor extends AbstractProcessor implements Staged, Dy
                 return false;
             }
             SettledWrite settled;
+            boolean confirmed = false;
             try {
                 settled = settle(batch.future());
                 batch.requireConfirmation(settled.result());
+                confirmed = true;
+                observeWrite(batch.stamp(), batch.delivered().rowCount(), true);
                 if (!batch.replies().isEmpty()) laneAcknowledgments.accept(batch.replies());
             } catch (RuntimeException | Error failure) {
+                if (!confirmed) observeWrite(batch.stamp(), batch.delivered().rowCount(), false);
                 // Recorded here, synchronously, before this rethrow ever reaches Jet's own tasklet
                 // machinery: once the job's terminal result is durable Jet can no longer hand back this
                 // exact cause (see JobFailureRegistry), so the last point this processor still holds the
@@ -1080,9 +1091,46 @@ public final class SinkProcessor extends AbstractProcessor implements Staged, Dy
      * The write that settles this batch. A batch always holds a row: words about chains wait apart from the
      * rows rather than riding in a batch, so an external target is never handed an empty call for one.
      */
-    private CompletableFuture<SettledWrite> settlementOf(List<Envelope> batch) {
-        return writer.write(batch).toCompletableFuture()
-                .thenApply(result -> new SettledWrite(result, clock.getAsLong()));
+    private InFlightBatch dispatch(List<Envelope> batch, List<ChainEntry> positions, DeliveredRows delivered,
+            long firstOrder, List<SinkLaneAcks.Ticket> replies, EngineError receiptError) {
+        var stamp = acknowledgementTiming == null || delivered.rowCount() == 0 ? null : new WriteStamp(nanoClock.getAsLong());
+        CompletableFuture<SettledWrite> settlement;
+        try {
+            var response = writer.write(batch).toCompletableFuture();
+            settlement = stamp == null ? response.thenApply(result -> new SettledWrite(result, clock.getAsLong()))
+                    : response.whenComplete((result, failure) -> markCompletion(stamp))
+                            .thenApply(result -> new SettledWrite(result, stamp.completedMillis));
+        } catch (RuntimeException | Error failure) {
+            if (stamp != null) {
+                markCompletion(stamp);
+                observeWrite(stamp, delivered.rowCount(), false);
+            }
+            throw failure;
+        }
+        return new InFlightBatch(settlement, positions, delivered, firstOrder, replies, receiptError, stamp);
+    }
+
+    private void markCompletion(WriteStamp stamp) {
+        stamp.completedNanos = nanoClock.getAsLong();
+        stamp.completedMillis = clock.getAsLong();
+    }
+
+    private void observeWrite(WriteStamp stamp, int rows, boolean acknowledged) {
+        if (stamp != null) {
+            acknowledgementTiming.finishAt(stamp.startedNanos, stamp.completedNanos, stamp.completedMillis,
+                    acknowledged, rows, acknowledged ? rows : 0);
+        }
+    }
+
+    /** The callback fills the clock readings before the dependent future can settle. */
+    private static final class WriteStamp {
+        private final long startedNanos;
+        private long completedNanos;
+        private long completedMillis;
+
+        private WriteStamp(long startedNanos) {
+            this.startedNanos = startedNanos;
+        }
     }
 
     /**
@@ -1113,7 +1161,8 @@ public final class SinkProcessor extends AbstractProcessor implements Staged, Dy
      * first row - the lowest in it, since a stream's rows go in the order they were taken in.
      */
     private record InFlightBatch(CompletableFuture<SettledWrite> future, List<ChainEntry> positions,
-            DeliveredRows delivered, long firstOrder, List<SinkLaneAcks.Ticket> replies, EngineError receiptError) {
+            DeliveredRows delivered, long firstOrder, List<SinkLaneAcks.Ticket> replies, EngineError receiptError,
+            WriteStamp stamp) {
         void requireConfirmation(WriteResult receipt) {
             int expected = delivered.rowCount();
             long accepted = receipt == null ? 0L : receipt.acknowledgedRows();

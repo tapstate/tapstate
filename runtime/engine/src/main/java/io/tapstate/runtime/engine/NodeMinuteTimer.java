@@ -14,7 +14,7 @@ import java.util.concurrent.locks.StampedLock;
 import java.util.function.LongSupplier;
 
 /**
- * Fixed local retention for one transform collector. A processor records its own completed work and
+ * Fixed local retention for one logical node collector. A processor records its own completed work and
  * a statistics scrape reads a minute only if its fields were observed together. The scrape never
  * takes a read lock, and a contended read publishes no minute.
  */
@@ -22,12 +22,18 @@ final class NodeMinuteTimer {
     static final long MINUTE_MILLIS = 60_000;
     private static final int RETAINED_MINUTES = 4;
 
+    private final NodeMetricReads.Mode mode;
     private final LongSupplier wallMillis;
     private final LongSupplier nanoTime;
     private final long observingSinceMillis;
     private final Slot[] slots = new Slot[RETAINED_MINUTES];
 
     NodeMinuteTimer(LongSupplier wallMillis, LongSupplier nanoTime) {
+        this(wallMillis, nanoTime, NodeMetricReads.Mode.EVENT);
+    }
+
+    NodeMinuteTimer(LongSupplier wallMillis, LongSupplier nanoTime, NodeMetricReads.Mode mode) {
+        this.mode = mode;
         this.wallMillis = wallMillis;
         this.nanoTime = nanoTime;
         this.observingSinceMillis = wallMillis.getAsLong();
@@ -51,9 +57,13 @@ final class NodeMinuteTimer {
     void collect(String logicalNode, MetricDescriptor descriptor, MetricsCollectionContext context) {
         for (var reading : completedMinutes()) {
             var minute = descriptor.copy().withTag(MetricTags.USER, "true")
-                    .withTag(NodeMetricReads.NODE, logicalNode).withTag(NodeMetricReads.START, Long.toString(reading.startMillis()));
+                    .withTag(NodeMetricReads.NODE, logicalNode)
+                    .withTag(NodeMetricReads.MODE, mode.name())
+                    .withTag(NodeMetricReads.START, Long.toString(reading.startMillis()));
             context.collect(minute, NodeMetricReads.Part.COVERED_FROM.metric, ProbeLevel.INFO, ProbeUnit.MS,
                     Math.max(observingSinceMillis, reading.startMillis()));
+            context.collect(minute, NodeMetricReads.Part.INPUTS.metric, ProbeLevel.INFO, ProbeUnit.COUNT,
+                    reading.attemptedInputs());
             context.collect(minute, NodeMetricReads.Part.SUCCEEDED.metric, ProbeLevel.INFO, ProbeUnit.COUNT,
                     reading.successfulInputs());
             context.collect(minute, NodeMetricReads.Part.SUCCESS_NANOS.metric, ProbeLevel.INFO, ProbeUnit.NS,
@@ -71,16 +81,22 @@ final class NodeMinuteTimer {
     }
 
     void finish(long startedNanos, boolean succeeded, int outputs) {
-        long elapsed = Math.max(0, nanoTime.getAsLong() - startedNanos);
-        long minute = Math.floorDiv(wallMillis.getAsLong(), MINUTE_MILLIS);
-        slots[Math.floorMod(minute, slots.length)].add(minute, elapsed, succeeded, outputs);
+        finishAt(startedNanos, nanoTime.getAsLong(), wallMillis.getAsLong(), succeeded, 1, outputs);
+    }
+
+    void finishAt(long startedNanos, long finishedNanos, long finishedMillis, boolean succeeded, int inputs, int outputs) {
+        long elapsed = Math.max(0, finishedNanos - startedNanos);
+        long minute = Math.floorDiv(finishedMillis, MINUTE_MILLIS);
+        slots[Math.floorMod(minute, slots.length)].add(minute, elapsed, succeeded, inputs, outputs);
     }
 
     List<Reading> completedMinutes() {
         long openMinute = Math.floorDiv(wallMillis.getAsLong(), MINUTE_MILLIS);
+        // The sink tasklet validates completed connector receipts on its next turn.
+        long sealBefore = mode == NodeMetricReads.Mode.ACK ? openMinute - 1 : openMinute;
         var readings = new ArrayList<Reading>(slots.length);
         for (Slot slot : slots) {
-            Reading reading = slot.read(openMinute - slots.length, openMinute);
+            Reading reading = slot.read(openMinute - slots.length, sealBefore);
             if (reading != null) readings.add(reading);
         }
         return readings;
@@ -88,7 +104,12 @@ final class NodeMinuteTimer {
 
     record Reading(
             long startMillis, long successfulInputs, long successfulDurationNanos, long outputs,
-            long failedAttempts, long failedDurationNanos) {
+            long failedAttempts, long failedDurationNanos, long attemptedInputs) {
+        Reading(long startMillis, long successfulInputs, long successfulDurationNanos, long outputs,
+                long failedAttempts, long failedDurationNanos) {
+            this(startMillis, successfulInputs, successfulDurationNanos, outputs, failedAttempts, failedDurationNanos,
+                    successfulInputs + failedAttempts);
+        }
     }
 
     private static final class Slot {
@@ -99,8 +120,9 @@ final class NodeMinuteTimer {
         private long outputs;
         private long failedAttempts;
         private long failedDurationNanos;
+        private long attemptedInputs;
 
-        void add(long completionMinute, long elapsed, boolean succeeded, int outputRows) {
+        void add(long completionMinute, long elapsed, boolean succeeded, int inputRows, int outputRows) {
             // One processor writes this slot. Its reader only validates an optimistic snapshot.
             long stamp = version.tryWriteLock();
             if (stamp == 0) return;
@@ -113,7 +135,9 @@ final class NodeMinuteTimer {
                     outputs = 0;
                     failedAttempts = 0;
                     failedDurationNanos = 0;
+                    attemptedInputs = 0;
                 }
+                attemptedInputs += inputRows;
                 if (succeeded) {
                     successfulInputs++;
                     successfulDurationNanos += elapsed;
@@ -132,7 +156,7 @@ final class NodeMinuteTimer {
             long captured = minute;
             if (stamp == 0 || captured < oldestMinute || captured >= openMinute) return null;
             var reading = new Reading(captured * MINUTE_MILLIS, successfulInputs, successfulDurationNanos,
-                    outputs, failedAttempts, failedDurationNanos);
+                    outputs, failedAttempts, failedDurationNanos, attemptedInputs);
             return version.validate(stamp) ? reading : null;
         }
     }

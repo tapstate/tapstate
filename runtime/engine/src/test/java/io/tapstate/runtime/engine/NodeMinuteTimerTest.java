@@ -48,6 +48,22 @@ class NodeMinuteTimerTest {
                 new NodeMinuteTimer.Reading(240_000, 1, 0, 3, 0, 0));
     }
 
+    @Test
+    void attributesBatchReceiptToItsCompletionInsteadOfTheLaterProcessorTurn() {
+        var sink = new NodeMinuteTimer(wallMillis::get, nanoTime::get, NodeMetricReads.Mode.ACK);
+        long sent = sink.begin();
+        elapse(Duration.ofSeconds(10));
+        long completedAt = wallMillis.get();
+        long completed = nanoTime.get();
+        elapse(Duration.ofSeconds(56));
+        sink.finishAt(sent, completed, completedAt, true, 11, 11);
+        assertThat(sink.completedMinutes()).isEmpty();
+
+        elapse(Duration.ofSeconds(59));
+        assertThat(sink.completedMinutes()).containsExactly(
+                new NodeMinuteTimer.Reading(60_000, 1, Duration.ofSeconds(10).toNanos(), 11, 0, 0, 11));
+    }
+
     private void elapse(Duration duration) {
         wallMillis.addAndGet(duration.toMillis());
         nanoTime.addAndGet(duration.toNanos());

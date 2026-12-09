@@ -21,8 +21,12 @@ import java.util.UUID;
 final class NodeMetricReads {
     static final String NODE = "logicalNode";
     static final String START = "windowStart";
+    static final String MODE = "nodeSeries";
+    enum Mode { EVENT, ACK }
+
     enum Part {
         COVERED_FROM("node.processing.covered.from"),
+        INPUTS("node.processing.input.count"),
         SUCCEEDED("node.processing.success.count"),
         SUCCESS_NANOS("node.processing.success.duration"),
         OUTPUTS("node.processing.output.count"),
@@ -33,7 +37,7 @@ final class NodeMetricReads {
         Part(String metric) { this.metric = metric; }
     }
 
-    private record Key(long minuteMillis, String node, String collector) {}
+    private record Key(long minuteMillis, String node, String collector, Mode mode) {}
     private record Scrape(Key key, long timestamp) {}
 
     private NodeMetricReads() {}
@@ -65,14 +69,15 @@ final class NodeMetricReads {
         String vertex = measurement.tag(MetricTags.VERTEX);
         String processor = measurement.tag(MetricTags.PROCESSOR);
         String minute = measurement.tag(START);
-        if (node == null || member == null || vertex == null || processor == null || minute == null) return null;
+        String mode = measurement.tag(MODE);
+        if (node == null || member == null || vertex == null || processor == null || minute == null || mode == null) return null;
         try {
             long millis = Long.parseLong(minute);
             if (millis < 0 || Math.floorMod(millis, NodeMinuteTimer.MINUTE_MILLIS) != 0) return null;
             String identity = member.length() + ":" + member + vertex.length() + ":" + vertex + processor;
             var collector = UUID.nameUUIDFromBytes(identity.getBytes(StandardCharsets.UTF_8)).toString();
-            return new Scrape(new Key(millis, node, collector), measurement.timestamp());
-        } catch (NumberFormatException unavailable) {
+            return new Scrape(new Key(millis, node, collector, Mode.valueOf(mode)), measurement.timestamp());
+        } catch (IllegalArgumentException unavailable) {
             return null;
         }
     }
@@ -96,18 +101,22 @@ final class NodeMetricReads {
             long successes = values.get(Part.SUCCEEDED);
             long failures = values.get(Part.FAILED);
             try {
-                var counts = new Counts(Math.addExact(successes, failures), successes, values.get(Part.OUTPUTS), null, null);
+                long inputs = values.get(Part.INPUTS);
+                long outputs = values.get(Part.OUTPUTS);
+                boolean sink = key.mode() == Mode.ACK;
+                var counts = sink ? new Counts(inputs, outputs, null, outputs, successes)
+                        : new Counts(inputs, successes, outputs, null, null);
+                var metric = sink ? PipelineNodeMetrics.Metric.ACKNOWLEDGEMENT : PipelineNodeMetrics.Metric.PROCESSING;
+                var unit = sink ? PipelineNodeMetrics.Unit.BATCH : PipelineNodeMetrics.Unit.EVENT;
                 return new Minute(execution, key.node(), key.collector(), start, coveredFrom, end, counts, List.of(
-                        timing(PipelineNodeMetrics.Outcome.SUCCESS, successes, Part.SUCCESS_NANOS),
-                        timing(PipelineNodeMetrics.Outcome.FAILURE, failures, Part.FAILURE_NANOS)));
-            } catch (ArithmeticException | IllegalArgumentException unavailable) {
+                        new Timing(metric, unit, PipelineNodeMetrics.Outcome.SUCCESS, successes,
+                                values.get(Part.SUCCESS_NANOS), null),
+                        new Timing(metric, unit, PipelineNodeMetrics.Outcome.FAILURE, failures,
+                                values.get(Part.FAILURE_NANOS), null)));
+            } catch (IllegalArgumentException unavailable) {
                 return null;
             }
         }
 
-        private Timing timing(PipelineNodeMetrics.Outcome outcome, long count, Part sum) {
-            return new Timing(PipelineNodeMetrics.Metric.PROCESSING, PipelineNodeMetrics.Unit.EVENT, outcome,
-                    count, values.get(sum), null);
-        }
     }
 }
