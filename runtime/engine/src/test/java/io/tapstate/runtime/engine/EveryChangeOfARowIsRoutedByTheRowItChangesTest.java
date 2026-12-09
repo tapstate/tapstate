@@ -172,7 +172,7 @@ class EveryChangeOfARowIsRoutedByTheRowItChangesTest {
         var keyChange = Envelope.update(1L, "orders", before, after, null);
         var missingBefore = Envelope.update(2L, "orders", null, after, null);
         var nullMatchKey = Envelope.update(3L, "orders", before, Map.of("status", "orphan"), null);
-        var nonUnique = new SinkTarget("orders", REGION_AND_ID, false, true);
+        var nonUnique = new SinkTarget("orders", REGION_AND_ID, SinkTarget.MatchMode.NON_UNIQUE);
 
         var rowRoute = RoutingKeys.forSink("sink", Map.of("orders", nonUnique), false);
         Object expectedAfterLane = rowRoute.apply(Envelope.insert(4L, "orders", after, null));
@@ -184,6 +184,48 @@ class EveryChangeOfARowIsRoutedByTheRowItChangesTest {
         assertThat(rowRoute.apply(Envelope.delete(5L, "orders", before, null)))
                 .isEqualTo(rowRoute.apply(Envelope.insert(6L, "orders", before, null)));
         assertThat(RoutingKeys.selectedKeyChanges("sink", nonUnique, keyChange)).isFalse();
+
+        // Coordinated table-ordered ingress routes non-unique CDC by table while keeping snapshot rows by key.
+        var tableRoute = RoutingKeys.forSink("sink", Map.of("orders", nonUnique), true);
+        assertThat(tableRoute.apply(keyChange))
+                .isEqualTo(tableRoute.apply(Envelope.delete(7L, "orders", before, null)));
+        assertThat(tableRoute.apply(Envelope.read(8L, "orders", before, null)))
+                .isNotEqualTo(tableRoute.apply(Envelope.read(9L, "orders", after, null)));
+    }
+
+    @Test
+    void uncoordinatedUniqueMatchFieldsOrderChangesByTableAcrossKeyMovesWhileDistributingTablesAndSnapshots() {
+        var ordersTarget = new SinkTarget("orders", List.of("order_no"), SinkTarget.MatchMode.UNCOORDINATED_UNIQUE);
+        var customersTarget = new SinkTarget("customers", List.of("cust_no"), SinkTarget.MatchMode.UNCOORDINATED_UNIQUE);
+        var route = RoutingKeys.forSink("sink", Map.of("orders", ordersTarget, "customers", customersTarget), false);
+
+        var insertA = Envelope.insert(1L, "orders", Map.of("order_no", "A", "amount", 10), null);
+        var moveAToB = Envelope.update(2L, "orders",
+                Map.of("order_no", "A", "amount", 10), Map.of("order_no", "B", "amount", 20), null);
+        var reinsertA = Envelope.insert(3L, "orders", Map.of("order_no", "A", "amount", 30), null);
+        var deleteB = Envelope.delete(4L, "orders", Map.of("order_no", "B", "amount", 20), null);
+        var updateWithoutBefore = Envelope.update(5L, "orders", null, Map.of("order_no", "B", "amount", 40), null);
+        var ddl = Envelope.ddl(6L, "orders", Map.of("order_no", "TEXT"));
+
+        Object ordersLane = route.apply(insertA);
+        assertThat(route.apply(moveAToB)).as("key move stays on the table lane without rejecting").isEqualTo(ordersLane);
+        assertThat(route.apply(reinsertA)).as("reused old key stays ordered behind the move").isEqualTo(ordersLane);
+        assertThat(route.apply(deleteB)).isEqualTo(ordersLane);
+        assertThat(route.apply(updateWithoutBefore)).isEqualTo(ordersLane);
+        assertThat(route.apply(ddl)).isEqualTo(ordersLane);
+
+        Object customersLane = route.apply(Envelope.insert(7L, "customers", Map.of("cust_no", "C1"), null));
+        assertThat(customersLane).as("distinct physical tables still distribute across lanes").isNotEqualTo(ordersLane);
+
+        Object snapshotA = route.apply(Envelope.read(8L, "orders", Map.of("order_no", "A"), null));
+        Object snapshotB = route.apply(Envelope.read(9L, "orders", Map.of("order_no", "B"), null));
+        assertThat(snapshotA).as("snapshot rows still distribute by key before spreading").isNotEqualTo(snapshotB);
+
+        TapstateException missingAfter = catchThrowableOfType(TapstateException.class,
+                () -> route.apply(Envelope.update(10L, "orders",
+                        Map.of("order_no", "A"), Map.of("amount", 50), null)));
+        assertThat(missingAfter.code()).isEqualTo(EngineError.ROUTING_KEY_MISSING);
+        assertThat(RoutingKeys.selectedKeyChanges("sink", ordersTarget, moveAToB)).isFalse();
     }
 
     private static Map<String, Object> row(String region, int id, String status) {

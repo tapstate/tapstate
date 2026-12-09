@@ -127,10 +127,7 @@ class ANativeSinkKeepsAKeyOnOneWriterAndEveryWriterReportsTest {
         Job job = member.getJet().newJob(
                 PipelineDagBuilder.build(pipeline, bindings, new RecordingAcks(), FRONTIER, shape));
         try {
-            long deadline = System.nanoTime() + Duration.ofSeconds(20).toNanos();
-            while (!everyWriterReportedBothTables() && System.nanoTime() < deadline) {
-                Thread.sleep(25);
-            }
+            awaitAllWritersReported(List.of("orders", "logs"));
         } finally {
             job.cancel();
         }
@@ -158,14 +155,100 @@ class ANativeSinkKeepsAKeyOnOneWriterAndEveryWriterReportsTest {
                 .hasSizeGreaterThan(1);
     }
 
-    private static boolean everyWriterReportedBothTables() {
+    @Test
+    void uncoordinatedUniqueMatchFieldsKeepKeyMovesOnOneWriterPerTableWhileSpreadingSnapshots()
+            throws InterruptedException {
+        FrontierBinding frontier = new FrontierBinding(Map.of("orders_src", "orders", "customers_src", "customers"));
+        PipelineResource pipeline = new PipelineResource("p_uncoordinated_unique", null,
+                List.of(SourceRef.bare("orders_src"), SourceRef.bare("customers_src")), null, null,
+                new ServeBlock.Inline(null,
+                        new FromClause.Flow(List.of(FromRef.literal("orders_src"), FromRef.literal("customers_src"))),
+                        List.of(new SyncElement("s", "pg_dest", null, null, null)), null, null),
+                null, null);
+        ExecutionShape shape = new ExecutionShape(1,
+                Map.of("serve.s", new NodeParallelism("serve.s", WRITERS, NodeParallelism.Origin.EXPLICIT,
+                        NodeParallelism.Scope.NATIVE, 1, WRITERS, WRITERS, List.of())),
+                Map.of(),
+                Map.of("serve.s", Map.of(
+                        "orders", new SinkTarget("orders", List.of("order_no"),
+                                SinkTarget.MatchMode.UNCOORDINATED_UNIQUE),
+                        "customers", new SinkTarget("customers", List.of("cust_no"),
+                                SinkTarget.MatchMode.UNCOORDINATED_UNIQUE))));
+        ChainAxes axes = frontier.axes();
+        Map<FromRef, List<String>> upstreams = Map.of(
+                FromRef.literal("orders_src"), List.of("orders_src"),
+                FromRef.literal("customers_src"), List.of("customers_src"));
+        DagBindings bindings = new DagBindings(
+                sourceId -> sourceId.equals("orders_src")
+                        ? endlessMoveRows("orders", axes.axisOf("orders"))
+                        : endlessMoveRows("customers", axes.axisOf("customers")),
+                step -> (SupplierEx<TransformPort>) () -> event -> List.of(event),
+                element -> new UncoordinatedPreparingWriterFactory(),
+                ref -> upstreams.getOrDefault(ref, List.of()));
+
+        DAG dag = PipelineDagBuilder.build(pipeline, bindings, new RecordingAcks(), frontier, shape);
+        Job job = member.getJet().newJob(dag);
+        try {
+            awaitAllWritersReported(List.of("orders", "customers"));
+        } finally {
+            job.cancel();
+        }
+
+        List<String> writers = List.of("serve.s#0", "serve.s#1", "serve.s#2", "serve.s#3");
+        for (String writer : writers) {
+            assertThat(REPORTED.getOrDefault(writer, Set.of()))
+                    .containsExactlyInAnyOrder("orders", "customers");
+        }
+        Map<Integer, List<String>> orderCdcByWriter = cdcSequenceByWriter("orders", "order_no");
+        assertThat(orderCdcByWriter).as("all CDC key moves for orders reach one writer").hasSize(1);
+        assertThat(orderCdcByWriter.values().iterator().next())
+                .as("insert, key move, old-key reuse, and delete stay strictly ordered on that writer")
+                .containsExactly("I:A", "U:A->B", "I:A", "U:B->C", "D:C");
+
+        Map<Integer, List<String>> customerCdcByWriter = cdcSequenceByWriter("customers", "cust_no");
+        assertThat(customerCdcByWriter).as("all CDC key moves for customers reach one writer").hasSize(1);
+        assertThat(customerCdcByWriter.values().iterator().next())
+                .containsExactly("I:C1", "U:C1->C2");
+
+        assertThat(writersOf("orders", io.tapstate.core.event.Op.READ))
+                .as("snapshot rows of uncoordinated unique tables still spread across writers")
+                .hasSizeGreaterThan(1);
+    }
+
+    private static void awaitAllWritersReported(List<String> expectedTables) throws InterruptedException {
+        long deadline = System.nanoTime() + Duration.ofSeconds(20).toNanos();
+        while (!everyWriterReported(expectedTables) && System.nanoTime() < deadline) {
+            Thread.sleep(25);
+        }
+    }
+
+    private static boolean everyWriterReported(List<String> expectedTables) {
         for (int index = 0; index < WRITERS; index++) {
             Set<String> tables = REPORTED.get("serve.s#" + index);
-            if (tables == null || !tables.containsAll(List.of("orders", "logs"))) {
+            if (tables == null || !tables.containsAll(expectedTables)) {
                 return false;
             }
         }
         return true;
+    }
+
+    private static Map<Integer, List<String>> cdcSequenceByWriter(String table, String keyField) {
+        Map<Integer, List<String>> byWriter = new LinkedHashMap<>();
+        WRITTEN.forEach((writer, rows) -> {
+            for (Envelope row : rows) {
+                if (!row.src().equals(table) || row.op() == io.tapstate.core.event.Op.READ) {
+                    continue;
+                }
+                String label = switch (row.op()) {
+                    case INSERT -> "I:" + row.after().get(keyField);
+                    case UPDATE -> "U:" + row.before().get(keyField) + "->" + row.after().get(keyField);
+                    case DELETE -> "D:" + row.before().get(keyField);
+                    default -> row.op().name();
+                };
+                byWriter.computeIfAbsent(writer, ignored -> new ArrayList<>()).add(label);
+            }
+        });
+        return byWriter;
     }
 
     /** Per writer instance, the values key {@code key}'s updates carried there, in the order it was handed them. */
@@ -229,7 +312,67 @@ class ANativeSinkKeepsAKeyOnOneWriterAndEveryWriterReportsTest {
      */
     private static ProcessorMetaSupplier endless(String table, byte axis) {
         return ProcessorMetaSupplier.forceTotalParallelismOne(
-                ProcessorSupplier.of((SupplierEx<Processor>) () -> new EndlessSource(table, axis)));
+                ProcessorSupplier.of((SupplierEx<Processor>) () -> new EndlessSource(table, axis,
+                        table.equals("orders") ? orders() : logs())));
+    }
+
+    private static ProcessorMetaSupplier endlessMoveRows(String table, byte axis) {
+        return ProcessorMetaSupplier.forceTotalParallelismOne(
+                ProcessorSupplier.of((SupplierEx<Processor>) () -> new EndlessSource(table, axis,
+                        table.equals("orders") ? ordersWithKeyMoves() : customersWithKeyMoves())));
+    }
+
+    private static List<Envelope> ordersWithKeyMoves() {
+        List<Envelope> rows = new ArrayList<>();
+        for (int i = 1; i <= 12; i++) {
+            rows.add(Envelope.read(i, "orders", Map.of("order_no", "S" + i), null)
+                    .withPosition(new ChainPosition(SourceOrder.snapshotRow(1), null)));
+        }
+        rows.add(Envelope.insert(10, "orders", Map.of("order_no", "A", "v", 1), null)
+                .withPosition(new ChainPosition(new SourceOrder(1, 0), "m0")));
+        rows.add(Envelope.update(11, "orders", Map.of("order_no", "A", "v", 1), Map.of("order_no", "B", "v", 2), null)
+                .withPosition(new ChainPosition(new SourceOrder(1, 1), "m1")));
+        rows.add(Envelope.insert(12, "orders", Map.of("order_no", "A", "v", 3), null)
+                .withPosition(new ChainPosition(new SourceOrder(1, 2), "m2")));
+        rows.add(Envelope.update(13, "orders", Map.of("order_no", "B", "v", 2), Map.of("order_no", "C", "v", 4), null)
+                .withPosition(new ChainPosition(new SourceOrder(1, 3), "m3")));
+        rows.add(Envelope.delete(14, "orders", Map.of("order_no", "C", "v", 4), null)
+                .withPosition(new ChainPosition(new SourceOrder(1, 4), "m4")));
+        return rows;
+    }
+
+    private static List<Envelope> customersWithKeyMoves() {
+        return List.of(
+                Envelope.insert(20, "customers", Map.of("cust_no", "C1", "v", 1), null)
+                        .withPosition(new ChainPosition(new SourceOrder(1, 0), "c0")),
+                Envelope.update(21, "customers", Map.of("cust_no", "C1", "v", 1), Map.of("cust_no", "C2", "v", 2), null)
+                        .withPosition(new ChainPosition(new SourceOrder(1, 1), "c1")));
+    }
+
+    private static final class UncoordinatedPreparingWriterFactory implements SupplierEx<SinkWriter>, PreparesTargets {
+
+        private static final long serialVersionUID = 1L;
+
+        @Override
+        public SinkWriter getEx() {
+            return new RecordingWriter();
+        }
+
+        @Override
+        public void prepareTargets(HazelcastInstance coordinator) {
+            // No external tables to prepare in this in-memory test.
+        }
+
+        @Override
+        public boolean supportsParallelKeyMoves() {
+            return true;
+        }
+
+        @Override
+        public Map<String, io.tapstate.spi.sink.TargetKeyConstraints> prepareTargetConstraints(
+                HazelcastInstance coordinator) {
+            throw new AssertionError("uncoordinated unique sink must not invoke lane-router constraint coordination");
+        }
     }
 
     private static final class EndlessSource extends AbstractProcessor {
@@ -239,8 +382,8 @@ class ANativeSinkKeepsAKeyOnOneWriterAndEveryWriterReportsTest {
         private int next;
         private boolean announced;
 
-        EndlessSource(String table, byte axis) {
-            this.rows = table.equals("orders") ? orders() : logs();
+        EndlessSource(String table, byte axis, List<Envelope> rows) {
+            this.rows = rows;
             SourceOrder last = rows.get(rows.size() - 1).position().order();
             this.bound = new Watermark(FrontierOrders.pack(table, last), axis);
         }

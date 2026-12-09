@@ -265,10 +265,12 @@ class StoreBackedDagSourceTargetModelTest {
         stubCapturedBindings(nonUniquePrepared, pass, nonUniqueScope, nonUniqueClaim);
         var plannedNonUnique = nonUniquePrepared.plan()
                 .dagBuilder().apply(new ExecutionFence(nonUniqueScope, nonUniqueClaim));
-        assertSyncMatchBinding(plannedNonUnique, boundNonUnique, List.of("customer_id"), false, true);
+        assertSyncMatchBinding(plannedNonUnique, boundNonUnique, List.of("customer_id"),
+                false, SinkTarget.MatchMode.NON_UNIQUE);
         // Direct unscoped plannedDagFor also preserves VerifiedMatchPlan (streams, routing, uniqueMatchKey=false).
         var unscopedNonUnique = dagSource.plannedDagFor("p_non_unique", null);
-        assertSyncMatchBinding(unscopedNonUnique, boundNonUnique, List.of("customer_id"), false, true);
+        assertSyncMatchBinding(unscopedNonUnique, boundNonUnique, List.of("customer_id"),
+                false, SinkTarget.MatchMode.NON_UNIQUE);
 
         // 2. Proven unique composite PK after Nest + JS on MongoDB and JDBC targets succeeds too.
         for (String dest : List.of("mongo_dst", "pg_dst")) {
@@ -290,10 +292,12 @@ class StoreBackedDagSourceTargetModelTest {
             stubCapturedBindings(uniquePrepared, pass, uniqueScope, uniqueClaim);
             var plannedUnique = uniquePrepared.plan()
                     .dagBuilder().apply(new ExecutionFence(uniqueScope, uniqueClaim));
-            assertSyncMatchBinding(plannedUnique, boundNonUnique, List.of("o_w_id", "o_d_id", "o_id"), true, false);
+            assertSyncMatchBinding(plannedUnique, boundNonUnique, List.of("o_w_id", "o_d_id", "o_id"),
+                    true, SinkTarget.MatchMode.UNCOORDINATED_UNIQUE);
             // Uncoordinated unique selections also succeed on direct unscoped plannedDagFor with safe routing.
             var unscopedUnique = dagSource.plannedDagFor(pid, null);
-            assertSyncMatchBinding(unscopedUnique, boundNonUnique, List.of("o_w_id", "o_d_id", "o_id"), true, false);
+            assertSyncMatchBinding(unscopedUnique, boundNonUnique, List.of("o_w_id", "o_d_id", "o_id"),
+                    true, SinkTarget.MatchMode.UNCOORDINATED_UNIQUE);
         }
 
         // 3. Container field (customer: MAP) and absent field are still rejected with DslException.
@@ -307,13 +311,131 @@ class StoreBackedDagSourceTargetModelTest {
         }
     }
 
+    @Test
+    void postgresTargetWithProvenUniqueMatchFieldsUsesUncoordinatedUniqueTableOrderedMode() {
+        var store = new InMemoryStorePort();
+        store.artifacts().save(new SourceResource("mysql_src", null, "mysql", Map.of("host", "h"),
+                SourceMode.CDC, List.of(TableRef.literal("orders"), TableRef.literal("customers")), null, null));
+        store.artifacts().save(new SourceResource("pg_dst", null, "postgres", Map.of("host", "pg"),
+                null, null, null, null));
+        store.artifacts().save(new SourceResource("mongo_dst", null, "mongodb-atlas", Map.of("uri", "u"),
+                null, null, null, null));
+        store.schemas().save(new DiscoveredSourceModel("mysql_src", "mysql", 1, new SourceModel(List.of(
+                new SourceTable("orders", List.of(
+                        new SourceField("id", "bigint", TapstateType.INT64),
+                        new SourceField("order_no", "varchar", TapstateType.STRING),
+                        new SourceField("amount", "int", TapstateType.INT64)),
+                        List.of("id"),
+                        List.of(new io.tapstate.spi.store.SourceIndex("uq_order_no", List.of("order_no"), true)),
+                        null, List.of(List.of("order_no"))),
+                new SourceTable("customers", List.of(
+                        new SourceField("id", "bigint", TapstateType.INT64),
+                        new SourceField("cust_no", "varchar", TapstateType.STRING)),
+                        List.of("id"),
+                        List.of(new io.tapstate.spi.store.SourceIndex("uq_cust_no", List.of("cust_no"), true)),
+                        null, List.of(List.of("cust_no")))))));
+        OpenRingGenerations.forSources(store, "mysql_src");
+
+        var parallelPg = (PipelineResource) new DslParser().parse("""
+                version: tapstate/v1
+                kind: pipeline
+                id: pg_unique_parallel
+                source: [{id: mysql_src, srs: true}]
+                serve:
+                  from: [mysql_src.orders, mysql_src.customers]
+                  sync:
+                    - id: sync_pg
+                      source: pg_dst
+                      execution: {parallelism: 4}
+                      match_fields_by_table:
+                        orders: [order_no]
+                        customers: [cust_no]
+                """);
+        store.artifacts().save(parallelPg);
+        var bound = new ArrayList<Map<String, TargetTable>>();
+        var dagSource = new StoreBackedDagSource(store, mapCapturingBinder(bound));
+        var planned = dagSource.plannedDagFor("pg_unique_parallel", null);
+
+        assertThat(planned.shape().isNative("serve.sync_pg")).isTrue();
+        assertThat(planned.shape().effectiveOf("serve.sync_pg")).isEqualTo(4);
+        assertThat(planned.shape().sinkTargetsOf("serve.sync_pg").get("orders")).satisfies(target -> {
+            assertThat(target.table()).isEqualTo("orders");
+            assertThat(target.keyColumns()).containsExactly("order_no");
+            assertThat(target.matchMode()).isEqualTo(SinkTarget.MatchMode.UNCOORDINATED_UNIQUE);
+            assertThat(target.uncoordinatedUniqueMatchFields()).isTrue();
+            assertThat(target.explicitMatchFields()).isFalse();
+            assertThat(target.nonUniqueMatchFields()).isFalse();
+        });
+        assertThat(planned.shape().sinkTargetsOf("serve.sync_pg").get("customers")).satisfies(target -> {
+            assertThat(target.table()).isEqualTo("customers");
+            assertThat(target.keyColumns()).containsExactly("cust_no");
+            assertThat(target.matchMode()).isEqualTo(SinkTarget.MatchMode.UNCOORDINATED_UNIQUE);
+        });
+        assertThat(bound).last().satisfies(targets -> {
+            assertThat(targets.get("orders").matchFields()).containsExactly("order_no");
+            assertThat(targets.get("orders").uniqueMatchKey()).isTrue();
+            assertThat(targets.get("customers").matchFields()).containsExactly("cust_no");
+            assertThat(targets.get("customers").uniqueMatchKey()).isTrue();
+        });
+
+        var serialPg = (PipelineResource) new DslParser().parse("""
+                version: tapstate/v1
+                kind: pipeline
+                id: pg_unique_serial
+                source: [{id: mysql_src, srs: true}]
+                serve:
+                  from: mysql_src.orders
+                  sync:
+                    - id: sync_pg
+                      source: pg_dst
+                      execution: {parallelism: 1}
+                      match_fields: [order_no]
+                """);
+        store.artifacts().save(serialPg);
+        var plannedSerial = dagSource.plannedDagFor("pg_unique_serial", null);
+        assertThat(plannedSerial.shape().isNative("serve.sync_pg")).isFalse();
+        assertThat(plannedSerial.shape().sinkTargets().get("serve.sync_pg").get("orders").matchMode())
+                .isEqualTo(SinkTarget.MatchMode.UNCOORDINATED_UNIQUE);
+
+        var mixedTargets = (PipelineResource) new DslParser().parse("""
+                version: tapstate/v1
+                kind: pipeline
+                id: mixed_mongo_pg_unique
+                source: [{id: mysql_src, srs: true}]
+                serve:
+                  from: mysql_src.orders
+                  sync:
+                    - id: sync_mongo
+                      source: mongo_dst
+                      rename: {map: {orders: orders_mongo}}
+                      execution: {parallelism: 4}
+                      match_fields: [order_no]
+                    - id: sync_pg
+                      source: pg_dst
+                      rename: {map: {orders: orders_pg}}
+                      execution: {parallelism: 4}
+                      match_fields: [order_no]
+                """);
+        store.artifacts().save(mixedTargets);
+        var plannedMixed = dagSource.plannedDagFor("mixed_mongo_pg_unique", null);
+        assertThat(plannedMixed.shape().sinkTargetsOf("serve.sync_mongo").get("orders").matchMode())
+                .isEqualTo(SinkTarget.MatchMode.UNCOORDINATED_UNIQUE);
+        assertThat(plannedMixed.shape().sinkTargetsOf("serve.sync_pg").get("orders").matchMode())
+                .isEqualTo(SinkTarget.MatchMode.UNCOORDINATED_UNIQUE);
+    }
+
     private static void assertSyncMatchBinding(DagSource.PlannedDag planned, List<Map<String, TargetTable>> bound,
-            List<String> expectedKey, boolean expectedUnique, boolean expectedNonUniqueRouting) {
+            List<String> expectedKey, boolean expectedUnique, SinkTarget.MatchMode expectedMode) {
         assertThat(planned.shape().sinkTargetsOf("serve.sync_out").values()).singleElement()
                 .satisfies(sinkTarget -> {
                     assertThat(sinkTarget.keyColumns()).containsExactlyElementsOf(expectedKey);
-                    assertThat(sinkTarget.explicitMatchFields()).isFalse();
-                    assertThat(sinkTarget.nonUniqueMatchFields()).isEqualTo(expectedNonUniqueRouting);
+                    assertThat(sinkTarget.matchMode()).isEqualTo(expectedMode);
+                    assertThat(sinkTarget.explicitMatchFields())
+                            .isEqualTo(expectedMode == SinkTarget.MatchMode.COORDINATED_UNIQUE);
+                    assertThat(sinkTarget.uncoordinatedUniqueMatchFields())
+                            .isEqualTo(expectedMode == SinkTarget.MatchMode.UNCOORDINATED_UNIQUE);
+                    assertThat(sinkTarget.nonUniqueMatchFields())
+                            .isEqualTo(expectedMode == SinkTarget.MatchMode.NON_UNIQUE);
                 });
         assertThat(bound).last().satisfies(targets ->
                 assertThat(targets.values()).singleElement().satisfies(table -> {

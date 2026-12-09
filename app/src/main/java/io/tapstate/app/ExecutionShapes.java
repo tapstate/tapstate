@@ -192,7 +192,10 @@ final class ExecutionShapes {
             } else {
                 Map<String, SinkTarget> selected = new LinkedHashMap<>();
                 sink.targets().forEach((stream, target) -> {
-                    if (target != null && target.explicitMatchFields()) selected.put(stream, target);
+                    if (target != null
+                            && (target.explicitMatchFields() || target.uncoordinatedUniqueMatchFields())) {
+                        selected.put(stream, target);
+                    }
                 });
                 if (!selected.isEmpty()) sinkTargets.put(sink.vertex(), selected);
             }
@@ -205,7 +208,10 @@ final class ExecutionShapes {
     private static Set<String> orderedMatchSteps(PipelineResource pipeline, Graph graph, List<Sink> sinks) {
         if (pipeline.transforms() == null || !(pipeline.serve() instanceof ServeBlock.Inline serve)
                 || sinks.stream().flatMap(sink -> sink.targets().values().stream())
-                        .noneMatch(target -> target != null && target.explicitMatchFields())) return Set.of();
+                        .noneMatch(target -> target != null
+                                && (target.explicitMatchFields() || target.uncoordinatedUniqueMatchFields()))) {
+            return Set.of();
+        }
         if (pipeline.transforms().stream().map(step -> writtenIn(step.execution()))
                 .noneMatch(width -> width != null && width > 1)) return Set.of();
         Set<String> ordered = new HashSet<>();

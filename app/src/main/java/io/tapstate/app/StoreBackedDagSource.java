@@ -1804,18 +1804,24 @@ final class StoreBackedDagSource implements DagSource {
                 Map<String, SinkTarget> lands = new LinkedHashMap<>();
                 String node = syncNodeId(element);
                 TargetModelResolver.syncTargets(targets, serveStreams, element, sourceIdByTable)
-                        .forEach((stream, table) -> {
-                            boolean unique = verified.isUnique(node, table.name());
-                            boolean uniqueCoordinated = verified.coordinated() && unique;
-                            boolean nonUniqueMatch = table.matchFields() != null && !unique;
-                            lands.put(stream, new SinkTarget(table.name(), table.writeKey(), uniqueCoordinated,
-                                    nonUniqueMatch));
-                        });
+                        .forEach((stream, table) -> lands.put(stream,
+                                new SinkTarget(table.name(), table.writeKey(), matchModeOf(verified, node, table))));
                 sinks.add(new ExecutionShapes.Sink(
                         PipelineDagBuilder.serveVertex(element, index), element.execution(), lands));
             }
         }
         return sinks;
+    }
+
+    private static SinkTarget.MatchMode matchModeOf(VerifiedMatchPlan verified, String node, TargetTable table) {
+        if (verified.isUnique(node, table.name())) {
+            return verified.coordinated()
+                    ? SinkTarget.MatchMode.COORDINATED_UNIQUE
+                    : SinkTarget.MatchMode.UNCOORDINATED_UNIQUE;
+        }
+        return table.matchFields() != null
+                ? SinkTarget.MatchMode.NON_UNIQUE
+                : SinkTarget.MatchMode.INFERRED;
     }
 
     /** The execution block written on the source each source vertex reads, for the vertices whose source has one. */

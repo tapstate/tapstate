@@ -92,6 +92,25 @@ class AStepRunsWideOnlyWhereItsRowsCarryAKeyTest {
     }
 
     @Test
+    void anUncoordinatedUniqueSinkAlsoPreservesUpstreamTransformOrderWhileRunningWide() {
+        var four = new ExecutionSpec(4, null);
+        var transform = Step.inline("enrich", FromClause.list(FromRef.literal("orders")),
+                new TransformBody.Filter("after.active"), four, null);
+        var sync = new SyncElement("s", "dest", null, null, null, null, null, List.of("order_no"), null);
+        var pipeline = new PipelineResource("p", null, List.of(SourceRef.bare("src")),
+                List.of(transform), null,
+                new ServeBlock.Inline(null, FromClause.list(FromRef.literal("enrich")), List.of(sync), null, null),
+                null, null);
+        var sink = new ExecutionShapes.Sink("serve.s", four, Map.of("orders",
+                new SinkTarget("orders", List.of("order_no"), SinkTarget.MatchMode.UNCOORDINATED_UNIQUE)));
+        var shape = ExecutionShapes.of("p", pipeline, 2, ParallelismBudget.DEFAULTS,
+                graph(Map.of("orders", List.of("id")), List.of("enrich")), List.of(sink));
+        assertThat(shape.nodes().get("enrich").effective()).isOne();
+        assertThat(shape.nodes().get("enrich").reasons()).containsExactly("match-key-order");
+        assertThat(shape.effectiveOf("serve.s")).isEqualTo(4);
+    }
+
+    @Test
     void aStepReadingAKeyedTableRunsWideAndRoutesByTheTablesKey() {
         ExecutionShape shape = shape(Map.of("orders", List.of("id")), wide("w", "orders"));
 

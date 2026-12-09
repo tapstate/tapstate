@@ -633,7 +633,15 @@ public final class SinkProcessor extends AbstractProcessor implements Staged, Dy
     }
 
     SinkProcessor withSerialMatchFields(String node, Map<String, SinkTarget> targets) {
-        if (!targets.isEmpty()) keyMove = row -> RoutingKeys.selectedKeyChanges(node, targets.get(row.src()), row);
+        if (!targets.isEmpty()) {
+            keyMove = row -> {
+                var target = targets.get(row.src());
+                if (target == null) return false;
+                if (target.explicitMatchFields()) return RoutingKeys.selectedKeyChanges(node, target, row);
+                return target.uncoordinatedUniqueMatchFields()
+                        && row.op() == Op.UPDATE && RoutingKeys.changesKey(row, target.keyColumns());
+            };
+        }
         return this;
     }
 

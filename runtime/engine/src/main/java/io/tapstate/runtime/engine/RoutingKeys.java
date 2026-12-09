@@ -99,7 +99,8 @@ final class RoutingKeys {
             JoinKey key = keyFrom(image, target.keyColumns());
             return lane(target.table(), key == null ? "" : key.name());
         }
-        boolean byTable = orderChangesByTable && event.op() != Op.READ;
+        boolean byTable = (orderChangesByTable || target.uncoordinatedUniqueMatchFields())
+                && event.op() != Op.READ;
         String key = rowKey(node, event.src(), target.keyColumns(), event, !byTable,
                 target.explicitMatchFields());
         return lane(target.table(), byTable ? "" : key);

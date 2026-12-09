@@ -19,18 +19,29 @@ import java.util.Objects;
  * A selected tuple also requires evidence of a compatible physical unique index.
  * This execution property is rebuilt from the effective selection for each physical target table.
  */
-public record SinkTarget(String table, List<String> keyColumns, boolean explicitMatchFields,
-        boolean nonUniqueMatchFields)
+public record SinkTarget(String table, List<String> keyColumns, MatchMode matchMode)
         implements Serializable {
+
+    /** How a sink target routes changes when its vertex runs across several writers. */
+    public enum MatchMode {
+        /** Inferred key: row-partitioned changes, rejecting key moves on uncoordinated parallel writers. */
+        INFERRED,
+        /** Proven-unique explicit match fields with lane coordination and target constraint verification. */
+        COORDINATED_UNIQUE,
+        /** Proven-unique explicit match fields without lane coordination: changes are ordered per target table. */
+        UNCOORDINATED_UNIQUE,
+        /** Non-unique explicit match fields: upserts strictly by after image without deleting prior keys. */
+        NON_UNIQUE
+    }
 
     /** Inferred-key targets retain their existing partial-image routing behavior. */
     public SinkTarget(String table, List<String> keyColumns) {
-        this(table, keyColumns, false, false);
+        this(table, keyColumns, MatchMode.INFERRED);
     }
 
     /** Coordinated unique match-key targets or inferred-key targets. */
     public SinkTarget(String table, List<String> keyColumns, boolean explicitMatchFields) {
-        this(table, keyColumns, explicitMatchFields, false);
+        this(table, keyColumns, explicitMatchFields ? MatchMode.COORDINATED_UNIQUE : MatchMode.INFERRED);
     }
 
     public SinkTarget {
@@ -39,10 +50,22 @@ public record SinkTarget(String table, List<String> keyColumns, boolean explicit
             throw new IllegalArgumentException("a sink target names the table it writes");
         }
         keyColumns = List.copyOf(Objects.requireNonNull(keyColumns, "keyColumns"));
-        if (explicitMatchFields && nonUniqueMatchFields) {
-            throw new IllegalArgumentException(
-                    "sink target cannot be both coordinated unique and non-unique match fields on " + table);
-        }
+        matchMode = Objects.requireNonNull(matchMode, "matchMode");
+    }
+
+    /** Whether this target uses coordinated unique explicit match fields. */
+    public boolean explicitMatchFields() {
+        return matchMode == MatchMode.COORDINATED_UNIQUE;
+    }
+
+    /** Whether this target uses non-unique explicit match fields. */
+    public boolean nonUniqueMatchFields() {
+        return matchMode == MatchMode.NON_UNIQUE;
+    }
+
+    /** Whether this target uses uncoordinated proven-unique explicit match fields. */
+    public boolean uncoordinatedUniqueMatchFields() {
+        return matchMode == MatchMode.UNCOORDINATED_UNIQUE;
     }
 
     /** Apply the same physical uniqueness and equality rules during a stopped key change as at startup. */

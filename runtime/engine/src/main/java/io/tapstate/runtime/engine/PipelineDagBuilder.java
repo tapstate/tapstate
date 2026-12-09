@@ -723,7 +723,8 @@ public final class PipelineDagBuilder {
     private static SourcePreflightStart.Target directMoveTarget(SinkNode sink, Set<String> rawSources,
             PipelineChains chains, ExecutionShape shape, Map<String, SinkTarget> targets) {
         if (!shape.isNative(sink.name()) || !(sink.writers() instanceof PreparesTargets preparation)
-                || !preparation.supportsParallelKeyMoves()) return null;
+                || !preparation.supportsParallelKeyMoves()
+                || targets.values().stream().anyMatch(SinkTarget::uncoordinatedUniqueMatchFields)) return null;
         if (!rawSources.containsAll(sink.upstream())) {
             // An assembled document carries its own old image. Coordinate it at the physical
             // table dispatcher after assembly, never by applying the sink key to a child row.
