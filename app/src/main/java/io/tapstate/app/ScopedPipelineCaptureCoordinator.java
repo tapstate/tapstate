@@ -694,11 +694,15 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
             if (stores.sources().supportsAdmittedCaptureStartup() && !session.bounded) {
                 var captures = new LinkedHashMap<String, CaptureCacheState>();
                 for (var source : session.sources.values()) captures.put(source.id, source.preparedCache);
-                var starts = stores.preparations().directRouteStarts(session.original.scope(), session.inputs,
+                var routes = stores.preparations().directRouteStarts(session.original.scope(), session.inputs,
                         claim(session.original), captures, session.snapshot);
+                var cold = coldDirectStarts(session, routes.keySet());
+                var starts = new LinkedHashMap<>(routes);
+                cold.forEach((name, previous) -> starts.put(name, directOpening(session, session.sources.get(name), previous)));
                 if (!starts.isEmpty()) {
-                    session.readers = RetainedDirectCaptures.forRouteSwitch(starts,
-                            (name, fact) -> switchedReaderFailure(session, session.sources.get(name), fact));
+                    session.readers = RetainedDirectCaptures.forVerifiedStarts(starts,
+                            (name, fact) -> verifiedReaderFailure(session, session.sources.get(name), fact,
+                                    routes.containsKey(name)));
                     session.handoffFinished = new CompletableFuture<>();
                     return () -> {
                         for (var entry : starts.entrySet()) {
@@ -715,7 +719,12 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
                         synchronized (this) {
                             requireOpening(session);
                             session.changedRoutes = stores.preparations().commitRoutes(session.original.scope(),
-                                    session.inputs, claim(session.original), captures, session.snapshot, starts);
+                                    session.inputs, claim(session.original), captures, session.snapshot, routes);
+                            for (var entry : cold.entrySet()) {
+                                var source = session.sources.get(entry.getKey());
+                                if (!source.direct.equals(allocateDirectCapture(session, source, entry.getValue())))
+                                    throw refused();
+                            }
                             attachPreparedSharedSources(session);
                             startSources(session, pipeline, node, inputs.artifacts(), inputs.authored());
                         }
@@ -1084,6 +1093,57 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         }
     }
 
+    private Map<String, DirectChannelProgress> coldDirectStarts(Session session, Set<String> switched) {
+        var starts = new LinkedHashMap<String, DirectChannelProgress>();
+        for (var source : session.sources.values()) {
+            if (source.shared || switched.contains(source.id) || source.artifact == null
+                    || !io.tapstate.adapters.pdk.PdkCapturePort.supportsPositionedResume(
+                            source.artifact.connectorId(), source.artifact.sha256())
+                    || directRetries.containsKey(new DirectRetryKey(session.original.scope(), source.id))) continue;
+            var previousArtifact = session.selection.previous(source.id, PipelineNode.Purpose.CAPTURE);
+            if (previousArtifact != null && !source.artifact.sha256().equals(previousArtifact.sha256())) continue;
+            var previous = loadDirectChannel(session, source);
+            if (previous.cursor().sinkAcked() == null || previous.resumeOverride() != null
+                    || previous.pendingStartAt() != null
+                    || session.snapshot && !previous.cursor().snapshotCompletedTables().containsAll(previous.tables())
+                    || previous.current().pipelineFence().equals(claim(session.original))
+                            && previous.current().captureFence().equals(source.owner.fence)) continue;
+            starts.put(source.id, previous);
+        }
+        return starts;
+    }
+
+    private DirectChannelProgress directOpening(Session session, Source source, DirectChannelProgress previous) {
+        if (previous.epoch() >= Long.MAX_VALUE - 1 || previous.revision() >= Long.MAX_VALUE - 1) throw refused();
+        var window = new DirectCaptureWindow(previous.epoch() + 1, source.owner.fence, claim(session.original),
+                null, 0, 0, null, null);
+        var retained = previous.current().pendingCount() > 0 ? previous.current() : previous.retained();
+        return new DirectChannelProgress(previous.context(), previous.tables(), previous.revision() + 1,
+                window, retained, previous.cursor(), null);
+    }
+
+    private DirectChannelProgress loadDirectChannel(Session session, Source source) {
+        Runnable guard = () -> {
+            requireSession(session);
+            source.owner.require();
+        };
+        var preparation = session.inputs.directChannels().stream()
+                .filter(value -> value.context().sourceId().equals(source.id))
+                .findFirst()
+                .orElseThrow(ScopedPipelineCaptureCoordinator::refused);
+        if (!preparation.context().captureId().equals(source.owner.prepared.captureId())) throw refused();
+        source.channels = stores.sources().directChannels(stores.scope(), guard);
+        return source.channels.load(preparation.context());
+    }
+
+    private DirectChannelProgress allocateDirectCapture(Session session, Source source, DirectChannelProgress before) {
+        long allocated = source.channels.beginCapture(before.context(), before.revision(), before.epoch(),
+                source.owner.fence, claim(session.original)).orElseThrow(ScopedPipelineCaptureCoordinator::refused);
+        var opened = source.channels.load(before.context());
+        if (opened.epoch() != allocated) throw refused();
+        return opened;
+    }
+
     private Map<String, DirectSourceRun> prepareDirectSources(
             Session session, PipelineResource pipeline) {
         var direct = new LinkedHashMap<String, DirectSourceRun>();
@@ -1094,20 +1154,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
                 direct.put(source.id, DirectSourceRun.of(session.original, source.direct));
                 continue;
             }
-            Runnable guard =
-                    () -> {
-                        requireSession(session);
-                        source.owner.require();
-                    };
-            var preparation =
-                    session.inputs.directChannels().stream()
-                            .filter(value -> value.context().sourceId().equals(source.id))
-                            .findFirst()
-                            .orElseThrow(ScopedPipelineCaptureCoordinator::refused);
-            if (!preparation.context().captureId().equals(source.owner.prepared.captureId()))
-                throw refused();
-            source.channels = stores.sources().directChannels(stores.scope(), guard);
-            var before = source.channels.load(preparation.context());
+            var before = loadDirectChannel(session, source);
             if (before.current() != null && before.current().anchor() != null
                     && before.current().pipelineFence().equals(claim(session.original))
                     && before.current().captureFence().equals(source.owner.fence)) {
@@ -1116,17 +1163,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
                 source.start = CaptureStart.resume(new SourcePosition(before.resumeToken()));
                 continue;
             }
-            long allocated =
-                    source.channels
-                            .beginCapture(
-                                    preparation.context(),
-                                    before.revision(),
-                                    before.epoch(),
-                                    source.owner.fence,
-                                    claim(session.original))
-                            .orElseThrow(ScopedPipelineCaptureCoordinator::refused);
-            source.direct = source.channels.load(preparation.context());
-            if (source.direct.epoch() != allocated) throw refused();
+            source.direct = allocateDirectCapture(session, source, before);
             var binding = DirectSourceRun.of(session.original, source.direct);
             direct.put(source.id, binding);
             String token = source.direct.resumeToken();
@@ -1492,12 +1529,12 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         return wrapped;
     }
 
-    private RuntimeException switchedReaderFailure(Session session, Source source, FailureFact fact) {
+    private RuntimeException verifiedReaderFailure(Session session, Source source, FailureFact fact, boolean switching) {
         var cause = fact.cause();
-        var expired = directWindowFailure(session, source, cause, true);
+        var expired = directWindowFailure(session, source, cause, switching);
         RuntimeException failure;
         if (expired != null) failure = expired;
-        else if (cause instanceof TapstateException coded && coded.code() == CaptureError.RETAINED_READER_TIMEOUT) {
+        else if (switching && cause instanceof TapstateException coded && coded.code() == CaptureError.RETAINED_READER_TIMEOUT) {
             failure = new TapstateException(IoError.SRS_TO_DIRECT_UNPROVEN, Map.of(
                     "pipeline", session.original.pipelineId(), "source", source.id,
                     "reason", "the private reader did not deliver a source position"), cause);
@@ -1641,12 +1678,11 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         if (session.bounded || !(port instanceof io.tapstate.adapters.pdk.PdkCapturePort pdk)) return port;
         var key = new DirectRetryKey(session.original.scope(), source.id);
         pdk.withStreamRecovery(failure -> {
+            if (session.ended.get()) return;
             var expired = directWindowFailure(session, source, failure.cause(), false);
-            if (expired != null && !session.ended.get()) {
+            if (expired != null) {
                 session.failure.compareAndSet(null, new FailureFact(expired, failure.diagnostic()));
-                return;
-            }
-            if (!session.ended.get()) directRetries.compute(key, (ignored, existing) -> {
+            } else directRetries.compute(key, (ignored, existing) -> {
                 if (session.ended.get() || existing != null
                         && existing.execution().executionGeneration() > session.original.executionGeneration()) return existing;
                 var episode = existing != null && existing.execution().equals(session.original)
@@ -1654,6 +1690,8 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
                 episode.retry().interrupted(failure);
                 return episode;
             });
+            if (source.retainedPort != null && session.readers != null)
+                session.readers.interruptOpening(source.id, failure);
         }, () -> directRetries.computeIfPresent(key, (ignored, episode) ->
                     episode.execution().equals(session.original) ? null : episode),
                 () -> {

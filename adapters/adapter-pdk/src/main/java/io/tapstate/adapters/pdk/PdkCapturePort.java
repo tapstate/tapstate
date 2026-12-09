@@ -86,6 +86,11 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
 
     private static final Logger LOG = LoggerFactory.getLogger(PdkCapturePort.class);
 
+    /** This source artifact is verified to supply a position on a quiet resumed stream. */
+    public static boolean supportsPositionedResume(String connector, String artifactHash) {
+        return MongoUpdateEvidence.originalArtifact(connector, artifactHash);
+    }
+
     private static final int BATCH_SIZE = 1000;
     private static final int SAMPLE_SIZE = 10;
     private static final long SHUTDOWN_JOIN_MILLIS = 2000;

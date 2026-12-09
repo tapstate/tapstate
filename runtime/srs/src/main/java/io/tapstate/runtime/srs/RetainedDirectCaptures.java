@@ -21,29 +21,30 @@ public final class RetainedDirectCaptures implements AutoCloseable {
     private final Map<String, Reader> readers = new LinkedHashMap<>();
     private boolean ready;
     private volatile boolean released;
-    private final java.util.function.BiFunction<String, FailureFact, RuntimeException> routeFailure;
+    private final java.util.function.BiFunction<String, FailureFact, RuntimeException> openingFailure;
     private RuntimeException failure;
 
     public RetainedDirectCaptures(Map<String, DirectChannelProgress> stopped) {
         this(stopped, null);
     }
 
-    /** These starts are translated in a read-only transaction and adopted unchanged on release. */
-    public static RetainedDirectCaptures forRouteSwitch(Map<String, DirectChannelProgress> starts,
+    /** These starts are established read-only and must match the durable opening on release. */
+    public static RetainedDirectCaptures forVerifiedStarts(Map<String, DirectChannelProgress> starts,
             java.util.function.BiFunction<String, FailureFact, RuntimeException> failure) {
         return new RetainedDirectCaptures(starts, Objects.requireNonNull(failure));
     }
 
     private RetainedDirectCaptures(Map<String, DirectChannelProgress> stopped,
-            java.util.function.BiFunction<String, FailureFact, RuntimeException> routeFailure) {
+            java.util.function.BiFunction<String, FailureFact, RuntimeException> openingFailure) {
         this.stopped = new LinkedHashMap<>(stopped);
-        this.routeFailure = routeFailure;
+        this.openingFailure = openingFailure;
         if (stopped.isEmpty()) throw new IllegalArgumentException("a retained opening needs a private source");
         var scope = stopped.values().iterator().next().context().scope();
         stopped.forEach((source, state) -> {
             if (!source.equals(state.context().sourceId()) || !scope.equals(state.context().scope())
-                    || state.current() == null || state.current().anchor() == null || state.current().pendingCount() != 0
-                    || state.retained() != null || state.resumeOverride() != null || state.pendingStartAt() != null
+                    || state.current() == null || state.current().pendingCount() != 0
+                    || openingFailure == null && (state.current().anchor() == null || state.retained() != null)
+                    || state.resumeOverride() != null || state.pendingStartAt() != null
                     || state.resumeToken() == null) throw unproven(state);
         });
     }
@@ -79,7 +80,7 @@ public final class RetainedDirectCaptures implements AutoCloseable {
                     var timeoutFailure = new TapstateException(CaptureError.RETAINED_READER_TIMEOUT,
                             Map.of("pipeline", reader.state.context().scope().pipelineId(), "source", entry.getKey(),
                                     "seconds", timeout.toSeconds()), null);
-                    if (routeFailure == null) {
+                    if (openingFailure == null) {
                         failure = timeoutFailure;
                         notifyAll();
                     } else {
@@ -112,7 +113,7 @@ public final class RetainedDirectCaptures implements AutoCloseable {
     }
 
     private boolean matchesOpening(DirectChannelProgress previous, DirectChannelProgress next) {
-        if (routeFailure != null) return previous.equals(next);
+        if (openingFailure != null) return previous.equals(next);
         return previous.context().equals(next.context())
                 && next.epoch() == previous.epoch() + 1 && next.revision() == previous.revision() + 1
                 && previous.cursor().equals(next.cursor()) && next.retained() == null
@@ -120,6 +121,12 @@ public final class RetainedDirectCaptures implements AutoCloseable {
     }
 
     boolean released() { return released; }
+
+    /** A retry episode can arrive before the adapter publishes any listener failure. */
+    public synchronized void interruptOpening(String source, FailureFact fact) {
+        var reader = readers.get(source);
+        if (!released && reader != null) failOpening(reader.state, fact);
+    }
 
     /** The caller has already committed the entire verified selection. */
     public void release() {
@@ -170,11 +177,11 @@ public final class RetainedDirectCaptures implements AutoCloseable {
     }
 
     private void failOpening(DirectChannelProgress state, FailureFact fact) {
-        if (routeFailure == null) {
+        if (openingFailure == null) {
             abort(state);
             return;
         }
-        if (failure == null) failure = Objects.requireNonNull(routeFailure.apply(state.context().sourceId(), fact));
+        if (failure == null) failure = Objects.requireNonNull(openingFailure.apply(state.context().sourceId(), fact));
         notifyAll();
     }
 

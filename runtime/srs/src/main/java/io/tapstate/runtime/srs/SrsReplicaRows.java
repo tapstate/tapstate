@@ -148,6 +148,77 @@ public final class SrsReplicaRows {
                 event.positions(), new LinkedHashSet<>(delta.removals()));
     }
 
+    public record SelectedDeltaKeys(Object previous, Object next) { }
+
+    public boolean acceptsSelectedDelta(Envelope event, RowDelta delta) {
+        return delta != null && !directIdentity && !keyless() && identityField.equals(delta.stableKey())
+                && event.op() == Op.UPDATE && hasKey(event.before());
+    }
+
+    public SelectedDeltaKeys selectedDeltaKeys(Envelope event, RowDelta delta) {
+        var selected = new LinkedHashMap<String, Object>();
+        for (String field : keyFields) selected.put(field, event.before().get(field));
+        Object previous = identity(selected, Reason.UPDATE_OLD_KEY_MISSING);
+        applyDelta(selected, event, delta, Set.copyOf(keyFields));
+        return new SelectedDeltaKeys(previous, identity(selected, Reason.UPDATE_AFTER_INCOMPLETE));
+    }
+
+    /** Reconstructs a selected-key update from its fenced predecessor and exact source assignments. */
+    public List<Envelope> replaySelectedDelta(Envelope event, RowDelta delta, SelectedDeltaKeys keys,
+            Map<String, Object> predecessor, boolean destinationOccupied, long generation, long sequence) {
+        if (predecessor == null || event.after() == null || event.after().get(identityField) == null)
+            throw failure(Reason.PREDECESSOR_UNAVAILABLE);
+        var before = restore(predecessor);
+        if (before.get(identityField) == null || !sameIdentity(before.get(identityField), event.after().get(identityField))
+                || !sameIdentity(identity(before, Reason.PREDECESSOR_UNAVAILABLE), keys.previous())
+                || destinationOccupied && !sameIdentity(keys.previous(), keys.next()))
+            throw failure(Reason.PREDECESSOR_UNAVAILABLE);
+        var after = new LinkedHashMap<>(before);
+        applyDelta(after, event, delta, null);
+        if (!sameIdentity(identity(after, Reason.UPDATE_AFTER_INCOMPLETE), keys.next()))
+            throw failure(Reason.UPDATE_KEY_UNPROVEN);
+        return replay(new Envelope(Op.UPDATE, event.ts(), event.src(), before, after, event.schema(), event.positions()),
+                Evidence.complete(generation, sequence));
+    }
+
+    private void applyDelta(Map<String, Object> row, Envelope event, RowDelta delta, Set<String> roots) {
+        for (String path : delta.assignments()) {
+            if (roots != null && !roots.contains(root(path))) continue;
+            if (event.after() == null || !event.after().containsKey(path))
+                throw new Failure(Reason.UPDATE_AFTER_INCOMPLETE, List.of(path), null);
+            applyPath(row, path, event.after().get(path), false);
+        }
+        for (String path : delta.removals()) {
+            if (roots == null || roots.contains(root(path))) applyPath(row, path, null, true);
+        }
+    }
+
+    private static String root(String path) {
+        int dot = path.indexOf('.');
+        return dot < 0 ? path : path.substring(0, dot);
+    }
+
+    private void applyPath(Map<String, Object> row, String path, Object value, boolean remove) {
+        String head = root(path);
+        if (head.equals(path)) {
+            if (remove) row.remove(head);
+            else row.put(head, value);
+            return;
+        }
+        if (row.containsKey(path)) throw failure(Reason.DELTA_SEMANTICS_UNPROVEN);
+        Object original = row.get(head);
+        var branch = new LinkedHashMap<String, Object>();
+        if (original instanceof Map<?, ?> object) {
+            object.forEach((key, entry) -> branch.put((String) key, entry));
+        } else if (row.containsKey(head)) {
+            throw failure(Reason.DELTA_SEMANTICS_UNPROVEN);
+        } else if (remove) {
+            return;
+        }
+        applyPath(branch, path.substring(head.length() + 1), value, remove);
+        row.put(head, branch);
+    }
+
     private Envelope insert(Envelope event, Evidence evidence) {
         requireComplete(event.after(), evidence.after(), keyless() ? Reason.KEYLESS_AFTER_INCOMPLETE : Reason.INSERT_AFTER_INCOMPLETE);
         return upsert(event, event.after(), identity(event.after(), Reason.INSERT_AFTER_INCOMPLETE), Set.of());

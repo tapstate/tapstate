@@ -19,6 +19,11 @@ public interface SrsReplicaControlStore {
         return List.of();
     }
 
+    /** Indexed predecessor and destination rows for one selected-key replay batch. */
+    default List<Map<String, Object>> precedingRows(SrsReplicaControl expected, List<Object> ids) {
+        return List.of();
+    }
+
     /** For a proved first build only. Recovery requires the original mapping via load. */
     SrsReplicaControl reserveFirst(SrsReplicaId id, long keyVersion);
 

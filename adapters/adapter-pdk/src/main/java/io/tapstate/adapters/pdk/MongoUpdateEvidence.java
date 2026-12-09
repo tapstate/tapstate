@@ -18,12 +18,15 @@ final class MongoUpdateEvidence {
     private MongoUpdateEvidence() { }
 
     static boolean isVerifiedArtifact(String connector, ConnectorRef ref) {
-        return "mongodb".equals(connector) && PdkBsonDecimal.MONGODB.equals(ref.className())
-                && ARTIFACT.equals(ref.contentHash());
+        return PdkBsonDecimal.MONGODB.equals(ref.className()) && originalArtifact(connector, ref.contentHash());
     }
 
     static String removalWriteKey(String connector, String artifactHash) {
-        return "mongodb".equals(connector) && ARTIFACT.equals(artifactHash) ? DOCUMENT_KEY : null;
+        return originalArtifact(connector, artifactHash) ? DOCUMENT_KEY : null;
+    }
+
+    static boolean originalArtifact(String connector, String artifactHash) {
+        return "mongodb".equals(connector) && ARTIFACT.equals(artifactHash);
     }
 
     static Envelope attach(TapEvent raw, Envelope decoded) {

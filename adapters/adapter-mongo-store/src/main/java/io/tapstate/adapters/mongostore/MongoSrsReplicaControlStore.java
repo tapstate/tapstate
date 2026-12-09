@@ -114,6 +114,15 @@ final class MongoSrsReplicaControlStore implements SrsReplicaControlStore, SrsRe
 
     @Override
     public List<Object> precedingKeys(SrsReplicaControl expected, List<Object> ids) {
+        return precedingRows(expected, ids, true).stream().map(row -> row.get(ID)).toList();
+    }
+
+    @Override
+    public List<Map<String, Object>> precedingRows(SrsReplicaControl expected, List<Object> ids) {
+        return precedingRows(expected, ids, false);
+    }
+
+    private List<Map<String, Object>> precedingRows(SrsReplicaControl expected, List<Object> ids, boolean keysOnly) {
         if (ids.isEmpty()) return List.of();
         var id = expected.id();
         var keys = ids.stream().map(SrsReplicaBson::queryValue).toList();
@@ -124,10 +133,10 @@ final class MongoSrsReplicaControlStore implements SrsReplicaControlStore, SrsRe
                             && current.phase() != SrsReplicaControl.Phase.CATCHING_UP) {
                 throw unreadable(id, "replayPredecessor", null);
             }
-            return List.copyOf(SystemCollections.replicaRowsOn(database, current)
-                    .find(session, new Document(ID, new Document("$in", keys))).hint(new Document(ID, 1))
-                    .projection(new Document(ID, 1)).map(doc -> SrsReplicaBson.row(doc).get(ID))
-                    .into(new java.util.ArrayList<>()));
+            var rows = SystemCollections.replicaRowsOn(database, current)
+                    .find(session, new Document(ID, new Document("$in", keys))).hint(new Document(ID, 1));
+            if (keysOnly) rows.projection(new Document(ID, 1));
+            return List.copyOf(rows.map(SrsReplicaBson::row).into(new java.util.ArrayList<>()));
         }));
     }
 

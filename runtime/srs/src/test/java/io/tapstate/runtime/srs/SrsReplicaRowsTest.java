@@ -50,6 +50,31 @@ class SrsReplicaRowsTest {
     }
 
     @Test
+    void selectedKeyMoveUsesTheExactAssignmentsAndPreservesTheConfirmedRow() {
+        var rows = keyed("order");
+        var original = Map.<String, Object>of(ID, "source", "order", 7, "name", "keep",
+                "nested", Map.of("retired", true, "keep", 4));
+        var delta = new io.tapstate.core.event.RowDelta(ID, List.of("order"), List.of("nested.retired"));
+        var event = Envelope.update(42, "orders", Map.of("order", 7),
+                Map.of(ID, "source", "order", 8, "name", "later-lookup-value"), null);
+        var previous = rows.snapshot(Envelope.read(40, "orders", original, null)).after();
+        var keys = rows.selectedDeltaKeys(event, delta);
+        assertThat(keys).isEqualTo(new SrsReplicaRows.SelectedDeltaKeys(7, 8));
+        var writes = rows.replaySelectedDelta(event, delta, keys, previous, false, GENERATION, SEQUENCE);
+        assertThat(writes).extracting(Envelope::op).containsExactly(Op.DELETE, Op.INSERT);
+        assertThat(writes.getFirst().before()).containsEntry(ID, 7);
+        assertThat(rows.restore(writes.getLast().after())).containsExactlyInAnyOrderEntriesOf(
+                Map.of(ID, "source", "order", 8, "name", "keep", "nested", Map.of("keep", 4)));
+        assertThatThrownBy(() -> rows.replaySelectedDelta(event, delta, keys, previous, true, GENERATION, SEQUENCE))
+                .isInstanceOfSatisfying(SrsReplicaRows.Failure.class,
+                        failure -> assertThat(failure.reason()).isEqualTo(SrsReplicaRows.Reason.PREDECESSOR_UNAVAILABLE));
+        var differentSource = Map.<String, Object>of(ID, 7, PRESERVED, "different-source");
+        assertThatThrownBy(() -> rows.replaySelectedDelta(event, delta, keys, differentSource, false, GENERATION, SEQUENCE))
+                .isInstanceOfSatisfying(SrsReplicaRows.Failure.class,
+                        failure -> assertThat(failure.reason()).isEqualTo(SrsReplicaRows.Reason.PREDECESSOR_UNAVAILABLE));
+    }
+
+    @Test
     void aNativeIdentityStaysUnderItsOriginalField() {
         SrsReplicaRows rows = new SrsReplicaRows(TARGET, List.of(ID), ID, PRESERVED);
         Envelope source = Envelope.read(42, "orders", Map.of(ID, 7L, "amount", 10), null);

@@ -22,6 +22,8 @@ final class NativeSrsManagement implements SrsManagementViews {
     private final Supplier<SrsStores> srs;
     private final NativeSrsReplicaCoordinator replicas;
 
+    private record Binding(CapturePreparation preparation, boolean override, Set<String> dependents) { }
+
     NativeSrsManagement(MongoConfigurationDomain configuration, StorageRuntime.Bound bound, ThreeLayerStorePort port,
             Runnable active, Supplier<SrsStores> srs, NativeSrsReplicaCoordinator replicas) {
         this.configuration = configuration;
@@ -92,39 +94,97 @@ final class NativeSrsManagement implements SrsManagementViews {
 
     @Override public Set<String> dependents(String source, String capture, String table) {
         var saved = saved(source).orElse(null);
-        if (saved == null || preparation(saved, capture).isEmpty()) return Set.of();
+        if (saved == null) return Set.of();
+        var store = configuration.srsReplicaSettings();
+        long revision = store.configurationRevision();
+        var binding = binding(saved, capture, table, true);
+        if (binding == null || binding.override() && (loadControl(saved, capture, table) == null
+                || store.configurationRevision() != revision)) return Set.of();
+        return binding.dependents();
+    }
+
+    private Binding binding(SourceResource source, String requested, String table, boolean withDependents) {
+        var preparation = preparation(source, requested).orElse(null);
+        boolean override = preparation == null;
+        if (!override && !withDependents) return new Binding(preparation, false, Set.of());
+        if (override) {
+            preparation = configuration.capturePreparations().read(scope(), requested).orElse(null);
+            if (preparation == null || preparation.mode() != CapturePreparation.Mode.SHARED_SRS) return null;
+        }
+
         var resources = new LinkedHashMap<String, Resource>();
         port.artifacts().list().forEach(value -> resources.put(value.id(), value));
-        var selected = new TreeSet<String>();
+        if (!source.equals(resources.get(source.id()))) return null;
+        var dependents = new TreeSet<String>();
+        boolean proved = !override;
         for (var value : resources.values()) {
-            if (!(value instanceof PipelineResource pipeline)) continue;
+            if (!(value instanceof PipelineResource pipeline)
+                    || pipeline.sources().stream().noneMatch(node -> node.id().equals(source.id()))) continue;
             ConnectorRunBindings retained = null;
             boolean readBinding = false;
-            for (var input : SharedReplicaInputs.resolve(pipeline, resources)) {
-                var node = pipeline.sourceReference(input.node());
-                if (!node.id().equals(source) || node instanceof SourceRef.Spec spec && Boolean.FALSE.equals(spec.srs())
-                        || input.table() != null && !input.table().equals(table)) continue;
-                if (!PipelineSourceConfig.chain(node, saved).equals(PipelineSourceConfig.chain(SourceRef.bare(source), saved))) continue;
+            var dependencyNodes = withDependents
+                    ? SharedReplicaInputs.resolve(pipeline, resources).stream()
+                            .filter(input -> input.table() == null || input.table().equals(table))
+                            .map(SharedReplicaInputs.Dependency::node).collect(java.util.stream.Collectors.toSet())
+                    : Set.<String>of();
+            for (var node : pipeline.sources()) {
+                if (!node.id().equals(source.id()) || node instanceof SourceRef.Spec spec && Boolean.FALSE.equals(spec.srs())
+                        || !override && !dependencyNodes.contains(node.binding())) continue;
+                String chain = PipelineSourceConfig.chain(node, source);
+                if (!override && !chain.equals(PipelineSourceConfig.chain(SourceRef.bare(source.id()), source))) continue;
+                if (override && !preparation.sourceIdentityHash().equals(
+                        SourceCaptureIdentity.physical(source.connector(), PipelineSourceConfig.settings(node, source)))) continue;
                 if (!readBinding) {
-                    retained = configuration.intents().connectorBindings().load(port.scope(pipeline.id())).orElse(null);
+                    retained = configuration.intents().connectorBindings().loadCurrent(pipeline.id()).orElse(null);
                     readBinding = true;
                 }
-                var binding = retained == null ? null : retained.find(node.binding(), PipelineNode.Purpose.CAPTURE).orElse(null);
-                var actual = binding == null ? canonicalCapture(saved) : binding.captureId();
-                if (capture.equals(actual)) selected.add(pipeline.id());
+                var capture = retained == null ? null : retained.find(node.binding(), PipelineNode.Purpose.CAPTURE).orElse(null);
+                if (!matchesPublishedBinding(preparation, chain, source.connector(), capture)) continue;
+                proved = true;
+                if (dependencyNodes.contains(node.binding())) dependents.add(pipeline.id());
+                if (!withDependents) return new Binding(preparation, override, Set.of());
             }
         }
-        return Set.copyOf(selected);
+        return proved ? new Binding(preparation, override, Set.copyOf(dependents)) : null;
+    }
+
+    private static boolean matchesPublishedBinding(CapturePreparation preparation, String baseChain, String connector,
+            ConnectorRunBindings.Binding capture) {
+        if (capture == null) return preparation.canonicalChainId().equals(baseChain)
+                && preparation.captureId().equals(SourceCaptureIdentity.sharedCapture(baseChain));
+        return preparation.captureId().equals(capture.captureId()) && preparation.chainId().equals(capture.chainId())
+                && connector.equals(capture.connectorId())
+                && (preparation.canonicalChainId().equals(baseChain) || baseChain.equals(capture.baseSharedChain())
+                        || preparation.canonicalChainId().equals(
+                                SourceCaptureIdentity.versionedSharedChain(baseChain, capture.sha256(), null)));
+    }
+
+    Optional<CapturePreparation> tableLogPreparation(String source, String capture, String table) {
+        var saved = saved(source).orElse(null);
+        if (saved == null) return Optional.empty();
+        var store = configuration.srsReplicaSettings();
+        long revision = store.configurationRevision();
+        var binding = binding(saved, capture, table, false);
+        if (binding == null || loadControl(saved, capture, table) == null
+                || store.configurationRevision() != revision) return Optional.empty();
+        return Optional.of(binding.preparation());
+    }
+
+    private SrsReplicaControl loadControl(SourceResource source, String capture, String table) {
+        return bound.cache().srsReplicaControls(scope(), active).load(physical(identity(source, capture, table))).orElse(null);
     }
 
     @Override public Optional<Replica> replica(String source, String capture, String table, DataBrowser browser) {
         var saved = saved(source).orElse(null);
-        if (saved == null || preparation(saved, capture).isEmpty()) return Optional.empty();
-        var id = identity(saved, capture, table);
+        if (saved == null) return Optional.empty();
         var settingsStore = configuration.srsReplicaSettings();
         long revision = settingsStore.configurationRevision();
+        var binding = binding(saved, capture, table, true);
+        if (binding == null) return Optional.empty();
+        var id = identity(saved, capture, table);
         var settings = settingsStore.get(id).orElse(null);
-        var control = bound.cache().srsReplicaControls(scope(), active).load(physical(id)).orElse(null);
+        var control = loadControl(saved, capture, table);
+        if (binding.override() && (control == null || settingsStore.configurationRevision() != revision)) return Optional.empty();
         var state = replicaState(settings, control);
         var failure = settings != null && settings.enabled() && replicas != null ? replicas.failure(physical(id)) : null;
         if (failure != null) state = ReplicaState.FAILED;
@@ -137,15 +197,14 @@ final class NativeSrsManagement implements SrsManagementViews {
                 // PDK table information may be unavailable for a retained physical name.
             }
         }
-        var linked = dependents(source, capture, table);
+        var linked = binding.dependents();
         boolean rebuild = settings != null && control != null && settings.keyVersion() != control.keyVersion();
         var actions = new ArrayList<String>();
-        if (settings == null) actions.add("selectKey");
-        else if (!settings.enabled()) actions.add("enable");
-        else {
-            actions.add("disable");
-            if (canRebuild(settings, control, failure != null)) actions.add("rebuild");
+        if (!binding.override()) {
+            if (settings == null) actions.add("selectKey");
+            else actions.add(settings.enabled() ? "disable" : "enable");
         }
+        if (settings != null && canRebuild(settings, control, failure != null)) actions.add("rebuild");
         return Optional.of(new Replica(table, capture, state, settings == null ? null : settings.rowKey(),
                 settings == null ? null : settings.keyVersion(), acknowledged(control), control == null ? null : control.catchUpThrough(),
                 rebuild, control == null ? null : control.collection(), statistics, linked.size(), List.copyOf(actions),
@@ -183,13 +242,18 @@ final class NativeSrsManagement implements SrsManagementViews {
     @Override public Optional<Replica> rebuild(String source, String capture, String table, long expectedKeyVersion,
             long expectedGeneration, long revision, DataBrowser browser) {
         var saved = saved(source).orElse(null);
-        if (saved == null || preparation(saved, capture).isEmpty()) return Optional.empty();
-        var identity = identity(saved, capture, table);
+        if (saved == null) return Optional.empty();
         var settingsStore = configuration.srsReplicaSettings();
+        long proofRevision = settingsStore.configurationRevision();
+        var binding = binding(saved, capture, table, false);
+        if (binding == null) return Optional.empty();
+        var identity = identity(saved, capture, table);
+        var control = loadControl(saved, capture, table);
+        if (binding.override() && control == null) return Optional.empty();
         var settings = settingsStore.get(identity).orElseThrow(ThreeLayerStorePort::refused);
         var physical = physical(identity);
-        var control = bound.cache().srsReplicaControls(scope(), active).load(physical).orElseThrow(ThreeLayerStorePort::refused);
-        if (settings.keyVersion() != expectedKeyVersion || control.generation() != expectedGeneration
+        if (control == null || proofRevision != revision
+                || settings.keyVersion() != expectedKeyVersion || control.generation() != expectedGeneration
                 || !canRebuild(settings, control, replicas != null && replicas.failure(physical) != null)
                 || settingsStore.requestRebuild(settings, revision).isEmpty()) throw ThreeLayerStorePort.refused();
         return replica(source, capture, table, browser);

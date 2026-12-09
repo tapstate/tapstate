@@ -456,7 +456,9 @@ final class ThreeLayerStorePort implements StorePort {
 
     @Override public Optional<SrsLogDetails> srsLogDetails(String sourceId, String captureId, String table, int days) {
         active();
-        return configuration.capturePreparations().readForSource(business(), sourceId, captureId).flatMap(preparation -> {
+        var management = new NativeSrsManagement(configuration, bound, this, this::active, this::metadataStores, srsReplicas);
+        return configuration.capturePreparations().readForSource(business(), sourceId, captureId)
+                .or(() -> management.tableLogPreparation(sourceId, captureId, table)).flatMap(preparation -> {
             var stores = metadataStores();
             if (!stores.chains().serves(preparation.chainId(), captureId, table)) return Optional.empty();
             return stores.log().details(io.tapstate.runtime.srs.SrsRingbuffer.ringName(preparation.chainId(), table), days);

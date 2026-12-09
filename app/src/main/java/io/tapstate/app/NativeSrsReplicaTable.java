@@ -29,7 +29,9 @@ import io.tapstate.spi.store.SrsStores;
 import io.tapstate.spi.store.SrsTableCheckpoint;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
@@ -131,17 +133,49 @@ final class NativeSrsReplicaTable {
         if (!requested.isEmpty()) {
             controls.precedingKeys(current, requested).forEach(key -> present.add(batchKey(key)));
         }
+        // Selected keys use the same indexed batch read for predecessors and collision checks.
+        var selected = new HashMap<Long, SrsReplicaRows.SelectedDeltaKeys>();
+        var selectedIds = new LinkedHashMap<String, Object>();
+        if (requested.isEmpty()) for (var event : events) {
+            var item = event.item();
+            if (item.rowDelta() == null) continue;
+            var row = replayRow(input, item);
+            if (!rows.acceptsSelectedDelta(row, item.rowDelta())) continue;
+            try {
+                var keys = rows.selectedDeltaKeys(row, item.rowDelta());
+                selected.put(event.sequence(), keys);
+                selectedIds.put(batchKey(keys.previous()), keys.previous());
+                selectedIds.put(batchKey(keys.next()), keys.next());
+            } catch (SrsReplicaRows.Failure invalid) {
+                throw replayFailure(current, input, event.sequence(), invalid);
+            }
+        }
+        var preceding = new HashMap<String, Map<String, Object>>();
+        if (!selectedIds.isEmpty()) {
+            controls.precedingRows(current, new ArrayList<>(selectedIds.values()))
+                    .forEach(row -> preceding.put(batchKey(row.get(identity)), row));
+        }
         var resolved = new ArrayList<List<Envelope>>(events.size());
         for (var event : events) {
             var item = event.item();
-            var row = new Envelope(item.op(), item.ts(), input.stream(), item.before(), item.after(), null);
+            var row = replayRow(input, item);
             try {
                 if (rows.acceptsDelta(item.rowDelta())) {
                     Object key = item.after() == null ? null : item.after().get(identity);
                     resolved.add(List.of(rows.replayDelta(row, item.rowDelta(), key != null && present.contains(batchKey(key)))));
                     continue;
                 }
-                var writes = rows.replay(row, evidence.forEvent(item, current.generation(), event.sequence()));
+                var keys = selected.get(event.sequence());
+                var writes = keys == null
+                        ? rows.replay(row, evidence.forEvent(item, current.generation(), event.sequence()))
+                        : rows.replaySelectedDelta(row, item.rowDelta(), keys, preceding.get(batchKey(keys.previous())),
+                                preceding.containsKey(batchKey(keys.next())), current.generation(), event.sequence());
+                if (!selected.isEmpty()) {
+                    for (var write : writes) {
+                        if (write.op() == io.tapstate.core.event.Op.DELETE) preceding.remove(batchKey(write.before().get(identity)));
+                        else preceding.put(batchKey(write.after().get(identity)), write.after());
+                    }
+                }
                 if (!requested.isEmpty()) {
                     for (var write : writes) {
                         if (write.op() == io.tapstate.core.event.Op.DELETE) {
@@ -153,15 +187,24 @@ final class NativeSrsReplicaTable {
                 }
                 resolved.add(writes);
             } catch (SrsReplicaRows.Failure invalid) {
-                var code = IMAGE_FAILURE_CODES.getOrDefault(invalid.reason(), IoError.SRS_REPLICA_EVENT_UNPROVEN);
-                var contextName = code == IoError.SRS_REPLICA_EVENT_UNPROVEN ? "reason" : "fields";
-                String context = code == IoError.SRS_REPLICA_EVENT_UNPROVEN
-                        ? invalid.reason().name() : String.join(", ", invalid.fields());
-                throw new TapstateException(code, Map.of("source", current.id().sourceId(), "table", input.stream(),
-                        "sequence", event.sequence(), contextName, context), invalid);
+                throw replayFailure(current, input, event.sequence(), invalid);
             }
         }
         return resolved;
+    }
+
+    private static Envelope replayRow(ReplicaSource input, SrsItem item) {
+        return new Envelope(item.op(), item.ts(), input.stream(), item.before(), item.after(), null);
+    }
+
+    private static TapstateException replayFailure(SrsReplicaControl current, ReplicaSource input, long sequence,
+            SrsReplicaRows.Failure invalid) {
+        var code = IMAGE_FAILURE_CODES.getOrDefault(invalid.reason(), IoError.SRS_REPLICA_EVENT_UNPROVEN);
+        var contextName = code == IoError.SRS_REPLICA_EVENT_UNPROVEN ? "reason" : "fields";
+        String context = code == IoError.SRS_REPLICA_EVENT_UNPROVEN
+                ? invalid.reason().name() : String.join(", ", invalid.fields());
+        return new TapstateException(code, Map.of("source", current.id().sourceId(), "table", input.stream(),
+                "sequence", sequence, contextName, context), invalid);
     }
 
     static boolean isImageFailure(TapstateErrorCode code) {
@@ -169,7 +212,7 @@ final class NativeSrsReplicaTable {
     }
 
     private static String batchKey(Object id) {
-        return HexFormat.of().formatHex(RowKeyV1.encode(Map.of("key", id)));
+        return HexFormat.of().formatHex(RowKeyV1.encode(java.util.Collections.singletonMap("key", id)));
     }
 
     /** Read the existing source checkpoint, including its durable per-table position, in the original binding. */

@@ -218,7 +218,7 @@ class DirectCaptureWriterTest {
         var start = stopped(CONTEXT);
         var run = new AtomicReference<SourcePosition>();
         try (var executor = Executors.newSingleThreadExecutor();
-                var readers = RetainedDirectCaptures.forRouteSwitch(Map.of("input", start), (node, failure) -> {
+                var readers = RetainedDirectCaptures.forVerifiedStarts(Map.of("input", start), (node, failure) -> {
                     throw new AssertionError(failure.cause());
                 })) {
             readers.open(CONFIG, f.port);
@@ -247,7 +247,7 @@ class DirectCaptureWriterTest {
     @Test void switchedReaderKeepsTheConnectorFailureBeforeItsFirstPosition() {
         var f = new Fixture(8);
         var cause = new IllegalStateException("connector rejected the cut");
-        try (var readers = RetainedDirectCaptures.forRouteSwitch(Map.of("input", stopped(CONTEXT)), (node, failure) -> {
+        try (var readers = RetainedDirectCaptures.forVerifiedStarts(Map.of("input", stopped(CONTEXT)), (node, failure) -> {
             assertThat(node).isEqualTo("input");
             assertThat(failure.cause()).isSameAs(cause);
             return new TapstateException(IoError.SRS_TO_DIRECT_SOURCE_WINDOW_EXPIRED,
@@ -259,6 +259,25 @@ class DirectCaptureWriterTest {
                     .isInstanceOfSatisfying(TapstateException.class,
                             error -> assertThat(error.code()).isEqualTo(IoError.SRS_TO_DIRECT_SOURCE_WINDOW_EXPIRED))
                     .hasCause(cause);
+            assertThat(f.batches).isEmpty();
+            assertThat(f.source.acknowledged).isEmpty();
+        }
+        assertThat(f.source.closed).hasValue(1);
+    }
+
+    @Test void aVerifiedColdOpeningReturnsTheOriginalRetryCauseBeforeItsFirstPosition() {
+        var f = new Fixture(8);
+        var previous = stopped(CONTEXT);
+        var window = new DirectCaptureWindow(previous.epoch() + 1, previous.current().captureFence(),
+                previous.current().pipelineFence(), null, 0, 0, null, null);
+        var opening = new DirectChannelProgress(CONTEXT, previous.tables(), previous.revision() + 1,
+                window, null, previous.cursor(), null);
+        var cause = new IllegalStateException("retryable source interruption");
+        try (var readers = RetainedDirectCaptures.forVerifiedStarts(Map.of("input", opening),
+                (node, failure) -> (RuntimeException) failure.cause())) {
+            readers.open(CONFIG, f.port);
+            readers.interruptOpening("input", new io.tapstate.core.common.FailureFact(cause));
+            assertThatThrownBy(() -> readers.awaitReady(Duration.ofSeconds(5))).isSameAs(cause);
             assertThat(f.batches).isEmpty();
             assertThat(f.source.acknowledged).isEmpty();
         }
