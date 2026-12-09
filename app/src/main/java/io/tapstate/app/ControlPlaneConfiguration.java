@@ -890,8 +890,14 @@ class ControlPlaneConfiguration {
             ArtifactQueryService artifactQueryService, StorePort storePort, ObjectProvider<HazelcastInstance> member,
             ObjectProvider<io.tapstate.control.core.PipelineStatusDiagnostics> diagnostics) {
         HazelcastInstance engine = member.getIfAvailable();
-        return new PipelineObservationQueryService(artifactQueryService, storePort.observations(),
-                executionPlans(engine), dataMembers(engine), diagnostics.getIfAvailable(() -> io.tapstate.control.core.PipelineStatusDiagnostics.NONE));
+        var observations = storePort.observations();
+        var statusDiagnostics = diagnostics.getIfAvailable(() -> io.tapstate.control.core.PipelineStatusDiagnostics.NONE);
+        if (storePort instanceof ThreeLayerStorePort scoped) {
+            return new PipelineObservationQueryService(artifactQueryService, observations,
+                    executionPlans(engine), dataMembers(engine), statusDiagnostics, Clock.systemUTC(), scoped::readSnapshot);
+        }
+        return new PipelineObservationQueryService(artifactQueryService, observations,
+                executionPlans(engine), dataMembers(engine), statusDiagnostics);
     }
 
     @Bean
