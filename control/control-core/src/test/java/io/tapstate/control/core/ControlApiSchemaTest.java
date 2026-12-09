@@ -189,9 +189,11 @@ class ControlApiSchemaTest {
         assertThat(config.get("additionalProperties")).isEqualTo(true);
         assertThat(definitions.get("SourceDraftResult")).isEqualTo(Map.of(
                 "type", "object",
-                "properties", Map.of("yaml", Map.of(
-                        "type", "string", "minLength", 1,
-                        "description", "Canonical tapstate/v1 Source YAML")),
+                "properties", Map.of(
+                        "yaml", Map.of("type", "string", "minLength", 1,
+                                "description", "Canonical tapstate/v1 Source YAML"),
+                        "pipelineInputHint", Map.of("type", "string", "minLength", 1,
+                                "description", "Guidance for using a Source without a mode as a Pipeline input")),
                 "additionalProperties", false,
                 "required", java.util.List.of("yaml")));
     }

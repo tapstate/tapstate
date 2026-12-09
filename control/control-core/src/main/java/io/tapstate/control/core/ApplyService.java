@@ -245,6 +245,11 @@ public final class ApplyService {
         return planCandidateWorkspace(drafts, ValidationScope.OFFLINE, true);
     }
 
+    private ApplyPlan planArtifactBatch(List<ArtifactDraft> drafts, boolean resolveStored) {
+        // Use the online dependency closure with the same publication proof checks as a regular apply.
+        return resolveStored ? planImportWorkspace(drafts).plan() : plan(drafts);
+    }
+
     /**
      * Validates a preview candidate against its persisted dependency closure without writing it. A
      * Pipeline draft commonly references Sources already created through the typed Source API; those
@@ -850,9 +855,13 @@ public final class ApplyService {
 
     /** Validates and plans a batch while performing no store or audit write. */
     public ArtifactValidationResult validate(List<ArtifactDraft> drafts) {
+        return validate(drafts, false);
+    }
+
+    public ArtifactValidationResult validate(List<ArtifactDraft> drafts, boolean resolveStored) {
         final ApplyPlan planned;
         try {
-            planned = plan(drafts);
+            planned = planArtifactBatch(drafts, resolveStored);
             for (PreparedArtifact artifact : planned.artifacts()) {
                 attribution.validate(artifact.resource(), store.get(artifact.id()).orElse(null));
             }
@@ -867,7 +876,16 @@ public final class ApplyService {
         for (PreparedArtifact prepared : planned.artifacts()) {
             outcomes.add(outcome(prepared));
         }
-        return new ArtifactValidationResult(true, outcomes, List.of(), planned.warnings());
+        List<String> sourceReadModeHintIds = planned.artifacts().stream()
+                .allMatch(prepared -> prepared.resource() instanceof SourceResource)
+                ? planned.artifacts().stream()
+                        .map(PreparedArtifact::resource)
+                        .map(SourceResource.class::cast)
+                        .filter(source -> source.mode() == null)
+                        .map(SourceResource::id)
+                        .toList()
+                : List.of();
+        return new ArtifactValidationResult(true, outcomes, List.of(), planned.warnings(), sourceReadModeHintIds);
     }
 
     /** Validates one typed resource against the stored workspace without writing or auditing it. */
@@ -1005,8 +1023,12 @@ public final class ApplyService {
      * untouched.
      */
     public ApplyResult apply(String principal, List<ArtifactDraft> drafts) {
+        return apply(principal, drafts, false);
+    }
+
+    public ApplyResult apply(String principal, List<ArtifactDraft> drafts, boolean resolveStored) {
         Objects.requireNonNull(principal, "principal");
-        AttributedPlan attributed = attributedWithSnapshots(principal, plan(drafts));
+        AttributedPlan attributed = attributedWithSnapshots(principal, planArtifactBatch(drafts, resolveStored));
         ApplyPlan plan = attributed.plan();
         List<ArtifactOutcome> outcomes = new ArrayList<>();
         List<Resource> toWrite = new ArrayList<>();

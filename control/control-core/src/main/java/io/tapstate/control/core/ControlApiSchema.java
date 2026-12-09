@@ -201,7 +201,8 @@ public final class ControlApiSchema {
 
         pair(defs, "SourceDraft", sourceRequest, object(
                 List.of("yaml"),
-                Map.of("yaml", string("Canonical tapstate/v1 Source YAML")),
+                Map.of("yaml", string("Canonical tapstate/v1 Source YAML"),
+                        "pipelineInputHint", string("Guidance for using a Source without a mode as a Pipeline input")),
                 false));
         pair(defs, "SourceSchema", object(List.of("id"), Map.of("id", id), false), opaque);
         pair(defs, "SourceDiscoverSchema", object(List.of("id"), Map.of("id", id), false), opaque);
@@ -230,7 +231,10 @@ public final class ControlApiSchema {
                                 + "of it; omit to apply unconditionally")),
                 false);
         Map<String, Object> artifactRequest = object(
-                List.of("drafts"), Map.of("drafts", array(draft)), false);
+                List.of("drafts"), Map.of("drafts", array(draft),
+                        "resolveStored", Map.of("type", "boolean", "default", false,
+                                "description", "Set true to resolve missing dependencies from saved resources in this "
+                                        + "workspace. Use the same value for validation and apply.")), false);
         pair(defs, "ArtifactValidate", artifactRequest, opaque);
         pair(defs, "ArtifactApply", artifactRequest, opaque);
 

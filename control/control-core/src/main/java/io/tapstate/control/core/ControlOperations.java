@@ -81,10 +81,14 @@ public final class ControlOperations {
     // artifact domain
     public static final Operation ARTIFACT_APPLY = mcp(
             "artifact.apply", Scope.WRITE, true,
-            "Apply a complete tapstate/v1 workspace after validation and return per-resource change results.");
+            "Apply tapstate/v1 YAML and return per-resource change results. When a Pipeline uses already saved "
+                    + "Sources, set resolveStored to true in both artifact_validate and artifact_apply and submit only "
+                    + "the drafts to write. By default, include all referenced resources in this call's drafts.");
     public static final Operation ARTIFACT_VALIDATE = mcp(
             "artifact.validate", Scope.READ, false,
-            "Validate a complete tapstate/v1 workspace without writing artifacts or audit records.");
+            "Validate tapstate/v1 YAML without writing artifacts or audit records. When a Pipeline uses already "
+                    + "saved Sources, set resolveStored to true and submit the Pipeline draft. Use the same option "
+                    + "when applying. By default, include all referenced resources in this call's drafts.");
     // The read every precondition-bearing write depends on. It is exposed alongside artifact.delete
     // rather than on the CLI alone because the removal demands a content hash a remote caller cannot
     // compute for itself; without this read on the same face, that verb is callable and unusable.
@@ -118,7 +122,8 @@ public final class ControlOperations {
     public static final Operation SOURCE_DRAFT = mcp(
             "source.draft", Scope.READ, false,
             "Render canonical YAML for a Source with a known connector through the live connector contract."
-                    + " This does not create an artifact or audit record.");
+                    + " This does not create an artifact or audit record. For a Pipeline input, provide a supported "
+                    + "mode and the tables to read where applicable. For PostgreSQL CDC, pass mode cdc and the selected tables.");
     public static final Operation SOURCE_LIST = new Operation(
             "source.list", Scope.READ, false, ControlApiSchema.ref("source.list"),
             "List a bounded page of Sources by id, connector, and display metadata. Configuration is "

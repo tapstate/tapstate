@@ -440,6 +440,14 @@ class SourceApiTest {
     }
 
     @Test
+    void sourceDraftResponseRedactsYamlWhenStringified() {
+        var response = new SourceDraftController.Response("config: { password: " + SECRET + " }",
+                "Choose a read mode.");
+
+        assertThat(response.toString().contains(SECRET)).as("the draft response hides caller credentials").isFalse();
+    }
+
+    @Test
     void draftReturnsOnlyCallerSuppliedConfigWhenTheSourceAlreadyExists() throws Exception {
         String storedSecret = "stored-only-secret";
         InMemoryArtifactStore artifacts = context.getBean(InMemoryArtifactStore.class);
