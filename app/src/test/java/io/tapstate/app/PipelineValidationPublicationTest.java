@@ -13,6 +13,7 @@ import io.tapstate.core.validation.ValidationError;
 import io.tapstate.core.validation.ValidationMode;
 import io.tapstate.spi.store.AlertStore;
 import io.tapstate.spi.store.ValidationReportAdmission;
+import java.math.BigDecimal;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
@@ -24,6 +25,8 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.IntStream;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.springframework.test.util.ReflectionTestUtils;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -71,6 +74,40 @@ class PipelineValidationPublicationTest {
             assertThat(all.snapshot().episodeSequence()).isEqualTo(originalEpisode);
             assertThat(all.snapshot().status()).isEqualTo(AlertSnapshot.Status.FIRING);
             assertThat(all.episode().businessFields()).isEqualTo(first.episode().businessFields());
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"8, 2, 30", "48, 0, 30", "48, 2, 30", "512, 2, 128"})
+    void boundedPublicationTurnsCompleteTheTriggerForEveryOriginalFailure(int count, int triggerSeconds, int turns) {
+        var rule = definition(true, Map.of("trigger-for", BigDecimal.valueOf(triggerSeconds)));
+        when(fixture.fixture.store.evaluationRules(any(), anyInt()))
+                .thenReturn(new AlertStore.DefinitionPage(List.of(rule), null));
+        when(facts.snapshot()).thenReturn(new NativeValidationAlertFacts.Snapshot(List.of(), true));
+        try (var runtime = fixture.runtime()) {
+            runtime.validationFacts(facts, ignored -> { throw new AssertionError("No success completion"); }, null);
+            runtime.tick();
+            drained(runtime);
+            var failures = IntStream.range(0, count).mapToObj(this::failure).toList();
+            when(facts.snapshot()).thenReturn(new NativeValidationAlertFacts.Snapshot(failures, true));
+            for (int second = 0; second < turns; second++) {
+                fixture.fixture.now.set(AT.plusSeconds(second));
+                ReflectionTestUtils.invokeMethod(runtime, "publishValidationFailures");
+                drained(runtime);
+            }
+
+            assertThat(runtime.health().rejected()).isZero();
+            assertThat(fixture.rows).hasSize(count);
+            long firing = fixture.rows.values().stream()
+                    .filter(stored -> stored.value().snapshot().status() == AlertSnapshot.Status.FIRING).count();
+            assertThat(firing).as("fired original faults after %s turns", turns).isEqualTo(count);
+            assertThat(fixture.rows.values()).allSatisfy(stored -> {
+                var head = stored.value();
+                assertThat(head.snapshot().episodeSequence()).isOne();
+                assertThat(head.validationFault().occurrences()).hasSize(1);
+                assertThat(head.episode().businessFields().values()).containsEntry("runId", head.validationFault().firstRunId());
+                assertThat(head.episode().value().firedAt()).isEqualTo(AT.minusSeconds(1));
+            });
         }
     }
 
@@ -212,10 +249,14 @@ class PipelineValidationPublicationTest {
     }
 
     private AlertConfiguration.Rule definition(boolean enabled) {
+        return definition(enabled, Map.of());
+    }
+
+    private AlertConfiguration.Rule definition(boolean enabled, Map<String, BigDecimal> parameters) {
         var header = AlertConfiguration.Header.create(AlertConfiguration.Identity.create(AlertConfiguration.Kind.RULE,
                 AlertEvaluationHostTest.SCOPE, "validation-publication"), AlertChannelPolicy.Deployment.ON_PREM, AT, "operator");
         return new AlertConfiguration.Rule(header, "Validation failed", BuiltinAlarmTypes.VALIDATION_FAILED, 1,
-                new AlertConfiguration.Resources(Set.of("validation-task"), true, Set.of()), Map.of(), null, enabled, null)
+                new AlertConfiguration.Resources(Set.of("validation-task"), true, Set.of()), parameters, null, enabled, null)
                 .validated(BuiltinAlarmTypes.catalog());
     }
 
