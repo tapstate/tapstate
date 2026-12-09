@@ -1,0 +1,209 @@
+package io.tapstate.app;
+
+import io.tapstate.adapters.mongostore.MongoCacheDomain;
+import io.tapstate.adapters.mongostore.MongoConfigurationDomain;
+import io.tapstate.core.common.TapstateException;
+import io.tapstate.core.model.PipelineSourceConfig;
+import io.tapstate.core.model.SourceMode;
+import io.tapstate.core.model.SourceResource;
+import io.tapstate.core.model.SourceRef;
+import io.tapstate.core.model.Srs;
+import io.tapstate.core.model.TableRef;
+import io.tapstate.core.model.canonical.SourceCaptureIdentity;
+import io.tapstate.runtime.srs.SrsRingbuffer;
+import io.tapstate.spi.store.*;
+import org.junit.jupiter.api.Test;
+
+import java.time.Duration;
+import java.time.Instant;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
+
+import static io.tapstate.spi.store.SrsManagementViews.LogState.*;
+import static io.tapstate.spi.store.SrsManagementViews.ReplicaState.*;
+import static io.tapstate.spi.store.SrsReplicaSettingsStore.KeyKind.*;
+import static org.assertj.core.api.Assertions.*;
+import static org.mockito.Mockito.*;
+
+class NativeSrsManagementTest {
+    private static final CachePreparation CACHE = new CachePreparation("setup",
+            new CacheAuthScope("cluster", 1, StorageBinding.Mode.OP, "cache", 1));
+    private static final String SOURCE = "input";
+    private static final String CHAIN = "orders-chain";
+    private static final String TABLE = "orders";
+    private static final long CONFIG_REVISION = 9;
+    private static final SrsReplicaSettingsStore.RowKey DISCOVERED_KEY =
+            new SrsReplicaSettingsStore.RowKey(DISCOVERED, List.of("_id"));
+
+    @Test
+    void aStoppedSourceSharingAPhysicalReaderReportsItsOwnLogState() {
+        var fixture = new Fixture();
+        var disabled = saved(SOURCE, false);
+        var peer = saved("peer", true);
+        when(fixture.artifacts.list()).thenReturn(List.of(disabled, peer));
+        when(fixture.artifacts.get(SOURCE)).thenReturn(Optional.of(disabled));
+
+        assertThat(fixture.management.source(SOURCE).orElseThrow().logState()).isEqualTo(STOPPED);
+        fixture.livePhysicalCapture();
+        assertThat(fixture.management.source(SOURCE).orElseThrow().logState()).isEqualTo(STOPPED);
+
+        when(fixture.port.isSourceLogAttached(SOURCE, fixture.capture)).thenReturn(true);
+        assertThat(fixture.management.source(SOURCE).orElseThrow().logState()).isEqualTo(STOPPING);
+
+        when(fixture.artifacts.get(SOURCE)).thenReturn(Optional.of(fixture.source));
+        var summary = fixture.management.source(SOURCE).orElseThrow();
+        assertThat(summary.logsEnabled()).isTrue();
+        assertThat(summary.retention()).isEqualTo("3d");
+        assertThat(summary.logState()).isEqualTo(STARTING);
+    }
+
+    @Test
+    void tablePageReadsOnlyItsServingRingsAndKeepsUnknownFactsNull() {
+        var fixture = new Fixture();
+        fixture.schema(List.of("_id"));
+        when(fixture.settings.getAll(List.of(fixture.identity))).thenReturn(Map.of(fixture.identity, fixture.configured(2)));
+        when(fixture.controls.loadAll(List.of(fixture.physical))).thenReturn(Map.of(fixture.physical, fixture.ready()));
+        when(fixture.chains.servingTables(CHAIN, fixture.capture, Set.of(TABLE))).thenReturn(Set.of(TABLE));
+        String ring = SrsRingbuffer.ringName(CHAIN, TABLE);
+        when(fixture.log.lastDurableTimes(Set.of(ring))).thenReturn(Map.of(ring, 12L));
+
+        assertThat(fixture.management.tables(SOURCE, fixture.capture, 0, 1))
+                .containsExactly(new SrsManagementViews.Table(TABLE, true, READY, 8L, 12L, 8L, false, null));
+        assertThat(fixture.management.tables(SOURCE, fixture.capture, 1, 1)).isEmpty();
+        assertThat(fixture.management.tables(SOURCE, "unknown", 0, 1)).isEmpty();
+
+        when(fixture.preparations.readForSource(CACHE.businessScope(), SOURCE, fixture.capture)).thenReturn(Optional.empty());
+        assertThat(fixture.management.tables(SOURCE, fixture.capture, 0, 1))
+                .containsExactly(new SrsManagementViews.Table(TABLE, false, READY, 8L, null, 8L, false, null));
+        verify(fixture.log).lastDurableTimes(Set.of());
+    }
+
+    @Test
+    void enableUsesDiscoveredKeyAndRefusesUnknownOrExplicitKeylessChoices() {
+        var fixture = new Fixture();
+        fixture.schema(List.of("_id"));
+        when(fixture.settings.compareAndSave(fixture.identity, CONFIG_REVISION, true, DISCOVERED_KEY))
+                .thenAnswer(call -> {
+                    when(fixture.settings.get(fixture.identity)).thenReturn(Optional.of(fixture.configured(2)));
+                    return Optional.of(fixture.configured(2));
+                });
+
+        assertThat(fixture.management.update(SOURCE, fixture.capture, TABLE, true, null, null, null))
+                .hasValueSatisfying(view -> {
+                    assertThat(view.state()).isEqualTo(BUILDING);
+                    assertThat(view.rowKey()).isEqualTo(DISCOVERED_KEY);
+                    assertThat(view.actions()).containsExactly("disable");
+                });
+        assertThat(fixture.management.update(SOURCE, fixture.capture, "missing", true, null, null, null)).isEmpty();
+        assertThatThrownBy(() -> fixture.management.update(SOURCE, fixture.capture, TABLE, true, null, 1L, null))
+                .isInstanceOfSatisfying(TapstateException.class, error -> assertThat(error.code()).isEqualTo(IoError.WORKLOAD_CLAIM_FENCED));
+        var missing = new SrsReplicaSettingsStore.RowKey(SELECTED, List.of("missing"));
+        assertThatThrownBy(() -> fixture.management.update(SOURCE, fixture.capture, TABLE, true, missing, 2L, null))
+                .isInstanceOfSatisfying(TapstateException.class, error -> assertThat(error.code()).isEqualTo(IoError.DOCUMENT_INVALID));
+        var keyless = new SrsReplicaSettingsStore.RowKey(KEYLESS, List.of());
+        assertThatThrownBy(() -> fixture.management.update(SOURCE, fixture.capture, TABLE, true, keyless, 2L, null))
+                .isInstanceOfSatisfying(TapstateException.class, error -> assertThat(error.code()).isEqualTo(IoError.SRS_REPLICA_IMAGE_UNPROVEN));
+        verify(fixture.settings).compareAndSave(fixture.identity, CONFIG_REVISION, true, DISCOVERED_KEY);
+    }
+
+    @Test
+    void rebuildKeepsTheSameCollectionAndChecksTheOriginalGenerationAndRevision() {
+        var fixture = new Fixture();
+        var original = fixture.configured(2);
+        var control = fixture.ready();
+        when(fixture.settings.get(fixture.identity)).thenReturn(Optional.of(original), Optional.of(fixture.configured(3)));
+        when(fixture.controls.load(fixture.physical)).thenReturn(Optional.of(control));
+        when(fixture.settings.requestRebuild(original, CONFIG_REVISION)).thenReturn(Optional.of(fixture.configured(3)));
+        var browser = mock(DataBrowser.class);
+        var statistics = new DataBrowserTableInfo(9L, null, 1L);
+        when(browser.stats(any(), eq(control.collection()))).thenReturn(statistics);
+
+        assertThat(fixture.management.rebuild(SOURCE, fixture.capture, TABLE, 2, 1, CONFIG_REVISION, browser))
+                .hasValueSatisfying(view -> {
+                    assertThat(view.collection()).isEqualTo(control.collection());
+                    assertThat(view.state()).isEqualTo(BUILDING);
+                    assertThat(view.keyVersion()).isEqualTo(3);
+                    assertThat(view.appliedThrough()).isEqualTo(8);
+                    assertThat(view.rebuildOnEnable()).isTrue();
+                    assertThat(view.statistics()).isEqualTo(statistics);
+                });
+        assertThatThrownBy(() -> fixture.management.rebuild(SOURCE, fixture.capture, TABLE, 2, 1, CONFIG_REVISION - 1, browser))
+                .isInstanceOfSatisfying(TapstateException.class, error -> assertThat(error.code()).isEqualTo(IoError.WORKLOAD_CLAIM_FENCED));
+        verify(fixture.settings).requestRebuild(original, CONFIG_REVISION);
+    }
+
+    private static SourceResource saved(String id, boolean enabled) {
+        return new SourceResource(id, null, "mongodb", Map.of("database", "events"), SourceMode.CDC,
+                List.of(TableRef.literal(TABLE)), new Srs(null, "3d", null, null, enabled), null);
+    }
+
+    private static final class Fixture {
+        final SourceResource source = saved(SOURCE, true);
+        final String capture = SourceCaptureIdentity.sharedCapture(PipelineSourceConfig.chain(SourceRef.bare(SOURCE), source));
+        final SrsReplicaSettingsStore.Identity identity = NativeSrsManagement.identity(source, capture, TABLE);
+        final SrsReplicaId physical = new SrsReplicaId(CACHE.businessScope(), SOURCE, capture, "events", "", TABLE);
+        final SrsReplicaSettingsStore settings = mock(SrsReplicaSettingsStore.class);
+        final SrsReplicaControlStore controls = mock(SrsReplicaControlStore.class);
+        final CaptureStatePreparations preparations = mock(CaptureStatePreparations.class);
+        final ArtifactStore artifacts = mock(ArtifactStore.class);
+        final SrsChainStore chains = mock(SrsChainStore.class);
+        final SrsLogStore log = mock(SrsLogStore.class);
+        final SchemaStore schemas = mock(SchemaStore.class);
+        final WorkloadClaimStore claims = mock(WorkloadClaimStore.class);
+        final ThreeLayerStorePort port = mock(ThreeLayerStorePort.class);
+        final NativeSrsManagement management;
+
+        Fixture() {
+            var config = mock(MongoConfigurationDomain.class);
+            var bound = mock(StorageRuntime.Bound.class);
+            var cache = mock(MongoCacheDomain.class);
+            var binding = new StorageBinding(new StorageSetupScope("cluster", "installation", "setup", 1),
+                    StorageBinding.Mode.OP, 1, "views",
+                    new StorageBinding.Connection(StorageBinding.Connection.Kind.MONGODB, "mongodb://cache/cache", "cache", null));
+            when(bound.binding()).thenReturn(binding);
+            when(bound.preparation()).thenReturn(CACHE);
+            when(bound.cache()).thenReturn(cache);
+            when(cache.srsReplicaControls(eq(CACHE.businessScope()), any())).thenReturn(controls);
+            when(config.srsReplicaSettings()).thenReturn(settings);
+            when(config.capturePreparations()).thenReturn(preparations);
+            when(settings.configurationRevision()).thenReturn(CONFIG_REVISION);
+            when(port.artifacts()).thenReturn(artifacts);
+            when(port.schemas()).thenReturn(schemas);
+            when(port.workloadClaims()).thenReturn(claims);
+            when(artifacts.get(SOURCE)).thenReturn(Optional.of(source));
+            when(artifacts.list()).thenReturn(List.of(source));
+            var preparation = mock(CapturePreparation.class);
+            when(preparation.captureId()).thenReturn(capture);
+            when(preparation.chainId()).thenReturn(CHAIN);
+            when(preparations.readForSource(CACHE.businessScope(), SOURCE, capture)).thenReturn(Optional.of(preparation));
+            var stores = new SrsStores(chains, mock(SrsModelStore.class), log, mock(SrsConsumerStore.class));
+            management = new NativeSrsManagement(config, bound, port, () -> {}, () -> stores, null);
+        }
+
+        void schema(List<String> key) {
+            var model = new SourceModel(List.of(new SourceTable(TABLE, List.of(new SourceField("_id", "objectId")),
+                    key, List.of())));
+            when(schemas.get(SOURCE)).thenReturn(Optional.of(new DiscoveredSourceModel(SOURCE, "mongodb", 1, model)));
+        }
+
+        void livePhysicalCapture() {
+            var key = new WorkloadClaimKey("cluster", WorkloadClaimType.CAPTURE, capture);
+            var lease = new WorkloadClaim(key, new WorkloadOwner("node", "boot"), 1, 1, 1, Instant.EPOCH.plusSeconds(30));
+            when(claims.read(key)).thenReturn(Optional.of(new WorkloadClaimReading(lease, Duration.ofSeconds(30))));
+            when(chains.load(CHAIN)).thenReturn(Optional.of(
+                    new SrsChainState(CHAIN, capture, "3d", 1, Set.of(TABLE), Set.of(TABLE), 0, null, null, 0, 0)));
+        }
+
+        SrsReplicaSettingsStore.Settings configured(long version) {
+            return new SrsReplicaSettingsStore.Settings(identity, true, DISCOVERED_KEY, version);
+        }
+
+        SrsReplicaControl ready() {
+            var anchor = new SrsTableCheckpoint(new SrsModelKey(CHAIN, TABLE, "cache", 1, 1), 3);
+            return new SrsReplicaControl(physical, physical.shortName(0), 7, 1, 2, SrsReplicaControl.Phase.READY,
+                    "writer", null, anchor, 8L, 8L);
+        }
+    }
+}

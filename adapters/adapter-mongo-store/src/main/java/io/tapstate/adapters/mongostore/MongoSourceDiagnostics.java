@@ -10,10 +10,12 @@ public final class MongoSourceDiagnostics {
         if (failure instanceof MongoCommandException mongo)
             return "ChangeStreamHistoryLost".equals(mongo.getErrorCodeName());
         // The original connector loads its Mongo driver separately from the host.
-        if (!failure.getClass().getName().equals(MongoCommandException.class.getName())) return false;
         try {
-            return "ChangeStreamHistoryLost".equals(failure.getClass().getMethod("getErrorCodeName").invoke(failure));
-        } catch (ReflectiveOperationException unverified) {
+            var failureType = failure.getClass();
+            var commandType = Class.forName(MongoCommandException.class.getName(), false, failureType.getClassLoader());
+            return failureType == commandType
+                    && "ChangeStreamHistoryLost".equals(commandType.getMethod("getErrorCodeName").invoke(failure));
+        } catch (ReflectiveOperationException | LinkageError unverified) {
             return false;
         }
     }
