@@ -368,6 +368,39 @@ class MongoSplitSrsLogStoreIT {
     }
 
     @Test
+    void selectedCapabilityReadWorkIsIndependentOfUnrelatedPayloadHistory() {
+        withCapabilityCache(f -> {
+            f.log().declareCdcCapabilities(RING, 7, f.fence(), fullEvidence());
+            f.log().storeAll(RING, 0, List.of(capabilityRecord(1, f.fence()), capabilityRecord(2, f.fence())));
+            var before = queryCapabilityWindow(f);
+            f.log().declareCdcCapabilities(OTHER, 7, f.fence(), fullEvidence());
+            var unrelated = java.util.stream.LongStream.range(1, 257)
+                    .mapToObj(value -> capabilityRecord(value, f.fence())).toList();
+            f.log().storeAll(OTHER, 0, unrelated);
+            assertThat(queryCapabilityWindow(f)).isEqualTo(before);
+        });
+    }
+
+    private static List<Integer> queryCapabilityWindow(CapabilityFixture fixture) {
+        fixture.commands().clear();
+        assertThat(fixture.log().cdcCapabilityRanges(RING, 1, 1))
+                .containsExactly(coverage(1, 1, fixture.fence(), fullEvidence()));
+        var find = fixture.commands().stream().filter(command -> command.containsKey("find")).toList();
+        assertThat(find).noneMatch(command -> command.getString("find").getValue()
+                .equals(SystemCollections.SRS_EVENTS.collectionName()));
+        var selected = find.stream()
+                .filter(command -> command.getString("find").getValue().equals(SystemCollections.SRS_CDC_CAPABILITIES.collectionName()))
+                .toList();
+        assertThat(selected).hasSize(1);
+        var captured = Document.parse(selected.getFirst().toJson());
+        var query = new Document("find", captured.getString("find")).append("filter", captured.get("filter"))
+                .append("collation", captured.get("collation")).append("hint", captured.get("hint"));
+        var stats = fixture.database().runCommand(new Document("explain", query).append("verbosity", "executionStats"))
+                .get("executionStats", Document.class);
+        return List.of(find.size(), stats.getInteger("totalKeysExamined"), stats.getInteger("totalDocsExamined"));
+    }
+
+    @Test
     void anExactRetryKeepsCoverageButAReplacementCreatesOnlyItsOwnUnknownGap() {
         withCapabilityCache(f -> {
             f.log().declareCdcCapabilities(RING, 7, f.fence(), fullEvidence());
@@ -549,7 +582,9 @@ class MongoSplitSrsLogStoreIT {
         var receipts = new MongoStructureFailureScope.CommandObserver();
         var listener = new com.mongodb.event.CommandListener() {
             @Override public void commandStarted(com.mongodb.event.CommandStartedEvent event) {
-                if (event.getCommand().containsKey("txnNumber")) commands.add(event.getCommand().clone());
+                if (event.getCommand().containsKey("txnNumber") || event.getCommandName().equals("find")) {
+                    commands.add(event.getCommand().clone());
+                }
             }
         };
         try (var client = MongoClients.create(MongoClientSettings.builder()

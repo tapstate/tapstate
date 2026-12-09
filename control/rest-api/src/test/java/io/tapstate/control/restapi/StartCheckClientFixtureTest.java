@@ -4,7 +4,11 @@ import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 import io.tapstate.control.core.StartAction;
 import io.tapstate.control.core.StartCheckReport;
+import io.tapstate.control.core.StartCheckCode;
+import io.tapstate.messages.MessageCatalog;
 import io.tapstate.control.core.StartFinding;
+import io.tapstate.control.core.StartCheckMessages;
+import io.tapstate.core.lifecycle.ObservationFailure;
 import io.tapstate.control.core.StartIntent;
 import io.tapstate.spi.store.StartLoad;
 import org.junit.jupiter.api.Test;
@@ -27,6 +31,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 class StartCheckClientFixtureTest {
 
     private static final ObjectMapper JSON = new ObjectMapper();
+    private static final MessageCatalog CATALOG = MessageCatalog.bundled();
+    private static final StartCheckMessages TEXT = (code, params) -> CATALOG.render(code, params).message();
 
     @Test
     void theFixtureIsVersionOneAndCarriesItsThreeReports() throws IOException {
@@ -42,6 +48,47 @@ class StartCheckClientFixtureTest {
         for (String report : List.of("answerable", "unknownBehavior", "unknownOutcome")) {
             assertSameShape(report, written, fixture.get(report));
         }
+    }
+
+    @Test
+    void cdcFixturesMatchServerSerializationForReadyAndBlocked() throws IOException {
+        JsonNode fixture = fixture();
+        var warning = cdcFinding("audit", StartFinding.Behavior.WARN, StartFinding.Evaluation.UNAVAILABLE,
+                StartCheckCode.CDC_BEFORE_IMAGE_UNVERIFIED, Map.of("reason", "deadline-exceeded"));
+        var conflict = cdcFinding("orders", StartFinding.Behavior.BLOCK, StartFinding.Evaluation.COMPLETE,
+                StartCheckCode.CDC_BEFORE_IMAGE_REFUSED, Map.of("first", 10, "last", 15, "epoch", 7));
+        assertThat(fixture.get("cdcReadyWithUnknown")).isEqualTo(JSON.valueToTree(
+                cdcReport(StartCheckReport.Outcome.READY, List.of(warning))));
+        assertThat(fixture.get("cdcBlockedWithUnknown")).isEqualTo(JSON.valueToTree(
+                cdcReport(StartCheckReport.Outcome.BLOCKED, List.of(conflict, warning))));
+    }
+
+    @Test
+    void retainedRefusalRendersItsMessageAndKeepsReplayCoordinates() {
+        var code = StartCheckCode.CDC_BEFORE_IMAGE_REFUSED;
+        var params = Map.of("source", "orders_source", "table", "orders", "operation", "UPDATE",
+                "step", "expanded", "first", "10", "last", "15", "epoch", "7");
+        var refusal = ApiError.from(new ObservationFailure(code.code(), params), CATALOG, java.util.Locale.ENGLISH);
+        assertThat(refusal.message()).contains("orders_source/orders", "expanded", "UPDATE");
+        assertThat(refusal.solution()).isNotBlank();
+        assertThat(refusal.params()).containsEntry("first", "10").containsEntry("last", "15");
+    }
+
+    private static StartCheckReport cdcReport(StartCheckReport.Outcome outcome, List<StartCheckReport.Finding> findings) {
+        return new StartCheckReport("orders_flow", StartIntent.START, "0".repeat(64), "2026-12-09T00:00:00Z", outcome,
+                List.of(new StartCheckReport.PlanEntry("sink", new StartCheckReport.Target("warehouse", "orders"),
+                        StartLoad.CDC_ONLY, "append")), findings);
+    }
+
+    private static StartCheckReport.Finding cdcFinding(String table, StartFinding.Behavior behavior,
+            StartFinding.Evaluation evaluation, StartCheckCode code, Map<String, Object> evidence) {
+        var params = new java.util.LinkedHashMap<String, Object>(evidence);
+        params.putAll(Map.of("source", "orders_source", "table", table, "operation", "UPDATE", "step", "expanded"));
+        var source = "orders_source/" + table;
+        var subject = source + "/expanded/UPDATE";
+        return new StartCheckReport.Finding("cdc-before-start/" + subject, "cdc-before-start",
+                new StartCheckReport.Subject("SOURCE", subject, "expanded", source), behavior, evaluation,
+                code.code(), params, TEXT.renderText(code, params), List.of());
     }
 
     private static void assertSameShape(String report, JsonNode written, JsonNode fixture) {

@@ -1,6 +1,7 @@
 package io.tapstate.e2e.cdcfixture;
 
 import io.tapdata.entity.codec.TapCodecsRegistry;
+import io.tapdata.entity.event.dml.TapInsertRecordEvent;
 import io.tapdata.entity.schema.TapField;
 import io.tapdata.entity.schema.TapTable;
 import io.tapdata.pdk.apis.TapConnector;
@@ -27,7 +28,12 @@ public final class CdcCapabilityConnector implements TapConnector {
     public void registerCapabilities(ConnectorFunctions functions, TapCodecsRegistry codecs) {
         functions.supportCdcEventCapabilities((context, request) -> {
             String configured = String.valueOf(context.getConnectionConfig().get("before"));
-            var before = CdcBeforeImage.valueOf(System.getProperty(key(context) + ".override", configured));
+            String mode = System.getProperty(key(context) + ".override", configured);
+            if ("TIMEOUT".equals(mode)) {
+                java.util.concurrent.TimeUnit.SECONDS.sleep(8);
+                return new CdcEventCapabilitiesResult(1, Map.of(), Map.of());
+            }
+            var before = CdcBeforeImage.valueOf(mode);
             System.setProperty(key(context) + ".probe", before.name());
             return new CdcEventCapabilitiesResult(1, Map.of(
                     "UPDATE", new CdcEventCapability(CdcEventEmission.SUPPORTED, before),
@@ -45,6 +51,11 @@ public final class CdcCapabilityConnector implements TapConnector {
             heldReader = true;
             running = true;
             consumer.streamReadStarted();
+            if (Boolean.getBoolean(key(context) + ".seedOne")) {
+                consumer.accept(List.of(TapInsertRecordEvent.create().table("orders")
+                        .referenceTime(System.currentTimeMillis())
+                        .after(Map.of("id", "seed-order", "items", List.of("one")))), "fixture-offset-1");
+            }
             while (running && !Thread.currentThread().isInterrupted()) {
                 java.util.concurrent.locks.LockSupport.parkNanos(10_000_000L);
             }
