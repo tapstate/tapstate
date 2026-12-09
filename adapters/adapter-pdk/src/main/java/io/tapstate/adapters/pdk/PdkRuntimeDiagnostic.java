@@ -107,7 +107,8 @@ final class PdkRuntimeDiagnostic {
         try {
             String code = failure instanceof io.tapstate.core.common.TapstateException coded ? coded.code().code()
                     : failure instanceof io.tapdata.exception.TapCodeException coded ? coded.getCode() : null;
-            var raw = PdkConnectionDiagnostic.capture(failure, null, null, code, catalog, Locale.ENGLISH, this::ownsLegacyFailure);
+            var policy = new PdkConnectionDiagnostic.CapturePolicy(this::ownsLegacyFailure, this::safeSuppressedDetail);
+            var raw = PdkConnectionDiagnostic.capture(failure, null, null, code, catalog, Locale.ENGLISH, policy);
             var safe = redact(raw);
             if (node != null) safe.put("references", List.of(source ? Map.of("type", "source", "id", node.nodeId())
                     : Map.of("type", "pipeline-node", "id", node.nodeId(), "pipelineId", node.pipelineId())));
@@ -151,6 +152,10 @@ final class PdkRuntimeDiagnostic {
             output.put("truncated", true);
         }
         return output;
+    }
+
+    private String safeSuppressedDetail(String detail) {
+        return SecretRedactor.redactConnectionDiagnostic(detail, secrets).replace('\n', ' ').replace('\r', ' ');
     }
 
     private Object safe(Object value) {

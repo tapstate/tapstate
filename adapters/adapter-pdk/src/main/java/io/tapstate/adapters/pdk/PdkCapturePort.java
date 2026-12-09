@@ -1299,7 +1299,7 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
                 failure -> {
                     boolean replay = acceptedRows.get() && acceptedOffset.get() == null;
                     if (handoffFailed.get() || (replay && !replayableSnapshot.test(stream))) return Optional.empty();
-                    reading.rememberReaderFailure(failure);
+                    reading.rememberRetryFailure(failure);
                     return PdkReadRetry.prepare(connector, PDKMethod.SOURCE_BATCH_READ, failure);
                 },
                 () -> {
@@ -1593,11 +1593,11 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
             AtomicReference<PdkConnector.CapturedReadFailure> captured, Throwable failure) {
         if (!delivery.closed && !(failure instanceof CancellationException)
                 && !(failure instanceof InterruptedException) && !(failure instanceof VirtualMachineError)) {
-            captured.set(connector.captureReadFailure(failure, streamFailure(connector, failure)));
+            captured.set(connector.captureReadFailure(failure, captureFailure(connector, failure)));
         }
     }
 
-    private static TapstateException streamFailure(PdkConnector connector, Throwable failure) {
+    static TapstateException captureFailure(PdkConnector connector, Throwable failure) {
         return failure instanceof TapstateException coded
                 ? coded
                 : new TapstateException(ConnectorError.CAPTURE_FAILED,
@@ -1626,7 +1626,7 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
         // reason it stated precisely arrives as "the job died", with the sentence naming what to
         // reconfigure surviving only in a log line.
         var fact = captured != null && captured.original() == failure
-                ? connector.finishReadFailure(captured) : connector.failureFact(streamFailure(connector, failure));
+                ? connector.finishReadFailure(captured) : connector.failureFact(captureFailure(connector, failure));
         var reported = (TapstateException) fact.cause();
         boolean retry = interrupted.get() == failure;
         if (retry) recovery.interrupted(fact);
@@ -2024,11 +2024,8 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
             return connector.underLoader(action);
         } catch (VirtualMachineError fatal) {
             throw fatal;
-        } catch (TapstateException e) {
-            throw e;
-        } catch (Throwable t) {
-            throw new TapstateException(ConnectorError.CAPTURE_FAILED,
-                    Map.of(CONNECTOR, connector.connectorId(), DETAIL, detail(t)), t);
+        } catch (Throwable failure) {
+            throw captureFailure(connector, failure);
         }
     }
 

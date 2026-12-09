@@ -1,5 +1,7 @@
 package io.tapstate.adapters.pdk;
 
+import io.tapstate.core.common.FailureFact;
+import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.event.Envelope;
 import io.tapstate.spi.capture.CaptureBatch;
 import io.tapstate.spi.capture.SourcePosition;
@@ -110,21 +112,43 @@ final class PdkCaptureBatch implements CaptureBatch {
     boolean isReading() { return reader.isAlive(); }
 
     private final AtomicReference<PdkConnector.CapturedReadFailure> readerFailure = new AtomicReference<>();
-    private final AtomicReference<io.tapstate.core.common.FailureFact> decodeFailure = new AtomicReference<>();
+    private final AtomicReference<FailureFact> decodeFailure = new AtomicReference<>();
 
-    @Override public io.tapstate.core.common.FailureFact failureFact(Throwable failure) {
+    @Override public FailureFact failureFact(Throwable failure) {
         var decoded = decodeFailure.get();
         if (decoded != null && decoded.cause() == failure) return decoded;
         var read = readerFailure.get();
-        return read != null && read.original() == failure ? connector.finishReadFailure(read)
-                : new io.tapstate.core.common.FailureFact(failure);
+        if (!matchesReaderFailure(read, failure)) return new FailureFact(failure);
+        var fact = connector.finishReadFailure(read);
+        return fact.cause() == failure ? fact : new FailureFact(failure, fact.diagnostic(), fact.publicFailure());
     }
 
     void rememberReaderFailure(Throwable failure) {
-        if (!closed.get() && !(failure instanceof CancellationException)
-                && !(failure instanceof InterruptedException) && !(failure instanceof VirtualMachineError)) {
+        rememberReaderFailure(failure, () -> failure);
+    }
+
+    void rememberRetryFailure(Throwable failure) {
+        rememberReaderFailure(failure, () -> PdkCapturePort.captureFailure(connector, failure));
+    }
+
+    private void rememberReaderFailure(Throwable failure, Supplier<Throwable> reported) {
+        if (closed.get() || failure instanceof CancellationException
+                || failure instanceof InterruptedException || failure instanceof VirtualMachineError) return;
+        try {
+            readerFailure.set(connector.captureReadFailure(failure, reported.get()));
+        } catch (RuntimeException | LinkageError unavailable) {
             readerFailure.set(connector.captureReadFailure(failure, failure));
         }
+    }
+
+    private static boolean matchesReaderFailure(PdkConnector.CapturedReadFailure read, Throwable failure) {
+        if (read == null) return false;
+        Throwable captured = read.fact().cause();
+        if (captured == failure) return true;
+        // The port emits its own operation wrapper after the retry window rethrows the source failure.
+        return captured instanceof TapstateException early && early.code() == ConnectorError.CAPTURE_FAILED
+                && failure instanceof TapstateException current && current.code() == early.code()
+                && early.getCause() == read.original() && current.getCause() == read.original();
     }
 
     PdkCaptureBatch awaitSeam() {
@@ -260,7 +284,7 @@ final class PdkCaptureBatch implements CaptureBatch {
             seam.completeExceptionally(abandoned);
         } catch (Throwable failure) {
             var captured = readerFailure.get();
-            if (captured == null || captured.original() != failure) rememberReaderFailure(failure);
+            if (!matchesReaderFailure(captured, failure)) rememberReaderFailure(failure);
             if (!seam.completeExceptionally(failure) && !closed.get()) {
                 put(new Failure(failure));
             }
