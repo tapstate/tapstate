@@ -64,7 +64,8 @@ final class HostedMcpTools {
             ControlOperations.SOURCE_UPDATE,
             "Update an existing Source using expectedContentHash optimistic concurrency control and the "
                     + "same connection parameters as the Web form. Omitted fields keep their current values, "
-                    + "omitted secrets remain preserved unless named in clearSecrets, and raw secrets are "
+                    + "omitted secrets remain preserved when the connector is unchanged unless named in "
+                    + "clearSecrets, changing connector requires supplying config, and raw secrets are "
                     + "never returned. Requires workload:write.",
             ControlOperations.PIPELINE_GET,
             "Read one applied Pipeline's content hash, referenced Source summaries, and lifecycle state "

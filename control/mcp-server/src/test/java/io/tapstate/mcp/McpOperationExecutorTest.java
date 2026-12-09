@@ -1216,6 +1216,94 @@ class McpOperationExecutorTest {
     }
 
     @Test
+    void sourceUpdateRejectsConnectorChangeWithoutConfigAndAllowsSameConnector() throws Exception {
+        List<String> requests = Collections.synchronizedList(new ArrayList<>());
+        AtomicReference<Map<?, ?>> updatedBody = new AtomicReference<>();
+        AtomicReference<String> snapshotMode = new AtomicReference<>("normal");
+        HttpServer server = server(exchange -> {
+            String key = exchange.getRequestMethod() + " " + exchange.getRequestURI().getPath();
+            requests.add(key);
+            if ("GET /api/sources/orders".equals(key)) {
+                String body = switch (snapshotMode.get()) {
+                    case "missing-connector" -> "{\"id\":\"orders\",\"config\":{\"host\":\"db.example\"},\"contentHash\":\"hash-v1\"}";
+                    case "blank-connector" -> "{\"id\":\"orders\",\"connector\":\"  \",\"config\":{\"host\":\"db.example\"},\"contentHash\":\"hash-v1\"}";
+                    default -> """
+                            {"id":"orders","connector":"mysql","config":{"host":"db.example","port":3306,"database":"orders","username":"app"},
+                             "configuredSecrets":["password"],"mode":"cdc","metadata":{"description":"Orders DB"},
+                             "contentHash":"hash-v1"}
+                            """;
+                };
+                answer(exchange, 200, body);
+            } else if ("PUT /api/sources/orders".equals(key)) {
+                updatedBody.set((Map<?, ?>) JsonReader.parse(
+                        new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8)));
+                answer(exchange, 200, """
+                        {"id":"orders","connector":"mysql","config":{"host":"db.example","port":3306,"database":"orders","username":"app"},
+                         "configuredSecrets":["password"],"mode":"cdc","contentHash":"hash-v2"}
+                        """);
+            } else {
+                answer(exchange, 404, "{\"code\":\"TS0220001\",\"message\":\"not found\"}");
+            }
+        });
+        try (HttpControlClient client = new HttpControlClient(Duration.ofSeconds(10), Duration.ofSeconds(30))) {
+            McpOperationExecutor executor = new McpOperationExecutor(
+                    baseOf(server), "token", Map.of("RDS_PASS", "resolved-rds-secret"), client);
+
+            // Changing connector without supplying config fails with MALFORMED_REQUEST and sends zero PUT.
+            McpResult rejected = executor.execute(ControlOperations.SOURCE_UPDATE, Map.of(
+                    "id", "orders",
+                    "expectedContentHash", "hash-v1",
+                    "connector", "aws-rds-mysql"));
+            assertThat(rejected.error()).isTrue();
+            assertThat(rejected.body()).containsEntry("code", "TS0210001");
+            assertThat(requests).containsExactly("GET /api/sources/orders");
+            assertThat(updatedBody.get()).isNull();
+
+            // Passing the same connector without config still merges current config and sends PUT cleanly.
+            requests.clear();
+            McpResult sameConnector = executor.execute(ControlOperations.SOURCE_UPDATE, Map.of(
+                    "id", "orders",
+                    "expectedContentHash", "hash-v1",
+                    "connector", "mysql",
+                    "metadata", Map.of("description", "Same connector")));
+            assertThat(sameConnector.error()).isFalse();
+            assertThat(requests).containsExactly("GET /api/sources/orders", "PUT /api/sources/orders");
+            assertThat(updatedBody.get().get("connector")).isEqualTo("mysql");
+            assertThat(((Map<?, ?>) updatedBody.get().get("config")).get("host")).isEqualTo("db.example");
+
+            // Changing connector WITH config supplied succeeds and expands config cleanly.
+            requests.clear();
+            updatedBody.set(null);
+            McpResult changedWithConfig = executor.execute(ControlOperations.SOURCE_UPDATE, Map.of(
+                    "id", "orders",
+                    "expectedContentHash", "hash-v2",
+                    "connector", "aws-rds-mysql",
+                    "config", Map.of("host", "rds.example", "password", "${RDS_PASS}")));
+            assertThat(changedWithConfig.error()).isFalse();
+            assertThat(requests).containsExactly("GET /api/sources/orders", "PUT /api/sources/orders");
+            assertThat(updatedBody.get().get("connector")).isEqualTo("aws-rds-mysql");
+            assertThat(((Map<?, ?>) updatedBody.get().get("config")).get("password")).isEqualTo("resolved-rds-secret");
+
+            // Snapshot missing or blank connector fails closed with INVALID_SERVER_RESPONSE and zero PUT.
+            for (String mode : List.of("missing-connector", "blank-connector")) {
+                snapshotMode.set(mode);
+                requests.clear();
+                updatedBody.set(null);
+                McpResult badSnapshot = executor.execute(ControlOperations.SOURCE_UPDATE, Map.of(
+                        "id", "orders",
+                        "expectedContentHash", "hash-v1",
+                        "connector", "mysql"));
+                assertThat(badSnapshot.error()).isTrue();
+                assertThat(badSnapshot.body()).containsEntry("code", "TS0260003");
+                assertThat(requests).containsExactly("GET /api/sources/orders");
+                assertThat(updatedBody.get()).isNull();
+            }
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
     void pipelinePreviewHandlesDraftValidationArtifactFetchFailuresAndEventEdgeCases() throws Exception {
         AtomicReference<String> previewMode = new AtomicReference<>("sync-fallback");
         HttpServer server = server(exchange -> {

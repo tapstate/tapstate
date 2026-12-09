@@ -149,7 +149,8 @@ public final class ControlOperations {
             "source.update", Scope.WRITE, true, ControlApiSchema.ref("source.update"),
             "Update an existing Source using expectedContentHash optimistic concurrency control and the "
                     + "same connection parameters as the Web form. Omitted fields keep their current "
-                    + "values, omitted secrets stay preserved unless listed in clearSecrets, and raw "
+                    + "values, omitted secrets stay preserved when the connector is unchanged unless "
+                    + "listed in clearSecrets, changing connector requires supplying config, and raw "
                     + "secrets are never returned.",
             CLI_AND_MCP);
     public static final Operation SOURCE_DELETE = new Operation(

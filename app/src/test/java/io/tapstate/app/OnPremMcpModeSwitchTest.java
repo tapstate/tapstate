@@ -382,9 +382,35 @@ class OnPremMcpModeSwitchTest {
                             "tables", List.of(Map.of("type", "literal", "name", "orders")))));
             assertThat(updatedSource.error()).as(String.valueOf(updatedSource.body())).isFalse();
             assertThat(updatedSource.body().get("contentHash")).isNotEqualTo(hashV1);
+            String hashV2 = String.valueOf(updatedSource.body().get("contentHash"));
             SourceResource storedV2 = (SourceResource) store.get("mvc_mysql").orElseThrow();
             assertThat(storedV2.config()).containsEntry("password", "${PATH}");
             assertThat(storedV2.tables()).hasSize(1);
+
+            McpResult rejectedConnectorChange = TapstateSecurityContexts.runAs(opWrite, null, () -> executor.execute(
+                    ControlOperations.SOURCE_UPDATE,
+                    Map.of(
+                            "id", "mvc_mysql",
+                            "expectedContentHash", hashV2,
+                            "connector", "aws-rds-mysql")));
+            assertThat(rejectedConnectorChange.error()).isTrue();
+            assertThat(rejectedConnectorChange.body()).containsEntry("code", "TS0210001");
+            SourceResource afterRejected = (SourceResource) store.get("mvc_mysql").orElseThrow();
+            assertThat(afterRejected.connector()).isEqualTo("mysql");
+            assertThat(afterRejected.config()).containsEntry("password", "${PATH}");
+
+            McpResult sameConnectorUpdate = TapstateSecurityContexts.runAs(opWrite, null, () -> executor.execute(
+                    ControlOperations.SOURCE_UPDATE,
+                    Map.of(
+                            "id", "mvc_mysql",
+                            "expectedContentHash", hashV2,
+                            "connector", "mysql",
+                            "metadata", Map.of("description", "Same connector via MVC"))));
+            assertThat(sameConnectorUpdate.error()).as(String.valueOf(sameConnectorUpdate.body())).isFalse();
+            SourceResource storedV3 = (SourceResource) store.get("mvc_mysql").orElseThrow();
+            assertThat(storedV3.connector()).isEqualTo("mysql");
+            assertThat(storedV3.metadata().description()).isEqualTo("Same connector via MVC");
+            assertThat(storedV3.config()).containsEntry("password", "${PATH}");
         }
     }
 

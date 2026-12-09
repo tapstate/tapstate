@@ -270,6 +270,12 @@ class ControlApiSchemaTest {
         Map<?, ?> config = (Map<?, ?>) properties.get("config");
         assertThat(config.get("type")).isEqualTo("object");
         assertThat(config.get("additionalProperties")).isEqualTo(true);
+        assertThat(ControlOperations.SOURCE_UPDATE.description())
+                .contains("changing connector requires supplying config");
+        assertThat(String.valueOf(((Map<?, ?>) properties.get("connector")).get("description")))
+                .contains("Changing connector requires supplying config");
+        assertThat(String.valueOf(config.get("description")))
+                .contains("changing connector");
     }
 
     @Test

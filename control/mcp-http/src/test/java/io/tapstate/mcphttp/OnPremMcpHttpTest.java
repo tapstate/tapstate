@@ -51,6 +51,7 @@ class OnPremMcpHttpTest {
     private static final AtomicReference<Scope> LAST_BOUND_SCOPE = new AtomicReference<>();
     private static final AtomicReference<String> LAST_PATH = new AtomicReference<>();
     private static final AtomicReference<Object> LAST_BODY = new AtomicReference<>();
+    private static final AtomicInteger PUT_COUNT = new AtomicInteger();
     private static final AtomicReference<CountDownLatch> CALL_ENTERED = new AtomicReference<>();
     private static final AtomicReference<CountDownLatch> CALL_RELEASE = new AtomicReference<>();
     private static final AtomicReference<RuntimeException> NEXT_ERROR = new AtomicReference<>();
@@ -81,6 +82,7 @@ class OnPremMcpHttpTest {
         LAST_BOUND_SCOPE.set(null);
         LAST_PATH.set(null);
         LAST_BODY.set(null);
+        PUT_COUNT.set(0);
         CALL_ENTERED.set(null);
         CALL_RELEASE.set(null);
         NEXT_ERROR.set(null);
@@ -212,6 +214,38 @@ class OnPremMcpHttpTest {
         assertThat(sourceUpdateResp.statusCode()).isEqualTo(200);
         assertThat(LAST_PATH.get()).isEqualTo("/api/sources/orders");
         assertThat(((Map<?, ?>) ((Map<?, ?>) LAST_BODY.get()).get("config")).get("password")).isEqualTo("${PATH}");
+
+        // Changing connector without supplying config is rejected with MALFORMED_REQUEST and sends zero PUT.
+        PUT_COUNT.set(0);
+        HttpResponse<String> rejectedConnectorChange = post(
+                """
+                {"jsonrpc":"2.0","id":18,"method":"tools/call","params":{
+                  "name":"source_update",
+                  "arguments":{"id":"orders","expectedContentHash":"hash-1","connector":"aws-rds-mysql"}}}
+                """,
+                WRITE_TOKEN, "2025-11-25", "application/json");
+        assertThat(rejectedConnectorChange.statusCode()).isEqualTo(200);
+        JsonNode rejectedConnectorResult = json.readTree(rejectedConnectorChange.body()).path("result");
+        assertThat(rejectedConnectorResult.path("isError").asBoolean()).isTrue();
+        assertThat(rejectedConnectorResult.path("structuredContent").path("code").asString())
+                .isEqualTo(ControlError.MALFORMED_REQUEST.code());
+        assertThat(PUT_COUNT.get()).isZero();
+
+        // Supplying the same connector without config still merges current config and sends PUT cleanly.
+        HttpResponse<String> sameConnectorUpdate = post(
+                """
+                {"jsonrpc":"2.0","id":19,"method":"tools/call","params":{
+                  "name":"source_update",
+                  "arguments":{"id":"orders","expectedContentHash":"hash-1","connector":"mysql",
+                    "metadata":{"description":"Same connector"}}}}
+                """,
+                WRITE_TOKEN, "2025-11-25", "application/json");
+        assertThat(sameConnectorUpdate.statusCode()).isEqualTo(200);
+        JsonNode sameConnectorResult = json.readTree(sameConnectorUpdate.body()).path("result");
+        assertThat(sameConnectorResult.path("isError").asBoolean()).isFalse();
+        assertThat(PUT_COUNT.get()).isEqualTo(1);
+        assertThat(((Map<?, ?>) LAST_BODY.get()).get("connector")).isEqualTo("mysql");
+        assertThat(((Map<?, ?>) ((Map<?, ?>) LAST_BODY.get()).get("config")).get("host")).isEqualTo("db.example");
 
         // Read token calling pipeline_preview aggregates NDJSON preview output and never expands server env vars.
         HttpResponse<String> previewResp = post(
@@ -479,6 +513,15 @@ class OnPremMcpHttpTest {
             return new ControlTransport() {
                 @Override
                 public ControlResponse get(String path) {
+                    if ("/api/sources/orders".equals(path)) {
+                        LAST_PATH.set(path);
+                        LAST_BODY.set(null);
+                        return new ControlResponse.Success(200, Map.of(
+                                "id", "orders",
+                                "connector", "mysql",
+                                "config", Map.of("host", "db.example", "port", 3306),
+                                "contentHash", "hash-1"));
+                    }
                     return handle(path, null);
                 }
 
@@ -514,6 +557,7 @@ class OnPremMcpHttpTest {
 
                 @Override
                 public ControlResponse put(String path, Object body, RequestBudget budget, String expectedContentHash) {
+                    PUT_COUNT.incrementAndGet();
                     return handle(path, body);
                 }
 

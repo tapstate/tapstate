@@ -22,6 +22,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 
 /** Executes one registered MCP operation through a pluggable control transport and variable-expansion policy. */
@@ -526,10 +527,9 @@ public final class McpOperationExecutor {
         rejectUnknownKeys(arguments, SOURCE_UPDATE_FIELDS, "source update request");
         String id = required(arguments, "id");
         String expectedContentHash = required(arguments, "expectedContentHash");
-        if (arguments.containsKey("connector")) {
-            required(arguments, "connector");
-        }
-        if (arguments.containsKey("config") && !(arguments.get("config") instanceof Map<?, ?>)) {
+        String requestedConnector = arguments.containsKey("connector") ? required(arguments, "connector") : null;
+        boolean hasConfig = arguments.containsKey("config");
+        if (hasConfig && !(arguments.get("config") instanceof Map<?, ?>)) {
             throw malformedListArgument("`config` must be an object");
         }
         Map<?, ?> current = Map.of();
@@ -543,12 +543,42 @@ public final class McpOperationExecutor {
             }
             current = body;
         }
+        Optional<McpResult> connectorError = validateConnectorChange(requestedConnector, hasConfig, current);
+        if (connectorError.isPresent()) {
+            return connectorError.orElseThrow();
+        }
+        Map<String, Object> payload = buildSourceUpdatePayload(
+                id, requestedConnector, hasConfig, arguments, current);
+        return McpResult.from(transport.put(
+                "/api/sources/" + segment(id), payload, RequestBudget.HEAVY, expectedContentHash));
+    }
+
+    private static Optional<McpResult> validateConnectorChange(
+            String requestedConnector, boolean hasConfig, Map<?, ?> current) {
+        if (requestedConnector == null || hasConfig) {
+            return Optional.empty();
+        }
+        if (!(current.get("connector") instanceof String currentConnector) || currentConnector.isBlank()) {
+            return Optional.of(invalidServerResponse("source.update"));
+        }
+        if (!requestedConnector.equals(currentConnector)) {
+            throw malformedListArgument("changing connector requires supplying config");
+        }
+        return Optional.empty();
+    }
+
+    private Map<String, Object> buildSourceUpdatePayload(
+            String id,
+            String requestedConnector,
+            boolean hasConfig,
+            Map<String, Object> arguments,
+            Map<?, ?> current) {
         Map<String, Object> payload = new LinkedHashMap<>();
         payload.put("id", id);
-        payload.put("connector", arguments.containsKey("connector")
-                ? arguments.get("connector")
+        payload.put("connector", requestedConnector != null
+                ? requestedConnector
                 : current.get("connector"));
-        payload.put("config", arguments.containsKey("config")
+        payload.put("config", hasConfig
                 ? expander.expand(arguments.get("config"))
                 : current.get("config"));
         for (String field : SOURCE_PRESERVED_FIELDS) {
@@ -564,8 +594,7 @@ public final class McpOperationExecutor {
         if (arguments.containsKey("clearSecrets")) {
             payload.put("clearSecrets", arguments.get("clearSecrets"));
         }
-        return McpResult.from(transport.put(
-                "/api/sources/" + segment(id), payload, RequestBudget.HEAVY, expectedContentHash));
+        return payload;
     }
 
     private static boolean needsSourceSnapshot(Map<String, Object> arguments) {

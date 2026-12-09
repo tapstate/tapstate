@@ -790,6 +790,84 @@ class HostedMcpAuthoringTest {
     }
 
     @Test
+    void rejectsConnectorChangeWithoutConfigWhilePreservingSecretsOnSameConnectorUpdate() throws Exception {
+        var scopes = List.of("workload:read", "workload:write");
+        var createdResp = callTool("source_create", Map.of(
+                "id", "connector_guard_orders",
+                "connector", "mysql",
+                "mode", "snapshot",
+                "config", mysqlConfig(SECRET_PASSWORD)),
+                scopes, CLUSTER_A);
+        assertThat(isToolError(createdResp)).as(createdResp.body()).isFalse();
+        String hashV1 = structured(createdResp).path("contentHash").asString();
+
+        // Changing connector without supplying config is rejected and leaves stored source and password intact.
+        var rejectedResp = callTool("source_update", Map.of(
+                "id", "connector_guard_orders",
+                "expectedContentHash", hashV1,
+                "connector", "aws-rds-mysql"),
+                scopes, CLUSTER_A);
+        assertThat(isToolError(rejectedResp)).as(rejectedResp.body()).isTrue();
+        assertThat(structured(rejectedResp).path("code").asString()).isEqualTo(ControlError.MALFORMED_REQUEST.code());
+        assertThat(rejectedResp.body()).doesNotContain(SECRET_PASSWORD);
+        SourceResource unchanged = (SourceResource) artifacts.get("connector_guard_orders").orElseThrow();
+        assertThat(unchanged.connector()).isEqualTo("mysql");
+        assertThat(unchanged.config()).containsEntry("password", SECRET_PASSWORD).containsEntry("host", SECRET_HOST);
+        assertThat(CanonicalHash.of(unchanged)).isEqualTo(hashV1);
+
+        // Passing the same connector without config still succeeds and preserves stored config and secrets.
+        var sameConnectorResp = callTool("source_update", Map.of(
+                "id", "connector_guard_orders",
+                "expectedContentHash", hashV1,
+                "connector", "mysql",
+                "metadata", Map.of("description", "Same connector update")),
+                scopes, CLUSTER_A);
+        assertThat(isToolError(sameConnectorResp)).as(sameConnectorResp.body()).isFalse();
+        assertThat(sameConnectorResp.body()).doesNotContain(SECRET_PASSWORD);
+        JsonNode sameConnectorBody = structured(sameConnectorResp);
+        String hashV2 = sameConnectorBody.path("contentHash").asString();
+        assertThat(sameConnectorBody.path("configuredSecrets").get(0).asString()).isEqualTo("password");
+        SourceResource afterSameConnector = (SourceResource) artifacts.get("connector_guard_orders").orElseThrow();
+        assertThat(afterSameConnector.connector()).isEqualTo("mysql");
+        assertThat(afterSameConnector.metadata().description()).isEqualTo("Same connector update");
+        assertThat(afterSameConnector.config()).containsEntry("password", SECRET_PASSWORD)
+                .containsEntry("host", SECRET_HOST);
+
+        // Changing connector WITH explicit config succeeds and replaces connector and config cleanly.
+        String rdsPassword = "rds-explicit-password";
+        var explicitChangeResp = callTool("source_update", Map.of(
+                "id", "connector_guard_orders",
+                "expectedContentHash", hashV2,
+                "connector", "aws-rds-mysql",
+                "config", Map.of("host", "rds.internal", "port", 3306, "database", "orders",
+                        "username", "reader", "password", rdsPassword)),
+                scopes, CLUSTER_A);
+        assertThat(isToolError(explicitChangeResp)).as(explicitChangeResp.body()).isFalse();
+        assertThat(explicitChangeResp.body()).doesNotContain(SECRET_PASSWORD, rdsPassword);
+        SourceResource afterExplicitChange = (SourceResource) artifacts.get("connector_guard_orders").orElseThrow();
+        assertThat(afterExplicitChange.connector()).isEqualTo("aws-rds-mysql");
+        assertThat(afterExplicitChange.config()).containsEntry("host", "rds.internal")
+                .containsEntry("password", rdsPassword);
+
+        // Direct operation check verifies sources.replace is never called when connector changes without config.
+        SourceProjectionService mockSources = org.mockito.Mockito.mock(SourceProjectionService.class);
+        org.mockito.Mockito.when(mockSources.get("guarded_src")).thenReturn(new io.tapstate.control.core.SourceView(
+                "guarded_src", null, "mysql", Map.of("host", SECRET_HOST), List.of("password"),
+                "snapshot", null, Map.of(), null, null, "hash-guard"));
+        HostedMcpOperations directOps = new HostedMcpOperations(mockSources, null, null,
+                new AuditGate(record -> { }, clock), clock);
+        var writeReq = new HostedMcpCredentialVerifier.VerifiedRequest(
+                "user-a", "org-a", CLUSTER_A, "call-connector-guard",
+                java.util.Set.of("workload:read", "workload:write"), clock.instant().plusSeconds(20));
+        assertRefused(directOps, writeReq, io.tapstate.control.core.ControlOperations.SOURCE_UPDATE,
+                Map.of("id", "guarded_src", "expectedContentHash", "hash-guard", "connector", "aws-rds-mysql"),
+                ControlError.MALFORMED_REQUEST);
+        org.mockito.Mockito.verify(mockSources, org.mockito.Mockito.never())
+                .replace(org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any(),
+                        org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any());
+    }
+
+    @Test
     void refusesInvalidHostedSourceReadAndUpdateInputs() {
         var directAccess = application.getBean(HostedMcpAccess.class);
         var writeReq = new HostedMcpCredentialVerifier.VerifiedRequest(

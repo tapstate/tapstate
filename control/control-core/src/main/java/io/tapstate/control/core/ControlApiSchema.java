@@ -183,11 +183,12 @@ public final class ControlApiSchema {
                 string("Current Source contentHash from source_get, source_create, or artifact_get"));
         sourceUpdateProperties.put("metadata", nullable(sourceMetadata));
         sourceUpdateProperties.put("connector",
-                string("Registered connector id; omit to keep the current connector"));
+                string("Registered connector id; omit to keep the current connector. Changing connector requires supplying config."));
         sourceUpdateProperties.put("config", withDescription(object(List.of(), Map.of(), true),
-                "Updated connector connection settings including user-supplied credentials; omit to keep "
-                        + "current settings and secrets. When supplied for the same connector, omitted secret "
-                        + "fields remain preserved unless listed in clearSecrets."));
+                "Updated connector connection settings including user-supplied credentials; required when "
+                        + "changing connector, or omit to keep current settings and secrets for the same "
+                        + "connector. When supplied for the same connector, omitted secret fields remain "
+                        + "preserved unless listed in clearSecrets."));
         sourceUpdateProperties.put("mode", nullable(sourceMode));
         sourceUpdateProperties.put("tables", nullable(array(table)));
         sourceUpdateProperties.put("options", nullable(opaque));

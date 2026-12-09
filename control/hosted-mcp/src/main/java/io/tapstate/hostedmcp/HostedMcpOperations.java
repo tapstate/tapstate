@@ -277,8 +277,9 @@ public final class HostedMcpOperations implements HostedMcpAccess {
             if (!expectedContentHash.equals(current.contentHash())) {
                 throw new TapstateException(SourceError.VERSION_CONFLICT, Map.of("id", id), null);
             }
-            String connector = args.containsKey(CONNECTOR) ? requestedConnector : current.connector();
-            Map<String, Object> config = args.containsKey(CONFIG) ? requestedConfig : current.config();
+            requireConfigWhenChangingConnector(requestedConnector, requestedConfig, current);
+            String connector = requestedConnector != null ? requestedConnector : current.connector();
+            Map<String, Object> config = requestedConfig != null ? requestedConfig : current.config();
             String mode = args.containsKey(MODE) ? requestedMode : current.mode();
             Metadata metadata = args.containsKey(METADATA)
                     ? parseMetadata(args.get(METADATA), current.metadata())
@@ -298,6 +299,15 @@ public final class HostedMcpOperations implements HostedMcpAccess {
         } catch (TapstateException failure) {
             auditLog(request, ControlOperations.SOURCE_UPDATE, id, failure.code().code());
             throw failure;
+        }
+    }
+
+    private static void requireConfigWhenChangingConnector(
+            String requestedConnector, Map<String, Object> requestedConfig, SourceView current) {
+        if (requestedConnector != null
+                && !requestedConnector.equals(current.connector())
+                && requestedConfig == null) {
+            throw malformed("changing connector requires supplying config");
         }
     }
 
