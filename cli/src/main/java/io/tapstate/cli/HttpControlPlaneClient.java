@@ -1879,7 +1879,7 @@ final class HttpControlPlaneClient implements ControlPlaneClient {
     public SnapshotOutcome snapshot(URI baseUrl, String credential, String pipelineId) {
         try {
             HttpRequest request =
-                    authed(baseUrl, "/api/pipelines/" + pipelineId + "/snapshot", credential).GET().build();
+                    authed(baseUrl, "/api/pipelines/" + pipelineId + "/snapshot?view=current", credential).GET().build();
             HttpResponse<String> response =
                     send(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
             if (response.statusCode() == 200) {
@@ -2051,7 +2051,7 @@ final class HttpControlPlaneClient implements ControlPlaneClient {
                     tables.put(table, new RemoteTableSnapshot(rowsDone.longValue(), rowsTotal, donePct, landed));
                 }
             }
-            return new SnapshotOutcome.Found(id, tables);
+            return new SnapshotOutcome.Found(id, tables, "current".equals(m.get("snapshotView")));
         }
         return null;
     }

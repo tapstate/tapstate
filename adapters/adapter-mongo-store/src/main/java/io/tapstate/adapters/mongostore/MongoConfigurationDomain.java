@@ -1942,6 +1942,11 @@ public final class MongoConfigurationDomain implements AutoCloseable {
         return pipelineIntentStore();
     }
 
+    /** Reads the committed intent for the snapshot's already admitted CACHE observation. */
+    public Optional<PipelineIntentSnapshot> loadSnapshotIntent(String pipelineId) {
+        return pipelineIntentStore().loadForSnapshot(pipelineId);
+    }
+
     /** A retained Stop completion permit requires a claimed convergence pass. */
     public Optional<PipelineIntentSnapshot> loadForStoppedRecheck(String pipelineId) {
         return pipelineIntentStore().loadForStoppedRecheck(pipelineId);

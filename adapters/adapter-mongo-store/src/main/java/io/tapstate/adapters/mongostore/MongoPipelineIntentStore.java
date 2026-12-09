@@ -95,6 +95,15 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
         requireId(pipelineId);
         return transaction(session -> loadInTransaction(session, pipelineId));
     }
+    Optional<PipelineIntentSnapshot> loadForSnapshot(String pipelineId) {
+        requireId(pipelineId);
+        return transaction(session -> loadRetainedInTransaction(session, pipelineId).map(snapshot -> {
+            if (bindings.snapshotCachePreparation(session).filter(cache -> sameCache(cache, snapshot.scope())).isEmpty())
+                throw unreadable();
+            return snapshot;
+        }));
+    }
+
     Optional<PipelineIntentSnapshot> loadInTransaction(ClientSession session, String pipelineId) {
         return loadInTransaction(session, pipelineId, null);
     }
