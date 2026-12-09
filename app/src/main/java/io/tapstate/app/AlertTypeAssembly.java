@@ -11,5 +11,5 @@ record AlertTypeAssembly(AlarmTypeCatalog catalog,AlarmTypeText descriptions,Set
         if(providers.size()>128)throw new IllegalArgumentException("too many fixed providers");}
     static AlertTypeAssembly builtin(){return new AlertTypeAssembly(BuiltinAlarmTypes.catalog(),AlarmTypeText.english(),
             Set.of("pipeline-lifecycle","pipeline-observations","source-operational-health","cluster-storage-health",
-                    "cluster-structure-inspection", "cluster-cache-rtt"));}
+                    "cluster-structure-inspection", "cluster-cache-rtt", "node-engine-health", "validation-run-health"));}
 }

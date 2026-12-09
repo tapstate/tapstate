@@ -116,6 +116,7 @@ final class ValidationRunLifecycle {
 
     synchronized Throwable executionFailure(){return failure.get();}
     synchronized boolean reportBorn(){return born;}
+    synchronized boolean admissionRejected(){return admissionRejected;}
 
     synchronized Status status() { return new Status(state, joined, waiting, unknown, retired, drained, failure.get() != null ? failure.get() : controlFailure); }
 
@@ -126,9 +127,17 @@ final class ValidationRunLifecycle {
                 local.requireOwner();
                 reconcileTransition();
                 if (!reserved) {
-                    var answer = reserveForActivation();
-                    if (answer == ValidationReportAdmission.Reservation.RESERVED || answer == ValidationReportAdmission.Reservation.DUPLICATE) reserved = true;
-                    else { admissionRejected = true; fail(invalid("run.originalAdmission")); }
+                    try {
+                        var answer = reserveForActivation();
+                        if (answer == ValidationReportAdmission.Reservation.RESERVED || answer == ValidationReportAdmission.Reservation.DUPLICATE) reserved = true;
+                        else { admissionRejected = true; fail(invalid("run.originalAdmission")); }
+                    } catch (TapstateException refused) {
+                        if (refused.code() != ValidationError.VALUE_LIMIT_EXCEEDED
+                                || !"validation.successHandoffReservations".equals(refused.args().get("limit"))) throw refused;
+                        // The original CONFIG transaction aborted and created no start or report.
+                        admissionRejected = true;
+                        fail(refused);
+                    }
                 }
                 if (reserved && !joined && !joinRejected) {
                     if (stopping.get()) joinRejected = true;

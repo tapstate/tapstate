@@ -8,7 +8,7 @@ import java.util.Objects;
 
 /** Original typed evidence. None of these values authenticates a producer or grants a store write. */
 public sealed interface AlertInput permits AlertInput.Conditions, AlertInput.Metric, AlertInput.Freshness,
-        AlertInput.Discontinuity, AlertInput.Operational, AlertInput.CacheLatency {
+        AlertInput.Discontinuity, AlertInput.Operational, AlertInput.Validation, AlertInput.CacheLatency {
     Instant observedAt();
 
     record Conditions(Instant observedAt, AlertConditionGroup.Operator operator,
@@ -36,6 +36,26 @@ public sealed interface AlertInput permits AlertInput.Conditions, AlertInput.Met
         public Operational { Objects.requireNonNull(observedAt); Objects.requireNonNull(capability);
             new OperationalEvidence(bindingDigest, 0);
             if(domainToken!=null)AlertOperationDomain.qualifier("rule",domainToken); }
+    }
+    /** A failure carries the first provably later FULL sequence. A recovery carries the completed FULL sequence. */
+    record Validation(Instant observedAt, ValidationFaultEvidence.Task task, String occurrence, String runId,
+            Instant originalAt, long sequence, boolean completed, ValidationFaultEvidence.ScheduleOrder scheduleOrder) implements AlertInput {
+        public Validation(Instant observedAt, ValidationFaultEvidence.Task task, String occurrence, String runId,
+                Instant originalAt, long sequence, boolean completed) {
+            this(observedAt, task, occurrence, runId, originalAt, sequence, completed, null);
+        }
+
+        public Validation {
+            Objects.requireNonNull(observedAt); Objects.requireNonNull(task); Objects.requireNonNull(originalAt);
+            if (sequence < 1 || (completed ? occurrence != null || runId == null || scheduleOrder != null : !ValidationFaultEvidence.fingerprint(occurrence)))
+                throw new IllegalArgumentException("invalid validation signal");
+        }
+        public ValidationFaultEvidence apply(ValidationFaultEvidence retained) {
+            if (retained == null) return completed ? null : ValidationFaultEvidence.first(task, occurrence, runId, originalAt, sequence, scheduleOrder);
+            if (!retained.task().equals(task)) return null;
+            return completed ? retained.canRecover(sequence) ? retained.recovered(sequence) : null
+                    : retained.failed(occurrence, runId, originalAt, sequence, scheduleOrder);
+        }
     }
     record Discontinuity(Instant observedAt) implements AlertInput {
         public Discontinuity { Objects.requireNonNull(observedAt); }
