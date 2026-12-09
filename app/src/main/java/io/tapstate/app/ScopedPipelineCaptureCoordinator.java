@@ -2248,7 +2248,10 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         boolean reportLive(){return reportsLive.get()&&(!owner.drainingReports()||owner.reportTimeRemaining());}
         void closeIo(){
             live.set(false);reports.close();if(ioExitConfirmed)return;
-            if(tail!=null)tail.close();runtime.stopOpenings(guard);
+            if (tail != null) {
+                tail.close();
+            }
+            runtime.stopOpenings(guard);
             if (logJob != null) logJob.stop();
             ioExitConfirmed=true;
         }
@@ -2661,8 +2664,8 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
                 var retained = chains.retentionPolicy(original.chainId());
                 if (retained.filter(SrsRetentionPolicy::trimOnly).isPresent()) {
                     var prior = retained.orElseThrow();
-                    chains.setRetentionPolicy(original.chainId(), prior.revision(), prior.daysByTable(), false, owner.fence)
-                            .orElseThrow(ScopedPipelineCaptureCoordinator::refused);
+                    if (chains.setRetentionPolicy(original.chainId(), prior.revision(), prior.daysByTable(),
+                            false, owner.fence).isEmpty()) throw refused();
                 }
             } catch (RuntimeException failed) {
                 owner.ended.set(true);

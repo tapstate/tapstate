@@ -176,7 +176,7 @@ public final class RetainedDirectCaptures implements AutoCloseable {
                 Map.of("pipeline", state.context().scope().pipelineId(), "source", state.context().sourceId()), null);
     }
 
-    private void failOpening(DirectChannelProgress state, FailureFact fact) {
+    private synchronized void failOpening(DirectChannelProgress state, FailureFact fact) {
         if (openingFailure == null) {
             abort(state);
             return;

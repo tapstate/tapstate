@@ -563,7 +563,7 @@ public final class MongoSrsChainStore implements SrsChainStore {
                 new Document("$inc", new Document("modelWriteFence", 1L)));
         if (current == null) return null;
         MongoSrsRecoveryControls.requireOrdinary(current);
-        readRetentionPolicy(current).orElseThrow(() -> unproven(chain));
+        if (readRetentionPolicy(current).isEmpty()) throw unproven(chain);
         var authority = trimAuthority(current);
         if (authority == null) authority = WorkloadClaimDocuments.readCapture(current.get("captureFence", Document.class));
         if (!fence.equals(authority)) throw fenced();

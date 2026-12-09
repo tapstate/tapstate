@@ -20,9 +20,9 @@ final class SrsReplicaBson {
 
     static Object queryValue(Object value) {
         return switch (value) {
-            case ConvertedValue converted when "OBJECT_ID".equals(converted.originType()) ->
-                    new ObjectId((String) converted.value());
-            case ConvertedValue converted -> queryValue(converted.value());
+            case ConvertedValue converted -> "OBJECT_ID".equals(converted.originType())
+                    ? new ObjectId((String) converted.value())
+                    : queryValue(converted.value());
             case Bytes bytes -> new Binary(bytes.tag(), bytes.value());
             case Instant instant -> Date.from(instant);
             case Map<?, ?> map -> {

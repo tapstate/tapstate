@@ -95,10 +95,13 @@ final class NativeSrsManagement implements SrsManagementViews {
         var settings = configuration.srsReplicaSettings().getAll(identities);
         var controls = bound.cache().srsReplicaControls(scope(), active).loadAll(identities.stream().map(this::physical).toList());
         var names = page.stream().map(SourceTable::name).collect(java.util.stream.Collectors.toUnmodifiableSet());
-        var serving = boundCapture == null ? Set.<String>of()
-                : srs.get().chains().servingTables(boundCapture.chainId(), capture, names);
         var rings = new HashMap<String, String>();
-        for (String table : serving) rings.put(table, SrsRingbuffer.ringName(boundCapture.chainId(), table));
+        if (boundCapture != null) {
+            var chain = boundCapture.chainId();
+            for (String table : srs.get().chains().servingTables(chain, capture, names)) {
+                rings.put(table, SrsRingbuffer.ringName(chain, table));
+            }
+        }
         var times = srs.get().log().lastDurableTimes(Set.copyOf(rings.values()));
         var result = new ArrayList<Table>(page.size());
         for (var id : identities) {
@@ -107,7 +110,7 @@ final class NativeSrsManagement implements SrsManagementViews {
             var failure = wanted != null && wanted.enabled() && replicas != null ? replicas.failure(physical(id)) : null;
             var state = failure == null ? replicaState(wanted, held) : ReplicaState.FAILED;
             boolean rebuild = wanted != null && held != null && wanted.keyVersion() != held.keyVersion();
-            result.add(new Table(id.table(), serving.contains(id.table()), state, acknowledged(held),
+            result.add(new Table(id.table(), rings.containsKey(id.table()), state, acknowledged(held),
                     times.get(rings.getOrDefault(id.table(), "")), held == null ? null : held.catchUpThrough(), rebuild, failure));
         }
         return List.copyOf(result);
