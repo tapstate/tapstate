@@ -5,11 +5,15 @@ import static org.assertj.core.api.Assertions.assertThat;
 import com.mongodb.client.MongoClients;
 import io.tapstate.adapters.mongostore.MongoConfigurationDomain;
 import io.tapstate.adapters.mongostore.MongoConnectionSettings;
+import io.tapstate.adapters.mongostore.MongoFindGate;
 import io.tapstate.adapters.mongostore.MongoHttpDiagnosticsScope;
 import io.tapstate.adapters.mongostore.SystemCollections;
+import io.tapstate.control.core.MonitorError;
+import io.tapstate.core.common.JsonReader;
 import io.tapstate.core.dsl.DslError;
 import io.tapstate.core.lifecycle.LifecycleVerb;
 import io.tapstate.core.lifecycle.PipelineState;
+import io.tapstate.core.lifecycle.TableSnapshot;
 import io.tapstate.spi.store.IoError;
 import io.tapstate.spi.store.PipelineIntentSnapshot;
 import io.tapstate.spi.store.PipelineStateMapping;
@@ -39,7 +43,9 @@ import org.springframework.context.annotation.Configuration;
 
 class ClearingStopKeepsItsDefinitionIT {
     private static final Duration BOUND = Duration.ofSeconds(45);
+    private static final Duration SNAPSHOT_OVERLAP_TIMEOUT = Duration.ofMinutes(8);
     private static final String PIPELINE = "clearing_pipeline";
+    private static final String SNAPSHOT_PATH = "/api/pipelines/" + PIPELINE + "/snapshot";
     private static final String STOP_PATH = "/api/pipelines/" + PIPELINE + ":stop";
     private static final String PAUSE_PATH = "/api/pipelines/" + PIPELINE + ":pause";
     private static final String PIPELINE_FILE = PIPELINE + ".tap.yml";
@@ -52,6 +58,151 @@ class ClearingStopKeepsItsDefinitionIT {
 
     @BeforeAll static void requireDocker() {
         DockerGate.require();
+    }
+
+    @Test void snapshotDoesNotPresentAnEarlierLoadAfterAClearingStart(@TempDir Path directory) throws Exception {
+        var fixture = setup(directory);
+        var files = new FileEndpoints();
+        var source = EndpointAddress.uri(fixture.source().toString());
+        var target = EndpointAddress.uri(fixture.target().toString());
+        Files.createDirectory(directory.resolve("cli-home"));
+        // Allow transaction work before the gate is reached and after it is released.
+        long transactionLifetimeSeconds = SNAPSHOT_OVERLAP_TIMEOUT.plusMinutes(2).toSeconds();
+        try (var mongo = ClearStateCompletionInterleaving.startMongo("--setParameter",
+                "transactionLifetimeLimitSeconds=" + transactionLifetimeSeconds);
+                var storage = PreparedNativeStore.createOn(mongo);
+                var server = InProcessServer.startPrepared(storage, List.of("--spring.main.sources=" + SnapshotCommands.class.getName()));
+                var config = inspection(storage)) {
+            var control = startFixture(storage, server, fixture);
+            var original = Map.of("orders", new TableSnapshot(1, 1L, 100, true));
+            driveUntil(server, control, "the original load to land", () -> control.snapshotTables(PIPELINE).equals(original)
+                    && control.initialLoad(PIPELINE).isPresent());
+            assertThat(SnapshotCommands.readWithinBudget(control, "")).contains("\"initialLoad\":");
+            assertThat(SnapshotCommands.readWithinBudget(control, "?view=current")).contains("\"initialLoad\":");
+
+            files.seed(source, "orders", List.of(Map.of("id", 4L, "seq", 4L), Map.of("id", 5L, "seq", 5L)));
+            files.seed(target, "orders", List.of());
+            assertSnapshotDuringClearingStart(server, config, control, directory.resolve("cli-home"), original);
+
+            var replacement = Map.of("orders", new TableSnapshot(2, 2L, 100, true));
+            driveUntil(server, control, "the replacement load to land", () -> control.snapshotTables(PIPELINE).equals(replacement));
+            assertThat(files.count(target, "orders")).isEqualTo(2);
+            assertThat(files.fetch(target, "orders", Map.of("id", 4L))).isPresent();
+            assertThat(files.fetch(target, "orders", Map.of("id", 5L))).isPresent();
+
+            files.seed(target, "orders", List.of());
+            assertSnapshotOverlappingClearingStart(server, config, control, directory.resolve("cli-home"), replacement);
+            driveUntil(server, control, "the second replacement load to land",
+                    () -> files.count(target, "orders") == 2 && control.snapshotTables(PIPELINE).equals(replacement));
+            assertThat(files.count(target, "orders")).isEqualTo(2);
+        }
+    }
+
+    private static void assertSnapshotOverlappingClearingStart(InProcessServer server, MongoConfigurationDomain config,
+            ControlPlane control, Path home, Map<String, TableSnapshot> previous) throws Exception {
+        var gate = new MongoFindGate(SystemCollections.CACHE_PIPELINE_OBSERVATION.collectionName(),
+                SNAPSHOT_OVERLAP_TIMEOUT);
+        SnapshotCommands.NEXT_READ.set(gate);
+        // The request spans two CLI processes that can each wait up to two minutes.
+        var read = CompletableFuture.supplyAsync(() -> control.sourceResponse("GET",
+                SNAPSHOT_PATH + "?view=current", null, null, SNAPSHOT_OVERLAP_TIMEOUT));
+        try {
+            assertThat(gate.awaitEntry(BOUND)).as("the current snapshot reached its CACHE find").isTrue();
+            assertSnapshotDuringClearingStart(server, config, control, home, previous);
+            assertThat(read).as("the current snapshot was still reading CACHE at Start admission").isNotDone();
+        } finally {
+            SnapshotCommands.NEXT_READ.set(null);
+            gate.release();
+        }
+        var response = read.get(BOUND.toSeconds(), TimeUnit.SECONDS);
+        assertThat(gate.timedOut()).as("the test released the CACHE find before its timeout").isFalse();
+        assertThat(response.statusCode()).isEqualTo(200);
+        assertThat(response.body()).isEqualTo("{\"pipelineId\":\"" + PIPELINE
+                + "\",\"snapshot\":{},\"snapshotView\":\"current\"}");
+    }
+
+    @Configuration(proxyBeanMethods = false)
+    public static class SnapshotCommands {
+        private static final AtomicReference<MongoFindGate> NEXT_READ = new AtomicReference<>();
+        private static final AtomicReference<CompletableFuture<Map<String, Object>>> NEXT_COMMANDS = new AtomicReference<>();
+
+        @Bean FilterRegistrationBean<Filter> gateSnapshotRead() {
+            var registration = new FilterRegistrationBean<Filter>((request, response, chain) -> {
+                var gate = "current".equals(request.getParameter("view")) ? NEXT_READ.getAndSet(null) : null;
+                var commands = NEXT_COMMANDS.getAndSet(null);
+                if (commands != null) {
+                    try (var observation = MongoHttpDiagnosticsScope.open()) {
+                        try { chain.doFilter(request, response); }
+                        finally { commands.complete(observation.snapshot()); }
+                    }
+                } else if (gate != null) {
+                    gate.doFilter(request, response, chain);
+                } else {
+                    chain.doFilter(request, response);
+                }
+            });
+            registration.addUrlPatterns(SNAPSHOT_PATH);
+            registration.setOrder(Integer.MIN_VALUE);
+            return registration;
+        }
+
+        private static String readWithinBudget(ControlPlane control, String view) throws Exception {
+            var commands = new CompletableFuture<Map<String, Object>>();
+            assertThat(NEXT_COMMANDS.compareAndSet(null, commands)).isTrue();
+            try {
+                var response = control.sourceResponse("GET", SNAPSHOT_PATH + view, null, null);
+                assertThat(response.statusCode()).isEqualTo(200);
+                var receipt = commands.get(BOUND.toSeconds(), TimeUnit.SECONDS);
+                assertThat(receipt).containsEntry("complete", true);
+                var groups = ((List<?>) receipt.get("mongo_groups")).stream().<Map<?, ?>>map(row -> (Map<?, ?>) row).toList();
+                var totals = (Map<?, ?>) receipt.get("mongo");
+                assertThat(((Number) totals.get("started")).longValue())
+                        .as("MongoDB commands for snapshot view '%s': %s", view, groups).isLessThanOrEqualTo(39);
+                assertThat(((Number) totals.get("failures")).longValue()).isZero();
+                // Two existing guards still audit the binding. The snapshot intent contributes no third audit.
+                assertThat(started(groups, "find", SystemCollections.SOURCES.collectionName())).isEqualTo(2);
+                assertThat(started(groups, "find", SystemCollections.PDK_NOTE_SCOPES.collectionName())).isEqualTo(2);
+                assertThat(started(groups, "find", SystemCollections.PIPELINE_INTENTS.collectionName())).isOne();
+                assertThat(started(groups, "commitTransaction", "-")).isEqualTo(9);
+                assertThat(started(groups, "abortTransaction", "-")).isZero();
+                return response.body();
+            } finally {
+                NEXT_COMMANDS.compareAndSet(commands, null);
+            }
+        }
+
+        private static long started(List<Map<?, ?>> groups, String command, String collection) {
+            return groups.stream().filter(group -> command.equals(group.get("command"))
+                    && collection.equals(group.get("collection")))
+                    .mapToLong(group -> ((Number) group.get("started")).longValue()).sum();
+        }
+    }
+
+    private static void assertSnapshotDuringClearingStart(InProcessServer server, MongoConfigurationDomain config,
+            ControlPlane control, Path home, Map<String, TableSnapshot> previous) throws Exception {
+        var original = intent(config);
+        var rerun = cli(server, home, "restart", "--rerun", "-y", PIPELINE);
+        assertThat(rerun.exitCode()).as("%s%n%s", rerun.stdout(), rerun.stderr()).isZero();
+        var clearing = intent(config);
+        assertThat(clearing.scope()).isEqualTo(original.scope());
+        assertThat(clearing.intentRevision()).isEqualTo(original.intentRevision() + 2);
+        assertThat(clearing.desired().targetState()).isEqualTo(PipelineState.RUNNING);
+        assertThat(clearing.desired().purgeState()).isTrue();
+        assertThat(mapping(config).phase()).isEqualTo(PipelineStateMapping.Phase.ACTIVE);
+        assertThat(control.snapshotTables(PIPELINE)).isEqualTo(previous);
+
+        var current = cli(server, home, "snapshot", PIPELINE);
+        assertThat(current.exitCode()).as("%s%n%s", current.stdout(), current.stderr()).isZero();
+        assertThat(current.stdout().strip()).isEqualTo("no snapshot");
+        assertThat(control.initialLoad(PIPELINE)).isEmpty();
+        assertThat(SnapshotCommands.readWithinBudget(control, "")).doesNotContain("\"initialLoad\":");
+        assertThat(SnapshotCommands.readWithinBudget(control, "?view=current")).doesNotContain("\"initialLoad\":");
+    }
+
+    private static CliOnce.Run cli(InProcessServer server, Path home, String... command) {
+        var arguments = new java.util.ArrayList<>(List.of("-c", server.baseUrl().toString(), "-u", "e2e"));
+        arguments.addAll(List.of(command));
+        return CliOnce.runWithPassword("e2e-password", List.of("-Duser.home=" + home), arguments.toArray(String[]::new));
     }
 
     @Test void pauseAndKeepingStopKeepTheRunningRevisionAndPosition(@TempDir Path directory) throws Exception {
@@ -247,6 +398,11 @@ class ClearingStopKeepsItsDefinitionIT {
                 assertThat(carried.desired().revision()).isEqualTo(clear.desired().revision());
                 assertThat(carried.desired().targetState()).isEqualTo(PipelineState.RUNNING);
                 assertThat(carried.desired().purgeState()).isTrue();
+                var snapshot = control.sourceResponse("GET", "/api/pipelines/" + PIPELINE + "/snapshot?view=current",
+                        null, null);
+                assertThat(snapshot.statusCode()).isEqualTo(404);
+                assertThat(((Map<?, ?>) JsonReader.parse(snapshot.body())).get("code"))
+                        .isEqualTo(MonitorError.NO_OBSERVATION.code());
                 expectConflict(control, fixture.withPipeline(REVISION_C), PIPELINE);
                 expectConflict(control, fixture.withChangedSource(REVISION_B), SOURCE);
                 var lateStart = control.startExpectingRefusal(PIPELINE);
