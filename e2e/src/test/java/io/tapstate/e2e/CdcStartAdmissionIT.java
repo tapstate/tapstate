@@ -1,5 +1,6 @@
 package io.tapstate.e2e;
 
+import com.mongodb.MongoCommandException;
 import com.mongodb.client.MongoClients;
 import com.mongodb.client.MongoDatabase;
 import io.tapstate.adapters.mongostore.MongoConfigurationDomain;
@@ -10,6 +11,7 @@ import io.tapstate.control.core.CdcStartCheck;
 import io.tapstate.control.core.StartCheckCode;
 import io.tapstate.control.core.UnwindTargetIdentityCheck;
 import io.tapstate.e2e.cdcfixture.CdcCapabilityConnector;
+import io.tapstate.spi.store.IoError;
 import io.tapstate.testsupport.RequiresDocker;
 import org.bson.Document;
 import org.junit.jupiter.api.BeforeAll;
@@ -35,6 +37,7 @@ import java.util.jar.JarOutputStream;
 import java.util.jar.Manifest;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Real HTTP admission on an explicitly upgraded native installation and a controlled PDK artifact. */
 @RequiresDocker
@@ -99,7 +102,22 @@ class CdcStartAdmissionIT {
                 resources.put("flow_mixed.tap.yml", mixedPipeline);
                 resources.put("flow_mixed_full.tap.yml", mixedPipeline.replace("flow_mixed", "flow_mixed_full")
                         .replace("source_none", "source_full"));
+                resources.put("source_snapshot.tap.yml", endpoint("source_snapshot", "NONE", recording, false)
+                        .replace("mode: cdc", "mode: snapshot"));
+                resources.put("flow_snapshot.tap.yml", pipeline("flow_snapshot", "source_snapshot")
+                        .replace("read_mode: cdc_only", "read_mode: snapshot_only"));
+                resources.put("flow_unaffected.tap.yml", """
+                        version: tapstate/v1
+                        kind: pipeline
+                        id: flow_unaffected
+                        source: [{ id: source_none, srs: false }]
+                        settings: { read_mode: cdc_only }
+                        serve:
+                          from: orders
+                          sync: [{ source: target, write_mode: append }]
+                        """);
                 control.apply(resources);
+                control.discoverSchema("source_snapshot", CONNECTOR, sourceConfig("NONE", recording));
                 for (String before : List.of("NONE", "PARTIAL")) {
                     String suffix = before.toLowerCase(java.util.Locale.ROOT);
                     String flow = "flow_" + suffix;
@@ -149,6 +167,12 @@ class CdcStartAdmissionIT {
                 assertThat(System.getProperty(recording + ".reader")).isNull();
                 assertNoTargetWrites(storage);
                 assertThat(server.stopPublishingObservations()).isOne();
+                var snapshot = startWithVerifiedUnwindTarget(storage, control, "flow_snapshot");
+                assertThat(snapshot.status()).as("snapshot-only START: %s", snapshot.body()).isEqualTo(200);
+                assertThat(snapshot.findings()).noneMatch(row -> CdcStartCheck.ID.equals(row.get("check")));
+                var unaffected = control.start("flow_unaffected", List.of(), null);
+                assertThat(unaffected.status()).as("unaffected append START: %s", unaffected.body()).isEqualTo(200);
+                assertThat(unaffected.findings()).noneMatch(row -> CdcStartCheck.ID.equals(row.get("check")));
                 var mixedAllowed = control.start("flow_mixed_full", List.of(), null);
                 assertThat(mixedAllowed.status()).as("START with complete images and a slow source: %s", mixedAllowed.body())
                         .isEqualTo(200);
@@ -499,9 +523,14 @@ class CdcStartAdmissionIT {
                 var config = new LinkedHashMap<String, Object>(sourceConfig("NONE", recording));
                 config.put("extraTable", "second_orders");
                 String source = fileSource(sourceId, config, true).replace("tables: [orders]", "tables: [orders, second_orders]");
-                var resources = new LinkedHashMap<>(Map.of("source.tap.yml", source, "target.tap.yml", target(storage)));
+                var directConfig = new LinkedHashMap<String, Object>(sourceConfig("NONE", recording + ".direct"));
+                directConfig.put("table", "direct_orders");
+                String direct = fileSource("direct_source", directConfig, true).replace("tables: [orders]", "tables: [direct_orders]");
+                var resources = new LinkedHashMap<>(Map.of("source.tap.yml", source, "target.tap.yml", target(storage),
+                        "direct.tap.yml", direct));
                 control.apply(resources);
                 control.discoverSchema(sourceId, CONNECTOR, config);
+                control.discoverSchema("direct_source", CONNECTOR, directConfig);
                 resources.put("seed.tap.yml", """
                         version: tapstate/v1
                         kind: pipeline
@@ -518,6 +547,9 @@ class CdcStartAdmissionIT {
                 resources.put("one.tap.yml", one);
                 resources.put("both.tap.yml", one.replace("flow_history", "flow_both")
                         .replace("from: orders", "from: [orders, second_orders]"));
+                resources.put("combined.tap.yml", one.replace("flow_history", "flow_combined")
+                        .replace("{ id: cost_source, srs: true }", "{ id: cost_source, srs: true }, { id: direct_source, srs: false }")
+                        .replace("from: orders", "from: [cost_source.orders, direct_source.direct_orders]"));
                 control.apply(resources);
                 System.setProperty(recording + ".allowReader", "true");
                 System.setProperty(recording + ".seedOne", "true");
@@ -539,6 +571,70 @@ class CdcStartAdmissionIT {
                 });
                 assertNoDesired(storage, "flow_history");
                 assertNoDesired(storage, "flow_both");
+                var capabilities = SystemCollections.SRS_CDC_CAPABILITIES.on(database);
+                var evidenceIndex = new Document("name", "srs_capability_range").append("hidden", true);
+                database.runCommand(new Document("collMod", capabilities.getNamespace().getCollectionName())
+                        .append("index", evidenceIndex));
+                try {
+                    assertThatThrownBy(() -> capabilities.find().hintString("srs_capability_range").first())
+                            .isInstanceOf(MongoCommandException.class);
+                    var unavailable = findings(control.startChecks("flow_history"));
+                    assertHistoryFinding(unavailable, sourceId, "expanded", "WARN");
+                    assertThat(unavailable).noneMatch(row -> CdcStartCheck.ID.equals(row.get("check"))
+                            && "BLOCK".equals(row.get("behavior")));
+                    var combined = control.start("flow_combined", List.of(), null);
+                    assertThat(combined.status()).as("START with an independent direct conflict: %s", combined.body())
+                            .isEqualTo(409);
+                    assertHistoryFinding(combined.findings(), sourceId, "expanded", "WARN");
+                    assertThat(combined.findings()).anySatisfy(row -> {
+                        assertThat(row.get("check")).isEqualTo(CdcStartCheck.ID);
+                        assertThat(row.get("behavior")).isEqualTo("BLOCK");
+                        var params = (Map<?, ?>) row.get("params");
+                        assertThat(params.get("source")).isEqualTo("direct_source");
+                        assertThat(params.get("table")).isEqualTo("direct_orders");
+                    });
+                    assertNoDesired(storage, "flow_history");
+                    assertNoDesired(storage, "flow_combined");
+                    assertThat(sink.getCollection("seed_orders").countDocuments()).isOne();
+                    control.stop("seed_cost", false);
+                    Await.until("the writer to stop with its original replay state", Duration.ofSeconds(30),
+                            () -> control.state("seed_cost").filter(io.tapstate.core.lifecycle.PipelineState.STOPPED::equals).isPresent(),
+                            () -> control.pipelineStatus("seed_cost").toString());
+                    resources.computeIfPresent("seed.tap.yml", (file, definition) ->
+                            definition.replace("read_mode: cdc_only", "read_mode: snapshot_and_cdc"));
+                    control.apply(resources);
+                    var chains = SystemCollections.SRS_CHAINS.on(database);
+                    var original = chains.find().first();
+                    assertThat(original).isNotNull();
+                    var chain = new Document("_id", original.get("_id"));
+                    var originalConfirmation = storedConfirmation(database, true);
+                    assertThat(originalConfirmation).isPresent();
+                    assertThat(chains.deleteOne(chain).getDeletedCount()).isOne();
+                    try {
+                        var replacement = control.start("seed_cost", List.of(), null);
+                        assertThat(replacement.status()).as("START with an unproven retained checkpoint: %s", replacement.body())
+                                .isEqualTo(200);
+                        assertThat(replacement.findings()).anySatisfy(row -> {
+                            assertThat(row.get("check")).isEqualTo(CdcStartCheck.ID);
+                            assertThat(row.get("behavior")).isEqualTo("WARN");
+                            assertThat(((Map<?, ?>) row.get("params")).get("reasonCode"))
+                                    .isEqualTo(IoError.SRS_CHECKPOINT_UNPROVEN.code());
+                        });
+                        Await.until("the existing capture recovery guard to require a rebuild", Duration.ofSeconds(30),
+                                () -> control.failureCode("seed_cost").filter(IoError.CAPTURE_STATE_REBUILD_REQUIRED.code()::equals)
+                                        .isPresent(),
+                                () -> control.pipelineStatus("seed_cost").toString());
+                        assertThat(storedConfirmation(database, true)).isEqualTo(originalConfirmation);
+                        assertThat(sink.getCollection("seed_orders").countDocuments()).isOne();
+                        assertThat(sink.getCollection("seed_second_orders").countDocuments()).isOne();
+                    } finally {
+                        chains.insertOne(original);
+                    }
+                } finally {
+                    database.runCommand(new Document("collMod", capabilities.getNamespace().getCollectionName())
+                            .append("index", evidenceIndex.append("hidden", false)));
+                }
+                assertCdcBlock(findings(control.startChecks("flow_history")), sourceId);
             }
         } finally {
             for (String key : List.of(".allowReader", ".seedOne", ".probe", ".reader", ".writes", ".teardown")) {
