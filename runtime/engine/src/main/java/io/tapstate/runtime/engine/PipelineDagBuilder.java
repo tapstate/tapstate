@@ -679,7 +679,7 @@ public final class PipelineDagBuilder {
                 var input = List.of(path.source());
                 var port = path.factory(sink.name(), bindings.transformPorts(), targets);
                 var vertex = dag.newVertex(branch, TransformProcessor.metaSupplier(branch, port, axes,
-                        chains == null ? null : chains.perOrdinal(input)));
+                        chains == null ? null : chains.perOrdinal(input), null));
                 byKey.put(branch, vertex);
                 for (String node : path.nodes()) {
                     if (selected.replaced().contains(node)) drawn.add(node, branch);
@@ -1156,7 +1156,7 @@ public final class PipelineDagBuilder {
         if (!wide) {
             boolean map = body instanceof TransformBody.MapProjection;
             boolean canExpand = !(map || body instanceof TransformBody.Filter);
-            serialPorts.put(step.id(), new SourcePreflightStart.SerialPort(port, canExpand, map));
+            serialPorts.put(step.id(), new SourcePreflightStart.SerialPort(step.id(), port, canExpand, map));
         }
         ProcessorMetaSupplier transform = wide
                 ? TransformProcessor.nativeMetaSupplier(step.id(), port, axes, chainsByOrdinal, shape.plannedMembers())

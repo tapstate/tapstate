@@ -39,7 +39,8 @@ final class SourcePreflightStart implements ProcessorMetaSupplier {
 
     record Selected(String node, Map<String, SinkTarget> streams) implements Serializable {}
 
-    record SerialPort(SupplierEx<? extends TransformPort> factory, boolean canExpand, boolean map) implements Serializable {}
+    record SerialPort(String node, SupplierEx<? extends TransformPort> factory, boolean canExpand, boolean map)
+            implements Serializable {}
 
     record Prefix(String terminal, List<SerialPort> ports) implements Serializable {
         Prefix {

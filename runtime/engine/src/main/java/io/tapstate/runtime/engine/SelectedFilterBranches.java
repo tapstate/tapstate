@@ -2,6 +2,9 @@ package io.tapstate.runtime.engine;
 
 import com.hazelcast.function.FunctionEx;
 import com.hazelcast.function.SupplierEx;
+import com.hazelcast.internal.metrics.DynamicMetricsProvider;
+import com.hazelcast.internal.metrics.MetricDescriptor;
+import com.hazelcast.internal.metrics.MetricsCollectionContext;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.dsl.RowExpressions;
 import io.tapstate.core.event.Envelope;
@@ -282,7 +285,7 @@ final class SelectedFilterBranches {
     }
 
     /** Checks a covered branch while the whole source batch is still in admission. */
-    static final class Preflight implements SourceKeyMovePreflight.PreparedRows {
+    static final class Preflight implements SourceKeyMovePreflight.PreparedRows, DynamicMetricsProvider {
         private final SourceKeyMovePreflight.Check base;
         private final List<PreparedTarget> targets;
         private transient List<TransformPort> ports;
@@ -329,6 +332,11 @@ final class SelectedFilterBranches {
                 }
             }
             return moves;
+        }
+
+        @Override
+        public void provideDynamicMetrics(MetricDescriptor descriptor, MetricsCollectionContext context) {
+            if (base instanceof DynamicMetricsProvider provider) provider.provideDynamicMetrics(descriptor, context);
         }
 
         @Override public SourceKeyMovePreflight.Check sourceImages() { return base.sourceImages(); }

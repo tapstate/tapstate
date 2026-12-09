@@ -2,6 +2,9 @@ package io.tapstate.runtime.srs;
 
 import io.tapstate.runtime.engine.StageTimer;
 import com.hazelcast.function.SupplierEx;
+import com.hazelcast.internal.metrics.DynamicMetricsProvider;
+import com.hazelcast.internal.metrics.MetricDescriptor;
+import com.hazelcast.internal.metrics.MetricsCollectionContext;
 import com.hazelcast.jet.core.AbstractProcessor;
 import com.hazelcast.jet.core.Processor;
 import com.hazelcast.jet.core.ProcessorMetaSupplier;
@@ -64,7 +67,7 @@ import java.util.function.LongConsumer;
  * log and read-cursor sink are resolved on the
  * member the processor runs on, so nothing but serializable coordinates crosses the wire.
  */
-public final class SrsSourceProcessor extends AbstractProcessor implements Staged, HoldsChangesForLoads, SourceKeyMovePreflight {
+public final class SrsSourceProcessor extends AbstractProcessor implements Staged, HoldsChangesForLoads, SourceKeyMovePreflight, DynamicMetricsProvider {
 
     @Override
     public Stage stage() {
@@ -97,6 +100,11 @@ public final class SrsSourceProcessor extends AbstractProcessor implements Stage
         sourceImages = check.sourceImages();
         if (check instanceof SourceKeyMovePreflight.PreparedRows rows) preparedRows = rows;
     }
+    @Override
+    public void provideDynamicMetrics(MetricDescriptor descriptor, MetricsCollectionContext context) {
+        if (preflight instanceof DynamicMetricsProvider provider) provider.provideDynamicMetrics(descriptor, context);
+    }
+
     private int admittedRows;
     private final boolean bounded;
     // The most changes one pass reads from the ring and sends on before yielding: the batch the source's author

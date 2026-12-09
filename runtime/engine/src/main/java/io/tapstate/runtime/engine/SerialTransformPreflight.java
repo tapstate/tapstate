@@ -1,5 +1,8 @@
 package io.tapstate.runtime.engine;
 
+import com.hazelcast.internal.metrics.DynamicMetricsProvider;
+import com.hazelcast.internal.metrics.MetricDescriptor;
+import com.hazelcast.internal.metrics.MetricsCollectionContext;
 import io.tapstate.core.event.Envelope;
 import io.tapstate.core.event.Op;
 import io.tapstate.core.event.SourceKeyMovePreflight;
@@ -11,7 +14,7 @@ import java.util.List;
 import java.util.Objects;
 
 /** Evaluates a pure serial prefix once, before source admission can leave a durable recovery interval. */
-final class SerialTransformPreflight implements SourceKeyMovePreflight.PreparedRows {
+final class SerialTransformPreflight implements SourceKeyMovePreflight.PreparedRows, DynamicMetricsProvider {
     private static final long serialVersionUID = 1L;
     private final List<SourcePreflightStart.SerialPort> stages;
     private final int lastExpandingStage;
@@ -22,6 +25,7 @@ final class SerialTransformPreflight implements SourceKeyMovePreflight.PreparedR
     private record Evaluation(PreparedTransformRows output, boolean moves) {}
     private transient ArrayDeque<Pending> prepared;
     private transient StageTimer timer;
+    private transient volatile NodeMinuteTimer[] minuteTiming;
 
     SerialTransformPreflight(List<SourcePreflightStart.SerialPort> stages,
             SourcePreflightStart.Prepared downstream) {
@@ -47,6 +51,13 @@ final class SerialTransformPreflight implements SourceKeyMovePreflight.PreparedR
         if (ports == null) {
             timer = StageTimer.onProcessor(Stage.TRANSFORM);
             ports = new ArrayList<>(stages.size());
+            var measured = new NodeMinuteTimer[stages.size()];
+            for (int index = 0; index < stages.size(); index++) {
+                if (stages.get(index).node() != null) {
+                    measured[index] = new NodeMinuteTimer(System::currentTimeMillis, System::nanoTime);
+                }
+            }
+            minuteTiming = measured;
         }
         var output = evaluate(0, row);
         if (prepared == null) prepared = new ArrayDeque<>();
@@ -64,7 +75,7 @@ final class SerialTransformPreflight implements SourceKeyMovePreflight.PreparedR
         long started = timer.begin();
         List<Envelope> results;
         try {
-            results = ports.get(stage).transform(row);
+            results = NodeMinuteTimer.transform(minuteTiming[stage], ports.get(stage), row);
         } finally {
             timer.end(started);
         }
@@ -88,6 +99,15 @@ final class SerialTransformPreflight implements SourceKeyMovePreflight.PreparedR
             output.add(item);
         }
         return new Evaluation(new PreparedTransformRows(output), moves);
+    }
+
+    @Override
+    public void provideDynamicMetrics(MetricDescriptor descriptor, MetricsCollectionContext context) {
+        var measured = minuteTiming;
+        if (measured == null) return;
+        for (int index = 0; index < measured.length; index++) {
+            if (measured[index] != null) measured[index].collect(stages.get(index).node(), descriptor, context);
+        }
     }
 
     @Override
