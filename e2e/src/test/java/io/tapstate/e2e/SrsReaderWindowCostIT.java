@@ -106,8 +106,7 @@ class SrsReaderWindowCostIT {
                 rows.add(new Document("_id", id).append("oid", id).append("name", label));
             }
             source.insertMany(rows);
-            long remaining = started + (offset / SOURCE_BATCH + 1) * SOURCE_INTERVAL.toNanos() - System.nanoTime();
-            if (remaining > 0) Thread.sleep(Duration.ofNanos(remaining));
+            SourceTrafficPacing.waitUntil(started + (offset / SOURCE_BATCH + 1) * SOURCE_INTERVAL.toNanos());
         }
     }
 

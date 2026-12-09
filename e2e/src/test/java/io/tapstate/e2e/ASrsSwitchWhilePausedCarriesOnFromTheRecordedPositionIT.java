@@ -478,8 +478,7 @@ class ASrsSwitchWhilePausedCarriesOnFromTheRecordedPositionIT {
             for (int i = 0; i < count; i++) {
                 int id = firstId + i;
                 source.insertOne(new Document("_id", id).append("oid", id).append("name", label));
-                long remaining = started + (i + 1) * 50_000_000L - System.nanoTime();
-                if (remaining > 0) Thread.sleep(Duration.ofNanos(remaining));
+                SourceTrafficPacing.waitUntil(started + (i + 1) * 50_000_000L);
             }
             var sourceTimes = observedWallTimes(sourceChanges, count, false);
             var logTimes = observedWallTimes(logChanges, count, true);

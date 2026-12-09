@@ -374,8 +374,7 @@ class SrsExpansionCapacityIT {
             int each = expected - sent;
             if (each > 0) writePairs(source, first + sent, each, phase);
             sent = expected;
-            long remaining = start + slot * 250_000_000L - System.nanoTime();
-            if (remaining > 0) Thread.sleep(Duration.ofNanos(remaining));
+            SourceTrafficPacing.waitUntil(start + slot * 250_000_000L);
         }
         return sent * 2;
     }

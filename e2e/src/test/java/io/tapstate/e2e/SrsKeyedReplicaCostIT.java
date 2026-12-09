@@ -130,8 +130,7 @@ class SrsKeyedReplicaCostIT {
                 var updates = IntStream.range(first, first + KEYED_UPDATES_PER_SLOT)
                         .mapToObj(id -> new UpdateOneModel<Document>(new Document("_id", id), setName(label))).toList();
                 assertThat(f.source.getCollection(D).bulkWrite(updates).getModifiedCount()).isEqualTo(KEYED_UPDATES_PER_SLOT);
-                long remaining = started + (slot + 1) * SLOT_NANOS - System.nanoTime();
-                if (remaining > 0) Thread.sleep(Duration.ofNanos(remaining));
+                SourceTrafficPacing.waitUntil(started + (slot + 1) * SLOT_NANOS);
             }
 
             Await.until("exact A/B consumer and D capture advancement for " + label, WAIT, () -> {
