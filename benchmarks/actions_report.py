@@ -773,7 +773,10 @@ def main():
     if not args.defer_summary:
         with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8") as step_summary:
             step_summary.write(markdown)
-    return int(bool(result["errors"]) or any(row["status"] != "completed" for row in result["results"])
+    scheduled = result["workflow"].get("timing", {}).get("nightly")
+    comparison_gap = bool(scheduled and primary_comparison_gaps(result))
+    return int(bool(result["errors"]) or comparison_gap
+               or any(row["status"] != "completed" for row in result["results"])
                or any(status != "success" for status in jobs.values()))
 
 

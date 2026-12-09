@@ -242,6 +242,30 @@ class ActionsRunTest(unittest.TestCase):
             self.assertEqual({"artifact": "performance-batch-1-0", "artifact_id": 333, "result_path": raw_path},
                              result["results"][0]["evidence"])
 
+    def test_scheduled_report_requires_primary_comparisons_and_keeps_output_on_failure(self):
+        case = "filter.snapshot.basic.standard"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name, scheduled, complete, expected in (
+                    ("manual", False, False, 0), ("scheduled-gap", True, False, 1),
+                    ("scheduled-complete", True, True, 0)):
+                with self.subTest(name=name):
+                    output = root / name
+                    evidence = {"errors": [], "workflow": {"timing": {"nightly": {"run_id": 10}} if scheduled else {}},
+                                "results": [{"case_id": case, "status": "completed", "scale": "formal"}],
+                                "case_verdicts": {case: {}},
+                                "snapshot_coverage": {case: {"complete": complete}}}
+                    arguments = ["actions_report.py", "--inputs", str(root), "--artifacts", str(root),
+                                 "--output", str(output), "--defer-summary"]
+                    with patch.object(sys, "argv", arguments), patch.dict(os.environ, {
+                        "GITHUB_RUN_ID": "111", "GITHUB_RUN_ATTEMPT": "1", "GITHUB_REPOSITORY": "example/repo",
+                        "PERFORMANCE_JOB_RESULTS": '{"prepare":"success","measure":"success"}',
+                    }), patch.object(actions_report, "collect", return_value=evidence), \
+                            patch.object(actions_report, "summary", return_value="Report"):
+                        self.assertEqual(expected, actions_report.main())
+                    self.assertTrue((output / "report.json").is_file())
+                    self.assertTrue((output / "report.md").is_file())
+
     def test_missing_batch_evidence_keeps_distinct_upload_and_execution_failures(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
