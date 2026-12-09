@@ -876,7 +876,16 @@ public final class ApplyService {
         for (PreparedArtifact prepared : planned.artifacts()) {
             outcomes.add(outcome(prepared));
         }
-        return new ArtifactValidationResult(true, outcomes, List.of(), planned.warnings());
+        List<String> sourceReadModeHintIds = planned.artifacts().stream()
+                .allMatch(prepared -> prepared.resource() instanceof SourceResource)
+                ? planned.artifacts().stream()
+                        .map(PreparedArtifact::resource)
+                        .map(SourceResource.class::cast)
+                        .filter(source -> source.mode() == null)
+                        .map(SourceResource::id)
+                        .toList()
+                : List.of();
+        return new ArtifactValidationResult(true, outcomes, List.of(), planned.warnings(), sourceReadModeHintIds);
     }
 
     /** Validates one typed resource against the stored workspace without writing or auditing it. */

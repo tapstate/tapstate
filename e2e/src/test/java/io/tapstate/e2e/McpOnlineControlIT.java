@@ -36,6 +36,9 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -95,7 +98,8 @@ class McpOnlineControlIT {
 
             Process process = startMcp(server.baseUrl(), control.mintToken("write"), stderr);
             try (Writer input = new OutputStreamWriter(process.getOutputStream(), StandardCharsets.UTF_8);
-                    BufferedReader output = process.inputReader(StandardCharsets.UTF_8)) {
+                    BufferedReader output = process.inputReader(StandardCharsets.UTF_8);
+                    McpProcessCleanup cleanup = new McpProcessCleanup(process)) {
                 send(input, """
                         {"jsonrpc":"2.0","id":1,"method":"initialize","params":{
                           "protocolVersion":"2025-06-18","capabilities":{},
@@ -149,8 +153,16 @@ class McpOnlineControlIT {
                         batch(pipeline.replace("accounts_source", "missing_source"), true));
                 assertArtifactDiagnostic(missing, "TS0010005", "Source ID", "missing_source");
 
-                artifactTool(input, output, id++, "artifact_apply",
-                        batch(postgresSource("connection_only", accounts, false), false));
+                String connectionOnlySource = postgresSource("connection_only", accounts, false);
+                Map<?, ?> connectionOnly = artifactTool(input, output, id++, "artifact_validate",
+                        batch(connectionOnlySource, false));
+                assertThat(connectionOnly.get("valid")).isEqualTo(true);
+                assertThat((List<?>) connectionOnly.get("pipelineInputHints")).singleElement().satisfies(value -> {
+                    Map<?, ?> inputHint = (Map<?, ?>) value;
+                    assertThat(inputHint.get("sourceId")).isEqualTo("connection_only");
+                    assertThat(inputHint.get("message")).asString().contains("mode", "cdc", "snapshot");
+                });
+                artifactTool(input, output, id++, "artifact_apply", batch(connectionOnlySource, false));
                 Map<?, ?> missingMode = artifactTool(input, output, id, "artifact_validate",
                         batch(pipeline.replace("accounts_source", "connection_only"), true));
                 assertArtifactDiagnostic(missingMode, "TS0010008", "mode", "connection_only");
@@ -210,6 +222,46 @@ class McpOnlineControlIT {
     }
 
     @Test
+    void aStalledMcpChildIsTerminatedBeforeItsReaderCloses() throws Exception {
+        Process process = new ProcessBuilder(
+                Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+                "-cp", System.getProperty("surefire.test.class.path", System.getProperty("java.class.path")),
+                StalledMcpChild.class.getName()).start();
+        AtomicBoolean watchdogTerminatedChild = new AtomicBoolean();
+        var watchdog = Executors.newSingleThreadScheduledExecutor();
+        try {
+            try (BufferedReader output = process.inputReader(StandardCharsets.UTF_8);
+                    McpProcessCleanup cleanup = new McpProcessCleanup(process)) {
+                assertThat(receive(output).get("ready")).isEqualTo(true);
+                watchdog.schedule(() -> {
+                    watchdogTerminatedChild.set(true);
+                    process.destroyForcibly();
+                }, 3, TimeUnit.SECONDS);
+                assertThatThrownBy(() -> receive(output, Duration.ofMillis(100)))
+                        .isInstanceOf(TimeoutException.class);
+            } finally {
+                process.destroyForcibly();
+                assertThat(process.waitFor(5, TimeUnit.SECONDS)).isTrue();
+            }
+            assertThat(watchdogTerminatedChild)
+                    .as("cleanup must terminate the child without the deadlock watchdog")
+                    .isFalse();
+            assertThat(process.isAlive()).isFalse();
+        } finally {
+            watchdog.shutdownNow();
+            process.destroyForcibly();
+        }
+    }
+
+    public static final class StalledMcpChild {
+        public static void main(String[] arguments) throws InterruptedException {
+            System.out.println("{\"ready\":true}");
+            System.out.flush();
+            Thread.sleep(Duration.ofSeconds(30));
+        }
+    }
+
+    @Test
     void readinessProbeTimesOutWhenPeerDoesNotRespond() throws Exception {
         CountDownLatch requestReceived = new CountDownLatch(1);
         CountDownLatch release = new CountDownLatch(1);
@@ -258,7 +310,8 @@ class McpOnlineControlIT {
 
             Process process = startMcp(server.baseUrl(), readToken, stderr);
             try (Writer input = new OutputStreamWriter(process.getOutputStream(), StandardCharsets.UTF_8);
-                    BufferedReader output = process.inputReader(StandardCharsets.UTF_8)) {
+                    BufferedReader output = process.inputReader(StandardCharsets.UTF_8);
+                    McpProcessCleanup cleanup = new McpProcessCleanup(process)) {
                 send(input, """
                         {"jsonrpc":"2.0","id":1,"method":"initialize","params":{
                           "protocolVersion":"2025-06-18","capabilities":{},
@@ -370,7 +423,8 @@ class McpOnlineControlIT {
 
             Process process = startMcp(server.baseUrl(), control.mintToken("read"), stderr);
             try (Writer input = new OutputStreamWriter(process.getOutputStream(), StandardCharsets.UTF_8);
-                    BufferedReader output = process.inputReader(StandardCharsets.UTF_8)) {
+                    BufferedReader output = process.inputReader(StandardCharsets.UTF_8);
+                    McpProcessCleanup cleanup = new McpProcessCleanup(process)) {
                 send(input, """
                         {"jsonrpc":"2.0","id":1,"method":"initialize","params":{
                           "protocolVersion":"2025-06-18","capabilities":{},
@@ -639,7 +693,22 @@ class McpOnlineControlIT {
         input.flush();
     }
 
+    /** Closes before the reader so an unanswered read cannot block process termination. */
+    private record McpProcessCleanup(Process process) implements AutoCloseable {
+        @Override
+        public void close() throws InterruptedException {
+            process.destroyForcibly();
+            assertThat(process.waitFor(5, TimeUnit.SECONDS))
+                    .as("the MCP child terminates before its streams close")
+                    .isTrue();
+        }
+    }
+
     private static Map<?, ?> receive(BufferedReader output) throws Exception {
+        return receive(output, Duration.ofSeconds(10));
+    }
+
+    private static Map<?, ?> receive(BufferedReader output, Duration timeout) throws Exception {
         CompletableFuture<String> line = CompletableFuture.supplyAsync(() -> {
             try {
                 return output.readLine();
@@ -647,7 +716,7 @@ class McpOnlineControlIT {
                 throw new UncheckedIOException(error);
             }
         });
-        String response = line.get(Duration.ofSeconds(10).toMillis(), TimeUnit.MILLISECONDS);
+        String response = line.get(timeout.toMillis(), TimeUnit.MILLISECONDS);
         assertThat(response).isNotBlank();
         return (Map<?, ?>) JsonReader.parse(response);
     }

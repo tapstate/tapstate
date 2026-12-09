@@ -697,7 +697,9 @@ An agent should use this sequence:
    only the Pipeline draft and pass `resolveStored: true` to both tools.
    Otherwise, include all referenced resources in the same batch. A Source
    read by a Pipeline needs a connector-supported `mode`; specify the tables
-   where applicable.
+   where applicable. A Source-only validation report can include
+   `pipelineInputHints` when a connection needs a read mode before a Pipeline
+   can read it.
 5. Call `pipeline_start`, then use `pipeline_status`, `pipeline_metrics`,
    `pipeline_snapshot`, and `pipeline_logs` until the expected state and data are
    visible. Use `pipeline_explain` for the shared diagnosis, or

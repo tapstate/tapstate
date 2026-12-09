@@ -293,6 +293,38 @@ class ControlApiTest {
     }
 
     @Test
+    void sourceOnlyValidationExplainsMissingReadModeWithoutRejectingTheConnection() {
+        Map<?, ?> connection = client().post().uri("/api/artifacts:validate")
+                .contentType(MediaType.APPLICATION_JSON)
+                .body(Map.of("drafts", List.of(Map.of("content", TGT_MG))))
+                .retrieve().body(Map.class);
+        assertThat(connection.get("valid")).isEqualTo(true);
+        assertThat((List<?>) connection.get("diagnostics")).isEmpty();
+        assertThat((List<?>) connection.get("pipelineInputHints")).singleElement().satisfies(value -> {
+            Map<?, ?> hint = (Map<?, ?>) value;
+            assertThat(hint.get("sourceId")).isEqualTo("tgt_mg");
+            assertThat(hint.get("message")).asString().contains("Pipeline", "mode", "cdc", "snapshot");
+        });
+        assertThat(context.getBean(ArtifactStore.class).list()).isEmpty();
+        assertThat(context.getBean(RecordingAuditStore.class).records).isEmpty();
+
+        Map<?, ?> reader = client().post().uri("/api/artifacts:validate")
+                .contentType(MediaType.APPLICATION_JSON)
+                .body(Map.of("drafts", List.of(Map.of("content", SRC_ORA))))
+                .retrieve().body(Map.class);
+        assertThat(reader.get("valid")).isEqualTo(true);
+        assertThat(reader.containsKey("pipelineInputHints")).isFalse();
+
+        Map<?, ?> targetUse = client().post().uri("/api/artifacts:validate")
+                .contentType(MediaType.APPLICATION_JSON)
+                .body(Map.of("drafts", List.of(Map.of("content", SRC_ORA),
+                        Map.of("content", TGT_MG), Map.of("content", PIPELINE))))
+                .retrieve().body(Map.class);
+        assertThat(targetUse.get("valid")).isEqualTo(true);
+        assertThat(targetUse.containsKey("pipelineInputHints")).isFalse();
+    }
+
+    @Test
     void applyAndValidateCarryAWarningsArrayApartFromTheDiagnostics() {
         // The advisory findings are their own column on the wire: a client must be able to tell "the batch
         // applied, and here is something to know" from "the batch was refused" without reading a severity

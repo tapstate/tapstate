@@ -1,5 +1,6 @@
 package io.tapstate.control.restapi;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
 import io.tapstate.control.core.ApplyResult;
 import io.tapstate.control.core.ApplyService;
 import io.tapstate.control.core.ArtifactDraft;
@@ -81,11 +82,17 @@ class ArtifactController {
             return isMissingSource(error.code(), error.params())
                     ? withSourceReferenceHint(error, request.usesStoredReferences(), catalog, locale) : error;
         }).toList();
-        return new ValidationResponse(result.valid(), result.outcomes(), diagnostics, result.warnings());
+        List<PipelineInputHint> hints = result.sourceReadModeHintIds().stream()
+                .map(id -> new PipelineInputHint(id, catalog.artifactHint(ArtifactHint.SOURCE_READ_MODE, locale)))
+                .toList();
+        return new ValidationResponse(result.valid(), result.outcomes(), diagnostics, result.warnings(), hints);
     }
 
     record ValidationResponse(boolean valid, List<ArtifactOutcome> outcomes,
-                              List<ApiError> diagnostics, List<ValidationDiagnostic> warnings) {}
+                              List<ApiError> diagnostics, List<ValidationDiagnostic> warnings,
+                              @JsonInclude(JsonInclude.Include.NON_EMPTY) List<PipelineInputHint> pipelineInputHints) {}
+
+    record PipelineInputHint(String sourceId, String message) {}
 
     private static boolean isMissingSource(String code, Map<String, Object> params) {
         return DslError.MISSING_REFERENCE.code().equals(code) && "source".equals(params.get("path"));
