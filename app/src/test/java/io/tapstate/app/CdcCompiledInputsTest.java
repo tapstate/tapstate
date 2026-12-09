@@ -175,11 +175,16 @@ class CdcCompiledInputsTest {
                   from: totals
                   sync: [{ source: sink }]
                 """);
-        assertThat(subjects).singleElement().satisfies(input -> {
-            assertThat(input.requirement().event()).isEqualTo(Op.DELETE);
+        assertThat(subjects).hasSize(2).allSatisfy(input -> {
             assertThat(input.requirement().path()).isEqualTo("id");
             assertThat(input.requirement().pathEvidence()).isEqualTo(CdcStartEvidence.PathEvidence.AVAILABLE);
         });
+        assertThat(subjects).filteredOn(input -> input.requirement().event() == Op.DELETE)
+                .singleElement().satisfies(input -> assertThat(input.requirement().requirement())
+                        .isEqualTo(CdcStartEvidence.Requirement.OLD_COLUMNS));
+        assertThat(subjects).filteredOn(input -> input.requirement().event() == Op.UPDATE)
+                .singleElement().satisfies(input -> assertThat(input.requirement().requirement())
+                        .isEqualTo(CdcStartEvidence.Requirement.OLD_COLUMNS_IF_KEY_MOVES));
     }
 
     @Test
@@ -215,8 +220,8 @@ class CdcCompiledInputsTest {
                     assertThat(input.requirement().path()).contains("category");
                 });
         assertThat(subjects).filteredOn(input -> input.requirement().event() == Op.UPDATE)
-                .hasSize(2).allSatisfy(input -> assertThat(input.requirement().pathEvidence())
-                        .isEqualTo(CdcStartEvidence.PathEvidence.UNKNOWN));
+                .hasSize(2).allSatisfy(input -> assertThat(input.requirement().requirement())
+                        .isEqualTo(CdcStartEvidence.Requirement.OLD_COLUMNS_IF_KEY_MOVES));
     }
 
     private List<StoreBackedDagSource.CdcStartInput> compile(String body) {

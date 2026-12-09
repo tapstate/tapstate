@@ -12,7 +12,7 @@ public final class CdcStartEvidence {
     private CdcStartEvidence() {}
 
     public enum Requirement {
-        NONE, OLD_COLUMNS, FULL_OLD_ROW
+        NONE, OLD_COLUMNS, OLD_COLUMNS_IF_KEY_MOVES, FULL_OLD_ROW
     }
 
     public enum PathEvidence {
@@ -42,8 +42,9 @@ public final class CdcStartEvidence {
         if (requirement == Requirement.NONE) {
             return deliveryRequired ? delivery : Decision.SKIP;
         }
+        boolean provenRequirement = requirement != Requirement.OLD_COLUMNS_IF_KEY_MOVES;
         if (path == PathEvidence.MISSING) {
-            return emission == Emission.SUPPORTED ? Decision.BLOCK : Decision.WARN;
+            return emission == Emission.SUPPORTED && provenRequirement ? Decision.BLOCK : Decision.WARN;
         }
         if (path == PathEvidence.UNKNOWN) {
             return Decision.WARN;
@@ -53,7 +54,7 @@ public final class CdcStartEvidence {
                 && declared != independentEmission ? BeforeImage.UNKNOWN : capability.before();
         return switch (before) {
             case FULL -> path == PathEvidence.SPARSE_UNPROVEN ? Decision.WARN : delivery;
-            case NONE -> emission == Emission.SUPPORTED ? Decision.BLOCK : Decision.WARN;
+            case NONE -> emission == Emission.SUPPORTED && provenRequirement ? Decision.BLOCK : Decision.WARN;
             case PARTIAL -> requirement == Requirement.FULL_OLD_ROW && emission == Emission.SUPPORTED
                     ? Decision.BLOCK : Decision.WARN;
             case UNKNOWN -> Decision.WARN;

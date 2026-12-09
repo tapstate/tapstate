@@ -50,6 +50,17 @@ class CdcStartEvidenceTest {
     }
 
     @Test
+    void aPossibleKeyMoveWarnsWithoutOldColumnsAndPassesWithAProvenCompleteImage() {
+        var requirement = CdcStartEvidence.Requirement.OLD_COLUMNS_IF_KEY_MOVES;
+        var absent = new CdcEventCapability(Emission.SUPPORTED, BeforeImage.NONE);
+        var complete = new CdcEventCapability(Emission.SUPPORTED, BeforeImage.FULL);
+        assertThat(CdcStartEvidence.evaluate(requirement, CdcStartEvidence.PathEvidence.AVAILABLE,
+                false, Emission.UNKNOWN, absent)).isEqualTo(CdcStartEvidence.Decision.WARN);
+        assertThat(CdcStartEvidence.evaluate(requirement, CdcStartEvidence.PathEvidence.AVAILABLE,
+                false, Emission.UNKNOWN, complete)).isEqualTo(CdcStartEvidence.Decision.PASS);
+    }
+
+    @Test
     void consumedConflictIsExcludedAndAnUnauditedRangeWarns() {
         var lacking = coverage(10, 10, 8, BeforeImage.NONE);
         var complete = coverage(11, 12, 9, BeforeImage.FULL);

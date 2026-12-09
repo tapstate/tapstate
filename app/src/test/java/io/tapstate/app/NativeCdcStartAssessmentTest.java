@@ -38,18 +38,20 @@ import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.ValueSource;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 class NativeCdcStartAssessmentTest {
     @ParameterizedTest
-    @ValueSource(longs = {9, 10})
-    void slowBindingDoesNotHideACompletedConflictFromAnotherBinding(long doneThrough) throws Exception {
+    @CsvSource({"9, true, true, BLOCK", "10, true, true, PASS", "9, false, true, WARN", "9, true, false, WARN"})
+    void slowBindingDoesNotHideACompletedConflictFromAnotherBinding(
+            long doneThrough, boolean covered, boolean sameBinding, String expected) throws Exception {
         var pipeline = (PipelineResource) new DslParser().parse("""
                 version: tapstate/v1
                 kind: pipeline
@@ -77,7 +79,7 @@ class NativeCdcStartAssessmentTest {
             released.await();
             return Optional.empty();
         });
-        when(store.startReadsSameCapture(scope, a.selection(), a.selection(), "artifact")).thenReturn(true);
+        when(store.startReadsSameCapture(scope, a.selection(), a.selection(), "artifact")).thenReturn(true, sameBinding);
         var consumers = mock(SrsConsumerStore.class);
         var log = mock(SrsLogStore.class);
         when(store.startPlanningSrs()).thenReturn(new SrsStores(mock(io.tapstate.spi.store.SrsChainStore.class),
@@ -94,18 +96,32 @@ class NativeCdcStartAssessmentTest {
         when(log.bounds(ring)).thenReturn(new SrsLogBounds(10, -1));
         var fence = new WorkloadClaimFence(new WorkloadClaimKey("cluster", WorkloadClaimType.CAPTURE, "capture"),
                 new WorkloadOwner("node", "boot"), 1, 0, 1);
-        when(log.cdcCapabilityRanges(ring, 10, 10)).thenReturn(List.of(new SrsCdcCapabilityRange(10, 10, 1, fence,
-                Map.of(Op.UPDATE, new CdcEventCapability(Emission.SUPPORTED, BeforeImage.NONE)))));
+        when(log.cdcCapabilityRanges(ring, 10, 10)).thenReturn(covered
+                ? List.of(new SrsCdcCapabilityRange(10, 10, 1, fence,
+                        Map.of(Op.UPDATE, new CdcEventCapability(Emission.SUPPORTED, BeforeImage.NONE))))
+                : List.of());
+        when(log.activeCdcCapabilities(ring, 1))
+                .thenReturn(Map.of(Op.UPDATE, new CdcEventCapability(Emission.SUPPORTED, BeforeImage.FULL)));
         try {
             var clock = Clock.systemUTC();
             var findings = new NativeCdcStartAssessment(store, pipeline, scope, () -> {}, local, () -> List.of(a, b))
                     .evaluate(clock, clock.instant().plusSeconds(2), false);
-            assertThat(findings).hasSize(2);
-            assertThat(findings.getFirst().params()).containsEntry("source", "a");
-            assertThat(findings.getFirst().behavior()).isEqualTo(
-                    doneThrough == 9 ? StartFinding.Behavior.BLOCK : StartFinding.Behavior.WARN);
-            assertThat(findings.getLast().params()).containsEntry("source", "b");
-            assertThat(findings.getLast().behavior()).isEqualTo(StartFinding.Behavior.WARN);
+            assertThat(findings).filteredOn(finding -> "b".equals(finding.params().get("source")))
+                    .singleElement().satisfies(finding -> {
+                        assertThat(finding.behavior()).isEqualTo(StartFinding.Behavior.WARN);
+                        assertThat(finding.params()).containsEntry("reason", "deadline-exceeded");
+                    });
+            var selected = findings.stream().filter(finding -> "a".equals(finding.params().get("source"))).toList();
+            if ("PASS".equals(expected)) {
+                assertThat(selected).isEmpty();
+                verify(log, never()).cdcCapabilityRanges(ring, 10, 10);
+            } else {
+                assertThat(selected).singleElement().satisfies(finding -> {
+                    assertThat(finding.behavior()).isEqualTo(StartFinding.Behavior.valueOf(expected));
+                    if ("BLOCK".equals(expected)) assertThat(finding.params()).containsEntry("first", 10L);
+                });
+                verify(log).cdcCapabilityRanges(ring, 10, 10);
+            }
             verify(log).bounds(ring);
         } finally {
             released.countDown();
@@ -114,7 +130,7 @@ class NativeCdcStartAssessmentTest {
 
     private static StoreBackedDagSource.CdcStartInput input(String binding) {
         var required = new CdcUnwindRequirements.Subject(binding, "expand", Op.UPDATE, "items",
-                Requirement.FULL_OLD_ROW, PathEvidence.SPARSE_UNPROVEN);
+                Requirement.FULL_OLD_ROW, PathEvidence.AVAILABLE);
         var selection = new SourceCaptureResolution(binding, new CaptureConfig("test", Map.of(), List.of("orders")),
                 List.of("orders"), null, new MiningChainId(binding));
         var source = new SourceResource(binding, null, "test", Map.of(), null, null, null, null);

@@ -5406,8 +5406,9 @@ final class StoreBackedDagSource implements DagSource {
                         var table = read.tableForVertex(vertex);
                         var key = aggregate.key() == null && table != null ? table.primaryKey() : aggregate.key();
                         if (key != null && !key.isEmpty()) {
-                            requirements.add(oldColumns(stream, step.id(), Op.DELETE, key,
-                                    table != null && table.primaryKey().containsAll(key)));
+                            boolean complete = table != null && table.primaryKey().containsAll(key);
+                            requirements.add(oldColumns(stream, step.id(), Op.DELETE, key, complete));
+                            requirements.add(oldColumnsIfKeyMoves(stream, step.id(), key, complete));
                         }
                     }
                 }
@@ -5548,11 +5549,9 @@ final class StoreBackedDagSource implements DagSource {
                 var vertex = vertices.get(stream);
                 if (vertex == null) continue;
                 var table = tableForVertex(vertex);
-                requirements.add(oldColumns(stream, step.id(), Op.DELETE, keys,
-                        table != null && table.primaryKey().containsAll(keys)));
-                requirements.add(new CdcUnwindRequirements.Subject(stream, step.id(), Op.UPDATE, String.join(", ", keys),
-                        io.tapstate.control.core.CdcStartEvidence.Requirement.OLD_COLUMNS,
-                        io.tapstate.control.core.CdcStartEvidence.PathEvidence.UNKNOWN));
+                boolean complete = table != null && table.primaryKey().containsAll(keys);
+                requirements.add(oldColumns(stream, step.id(), Op.DELETE, keys, complete));
+                requirements.add(oldColumnsIfKeyMoves(stream, step.id(), keys, complete));
             }
         }
     }
@@ -5561,6 +5560,14 @@ final class StoreBackedDagSource implements DagSource {
             List<String> columns, boolean complete) {
         return new CdcUnwindRequirements.Subject(stream, step, event, String.join(", ", columns),
                 io.tapstate.control.core.CdcStartEvidence.Requirement.OLD_COLUMNS,
+                complete ? io.tapstate.control.core.CdcStartEvidence.PathEvidence.AVAILABLE
+                        : io.tapstate.control.core.CdcStartEvidence.PathEvidence.SPARSE_UNPROVEN);
+    }
+
+    private static CdcUnwindRequirements.Subject oldColumnsIfKeyMoves(String stream, String step, List<String> columns,
+            boolean complete) {
+        return new CdcUnwindRequirements.Subject(stream, step, Op.UPDATE, String.join(", ", columns),
+                io.tapstate.control.core.CdcStartEvidence.Requirement.OLD_COLUMNS_IF_KEY_MOVES,
                 complete ? io.tapstate.control.core.CdcStartEvidence.PathEvidence.AVAILABLE
                         : io.tapstate.control.core.CdcStartEvidence.PathEvidence.SPARSE_UNPROVEN);
     }
