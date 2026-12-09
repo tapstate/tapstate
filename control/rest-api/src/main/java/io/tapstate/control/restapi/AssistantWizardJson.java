@@ -38,7 +38,6 @@ final class AssistantWizardJson {
     private static final String PARENT_FIELD = "parentField";
     private static final String CONDITIONS = "conditions";
     private static final String CHILD_KEY = "childKey";
-    private static final String INVALID_PREFIX = "invalid ";
     private static final String FIELDS = "fields";
     private static final String SOFT_DELETE = "softDelete";
     private static final String OR_ON = "orOn";
@@ -75,7 +74,7 @@ final class AssistantWizardJson {
         Object raw = view.get(DESTINATION_ON_FULL_LOAD);
         if (raw == null) return;
         if (!(raw instanceof String policy) || !List.of("", "append", "clear", "fail").contains(policy)) {
-            throw new IllegalArgumentException("invalid destinationOnFullLoad");
+            throw new InvalidField(DESTINATION_ON_FULL_LOAD, FieldRejection.UNSUPPORTED_POLICY);
         }
     }
 
@@ -89,35 +88,76 @@ final class AssistantWizardJson {
         Object raw = view.get(DESTINATION_MATCH_FIELDS_BY_TABLE);
         if (raw == null) return;
         if (!(raw instanceof Map<?, ?> tables)) {
-            throw new IllegalArgumentException("expected object: " + DESTINATION_MATCH_FIELDS_BY_TABLE);
+            throw new InvalidField(DESTINATION_MATCH_FIELDS_BY_TABLE, FieldRejection.EXPECTED_OBJECT);
         }
         for (var entry : tables.entrySet()) {
             if (!(entry.getKey() instanceof String table) || table.isBlank()) {
-                throw new IllegalArgumentException(INVALID_PREFIX + DESTINATION_MATCH_FIELDS_BY_TABLE);
+                throw new InvalidField(DESTINATION_MATCH_FIELDS_BY_TABLE, FieldRejection.INVALID_TABLE_KEY);
             }
-            validateMatchFieldList(entry.getValue(), DESTINATION_MATCH_FIELDS_BY_TABLE + "." + table, false);
+            validateMatchFieldList(entry.getValue(), DESTINATION_MATCH_FIELDS_BY_TABLE, false);
         }
     }
 
     private static void validateDestinationCreateMatchIndex(Map<String, Object> view) {
         Object raw = view.get(DESTINATION_CREATE_MATCH_INDEX);
         if (raw != null && !(raw instanceof Boolean)) {
-            throw new IllegalArgumentException(INVALID_PREFIX + DESTINATION_CREATE_MATCH_INDEX);
+            throw new InvalidField(DESTINATION_CREATE_MATCH_INDEX, FieldRejection.EXPECTED_BOOLEAN);
         }
     }
 
     private static void validateMatchFieldList(Object raw, String path, boolean allowEmpty) {
         if (!(raw instanceof List<?> fields)) {
-            throw new IllegalArgumentException("expected array: " + path);
+            throw new InvalidField(path, FieldRejection.EXPECTED_ARRAY);
         }
         if (!allowEmpty && fields.isEmpty()) {
-            throw new IllegalArgumentException("empty array: " + path);
+            throw new InvalidField(path, FieldRejection.EMPTY_ARRAY);
         }
         HashSet<String> seen = new HashSet<>();
         for (Object item : fields) {
             if (!(item instanceof String field) || field.isBlank() || !seen.add(field)) {
-                throw new IllegalArgumentException(INVALID_PREFIX + path);
+                throw new InvalidField(path, FieldRejection.INVALID_MATCH_FIELD);
             }
+        }
+    }
+
+    private enum FieldRejection {
+        UNSUPPORTED_POLICY("unsupported-policy", " must be append, clear, or fail."),
+        EXPECTED_OBJECT("expected-object", " must be an object."),
+        INVALID_TABLE_KEY("invalid-table-key", " must use nonblank table keys."),
+        EXPECTED_ARRAY("expected-array", " must be an array."),
+        EMPTY_ARRAY("empty-array", " must contain a nonempty match field array per table."),
+        INVALID_MATCH_FIELD("invalid-match-field", " must contain unique, nonblank field names."),
+        EXPECTED_BOOLEAN("expected-boolean", " must be a boolean.");
+
+        private final String id;
+        private final String explanation;
+
+        FieldRejection(String id, String explanation) {
+            this.id = id;
+            this.explanation = explanation;
+        }
+    }
+
+    static final class InvalidField extends IllegalArgumentException {
+        private final String path;
+        private final FieldRejection rejection;
+
+        private InvalidField(String path, FieldRejection rejection) {
+            super(path + rejection.explanation);
+            this.path = path;
+            this.rejection = rejection;
+        }
+
+        String path() {
+            return path;
+        }
+
+        String reasonId() {
+            return rejection.id;
+        }
+
+        String safeReason() {
+            return path + rejection.explanation;
         }
     }
 
