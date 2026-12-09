@@ -961,6 +961,10 @@ class MongoCacheOperatorStateStoreIT {
                     "extra-step", "root", "extra-logical");
             var oldWriter = bound.operatorState(location, fence, ACTIVE);
             oldWriter.save(location.mapName(), "retired", new byte[]{1});
+            // The legacy business fixture did not go through cluster membership preparation.
+            SystemCollections.CACHE_CLUSTER_MEMBERSHIP.on(f.database).insertOne(new Document("_id", BUSINESS.clusterId())
+                    .append("cacheScope", MongoValidationControlStore.scope(BUSINESS)).append("phase", "COMMITTED")
+                    .append("revision", 1L).append("activeNodeIds", List.of(OWNER.nodeId())));
             // The format 1 fixture stops its legacy lease before the business migration.
             assertThat(new MongoWorkloadClaimStore(f.claims()).release(f.claim)).isTrue();
 
