@@ -224,6 +224,12 @@ def primary_comparison_gaps(result, *, include_legacy=False):
     return gaps
 
 
+def completed_primary_comparisons(result):
+    snapshots = result.get("snapshot_coverage", {})
+    cdc = result.get("cdc_coverage", {})
+    return sum(fact["complete"] for fact in (*snapshots.values(), *cdc.values()))
+
+
 def automatic_verdict_count(result):
     primary = {**result.get("snapshot_coverage", {}), **result.get("cdc_coverage", {})}
     return sum(fact["automatic_verdict"] for fact in primary.values()) + sum(
@@ -383,12 +389,14 @@ def summary(result, repository):
         f"{counts.get('timed-out', 0)} timed out · {counts.get('skipped', 0)} skipped · "
         f"{counts.get('not-run', 0)} not run · {missing} with missing repeat evidence |",
         f"| Execution | {counts.get('completed', 0)} completed · **{failed} failed** |",
-        f"| Comparison | {coverage.get('comparable', 0)} comparable · {coverage.get('incomparable', 0)} incomparable · "
+        *([f"| Primary comparisons complete | {completed_primary_comparisons(result)}/{planned} |"]
+          if snapshots or cdc else []),
+        f"| Individual metric comparisons | {coverage.get('comparable', 0)} comparable · {coverage.get('incomparable', 0)} incomparable · "
         f"{coverage.get('unavailable', 0)} unavailable"
         + (f" · **{suspected} suspected regressions**" if eligible or suspected else "") + " |",
         f"| Automatic primary regression assessment | {eligible}/{planned}"
         + ("" if eligible else " · **Regression assessment unavailable**") + " |",
-        *([f"| Snapshot primary comparisons | {sum(fact['comparable'] for fact in snapshots.values())}/{len(snapshots)} |"]
+        *([f"| Snapshot primary comparisons | {sum(fact['complete'] for fact in snapshots.values())}/{len(snapshots)} |"]
           if snapshots else []),
         *([f"| CDC pressure | {sum(fact['reference_matched'] for fact in cdc.values())}/{len(cdc)} reference matches · "
            f"{sum(fact['complete'] for fact in cdc.values())}/{len(cdc)} complete comparisons · "

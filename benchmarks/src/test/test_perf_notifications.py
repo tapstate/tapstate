@@ -267,6 +267,28 @@ class NotificationTest(unittest.TestCase):
                 line = next(line for line in summary.splitlines() if line.startswith(f"| {case}@"))
                 self.assertTrue(line.endswith(f"| {expected} |"), line)
 
+    def test_manual_delivery_accepts_healthy_reports_and_summarizes_primary_coverage(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            nightly, performance, _ = scheduled(21)
+            cases = {CASE_IDS[4]: (100, 100), CASE_IDS[2]: (100, 100)}
+            report = raw_results(base / "inputs", nightly, performance, cases, self.cases)
+            report["comparison_coverage"] = {"unavailable": 2}
+            report["snapshot_coverage"] = {CASE_IDS[4]: {"comparable": True, "complete": True,
+                                                        "automatic_verdict": False}}
+            report["cdc_coverage"] = {CASE_IDS[2]: {"reference_matched": True, "complete": True,
+                                                   "automatic_verdict": True, "status": "passed"}}
+            performance.update(path=".github/workflows/pipeline-performance.yml")
+            output = base / "test-delivery"
+            with patch.object(actions_watch, "api", return_value=performance), \
+                    patch.object(actions_watch, "artifact", return_value=report):
+                actions_watch.prepare_test(output, REPOSITORY, performance["id"], None)
+
+            body = catalog.read_json(output / "card.json")["card"]["elements"][0]["content"]
+            self.assertIn("**Primary comparisons complete** 2/2", body)
+            self.assertNotIn("\u6bd4\u8f83\u4e0d\u53ef\u7528", body)
+            self.assertIn("| Primary comparisons complete | 2/2 |", actions_report.summary(report, REPOSITORY))
+
     def test_manual_delivery_binds_the_selected_report_and_ignores_scheduled_state(self):
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory)
@@ -745,7 +767,7 @@ class NotificationTest(unittest.TestCase):
             self.assertEqual("reported", catalog.read_json(output / "health.json")["status"])
             self.assertFalse((output / "card.json").exists())
 
-    def test_saved_results_deliver_each_anomalous_run_after_the_old_window_and_retry(self):
+    def test_saved_results_deliver_each_daily_run_after_the_old_window_and_retry(self):
         control = actions_delivery.control
         repository = {"id": 42, "default_branch": "main"}
         tags, runs = {}, {}
@@ -763,7 +785,7 @@ class NotificationTest(unittest.TestCase):
             (22, (100, 100), {"failures": True}, "different target keys"),
             (23, (100, 100), {"baseline_memory": memory_observation(40, 5),
                              "observed_memory": memory_observation(70, 15)}, "rss_"),
-            (24, (100, 100), {}, None),
+            (24, (100, 100), {}, "\u6267\u884c"),
         )
         webhook = "https://example.invalid/webhook"
         with tempfile.TemporaryDirectory() as directory, \
@@ -787,11 +809,12 @@ class NotificationTest(unittest.TestCase):
                 actions_delivery.snapshot(REPOSITORY, repository, run_id, report_path, now)
                 report_path.unlink()
                 card = tags[actions_delivery.key("result", run_id)][0]["card"]
-                if text is not None:
-                    self.assertIn(text, card["card"]["elements"][0]["content"].replace(r"\_", "_"))
-                    expected.append(run_id)
-                else:
-                    self.assertIsNone(card)
+                self.assertIsNotNone(card, f"Daily run {run_id} must publish a report card")
+                content = card["card"]["elements"][0]["content"].replace(r"\_", "_")
+                self.assertIn(text, content)
+                self.assertEqual(f"https://github.com/{REPOSITORY}/actions/runs/{run_id}/attempts/1",
+                                 card["card"]["elements"][1]["actions"][0]["url"])
+                expected.append(run_id)
                 self.assertEqual("running", actions_delivery.deliver_one(REPOSITORY, repository, run_id, webhook, now))
                 runs[run_id] = completed
 
@@ -809,7 +832,6 @@ class NotificationTest(unittest.TestCase):
                 receipt, _ = tags[actions_delivery.key("done", run_id)]
                 self.assertEqual("accepted", receipt["status"])
                 self.assertEqual("settled", actions_delivery.deliver_one(REPOSITORY, repository, run_id, webhook, later))
-            self.assertEqual("healthy", tags[actions_delivery.key("done", completed["id"])][0]["status"])
             actions_delivery.reconcile(REPOSITORY, repository, webhook, later)
             self.assertEqual(len(expected) + 1, send.call_count)
             read_artifact.assert_not_called()
