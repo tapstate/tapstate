@@ -827,7 +827,7 @@
         "connectors": {},
         "database_conditions": {
           "batch_size": 32,
-          "mongo_version": "7.0.48",
+          "mongo_version": "7.0.50",
           "pre_images": true,
           "replica_set": "docker-rs",
           "string_base_lengths": {
@@ -843,15 +843,15 @@
         },
         "environment": "ubuntu-24.04-x64-op"
       },
-      "lag_events_per_input": 4903,
-      "recovery_ms": 11126,
+      "lag_events_per_input": 3404,
+      "recovery_ms": 16101,
       "reference": {
-        "code_sha": "367685fc45fbc894ef427b9336744020e3fbf520",
+        "code_sha": "072f1c60b47e7270192cd569c1c15da2b12eb339",
         "github_attempt": {
           "attempt": 1,
-          "run_id": 47479349764
+          "run_id": 48285487957
         },
-        "manifest_sha256": "ba96f71b320941a99e5c70c9aea6d6941838a0240e729a75134d43db41c6c2f9"
+        "manifest_sha256": "1d96d2203deab3eb460fd66f378b2afd4915c660f099a1d7561b6d91020e02e1"
       }
     },
     "nest.live.basic.standard@2/single/4d89704efa9661875bb8d103a8bcde9f312ccd905ea989b0a496bdf0105edc13": {
