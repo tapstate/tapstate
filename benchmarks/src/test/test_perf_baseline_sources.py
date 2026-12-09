@@ -1,5 +1,6 @@
 from copy import deepcopy
 import hashlib
+from io import BytesIO
 import json
 from pathlib import Path
 import subprocess
@@ -15,6 +16,23 @@ import baseline_candidate
 import catalog
 import report
 import verdict
+
+
+class BaselineFetchTest(unittest.TestCase):
+    def test_transient_failure_retries_without_changing_the_resource(self):
+        url = "https://api.github.com/repos/tapstate/tapstate-performance/commits/main"
+        with patch.dict("os.environ", {"GH_TOKEN": "fixture-token"}), \
+                patch.object(baseline, "sleep"), \
+                patch.object(baseline, "urlopen", side_effect=[TimeoutError(), BytesIO(b"release")]) as open_url:
+            self.assertEqual(b"release", baseline.get_bytes(url))
+        self.assertEqual([url, url], [call.args[0].full_url for call in open_url.call_args_list])
+        self.assertEqual("Bearer fixture-token", open_url.call_args.args[0].get_header("Authorization"))
+
+    def test_raw_payload_does_not_receive_the_actions_token(self):
+        with patch.dict("os.environ", {"GH_TOKEN": "fixture-token"}), \
+                patch.object(baseline, "urlopen", return_value=BytesIO(b"payload")) as open_url:
+            self.assertEqual(b"payload", baseline.get_bytes("https://raw.githubusercontent.com/a/b/sha/baseline.json"))
+        self.assertIsNone(open_url.call_args.args[0].get_header("Authorization"))
 
 
 class LocalPublication:

@@ -438,6 +438,20 @@ jobs:
       - name: Confirm Performance expired before measurement entry
         if: ${{ !cancelled() && steps.measure_run.outputs.entry == 'expired' }}
         run: echo 'The runner rejected this batch before launching measurement.'
+      - name: Upload batch report inputs
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: performance-report-batch-${{ github.run_attempt }}-${{ matrix.batch }}
+          path: |
+            ${{ runner.temp }}/performance-batch/environment.txt
+            ${{ runner.temp }}/performance-batch/mongo-image.json
+            ${{ runner.temp }}/performance-batch/maven-cache.json
+            ${{ runner.temp }}/performance-batch/expired.txt
+            ${{ runner.temp }}/performance-batch/run/summary.json
+            ${{ runner.temp }}/performance-batch/run/**/result.json
+          if-no-files-found: error
+          retention-days: 30
       - name: Upload batch evidence
         uses: actions/upload-artifact@v4
         if: always()
@@ -485,7 +499,7 @@ jobs:
         if: github.run_attempt == '1'
         continue-on-error: true
         with:
-          pattern: performance-batch-${{ github.run_attempt }}-*
+          pattern: performance-report-batch-${{ github.run_attempt }}-*
           path: ${{ runner.temp }}/performance-batches
       - uses: actions/download-artifact@v4
         if: github.run_attempt == '1'

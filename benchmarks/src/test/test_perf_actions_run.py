@@ -210,6 +210,39 @@ class ActionsRunTest(unittest.TestCase):
             self.assertIn("copy.backlog.fixed-iud.standard@2", text)
             self.assertIn("--name performance-report-1", text)
 
+    def test_compact_batch_inputs_keep_raw_artifact_links(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            attempt = {"run_id": 111, "attempt": 1}
+            case_id = "nest.backlog.basic.standard"
+            case = {"id": case_id, "case_version": 2, "group": "nest", "mode": "backlog",
+                    "tags": [], "spec": "specs/nest-basic.json"}
+            identity = {"code_sha": "current"}
+            manifest = {"github_attempt": attempt, "identity": identity, "selected_ids": [case_id],
+                        "unallocated": [], "environment": "runner",
+                        "batches": [{"index": 0, "entries": [{"case": case, "repeats": 1}]}]}
+            manifest["manifest_sha256"] = catalog.digest(manifest)
+            runner.write_json(root / "run.json", {"github_attempt": attempt, "scope": "ids"})
+            runner.write_json(root / "manifest.json", manifest)
+            folder = root / "performance-report-batch-1-0"
+            raw_path = f"run/{case_id}/1/result.json"
+            raw = folder / raw_path
+            raw.parent.mkdir(parents=True)
+            row = {"run_id": "fixture", "case_id": case_id, "case_version": 2,
+                   "repeat": 1, "status": "failed", "reason": "retained per-repeat evidence"}
+            runner.write_json(raw, row)
+            runner.write_json(folder / "run" / "summary.json", {
+                "identity": identity, "manifest_sha256": manifest["manifest_sha256"],
+                "batch": 0, "github_attempt": attempt, "process_exit": 0,
+                "run_id": "fixture", "results": [row],
+            })
+            result = actions_report.collect(root, root, attempt, {"prepare": "success", "measure": "failure"},
+                                            artifact_index={"performance-batch-1-0": {"id": 333}})
+            self.assertEqual([], result["errors"])
+            self.assertEqual(row["reason"], result["results"][0]["reason"])
+            self.assertEqual({"artifact": "performance-batch-1-0", "artifact_id": 333, "result_path": raw_path},
+                             result["results"][0]["evidence"])
+
     def test_missing_batch_evidence_keeps_distinct_upload_and_execution_failures(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

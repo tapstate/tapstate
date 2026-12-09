@@ -72,6 +72,7 @@ def collect(inputs, artifacts, attempt, job_results, *, jobs=(), artifact_index=
         errors.extend(manifest["unallocated"])
     measurements = []
     accepted_artifacts = {}
+    batch_folders = {}
     batch_evidence = {}
     blocked_cache_batches = set()
     jobs_by_name = {job["name"]: job for job in jobs}
@@ -89,8 +90,11 @@ def collect(inputs, artifacts, attempt, job_results, *, jobs=(), artifact_index=
     if manifest and not manifest["unallocated"] and not seed_failure:
         for batch in manifest["batches"]:
             index = batch["index"]
-            artifact_name = f"performance-batch-{attempt['attempt']}-{index}"
-            folder = artifacts / artifact_name
+            raw_name = f"performance-batch-{attempt['attempt']}-{index}"
+            compact = artifacts / f"performance-report-batch-{attempt['attempt']}-{index}"
+            folder = compact if compact.is_dir() else artifacts / raw_name
+            artifact_name = raw_name if raw_name in (artifact_index or {}) else folder.name
+            batch_folders[index] = folder
             batch_evidence[str(index)] = batch_details(folder, artifact_name, artifact_index or {})
             payload = object_or_empty(folder / "run" / "summary.json")
             if not payload:
@@ -168,7 +172,7 @@ def collect(inputs, artifacts, attempt, job_results, *, jobs=(), artifact_index=
         if artifact and str(batch) in accepted_artifacts and row.get("run_id"):
             raw_path = f"run/{row['case_id']}/{row['repeat']}/result.json"
             row["evidence"] = {"artifact": artifact["name"], "artifact_id": artifact.get("id"),
-                               "result_path": raw_path if (artifacts / artifact["name"] / raw_path).is_file()
+                               "result_path": raw_path if (batch_folders[batch] / raw_path).is_file()
                                else "run/summary.json"}
         for arm in report.arms_for(row).values():
             # Full documents remain in the linked batch result.
