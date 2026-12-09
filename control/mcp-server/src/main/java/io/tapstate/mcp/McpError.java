@@ -1,14 +1,14 @@
-package io.tapstate.mcpcore;
+package io.tapstate.mcp;
 
-import io.tapstate.core.common.McpErrorDefinitions;
-import io.tapstate.core.common.ProductErrorDefinition;
 import io.tapstate.core.common.Severity;
 import io.tapstate.core.common.TapstateErrorCode;
+import io.tapstate.core.common.ProductErrorDefinition;
+import io.tapstate.core.common.McpErrorDefinitions;
 
 import java.util.Set;
 
-/** Stable coded failures owned by the MCP presentation adapters. */
-public enum McpError implements TapstateErrorCode {
+/** Stable coded failures owned by the local MCP presentation adapter. */
+enum McpError implements TapstateErrorCode {
 
     CONNECTOR_SPEC_UNAVAILABLE(McpErrorDefinitions.CONNECTOR_SPEC_UNAVAILABLE),
     ENVIRONMENT_MISSING(McpErrorDefinitions.ENVIRONMENT_MISSING),

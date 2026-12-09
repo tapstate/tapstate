@@ -3,6 +3,9 @@ package io.tapstate.mcpcore;
 import io.tapstate.control.client.ControlResponse;
 import io.tapstate.control.core.ControlError;
 import io.tapstate.core.common.DiagnosticCodeSource;
+import io.tapstate.core.common.McpErrorDefinitions;
+import io.tapstate.core.common.ProductErrorDefinition;
+import io.tapstate.core.common.Severity;
 import io.tapstate.core.common.TapstateErrorCode;
 import io.tapstate.messages.MessageCatalog;
 
@@ -10,6 +13,7 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /** Structured tool result, including MCP's protocol-level error bit. */
 public record McpResult(boolean error, Map<String, Object> body) {
@@ -70,6 +74,10 @@ public record McpResult(boolean error, Map<String, Object> body) {
         return enriched;
     }
 
+    public static McpResult coded(ProductErrorDefinition definition, Map<String, Object> params) {
+        return coded(new DefinitionErrorCode(definition), params);
+    }
+
     public static McpResult coded(TapstateErrorCode code, Map<String, Object> params) {
         MessageCatalog.Rendered rendered = MESSAGES.render(code, params);
         Map<String, Object> body = new LinkedHashMap<>();
@@ -84,7 +92,7 @@ public record McpResult(boolean error, Map<String, Object> body) {
 
     private static McpResult rejected(ControlResponse.Rejected rejected) {
         if (rejected.code().isBlank()) {
-            return coded(McpError.SERVER_REJECTED, Map.of("status", rejected.status()));
+            return coded(McpErrorDefinitions.SERVER_REJECTED, Map.of("status", rejected.status()));
         }
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("code", rejected.code());
@@ -99,5 +107,22 @@ public record McpResult(boolean error, Map<String, Object> body) {
         Map<String, Object> result = new LinkedHashMap<>();
         source.forEach((key, value) -> result.put(String.valueOf(key), value));
         return result;
+    }
+
+    private record DefinitionErrorCode(ProductErrorDefinition definition) implements TapstateErrorCode {
+        @Override
+        public String code() {
+            return definition.code();
+        }
+
+        @Override
+        public Severity severity() {
+            return definition.severity();
+        }
+
+        @Override
+        public Set<String> placeholders() {
+            return definition.parameters();
+        }
     }
 }

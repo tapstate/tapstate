@@ -7,6 +7,7 @@ import io.tapstate.control.core.ControlError;
 import io.tapstate.control.core.ListBounds;
 import io.tapstate.control.core.Operation;
 import io.tapstate.control.core.PipelinePreviewService;
+import io.tapstate.core.common.McpErrorDefinitions;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.dsl.DslParser;
 import io.tapstate.core.lifecycle.LifecycleError;
@@ -326,7 +327,7 @@ public final class McpOperationExecutor {
 
         private McpResult buildFailure(Map<?, ?> payload) {
             Map<String, Object> body = new LinkedHashMap<>();
-            String code = nonBlankString(payload.get("code"), McpError.INVALID_SERVER_RESPONSE.code());
+            String code = nonBlankString(payload.get("code"), McpErrorDefinitions.INVALID_SERVER_RESPONSE.code());
             String message = nonBlankString(payload.get("reason"), "The pipeline preview failed.");
             body.put("code", code);
             body.put("message", message);
@@ -584,7 +585,7 @@ public final class McpOperationExecutor {
         List<String> secretFields = connectorSecretFields(connector);
         if (secretFields == null) {
             return McpResult.coded(
-                    McpError.CONNECTOR_SPEC_UNAVAILABLE,
+                    McpErrorDefinitions.CONNECTOR_SPEC_UNAVAILABLE,
                     Map.of("connector", connector));
         }
         Object originalConfig = arguments.get("config");
@@ -637,7 +638,7 @@ public final class McpOperationExecutor {
     }
 
     private static McpResult invalidServerResponse(String operation) {
-        return McpResult.coded(McpError.INVALID_SERVER_RESPONSE, Map.of("operation", operation));
+        return McpResult.coded(McpErrorDefinitions.INVALID_SERVER_RESPONSE, Map.of("operation", operation));
     }
 
     private static String listPath(String path, Map<String, Object> arguments) {
@@ -714,20 +715,20 @@ public final class McpOperationExecutor {
         Object value = result.body().get("yaml");
         if (!(value instanceof String yaml)) {
             return McpResult.coded(
-                    McpError.CONNECTOR_SPEC_UNAVAILABLE,
+                    McpErrorDefinitions.CONNECTOR_SPEC_UNAVAILABLE,
                     Map.of("connector", connector));
         }
         try {
             Resource resource = parser.parse(yaml);
             if (!(resource instanceof SourceResource source)) {
                 return McpResult.coded(
-                        McpError.CONNECTOR_SPEC_UNAVAILABLE,
+                        McpErrorDefinitions.CONNECTOR_SPEC_UNAVAILABLE,
                         Map.of("connector", connector));
             }
             Object restoredConfig = expander.restoreReferences(source.config(), originalConfig);
             if (!(restoredConfig instanceof Map<?, ?> restored)) {
                 return McpResult.coded(
-                        McpError.CONNECTOR_SPEC_UNAVAILABLE,
+                        McpErrorDefinitions.CONNECTOR_SPEC_UNAVAILABLE,
                         Map.of("connector", connector));
             }
             Map<String, Object> config = new LinkedHashMap<>();
@@ -748,7 +749,7 @@ public final class McpOperationExecutor {
             return new McpResult(false, body);
         } catch (RuntimeException error) {
             return McpResult.coded(
-                    McpError.CONNECTOR_SPEC_UNAVAILABLE,
+                    McpErrorDefinitions.CONNECTOR_SPEC_UNAVAILABLE,
                     Map.of("connector", connector));
         }
     }

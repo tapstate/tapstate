@@ -1,7 +1,6 @@
 package io.tapstate.mcp;
 
 import io.tapstate.core.common.Severity;
-import io.tapstate.mcpcore.McpError;
 import org.junit.jupiter.api.Test;
 
 import static org.assertj.core.api.Assertions.assertThat;

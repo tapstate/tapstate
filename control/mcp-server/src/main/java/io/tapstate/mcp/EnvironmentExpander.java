@@ -1,7 +1,6 @@
 package io.tapstate.mcp;
 
 import io.tapstate.core.common.TapstateException;
-import io.tapstate.mcpcore.McpError;
 import io.tapstate.mcpcore.VariableExpander;
 
 import java.util.ArrayList;
