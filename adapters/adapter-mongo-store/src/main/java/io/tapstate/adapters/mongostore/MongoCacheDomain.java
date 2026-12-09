@@ -557,7 +557,7 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
         return budget.transaction(client, session -> {
             new MongoCacheBusinessIdentity(database, scope).requireAdmissionState(session);
             var schema = SystemCollections.CACHE_SCHEMA_MIGRATIONS.on(database).find(session, new Document("_id", "business")).first();
-            if (!scope.equals(MongoValidationSchema.scope(MongoValidationSchema.requireVersionTwo(schema, "READY"))))
+            if (!scope.equals(MongoValidationSchema.scope(MongoValidationSchema.requireCacheMarker(schema, "READY"))))
                 throw MongoValidationSchema.refused();
             var result = MongoValidationControlStore.handoffEvidence(session, database, scope, original, true);
             businessActive();
@@ -571,7 +571,7 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
         return budget.transaction(client,session->{
             new MongoCacheBusinessIdentity(database,scope).requireAdmissionState(session);
             var schema=SystemCollections.CACHE_SCHEMA_MIGRATIONS.on(database).find(session,new Document("_id","business")).first();
-            if(!scope.equals(MongoValidationSchema.scope(MongoValidationSchema.requireVersionTwo(schema,"READY"))))
+            if(!scope.equals(MongoValidationSchema.scope(MongoValidationSchema.requireCacheMarker(schema,"READY"))))
                 throw MongoValidationSchema.refused();
             var released=MongoValidationControlStore.releaseHandoffRequirement(session,database,scope,original,completedAt);
             businessActive();
