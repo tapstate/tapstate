@@ -275,10 +275,15 @@ interface DagSource {
     }
 
     /** The exact member snapshot used by a deferred topology, available before its capture opens. */
-    record PlannedTopology(List<String> members, Function<ExecutionFence, PlannedDag> builder)
+    record PlannedTopology(List<String> members, Function<ExecutionFence, PlannedDag> builder,
+            Optional<io.tapstate.spi.store.ClusterCapacity> demand, Runnable publishModels)
             implements Function<ExecutionFence, PlannedDag> {
+        PlannedTopology(List<String> members, Function<ExecutionFence, PlannedDag> builder) {
+            this(members, builder, Optional.empty(), () -> {});
+        }
         public PlannedTopology {
             members = List.copyOf(members); Objects.requireNonNull(builder, "builder");
+            Objects.requireNonNull(demand, "demand"); Objects.requireNonNull(publishModels, "publishModels");
             if (members.isEmpty() || members.stream().anyMatch(String::isBlank)
                     || Set.copyOf(members).size() != members.size()) throw new IllegalArgumentException("invalid planned member set");
         }
@@ -302,6 +307,14 @@ interface DagSource {
             if (!(dagBuilder instanceof PlannedTopology topology))
                 throw new io.tapstate.core.common.TapstateException(io.tapstate.spi.store.IoError.WORKLOAD_CLAIM_FENCED, Map.of(), null);
             return topology.members();
+        }
+
+        Optional<io.tapstate.spi.store.ClusterCapacity> capacityDemand() {
+            return dagBuilder instanceof PlannedTopology topology ? topology.demand() : Optional.empty();
+        }
+
+        void publishModels() {
+            if (dagBuilder instanceof PlannedTopology topology) topology.publishModels().run();
         }
 
         /**

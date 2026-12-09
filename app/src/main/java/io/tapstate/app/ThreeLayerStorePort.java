@@ -632,6 +632,9 @@ final class ThreeLayerStorePort implements StorePort {
             active(); return configuration.intents().load(pipeline).filter(value -> !value.deleted()).map(PipelineIntentSnapshot::desired);
         }
         @Override public List<String> pipelineIds() { active(); return configuration.intents().pipelineIds(); }
+        @Override public List<PipelineIntentStore.ScanCandidate> topologyIntents() {
+            active(); return configuration.intents().guardedBy(ThreeLayerStorePort.this::active).scanCandidates();
+        }
         @Override public void delete(String pipeline) { throw refused(); }
     }
     @Override public StateStore state() {

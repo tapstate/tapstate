@@ -88,6 +88,10 @@ pipeline_rate_history | cache | MongoCacheRateHistoryStore | migrated | 1 | obse
 pipeline_node_minutes | cache | MongoCacheNodeMetricsStore | migrated | 1 | expiresAt (ttl 0s), _id.scope+_id.execution+_id.node+_id.minute+_id.collector, _id.scope.pipelineId
 pipeline_execution_graphs | cache | MongoCacheNodeMetricsStore | migrated | 1 | expiresAt (ttl 0s), _id.scope+startedAt+_id, _id.scope.pipelineId
 cluster_membership | cache | MongoCacheClusterMembershipStore | owned-elsewhere | 1 | -
+cluster_execution_profiles | cache | MongoCacheClusterHistory | migrated | 2 | -
+cluster_node_registry | cache | MongoCacheClusterHistory | migrated | 2 | -
+cluster_capacity_occupancy | cache | MongoCacheClusterHistory | migrated | 2 | -
+cluster_recovery_queue | cache | MongoCacheClusterHistory | migrated | 2 | -
 nest_state | cache | MongoCacheOperatorStateStore | migrated | 1 | _id.placement, _id.placement+_id.key (partial {"pendingRelease":true})
 join_facts | cache | MongoCacheOperatorStateStore | migrated | 1 | _id.placement
 join_dimensions | cache | MongoCacheOperatorStateStore | migrated | 1 | _id.placement

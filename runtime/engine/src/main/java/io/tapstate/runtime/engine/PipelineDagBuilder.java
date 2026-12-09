@@ -531,6 +531,7 @@ public final class PipelineDagBuilder {
                             TotalOne.passingBounds(ProcessorSupplier.of(processors), name, axes, carried));
                     byKey.put(name, vertex);
                     drawn.add(name, name);
+                    drawn.buffer(name, AggregateProcessor.bufferBound());
                     if (chains != null) {
                         // The rows it sends are rows of its own, never rows a source read.
                         chains.assembled(name, upstream);

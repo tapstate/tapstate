@@ -71,6 +71,13 @@ final class MongoCacheMetadataStructure {
         prepareInTransaction(session, requireActive, tables);
     }
 
+    void prepareClusterHistoryInTransaction(ClientSession session, Runnable requireActive) {
+        if (!collections(names(MongoCacheClusterHistory.TABLES)).isEmpty()) throw unreadable("cluster-history");
+        prepareInTransaction(session, requireActive, MongoCacheClusterHistory.TABLES);
+    }
+
+    void verifyClusterHistory() { verify(MongoCacheClusterHistory.TABLES); }
+
     boolean hasPipelineRunProgress() {
         return !collections(Set.of(SystemCollections.CACHE_PIPELINE_RUN_PROGRESS.collectionName())).isEmpty();
     }
@@ -89,6 +96,13 @@ final class MongoCacheMetadataStructure {
 
     void verifyNodeMetrics(LongSupplier remainingMillis) {
         verify(NODE_METRICS_TABLES, remainingMillis);
+    }
+
+    /** The reset inventory already established which of the four history namespaces survived. */
+    void prepareMissingHistoryInTransaction(ClientSession session, Set<String> retained, Runnable active) {
+        var missing = MongoCacheClusterHistory.TABLES.stream()
+                .filter(table -> !retained.contains(table.collectionName())).toList();
+        prepareInTransaction(session, active, missing);
     }
 
     private void prepareInTransaction(ClientSession session, Runnable requireActive, List<SystemCollections> tables) {
@@ -139,6 +153,13 @@ final class MongoCacheMetadataStructure {
     void verify() { verify(TABLES); }
 
     void verifyBusiness() { verify(BUSINESS_TABLES); }
+
+    void verifyLegacyBusiness() {
+        var nestFences = SystemCollections.CACHE_NEST_WRITE_FENCES;
+        if (collections(Set.of(nestFences.collectionName())).isEmpty())
+            verify(BUSINESS_TABLES.stream().filter(table -> table != nestFences).toList());
+        else verifyBusiness();
+    }
 
     void verifyFacet(SystemCollections table) { verifyFacet(table, null); }
 

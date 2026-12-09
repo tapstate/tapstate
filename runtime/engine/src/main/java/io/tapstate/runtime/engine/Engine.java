@@ -441,6 +441,21 @@ public final class Engine {
                     && identity.equals(job.getConfig().getArgument(RUN_IDENTITY_ARGUMENT));
         }
         public void suspend() { requireLive(); job.suspend(); }
+        public java.util.OptionalLong suspendedNativeExecution() {
+            var ordered = JetLiveExecution.orderedExecution(member, jobId());
+            return ordered != null && ordered.status() == JobStatus.SUSPENDED && ordered.current() != 0
+                    ? java.util.OptionalLong.of(ordered.current()) : java.util.OptionalLong.empty();
+        }
+
+        /** Proves a fresh iteration whose initialized native members match the admitted execution. */
+        public boolean initializedAfter(long previous, boolean sameJob, java.util.Set<String> members) {
+            var ordered = JetLiveExecution.orderedExecution(member, jobId());
+            return ordered != null && ordered.status() == JobStatus.RUNNING && ordered.current() != previous
+                    && ordered.current() != 0 && (!sameJob || ordered.previous() == previous)
+                    && !members.isEmpty()
+                    && JetLiveExecution.historyParticipantAddresses(member, jobId(), ordered.current()).equals(members);
+        }
+
         public void resume() { requireLive(); job.resume(); }
         public void cancel() {
             if (!isLost() && !job.getStatus().isTerminal()) job.cancel();

@@ -2,11 +2,15 @@ package io.tapstate.app;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 import io.tapstate.control.core.CredentialAuthentication;
 import io.tapstate.control.core.ControlError;
 import io.tapstate.control.core.StorageControlAccess;
 import io.tapstate.control.core.StorageControlDispatcher;
+import io.tapstate.control.core.StorageSetupService;
 import io.tapstate.control.core.TapstatePrincipal;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.spi.store.StorageBinding;
@@ -101,6 +105,8 @@ class StorageAuthenticationDuringStartupIT {
             var entered = new CountDownLatch(1); var release = new CountDownLatch(1);
             var scheduled = new java.util.concurrent.atomic.AtomicBoolean();
             var executor = Executors.newFixedThreadPool(2);
+            var defaultTarget = mock(StorageSetupService.DefaultTarget.class);
+            when(defaultTarget.identity(any())).thenReturn(new StorageSetupService.ConnectorIdentity("a".repeat(64), "b".repeat(64)));
             try (var root = new StorageRoot(mongoProperties, cloud,
                     mode == StorageBinding.Mode.CLOUD ? new CloudSdkBridge(cloud, new Provider(stored.clusterId(), clock)) : null,
                     BootId.fresh(), new MetricsHistoryProperties(), new RandomTokenSecrets(), clock, new byte[32])) {
@@ -112,7 +118,7 @@ class StorageAuthenticationDuringStartupIT {
                             catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); throw new AssertionError(interrupted); }
                         }
                         @Override public void close() {}
-                    }, () -> org.mockito.Mockito.mock(io.tapstate.control.core.StorageSetupService.DefaultTarget.class));
+                    }, () -> defaultTarget);
                     String credential = mode == StorageBinding.Mode.CLOUD
                             ? root.managedAuthentication().service().exchangeCode("fresh", "cluster.example").token()
                             : root.localAuthentication().login().login(NativeAppStorage.USERNAME, NativeAppStorage.PASSWORD);
