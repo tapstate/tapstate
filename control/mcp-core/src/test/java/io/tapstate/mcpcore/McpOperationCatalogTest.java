@@ -17,8 +17,8 @@ class McpOperationCatalogTest {
         List<Operation> readOps = McpOperationCatalog.remoteOnPremOperations(false);
         List<Operation> writeOps = McpOperationCatalog.remoteOnPremOperations(true);
 
-        assertThat(readOps).hasSize(21);
-        assertThat(writeOps).hasSize(30);
+        assertThat(readOps).hasSize(22);
+        assertThat(writeOps).hasSize(31);
         assertThat(readOps).allSatisfy(op -> {
             assertThat(op.scope()).isEqualTo(Scope.READ);
             assertThat(StorageControlClient.OPERATIONS).doesNotContain(op.id());
@@ -28,17 +28,17 @@ class McpOperationCatalogTest {
             assertThat(StorageControlClient.OPERATIONS).doesNotContain(op.id());
         });
         assertThat(readOps).extracting(McpOperationCatalog::toolName)
-                .contains("source_schema", "source_list", "connector_list", "pipeline_status", "data_browser_find")
+                .contains("source_schema", "source_list", "connector_list", "pipeline_preview", "pipeline_status", "data_browser_find")
                 .doesNotContain("source_discover_schema", "artifact_apply", "storage_status", "token_create");
         assertThat(writeOps).extracting(McpOperationCatalog::toolName)
-                .contains("source_schema", "source_discover_schema", "artifact_apply", "pipeline_start")
+                .contains("source_schema", "source_discover_schema", "artifact_apply", "pipeline_preview", "pipeline_start")
                 .doesNotContain("storage_status", "configuration_export", "token_create");
     }
 
     @Test
-    void cloudReadOnlyExtensionsAreThirteenReadOnlySchemaConnectorDataAndObservabilityOperations() {
+    void cloudReadOnlyExtensionsAreFourteenReadOnlySchemaConnectorDataPreviewAndObservabilityOperations() {
         List<Operation> extensions = McpOperationCatalog.cloudReadOnlyExtensions();
-        assertThat(extensions).hasSize(13);
+        assertThat(extensions).hasSize(14);
         assertThat(extensions).allSatisfy(op -> {
             assertThat(op.scope()).isEqualTo(Scope.READ);
             assertThat(op.schema()).isNotNull();
@@ -51,6 +51,7 @@ class McpOperationCatalogTest {
                 ControlOperations.DATA_BROWSER_COLLECTIONS.id(),
                 ControlOperations.DATA_BROWSER_FIND.id(),
                 ControlOperations.DATA_BROWSER_STATS.id(),
+                ControlOperations.PIPELINE_PREVIEW.id(),
                 ControlOperations.PIPELINE_START_CHECKS.id(),
                 ControlOperations.PIPELINE_STATUS.id(),
                 ControlOperations.PIPELINE_METRICS.id(),

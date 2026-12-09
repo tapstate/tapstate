@@ -72,6 +72,7 @@ public final class ControlApiSchema {
         bind(refs, "artifact.delete", "ArtifactDelete");
         bind(refs, "artifact.get", "ArtifactGet");
         bind(refs, "pipeline.list", "PipelineList");
+        bind(refs, "pipeline.preview", "PipelinePreview");
         bind(refs, "pipeline.start", "PipelineStart");
         bind(refs, "pipeline.start-checks", "PipelineStartChecks");
         bind(refs, "pipeline.stop", "PipelineStop");
@@ -234,6 +235,7 @@ public final class ControlApiSchema {
 
         Map<String, Object> pipelineId = object(List.of("id"), Map.of("id", id), false);
         pair(defs, "PipelineList", listRequest, opaque);
+        pair(defs, "PipelinePreview", pipelinePreviewRequest(draft, opaque), pipelinePreviewResult(opaque));
         // A start carries the answers to its start checks, and the definition they were given against.
         // Neither is required, because a start with nothing to answer is a bare one; answers without the
         // precondition are refused, because an answer belongs to the definition its report was evaluated on.
@@ -315,6 +317,62 @@ public final class ControlApiSchema {
                 opaque);
         defs.putAll(StorageOperationSchemas.definitions());
         return immutableMap(defs);
+    }
+
+    private static Map<String, Object> pipelinePreviewRequest(
+            Map<String, Object> draft, Map<String, Object> opaque) {
+        Map<String, Object> sampleId = new LinkedHashMap<>(string(
+                "Optional sample cache key to reuse sampled input rows across repeated previews"));
+        sampleId.put("maxLength", PipelinePreviewService.MAX_SAMPLE_ID_LENGTH);
+        Map<String, Object> drafts = new LinkedHashMap<>(array(draft));
+        drafts.put("maxItems", PipelinePreviewService.MAX_DRAFTS);
+        drafts.put("description", "Optional uncommitted tapstate/v1 YAML workspace drafts to preview without "
+                + "saving or applying. Omit or pass empty to preview the already-applied Pipeline identified "
+                + "by pipelineId using its stored definition and referenced Sources.");
+        Map<String, Object> draftModel = object(
+                List.of("nodeId", "revision"),
+                Map.of(
+                        "nodeId", string("Selected Builder draft node identifier"),
+                        "revision", positiveInteger("Selected Builder draft revision"),
+                        "candidate", withDescription(opaque, "Optional unsaved Builder draft candidate object")),
+                false);
+        Map<String, Object> properties = new LinkedHashMap<>();
+        properties.put("pipelineId", string("Identifier of the Pipeline to preview"));
+        properties.put("outputId", string(
+                "Target view or sync output identifier; optional when the Pipeline defines a single previewable output"));
+        properties.put("rootLimit", integer(1, PipelinePreviewService.MAX_ROOT_LIMIT,
+                "Maximum root rows to sample, capped by the server. Absent reads "
+                        + PipelinePreviewService.DEFAULT_ROOT_LIMIT
+                        + "; pass a smaller value such as 5-20 for concise previews."));
+        properties.put("sampleId", immutableMap(sampleId));
+        properties.put("drafts", immutableMap(drafts));
+        properties.put("draftModel", withDescription(draftModel, "Optional Builder draft model selection"));
+        return object(List.of("pipelineId"), properties, false);
+    }
+
+    private static Map<String, Object> pipelinePreviewResult(Map<String, Object> opaque) {
+        Map<String, Object> properties = new LinkedHashMap<>();
+        properties.put("status", withDescription(enumString("completed"), "Terminal preview run status"));
+        properties.put("runId", string("Preview run identifier"));
+        properties.put("pipelineId", string("Previewed Pipeline identifier"));
+        properties.put("candidateHash", string("Content hash of the compiled candidate closure"));
+        properties.put("outputId", string("Selected preview output identifier"));
+        properties.put("outputKind", withDescription(enumString("view", "sync"), "Selected preview output kind"));
+        properties.put("rootLimit", integer(1, PipelinePreviewService.MAX_ROOT_LIMIT,
+                "Effective root row sample limit"));
+        properties.put("consistency", string("Preview consistency guarantee"));
+        properties.put("rowCount", withDescription(nonNegativeInteger(),
+                "Number of output documents produced by the preview"));
+        properties.put("sample", withDescription(opaque,
+                "Bounded sampling statistics (sampleId, cacheHit, rootRows, inputRows, rootTruncated, etc.)"));
+        properties.put("result", withDescription(opaque,
+                "Preview output payload (format, documents, logicalDocuments, complete, rowCount, rootRows, "
+                        + "truncated, and optional models)"));
+        properties.put("steps", withDescription(array(opaque),
+                "Per-step execution trace summaries and bounded node samples"));
+        properties.put("identities", withDescription(array(opaque),
+                "Resolved target identity projections, when present"));
+        return object(List.of("status", "pipelineId", "rowCount", "steps"), properties, false);
     }
 
     private static Map<String, Object> historyRequest(Map<String, Object> id) {

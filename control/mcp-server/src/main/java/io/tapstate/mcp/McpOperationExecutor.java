@@ -38,6 +38,11 @@ final class McpOperationExecutor {
             }
 
             @Override
+            public ControlResponse postNdjson(String path, Object body, RequestBudget budget) {
+                return http.postNdjson(target, credential, path, body, budget);
+            }
+
+            @Override
             public ControlResponse delete(String path, String expectedContentHash) {
                 return http.delete(target, credential, path, expectedContentHash);
             }

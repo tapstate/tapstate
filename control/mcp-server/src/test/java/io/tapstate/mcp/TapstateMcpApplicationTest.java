@@ -62,9 +62,9 @@ class TapstateMcpApplicationTest {
             assertThat(context.isRunning()).isTrue();
             assertThat(context.getBean(McpOptions.class).allowWrite()).isTrue();
             assertThat(context.getBean(McpOperationExecutor.class)).isNotNull();
-            // The whole write surface: twenty-five reads plus seventeen writes. Pinned as a count here and by
+            // The whole write surface: twenty-six reads plus seventeen writes. Pinned as a count here and by
             // name in McpToolCatalogTest, so a tool that appears by accident fails one of the two.
-            assertThat((List<?>) context.getBean("mcpTools")).hasSize(42);
+            assertThat((List<?>) context.getBean("mcpTools")).hasSize(43);
             // The transport must consume only owned EOF,
             // never the test runner's command channel. The separate process test drives real stdio.
             assertThat(input.awaitEof()).isTrue();

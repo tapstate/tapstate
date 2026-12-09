@@ -2,9 +2,11 @@ package io.tapstate.mcphttp;
 
 import io.modelcontextprotocol.common.McpTransportContext;
 import io.modelcontextprotocol.json.jackson3.JacksonMcpJsonMapper;
+import io.modelcontextprotocol.json.schema.JsonSchemaValidator;
 import io.modelcontextprotocol.server.McpServer;
 import io.modelcontextprotocol.server.McpStatelessSyncServer;
 import io.modelcontextprotocol.server.transport.HttpServletStatelessServerTransport;
+import io.tapstate.core.common.JsonWriter;
 import io.tapstate.mcpcore.ControlTransport;
 import java.time.Duration;
 import java.util.Map;
@@ -26,6 +28,13 @@ import tools.jackson.databind.json.JsonMapper;
 public class OnPremMcpConfiguration {
 
     static final Duration REQUEST_TIMEOUT = Duration.ofSeconds(60);
+
+    // Explicit validator avoids MCP SDK's DefaultJsonSchemaValidator (networknt 2.x), keeping
+    // the server independent of test-scope schema validators while McpOperationExecutor and the
+    // REST controllers enforce strict coded input validation.
+    private static final JsonSchemaValidator PASSTHROUGH_SCHEMA_VALIDATOR = (schema, data) ->
+            JsonSchemaValidator.ValidationResponse.asValid(
+                    data == null ? null : data instanceof String json ? json : JsonWriter.write(data));
 
     @Bean
     OnPremMcpTools onPremMcpTools(ControlTransport transport, OnPremMcpContextBinder binder) {
@@ -72,6 +81,9 @@ public class OnPremMcpConfiguration {
             OnPremMcpTools tools) {
         return McpServer.sync(transport)
                 .serverInfo("tapstate-op", "1")
+                .jsonMapper(new JacksonMcpJsonMapper(JsonMapper.builder().build()))
+                .jsonSchemaValidator(PASSTHROUGH_SCHEMA_VALIDATOR)
+                .validateToolInputs(false)
                 .requestTimeout(REQUEST_TIMEOUT)
                 .immediateExecution(true)
                 .tools(tools.specifications(false))
@@ -84,6 +96,9 @@ public class OnPremMcpConfiguration {
             OnPremMcpTools tools) {
         return McpServer.sync(transport)
                 .serverInfo("tapstate-op", "1")
+                .jsonMapper(new JacksonMcpJsonMapper(JsonMapper.builder().build()))
+                .jsonSchemaValidator(PASSTHROUGH_SCHEMA_VALIDATOR)
+                .validateToolInputs(false)
                 .requestTimeout(REQUEST_TIMEOUT)
                 .immediateExecution(true)
                 .tools(tools.specifications(true))

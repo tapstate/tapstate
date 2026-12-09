@@ -31,10 +31,12 @@ class OnPremMcpCatalogTest {
             }
         });
 
-        assertThat(tools.operations(false)).hasSize(21);
-        assertThat(tools.operations(true)).hasSize(30);
+        assertThat(tools.operations(false)).hasSize(22);
+        assertThat(tools.operations(true)).hasSize(31);
         assertThat(tools.supports("source_schema")).isTrue();
         assertThat(tools.requiresWrite("source_schema")).isFalse();
+        assertThat(tools.supports("pipeline_preview")).isTrue();
+        assertThat(tools.requiresWrite("pipeline_preview")).isFalse();
         assertThat(tools.supports("source_discover_schema")).isTrue();
         assertThat(tools.requiresWrite("source_discover_schema")).isTrue();
         assertThat(tools.supports("storage_status")).isFalse();

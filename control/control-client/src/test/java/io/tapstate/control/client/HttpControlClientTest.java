@@ -38,6 +38,59 @@ class HttpControlClientTest {
     }
 
     @Test
+    void postNdjsonSendsNdjsonAcceptParsesEventLinesAndDecodesCodedErrors() throws Exception {
+        AtomicReference<String> accept = new AtomicReference<>();
+        AtomicReference<Integer> mode = new AtomicReference<>(0);
+        HttpServer server = server(exchange -> {
+            accept.set(exchange.getRequestHeaders().getFirst("Accept"));
+            int current = mode.get();
+            if (current == 0) {
+                byte[] bytes = ("{\"kind\":\"run.accepted\",\"seq\":0}\n\n"
+                        + "{\"kind\":\"run.completed\",\"seq\":1,\"payload\":{\"rowCount\":2}}\n")
+                        .getBytes(StandardCharsets.UTF_8);
+                exchange.getResponseHeaders().set("Content-Type", "application/x-ndjson");
+                exchange.sendResponseHeaders(200, bytes.length);
+                exchange.getResponseBody().write(bytes);
+                exchange.close();
+            } else if (current == 1) {
+                answer(exchange, 400, "{\"code\":\"TS0210001\",\"message\":\"Bad preview\"}");
+            } else {
+                byte[] bytes = "{\"kind\":\"run.accepted\"}\nnot-json\n".getBytes(StandardCharsets.UTF_8);
+                exchange.getResponseHeaders().set("Content-Type", "application/x-ndjson");
+                exchange.sendResponseHeaders(200, bytes.length);
+                exchange.getResponseBody().write(bytes);
+                exchange.close();
+            }
+        });
+        try (HttpControlClient client = new HttpControlClient(Duration.ofSeconds(1), Duration.ofSeconds(2))) {
+            ControlResponse ok = client.postNdjson(
+                    baseOf(server), "secret", "/api/artifacts:preview", Map.of("pipelineId", "orders"),
+                    RequestBudget.CONNECTION);
+            assertThat(accept.get()).isEqualTo("application/x-ndjson, application/json");
+            assertThat(ok).isInstanceOfSatisfying(ControlResponse.Success.class, success -> {
+                assertThat(success.status()).isEqualTo(200);
+                assertThat(success.body()).isEqualTo(List.of(
+                        Map.of("kind", "run.accepted", "seq", 0L),
+                        Map.of("kind", "run.completed", "seq", 1L, "payload", Map.of("rowCount", 2L))));
+            });
+
+            mode.set(1);
+            ControlResponse rejected = client.postNdjson(
+                    baseOf(server), "secret", "/api/artifacts:preview", Map.of("pipelineId", "orders"),
+                    RequestBudget.CONNECTION);
+            assertThat(rejected).isEqualTo(new ControlResponse.Rejected(400, "TS0210001", "Bad preview", Map.of()));
+
+            mode.set(2);
+            ControlResponse malformed = client.postNdjson(
+                    baseOf(server), "secret", "/api/artifacts:preview", Map.of("pipelineId", "orders"),
+                    RequestBudget.CONNECTION);
+            assertThat(malformed).isInstanceOf(ControlResponse.Unreachable.class);
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
     void postSendsBearerAndJsonAndReturnsTheDecodedTree() throws Exception {
         AtomicReference<String> authorization = new AtomicReference<>();
         AtomicReference<Object> body = new AtomicReference<>();

@@ -2,19 +2,27 @@ package io.tapstate.app;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import com.mongodb.ConnectionString;
 import com.mongodb.client.MongoClients;
+import io.tapstate.adapters.mongostore.MongoCacheDomain;
+import io.tapstate.adapters.mongostore.MongoConfigurationBootstrap;
+import io.tapstate.adapters.mongostore.MongoConnectionSettings;
 import io.tapstate.adapters.mongostore.MongoHttpDiagnosticsScope;
 import io.tapstate.control.core.Scope;
+import io.tapstate.control.core.TokenSecrets;
 import io.tapstate.control.core.TokenService;
 import io.tapstate.core.common.JsonReader;
 import io.tapstate.core.common.JsonWriter;
+import io.tapstate.core.model.SourceResource;
 import io.tapstate.spi.store.StorageBinding;
+import io.tapstate.spi.store.StorageSetupScope;
+import io.tapstate.spi.store.User;
+import io.tapstate.testsupport.ContainerLabels;
 import io.tapstate.testsupport.RequiresDocker;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
-import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Clock;
 import java.time.Duration;
@@ -32,6 +40,7 @@ import org.springframework.boot.builder.SpringApplicationBuilder;
 import org.springframework.boot.web.server.context.WebServerApplicationContext;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.core.env.StandardEnvironment;
 import org.testcontainers.containers.MongoDBContainer;
 import org.testcontainers.utility.DockerImageName;
 
@@ -43,6 +52,8 @@ import org.testcontainers.utility.DockerImageName;
 @RequiresDocker
 class OnPremMcpMongoBudgetIT {
 
+    private static final String USERNAME = "fixture-admin";
+    private static final String PASSWORD = "fixture-native-password";
     private static final Map<String, CompletableFuture<Map<String, Object>>> RECORDINGS = new ConcurrentHashMap<>();
 
     @TempDir
@@ -51,16 +62,15 @@ class OnPremMcpMongoBudgetIT {
     @Test
     void onPremHttpMcpReusesSingleAuthBudgetAuditsMutationsRevokesImmediatelyAndHonorsKillSwitch() throws Exception {
         try (var mongo = new MongoDBContainer(DockerImageName.parse("mongo:7.0"))
-                .withLabel("io.tapstate.task", "op-remote-http-mcp-budget")
                 .withCreateContainerCmdModifier(command -> command.getHostConfig()
                         .withMemory(512L * 1024 * 1024).withNanoCPUs(1_000_000_000L))) {
+            ContainerLabels.configure(mongo);
             mongo.start();
-            var storage = NativeAppStorage.create(mongo, "op_mcp_budget", StorageBinding.Mode.OP,
-                    "op-mcp-" + UUID.randomUUID());
+            var storage = prepareOnPremStorage(mongo);
             Path seeds = directory.resolve("no-seeds");
 
             try (var application = new SpringApplicationBuilder(Bootstrap.class, Measurements.class)
-                    .environment(CloudFixtureEnvironment.isolated()).run(
+                    .environment(isolatedEnvironment()).run(
                             "--server.address=127.0.0.1", "--server.port=0", "--logging.level.root=ERROR",
                             "--tapstate.store.mongo.uri=" + storage.configurationUri(),
                             "--tapstate.control.auth.jwt-secret=op-mcp-budget-fixture-signing-key",
@@ -70,7 +80,7 @@ class OnPremMcpMongoBudgetIT {
                             "--tapstate.connectors.plugins-dir=" + directory.resolve("plugins"));
                  var http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build();
                  var raw = MongoClients.create(mongo.getReplicaSetUrl())) {
-                NativeAppStorage.awaitBusiness(application);
+                application.getBean(StorageRoot.class).runtime().business().orElseThrow().awaitAvailability();
                 String origin = "http://127.0.0.1:" + ((WebServerApplicationContext) application).getWebServer().getPort();
 
                 // 1. BrowserGrant reports mcpHttpEnabled=true; /.well-known/tapstate stays untouched.
@@ -79,7 +89,7 @@ class OnPremMcpMongoBudgetIT {
                 assertThat(discovery.body().containsKey("mcpHttpEnabled")).isFalse();
 
                 var browserLogin = rawRequest(http, origin, "POST", "/auth/browser/login", null,
-                        Map.of("username", NativeAppStorage.USERNAME, "password", NativeAppStorage.PASSWORD),
+                        Map.of("username", USERNAME, "password", PASSWORD),
                         Map.of("Origin", origin, "X-Tapstate-Browser-Request", "1"));
                 assertThat(browserLogin.status()).isEqualTo(200);
                 assertThat(browserLogin.body().get("mcpHttpEnabled")).isEqualTo(true);
@@ -88,7 +98,7 @@ class OnPremMcpMongoBudgetIT {
                 var configuration = application.getBean(StorageRoot.class).runtime().requireConfiguration();
                 var tokens = new TokenService(
                         configuration.tokens(),
-                        application.getBean(io.tapstate.control.core.TokenSecrets.class),
+                        application.getBean(TokenSecrets.class),
                         Clock.systemUTC());
                 String readToken = tokens.create(Scope.READ);
                 String writeToken = tokens.create(Scope.WRITE);
@@ -108,6 +118,18 @@ class OnPremMcpMongoBudgetIT {
                         .as("in-process MVC dispatch must not re-authenticate or double MongoDB auth reads")
                         .isEqualTo(restAuthCommands);
                 assertThat(((Map<?, ?>) mcpSources.body().get("result")).get("isError")).isEqualTo(false);
+
+                // 3b. Read token invoking pipeline_preview reuses the single-auth MongoDB command budget.
+                var previewMissing = mcpRequest(http, origin, readToken,
+                        Map.of("jsonrpc", "2.0", "id", 6, "method", "tools/call",
+                                "params", Map.of("name", "pipeline_preview",
+                                        "arguments", Map.of("pipelineId", "missing_preview_pipeline", "rootLimit", 5))));
+                assertThat(previewMissing.status()).isEqualTo(200);
+                assertThat(authCommands(previewMissing))
+                        .as("pipeline_preview must reuse the single-auth MongoDB budget: %s",
+                                previewMissing.diagnostics())
+                        .isEqualTo(restAuthCommands);
+                assertThat(((Map<?, ?>) previewMissing.body().get("result")).get("isError")).isEqualTo(true);
 
                 // 4. Read token cannot invoke write tool (403 insufficient_scope).
                 var readWriteRefused = mcpRequest(http, origin, readToken,
@@ -138,18 +160,18 @@ class OnPremMcpMongoBudgetIT {
                                 .append("principal", writeTokenId));
                 assertThat(auditMatches).isGreaterThanOrEqualTo(1L);
 
-                // 6. Admin token is clamped to 30 remote-safe tools (no storage/admin tools).
+                // 6. Admin token is clamped to 31 remote-safe tools (no storage/admin tools).
                 var adminList = mcpRequest(http, origin, adminToken,
                         Map.of("jsonrpc", "2.0", "id", 4, "method", "tools/list"));
                 assertThat(adminList.status()).isEqualTo(200);
                 List<?> adminTools = (List<?>) ((Map<?, ?>) adminList.body().get("result")).get("tools");
-                assertThat(adminTools).hasSize(30);
+                assertThat(adminTools).hasSize(31);
                 List<String> adminToolNames = new ArrayList<>();
                 for (Object item : adminTools) {
                     adminToolNames.add(String.valueOf(((Map<?, ?>) item).get("name")));
                 }
                 assertThat(adminToolNames)
-                        .contains("source_schema", "source_discover_schema", "artifact_apply")
+                        .contains("source_schema", "source_discover_schema", "artifact_apply", "pipeline_preview")
                         .doesNotContain("storage_status", "configuration_export", "token_create");
 
                 // 7. Revoking writeToken immediately causes 401 on POST /mcp.
@@ -161,7 +183,7 @@ class OnPremMcpMongoBudgetIT {
 
             // 8. Opt-out kill switch: tapstate.mcp.http.enabled=false closes /mcp and reports mcpHttpEnabled=false.
             try (var disabledApp = new SpringApplicationBuilder(Bootstrap.class)
-                    .environment(CloudFixtureEnvironment.isolated()).run(
+                    .environment(isolatedEnvironment()).run(
                             "--server.address=127.0.0.1", "--server.port=0", "--logging.level.root=ERROR",
                             "--tapstate.store.mongo.uri=" + storage.configurationUri(),
                             "--tapstate.control.auth.jwt-secret=op-mcp-budget-fixture-signing-key",
@@ -171,10 +193,10 @@ class OnPremMcpMongoBudgetIT {
                             "--tapstate.connectors.seed-dir=" + seeds,
                             "--tapstate.connectors.plugins-dir=" + directory.resolve("plugins"));
                  var http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build()) {
-                NativeAppStorage.awaitBusiness(disabledApp);
+                disabledApp.getBean(StorageRoot.class).runtime().business().orElseThrow().awaitAvailability();
                 String origin = "http://127.0.0.1:" + ((WebServerApplicationContext) disabledApp).getWebServer().getPort();
                 var browserLogin = rawRequest(http, origin, "POST", "/auth/browser/login", null,
-                        Map.of("username", NativeAppStorage.USERNAME, "password", NativeAppStorage.PASSWORD),
+                        Map.of("username", USERNAME, "password", PASSWORD),
                         Map.of("Origin", origin, "X-Tapstate-Browser-Request", "1"));
                 assertThat(browserLogin.status()).isEqualTo(200);
                 assertThat(browserLogin.body().get("mcpHttpEnabled")).isEqualTo(false);
@@ -187,6 +209,42 @@ class OnPremMcpMongoBudgetIT {
             }
         }
     }
+
+    private static StandardEnvironment isolatedEnvironment() {
+        var environment = new StandardEnvironment();
+        environment.getPropertySources().remove(StandardEnvironment.SYSTEM_ENVIRONMENT_PROPERTY_SOURCE_NAME);
+        environment.getPropertySources().remove(StandardEnvironment.SYSTEM_PROPERTIES_PROPERTY_SOURCE_NAME);
+        return environment;
+    }
+
+    private static PreparedStorage prepareOnPremStorage(MongoDBContainer mongo) {
+        String suffix = Long.toUnsignedString(System.nanoTime(), 16);
+        String configUri = mongo.getReplicaSetUrl("op_mcp_budget_config_" + suffix);
+        String cacheUri = mongo.getReplicaSetUrl("op_mcp_budget_cache_" + suffix);
+        String masterUri = mongo.getReplicaSetUrl("op_mcp_budget_master_" + suffix);
+        String configDb = new ConnectionString(configUri).getDatabase();
+        String cacheDb = new ConnectionString(cacheUri).getDatabase();
+        var setup = new StorageSetupScope("op-mcp-" + UUID.randomUUID(), "fixture-installation", "fixture-setup", 1);
+        var cache = new StorageBinding.Connection(StorageBinding.Connection.Kind.MONGODB, cacheUri, cacheDb, null);
+        try (var configuration = MongoConfigurationBootstrap.prepare(
+                new MongoConnectionSettings(configUri, null, Duration.ofSeconds(5)),
+                setup.clusterId(), setup.installationId(), setup.operationId(), 1)) {
+            var target = new SourceResource(StorageBinding.defaultSourceId(StorageBinding.Mode.OP), null, "mongodb",
+                    Map.of("isUri", true, "uri", masterUri), null, null, null, null);
+            var initial = configuration.bindings().commitWithFirstCache(setup, StorageBinding.Mode.OP, cache, target);
+            try (var domain = MongoCacheDomain.connect(cache, Duration.ofSeconds(5), "op-mcp-budget-fixture")) {
+                domain.prepareFirstAuth(initial.firstCreation().orElseThrow());
+                domain.prepareInitialBusiness(initial.preparation(), () -> {});
+            }
+            configuration.bindings().complete(setup);
+            configuration.firstAdmin().create(
+                    configuration.firstAdmin().load().orElseThrow().scope(),
+                    new User(USERNAME, new BCryptPasswordHasher().hash(PASSWORD), "admin"));
+            return new PreparedStorage(configUri, configDb);
+        }
+    }
+
+    record PreparedStorage(String configurationUri, String configurationDatabase) { }
 
     @SuppressWarnings("unchecked")
     private static long authCommands(Response response) {

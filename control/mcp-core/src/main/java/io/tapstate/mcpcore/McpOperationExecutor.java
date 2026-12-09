@@ -6,6 +6,7 @@ import io.tapstate.control.client.StorageControlClient;
 import io.tapstate.control.core.ControlError;
 import io.tapstate.control.core.ListBounds;
 import io.tapstate.control.core.Operation;
+import io.tapstate.control.core.PipelinePreviewService;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.dsl.DslParser;
 import io.tapstate.core.lifecycle.LifecycleError;
@@ -15,13 +16,20 @@ import io.tapstate.core.model.canonical.CanonicalWriter;
 
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 
 /** Executes one registered MCP operation through a pluggable control transport and variable-expansion policy. */
 public final class McpOperationExecutor {
+
+    private static final Set<String> PREVIEW_REQUEST_FIELDS =
+            Set.of("pipelineId", "outputId", "rootLimit", "sampleId", "drafts", "draftModel");
+    private static final Set<String> PREVIEW_DRAFT_FIELDS =
+            Set.of("source", "content", "expectedContentHash");
 
     private final ControlTransport transport;
     private final VariableExpander expander;
@@ -64,6 +72,7 @@ public final class McpOperationExecutor {
                 case "artifact.get" -> get("/api/artifacts/" + segment(required(args, "id")));
                 case "artifact.delete" -> artifactDelete(args);
                 case "pipeline.list" -> get(listPath("/api/pipelines:artifacts", args));
+                case "pipeline.preview" -> pipelinePreview(args);
                 case "pipeline.start" -> pipelineStart(args);
                 case "pipeline.start-checks" -> pipelineStartChecks(args);
                 case "pipeline.stop" -> pipelineStop(args);
@@ -83,9 +92,355 @@ public final class McpOperationExecutor {
                         ControlError.MALFORMED_REQUEST,
                         Map.of("reason", "unsupported MCP operation: " + operation.id()));
             };
+        } catch (PreviewArtifactFetchFailure failure) {
+            return failure.result;
         } catch (TapstateException error) {
             return McpResult.coded(error.code(), error.args());
         }
+    }
+
+    private McpResult pipelinePreview(Map<String, Object> arguments) {
+        rejectUnknownKeys(arguments, PREVIEW_REQUEST_FIELDS, "pipeline preview request");
+        String pipelineId = required(arguments, "pipelineId");
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("pipelineId", pipelineId);
+        putOptionalString(body, arguments, "outputId");
+        if (arguments.get("rootLimit") != null) {
+            long rootLimit = integerArgument(arguments, "rootLimit", 0);
+            if (rootLimit < 1 || rootLimit > PipelinePreviewService.MAX_ROOT_LIMIT) {
+                throw malformedListArgument(
+                        "rootLimit must be between 1 and " + PipelinePreviewService.MAX_ROOT_LIMIT);
+            }
+            body.put("rootLimit", (int) rootLimit);
+        }
+        String sampleId = optionalString(arguments, "sampleId");
+        if (sampleId != null) {
+            if (sampleId.length() > PipelinePreviewService.MAX_SAMPLE_ID_LENGTH) {
+                throw malformedListArgument(
+                        "sampleId exceeds the " + PipelinePreviewService.MAX_SAMPLE_ID_LENGTH + " character limit");
+            }
+            body.put("sampleId", sampleId);
+        }
+        Object rawDraftModel = arguments.get("draftModel");
+        if (rawDraftModel != null) {
+            if (!(rawDraftModel instanceof Map<?, ?>)) {
+                throw malformedListArgument("draftModel must be an object");
+            }
+            body.put("draftModel", rawDraftModel);
+        }
+        List<Map<String, Object>> drafts = resolvePreviewDrafts(pipelineId, arguments.get("drafts"));
+        if (drafts == null) {
+            return previewPipelineArtifactError(pipelineId);
+        }
+        body.put("drafts", drafts);
+        ControlResponse response = transport.postNdjson("/api/artifacts:preview", body, RequestBudget.CONNECTION);
+        if (!(response instanceof ControlResponse.Success success)) {
+            return McpResult.from(response);
+        }
+        return aggregatePreviewEvents(pipelineId, success.body());
+    }
+
+    private List<Map<String, Object>> resolvePreviewDrafts(String pipelineId, Object rawDrafts) {
+        if (rawDrafts == null) {
+            return loadAppliedPipelineDraft(pipelineId);
+        }
+        if (!(rawDrafts instanceof List<?> list)) {
+            throw malformedListArgument("drafts must be an array");
+        }
+        if (list.isEmpty()) {
+            return loadAppliedPipelineDraft(pipelineId);
+        }
+        if (list.size() > PipelinePreviewService.MAX_DRAFTS) {
+            throw malformedListArgument(
+                    "drafts exceed the " + PipelinePreviewService.MAX_DRAFTS + " resource limit");
+        }
+        List<Map<String, Object>> drafts = new ArrayList<>(list.size());
+        for (Object item : list) {
+            if (!(item instanceof Map<?, ?> raw)) {
+                throw malformedListArgument("each draft must be an object");
+            }
+            rejectUnknownKeys(raw, PREVIEW_DRAFT_FIELDS, "draft");
+            Object rawContent = raw.get("content");
+            if (!(rawContent instanceof String content) || content.isBlank()) {
+                throw malformedListArgument("each draft must carry non-blank content");
+            }
+            // Draft YAML is forwarded verbatim; server-side environment expansion is never applied here.
+            Map<String, Object> draft = new LinkedHashMap<>();
+            draft.put("content", content);
+            putOptionalRawString(draft, raw, "source");
+            putOptionalRawString(draft, raw, "expectedContentHash");
+            drafts.add(draft);
+        }
+        return List.copyOf(drafts);
+    }
+
+    private List<Map<String, Object>> loadAppliedPipelineDraft(String pipelineId) {
+        ControlResponse response = transport.get("/api/artifacts/" + segment(pipelineId));
+        if (response instanceof ControlResponse.Rejected rejected && rejected.status() == 404) {
+            return null;
+        }
+        if (!(response instanceof ControlResponse.Success success)) {
+            throw new PreviewArtifactFetchFailure(McpResult.from(response));
+        }
+        if (!(success.body() instanceof Map<?, ?> artifact)) {
+            throw new PreviewArtifactFetchFailure(invalidServerResponse("pipeline.preview"));
+        }
+        if (artifact.get("kind") instanceof String kind && !"pipeline".equals(kind)) {
+            throw malformedListArgument("pipelineId must identify a Pipeline resource");
+        }
+        if (!(artifact.get("canonicalForm") instanceof String yaml) || yaml.isBlank()) {
+            throw new PreviewArtifactFetchFailure(invalidServerResponse("pipeline.preview"));
+        }
+        return List.of(Map.of("source", pipelineId + ".tap.yml", "content", yaml));
+    }
+
+    private static McpResult previewPipelineArtifactError(String pipelineId) {
+        return McpResult.coded(
+                ControlError.MALFORMED_REQUEST,
+                Map.of("reason", "applied Pipeline '" + pipelineId
+                        + "' was not found; pass drafts to preview an uncommitted candidate"));
+    }
+
+    private static McpResult aggregatePreviewEvents(String requestedPipelineId, Object rawEvents) {
+        if (!(rawEvents instanceof List<?> events) || events.isEmpty()) {
+            return invalidServerResponse("pipeline.preview");
+        }
+        PreviewAccumulator accumulator = new PreviewAccumulator(requestedPipelineId);
+        for (Object rawEvent : events) {
+            if (!(rawEvent instanceof Map<?, ?> event) || !(event.get("kind") instanceof String kind)) {
+                return invalidServerResponse("pipeline.preview");
+            }
+            accumulator.accept(event, kind);
+            if (accumulator.failed != null) {
+                return accumulator.failed;
+            }
+            if (accumulator.completed) {
+                break;
+            }
+        }
+        if (!accumulator.completed) {
+            return invalidServerResponse("pipeline.preview");
+        }
+        return McpResult.success(accumulator.toSummary());
+    }
+
+    private static final class PreviewArtifactFetchFailure extends RuntimeException {
+        private final transient McpResult result;
+
+        private PreviewArtifactFetchFailure(McpResult result) {
+            this.result = result;
+        }
+    }
+
+    private static final class PreviewAccumulator {
+        private String pipelineId;
+        private String runId;
+        private String candidateHash;
+        private String outputId;
+        private String outputKind;
+        private Integer rootLimit;
+        private String consistency;
+        private Long rowCount;
+        private Map<String, Object> sample;
+        private Map<String, Object> result;
+        private final List<Map<String, Object>> steps = new ArrayList<>();
+        private List<Object> identities;
+        private boolean completed;
+        private McpResult failed;
+
+        private PreviewAccumulator(String requestedPipelineId) {
+            this.pipelineId = requestedPipelineId;
+        }
+
+        private void accept(Map<?, ?> event, String kind) {
+            runId = nonBlankString(event.get("runId"), runId);
+            candidateHash = nonBlankString(event.get("candidateHash"), candidateHash);
+            Map<?, ?> payload = event.get("payload") instanceof Map<?, ?> map ? map : Map.of();
+            switch (kind) {
+                case "run.accepted" -> acceptRunAccepted(payload);
+                case "compile.completed" -> acceptCompileCompleted(payload);
+                case "identity.completed" -> acceptIdentityCompleted(payload);
+                case "sample.completed" -> sample = stringKeyMap(payload);
+                case "step.completed" -> steps.add(stringKeyMap(payload));
+                case "result.completed" -> acceptResultCompleted(payload);
+                case "run.completed" -> acceptRunCompleted(payload);
+                case "run.failed" -> failed = buildFailure(payload);
+                default -> {
+                    // Forward-compatible: ignore additive progress events.
+                }
+            }
+        }
+
+        private void acceptRunAccepted(Map<?, ?> payload) {
+            pipelineId = nonBlankString(payload.get("pipelineId"), pipelineId);
+            rootLimit = boundedRootLimit(payload.get("rootLimit"), rootLimit);
+            consistency = nonBlankString(payload.get("consistency"), consistency);
+        }
+
+        private void acceptCompileCompleted(Map<?, ?> payload) {
+            candidateHash = nonBlankString(payload.get("candidateHash"), candidateHash);
+            if (!(payload.get("executionSpec") instanceof Map<?, ?> spec)) {
+                return;
+            }
+            outputId = nonBlankString(spec.get("outputId"), outputId);
+            String kind = nonBlankString(spec.get("outputKind"), null);
+            if ("view".equals(kind) || "sync".equals(kind)) {
+                outputKind = kind;
+            }
+            rootLimit = boundedRootLimit(spec.get("rootLimit"), rootLimit);
+            consistency = nonBlankString(spec.get("consistency"), consistency);
+        }
+
+        private void acceptIdentityCompleted(Map<?, ?> payload) {
+            if (payload.get("targets") instanceof List<?> targets) {
+                identities = List.copyOf(targets);
+            }
+        }
+
+        private void acceptResultCompleted(Map<?, ?> payload) {
+            result = stringKeyMap(payload);
+            Long rows = nonNegativeLong(payload.get("rowCount"));
+            if (rows != null) {
+                rowCount = rows;
+            }
+        }
+
+        private void acceptRunCompleted(Map<?, ?> payload) {
+            Long rows = nonNegativeLong(payload.get("rowCount"));
+            if (rows != null) {
+                rowCount = rows;
+            }
+            completed = true;
+        }
+
+        private McpResult buildFailure(Map<?, ?> payload) {
+            Map<String, Object> body = new LinkedHashMap<>();
+            String code = nonBlankString(payload.get("code"), McpError.INVALID_SERVER_RESPONSE.code());
+            String message = nonBlankString(payload.get("reason"), "The pipeline preview failed.");
+            body.put("code", code);
+            body.put("message", message);
+            body.put("params", payload.get("params") instanceof Map<?, ?> params ? stringKeyMap(params) : Map.of());
+            if (runId != null) {
+                body.put("runId", runId);
+            }
+            if (pipelineId != null) {
+                body.put("pipelineId", pipelineId);
+            }
+            if (candidateHash != null) {
+                body.put("candidateHash", candidateHash);
+            }
+            return new McpResult(true, body);
+        }
+
+        private Map<String, Object> toSummary() {
+            Map<String, Object> summary = new LinkedHashMap<>();
+            summary.put("status", "completed");
+            if (runId != null) {
+                summary.put("runId", runId);
+            }
+            summary.put("pipelineId", pipelineId);
+            if (candidateHash != null) {
+                summary.put("candidateHash", candidateHash);
+            }
+            if (outputId != null) {
+                summary.put("outputId", outputId);
+            }
+            if (outputKind != null) {
+                summary.put("outputKind", outputKind);
+            }
+            if (rootLimit != null) {
+                summary.put("rootLimit", rootLimit);
+            }
+            if (consistency != null) {
+                summary.put("consistency", consistency);
+            }
+            summary.put("rowCount", resolvedRowCount());
+            if (sample != null) {
+                summary.put("sample", sample);
+            }
+            if (result != null) {
+                summary.put("result", result);
+            }
+            summary.put("steps", List.copyOf(steps));
+            if (identities != null) {
+                summary.put("identities", identities);
+            }
+            return summary;
+        }
+
+        private long resolvedRowCount() {
+            if (rowCount != null) {
+                return rowCount;
+            }
+            if (result != null && result.get("documents") instanceof List<?> docs) {
+                return docs.size();
+            }
+            return 0L;
+        }
+
+        private static String nonBlankString(Object value, String fallback) {
+            return value instanceof String text && !text.isBlank() ? text : fallback;
+        }
+
+        private static Integer boundedRootLimit(Object value, Integer fallback) {
+            if (value instanceof Number number) {
+                long parsed = number.longValue();
+                if (parsed >= 1 && parsed <= PipelinePreviewService.MAX_ROOT_LIMIT) {
+                    return (int) parsed;
+                }
+            }
+            return fallback;
+        }
+
+        private static Long nonNegativeLong(Object value) {
+            if (value instanceof Number number && number.longValue() >= 0) {
+                return number.longValue();
+            }
+            return null;
+        }
+
+        private static Map<String, Object> stringKeyMap(Map<?, ?> source) {
+            Map<String, Object> copy = new LinkedHashMap<>();
+            source.forEach((key, value) -> copy.put(String.valueOf(key), value));
+            return copy;
+        }
+    }
+
+    private static void rejectUnknownKeys(Map<?, ?> map, Set<String> allowed, String label) {
+        for (Object key : map.keySet()) {
+            if (!(key instanceof String name) || !allowed.contains(name)) {
+                throw malformedListArgument(label + " contains an unknown field");
+            }
+        }
+    }
+
+    private static String optionalString(Map<String, Object> arguments, String name) {
+        Object value = arguments.get(name);
+        if (value == null) {
+            return null;
+        }
+        if (!(value instanceof String text) || text.isBlank()) {
+            throw malformedListArgument("`" + name + "` must be a non-blank string");
+        }
+        return text;
+    }
+
+    private static void putOptionalString(Map<String, Object> target, Map<String, Object> arguments, String name) {
+        String value = optionalString(arguments, name);
+        if (value != null) {
+            target.put(name, value);
+        }
+    }
+
+    private static void putOptionalRawString(Map<String, Object> target, Map<?, ?> source, String name) {
+        Object value = source.get(name);
+        if (value == null) {
+            return;
+        }
+        if (!(value instanceof String text) || text.isBlank()) {
+            throw malformedListArgument("`" + name + "` must be a non-blank string");
+        }
+        target.put(name, text);
     }
 
     private McpResult pipelineAction(Map<String, Object> arguments, String action) {

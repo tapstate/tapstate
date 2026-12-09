@@ -20,7 +20,7 @@ class ControlApiSchemaTest {
             "source.draft", "source.list", "source.schema", "source.discover-schema",
             "connection.test", "connection.test-result", "connection.discover-schema", "connection.schema",
             "artifact.validate", "artifact.apply", "artifact.delete", "artifact.get",
-            "pipeline.list", "pipeline.start", "pipeline.start-checks", "pipeline.stop", "pipeline.pause",
+            "pipeline.list", "pipeline.preview", "pipeline.start", "pipeline.start-checks", "pipeline.stop", "pipeline.pause",
             "pipeline.resume", "pipeline.status", "pipeline.metrics",
             "pipeline.snapshot", "pipeline.logs", "pipeline.metrics.history", "pipeline.explain",
             "data-browser.collections", "data-browser.find", "data-browser.stats");
@@ -256,6 +256,31 @@ class ControlApiSchemaTest {
      * - the rows are correct - so a caller told how to address the field and not what it costs will reach
      * for it exactly as readily as for an indexed one.
      */
+    @Test
+    void pipelinePreviewDeclaresBoundedClosedRequestAndStructuredResultSchemas() {
+        Map<?, ?> request = ControlApiSchema.resolve(ControlOperations.PIPELINE_PREVIEW.schema().params());
+        assertThat(request.get("additionalProperties")).isEqualTo(false);
+        assertThat(request.get("required")).isEqualTo(List.of("pipelineId"));
+        Map<?, ?> requestProps = (Map<?, ?>) request.get("properties");
+        assertThat(requestProps.keySet().stream().map(String::valueOf).toList())
+                .containsExactlyInAnyOrder("pipelineId", "outputId", "rootLimit", "sampleId", "drafts", "draftModel");
+        assertThat(((Map<?, ?>) requestProps.get("rootLimit")).get("minimum")).isEqualTo(1);
+        assertThat(((Map<?, ?>) requestProps.get("rootLimit")).get("maximum"))
+                .isEqualTo(PipelinePreviewService.MAX_ROOT_LIMIT);
+        assertThat(((Map<?, ?>) requestProps.get("sampleId")).get("maxLength"))
+                .isEqualTo(PipelinePreviewService.MAX_SAMPLE_ID_LENGTH);
+        assertThat(((Map<?, ?>) requestProps.get("drafts")).get("maxItems"))
+                .isEqualTo(PipelinePreviewService.MAX_DRAFTS);
+
+        Map<?, ?> result = ControlApiSchema.resolve(ControlOperations.PIPELINE_PREVIEW.schema().result());
+        assertThat(result.get("additionalProperties")).isEqualTo(false);
+        assertThat(result.get("required")).isEqualTo(List.of("status", "pipelineId", "rowCount", "steps"));
+        Map<?, ?> resultProps = (Map<?, ?>) result.get("properties");
+        assertThat(resultProps.keySet().stream().map(String::valueOf).toList())
+                .containsExactlyInAnyOrder("status", "runId", "pipelineId", "candidateHash", "outputId",
+                        "outputKind", "rootLimit", "consistency", "rowCount", "sample", "result", "steps", "identities");
+    }
+
     @Test
     void theFilterFieldSaysWhatMatchingOnANameHoldingADotCosts() {
         Map<?, ?> definitions = (Map<?, ?>) ControlApiSchema.document().get("$defs");

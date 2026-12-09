@@ -18,6 +18,7 @@ public final class McpOperationCatalog {
             ControlOperations.DATA_BROWSER_COLLECTIONS,
             ControlOperations.DATA_BROWSER_FIND,
             ControlOperations.DATA_BROWSER_STATS,
+            ControlOperations.PIPELINE_PREVIEW,
             ControlOperations.PIPELINE_START_CHECKS,
             ControlOperations.PIPELINE_STATUS,
             ControlOperations.PIPELINE_METRICS,

@@ -6,6 +6,8 @@ import io.tapstate.core.common.JsonReader;
 import io.tapstate.core.common.JsonWriter;
 import io.tapstate.mcpcore.ControlTransport;
 import jakarta.servlet.AsyncContext;
+import jakarta.servlet.AsyncEvent;
+import jakarta.servlet.AsyncListener;
 import jakarta.servlet.DispatcherType;
 import jakarta.servlet.ReadListener;
 import jakarta.servlet.RequestDispatcher;
@@ -34,6 +36,7 @@ import java.io.PrintWriter;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.security.Principal;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
@@ -43,6 +46,11 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.springframework.web.servlet.DispatcherServlet;
 
 /**
@@ -51,6 +59,10 @@ import org.springframework.web.servlet.DispatcherServlet;
  * duplicate authentication reads.
  */
 final class InProcessMvcControlTransport implements ControlTransport {
+
+    private static final Duration ASYNC_TIMEOUT = Duration.ofSeconds(55);
+    private static final String ACCEPT_JSON = "application/json";
+    private static final String ACCEPT_NDJSON = "application/x-ndjson, application/json";
 
     private final DispatcherServlet dispatcherServlet;
     private final ServletContext servletContext;
@@ -62,7 +74,7 @@ final class InProcessMvcControlTransport implements ControlTransport {
 
     @Override
     public ControlResponse get(String path) {
-        return dispatch("GET", path, null, null);
+        return dispatch("GET", path, null, null, ACCEPT_JSON, false);
     }
 
     @Override
@@ -73,12 +85,18 @@ final class InProcessMvcControlTransport implements ControlTransport {
     @Override
     public ControlResponse post(String path, Object body, RequestBudget budget, String expectedContentHash) {
         Objects.requireNonNull(budget, "budget");
-        return dispatch("POST", path, body, expectedContentHash);
+        return dispatch("POST", path, body, expectedContentHash, ACCEPT_JSON, false);
+    }
+
+    @Override
+    public ControlResponse postNdjson(String path, Object body, RequestBudget budget) {
+        Objects.requireNonNull(budget, "budget");
+        return dispatch("POST", path, body, null, ACCEPT_NDJSON, true);
     }
 
     @Override
     public ControlResponse delete(String path, String expectedContentHash) {
-        return dispatch("DELETE", path, null, expectedContentHash);
+        return dispatch("DELETE", path, null, expectedContentHash, ACCEPT_JSON, false);
     }
 
     @Override
@@ -87,7 +105,13 @@ final class InProcessMvcControlTransport implements ControlTransport {
                 "Storage lifecycle operations are not exposed on HTTP MCP transports: " + operationId);
     }
 
-    private ControlResponse dispatch(String method, String path, Object body, String expectedContentHash) {
+    private ControlResponse dispatch(
+            String method,
+            String path,
+            Object body,
+            String expectedContentHash,
+            String accept,
+            boolean ndjson) {
         Objects.requireNonNull(path, "path");
         if (!path.startsWith("/api/") && !"/version".equals(path)) {
             throw new IllegalArgumentException("unsupported in-process control path: " + path);
@@ -98,12 +122,47 @@ final class InProcessMvcControlTransport implements ControlTransport {
                     ? new byte[0]
                     : JsonWriter.write(body).getBytes(StandardCharsets.UTF_8);
             SyntheticRequest request = new SyntheticRequest(
-                    servletContext, method, path, payload, body != null, expectedContentHash);
+                    servletContext, method, path, payload, body != null, expectedContentHash, accept);
             SyntheticResponse response = new SyntheticResponse();
+            request.bindDefaultResponse(response);
             dispatcherServlet.service(request, response);
-            return decode(response.getStatus(), response.bodyAsString());
+            if (request.isAsyncStarted() && !finishAsyncDispatch(request, response)) {
+                return new ControlResponse.Unreachable();
+            }
+            return ndjson
+                    ? decodeNdjson(response.getStatus(), response.bodyAsString())
+                    : decode(response.getStatus(), response.bodyAsString());
         } catch (ServletException | IOException failure) {
             return new ControlResponse.Unreachable();
+        }
+    }
+
+    private boolean finishAsyncDispatch(SyntheticRequest request, SyntheticResponse response)
+            throws ServletException, IOException {
+        SyntheticAsyncContext asyncContext = request.currentAsyncContext();
+        if (asyncContext == null) {
+            return true;
+        }
+        try {
+            if (!asyncContext.await(ASYNC_TIMEOUT)) {
+                asyncContext.notifyTimeout();
+                asyncContext.complete();
+                return false;
+            }
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            asyncContext.notifyError(interrupted);
+            asyncContext.complete();
+            return false;
+        }
+        try {
+            if (asyncContext.isDispatched()) {
+                request.beginAsyncDispatch();
+                dispatcherServlet.service(request, response);
+            }
+            return true;
+        } finally {
+            asyncContext.complete();
         }
     }
 
@@ -131,6 +190,30 @@ final class InProcessMvcControlTransport implements ControlTransport {
         if (status >= 200 && status < 300) {
             return new ControlResponse.Success(status, body);
         }
+        return decodeRejected(status, body);
+    }
+
+    static ControlResponse decodeNdjson(int status, String rawBody) {
+        if (status < 200 || status >= 300) {
+            return decode(status, rawBody);
+        }
+        if (rawBody == null || rawBody.isBlank()) {
+            return new ControlResponse.Success(status, List.of());
+        }
+        List<Object> lines = new ArrayList<>();
+        try {
+            for (String line : rawBody.split("\\R")) {
+                if (!line.isBlank()) {
+                    lines.add(JsonReader.parse(line));
+                }
+            }
+        } catch (RuntimeException malformed) {
+            return new ControlResponse.Unreachable();
+        }
+        return new ControlResponse.Success(status, List.copyOf(lines));
+    }
+
+    private static ControlResponse decodeRejected(int status, Object body) {
         Map<?, ?> object = body instanceof Map<?, ?> map ? map : Map.of();
         String code = object.get("code") instanceof String value ? value : "";
         String message = object.get("message") instanceof String value
@@ -191,10 +274,14 @@ final class InProcessMvcControlTransport implements ControlTransport {
         private final Map<String, String[]> parameters;
         private final Map<String, List<String>> headers = new LinkedHashMap<>();
         private final Map<String, String> headerNames = new LinkedHashMap<>();
-        private final Map<String, Object> attributes = new LinkedHashMap<>();
+        private final Map<String, Object> attributes = new ConcurrentHashMap<>();
         private final byte[] body;
         private final String contentType;
         private String characterEncoding = StandardCharsets.UTF_8.name();
+        private volatile ServletResponse defaultResponse;
+        private volatile DispatcherType dispatcherType = DispatcherType.REQUEST;
+        private volatile boolean asyncStarted;
+        private volatile SyntheticAsyncContext asyncContext;
 
         private SyntheticRequest(
                 ServletContext servletContext,
@@ -202,7 +289,8 @@ final class InProcessMvcControlTransport implements ControlTransport {
                 String fullPath,
                 byte[] body,
                 boolean hasJsonBody,
-                String expectedContentHash) {
+                String expectedContentHash,
+                String accept) {
             this.servletContext = servletContext;
             this.method = method;
             int queryIndex = fullPath.indexOf('?');
@@ -211,7 +299,7 @@ final class InProcessMvcControlTransport implements ControlTransport {
             this.parameters = parseQuery(queryString);
             this.body = body;
             this.contentType = hasJsonBody ? "application/json; charset=UTF-8" : null;
-            addHeader("Accept", "application/json");
+            addHeader("Accept", accept);
             addHeader("Accept-Language", "en");
             if (hasJsonBody) {
                 addHeader("Content-Type", contentType);
@@ -220,6 +308,23 @@ final class InProcessMvcControlTransport implements ControlTransport {
             if (expectedContentHash != null) {
                 addHeader("If-Match", "\"" + expectedContentHash + "\"");
             }
+        }
+
+        private void bindDefaultResponse(ServletResponse response) {
+            this.defaultResponse = response;
+        }
+
+        private SyntheticAsyncContext currentAsyncContext() {
+            return asyncContext;
+        }
+
+        private void beginAsyncDispatch() {
+            this.dispatcherType = DispatcherType.ASYNC;
+            this.asyncStarted = false;
+        }
+
+        private void clearAsyncStarted() {
+            this.asyncStarted = false;
         }
 
         private void addHeader(String name, String value) {
@@ -305,7 +410,7 @@ final class InProcessMvcControlTransport implements ControlTransport {
         @Override public Part getPart(String name) { return null; }
         @Override public <T extends HttpUpgradeHandler> T upgrade(Class<T> handlerClass) { throw new UnsupportedOperationException(); }
 
-        @Override public Object getAttribute(String name) { return attributes.get(name); }
+        @Override public Object getAttribute(String name) { return name == null ? null : attributes.get(name); }
         @Override public Enumeration<String> getAttributeNames() { return Collections.enumeration(attributes.keySet()); }
         @Override public String getCharacterEncoding() { return characterEncoding; }
         @Override public void setCharacterEncoding(String env) { this.characterEncoding = env; }
@@ -346,13 +451,20 @@ final class InProcessMvcControlTransport implements ControlTransport {
         @Override public String getRemoteAddr() { return "127.0.0.1"; }
         @Override public String getRemoteHost() { return "127.0.0.1"; }
         @Override public void setAttribute(String name, Object o) {
+            if (name == null) {
+                return;
+            }
             if (o == null) {
                 attributes.remove(name);
             } else {
                 attributes.put(name, o);
             }
         }
-        @Override public void removeAttribute(String name) { attributes.remove(name); }
+        @Override public void removeAttribute(String name) {
+            if (name != null) {
+                attributes.remove(name);
+            }
+        }
         @Override public Locale getLocale() { return Locale.ENGLISH; }
         @Override public Enumeration<Locale> getLocales() { return Collections.enumeration(List.of(Locale.ENGLISH)); }
         @Override public boolean isSecure() { return false; }
@@ -362,12 +474,22 @@ final class InProcessMvcControlTransport implements ControlTransport {
         @Override public String getLocalAddr() { return "127.0.0.1"; }
         @Override public int getLocalPort() { return 80; }
         @Override public ServletContext getServletContext() { return servletContext; }
-        @Override public AsyncContext startAsync() { throw new UnsupportedOperationException(); }
-        @Override public AsyncContext startAsync(ServletRequest req, ServletResponse res) { throw new UnsupportedOperationException(); }
-        @Override public boolean isAsyncStarted() { return false; }
-        @Override public boolean isAsyncSupported() { return false; }
-        @Override public AsyncContext getAsyncContext() { throw new IllegalStateException(); }
-        @Override public DispatcherType getDispatcherType() { return DispatcherType.REQUEST; }
+        @Override public AsyncContext startAsync() { return startAsync(this, defaultResponse); }
+        @Override public AsyncContext startAsync(ServletRequest req, ServletResponse res) {
+            SyntheticAsyncContext context = new SyntheticAsyncContext(this, req, res);
+            this.asyncContext = context;
+            this.asyncStarted = true;
+            return context;
+        }
+        @Override public boolean isAsyncStarted() { return asyncStarted; }
+        @Override public boolean isAsyncSupported() { return true; }
+        @Override public AsyncContext getAsyncContext() {
+            if (asyncContext == null) {
+                throw new IllegalStateException("Async mode has not been started");
+            }
+            return asyncContext;
+        }
+        @Override public DispatcherType getDispatcherType() { return dispatcherType; }
         @Override public String getRequestId() { return "in-process-mcp"; }
         @Override public String getProtocolRequestId() { return ""; }
 
@@ -382,19 +504,132 @@ final class InProcessMvcControlTransport implements ControlTransport {
         }
     }
 
+    private static final class SyntheticAsyncContext implements AsyncContext {
+        private final SyntheticRequest owner;
+        private final ServletRequest request;
+        private final ServletResponse response;
+        private final List<AsyncListener> listeners = new CopyOnWriteArrayList<>();
+        private final CountDownLatch done = new CountDownLatch(1);
+        private final AtomicBoolean dispatched = new AtomicBoolean();
+        private final AtomicBoolean completed = new AtomicBoolean();
+        private volatile long timeoutMillis = ASYNC_TIMEOUT.toMillis();
+
+        private SyntheticAsyncContext(SyntheticRequest owner, ServletRequest request, ServletResponse response) {
+            this.owner = owner;
+            this.request = request;
+            this.response = response;
+        }
+
+        private boolean await(Duration timeout) throws InterruptedException {
+            return done.await(Math.max(1L, timeout.toMillis()), TimeUnit.MILLISECONDS);
+        }
+
+        private boolean isDispatched() {
+            return dispatched.get();
+        }
+
+        private void notifyTimeout() {
+            AsyncEvent event = new AsyncEvent(this, request, response);
+            for (AsyncListener listener : listeners) {
+                try {
+                    listener.onTimeout(event);
+                } catch (IOException ignored) {
+                    // Best-effort notification to allow remaining listeners to release resources.
+                }
+            }
+        }
+
+        private void notifyError(Throwable failure) {
+            AsyncEvent event = new AsyncEvent(this, request, response, failure);
+            for (AsyncListener listener : listeners) {
+                try {
+                    listener.onError(event);
+                } catch (IOException ignored) {
+                    // Best-effort notification to allow remaining listeners to release resources.
+                }
+            }
+        }
+
+        @Override public ServletRequest getRequest() { return request; }
+        @Override public ServletResponse getResponse() { return response; }
+        @Override public boolean hasOriginalRequestAndResponse() { return request == owner; }
+
+        @Override
+        public void dispatch() {
+            dispatched.set(true);
+            done.countDown();
+        }
+
+        @Override
+        public void dispatch(String path) {
+            dispatch();
+        }
+
+        @Override
+        public void dispatch(ServletContext context, String path) {
+            dispatch();
+        }
+
+        @Override
+        public void complete() {
+            if (!completed.compareAndSet(false, true)) {
+                return;
+            }
+            owner.clearAsyncStarted();
+            AsyncEvent event = new AsyncEvent(this, request, response);
+            for (AsyncListener listener : listeners) {
+                try {
+                    listener.onComplete(event);
+                } catch (IOException ignored) {
+                    // Continue notifying all completion listeners so sessions always close.
+                }
+            }
+            done.countDown();
+        }
+
+        @Override
+        public void start(Runnable run) {
+            Thread.ofVirtual().name("in-process-mcp-async").start(run);
+        }
+
+        @Override
+        public void addListener(AsyncListener listener) {
+            if (listener != null) {
+                listeners.add(listener);
+            }
+        }
+
+        @Override
+        public void addListener(AsyncListener listener, ServletRequest servletRequest, ServletResponse servletResponse) {
+            addListener(listener);
+        }
+
+        @Override
+        public <T extends AsyncListener> T createListener(Class<T> clazz) throws ServletException {
+            try {
+                return clazz.getDeclaredConstructor().newInstance();
+            } catch (ReflectiveOperationException failure) {
+                throw new ServletException("Unable to instantiate AsyncListener: " + clazz.getName(), failure);
+            }
+        }
+
+        @Override public void setTimeout(long timeout) { this.timeoutMillis = timeout; }
+        @Override public long getTimeout() { return timeoutMillis; }
+    }
+
     private static final class SyntheticResponse implements HttpServletResponse {
         private final ByteArrayOutputStream buffer = new ByteArrayOutputStream();
         private final Map<String, List<String>> headers = new LinkedHashMap<>();
         private final Map<String, String> headerNames = new LinkedHashMap<>();
-        private int status = 200;
-        private String contentType;
-        private String characterEncoding = StandardCharsets.UTF_8.name();
-        private Locale locale = Locale.ENGLISH;
+        private volatile int status = 200;
+        private volatile String contentType;
+        private volatile String characterEncoding = StandardCharsets.UTF_8.name();
+        private volatile Locale locale = Locale.ENGLISH;
         private PrintWriter writer;
         private ServletOutputStream outputStream;
-        private boolean committed;
+        private volatile boolean committed;
 
-        String bodyAsString() {
+        synchronized String bodyAsString() {
             if (writer != null) {
                 writer.flush();
             }
@@ -462,22 +697,30 @@ final class InProcessMvcControlTransport implements ControlTransport {
         @Override public String getContentType() { return contentType; }
 
         @Override
-        public ServletOutputStream getOutputStream() {
+        public synchronized ServletOutputStream getOutputStream() {
             if (outputStream == null) {
                 outputStream = new ServletOutputStream() {
                     @Override public boolean isReady() { return true; }
                     @Override public void setWriteListener(WriteListener writeListener) { throw new UnsupportedOperationException(); }
-                    @Override public void write(int b) { buffer.write(b); }
-                    @Override public void write(byte[] b, int off, int len) { buffer.write(b, off, len); }
+                    @Override public void write(int b) {
+                        synchronized (SyntheticResponse.this) {
+                            buffer.write(b);
+                        }
+                    }
+                    @Override public void write(byte[] b, int off, int len) {
+                        synchronized (SyntheticResponse.this) {
+                            buffer.write(b, off, len);
+                        }
+                    }
                 };
             }
             return outputStream;
         }
 
         @Override
-        public PrintWriter getWriter() {
+        public synchronized PrintWriter getWriter() {
             if (writer == null) {
-                writer = new PrintWriter(new OutputStreamWriter(buffer, StandardCharsets.UTF_8), true);
+                writer = new PrintWriter(new OutputStreamWriter(getOutputStream(), StandardCharsets.UTF_8), true);
             }
             return writer;
         }

@@ -77,12 +77,12 @@ class HostedMcpReadExtensionsTest {
                 credential(listBody, "tools/list", null, List.of("workload:read")));
         assertThat(readList.statusCode()).isEqualTo(200);
         List<String> readNames = toolNames(readList);
-        assertThat(readNames).hasSize(21)
+        assertThat(readNames).hasSize(22)
                 .contains(
                         "source_list", "source_get", "source_profile_list", "source_schema",
                         "connector_list", "connector_get",
                         "data_browser_collections", "data_browser_find", "data_browser_stats",
-                        "pipeline_list", "pipeline_get",
+                        "pipeline_list", "pipeline_get", "pipeline_preview",
                         "pipeline_draft_list", "pipeline_draft_get", "pipeline_draft_preview",
                         "pipeline_start_checks", "pipeline_status", "pipeline_metrics",
                         "pipeline_snapshot", "pipeline_logs", "pipeline_metrics_history", "pipeline_explain")
@@ -95,7 +95,7 @@ class HostedMcpReadExtensionsTest {
                 credential(listBody, "tools/list", null, List.of("workload:read", "workload:write")));
         assertThat(writeList.statusCode()).isEqualTo(200);
         List<String> writeNames = toolNames(writeList);
-        assertThat(writeNames).hasSize(26)
+        assertThat(writeNames).hasSize(27)
                 .containsAll(readNames)
                 .contains("source_create", "source_update",
                         "pipeline_draft_create", "pipeline_draft_replace", "pipeline_draft_publish")
@@ -106,6 +106,7 @@ class HostedMcpReadExtensionsTest {
                 Map.entry("source_schema", Map.of("id", "orders")),
                 Map.entry("connector_list", Map.of()),
                 Map.entry("data_browser_find", Map.of("sourceId", "orders", "collection", "users")),
+                Map.entry("pipeline_preview", Map.of("pipelineId", "sync_orders", "rootLimit", 5)),
                 Map.entry("pipeline_status", Map.of("id", "sync_orders")),
                 Map.entry("pipeline_explain", Map.of("id", "sync_orders")))) {
             byte[] callBody = json.writeValueAsBytes(Map.of(

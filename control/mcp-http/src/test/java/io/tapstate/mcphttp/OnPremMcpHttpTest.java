@@ -111,24 +111,24 @@ class OnPremMcpHttpTest {
                 READ_TOKEN, null, "application/json");
         assertThat(ping.statusCode()).isEqualTo(200);
 
-        // Read-only token lists 21 read tools only.
+        // Read-only token lists 22 read tools only.
         HttpResponse<String> readList = post(
                 "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\"}",
                 READ_TOKEN, "2025-11-25", "application/json");
         assertThat(readList.statusCode()).isEqualTo(200);
         List<String> readTools = toolNames(readList);
-        assertThat(readTools).hasSize(21)
-                .contains("source_schema", "source_list", "connector_list", "pipeline_status", "data_browser_find")
+        assertThat(readTools).hasSize(22)
+                .contains("source_schema", "source_list", "connector_list", "pipeline_preview", "pipeline_status", "data_browser_find")
                 .doesNotContain("source_discover_schema", "artifact_apply", "pipeline_start", "storage_status", "token_create");
 
-        // Write token lists 30 remote-safe read + write tools.
+        // Write token lists 31 remote-safe read + write tools.
         HttpResponse<String> writeList = post(
                 "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/list\"}",
                 WRITE_TOKEN, "2025-11-25", "application/json");
         assertThat(writeList.statusCode()).isEqualTo(200);
         List<String> writeTools = toolNames(writeList);
-        assertThat(writeTools).hasSize(30)
-                .contains("source_schema", "source_discover_schema", "artifact_apply", "pipeline_start")
+        assertThat(writeTools).hasSize(31)
+                .contains("source_schema", "source_discover_schema", "artifact_apply", "pipeline_preview", "pipeline_start")
                 .doesNotContain("storage_status", "configuration_export", "token_create");
 
         // Admin token is clamped to WRITE and never sees admin or storage tools.
@@ -179,6 +179,24 @@ class OnPremMcpHttpTest {
         assertThat(LAST_BODY.get()).isInstanceOf(Map.class);
         Map<?, ?> posted = (Map<?, ?>) LAST_BODY.get();
         assertThat(((Map<?, ?>) posted.get("settings")).get("password")).isEqualTo("${PATH}");
+
+        // Read token calling pipeline_preview aggregates NDJSON preview output and never expands server env vars.
+        HttpResponse<String> previewResp = post(
+                """
+                {"jsonrpc":"2.0","id":15,"method":"tools/call","params":{
+                  "name":"pipeline_preview",
+                  "arguments":{"pipelineId":"orders","rootLimit":5,"drafts":[{"content":"expr: \\"${PATH}\\""}]}}}
+                """,
+                READ_TOKEN, "2025-11-25", "application/json");
+        assertThat(previewResp.statusCode()).isEqualTo(200);
+        assertThat(LAST_PATH.get()).isEqualTo("/api/artifacts:preview");
+        assertThat(LAST_BOUND_SCOPE.get()).isEqualTo(Scope.READ);
+        JsonNode previewResult = json.readTree(previewResp.body()).path("result");
+        assertThat(previewResult.path("isError").asBoolean()).isFalse();
+        assertThat(previewResult.path("structuredContent").path("status").asString()).isEqualTo("completed");
+        assertThat(previewResult.path("structuredContent").path("rowCount").asLong()).isEqualTo(1L);
+        assertThat(((Map<?, ?>) ((List<?>) ((Map<?, ?>) LAST_BODY.get()).get("drafts")).getFirst()).get("content"))
+                .isEqualTo("expr: \"${PATH}\"");
 
         // Unexpected unchecked exception is scrubbed to -32603 + correlationId without message leakage.
         NEXT_ERROR.set(new IllegalStateException("secret-db-password-marker"));
@@ -377,6 +395,26 @@ class OnPremMcpHttpTest {
                 @Override
                 public ControlResponse post(String path, Object body, RequestBudget budget, String expectedContentHash) {
                     return handle(path, body);
+                }
+
+                @Override
+                public ControlResponse postNdjson(String path, Object body, RequestBudget budget) {
+                    LAST_PATH.set(path);
+                    LAST_BODY.set(body);
+                    return new ControlResponse.Success(200, List.of(
+                            Map.of("runId", "op-run-1", "candidateHash", "op-hash-1", "seq", 0L,
+                                    "kind", "run.accepted", "payload", Map.of("pipelineId", "orders", "rootLimit", 5)),
+                            Map.of("runId", "op-run-1", "candidateHash", "op-hash-1", "seq", 1L,
+                                    "kind", "result.completed", "payload", Map.of(
+                                            "format", "logical-json",
+                                            "documents", List.of(Map.of("id", 1L)),
+                                            "logicalDocuments", List.of(Map.of("id", 1L)),
+                                            "complete", true,
+                                            "rowCount", 1L,
+                                            "rootRows", 1L,
+                                            "truncated", false)),
+                            Map.of("runId", "op-run-1", "candidateHash", "op-hash-1", "seq", 2L,
+                                    "kind", "run.completed", "payload", Map.of("rowCount", 1L))));
                 }
 
                 @Override

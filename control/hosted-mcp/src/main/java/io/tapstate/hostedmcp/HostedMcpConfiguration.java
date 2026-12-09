@@ -2,11 +2,13 @@ package io.tapstate.hostedmcp;
 
 import io.modelcontextprotocol.common.McpTransportContext;
 import io.modelcontextprotocol.json.jackson3.JacksonMcpJsonMapper;
+import io.modelcontextprotocol.json.schema.JsonSchemaValidator;
 import io.modelcontextprotocol.server.McpServer;
 import io.modelcontextprotocol.server.McpStatelessSyncServer;
 import io.modelcontextprotocol.server.transport.HttpServletStatelessServerTransport;
 import io.tapstate.control.core.ControlError;
 import io.tapstate.control.core.ListBounds;
+import io.tapstate.core.common.JsonWriter;
 import io.tapstate.core.common.TapstateException;
 import java.time.Clock;
 import java.time.Duration;
@@ -34,6 +36,14 @@ import tools.jackson.databind.json.JsonMapper;
 @Configuration(proxyBeanMethods = false)
 public class HostedMcpConfiguration {
     static final Duration JWKS_HTTP_TIMEOUT = Duration.ofSeconds(3);
+    static final Duration REQUEST_TIMEOUT = Duration.ofSeconds(60);
+
+    // Explicit validator avoids MCP SDK's DefaultJsonSchemaValidator (networknt 2.x), keeping
+    // the server independent of test-scope schema validators while HostedMcpOperations and
+    // McpOperationExecutor enforce strict coded input validation.
+    private static final JsonSchemaValidator PASSTHROUGH_SCHEMA_VALIDATOR = (schema, data) ->
+            JsonSchemaValidator.ValidationResponse.asValid(
+                    data == null ? null : data instanceof String json ? json : JsonWriter.write(data));
 
     @Bean
     HostedMcpCredentialVerifier hostedMcpCredentials(HostedMcpTrust trust) {
@@ -90,7 +100,10 @@ public class HostedMcpConfiguration {
             @Qualifier("hostedMcpReadTransport") HttpServletStatelessServerTransport transport,
             HostedMcpTools tools) {
         return McpServer.sync(transport).serverInfo("tapstate-hosted", "1")
-                .requestTimeout(Duration.ofSeconds(20))
+                .jsonMapper(new JacksonMcpJsonMapper(JsonMapper.builder().build()))
+                .jsonSchemaValidator(PASSTHROUGH_SCHEMA_VALIDATOR)
+                .validateToolInputs(false)
+                .requestTimeout(REQUEST_TIMEOUT)
                 .immediateExecution(true)
                 .tools(tools.specifications(false)).build();
     }
@@ -100,7 +113,10 @@ public class HostedMcpConfiguration {
             @Qualifier("hostedMcpWriteTransport") HttpServletStatelessServerTransport transport,
             HostedMcpTools tools) {
         return McpServer.sync(transport).serverInfo("tapstate-hosted", "1")
-                .requestTimeout(Duration.ofSeconds(20))
+                .jsonMapper(new JacksonMcpJsonMapper(JsonMapper.builder().build()))
+                .jsonSchemaValidator(PASSTHROUGH_SCHEMA_VALIDATOR)
+                .validateToolInputs(false)
+                .requestTimeout(REQUEST_TIMEOUT)
                 .immediateExecution(true)
                 .tools(tools.specifications(true)).build();
     }

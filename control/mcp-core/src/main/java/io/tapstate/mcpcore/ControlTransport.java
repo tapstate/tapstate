@@ -20,6 +20,11 @@ public interface ControlTransport {
         return post(path, body, budget, null);
     }
 
+    /** Posts a JSON body to an NDJSON endpoint and returns the decoded event list on success. */
+    default ControlResponse postNdjson(String path, Object body, RequestBudget budget) {
+        return post(path, body, budget, null);
+    }
+
     /** Optional hook for storage/configuration operations supported only by local sidecar transports. */
     default ControlResponse executeStorage(String operationId, Map<String, Object> arguments) {
         throw new TapstateException(

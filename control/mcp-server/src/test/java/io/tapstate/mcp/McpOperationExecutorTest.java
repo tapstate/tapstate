@@ -32,6 +32,143 @@ import static org.assertj.core.api.Assertions.assertThat;
 class McpOperationExecutorTest {
 
     @Test
+    void pipelinePreviewAggregatesNdjsonStreamResolvesAppliedPipelinesAndNeverExpandsDraftEnvVars() throws Exception {
+        List<String> paths = Collections.synchronizedList(new ArrayList<>());
+        AtomicReference<Map<?, ?>> lastPosted = new AtomicReference<>();
+        AtomicReference<String> mode = new AtomicReference<>("success");
+        HttpServer server = server(exchange -> {
+            String path = exchange.getRequestURI().getPath();
+            paths.add(exchange.getRequestMethod() + " " + path);
+            if ("GET".equals(exchange.getRequestMethod()) && "/api/artifacts/applied_orders".equals(path)) {
+                answer(exchange, 200, """
+                        {"id":"applied_orders","kind":"pipeline","canonicalForm":"version: tapstate/v1\\nkind: pipeline\\nid: applied_orders\\n","contentHash":"abc"}
+                        """);
+                return;
+            }
+            if ("GET".equals(exchange.getRequestMethod()) && "/api/artifacts/not_a_pipeline".equals(path)) {
+                answer(exchange, 200, """
+                        {"id":"not_a_pipeline","kind":"source","canonicalForm":"version: tapstate/v1\\nkind: source\\nid: not_a_pipeline\\n","contentHash":"abc"}
+                        """);
+                return;
+            }
+            if ("GET".equals(exchange.getRequestMethod()) && "/api/artifacts/missing_pipeline".equals(path)) {
+                answer(exchange, 404, "");
+                return;
+            }
+            if ("POST".equals(exchange.getRequestMethod()) && "/api/artifacts:preview".equals(path)) {
+                assertThat(exchange.getRequestHeaders().getFirst("Accept"))
+                        .contains("application/x-ndjson");
+                lastPosted.set((Map<?, ?>) JsonReader.parse(
+                        new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8)));
+                String ndjson = switch (mode.get()) {
+                    case "failed" -> """
+                            {"runId":"run-2","candidateHash":"hash-2","seq":0,"kind":"run.accepted","payload":{"pipelineId":"orders","rootLimit":5,"consistency":"best-effort"}}
+                            {"runId":"run-2","candidateHash":"hash-2","seq":1,"kind":"run.failed","payload":{"code":"TS0140099","reason":"Preview refused safely","params":{"pipeline":"orders"}}}
+                            """;
+                    case "truncated" -> """
+                            {"runId":"run-3","candidateHash":"hash-3","seq":0,"kind":"run.accepted","payload":{"pipelineId":"orders","rootLimit":5,"consistency":"best-effort"}}
+                            """;
+                    default -> """
+                            {"runId":"run-1","candidateHash":"hash-1","seq":0,"kind":"run.accepted","payload":{"pipelineId":"orders","rootLimit":5,"consistency":"best-effort"}}
+                            {"runId":"run-1","candidateHash":"hash-1","seq":1,"kind":"compile.completed","payload":{"candidateHash":"hash-1","executionSpec":{"outputId":"orders_view","outputKind":"view","rootLimit":5,"consistency":"best-effort","pipeline":{"huge":"omitted"}}}}
+                            {"runId":"run-1","candidateHash":"hash-1","seq":2,"kind":"identity.completed","payload":{"targets":[{"table":"orders_view"}]}}
+                            {"runId":"run-1","candidateHash":"hash-1","seq":3,"kind":"sample.completed","payload":{"sampleId":"s-1","complete":true,"cacheHit":false,"rootRows":1,"inputRows":1}}
+                            {"runId":"run-1","candidateHash":"hash-1","seq":4,"kind":"step.completed","payload":{"nodeId":"filter_paid","inputRows":1,"outputRows":1,"samples":[{"id":1}]}}
+                            {"runId":"run-1","candidateHash":"hash-1","seq":5,"kind":"result.completed","payload":{"format":"logical-json","documents":[{"id":1,"total":42}],"logicalDocuments":[{"id":1,"total":42}],"complete":true,"rowCount":1,"rootRows":1,"truncated":false}}
+                            {"runId":"run-1","candidateHash":"hash-1","seq":6,"kind":"run.completed","payload":{"rowCount":1}}
+                            """;
+                };
+                byte[] bytes = ndjson.getBytes(StandardCharsets.UTF_8);
+                exchange.getResponseHeaders().set("Content-Type", "application/x-ndjson");
+                exchange.sendResponseHeaders(200, bytes.length);
+                exchange.getResponseBody().write(bytes);
+                exchange.close();
+                return;
+            }
+            answer(exchange, 404, "{}");
+        });
+        try (HttpControlClient client = new HttpControlClient(Duration.ofSeconds(10), Duration.ofSeconds(30))) {
+            McpOperationExecutor executor = new McpOperationExecutor(
+                    baseOf(server), "token", Map.of("SECRET_TOKEN", "do-not-expand"), client);
+
+            // Explicit drafts: aggregates NDJSON events and leaves ${SECRET_TOKEN} unexpanded.
+            McpResult explicit = executor.execute(ControlOperations.PIPELINE_PREVIEW, Map.of(
+                    "pipelineId", "orders",
+                    "outputId", "orders_view",
+                    "rootLimit", 5,
+                    "sampleId", "s-1",
+                    "drafts", List.of(Map.of("source", "p.tap.yml", "content", "expr: \"${SECRET_TOKEN}\""))));
+            assertThat(explicit.error()).isFalse();
+            assertThat(explicit.body())
+                    .containsEntry("status", "completed")
+                    .containsEntry("runId", "run-1")
+                    .containsEntry("pipelineId", "orders")
+                    .containsEntry("candidateHash", "hash-1")
+                    .containsEntry("outputId", "orders_view")
+                    .containsEntry("outputKind", "view")
+                    .containsEntry("rootLimit", 5)
+                    .containsEntry("consistency", "best-effort")
+                    .containsEntry("rowCount", 1L);
+            assertThat((List<?>) explicit.body().get("steps")).hasSize(1);
+            assertThat((List<?>) explicit.body().get("identities")).hasSize(1);
+            assertThat(((Map<?, ?>) explicit.body().get("result")).get("documents"))
+                    .isEqualTo(List.of(Map.of("id", 1L, "total", 42L)));
+            assertThat(JsonWriter.write(explicit.body())).doesNotContain("do-not-expand", "omitted");
+            List<?> sentDrafts = (List<?>) lastPosted.get().get("drafts");
+            assertThat(((Map<?, ?>) sentDrafts.getFirst()).get("content")).isEqualTo("expr: \"${SECRET_TOKEN}\"");
+
+            // Omitted drafts: resolves applied Pipeline via GET /api/artifacts/{pipelineId}.
+            McpResult applied = executor.execute(ControlOperations.PIPELINE_PREVIEW,
+                    Map.of("pipelineId", "applied_orders", "rootLimit", 5));
+            assertThat(applied.error()).isFalse();
+            assertThat(paths).contains("GET /api/artifacts/applied_orders", "POST /api/artifacts:preview");
+
+            // Missing applied Pipeline or non-pipeline resource returns clean coded MALFORMED_REQUEST.
+            McpResult missing = executor.execute(ControlOperations.PIPELINE_PREVIEW,
+                    Map.of("pipelineId", "missing_pipeline"));
+            assertThat(missing.error()).isTrue();
+            assertThat(missing.body()).containsEntry("code", "TS0210001");
+
+            McpResult wrongKind = executor.execute(ControlOperations.PIPELINE_PREVIEW,
+                    Map.of("pipelineId", "not_a_pipeline"));
+            assertThat(wrongKind.error()).isTrue();
+            assertThat(wrongKind.body()).containsEntry("code", "TS0210001");
+
+            // run.failed terminal event becomes isError=true with coded payload.
+            mode.set("failed");
+            McpResult failed = executor.execute(ControlOperations.PIPELINE_PREVIEW, Map.of(
+                    "pipelineId", "orders",
+                    "drafts", List.of(Map.of("content", "kind: pipeline"))));
+            assertThat(failed.error()).isTrue();
+            assertThat(failed.body())
+                    .containsEntry("code", "TS0140099")
+                    .containsEntry("message", "Preview refused safely")
+                    .containsEntry("runId", "run-2");
+
+            // Missing terminal event fails closed with INVALID_SERVER_RESPONSE.
+            mode.set("truncated");
+            McpResult truncated = executor.execute(ControlOperations.PIPELINE_PREVIEW, Map.of(
+                    "pipelineId", "orders",
+                    "drafts", List.of(Map.of("content", "kind: pipeline"))));
+            assertThat(truncated.error()).isTrue();
+            assertThat(truncated.body()).containsEntry("code", "TS0260003");
+
+            // Invalid arguments are refused locally with MALFORMED_REQUEST.
+            assertThat(executor.execute(ControlOperations.PIPELINE_PREVIEW,
+                    Map.of("pipelineId", "orders", "unknown", true)).body()).containsEntry("code", "TS0210001");
+            assertThat(executor.execute(ControlOperations.PIPELINE_PREVIEW,
+                    Map.of("pipelineId", "orders", "rootLimit", 0)).body()).containsEntry("code", "TS0210001");
+            assertThat(executor.execute(ControlOperations.PIPELINE_PREVIEW,
+                    Map.of("pipelineId", "orders", "rootLimit", 101)).body()).containsEntry("code", "TS0210001");
+            assertThat(executor.execute(ControlOperations.PIPELINE_PREVIEW,
+                    Map.of("pipelineId", "orders", "sampleId", "x".repeat(129))).body())
+                    .containsEntry("code", "TS0210001");
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
     void artifactWarningsAreReadableWithoutTurningSuccessfulOperationsIntoErrors() throws Exception {
         HttpServer server = server(exchange -> answer(exchange, 200, """
                 {"valid":true,"diagnostics":[],"outcomes":[{"id":"orders","change":"CREATED"}],
@@ -115,6 +252,13 @@ class McpOperationExecutorTest {
             } else if (exchange.getRequestURI().toString().equals("/api/sources?limit=50&offset=0")
                     || exchange.getRequestURI().toString().equals("/api/pipelines:artifacts?limit=50&offset=0")) {
                 answer(exchange, 200, "{\"items\":[]}");
+            } else if (exchange.getRequestURI().getPath().equals("/api/artifacts:preview")) {
+                byte[] bytes = "{\"runId\":\"r1\",\"candidateHash\":\"h1\",\"seq\":0,\"kind\":\"run.completed\",\"payload\":{\"rowCount\":0}}\n"
+                        .getBytes(StandardCharsets.UTF_8);
+                exchange.getResponseHeaders().set("Content-Type", "application/x-ndjson");
+                exchange.sendResponseHeaders(200, bytes.length);
+                exchange.getResponseBody().write(bytes);
+                exchange.close();
             } else {
                 answer(exchange, 200, "{}");
             }
@@ -158,6 +302,9 @@ class McpOperationExecutorTest {
                     Map.entry(ControlOperations.ARTIFACT_DELETE,
                             Map.of("id", "orders", "expectedContentHash", "a".repeat(64))),
                     Map.entry(ControlOperations.PIPELINE_LIST, Map.of()),
+                    Map.entry(ControlOperations.PIPELINE_PREVIEW, Map.of(
+                            "pipelineId", "orders",
+                            "drafts", List.of(Map.of("content", "version: tapstate/v1\nkind: pipeline\nid: orders\n")))),
                     Map.entry(ControlOperations.PIPELINE_START, pipeline),
                     Map.entry(ControlOperations.PIPELINE_START_CHECKS, Map.of("id", "orders", "intent", "rerun")),
                     Map.entry(ControlOperations.PIPELINE_STOP, stop),
@@ -204,6 +351,7 @@ class McpOperationExecutorTest {
                     "/api/connections/orders/test-result", "/api/connections:discover-schema",
                     "/api/connections/orders/schema", "/api/artifacts:validate", "/api/artifacts:apply",
                     "/api/artifacts/orders", "/api/pipelines:artifacts?limit=50&offset=0",
+                    "/api/artifacts:preview",
                     "/api/pipelines/orders:start", "/api/pipelines/orders/start-checks?intent=rerun",
                     "/api/pipelines/orders:stop",
                     "/api/pipelines/orders:pause", "/api/pipelines/orders:resume",

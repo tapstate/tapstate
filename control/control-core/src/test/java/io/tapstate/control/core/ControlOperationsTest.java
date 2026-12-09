@@ -318,7 +318,7 @@ class ControlOperationsTest {
                         "connection.test", "connection.test-result",
                         "connection.discover-schema", "connection.schema",
                         "artifact.validate", "artifact.apply", "artifact.delete", "artifact.get",
-                        "pipeline.list", "pipeline.start", "pipeline.stop", "pipeline.pause", "pipeline.resume",
+                        "pipeline.list", "pipeline.preview", "pipeline.start", "pipeline.stop", "pipeline.pause", "pipeline.resume",
                         // read-scoped, so a caller with no write capability sees why a start would stop
                         "pipeline.start-checks",
                         "pipeline.status",

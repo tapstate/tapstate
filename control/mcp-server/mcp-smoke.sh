@@ -124,6 +124,7 @@ try:
         "pipeline_logs",
         "pipeline_metrics",
         "pipeline_metrics_history",
+        "pipeline_preview",
         "pipeline_snapshot",
         "pipeline_start_checks",
         "pipeline_status",

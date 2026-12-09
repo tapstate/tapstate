@@ -340,9 +340,11 @@ public final class ControlOperations {
             "pipeline-draft.preview", Scope.READ, false, null,
             "Compile one Pipeline draft without publishing or changing the applied artifact.", CLI_AND_REST);
     public static final Operation PIPELINE_PREVIEW = new Operation(
-            "pipeline.preview", Scope.READ, false, null,
-            "Run a bounded preview of an uncommitted Pipeline candidate without writing a target or artifact.",
-            CLI_AND_REST);
+            "pipeline.preview", Scope.READ, false, ControlApiSchema.ref("pipeline.preview"),
+            "Run a bounded, read-only data preview of a Pipeline (applied or uncommitted drafts) without "
+                    + "writing to any target or mutating artifacts. Omit drafts to preview an applied "
+                    + "Pipeline by pipelineId, or pass drafts to preview unsaved tapstate/v1 YAML.",
+            Map.of(Frontend.CLI, Maturity.CURRENT, Frontend.REST, Maturity.CURRENT, Frontend.MCP, Maturity.CURRENT));
     public static final Operation PIPELINE_DRAFT_PUBLISH = new Operation(
             "pipeline-draft.publish", Scope.WRITE, true, null,
             "Compile and atomically publish one Pipeline draft after its revision and artifact checks.", CLI_AND_REST);
