@@ -57,11 +57,19 @@ public final class MongoStructureInspection {
     }
 
     static List<Difference> inspect(MongoDatabase database, List<Namespace> selected, MongoReadBudget budget) {
+        if (selected.isEmpty()) return List.of();
+        var names = selected.stream().map(Namespace::physicalName).toList();
+        return StoreIo.call(() -> inspect(database, selected, budget,
+                MongoCollectionMetadata.matching(budget.database(database), names, true)));
+    }
+
+    /** The owner may already have consumed the entire catalog when proving a physical inventory. */
+    static List<Difference> inspect(MongoDatabase database, List<Namespace> selected, MongoReadBudget budget,
+                                    List<Document> observed) {
         return StoreIo.call(() -> {
             if (selected.isEmpty()) return List.of();
-            var names = selected.stream().map(Namespace::physicalName).toList();
             var collections = new HashMap<String, Document>();
-            for (var row : MongoCollectionMetadata.matching(budget.database(database), names, true))
+            for (var row : observed)
                 collections.put(row.getString("name"), row);
             var differences = new ArrayList<Difference>();
             for (var namespace : selected) {

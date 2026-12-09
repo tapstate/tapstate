@@ -184,11 +184,11 @@ class HttpControlPlaneClientTest {
             assertThat(listed.pipelines()).hasSize(1);
             RemotePipeline pipeline = listed.pipelines().get(0);
             assertThat(pipeline.controllerClaim())
-                    .isEqualTo(new RemoteClaim("orders", "node-b", "boot-b", 3L, 7L, true));
+                    .isEqualTo(new RemoteClaim("orders", "node-b", "boot-b", 3L, 7L, true, 4L, null));
             assertThat(pipeline.captureClaims())
                     .as("a capture's ownership is its own, with its own generations and its own lease")
                     .containsExactly(
-                            new RemoteClaim("capture-f00d", "node-a", "boot-a", 1L, 1L, false));
+                            new RemoteClaim("capture-f00d", "node-a", "boot-a", 1L, 1L, false, 4L, null));
             assertThat(pipeline.measuredAt())
                     .as("read as a time, so a server that sent a number instead would be caught here "
                             + "rather than by a reader wondering why a placement has no moment")

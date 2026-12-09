@@ -105,6 +105,12 @@ public final class JoinDag {
                 plan, pipelineId, nodeId, factKeyColumns, dimensionRowKeyColumns,
                 Map.copyOf(sourceByOrdinal), stores, displaced, false, axes, chainsByOrdinal),
                 axes, chainsByOrdinal)));
+        long dimensions = sourceByOrdinal.size() - 1L;
+        // One recompute reads a bounded page window. During an input batch the driver keeps the
+        // input, primed mirror data and the old/new fact changelog for that batch only.
+        width.buffer(vertex, new io.tapstate.runtime.engine.VertexBufferBound(
+                (dimensions == 0 ? 0 : JoinDriver.DEFAULT_KEYS_PER_READ + ReverseIndex.DEFAULT_PAGE_SIZE) + dimensions + 1,
+                3 + Math.max(2, dimensions + 1), true));
         sourceByOrdinal.forEach((edge, source) -> {
             List<Vertex> producers = sourceUpstream.apply(declared.get(source));
             if (producers == null || producers.isEmpty()) {
@@ -131,6 +137,8 @@ public final class JoinDag {
         Vertex projection = width.sized(dag.newVertex(projecting, width.metaSupplier(projecting,
                 new JoinVertexSupplier(plan, pipelineId, nodeId, factKeyColumns, Map.of(), Map.of(), stores,
                         displaced, true, null, Map.of()))));
+        // Arrival list, mirror results, projected rows and the pending output copy.
+        width.buffer(projection, new io.tapstate.runtime.engine.VertexBufferBound(dimensions, 4, true));
         dag.edge(width.into(Edge.from(vertex, nextOutbound.applyAsInt(vertex)).to(projection), projecting,
                 (FunctionEx<Object, Object>) item -> item instanceof SettledPositions
                         ? SETTLED_POSITIONS_LANE : ((JoinUpdate) item).factKey()));
