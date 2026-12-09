@@ -1740,14 +1740,18 @@ class BenchmarkRunIT {
     private static BenchmarkNestLiveLatency.CountBoundary reconcileNestCount(BsonDocument entry, ControlPlane control,
             BenchmarkLatencyProbe probe, BenchmarkNestLiveLatency.Counter initial, String phase) {
         var boundary = new BenchmarkNestLiveLatency.CountBoundary[1];
-        waitFor(entry, "timestamped Nest " + phase + " counter at the confirmed root count", () -> {
-            var counter = BenchmarkNestLiveLatency.counter(control, PIPELINE);
-            var trace = probe.nestTraceBoundary();
-            if (trace == null || trace.rows() == 0 || !counter.matches(initial, trace)) return false;
-            boundary[0] = new BenchmarkNestLiveLatency.CountBoundary(counter, trace);
-            return true;
-        });
-        return boundary[0];
+        try {
+            waitFor(entry, "timestamped Nest " + phase + " counter at the confirmed root count", () -> {
+                var counter = BenchmarkNestLiveLatency.counter(control, PIPELINE);
+                var trace = probe.nestTraceBoundary();
+                boundary[0] = new BenchmarkNestLiveLatency.CountBoundary(counter, trace);
+                return trace != null && trace.rows() > 0 && counter.matches(initial, trace);
+            });
+            return boundary[0];
+        } catch (Limit timeout) {
+            throw new Limit(timeout.getMessage() + ". Initial counter " + initial
+                    + ", last observed boundary " + boundary[0]);
+        }
     }
 
     private static Map<String, Object> nestCounterFacts(BenchmarkNestLiveLatency.Counter counter) {
