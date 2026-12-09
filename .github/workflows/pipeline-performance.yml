@@ -126,7 +126,8 @@ jobs:
     needs: eligibility
     if: needs.eligibility.outputs.eligible == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    # Leave room for a rate-limit reset inside the shared run deadline.
+    timeout-minutes: 75
     permissions:
       contents: read
       actions: read
