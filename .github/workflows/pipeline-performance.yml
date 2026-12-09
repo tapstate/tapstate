@@ -277,10 +277,25 @@ jobs:
           path: ${{ env.STORE }}
           key: ${{ steps.seed.outputs.key }}
           lookup-only: true
-          fail-on-cache-miss: true
+      - name: Wait for the published Maven cache to become visible
+        if: steps.published.outputs.cache-hit != 'true'
+        run: |
+          remaining=$((SEED_STOP_AT - $(date +%s)))
+          if (( remaining <= 10 )); then
+            exit 124
+          fi
+          sleep 10
+      - name: Recheck the published Maven cache
+        id: published_retry
+        if: steps.published.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ env.STORE }}
+          key: ${{ steps.seed.outputs.key }}
+          lookup-only: true
       - name: Confirm the exact Maven cache is readable
         env:
-          CACHE_HIT: ${{ steps.published.outputs.cache-hit }}
+          CACHE_HIT: ${{ steps.published.outputs.cache-hit == 'true' || steps.published_retry.outputs.cache-hit == 'true' }}
         run: test "$CACHE_HIT" = 'true'
       - uses: actions/upload-artifact@v4
         if: always()
