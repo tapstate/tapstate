@@ -151,7 +151,7 @@ class LongRunningConnectionCommandTest {
         commandLine.setErr(new PrintWriter(output));
         Repl repl = new Repl(commandLine, workdir, client);
         repl.session().connect(List.of(base), base);
-        repl.session().authenticate("probe-token", "probe-user", null, List.of(base));
+        repl.session().authenticate("probe-token", "probe-user", null, List.of(base), "urn:tapstate:cluster:test-cluster");
         return repl;
     }
 

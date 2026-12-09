@@ -482,6 +482,7 @@ class ProcessObservationWriterTest {
             var views = mock(PipelineStoreViews.class);
             when(views.pipelineRateHistory(any(), any(), any())).thenReturn(destination);
             var ownership = mock(PipelineActuationOwnership.class);
+            when(ownership.finishStoppedRelease(any())).thenReturn(true);
             when(ownership.enterPass(any())).thenReturn(mock(PipelineActuationOwnership.Pass.class));
             var publisher = mock(ObservationPublisher.class);
             for (String pipeline : List.of("slow", "healthy")) {

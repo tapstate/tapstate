@@ -20,7 +20,7 @@ class ControlTailDiagnosticContractTest {
         codes.addAll(List.of(PositionError.values()));
         codes.addAll(List.of(MigrationError.values()));
         codes.addAll(List.of(RowValueError.values()));
-        assertThat(codes).hasSize(22);
+        assertThat(codes).hasSize(23);
         var catalog = MessageCatalog.bundled();
         for (var code : codes) {
             String domain = code instanceof ClusterError ? "cluster" : code instanceof ConnectorCatalogError ? "connector"
@@ -32,7 +32,9 @@ class ControlTailDiagnosticContractTest {
             code.placeholders().forEach(name -> params.put(name, "value-" + name));
             assertThat(code.severity()).isEqualTo(Severity.ERROR);
             assertThat(code.code()).matches("TS(?:03[789]|04[0123])(?!0000)[0-9]{4}");
-            assertThat(catalog.render(code.code(), params)).isEqualTo(catalog.render(legacy, params));
+            if (code != ClusterError.RECOVERY_CAPACITY_REFUSED) {
+                assertThat(catalog.render(code.code(), params)).isEqualTo(catalog.render(legacy, params));
+            }
             var messages = new HashSet<String>();
             for (var locale : List.of(Locale.ENGLISH, Locale.SIMPLIFIED_CHINESE, Locale.TRADITIONAL_CHINESE)) {
                 var text = catalog.render(code.code(), params, locale);

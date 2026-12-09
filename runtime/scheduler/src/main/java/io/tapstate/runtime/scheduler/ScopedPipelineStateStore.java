@@ -147,6 +147,23 @@ public final class ScopedPipelineStateStore implements StateStore, StateStore.St
         return committed(writeStore(original).transitionMetrics(id, epoch, next, at, transition));
     }
 
+    @Override public CasOutcome acceptResume(String id, long epoch, Instant at, ResumeMetrics.Transition metrics,
+            io.tapstate.spi.store.PendingPipelineResume resume) {
+        requirePipeline(id);
+        return committed(views.pipelineStates(scope, requireOriginalClaim(), requireActive)
+                .acceptResume(id, epoch, at, metrics, resume));
+    }
+
+    @Override public Optional<io.tapstate.spi.store.PendingPipelineResume> pendingResume(CheckpointDoc expected) {
+        var current = measured.get();
+        return current != null && current.state().equals(expected) ? Optional.ofNullable(current.resume()) : Optional.empty();
+    }
+
+    @Override public boolean acknowledgeResume(String id, io.tapstate.spi.store.PendingPipelineResume resume) {
+        requirePipeline(id);
+        return views.pipelineStates(scope, requireOriginalClaim(), requireActive).acknowledgeResume(id, resume);
+    }
+
     @Override public Optional<CheckpointDoc> read(String pipelineId) {
         requirePipeline(pipelineId);
         var store = views.pipelineStates(scope);

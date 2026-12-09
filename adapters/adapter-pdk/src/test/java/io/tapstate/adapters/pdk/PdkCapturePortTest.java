@@ -1810,6 +1810,88 @@ class PdkCapturePortTest {
                 .isPresent();
     }
 
+    @Test
+    void boundedCdcDeliversTheRequestedMaximumAsOneBatchWithTheOriginalPosition(@TempDir Path dir) throws Exception {
+        Path jar = Synthetic.positionedSource(dir, 1, PdkCapturePort.deliveryBatchSize());
+        var port = new PdkCapturePort(provisioner(jar, "synthetic.PositionedSource", null)).withBoundedDeliveries(true);
+        var positions = new CopyOnWriteArrayList<SourcePosition>();
+        var received = new CountDownLatch(1);
+        try (var sub = port.cdc(config("t1"), CaptureStart.present(), (rows, position) -> {
+            assertThat(rows).hasSize(1_000);
+            positions.add(position.orElseThrow());
+            received.countDown();
+        })) {
+            assertThat(received.await(5, TimeUnit.SECONDS)).isTrue();
+        }
+        assertThat(positions).hasSize(1);
+        var resumed = new java.util.concurrent.LinkedBlockingQueue<Object>();
+        try (var sub = port.cdc(config("t1"), CaptureStart.resume(positions.getFirst()),
+                (rows, position) -> resumed.add(rows.getFirst().after().get("id")))) {
+            assertThat(resumed.poll(5, TimeUnit.SECONDS)).isEqualTo("batch-9");
+        }
+    }
+
+    @Test
+    void boundedReadsRejectAnOversizedBatchBeforeAnyRowsOrPositionReachTheListener(@TempDir Path dir) throws Exception {
+        Path jar = Synthetic.positionedSource(dir, 1_001, 1_001);
+        var port = new PdkCapturePort(provisioner(jar, "synthetic.PositionedSource", null)).withBoundedDeliveries(true);
+        var batches = new java.util.concurrent.atomic.AtomicInteger();
+        var failures = new java.util.concurrent.LinkedBlockingQueue<Throwable>();
+        try (var sub = port.cdc(config("t1"), CaptureStart.present(), new CaptureListener() {
+            @Override public void onBatch(List<Envelope> rows, Optional<SourcePosition> position) { batches.incrementAndGet(); }
+            @Override public void onError(Throwable failure) { failures.add(failure); }
+        })) {
+            assertThat(failures.poll(5, TimeUnit.SECONDS)).isInstanceOfSatisfying(TapstateException.class,
+                    failure -> assertThat(failure.code()).isEqualTo(ConnectorError.PROJECTION_FAILED));
+            assertThat(batches.get()).isZero();
+        }
+        try (var rows = port.snapshot(config("t1"))) {
+            assertThatThrownBy(rows::hasNext).isInstanceOfSatisfying(TapstateException.class,
+                    failure -> assertThat(failure.code()).isEqualTo(ConnectorError.PROJECTION_FAILED));
+        }
+    }
+
+    @Test
+    void aSecondConnectorCallbackWaitsBeforeStagingAndCancellationReleasesBothCallbacks() throws Exception {
+        var delivery = new PdkCapturePort.CdcDelivery(true);
+        var staged = new CountDownLatch(1);
+        var secondStaged = new AtomicBoolean();
+        var firstStopped = new CountDownLatch(1);
+        var secondStopped = new CountDownLatch(1);
+        var hold = new CountDownLatch(1);
+        Thread first = new Thread(() -> {
+            try {
+                delivery.accept(() -> {
+                    staged.countDown();
+                    try { hold.await(); }
+                    catch (InterruptedException cancelled) { Thread.currentThread().interrupt(); }
+                });
+            } catch (CancellationException expected) { firstStopped.countDown(); }
+        });
+        Thread second = new Thread(() -> {
+            try { delivery.accept(() -> secondStaged.set(true)); }
+            catch (CancellationException expected) { secondStopped.countDown(); }
+        });
+        first.start();
+        try {
+            assertThat(staged.await(5, TimeUnit.SECONDS)).isTrue();
+            second.start();
+            long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while (second.getState() != Thread.State.WAITING && second.isAlive() && System.nanoTime() < until) Thread.yield();
+            assertThat(second.getState()).isEqualTo(Thread.State.WAITING);
+            assertThat(secondStaged).isFalse();
+            delivery.cancel();
+            assertThat(secondStopped.await(5, TimeUnit.SECONDS)).isTrue();
+            assertThat(firstStopped.await(5, TimeUnit.SECONDS)).isTrue();
+            assertThat(secondStaged).isFalse();
+        } finally {
+            delivery.cancel();
+            hold.countDown();
+            first.join(5_000);
+            second.join(5_000);
+        }
+    }
+
     // ---- testConnection / discoverSchema drive ---------------------------------------------------
 
     @Test

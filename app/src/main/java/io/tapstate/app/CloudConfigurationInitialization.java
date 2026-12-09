@@ -41,7 +41,7 @@ final class CloudConfigurationInitialization implements AutoCloseable {
         try {
             active();
             MongoConfigurationDomain retained;
-            try { retained = MongoConfigurationDomain.open(connection, cloud.clusterId()); }
+            try { retained = MongoConfigurationDomain.openForBusinessStartup(connection, cloud.clusterId()); }
             catch (TapstateException unavailable) { retained = null; }
             if (retained != null) {
                 stage = "resume-retained";

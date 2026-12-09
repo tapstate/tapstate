@@ -23,8 +23,14 @@ sealed interface ClusterMembersOutcome {
             String clusterId,
             Long topologyRevision,
             List<RemoteClusterMember> members,
-            List<RemotePipeline> pipelines)
+            List<RemotePipeline> pipelines,
+            RemoteClusterDetails details)
             implements ClusterMembersOutcome {
+        public Listed(String clusterId, Long topologyRevision, List<RemoteClusterMember> members,
+                List<RemotePipeline> pipelines) {
+            this(clusterId, topologyRevision, members, pipelines, null);
+        }
+
         public Listed {
             members = List.copyOf(members);
             pipelines = List.copyOf(pipelines);

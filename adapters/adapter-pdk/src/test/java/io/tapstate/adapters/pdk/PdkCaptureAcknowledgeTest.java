@@ -419,7 +419,7 @@ class PdkCaptureAcknowledgeTest {
     private Subscription open(Path jar, String simpleName, CaptureListener listener) {
         ConnectorRef ref = new ConnectorRef(List.of(jar), "synthetic." + simpleName, "2.0.8", null);
         PdkCapturePort port = new PdkCapturePort(connectorId -> ref, null,
-                PdkCapturePort.DEFAULT_PREFLIGHT_TIMEOUT, INTERVAL, clock::get);
+                PdkCapturePort.DEFAULT_PREFLIGHT_TIMEOUT, INTERVAL, clock::get).withBoundedDeliveries(true);
         return port.cdc(new CaptureConfig("demo", Map.of(), List.of("t1")), CaptureStart.present(), listener);
     }
 
