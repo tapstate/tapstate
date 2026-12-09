@@ -380,6 +380,71 @@ class ValidationLinearRulesTest {
         }
     }
 
+    @Test
+    void twoEmitsCompareTheSecondComputedAmountAgainstItsOwnPhysicalParent() {
+        var definition=declarations("""
+                transforms:
+                  - { id: computed, from: src.orders, type: map, fields: { total: '=after.qty * after.price' } }
+                  - id: fanout
+                    type: js
+                    from: computed
+                    script: 'function process(r,c){r.after.seq=1;c.emit(r);r.after.seq=2;c.emit(r);return null;}'
+                serve: { from: fanout, sync: [{ id: output, source: target, match_fields: [id, seq] }] }
+                """);
+        var table=new ValidationTaskSpec.Table("src","src",null,null,"orders","model","codec");
+        var pk=binding(List.of("id")).components();
+        var finalKey=List.of(pk.getFirst(),binding(List.of("seq")).components().getFirst());
+        var targetKey=new ValidationKeyBinding("result",finalKey,java.util.Set.of(),ROW);
+        var binding=new ValidationOperatorBinding(
+                new ValidationOperatorBinding.Side(ValidationOperatorBinding.Strategy.ORDERED_SCAN,pk,"1".repeat(64),"2".repeat(64)),
+                new ValidationOperatorBinding.Side(ValidationOperatorBinding.Strategy.ORDERED_SCAN,finalKey,"1".repeat(64),"2".repeat(64)),
+                finalKey.stream().map(field->new ValidationOperatorBinding.Component(ValidationOperatorBinding.Origin.FIELD,null,field)).toList(),
+                List.of(),List.of());
+        var mapping=new ValidationTaskSpec.Mapping("mapping",ValidationTaskSpec.OutputKind.SYNC,"output",table,table,null,binding);
+        var original=row(Map.of("id",7L,"qty",2L,"price",10L,"items",List.of(Map.of("code",5L))));
+        var expected=new java.util.ArrayList<ValidationValues.Row>();
+        for(long seq:List.of(1L,2L)){
+            var fields=new java.util.LinkedHashMap<String,Object>(original.fields());
+            fields.put("seq",seq);
+            fields.put("total",seq==1?20L:21L);
+            expected.add(row(fields));
+        }
+        try(var program=new ValidationReplay(definition,List.of("id"),"orders",()->{});
+            var expanded=new ValidationDerivedRows(new Cursor(List.of(original)),mapping,program::apply,()->{});
+            var merge=new ValidationOrderedMerge(new ValidationOrderedGroups("source",expanded,expanded::key,ROW.bytes()),
+                    new ValidationOrderedGroups("target",new Cursor(expected),row->{
+                        var key=((ValidationKeyBinding.Bound)targetKey.read(row)).key();
+                        return new ValidationOrderedGroups.Key(key,new ValidationPhysicalIdentity("target",null,null,"orders",
+                                List.of(List.of("id"),List.of("seq")),key));
+                    },ROW.bytes()))){
+            for(int seq=1;seq<=2;seq++)try(var pair=merge.next().orElseThrow()){
+                var root=pair.source().orElseThrow().key();
+                assertThat(root.physical().actualKey()).isEqualTo(key());
+                assertThat(root.comparison().parts().getLast()).isEqualTo(ValidationKey.Part.number(seq));
+                var observed=new ValidationObservation(observation().run(),new ValidationRoot("mapping","output",root.comparison(),List.of()),1);
+                var result=ValidationOperatorScan.check(observed,ValidationMethod.FULL_COLUMN,pair,
+                        new ValidationRootCheck.Limits(1048576,100,100,20,2),source->new ValidationRootReader.Source(
+                                new io.tapstate.runtime.engine.validation.ValidationRelationReader.Evaluation(ValidationRelationRows.Disposition.INCLUDED,
+                                        source.sampleValues(),Optional.of(source.key().physical())),List.of()),()->{},(values,check)->{
+                            check.comparisonRule("fanout");
+                            ValidationFieldCheck.check(observed,List.of(),values.source().working(),values.target().working(),
+                                    values.sourceSample(),values.targetSample(),Optional.empty(),String::equals,
+                                    new ValidationValueComparison.TraversalLimits(ROW,10000),check);
+                        });
+                assertThat(result.observedAgreement()).isEqualTo(seq==1);
+                if(seq==2){
+                    assertThat(result.operands()).singleElement().satisfies(fact->{
+                        assertThat(fact.finding().location().fieldPath()).containsExactly("total");
+                        assertThat(fact.source().value()).isEqualTo(20L);
+                        assertThat(fact.target().value()).isEqualTo(21L);
+                    });
+                    assertThat(result.samples().getFirst().source().orElseThrow().row().fields()).doesNotContainKeys("seq","total");
+                }
+            }
+            assertThat(merge.next()).isEmpty();
+        }
+    }
+
     private static ValidationKeyBinding binding(List<String> path) {
         return new ValidationKeyBinding("explicit-key", List.of(new ValidationKeyBinding.Component(path,
                 ValidationKey.Kind.EXACT_NUMBER, java.util.Set.of("exact-number"))), java.util.Set.of("json"), ROW);

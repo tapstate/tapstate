@@ -74,6 +74,33 @@ class ValidationSelectedDeclarationsTest {
         }
     }
 
+    @Test void directCountCanPinAnOrderedSourceWithoutChangingTheNativeTarget() {
+        var selected=ValidationSelectedDeclarations.preflight(inputs("serve: { from: input.orders, sync: [{ id: out, source: target }] }",false),
+                List.of(choice("orders")));
+        var draft=selected.mappings().getFirst().mapping();
+        var scope=org.mockito.Mockito.mock(NativeValidationMetadata.Scope.class);
+        org.mockito.Mockito.when(scope.declarations()).thenReturn(selected);
+        org.mockito.Mockito.when(scope.method()).thenReturn(io.tapstate.core.validation.ValidationMethod.COUNT);
+        var field=new io.tapstate.spi.store.SourceField("id","BIGINT",io.tapstate.core.common.TapstateType.INT64,null);
+        var model=new io.tapstate.spi.store.SourceTable("orders",List.of(field),List.of("id"),List.of());
+        var metadata=new io.tapstate.adapters.pdk.PdkValidationReads.Metadata(model,new io.tapstate.adapters.pdk.PdkValidationReads.Binding("bound","codec"));
+        org.mockito.Mockito.when(scope.operatorModel(draft.source())).thenReturn(new NativeValidationMetadata.Side(metadata,null,"a".repeat(64)));
+        var index=new io.tapstate.runtime.probe.ValidationEvaluation.Index(List.of("id"),true);
+        var target=new io.tapstate.runtime.probe.ValidationEvaluation.Input("TARGET","target","target_db",null,"orders",
+                "b".repeat(64),true,true,false,false,false,false,List.of(),"NATIVE_COUNT");
+        for (boolean current : List.of(true,false)) {
+            var source=new io.tapstate.runtime.probe.ValidationEvaluation.Input("SOURCE","input","source_db","source_schema","orders",
+                    "a".repeat(64),true,false,false,false,true,true,current?List.of(index):List.of(),"ORDERED_SCAN");
+            org.mockito.Mockito.when(scope.inputs(draft.mappingId())).thenReturn(List.of(source,target));
+            var compiled=ValidationOperatorCompiler.compile(scope,Map.of(),null,List.of(draft.mappingId()));
+            if (!current) { assertThat(compiled).isNull(); continue; }
+            var op=compiled.comparison().mappings().getFirst().operator();
+            assertThat(op.source().strategy().name()).isEqualTo("ORDERED_SCAN");
+            assertThat(op.target().strategy().name()).isEqualTo("NATIVE_COUNT");
+            assertThat(op.source().physicalKey().getFirst().path()).containsExactly("id");
+        }
+    }
+
     private static ValidationSelectedDeclarations.Choice choice(String table){return new ValidationSelectedDeclarations.Choice("mapping_"+table,"out","input",table);}
     private static ValidationTaskStore.DeclarationInputs inputs(String body,boolean extra){
         var input=new SourceResource("input",null,"fixture",Map.of("database","source_db","schema","source_schema","password","source-secret"),

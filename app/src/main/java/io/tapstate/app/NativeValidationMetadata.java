@@ -117,6 +117,7 @@ final class NativeValidationMetadata {
         try (var scope=new Scope(borrowed,clock.instant().plusSeconds(4),method)) {
             scope.selected=ValidationSelectedDeclarations.preflight(inputs,selections);
             scope.artifactStore=scope.selected.artifacts();
+            if(method==ValidationMethod.COUNT)scope.inspectDirectCounts(scope.selected.mappings());
             scope.inspectOperators(Map.of());
             var current=ValidationOperatorCompiler.compile(scope,confirmations,comparison,
                     selections.stream().map(ValidationSelectedDeclarations.Choice::mappingId).toList());
@@ -240,13 +241,21 @@ final class NativeValidationMetadata {
             var groups = new LinkedHashMap<String,Set<String>>();
             var byMapping = new LinkedHashMap<String,List<ValidationTaskSpec.Table>>();
             long bytes = 0;
-            for (var mapping : selected.operatorMappings()) {
+            var candidates=new ArrayList<>(selected.operatorMappings());
+            if(writesEnabled() && method==ValidationMethod.COUNT){
+                for(var direct:selected.mappings()) {
+                    var id=direct.mapping().mappingId();
+                    if (results.stream().noneMatch(result->result.id().equals(id) && result.source().countOperation()!=null
+                            && result.target().countOperation()!=null))candidates.add(direct.mapping());
+                }
+            }
+            for (var mapping : candidates) {
                 var output = selected.output(mapping.outputId());
                 if (!writesEnabled() && output.steps().values().stream().anyMatch(step -> step.body() instanceof io.tapstate.core.model.TransformBody.Js)) continue;
                 var tables = new LinkedHashSet<ValidationTaskSpec.Table>();
                 tables.add(physical(mapping.source()));
                 for (var route : output.routes()) {
-                    if (route.table() == null) continue;
+                    if (route.table() == null || output.steps().isEmpty()) continue;
                     var resource = StoredArtifacts.requireSource(artifactStore,route.source());
                     tables.add(physical(ValidationSelectedDeclarations.table(resource.id(),resource,route.table())));
                 }

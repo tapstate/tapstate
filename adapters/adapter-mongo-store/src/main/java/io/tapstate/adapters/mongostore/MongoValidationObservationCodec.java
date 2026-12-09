@@ -34,11 +34,28 @@ final class MongoValidationObservationCodec {
                 .append("samplesTruncated", check.samplesTruncated()).append("confirmation", "LOCAL_OBSERVATION");
     }
 
-    static Document operatorPayload(ValidationRootCheck check) {
+    static Document operatorPayload(ValidationRootCheck check,ValidationOperatorBinding binding) {
         return encode(check).append("evidenceVersion", 2).append("noSourceRow", check.noSourceRow()).append("sourceExhausted", check.noSourceRow())
                 .append("operands", check.operands().stream().map(fact -> new Document("finding", finding(fact.finding()))
                         .append("ruleStepId", fact.ruleStepId()).append("source", operand(fact.source()))
-                        .append("target", operand(fact.target()))).toList()).append("unboundMembers", List.of());
+                        .append("target", operand(fact.target()))).toList()).append("unboundMembers",
+                        check.unboundMembers().stream().map(member->unbound(member,binding)).toList());
+    }
+
+    private static Document unbound(ValidationRootCheck.UnboundMember member,ValidationOperatorBinding binding) {
+        String parent=null;
+        for(var ancestor:member.finding().location().scope().ancestors())
+            parent=relationId(binding,parent,ancestor.fieldPath());
+        return new Document("finding",finding(member.finding())).append("relationId",relationId(binding,parent,member.path()))
+                .append("position",member.position()).append("side",ValidationRootCheck.Side.TARGET.name())
+                .append("identity",identity(member.identity())).append("readId",member.readId());
+    }
+
+    private static String relationId(ValidationOperatorBinding binding,String parent,List<String> path) {
+        var matches=binding.relations().stream().filter(relation->Objects.equals(parent,relation.parentId())
+                && relation.path().equals(path)).toList();
+        if(matches.size()!=1)throw invalid();
+        return matches.getFirst().id();
     }
 
     private static Document operand(ValidationRootCheck.Operand operand) {
@@ -71,11 +88,12 @@ final class MongoValidationObservationCodec {
                 .append("multiplicity", finding.multiplicity().map(value -> new Document("occurrences", value.occurrences()).append("exact", value.exact())).orElse(null));
     }
     private static Document sample(ValidationRootCheck.SampledSide side) {
-        var identity = side.identity();
-        return new Document("identity", new Document("sourceId", identity.sourceId()).append("database", identity.database())
+        return new Document("identity",identity(side.identity())).append("readId",side.readId()).append("row",value(side.row().fields(),0));
+    }
+    private static Document identity(ValidationPhysicalIdentity identity) {
+        return new Document("sourceId", identity.sourceId()).append("database", identity.database())
                 .append("schema", identity.schema()).append("table", identity.table()).append("keyFields", identity.keyFields())
-                .append("actualKey", key(identity.actualKey())))
-                .append("readId", side.readId()).append("row", value(side.row().fields(), 0));
+                .append("actualKey", key(identity.actualKey()));
     }
     static Document value(Object value, int depth) {
         if (depth > 64) throw limit();

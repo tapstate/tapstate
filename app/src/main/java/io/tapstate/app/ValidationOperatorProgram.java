@@ -48,6 +48,12 @@ final class ValidationOperatorProgram {
             var binding = mapping.operator();
             if (binding == null) continue;
             var output = saved.mapping(mapping.mappingId());
+            if(output.steps().isEmpty() && binding.rules().isEmpty() && binding.relations().isEmpty() && binding.branches().isEmpty()
+                    && saved.original().task().settings().full().method()==ValidationMethod.COUNT){
+                requireSide(mapping.source(),binding.source(),artifacts);
+                requireSide(mapping.target(),binding.target(),artifacts);
+                continue;
+            }
             var expected = rules(output, task.dependencyHashes().get(task.pipelineId()));
             if(saved.original().task().settings().full().method()!=ValidationMethod.COUNT)
                 expected=confirmed(expected,UUID.fromString(binding.rules().getFirst().version()));

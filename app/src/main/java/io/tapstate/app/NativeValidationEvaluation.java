@@ -29,8 +29,9 @@ final class NativeValidationEvaluation implements ValidationEvaluationProbe {
             }
             ValidationTaskCompiler.Compiled compiled=!hasOperators&&canCompile
                     ?ValidationTaskCompiler.compileDeclaration(scope,confirmations,request.previous(),request.previousMethod()):null;
-            boolean enabled=hasOperators && scope.writesEnabled();
-            if(enabled && request.inspectMetadata() && canCompile)
+            boolean enabled=(hasOperators || countUnavailable || request.previous()!=null && request.previous().hasOperatorBindings())
+                    && scope.writesEnabled();
+            if(enabled && request.inspectMetadata() && (canCompile || countUnavailable) && (hasOperators || countUnavailable))
                 compiled=ValidationOperatorCompiler.compile(scope,confirmations,request.previous(),
                         request.choices().stream().map(ValidationEvaluation.Choice::mappingId).toList());
             if(enabled && !request.inspectMetadata() && request.previous()!=null && request.previous().hasOperatorBindings()
@@ -53,6 +54,14 @@ final class NativeValidationEvaluation implements ValidationEvaluationProbe {
                 var readiness=observed==null?ValidationEvaluation.Readiness.NOT_CHECKED
                         :request.method()==ValidationMethod.COUNT||!confirmations.isEmpty()?ValidationEvaluation.Readiness.AVAILABLE
                         :ValidationEvaluation.Readiness.KEY_CONFIRMATION_REQUIRED;
+                var actualPlan=pinned.get(declared.mapping().mappingId());
+                if(actualPlan!=null && actualPlan.operator()!=null) {
+                    var facts=scope.inputs(actualPlan.mappingId());
+                    var plans=facts.stream().map(input->strategy(input,(input.role().equals("SOURCE")?
+                            actualPlan.operator().source():actualPlan.operator().target()).strategy().name())).toList();
+                    mappings.add(new ValidationEvaluation.Mapping(actualPlan.mappingId(),source,target,readiness,List.of(),List.of(),List.of(),plans));
+                    continue;
+                }
                 if(observed!=null&&(missingNativeCount(observed.source())||missingNativeCount(observed.target()))){
                     addCountFinding(findings,declared.mapping().source(),observed.source());
                     addCountFinding(findings,declared.mapping().target(),observed.target());
@@ -81,9 +90,7 @@ final class NativeValidationEvaluation implements ValidationEvaluationProbe {
                                     && branch.table().table().equals(input.table())).map(branch->branch.read().strategy().name())
                                     .findFirst().orElse(bound.operator().relations().isEmpty()?null:"LOOKUP");
                         };
-                        verified.add(new ValidationEvaluation.Input(input.role(),input.sourceId(),input.database(),input.schema(),input.table(),
-                                input.artifactHash(),input.present(),input.partitionCount(),input.batchCount(),input.batchRead(),
-                                input.advancedQuery(),input.indexQuery(),input.declaredKeys(),strategy));
+                        verified.add(strategy(input,strategy));
                     }
                     inputs=List.copyOf(verified);
                 }
@@ -128,6 +135,12 @@ final class NativeValidationEvaluation implements ValidationEvaluationProbe {
             return new Evaluated(scope,view,compiled==null?null:compiled.comparison());
         }catch(RuntimeException|Error failed){scope.close();throw failed;}
     }
+    private static ValidationEvaluation.Input strategy(ValidationEvaluation.Input input,String strategy){
+        return new ValidationEvaluation.Input(input.role(),input.sourceId(),input.database(),input.schema(),input.table(),
+                input.artifactHash(),input.present(),input.partitionCount(),input.batchCount(),input.batchRead(),
+                input.advancedQuery(),input.indexQuery(),input.declaredKeys(),strategy);
+    }
+
     private static boolean sameSelection(ValidationEvaluation.Request request) {
         var previous=request.previous().mappings();
         if(request.choices().size()!=previous.size())return false;

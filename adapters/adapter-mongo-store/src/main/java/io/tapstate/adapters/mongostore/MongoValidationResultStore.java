@@ -222,12 +222,13 @@ final class MongoValidationResultStore implements ValidationResultStore,Validati
         Objects.requireNonNull(write); requireCluster(write.report()); admission.checkActive();
         if (admission.closing()) return Publication.CLOSED_OR_EXPIRED;
         var observed = write.check().observation().root();
-        boolean operator = write.snapshot() != null && write.snapshot().task().mappings().stream().anyMatch(mapping ->
-                mapping.mappingId().equals(observed.mappingId()) && mapping.operator() != null);
-        var payload = operator ? MongoValidationObservationCodec.operatorPayload(write.check())
+        var operator = write.snapshot() == null ? null : write.snapshot().task().mappings().stream()
+                .filter(mapping -> mapping.mappingId().equals(observed.mappingId())).findFirst()
+                .orElseThrow(()->invalid("report.rootMapping")).operator();
+        var payload = operator != null ? MongoValidationObservationCodec.operatorPayload(write.check(),operator)
                 : MongoValidationObservationCodec.encode(write.check());
         var root = MongoValidationObservationCodec.root(write.check().observation().root());
-        if (operator) MongoValidationStoredObservation.validate(root, payload, write.snapshot());
+        if (operator!=null) MongoValidationStoredObservation.validate(root, payload, write.snapshot());
         var id = new Document("report", MongoValidationAdmissionStore.reportId(write.report().run())).append("rootHash", new Binary(hash(encoded(root))));
         var next = new Document("_id", id).append("formatVersion", 1).append("openVersion", write.report().openVersion())
                 .append("root", root).append("revision", write.check().observation().revision()).append("payload", payload).append("bytes", 0L);

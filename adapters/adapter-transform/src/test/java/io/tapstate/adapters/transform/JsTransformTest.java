@@ -48,6 +48,39 @@ class JsTransformTest {
         assertThatThrownBy(() -> new ValidationScript(growth,()->{},2048,1)).isInstanceOf(TapstateException.class);
     }
 
+    @Test @org.junit.jupiter.api.Timeout(20)
+    void cancellingOneReplayInsideEmitDoesNotPublishAPrefixOrCancelTheNormalPort() throws Exception {
+        var entered=new java.util.concurrent.CountDownLatch(1);
+        var resume=new java.util.concurrent.CountDownLatch(1);
+        var cancelled=new java.util.concurrent.atomic.AtomicBoolean();
+        var guest=new java.util.concurrent.atomic.AtomicBoolean();
+        var script="function process(r,ctx){r.after.n=1;ctx.emit(r);r.after.n=2;ctx.emit(r);return null;}";
+        Runnable guard=()->{
+            if(!guest.get()){
+                try{org.graalvm.polyglot.Context.getCurrent();}
+                catch(IllegalStateException outside){return;}
+                guest.set(true);
+                entered.countDown();
+                try{resume.await();}
+                catch(InterruptedException stopped){Thread.currentThread().interrupt();throw new AssertionError(stopped);}
+            }
+            if(cancelled.get()) throw TransformErrors.scriptOutputInvalid("owner cancelled");
+        };
+        try(var normal=js(script);var replay=new ValidationScript(script,guard,65536,2);
+            var worker=java.util.concurrent.Executors.newSingleThreadExecutor()){
+            var answer=worker.submit(()->replay.replay("orders",Map.of("id",7L)));
+            try {
+                assertThat(entered.await(10,java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+                cancelled.set(true);
+                assertThat(answer.isDone()).isFalse();
+                assertThat(normal.transform(Envelope.read(1L,"orders",Map.of("id",7L),null))).hasSize(2);
+            }finally{resume.countDown();}
+            assertThatThrownBy(()->answer.get(5,java.util.concurrent.TimeUnit.SECONDS))
+                    .isInstanceOf(java.util.concurrent.ExecutionException.class).hasCauseInstanceOf(TapstateException.class);
+            assertThat(normal.transform(Envelope.read(2L,"orders",Map.of("id",8L),null))).hasSize(2);
+        }
+    }
+
     private static TransformPort js(String script) {
         return StatelessTransforms.js(script);
     }

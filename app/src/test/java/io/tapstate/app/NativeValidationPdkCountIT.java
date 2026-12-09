@@ -165,7 +165,16 @@ class NativeValidationPdkCountIT {
         verifyOperators(ValidationMethod.COUNT,false,"EXPAND");
     }
 
+    @Test @Timeout(180)
+    void isolatedNestedMissingMemberKeyPreservesParentPositionAndActualDocument() throws Exception {
+        verifyOperators(ValidationMethod.FULL_COLUMN,true,null,true);
+    }
+
     private static void verifyOperators(ValidationMethod method, boolean nested, String join) throws Exception {
+        verifyOperators(method,nested,join,false);
+    }
+
+    private static void verifyOperators(ValidationMethod method, boolean nested, String join,boolean missingKey) throws Exception {
         boolean expand="EXPAND".equals(join);
         boolean left="LEFT".equals(join);
         boolean union="UNION".equals(join);
@@ -220,6 +229,7 @@ class NativeValidationPdkCountIT {
                                 new Document("_id",502L).append("item_id",12L).append("amount",22L))),
                         new Document("_id",11L).append("order_id",102L).append("parts",List.of(
                                 new Document("_id",501L).append("item_id",11L).append("amount",999L))));
+                if(missingKey)items.getLast().getList("parts",Document.class).getFirst().remove("_id");
                 f.raw.getDatabase(database).getCollection("orders").insertOne(new Document("_id",102L).append("items",items)
                         .append("tags",List.of(new Document("_id",77L).append("order_id",102L))));
             } else f.raw.getDatabase(database).getCollection("orders").insertMany(List.of(
@@ -398,6 +408,13 @@ class NativeValidationPdkCountIT {
                     for (var difference : differences) {
                         var payload = difference.get("payload",Document.class);
                         assertThat(payload.getInteger("evidenceVersion")).isEqualTo(2);
+                        if(missingKey){
+                            assertThat(payload.get("counts",Document.class)).containsKey("TARGET_KEY_INVALID").doesNotContainKey("TARGET_MISSING");
+                            var unbound=payload.getList("unboundMembers",Document.class).getFirst();
+                            assertThat(unbound).containsEntry("position",0).containsEntry("side","TARGET");
+                            assertThat(unbound.get("identity",Document.class).toJson()).contains("102","orders");
+                            assertThat(unbound.get("finding",Document.class).toJson()).contains("items","parts","11").doesNotContain("501");
+                        }
                         if (payload.get("counts",Document.class).containsKey("TARGET_VALUE")) {
                             sawValue=true;
                             var comparisonValue = payload.getList("operands",Document.class).getFirst();
@@ -406,7 +423,7 @@ class NativeValidationPdkCountIT {
                             assertThat(comparisonValue.get("target",Document.class).toJson()).contains("999");
                         }
                     }
-                    assertThat(sawValue).isEqualTo(method==ValidationMethod.FULL_COLUMN);
+                    assertThat(sawValue).isEqualTo(method==ValidationMethod.FULL_COLUMN && !missingKey);
                 }
                 NativeValidationFullJobIT.await(()->f.resources.snapshot().metadataFrames()==0&&f.resources.snapshot().processReserved().isEmpty());
             }

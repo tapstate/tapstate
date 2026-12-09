@@ -26,7 +26,16 @@ final class ValidationOperatorCompiler {
         var mappings = new HashMap<String,ValidationTaskSpec.Mapping>();
         if (!selected.mappings().isEmpty()) {
             var direct = ValidationTaskCompiler.compileDeclaration(scope,confirmations,previous,null);
-            for (var item : direct.comparison().mappings()) mappings.put(item.mappingId(),item);
+            for (var item : direct.comparison().mappings()) {
+                var inputs=scope.inputs(item.mappingId());
+                if (!count || inputs.isEmpty()) { mappings.put(item.mappingId(),item);continue; }
+                var source=side(scope,item.source(),inputs.getFirst(),true,null);
+                var target=side(scope,item.target(),inputs.getLast(),true,null);
+                if(source==null || target==null)return null;
+                if(source.binding.strategy()==NATIVE_COUNT && target.binding.strategy()==NATIVE_COUNT)return null;
+                mappings.put(item.mappingId(),new ValidationTaskSpec.Mapping(item.mappingId(),item.outputKind(),item.outputId(),
+                        source.table,target.table,null,new ValidationOperatorBinding(source.binding,target.binding,List.of(),List.of(),List.of())));
+            }
         }
         for (var draft : selected.operatorMappings()) {
             scope.require();
@@ -81,7 +90,7 @@ final class ValidationOperatorCompiler {
                     }
                     if(step.body() instanceof TransformBody.MapProjection map && map.fields().values().stream()
                             .anyMatch(rule->rule instanceof FieldRule.Computed computed && !computed.celExpr().matches(
-                                    "after[.][a-zA-Z_][a-zA-Z_0-9]*( *[-+*/] *[0-9]+)?")))return null;
+                                    "after[.][a-zA-Z_][a-zA-Z_0-9]*( *([-+*/] *[0-9]+|[-*/] *after[.][a-zA-Z_][a-zA-Z_0-9]*))?")))return null;
                 }
                 var writeKey=output.sync().matchFieldsForTable(draft.target().table()).orElse(projected);
                 if(confirmed!=null && (!confirmed.fields().stream().map(ValidationTaskCompiler.Pair::target).toList().equals(writeKey)

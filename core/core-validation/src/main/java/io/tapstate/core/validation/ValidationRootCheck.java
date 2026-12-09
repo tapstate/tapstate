@@ -150,6 +150,11 @@ public final class ValidationRootCheck {
         }
     }
     public record Comparison(Finding finding, String ruleStepId, Operand source, Operand target) {}
+    public record UnboundMember(Finding finding, List<String> path, int position, ValidationPhysicalIdentity identity, String readId) {
+        public UnboundMember {path=List.copyOf(path);}
+    }
+    private final List<UnboundMember> unboundMembers;
+    public List<UnboundMember> unboundMembers(){return unboundMembers;}
     private final boolean noSourceRow;
     public boolean noSourceRow(){return noSourceRow;}
     private final List<Comparison> operands;
@@ -182,6 +187,7 @@ public final class ValidationRootCheck {
         samples = List.copyOf(builder.samples);
         operands = List.copyOf(builder.operands.values());
         noSourceRow=builder.noSourceRow;
+        unboundMembers=List.copyOf(builder.unboundMembers);
         samplesTruncated = builder.samplesTruncated;
         accountedBytes = builder.bytes;
     }
@@ -228,6 +234,15 @@ public final class ValidationRootCheck {
         private final List<Sample> samples = new ArrayList<>();
         private final Map<Finding,Comparison> operands = new LinkedHashMap<>();
         private String ruleStepId;
+        private final List<UnboundMember> unboundMembers=new ArrayList<>();
+        void unboundMember(Finding finding,List<String> path,int position,SampledSide target){
+            if(ruleStepId==null)return;
+            mutate(()->{
+                if(unboundMembers.size()==limits.findings())throw limit("memberEvidence");
+                charge(256L+locationBytes(finding.location())+target.identity().retainedBytes()+textBytes(target.readId()));
+                unboundMembers.add(new UnboundMember(finding,path,position,target.identity(),target.readId()));
+            });
+        }
         private boolean noSourceRow;
         public Builder declarationAfterEof(){return mutate(()->noSourceRow=true);}
         private final Set<String> pendingSourceReads = new LinkedHashSet<>();
@@ -528,7 +543,7 @@ public final class ValidationRootCheck {
         private void fail(Throwable cause) { failure.record(cause); close(); }
         @Override public void close() {
             closed = true;
-            checks.clear(); findings.clear(); counts.clear(); blocked.clear(); skipped.clear(); reads.clear(); samples.clear(); operands.clear(); pendingSourceReads.clear();
+            checks.clear(); findings.clear(); counts.clear(); blocked.clear(); skipped.clear(); reads.clear(); samples.clear(); operands.clear(); unboundMembers.clear(); pendingSourceReads.clear();
         }
         private record ReadKey(Side side, String id) {}
     }
