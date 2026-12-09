@@ -487,7 +487,13 @@ final class MongoCachePipelineAccess {
                 requireActive.run();
                 new MongoCacheBusinessIdentity(database, new CacheBusinessScope(scope.clusterId(),
                         scope.bindingVersion(), scope.cacheIncarnation())).requireAdmissionState(session);
-                T result = rateHistoryOperation(session, true, budget, action);
+                state(session, true);
+                // Reject a conflicting claim before spending the sample's deadline on catalog reads.
+                // If catalog verification or the append fails, the transaction rolls the claim write back.
+                proveClaim(session, true);
+                new MongoCacheMetadataStructure(database, rateRetention)
+                        .verifyFacet(SystemCollections.CACHE_PIPELINE_RATE_HISTORY, budget::remainingMillis);
+                T result = action.apply(session);
                 requireActive.run();
                 return result;
             });
@@ -498,18 +504,13 @@ final class MongoCachePipelineAccess {
     }
 
     <T> T rateHistoryTransaction(boolean mutation, Function<ClientSession, T> action) {
-        return transaction(session -> rateHistoryOperation(session, mutation, null, action));
-    }
-
-    private <T> T rateHistoryOperation(ClientSession session, boolean mutation, MongoReadBudget budget,
-            Function<ClientSession, T> action) {
-        state(session, budget != null);
-        new MongoCacheMetadataStructure(database, rateRetention)
-                .verifyFacet(SystemCollections.CACHE_PIPELINE_RATE_HISTORY, budget == null ? null : budget::remainingMillis);
-        // Keep the original claim write in the sample transaction. Ordinary checkpoint
-        // progress neither invalidates this claim nor needs to serialize with sampling.
-        if (mutation) proveClaim(session, "fencedPipelineWrites", budget != null);
-        return action.apply(session);
+        return transaction(session -> {
+            state(session);
+            new MongoCacheMetadataStructure(database, rateRetention)
+                    .verifyFacet(SystemCollections.CACHE_PIPELINE_RATE_HISTORY);
+            if (mutation) proveClaim(session);
+            return action.apply(session);
+        });
     }
 
     <T> T nodeMetricsTransaction(MongoReadBudget budget, boolean mutation, Function<ClientSession, T> action) {

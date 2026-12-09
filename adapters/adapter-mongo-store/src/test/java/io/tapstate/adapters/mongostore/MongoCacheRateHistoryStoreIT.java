@@ -246,6 +246,76 @@ class MongoCacheRateHistoryStoreIT {
         });
     }
 
+    @Test void runtimeSamplingRecoversFromAClaimConflictWithinTheOriginalDeadline() {
+        withFixture(Duration.ofDays(15), f -> {
+            var metadataReads = new AtomicInteger();
+            var claimWrites = new AtomicInteger();
+            var listener = new CommandListener() {
+                @Override public void commandStarted(CommandStartedEvent event) {
+                    var command = event.getCommandName();
+                    if ("listIndexes".equals(command)
+                            && "pipeline_rate_history".equals(event.getCommand().getString(command).getValue())) {
+                        metadataReads.incrementAndGet();
+                        // Model a slow catalog check while the sampled pipeline is under write pressure.
+                        try { Thread.sleep(Duration.ofMillis(1200)); }
+                        catch (InterruptedException interrupted) {
+                            Thread.currentThread().interrupt();
+                            throw new AssertionError(interrupted);
+                        }
+                    }
+                    if ("update".equals(command)
+                            && "workload_claims".equals(event.getCommand().getString(command).getValue())) {
+                        claimWrites.incrementAndGet();
+                    }
+                }
+            };
+            try (var observed = client(listener)) {
+                observed.getDatabase("admin").runCommand(new Document("ping", 1));
+                failpoint(f.client, new Document("failCommands", List.of("update"))
+                        .append("namespace", f.database.getName() + ".workload_claims")
+                        .append("errorCode", 112).append("errorLabels", List.of("TransientTransactionError")));
+                try {
+                    f.writer(observed, ACTIVE).appendWithin(sample(0, 1), Duration.ofSeconds(2));
+                } catch (TapstateException failure) {
+                    throw new AssertionError("sample did not survive the transient conflict: " + metadataReads.get()
+                            + " metadata reads and " + claimWrites.get() + " claim writes", failure);
+                } finally { clearFailpoint(f.client); }
+                assertThat(metadataReads).hasValue(1);
+                assertThat(claimWrites).hasValue(2);
+                assertThat(f.rows().countDocuments()).isEqualTo(1);
+                assertThat(f.claimWrites()).isEqualTo(1);
+            }
+        });
+    }
+
+    @Test void aRetriedRuntimeSampleRechecksRetentionAfterAnAbortedInsert() {
+        withFixture(Duration.ofDays(15), f -> {
+            var changedRetention = new AtomicBoolean();
+            var listener = new CommandListener() {
+                @Override public void commandSucceeded(CommandSucceededEvent event) {
+                    if ("abortTransaction".equals(event.getCommandName())
+                            && changedRetention.compareAndSet(false, true)) {
+                        f.database.runCommand(new Document("collMod", "pipeline_rate_history")
+                                .append("index", new Document("keyPattern", new Document("observedAt", 1))
+                                        .append("expireAfterSeconds", Duration.ofDays(3).toSeconds())));
+                    }
+                }
+            };
+            try (var observed = client(listener)) {
+                failpoint(f.client, new Document("failCommands", List.of("insert"))
+                        .append("namespace", f.database.getName() + ".pipeline_rate_history")
+                        .append("errorCode", 112).append("errorLabels", List.of("TransientTransactionError")));
+                try {
+                    assertCode(() -> f.writer(observed, ACTIVE).appendWithin(sample(0, 1), Duration.ofSeconds(5)),
+                            StoreError.HISTORY_RETENTION_MISMATCH);
+                } finally { clearFailpoint(f.client); }
+            }
+            assertThat(changedRetention).isTrue();
+            assertThat(f.rows().countDocuments()).isZero();
+            assertThat(f.claimWrites()).isZero();
+        });
+    }
+
     @Test void runtimeSamplingBudgetAlsoBoundsAMetadataStall() {
         withFixture(Duration.ofDays(15), f -> {
             var before = f.snapshot();
