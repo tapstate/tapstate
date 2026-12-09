@@ -8,7 +8,7 @@ from os import environ
 from pathlib import PurePosixPath
 import re
 from statistics import median
-from time import sleep
+from time import sleep, time
 from urllib.error import HTTPError
 from urllib.parse import quote, urlsplit
 from urllib.request import Request, urlopen
@@ -28,9 +28,7 @@ INCOMPLETE_STATUSES = ("failed", "measurement-incomplete", "invalid", "timed-out
 def get_bytes(url):
     destination = urlsplit(url)
     token = environ.get("GH_TOKEN") if destination.scheme == "https" and destination.netloc == "api.github.com" else None
-    for delay in (0, 1, 3):
-        if delay:
-            sleep(delay)
+    for delay in (1, 3, None):
         request = Request(url)
         if token:
             request.add_unredirected_header("Authorization", f"Bearer {token}")
@@ -41,17 +39,33 @@ def get_bytes(url):
                 raise ValueError("published-baseline-size-limit")
             return body
         except HTTPError as error:
-            if token and error.code in {401, 403, 404}:
-                # A repository-scoped token may not read the public baseline repository.
-                token = None
-            elif error.code not in {403, 408, 429, 500, 502, 503, 504}:
+            if delay is None:
                 raise
-            failure = error
+            if token and error.code in {401, 404}:
+                token = None
+            elif error.code in {403, 429}:
+                delay = rate_limit_wait(error, delay)
+                if delay > 3600:
+                    raise
+            elif error.code not in {408, 500, 502, 503, 504}:
+                raise
             error.close()
-        except OSError as error:
-            failure = error
-    raise failure
+        except OSError:
+            if delay is None:
+                raise
+        while delay:
+            step = min(delay, 60)
+            sleep(step)
+            delay -= step
 
+
+def rate_limit_wait(error, delay):
+    retry_after = error.headers.get("retry-after", "")
+    reset = error.headers.get("x-ratelimit-reset", "")
+    waits = [int(retry_after)] if retry_after.isdigit() else []
+    if error.headers.get("x-ratelimit-remaining") == "0" and reset.isdigit():
+        waits.append(math.ceil(int(reset) - time()) + 1)
+    return max(1, max(waits, default=60 * delay))
 
 def pin(directory, environment, requested=None, *, record_commit=None, fetch=get_bytes):
     """Resolve one released identity and save the checked content alongside the receipt."""

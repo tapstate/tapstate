@@ -7,7 +7,8 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from urllib.error import HTTPError
+from unittest.mock import call, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
@@ -26,6 +27,18 @@ class BaselineFetchTest(unittest.TestCase):
                 patch.object(baseline, "urlopen", side_effect=[TimeoutError(), BytesIO(b"release")]) as open_url:
             self.assertEqual(b"release", baseline.get_bytes(url))
         self.assertEqual([url, url], [call.args[0].full_url for call in open_url.call_args_list])
+        self.assertEqual("Bearer fixture-token", open_url.call_args.args[0].get_header("Authorization"))
+
+    def test_quota_reset_delays_the_same_authenticated_request(self):
+        url = "https://api.github.com/repos/tapstate/tapstate/actions/runs/111/attempts/1"
+        limited = HTTPError(url, 403, "API rate limit exceeded for installation",
+                            {"x-ratelimit-remaining": "0", "x-ratelimit-reset": "1130"}, BytesIO())
+        with patch.dict("os.environ", {"GH_TOKEN": "fixture-token"}), \
+                patch.object(baseline, "time", return_value=1000, create=True), \
+                patch.object(baseline, "sleep") as delay, \
+                patch.object(baseline, "urlopen", side_effect=[limited, BytesIO(b"attempt")]) as open_url:
+            self.assertEqual(b"attempt", baseline.get_bytes(url))
+        self.assertEqual([call(60), call(60), call(11)], delay.call_args_list)
         self.assertEqual("Bearer fixture-token", open_url.call_args.args[0].get_header("Authorization"))
 
     def test_raw_payload_does_not_receive_the_actions_token(self):
