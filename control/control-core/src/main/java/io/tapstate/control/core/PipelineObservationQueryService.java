@@ -43,6 +43,7 @@ public final class PipelineObservationQueryService {
 
     private final ArtifactQueryService artifacts;
     private final ObservationStore observations;
+    private final SnapshotObservations snapshotObservations;
     private final ExecutionPlans plans;
     private final Clock clock;
     private final Supplier<List<String>> members;
@@ -84,10 +85,18 @@ public final class PipelineObservationQueryService {
 
     public PipelineObservationQueryService(ArtifactQueryService artifacts, ObservationStore observations,
             ExecutionPlans plans, Supplier<List<String>> members, PipelineStatusDiagnostics diagnostics, Clock clock) {
+        this(artifacts, observations, plans, members, diagnostics, clock,
+                (id, currentOnly) -> observations.read(id).map(observation -> new SnapshotObservation(observation, true)));
+    }
+
+    public PipelineObservationQueryService(ArtifactQueryService artifacts, ObservationStore observations,
+            ExecutionPlans plans, Supplier<List<String>> members, PipelineStatusDiagnostics diagnostics, Clock clock,
+            SnapshotObservations snapshotObservations) {
         this.diagnostics = Objects.requireNonNull(diagnostics, "diagnostics");
         this.clock = Objects.requireNonNull(clock, "clock");
         this.artifacts = Objects.requireNonNull(artifacts, "artifacts");
         this.observations = Objects.requireNonNull(observations, "observations");
+        this.snapshotObservations = Objects.requireNonNull(snapshotObservations, "snapshotObservations");
         this.plans = Objects.requireNonNull(plans, "plans");
         this.members = Objects.requireNonNull(members, "members");
     }
@@ -213,10 +222,33 @@ public final class PipelineObservationQueryService {
                 observation.facts());
     }
 
-    /** The pipeline's per-table initial-load progress. */
+    /** The publication and whether it can describe the load after the latest accepted intent. */
+    public record SnapshotObservation(Observation observation, boolean current) { }
+
+    @FunctionalInterface
+    public interface SnapshotObservations {
+        Optional<SnapshotObservation> read(String pipelineId, boolean currentOnly);
+    }
+
+    /** The pipeline's current per-table initial-load progress. */
     public PipelineSnapshot snapshot(String pipelineId) {
-        Observation observation = require(pipelineId);
-        InitialLoad load = observation.initialLoad();
+        return snapshot(pipelineId, true);
+    }
+
+    /** The most recently published table map and any verified current initial load. */
+    public PipelineSnapshot publishedSnapshot(String pipelineId) {
+        return snapshot(pipelineId, false);
+    }
+
+    private PipelineSnapshot snapshot(String pipelineId, boolean currentOnly) {
+        Objects.requireNonNull(pipelineId, PIPELINE_ID_ARGUMENT);
+        SnapshotObservation reading = snapshotObservations.read(pipelineId, currentOnly)
+                .orElseThrow(() -> unobserved(pipelineId));
+        if (currentOnly && !reading.current()) {
+            return new PipelineSnapshot(pipelineId, Map.of());
+        }
+        Observation observation = reading.observation();
+        InitialLoad load = reading.current() ? observation.initialLoad() : null;
         if (load != null) {
             ExecutionPlan plan = plans.current(List.of(pipelineId)).get(pipelineId);
             // Completion removes the active plan; its target-confirmed final observation remains history.
