@@ -23,6 +23,7 @@ class NodeMetricReadsTest {
             if (part.ordinal() >= NodeMetricReads.Part.WAIT_COUNT.ordinal()) continue;
             long value = switch (part) {
                 case COVERED_FROM -> 69_000;
+                case COVERED_TO -> 120_000;
                 case INPUTS -> 3;
                 case SUCCESS_INPUTS -> 2;
                 case SUCCEEDED -> 2;
@@ -52,6 +53,7 @@ class NodeMetricReadsTest {
                     assertThat(minute.node()).isEqualTo("mapA");
                     assertThat(minute.start()).isEqualTo(Instant.ofEpochMilli(60_000));
                     assertThat(minute.coveredFrom()).isEqualTo(Instant.ofEpochMilli(69_000));
+                    assertThat(minute.coveredTo()).isEqualTo(Instant.ofEpochMilli(120_000));
                     assertThat(minute.counts()).isEqualTo(new PipelineNodeMetrics.Counts(3L, 2L, 0L, null, null));
                     assertThat(minute.timings()).extracting(PipelineNodeMetrics.Timing::sumNanos)
                             .containsExactly(12_000L, 8_000L);

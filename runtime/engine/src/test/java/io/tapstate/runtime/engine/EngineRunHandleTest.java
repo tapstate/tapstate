@@ -28,6 +28,28 @@ import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class EngineRunHandleTest {
+    @Test void terminalMetricRetentionIsExplicitAndRequiresAnObservedGraph() {
+        var submitted = new FakeJob(3, "run-a", JobStatus.RUNNING);
+        var fixture = new Fixture(null);
+        fixture.onSubmit = () -> {
+            var config = fixture.submitted.get();
+            submitted.config.setArgument(Engine.RUN_IDENTITY_ARGUMENT, config.getArgument(Engine.RUN_IDENTITY_ARGUMENT));
+            submitted.config.setArgument(Engine.OPERATOR_MANIFEST_ARGUMENT, config.getArgument(Engine.OPERATOR_MANIFEST_ARGUMENT));
+            submitted.config.setArgument(Engine.NODE_METRICS_DEFINITION, config.getArgument(Engine.NODE_METRICS_DEFINITION));
+            return submitted.job;
+        };
+        var manifest = new OperatorRunManifest("p", "run-a", List.of());
+        var definition = new io.tapstate.core.lifecycle.PipelineNodeMetrics.Definition("revision",
+                List.of(new io.tapstate.core.lifecycle.PipelineNodeMetrics.Node("map", io.tapstate.core.lifecycle.PipelineNodeMetrics.NodeKind.TRANSFORM),
+                        new io.tapstate.core.lifecycle.PipelineNodeMetrics.Node("sink", io.tapstate.core.lifecycle.PipelineNodeMetrics.NodeKind.SINK)),
+                List.of(new io.tapstate.core.lifecycle.PipelineNodeMetrics.Edge("map", "sink")), 1, Map.of());
+
+        fixture.engine.submitRun("p", new DAG(), Map.of(), io.tapstate.runtime.engine.nest.NestSettings.defaults(),
+                manifest, definition, true);
+
+        assertThat(fixture.submitted.get().isStoreMetricsAfterJobCompletion()).isTrue();
+    }
+
     @Test void submissionRefusesWhenExistingJobMetadataVanishes() {
         var first = new FakeJob(1, "run-a", JobStatus.RUNNING);
         var fixture = new Fixture(first);
@@ -317,8 +339,9 @@ class EngineRunHandleTest {
         java.util.function.Supplier<JobMetrics> metrics;
         final AtomicInteger metricReads = new AtomicInteger();
         final AtomicInteger configReads = new AtomicInteger();
+        final JobConfig config;
         FakeJob(long id, String identity, JobStatus initial) {
-            status = new AtomicReference<>(initial); JobConfig config = new JobConfig().setName("p");
+            status = new AtomicReference<>(initial); config = new JobConfig().setName("p");
             if (identity != null) config.setArgument(Engine.RUN_IDENTITY_ARGUMENT, identity);
             job = proxy(Job.class, (method, args) -> switch (method) {
                 case "getId" -> id;

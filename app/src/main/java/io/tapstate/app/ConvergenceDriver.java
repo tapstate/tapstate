@@ -791,6 +791,9 @@ final class ConvergenceDriver implements AutoCloseable {
         var state = pass.state();
         Consumer<String> beforeCompletion = ignored -> {
             discardPeriodic(pipelineId);
+            if (scoped.writes() != null) {
+                scoped.writes().offerTerminalNodeHistory(pass.scope(), pass.claim(), pass.guardOriginal(pass.claim()));
+            }
             writeObservationNow(pipelineId, () -> publisher.publishScoped(pass.scope(),
                     pass.state(), pass.observationSample(), null)
                     .ifPresent(observed -> runProgress.observation(pass.intent(), pass.claim(), observed)));

@@ -167,25 +167,32 @@ public final class Engine {
     /** Submits under one immutable execution identity, refusing an active same-name job from another run. */
     public Run submitRun(String pipelineId, DAG dag, Map<String, String> stateDatabases, NestSettings settings,
             java.io.Serializable originalIdentity) {
-        return submitRun(pipelineId, dag, stateDatabases, settings, originalIdentity, null, null);
+        return submitRun(pipelineId, dag, stateDatabases, settings, originalIdentity, null, null, false);
     }
 
     /** New operator-state runs carry their original complete placement set in immutable job metadata. */
     public Run submitRun(String pipelineId, DAG dag, Map<String, String> stateDatabases, NestSettings settings,
             OperatorRunManifest original) {
-        return submitRun(pipelineId, dag, stateDatabases, settings, original, null);
+        return submitRun(pipelineId, dag, stateDatabases, settings, original, null, false);
     }
 
     public Run submitRun(String pipelineId, DAG dag, Map<String, String> stateDatabases, NestSettings settings,
             OperatorRunManifest original, PipelineNodeMetrics.Definition metricsDefinition) {
+        return submitRun(pipelineId, dag, stateDatabases, settings, original, metricsDefinition, false);
+    }
+
+    /** Enables bounded terminal metric capture only for explicitly finite, node-observed jobs. */
+    public Run submitRun(String pipelineId, DAG dag, Map<String, String> stateDatabases, NestSettings settings,
+            OperatorRunManifest original, PipelineNodeMetrics.Definition metricsDefinition, boolean retainTerminalMetrics) {
         Objects.requireNonNull(original, "original");
         if (!original.pipelineId().equals(pipelineId)) throw new IllegalArgumentException("operator manifest belongs to another pipeline");
-        return submitRun(pipelineId, dag, stateDatabases, settings, original.executionIdentity(), original, metricsDefinition);
+        return submitRun(pipelineId, dag, stateDatabases, settings, original.executionIdentity(), original, metricsDefinition,
+                metricsDefinition != null && retainTerminalMetrics);
     }
 
     private Run submitRun(String pipelineId, DAG dag, Map<String, String> stateDatabases, NestSettings settings,
             java.io.Serializable originalIdentity, OperatorRunManifest manifest,
-            PipelineNodeMetrics.Definition metricsDefinition) {
+            PipelineNodeMetrics.Definition metricsDefinition, boolean retainTerminalMetrics) {
         Objects.requireNonNull(originalIdentity, "originalIdentity");
         refuseIfLost(pipelineId);
         Job previous = jobNamed(pipelineId);
@@ -199,7 +206,7 @@ public final class Engine {
             throw runRefused(pipelineId);
         }
         configureNestState(stateDatabases, settings);
-        Job submitted = submitJob(pipelineId, dag, originalIdentity, manifest, metricsDefinition);
+        Job submitted = submitJob(pipelineId, dag, originalIdentity, manifest, metricsDefinition, retainTerminalMetrics);
         JobConfig config;
         try {
             config = submitted.getConfig();
@@ -370,7 +377,8 @@ public final class Engine {
 
         /** Captures sealed node readings and the immutable definition from the same execution. */
         public Optional<CompletedNodeMetrics> nodeMetrics() {
-            if (!isCarryingAJob()
+            boolean completedWithRetainedMetrics = completed() && job.getConfig().isStoreMetricsAfterJobCompletion();
+            if ((!isCarryingAJob() && !completedWithRetainedMetrics)
                     || !(job.getConfig().getArgument(NODE_METRICS_DEFINITION) instanceof PipelineNodeMetrics.Definition definition)) {
                 return Optional.empty();
             }
@@ -537,10 +545,10 @@ public final class Engine {
      * no engine-side re-planning of a changed cluster, and a previous run that has to be over first -- is
      * carried here, so an overload cannot be added that quietly starts a run without any of it.
      */
-    private Job submitJob(String pipelineId, DAG dag) { return submitJob(pipelineId, dag, null, null, null); }
+    private Job submitJob(String pipelineId, DAG dag) { return submitJob(pipelineId, dag, null, null, null, false); }
 
     private Job submitJob(String pipelineId, DAG dag, java.io.Serializable originalIdentity,
-            OperatorRunManifest manifest, PipelineNodeMetrics.Definition metricsDefinition) {
+            OperatorRunManifest manifest, PipelineNodeMetrics.Definition metricsDefinition, boolean retainTerminalMetrics) {
         if (originalIdentity == null) JobFailureRegistry.of(member).clear(pipelineId);
         awaitPreviousRunOver(pipelineId);
         JobConfig config = new JobConfig()
@@ -553,7 +561,8 @@ public final class Engine {
                 // nothing anywhere able to tell the new run from the old one it replaced. Off, a run whose
                 // members changed ends, and what starts in its place is submitted deliberately, once, by
                 // whoever holds the pipeline.
-                .setAutoScaling(false);
+                .setAutoScaling(false)
+                .setStoreMetricsAfterJobCompletion(metricsDefinition != null && retainTerminalMetrics);
         if (originalIdentity != null) config.setArgument(RUN_IDENTITY_ARGUMENT, originalIdentity);
         if (manifest != null) config.setArgument(OPERATOR_MANIFEST_ARGUMENT, manifest);
         if (metricsDefinition != null) config.setArgument(NODE_METRICS_DEFINITION, metricsDefinition);

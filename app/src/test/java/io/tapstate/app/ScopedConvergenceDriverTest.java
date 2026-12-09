@@ -352,6 +352,7 @@ class ScopedConvergenceDriverTest {
                 driver.reconcile();
                 org.awaitility.Awaitility.await().untilAsserted(() -> verify(observationWrites).terminalHistory(
                         any(), org.mockito.ArgumentMatchers.nullable(ProcessObservationWriter.History.class)));
+                verify(observationWrites, org.mockito.Mockito.never()).offerTerminalNodeHistory(any(), any(), any());
                 org.awaitility.Awaitility.await().until(() -> !workers.stopping("orders"));
                 int fullReads = intents.loads;
                 history.set(TerminalPublication.Status.COMPLETE);
@@ -1119,6 +1120,44 @@ class ScopedConvergenceDriverTest {
             org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(5)).until(() -> work.pipelineIds().isEmpty());
             assertThat(completionTrace).containsExactly("final-observation", "completion-cas", "cleanup");
             assertThat(views.observations(FIRST).read("orders").orElseThrow().state()).isEqualTo(PipelineState.COMPLETED);
+        }
+    }
+
+    @Test void completedSnapshotOffersNodeHistoryWithoutWaitingForTheFeatureWorker() throws Exception {
+        var entered = new java.util.concurrent.CountDownLatch(1);
+        var release = new java.util.concurrent.CountDownLatch(1);
+        observationWrites = mock(ProcessObservationWriter.class);
+        org.mockito.Mockito.doAnswer(call -> { call.<Runnable>getArgument(1).run(); return null; })
+                .when(observationWrites).now(any(), any());
+        try (var featureWorker = java.util.concurrent.Executors.newSingleThreadExecutor();
+                var work = new PipelineConvergences(1, 2)) {
+            org.mockito.Mockito.doAnswer(call -> {
+                completionTrace.add("node-history-offer");
+                featureWorker.submit(() -> {
+                    entered.countDown();
+                    try {
+                        if (!release.await(5, TimeUnit.SECONDS)) throw new AssertionError("the feature lane was not released");
+                    } catch (InterruptedException interrupted) {
+                        Thread.currentThread().interrupt();
+                    }
+                });
+                return null;
+            }).when(observationWrites).offerTerminalNodeHistory(any(), any(), any());
+            pipelineConvergences = work;
+            try (var driver = driver()) {
+                driver.reconcile();
+                org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(5)).until(() -> work.pipelineIds().isEmpty());
+                completionTrace.clear();
+                readyToComplete = true;
+                driver.reconcile();
+                assertThat(entered.await(2, TimeUnit.SECONDS)).isTrue();
+                org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(5))
+                        .until(() -> completionTrace.contains("cleanup"));
+                assertThat(release.getCount()).isOne();
+                assertThat(completionTrace).containsExactly("node-history-offer", "final-observation", "completion-cas", "cleanup");
+            } finally {
+                release.countDown();
+            }
         }
     }
 

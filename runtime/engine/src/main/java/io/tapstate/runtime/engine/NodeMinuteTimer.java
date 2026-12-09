@@ -71,6 +71,8 @@ final class NodeMinuteTimer {
                     .withTag(NodeMetricReads.START, Long.toString(reading.startMillis()));
             context.collect(minute, NodeMetricReads.Part.COVERED_FROM.metric, ProbeLevel.INFO, ProbeUnit.MS,
                     Math.max(observingSinceMillis, reading.startMillis()));
+            context.collect(minute, NodeMetricReads.Part.COVERED_TO.metric, ProbeLevel.INFO, ProbeUnit.MS,
+                    reading.coveredToMillis());
             context.collect(minute, NodeMetricReads.Part.INPUTS.metric, ProbeLevel.INFO, ProbeUnit.COUNT,
                     reading.attemptedInputs());
             context.collect(minute, NodeMetricReads.Part.SUCCESS_INPUTS.metric, ProbeLevel.INFO, ProbeUnit.COUNT,
@@ -116,6 +118,7 @@ final class NodeMinuteTimer {
     }
 
     void finishAt(long startedNanos, long finishedNanos, long finishedMillis, boolean succeeded, int inputs, int outputs) {
+        advanceStoppedCoverage(finishedMillis);
         long elapsed = Math.max(0, finishedNanos - startedNanos);
         long minute = Math.floorDiv(finishedMillis, MINUTE_MILLIS);
         slots[Math.floorMod(minute, slots.length)].add(minute, elapsed, succeeded, inputs, outputs);
@@ -123,17 +126,24 @@ final class NodeMinuteTimer {
 
     void recordQueue(long dispatchedMillis, long count, long sumNanos) {
         if (count == 0) return;
+        advanceStoppedCoverage(dispatchedMillis);
         long minute = Math.floorDiv(dispatchedMillis, MINUTE_MILLIS);
         slots[Math.floorMod(minute, slots.length)].addQueue(minute, count, sumNanos);
     }
 
     void recordEmission(long acceptedMillis, boolean hadWait, long waitNanos) {
+        advanceStoppedCoverage(acceptedMillis);
         long minute = Math.floorDiv(acceptedMillis, MINUTE_MILLIS);
         slots[Math.floorMod(minute, slots.length)].addEmission(minute, hadWait, waitNanos);
     }
 
     void stop() {
         observingUntilMillis = wallMillis.getAsLong();
+    }
+
+    private void advanceStoppedCoverage(long observedMillis) {
+        long stoppedAt = observingUntilMillis;
+        if (stoppedAt != Long.MAX_VALUE && observedMillis > stoppedAt) observingUntilMillis = observedMillis;
     }
 
     List<Reading> completedMinutes() {
@@ -144,45 +154,64 @@ final class NodeMinuteTimer {
         long openMinute = Math.floorDiv(wallMillis.getAsLong(), MINUTE_MILLIS);
         long startedMinute = Math.floorDiv(observingSinceMillis, MINUTE_MILLIS);
         long stoppedMinute = Math.floorDiv(observingUntilMillis, MINUTE_MILLIS);
+        boolean stopped = observingUntilMillis != Long.MAX_VALUE;
         // The sink tasklet validates completed connector receipts on its next turn.
         long sealBefore = Math.min(mode == NodeMetricReads.Mode.ACK ? openMinute - 1 : openMinute, stoppedMinute);
+        if (stopped && Math.floorMod(observingUntilMillis, MINUTE_MILLIS) != 0) {
+            sealBefore = Math.max(sealBefore, stoppedMinute + 1);
+        }
         var readings = new ArrayList<Reading>(slots.length);
         // The slot for the current minute is shared with the oldest retained minute. It cannot prove zero there.
         for (long minute = Math.max(startedMinute, openMinute - slots.length); minute < sealBefore; minute++) {
             var slot = slots[Math.floorMod(minute, slots.length)];
-            Reading reading = slot.read(minute, canProveZero && minute > openMinute - slots.length);
-            if (reading != null) readings.add(reading);
+            boolean terminalPartial = stopped && minute == stoppedMinute
+                    && Math.floorMod(observingUntilMillis, MINUTE_MILLIS) != 0;
+            Reading reading = slot.read(minute, !terminalPartial && canProveZero && minute > openMinute - slots.length);
+            long coveredTo = terminalPartial ? observingUntilMillis : (minute + 1) * MINUTE_MILLIS;
+            if (reading != null && reading.startMillis() < coveredTo) readings.add(reading.withCoverageEnd(coveredTo));
         }
         return readings;
     }
 
     record Reading(
-            long startMillis, long successfulInputs, long successfulDurationNanos, long outputs,
+            long startMillis, long coveredToMillis, long successfulInputs, long successfulDurationNanos, long outputs,
             long failedAttempts, long failedDurationNanos, long attemptedInputs, long waitCount, long waitNanos,
             long successfulRecordInputs, BucketReading distribution) {
         Reading(long startMillis, long successfulInputs, long successfulDurationNanos, long outputs,
                 long failedAttempts, long failedDurationNanos, long attemptedInputs, long waitCount, long waitNanos,
+                long successfulRecordInputs, BucketReading distribution) {
+            this(startMillis, startMillis + MINUTE_MILLIS, successfulInputs, successfulDurationNanos, outputs,
+                    failedAttempts, failedDurationNanos, attemptedInputs, waitCount, waitNanos, successfulRecordInputs, distribution);
+        }
+
+        Reading(long startMillis, long successfulInputs, long successfulDurationNanos, long outputs,
+                long failedAttempts, long failedDurationNanos, long attemptedInputs, long waitCount, long waitNanos,
                 long successfulRecordInputs) {
-            this(startMillis, successfulInputs, successfulDurationNanos, outputs, failedAttempts, failedDurationNanos,
+            this(startMillis, startMillis + MINUTE_MILLIS, successfulInputs, successfulDurationNanos, outputs, failedAttempts, failedDurationNanos,
                     attemptedInputs, waitCount, waitNanos, successfulRecordInputs, null);
         }
 
         Reading(long startMillis, long successfulInputs, long successfulDurationNanos, long outputs,
                 long failedAttempts, long failedDurationNanos, long attemptedInputs) {
-            this(startMillis, successfulInputs, successfulDurationNanos, outputs, failedAttempts, failedDurationNanos,
-                    attemptedInputs, 0, 0, successfulInputs);
+            this(startMillis, startMillis + MINUTE_MILLIS, successfulInputs, successfulDurationNanos, outputs, failedAttempts, failedDurationNanos,
+                    attemptedInputs, 0, 0, successfulInputs, null);
         }
 
         Reading(long startMillis, long successfulInputs, long successfulDurationNanos, long outputs,
                 long failedAttempts, long failedDurationNanos, long attemptedInputs, long waitCount, long waitNanos) {
-            this(startMillis, successfulInputs, successfulDurationNanos, outputs, failedAttempts, failedDurationNanos,
-                    attemptedInputs, waitCount, waitNanos, successfulInputs);
+            this(startMillis, startMillis + MINUTE_MILLIS, successfulInputs, successfulDurationNanos, outputs, failedAttempts, failedDurationNanos,
+                    attemptedInputs, waitCount, waitNanos, successfulInputs, null);
         }
 
         Reading(long startMillis, long successfulInputs, long successfulDurationNanos, long outputs,
                 long failedAttempts, long failedDurationNanos) {
-            this(startMillis, successfulInputs, successfulDurationNanos, outputs, failedAttempts, failedDurationNanos,
-                    successfulInputs + failedAttempts);
+            this(startMillis, startMillis + MINUTE_MILLIS, successfulInputs, successfulDurationNanos, outputs, failedAttempts, failedDurationNanos,
+                    successfulInputs + failedAttempts, 0, 0, successfulInputs, null);
+        }
+
+        Reading withCoverageEnd(long coveredToMillis) {
+            return new Reading(startMillis, coveredToMillis, successfulInputs, successfulDurationNanos, outputs,
+                    failedAttempts, failedDurationNanos, attemptedInputs, waitCount, waitNanos, successfulRecordInputs, distribution);
         }
     }
 

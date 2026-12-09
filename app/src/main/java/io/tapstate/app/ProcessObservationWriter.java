@@ -227,6 +227,10 @@ final class ProcessObservationWriter implements AutoCloseable {
         if (nodeHistory != null) nodeHistory.offer(scope, original, observedAt, guard);
     }
 
+    void offerTerminalNodeHistory(PipelineIntentScope scope, WorkloadClaimFence original, Runnable guard) {
+        if (nodeHistory != null) nodeHistory.offerTerminal(scope, original, guard);
+    }
+
     /** Already committed synchronous publications hand off only their compact sample. */
     void offerHistory(History sample) {
         offerHistory(sample, false);

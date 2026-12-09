@@ -57,6 +57,7 @@ final class NodeMetricReads {
 
     enum Part {
         COVERED_FROM("node.processing.covered.from"),
+        COVERED_TO("node.processing.covered.to"),
         INPUTS("node.processing.input.count"),
         SUCCESS_INPUTS("node.processing.success.input.count"),
         SUCCEEDED("node.processing.success.count"),
@@ -143,15 +144,17 @@ final class NodeMetricReads {
             Key key = scrape.key();
             Mode mode = key.mode();
             boolean waited = values.containsKey(Part.WAIT_COUNT);
+            boolean hasCoverageEnd = values.containsKey(Part.COVERED_TO);
             if (invalid || waited != values.containsKey(Part.WAIT_NANOS) || waited && mode.waitMetric == null
-                    || values.size() != (waited ? Part.values().length : Part.WAIT_COUNT.ordinal())) {
+                    || values.size() != (waited ? Part.values().length : Part.WAIT_COUNT.ordinal()) - (hasCoverageEnd ? 0 : 1)) {
                 return null;
             }
             Instant start = Instant.ofEpochMilli(key.minuteMillis());
             Instant end = start.plus(PipelineNodeMetrics.WINDOW);
             Instant coveredFrom = Instant.ofEpochMilli(values.get(Part.COVERED_FROM));
+            Instant coveredTo = hasCoverageEnd ? Instant.ofEpochMilli(values.get(Part.COVERED_TO)) : end;
             if (coveredFrom.isBefore(executionStarted)) coveredFrom = executionStarted;
-            if (end.toEpochMilli() > scrape.timestamp()) return null;
+            if (coveredTo.toEpochMilli() > scrape.timestamp()) return null;
             long successes = values.get(Part.SUCCEEDED);
             long failures = values.get(Part.FAILED);
             try {
@@ -176,7 +179,7 @@ final class NodeMetricReads {
                             PipelineNodeMetrics.Outcome.NOT_APPLICABLE, values.get(Part.WAIT_COUNT),
                             values.get(Part.WAIT_NANOS), null));
                 }
-                return new Minute(execution, key.node(), key.collector(), start, coveredFrom, end, counts, series);
+                return new Minute(execution, key.node(), key.collector(), start, coveredFrom, coveredTo, counts, series);
             } catch (IllegalArgumentException unavailable) {
                 return null;
             }

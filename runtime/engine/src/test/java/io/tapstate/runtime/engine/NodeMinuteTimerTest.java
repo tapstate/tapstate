@@ -106,6 +106,22 @@ class NodeMinuteTimerTest {
     }
 
     @Test
+    void closesOnlyTheObservedTerminalTailAsPartialCoverage() {
+        wallMillis.set(70_000);
+        nanoTime.set(0);
+        timer.finishAt(0, Duration.ofMillis(7).toNanos(), wallMillis.get(), true, 1, 1);
+        wallMillis.set(75_000);
+        timer.stop();
+        timer.finishAt(0, Duration.ofMillis(8).toNanos(), 77_000, true, 1, 1);
+
+        assertThat(timer.completedMinutes()).singleElement().satisfies(reading -> {
+            assertThat(reading.startMillis()).isEqualTo(60_000);
+            assertThat(reading.coveredToMillis()).isEqualTo(77_000);
+            assertThat(reading.successfulInputs()).isEqualTo(2);
+        });
+    }
+
+    @Test
     void candidateBucketsDistinguishThirtySecondsThreeMinutesAndOverflow() {
         var measured = new NodeMinuteTimer(wallMillis::get, nanoTime::get, NodeMetricReads.Mode.EVENT, true);
         long thirty = Duration.ofSeconds(30).toNanos();

@@ -10,6 +10,7 @@ import io.tapstate.spi.store.WorkloadClaimFence;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
@@ -29,6 +30,7 @@ final class NodeHistoryLane implements AutoCloseable {
     private final ThreadPoolExecutor worker = new ThreadPoolExecutor(1, 1, 0, TimeUnit.MILLISECONDS,
             new ArrayBlockingQueue<>(MAX_QUEUED), task -> ShutdownAwait.daemon(task, "pipeline-node-history"));
     private final LinkedHashMap<ExecutionFence, Long> attempted = new LinkedHashMap<>();
+    private final LinkedHashSet<ExecutionFence> terminalAttempts = new LinkedHashSet<>();
     // Only the feature worker touches this. Preparation never runs in a lifecycle pass or observation barrier.
     private boolean prepared;
 
@@ -46,6 +48,18 @@ final class NodeHistoryLane implements AutoCloseable {
         attempted.remove(original);
         attempted.put(original, minute);
         if (attempted.size() > MAX_RECENT_ATTEMPTS) attempted.pollFirstEntry();
+        try {
+            worker.execute(() -> publish(scope, claim, original, guard));
+        } catch (RejectedExecutionException unavailable) {
+            LOG.debug("Node history queue is unavailable for pipeline {}", scope.pipelineId());
+        }
+    }
+
+    synchronized void offerTerminal(PipelineIntentScope scope, WorkloadClaimFence claim, Runnable guard) {
+        if (worker.isShutdown()) return;
+        var original = new ExecutionFence(scope, claim);
+        if (!terminalAttempts.add(original)) return;
+        if (terminalAttempts.size() > MAX_RECENT_ATTEMPTS) terminalAttempts.remove(terminalAttempts.iterator().next());
         try {
             worker.execute(() -> publish(scope, claim, original, guard));
         } catch (RejectedExecutionException unavailable) {
@@ -88,5 +102,6 @@ final class NodeHistoryLane implements AutoCloseable {
     @Override public synchronized void close() {
         worker.shutdownNow();
         attempted.clear();
+        terminalAttempts.clear();
     }
 }
