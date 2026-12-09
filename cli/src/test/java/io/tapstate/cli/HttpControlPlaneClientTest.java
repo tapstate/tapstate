@@ -2357,6 +2357,19 @@ class HttpControlPlaneClientTest {
                     "events", new RemoteTableSnapshot(5, null, null))));
             assertThat(seen.get().method()).isEqualTo("GET");
             assertThat(seen.get().path()).isEqualTo("/api/pipelines/pl1/snapshot");
+            assertThat(seen.get().query()).isEqualTo("view=current");
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void snapshotRecognizesAnEmptyCurrentViewFromTheServer() throws Exception {
+        HttpServer server = apiServer("/api/pipelines/pl1/snapshot", 200,
+                "{\"pipelineId\":\"pl1\",\"snapshot\":{},\"snapshotView\":\"current\"}", new AtomicReference<>());
+        try {
+            assertThat(new HttpControlPlaneClient().snapshot(baseOf(server), "tok", "pl1"))
+                    .isEqualTo(new SnapshotOutcome.Found("pl1", Map.of(), true));
         } finally {
             server.stop(0);
         }

@@ -22,6 +22,55 @@ class NotificationTemplateRenderTest {
         return new Facts(kind, "delivery-1", 1, T, List.of(item), 1, null,
                 List.of(new Previous("delivery-previous", DeliveryEvidence.Outcome.UNKNOWN)), null, null);
     }
+    @Test void validationBusinessFieldsAppearInTheFrozenItemAndAllReadableLayouts() {
+        var key=new AlarmKey(KEY.scope(),new AlarmKey.Resource("validation-task","task-key","generation"),"validation.failed","rule");
+        var fields=new AlertIntent.BusinessFields("validation.failed",java.util.Map.of(
+                "pipelineId","orders","taskId","daily-check","errorCode","TS0300015"));
+        var item=new Item(key,1L,State.FIRING,AlarmSeverity.MAJOR,"Daily validation",null,T,T,null,fields);
+        var facts=new Facts(Kind.FAULT,"delivery-1",1,T,List.of(item),1,null,List.of(),null,null);
+        var renderer=new NotificationRenderer();var result=renderer.render(facts,MessageSettings.empty());
+        assertThat(result.successful()).isTrue();
+        for(String value:List.of(result.snapshot().text(),result.snapshot().html()))
+            assertThat(value).contains("orders","daily-check","TS0300015","Pipeline ID","Validation task ID","Diagnostic code");
+        var root=(java.util.Map<?,?>)JsonReader.parse(new String(result.snapshot().webhook(),StandardCharsets.UTF_8));
+        var encoded=(java.util.Map<?,?>)((List<?>)root.get("items")).getFirst();
+        assertThat(encoded.get("pipelineId")).isEqualTo("orders");
+        assertThat(encoded.get("taskId")).isEqualTo("daily-check");
+        assertThat(encoded.get("errorCode")).isEqualTo("TS0300015");
+        assertThat(encoded.containsKey("runId")).isFalse();
+        assertThat(renderer.render(facts,MessageSettings.empty()).snapshot()).isEqualTo(result.snapshot());
+    }
+
+    @Test void nodeStopReasonUsesTheApprovedTokenAndReadableProductText() {
+        var key=new AlarmKey(KEY.scope(),new AlarmKey.Resource("cluster-node","node-1","boot-1"),"cluster.engine-unavailable","rule");
+        for(String reason:List.of("out-of-memory","node-session-lost","unexpected-stop")) {
+            var fields=new AlertIntent.BusinessFields(key.typeId(),java.util.Map.of("nodeId","node-1","reason",reason));
+            var item=new Item(key,1L,State.FIRING,AlarmSeverity.MAJOR,"Node engine",null,T,T,null,fields);
+            var result=new NotificationRenderer().render(new Facts(Kind.FAULT,"delivery-1",1,T,List.of(item),1,null,List.of(),null,null),MessageSettings.empty());
+            assertThat(result.successful()).isTrue();
+            assertThat(result.snapshot().text()).contains("Node ID: node-1","Stop reason: The execution engine stopped")
+                    .doesNotContain("Hazelcast","Jet");
+            assertThat(new String(result.snapshot().webhook(),StandardCharsets.UTF_8)).contains("\"reason\":\""+reason+"\"");
+        }
+    }
+
+    @Test void firstValidationSuccessIsAnInfoEventWithOriginalCompletionAndNoFaultEpisode() {
+        var fields=new AlertIntent.BusinessFields("validation.succeeded",java.util.Map.of("pipelineId","orders","taskId","daily-check","runId","run-1"));
+        var completed=T.plusNanos(123456789);var created=T.plusSeconds(60);
+        var renderer=new NotificationRenderer();
+        var snapshot=renderer.renderValidationSuccess(KEY.scope(),"delivery-1",1,created,completed,fields,MessageSettings.empty()).snapshot();
+        assertThat(snapshot).isNotNull();
+        assertThat(snapshot.text()).contains("[Info]","Validation completed","Severity: Info","orders","daily-check","run-1");
+        assertThat(snapshot.html()).contains("Info","Validation completed");
+        var root=(java.util.Map<?,?>)JsonReader.parse(new String(snapshot.webhook(),StandardCharsets.UTF_8));
+        assertThat(root.get("kind")).isEqualTo("event");
+        var item=(java.util.Map<?,?>)((List<?>)root.get("items")).getFirst();
+        assertThat(item.get("severity")).isEqualTo("info");assertThat(item.get("state")).isEqualTo("event");
+        assertThat(item.get("occurredAt")).isEqualTo(completed.toString());assertThat(item.get("runId")).isEqualTo("run-1");
+        assertThat(item.containsKey("episode")).isFalse();assertThat(item.containsKey("resource")).isFalse();
+        assertThat(renderer.renderValidationSuccess(KEY.scope(),"delivery-1",1,created,completed,fields,MessageSettings.empty()).snapshot()).isEqualTo(snapshot);
+    }
+
     @Test void formalSummaryExplainsTheFailureAndProvidesSafeResourceActions() {
         var key = new AlarmKey(KEY.scope(), new AlarmKey.Resource("source", "orders east&west", "source-1"), "source.connection-failed", "rule");
         var item = new Item(key, 1L, State.FIRING, AlarmSeverity.MAJOR, "Orders database", "java.net.ConnectException: Connection refused", T, T, null);

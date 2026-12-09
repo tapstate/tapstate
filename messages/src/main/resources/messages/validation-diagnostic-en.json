@@ -74,5 +74,9 @@
   "TS0300019": {
     "message": "Connector {connector} did not provide a usable validation value for field {field}.",
     "solution": "Check the codec and logical type support. A missing result or raw driver value cannot establish equality."
+  },
+  "TS0300020": {
+    "message": "Validation failed unexpectedly.",
+    "solution": "Inspect the original validation report or Cluster diagnostics for the cause before retrying."
   }
 }

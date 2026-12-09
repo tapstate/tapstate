@@ -19,6 +19,8 @@ final class PipelineAlertRuntime implements PipelineAlertFeed, AutoCloseable {
     static final int MAX_OBJECTS = 256, MAX_MATCHES = 32, MAX_INPUT_BYTES = 128 * 1024;
     static final int QUEUE_SIZE = 64, MAX_QUEUED_BYTES = 8 * 1024 * 1024;
     private static final int TIMER_TASK_LIMIT = QUEUE_SIZE - 8;
+    private static final int VALIDATION_QUEUE_SIZE = 16;
+    private static final int VALIDATION_INPUT_BYTES = 512;
     private record TimerTurn(Object identity, BooleanSupplier offer) {}
     private Object nextTimer;
     record Health(boolean closed, boolean degraded, long rejected, String code,Map<String,Object> parameters,int queuedInputs,int queuedBytes,Long evaluationLagMillis,Instant lastEvaluatedAt,Map<String,Object> maintenance) {
@@ -77,6 +79,10 @@ final class PipelineAlertRuntime implements PipelineAlertFeed, AutoCloseable {
     private final BiFunction<PipelineIntentScope, WorkloadClaimFence, Optional<Runnable>> claimProof;
     private final PipelineIntentStore intents;
     private final ThreadPoolExecutor workers;
+    private final ThreadPoolExecutor validationWorker = new ThreadPoolExecutor(1, 1, 0, TimeUnit.MILLISECONDS,
+            new ArrayBlockingQueue<>(VALIDATION_QUEUE_SIZE), task -> ShutdownAwait.daemon(task, "alert-validation"),
+            new ThreadPoolExecutor.AbortPolicy());
+    private final AtomicInteger queuedValidation = new AtomicInteger();
     private final ScheduledThreadPoolExecutor freshness = new ScheduledThreadPoolExecutor(1, task -> {
         return ShutdownAwait.daemon(task,"alert-freshness");
     });
@@ -429,6 +435,20 @@ final class PipelineAlertRuntime implements PipelineAlertFeed, AutoCloseable {
         slots.keySet().retainAll(Set.copyOf(ids));
     }
     /** Independent of convergence and of exporter callbacks; ordinary startup never prepares old storage. */
+    private final AtomicReference<NativeValidationAlertFacts> validationFacts = new AtomicReference<>();
+    private java.util.function.Consumer<io.tapstate.adapters.mongostore.MongoConfigurationDomain.ValidationSuccessCompletion> validationReclaim;
+    private java.net.URI validationCloudOrigin;
+    private String validationCompletionCursor;
+    private int validationOffset;
+
+    void validationFacts(NativeValidationAlertFacts facts,
+            java.util.function.Consumer<io.tapstate.adapters.mongostore.MongoConfigurationDomain.ValidationSuccessCompletion> reclaim,
+            java.net.URI cloudOrigin){
+        validationReclaim=Objects.requireNonNull(reclaim);
+        validationCloudOrigin=cloudOrigin;
+        validationFacts.set(Objects.requireNonNull(facts));
+    }
+
     void start(){
         if(closed.get()||!started.compareAndSet(false,true))throw new IllegalStateException("evaluation host already started or closed");
         freshness.setRemoveOnCancelPolicy(true);freshness.scheduleWithFixedDelay(this::tick,0,1,TimeUnit.SECONDS);
@@ -557,6 +577,13 @@ final class PipelineAlertRuntime implements PipelineAlertFeed, AutoCloseable {
         for(var row:retained.rows())if((row.value().binding()==null||!unavailableRules.contains(row.value().binding().ruleIdentity().id()))&&retained.removedResources().contains(row.value().snapshot().rule().key().resource())){
             if(row.value().retiredAt()==null)AlertEvaluationHost.requireResult(resolved.evaluator().end(row.value().snapshot().rule().key(),AlertSnapshot.EndReason.RESOURCE_REMOVED,active));
             var resource=row.value().snapshot().rule().key().resource();ResourceSlot obsolete;
+            var collected = validationFacts.get();
+            var proof = row.value().validationFault();
+            if (collected != null && proof != null) {
+                var task = proof.task();
+                collected.retireTask(new io.tapstate.spi.store.ValidationReportAdmission.Task(
+                        row.value().snapshot().rule().key().scope().clusterId(), task.pipelineId(), task.taskId(), task.generation()));
+            }
             synchronized(objectAdmission){obsolete=resourceSlots.remove(resource);if(obsolete!=null){retainedResourceBindings.addAndGet(-obsolete.bindings.size());obsolete.bindings.clear();}}
             if(obsolete!=null)cancelResource(obsolete);resourceRetired.get().accept(resource);
         }
@@ -599,6 +626,13 @@ final class PipelineAlertRuntime implements PipelineAlertFeed, AutoCloseable {
         if(legacyBindingUnavailable)legacyBindingsUnavailable=true;
         if(retained.next()==null){legacyBindingsUnavailable=legacyBindingsInScan;legacyScanComplete=true;}
         reconciliationCursor.set(retained.next());
+        if (validationFacts.get() != null && all.stream().anyMatch(rule -> rule.enabled()
+                && BuiltinAlarmTypes.VALIDATION_FAILED.equals(rule.typeId())))
+            publishValidationFailures();
+        if (validationFacts.get() != null) {
+            validationFacts.get().checkLostTaskGeneration();
+            progressValidationCompletions(resolved);
+        }
         boolean missing=all.stream().anyMatch(r->r.header().active()&&r.enabled()&&r.metric()==null
                 &&!resolved.providers().contains(resolved.catalog().types().stream().filter(t->t.id().equals(r.typeId())).findFirst().orElseThrow().providerId()));
         if(!unavailableRules.isEmpty())failure.compareAndSet(previousFailure,new Failure(AlertError.INVALID_CONFIGURATION.code(),Map.of("field","evaluationHost","reason","rule-capability-unavailable")));
@@ -662,6 +696,201 @@ final class PipelineAlertRuntime implements PipelineAlertFeed, AutoCloseable {
         }
         return new AlertInput.Conditions(observedAt, condition, trace);
     }
+    private void progressValidationCompletions(Services resolved){
+        var page=validationFacts.get().successes(validationCompletionCursor,4);
+        if(page.isEmpty())validationCompletionCursor=null;
+        for(var completion:page){
+            validationCompletionCursor=completion.key();
+            try {progressValidationCompletion(resolved,completion);}
+            catch(TapstateException unavailable){collectionUnavailable("validation-success-handoff");}
+        }
+    }
+
+    private void progressValidationCompletion(Services resolved,io.tapstate.adapters.mongostore.MongoConfigurationDomain.ValidationSuccessCompletion completion){
+        var store=resolved.store();
+        var start=completion.original();var endedAt=completion.completedAt();
+        var status=store.validationHandoff(start,endedAt).orElse(null);
+        if(status==null)return;
+        if(!status.frozen()){
+            if (!store.freezeValidationHandoff(start, endedAt, view -> {
+                if(view.isolatedRecords())throw refused("validation-incomplete-planning-snapshot");
+                var task=start.task();
+                if(pendingValidationFailure(task,view.definitions(),view.states())
+                        || !validationFacts.get().snapshot().complete(task) && !view.coveredValidationTriggers(start).isEmpty())
+                    return Optional.empty();
+                var event=new AlertIntent.ValidationSuccess(completion.key(),endedAt,new AlertIntent.BusinessFields(
+                        BuiltinAlarmTypes.VALIDATION_SUCCEEDED,Map.of("pipelineId",task.pipelineId(),"taskId",task.taskId(),"runId",start.run().runId())),task.generation());
+                var recovery=view.states().stream().map(AlertStore.Stored::value)
+                        .filter(head->head.retiredAt()==null&&head.binding()!=null&&head.validationFault()!=null
+                                &&head.snapshot().status()==AlertSnapshot.Status.FIRING
+                                &&head.validationFault().task().pipelineId().equals(task.pipelineId())
+                                &&head.validationFault().task().taskId().equals(task.taskId())
+                                &&head.validationFault().task().generation().equals(task.generation())
+                                &&head.validationFault().canRecover(start.sequence())
+                                &&view.definitions().stream().anyMatch(def->def instanceof AlertConfiguration.Rule rule
+                                        &&rule.header().identity().equals(head.binding().ruleIdentity())
+                                        &&rule.evaluationRevision()==head.binding().evaluation().revision()
+                                        &&rule.matches(head.snapshot().rule().key())))
+                        .map(head->new AlertStore.ValidationRecovery(head.snapshot().rule().key(),head.snapshot().episodeSequence())).toList();
+                var targets=ValidationEventPlanner.freeze(view,event,validationCloudOrigin,clock,resolved.evaluator().retentionPolicy());
+                return Optional.of(new AlertStore.ValidationHandoffTargets(targets, recovery));
+            })) return;
+            status=store.validationHandoff(start,endedAt).orElse(null);
+            if(status==null)return;
+        }
+        if(status.complete()){
+            validationReclaim.accept(completion);
+            return;
+        }
+        if(status.deliveriesPending()){
+            try{store.advanceValidationDeliveries(start,endedAt);}
+            catch(TapstateException unavailable){collectionUnavailable("validation-success-admission");}
+        }
+        if(status.recovery()!=null&&validationFacts.get().snapshot().complete(start.task()))recoverValidation(resolved,completion,status.recovery());
+    }
+
+    private void recoverValidation(Services resolved,io.tapstate.adapters.mongostore.MongoConfigurationDomain.ValidationSuccessCompletion completion,
+            AlertStore.ValidationRecovery target){
+        var store=resolved.store();
+        var start=completion.original();var completedAt=completion.completedAt();
+        var state=store.state(target.alarm(),new AlertStore.ReadAccess(true,Set.of(),active));
+        var head=state.map(AlertStore.Stored::value).orElse(null);
+        if(head!=null&&head.snapshot().status()==AlertSnapshot.Status.FIRING&&head.snapshot().episodeSequence()==target.episode()
+                &&head.validationFault()!=null&&head.binding()!=null&&head.validationFault().canRecover(start.sequence())){
+            var rule=rules.get().definitions().stream().filter(value->value.header().identity().equals(head.binding().ruleIdentity())
+                    &&value.evaluationRevision()==head.binding().evaluation().revision()&&value.matches(target.alarm())).findFirst();
+            if(rule.isPresent()){
+                var input=new AlertInput.Validation(clock.instant(),head.validationFault().task(),null,start.run().runId(),
+                        completedAt,start.sequence(),true);
+                var proof=new AlertStore.ValidationEvaluation(input,start,completedAt,target.episode());
+                var bindingRule=rule.orElseThrow();
+                Runnable current=()->{
+                    active.run();
+                    if(!validationFacts.get().snapshot().complete(start.task())
+                            ||pendingValidationFailure(start.task(),List.of(bindingRule),state.stream().toList()))
+                        throw refused("validation-failure-publication-pending");
+                };
+                var binding=new AlertEvaluationHost.Binding(bindingRule,target.alarm().resource(),
+                        head.snapshot().rule().producerIncarnation(),head.binding().sourceBindingRevision(),current,
+                        ()->new AlertStore.EvaluationProof(null,current,proof));
+                try{resolved.evaluator().accept(binding,0,input,true,state);}
+                catch(TapstateException raced){
+                    if(raced.code()!=AlertError.STALE_ACTION)throw raced;
+                }
+            }
+        }
+        store.advanceValidationRecovery(start,completedAt,target);
+    }
+
+    private boolean pendingValidationFailure(io.tapstate.spi.store.ValidationReportAdmission.Task task,
+            List<? extends AlertConfiguration.Definition> definitions,List<AlertStore.Stored<AlertStateRecord.Head>> states){
+        for(var fact:validationFacts.get().snapshot().failures()){
+            if(!fact.occurrence().task().equals(task))continue;
+            var input=validationFailureInput(fact);
+            for(var definition:definitions){
+                if(!(definition instanceof AlertConfiguration.Rule rule)||!rule.enabled()||!rule.header().active()
+                        ||!BuiltinAlarmTypes.VALIDATION_FAILED.equals(rule.typeId())||!rule.resources().matches(input.task().resource()))continue;
+                var accepted=states.stream().map(AlertStore.Stored::value)
+                        .anyMatch(head -> acceptedValidationFailure(head, rule, input));
+                if(!accepted)return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean acceptedValidationFailure(AlertStateRecord.Head head, AlertConfiguration.Rule rule,
+            AlertInput.Validation input) {
+        var proof = head.validationFault();
+        return head.binding() != null && head.binding().ruleIdentity().equals(rule.header().identity())
+                && head.binding().evaluation().revision() == rule.evaluationRevision()
+                && proof != null && proof.task().equals(input.task())
+                && proof.covers(input.occurrence(), input.sequence(), input.scheduleOrder());
+    }
+
+    private AlertInput.Validation validationFailureInput(NativeValidationAlertFacts.Failure failure){
+        var original=failure.occurrence();
+        var task=new ValidationFaultEvidence.Task(original.task().pipelineId(),original.task().taskId(),
+                original.task().generation(),failure.errorCode());
+        var id=ValidationFaultEvidence.digest(original.command()==null
+                ? List.of(original.mode().name(),"discovery",Long.toString(failure.revision()),failure.errorCode())
+                : List.of(original.mode().name(),"command",original.command()));
+        var schedule = original.command() == null || failure.scheduledDue() != null
+                ? new ValidationFaultEvidence.ScheduleOrder(failure.revision(), failure.scheduledDue()) : null;
+        return new AlertInput.Validation(clock.instant(),task,id,failure.runId(),failure.occurredAt(),
+                failure.firstLaterFullSequence(),false,schedule);
+    }
+
+    private void publishValidationFailures() {
+        var facts = validationFacts.get();
+        var failures = facts.snapshot().failures();
+        for (int i = 0; i < Math.min(8, failures.size()); i++) {
+            var failure = failures.get(Math.floorMod(validationOffset++, failures.size()));
+            enqueueValidation(validationFailureInput(failure), null, null, () -> facts.acknowledge(failure));
+        }
+    }
+
+    void validationInput(AlertInput.Validation input, io.tapstate.spi.store.ValidationReportAdmission.Start completion, Instant completedAt) {
+        enqueueValidation(input, completion, completedAt, () -> {});
+    }
+
+    private void enqueueValidation(AlertInput.Validation input, io.tapstate.spi.store.ValidationReportAdmission.Start completion,
+            Instant completedAt, Runnable acknowledge) {
+        if (!inputAdmission.enter()) return;
+        try {
+            var proof = new AlertStore.ValidationEvaluation(input, completion, completedAt);
+            if (queuedValidation.incrementAndGet() > VALIDATION_QUEUE_SIZE) {
+                queuedValidation.decrementAndGet();
+                return;
+            }
+            var work = new Work(null, VALIDATION_INPUT_BYTES, () -> {
+                try {
+                    evaluateValidation(proof, input.task().resource(), acknowledge);
+                } catch (TapstateException rejected) {
+                    if (rejected.code() != AlertError.STALE_ACTION) throw rejected;
+                    var action = rejected.args().get("action");
+                    if (!"validation-schedule-revision".equals(action) && !"validation-task-generation".equals(action)) throw rejected;
+                    acknowledge.run();
+                }
+            }, () -> {}, true);
+            try {
+                validationWorker.execute(work);
+            } catch (RejectedExecutionException stopped) {
+                work.release();
+            }
+        } finally {
+            inputAdmission.leave();
+        }
+    }
+
+    private void evaluateValidation(AlertStore.ValidationEvaluation proof, AlarmKey.Resource resource, Runnable acknowledge) {
+        active.run();
+        var resolved = services.get();
+        if (resolved == null) throw refused("storage-not-ready");
+        var snapshot = rules.get();
+        var matching = snapshot.definitions().stream()
+                .filter(rule -> rule.header().active() && rule.enabled() && BuiltinAlarmTypes.VALIDATION_FAILED.equals(rule.typeId())
+                        && rule.resources().matches(resource)).toList();
+        if (matching.size() > MAX_MATCHES) throw refused("matching-rule-budget");
+        boolean acknowledged = snapshot.complete() && !matching.isEmpty();
+        for (var rule : matching) {
+            var binding = new AlertEvaluationHost.Binding(rule, resource, resource.incarnation(), 0, active,
+                    () -> new AlertStore.EvaluationProof(null, active, proof));
+            var before = resolved.store().state(binding.key(), new AlertStore.ReadAccess(true, Set.of(), active));
+            if (!proof.input().completed() && before.isPresent() && publishedValidationFailure(before.orElseThrow().value(), rule, proof.input()))
+                continue;
+            acknowledged = false;
+            AlertEvaluationHost.requireResult(accept(binding, 0, proof.input(), true, true, before));
+        }
+        // Check the durable result of every applicable rule. Removal compares the captured version.
+        if (acknowledged) acknowledge.run();
+    }
+
+    private static boolean publishedValidationFailure(AlertStateRecord.Head head, AlertConfiguration.Rule rule, AlertInput.Validation input) {
+        return acceptedValidationFailure(head, rule, input)
+                && (head.validationFault().recoveredBy() >= input.sequence()
+                        || head.snapshot().status() == AlertSnapshot.Status.FIRING
+                        || !head.validationFault().occurrences().contains(input.occurrence()));
+    }
     void cacheInput(AlarmKey.Resource resource, String producer, Runnable guard, AlertInput.Operational input) {
         if(!inputAdmission.enter())return;
         try {
@@ -722,6 +951,13 @@ final class PipelineAlertRuntime implements PipelineAlertFeed, AutoCloseable {
                         (AlertStore.EvaluationProof.PipelineOperationGuard)()->{active.run();originalGuard.run();localProof.run();});
                 var binding=new AlertEvaluationHost.Binding(rule,resource,producer,sourceRevision,current,proof,domain);
                 var before=resolved.store().state(binding.key(),new AlertStore.ReadAccess(true,Set.of(),active));
+                if(BuiltinAlarmTypes.ENGINE_UNAVAILABLE.equals(typeId) && input instanceof AlertInput.Conditions condition) {
+                    var observed=AlertConditionGroup.evaluate(condition.operator(),condition.values());
+                    if(observed==AlertSignal.Condition.GOOD
+                            && before.filter(value->value.value().snapshot().status()==AlertSnapshot.Status.FIRING).isEmpty())continue;
+                    if(observed==AlertSignal.Condition.BAD
+                            && before.filter(value->value.value().snapshot().status()==AlertSnapshot.Status.RESOLVED).isPresent())continue;
+                }
                 if(before.isEmpty() && input instanceof AlertInput.Operational op && op.domainToken()!=null && op.succeeded())continue;
                 if (before.isEmpty() && AlertEvaluationHost.structureInspection(typeId)
                         && input instanceof AlertInput.Conditions conditions
@@ -957,8 +1193,12 @@ final class PipelineAlertRuntime implements PipelineAlertFeed, AutoCloseable {
     }
     private final class Work implements Runnable {
         final Slot slot; final int bytes; Runnable action; final Runnable refused; final AtomicInteger state = new AtomicInteger();
+        final boolean validation;
         Work(Slot slot, int bytes, Runnable action, Runnable refused) {
-            this.slot=slot;this.bytes=bytes;this.action=action;this.refused=refused;
+            this(slot, bytes, action, refused, false);
+        }
+        Work(Slot slot, int bytes, Runnable action, Runnable refused, boolean validation) {
+            this.slot=slot;this.bytes=bytes;this.action=action;this.refused=refused;this.validation=validation;
             inputTimes.put(this,clock.instant());
         }
         public void run() {
@@ -982,7 +1222,12 @@ final class PipelineAlertRuntime implements PipelineAlertFeed, AutoCloseable {
             finally { release(); }
         }
         void release() { if(state.getAndSet(2)!=2)settle(); }
-        void settle(){queuedBytes.addAndGet(-bytes);queuedTasks.decrementAndGet();inputTimes.remove(this);if(slot!=null)slot.admission.leave();}
+        void settle() {
+            if (validation) queuedValidation.decrementAndGet();
+            else { queuedBytes.addAndGet(-bytes); queuedTasks.decrementAndGet(); }
+            inputTimes.remove(this);
+            if (slot != null) slot.admission.leave();
+        }
         void cancel() {
             if(state.compareAndSet(0,2))settlements.execute(()->{
                 try{reject(slot,"closed-or-capacity");refused.run();}
@@ -1060,7 +1305,7 @@ final class PipelineAlertRuntime implements PipelineAlertFeed, AutoCloseable {
         if(current==null&&planning!=null)current=new Failure(planning.code(),planning.parameters());
         var maintenance=resolved==null||resolved.maintenance()==null?Map.<String,Object>of():resolved.maintenance().health();
         Long lag=lastEvaluatedAt==null?null:inputTimes.values().stream().min(Instant::compareTo).map(at->Math.max(0,Duration.between(at,clock.instant()).toMillis())).orElse(0L);
-        return new Health(closed.get(),current!=null||Boolean.TRUE.equals(maintenance.get("degraded")),rejected.get(),current==null?null:current.code(),current==null?Map.of():current.parameters(),queuedTasks.get(),queuedBytes.get(),lag,lastEvaluatedAt,maintenance);
+        return new Health(closed.get(),current!=null||Boolean.TRUE.equals(maintenance.get("degraded")),rejected.get(),current==null?null:current.code(),current==null?Map.of():current.parameters(),queuedTasks.get()+queuedValidation.get(),queuedBytes.get()+VALIDATION_INPUT_BYTES*queuedValidation.get(),lag,lastEvaluatedAt,maintenance);
     }
     static int inputBytes(Observation observation) {
         long bytes = 128; int points = 0;
@@ -1104,9 +1349,9 @@ final class PipelineAlertRuntime implements PipelineAlertFeed, AutoCloseable {
     private void initiateStop() {
         closed.set(true);
         inputAdmission.stop();
-        freshness.shutdown();workers.shutdown();
+        freshness.shutdown();workers.shutdown();validationWorker.shutdown();
         var actions=new ArrayList<Runnable>();
-        var cancelled=new ArrayList<Runnable>();workers.getQueue().drainTo(cancelled);
+        var cancelled=new ArrayList<Runnable>();workers.getQueue().drainTo(cancelled);validationWorker.getQueue().drainTo(cancelled);
         for(Runnable task:cancelled){actions.add(()->{
                 if(task instanceof Work work)work.cancel();
                 else if(task instanceof Dispatcher dispatcher)cancelPending(dispatcher.slot);
@@ -1132,6 +1377,7 @@ final class PipelineAlertRuntime implements PipelineAlertFeed, AutoCloseable {
             ShutdownAwait.future(stopped,deadline);
             inputAdmission.await(deadline);
             ShutdownAwait.executor(freshness,deadline);ShutdownAwait.executor(workers,deadline);
+            ShutdownAwait.executor(validationWorker,deadline);
             // A creating evaluation may register services after stop's first snapshot.
             for(var owned:ownedServices){
                 stop(owned);
