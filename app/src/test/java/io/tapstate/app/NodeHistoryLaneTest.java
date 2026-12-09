@@ -6,6 +6,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -24,11 +25,15 @@ import io.tapstate.spi.store.WorkloadClaimType;
 import io.tapstate.spi.store.WorkloadOwner;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 
@@ -68,6 +73,9 @@ class NodeHistoryLaneTest {
             releaseWorker.countDown();
             await().atMost(Duration.ofSeconds(5)).until(() -> captures.get() == 65);
             verify(engine, never()).captureRun("rejected");
+            lane.offerTerminal(rejected.scope(), rejected.claim(), () -> {});
+            await().atMost(Duration.ofSeconds(5)).until(() -> captures.get() == 66);
+            verify(engine).captureRun("rejected");
         } finally {
             releaseWorker.countDown();
         }
@@ -101,11 +109,141 @@ class NodeHistoryLaneTest {
         }
     }
 
+    @Test
+    void drainsMoreThanOneAttemptOfCollectorsAndYieldsToAnotherPipeline() throws Exception {
+        var cache = mock(MongoCacheDomain.class);
+        var engine = mock(Engine.class);
+        var original = fixture("many-collectors");
+        var peer = fixture("peer");
+        var originalStore = mock(MongoCacheNodeMetricsStore.class);
+        var peerStore = mock(MongoCacheNodeMetricsStore.class);
+        when(cache.pipelineNodeMetrics(eq(original.scope()), eq(original.claim()), any())).thenReturn(originalStore);
+        when(cache.pipelineNodeMetrics(eq(peer.scope()), eq(peer.claim()), any())).thenReturn(peerStore);
+        var originalRun = runFor(original, sample(256));
+        when(engine.captureRun("many-collectors")).thenReturn(Optional.of(originalRun));
+        var peerRun = runFor(peer);
+        when(engine.captureRun("peer")).thenReturn(Optional.of(peerRun));
+        var saved = ConcurrentHashMap.<String>newKeySet();
+        var order = new CopyOnWriteArrayList<String>();
+        var firstAppend = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        doAnswer(call -> {
+            List<PipelineNodeMetrics.Minute> block = call.getArgument(2);
+            assertThat(block).hasSizeLessThanOrEqualTo(MongoCacheNodeMetricsStore.MAX_APPEND);
+            Duration allowance = call.getArgument(3);
+            assertThat(allowance).isPositive().isLessThanOrEqualTo(Duration.ofSeconds(2));
+            if (saved.isEmpty()) {
+                firstAppend.countDown();
+                awaitRelease(release);
+            }
+            block.forEach(minute -> saved.add(minute.collector()));
+            order.add("original");
+            return null;
+        }).when(originalStore).append(any(), any(), anyList(), any());
+        doAnswer(call -> { order.add("peer"); return null; })
+                .when(peerStore).append(any(), any(), anyList(), any());
+        try (var lane = new NodeHistoryLane(cache, engine)) {
+            lane.offerTerminal(original.scope(), original.claim(), () -> {});
+            assertThat(firstAppend.await(2, TimeUnit.SECONDS)).isTrue();
+            lane.offerTerminal(peer.scope(), peer.claim(), () -> {});
+            release.countDown();
+            await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> {
+                assertThat(saved).hasSize(256);
+                assertThat(order).hasSize(9);
+            });
+            assertThat(order.indexOf("peer")).isEqualTo(4);
+            assertThat(order).hasSize(9);
+        } finally {
+            release.countDown();
+        }
+    }
+
+    @Test
+    void retriesTheUncertainBlockWithoutRepeatingTheAcknowledgedPrefix() {
+        var cache = mock(MongoCacheDomain.class);
+        var engine = mock(Engine.class);
+        var fixture = fixture("uncertain");
+        var store = mock(MongoCacheNodeMetricsStore.class);
+        when(cache.pipelineNodeMetrics(eq(fixture.scope()), eq(fixture.claim()), any())).thenReturn(store);
+        var run = runFor(fixture, sample(256));
+        when(engine.captureRun("uncertain")).thenReturn(Optional.of(run));
+        var persisted = ConcurrentHashMap.<String>newKeySet();
+        var attempts = new ConcurrentHashMap<String, AtomicInteger>();
+        var calls = new AtomicInteger();
+        var uncertain = new CountDownLatch(1);
+        doAnswer(call -> {
+            List<PipelineNodeMetrics.Minute> block = call.getArgument(2);
+            block.forEach(minute -> {
+                persisted.add(minute.collector());
+                attempts.computeIfAbsent(minute.collector(), ignored -> new AtomicInteger()).incrementAndGet();
+            });
+            if (calls.incrementAndGet() == 2) {
+                uncertain.countDown();
+                throw new IllegalStateException("simulated uncertain append after persistence");
+            }
+            return null;
+        }).when(store).append(any(), any(), anyList(), any());
+        try (var lane = new NodeHistoryLane(cache, engine)) {
+            lane.offer(fixture.scope(), fixture.claim(), Instant.ofEpochSecond(60), () -> {});
+            await().atMost(Duration.ofSeconds(5)).until(() -> uncertain.getCount() == 0);
+            lane.offer(fixture.scope(), fixture.claim(), Instant.ofEpochSecond(120), () -> {});
+            await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(persisted).hasSize(256));
+            assertThat(attempts.get("collector-000").get()).isOne();
+            assertThat(attempts.get("collector-032").get()).isEqualTo(2);
+            assertThat(attempts.get("collector-255").get()).isOne();
+        }
+    }
+
+    @Test
+    void aContinuationRechecksItsOriginalClaimBeforeAppending() {
+        var cache = mock(MongoCacheDomain.class);
+        var engine = mock(Engine.class);
+        var fixture = fixture("superseded");
+        var store = mock(MongoCacheNodeMetricsStore.class);
+        when(cache.pipelineNodeMetrics(eq(fixture.scope()), eq(fixture.claim()), any())).thenReturn(store);
+        var run = runFor(fixture, sample(256));
+        when(engine.captureRun("superseded")).thenReturn(Optional.of(run));
+        var saved = new AtomicInteger();
+        var valid = new AtomicBoolean(true);
+        var refused = new AtomicInteger();
+        doAnswer(call -> {
+            List<PipelineNodeMetrics.Minute> block = call.getArgument(2);
+            if (saved.addAndGet(block.size()) == 128) valid.set(false);
+            return null;
+        }).when(store).append(any(), any(), anyList(), any());
+        try (var lane = new NodeHistoryLane(cache, engine)) {
+            lane.offerTerminal(fixture.scope(), fixture.claim(), () -> {
+                if (!valid.get()) {
+                    refused.incrementAndGet();
+                    throw new IllegalStateException("original claim was superseded");
+                }
+            });
+            await().atMost(Duration.ofSeconds(5)).until(() -> refused.get() == 1);
+            assertThat(saved.get()).isEqualTo(128);
+        }
+    }
+
+    private static Engine.CompletedNodeMetrics sample(int collectors) {
+        var template = sample();
+        var minute = template.minutes().getFirst();
+        var minutes = new ArrayList<PipelineNodeMetrics.Minute>();
+        for (int index = 0; index < collectors; index++) {
+            minutes.add(new PipelineNodeMetrics.Minute(minute.execution(), minute.node(),
+                    "collector-%03d".formatted(index), minute.start(), minute.coveredFrom(), minute.coveredTo(),
+                    minute.counts(), minute.timings()));
+        }
+        return new Engine.CompletedNodeMetrics(template.graph(), template.observedThrough(), minutes);
+    }
+
     private static Engine.Run runFor(Fixture fixture) {
+        return runFor(fixture, sample());
+    }
+
+    private static Engine.Run runFor(Fixture fixture, Engine.CompletedNodeMetrics sample) {
         var run = mock(Engine.Run.class);
         when(run.operatorManifest()).thenReturn(new OperatorRunManifest(
                 fixture.scope().pipelineId(), fixture.identity(), List.of()));
-        when(run.nodeMetrics()).thenReturn(Optional.of(sample()));
+        when(run.nodeMetrics()).thenReturn(Optional.of(sample));
         return run;
     }
 
