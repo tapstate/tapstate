@@ -512,6 +512,26 @@ final class MongoCachePipelineAccess {
         return action.apply(session);
     }
 
+    <T> T nodeMetricsTransaction(MongoReadBudget budget, boolean mutation, Function<ClientSession, T> action) {
+        requireActive.run();
+        try {
+            return budget.transaction(client, session -> {
+                requireActive.run();
+                new MongoCacheBusinessIdentity(database, new CacheBusinessScope(scope.clusterId(),
+                        scope.bindingVersion(), scope.cacheIncarnation())).requireAdmissionState(session);
+                state(session, true);
+                new MongoCacheMetadataStructure(database, rateRetention).verifyNodeMetrics(budget::remainingMillis);
+                if (mutation) proveClaim(session, "fencedPipelineWrites", true);
+                T result = action.apply(session);
+                requireActive.run();
+                return result;
+            });
+        } catch (RuntimeException failure) {
+            requireActive.run();
+            throw failure;
+        }
+    }
+
     private void requireUnpreparedModels(ClientSession session) {
         var key = new io.tapstate.spi.store.WorkloadClaimKey(scope.clusterId(), WorkloadClaimType.PIPELINE_ACTUATION, scope.pipelineId());
         var claim = SystemCollections.CACHE_WORKLOAD_CLAIMS.on(database).find(session,

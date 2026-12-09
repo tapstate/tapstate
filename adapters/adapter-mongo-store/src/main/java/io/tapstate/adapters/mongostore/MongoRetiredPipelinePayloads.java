@@ -73,9 +73,16 @@ final class MongoRetiredPipelinePayloads implements RetiredPipelinePayloads {
                     }
                     // A clear preserves samples under their existing TTL. Logical deletion authorizes
                     // history cleanup only for each separately verified, frozen original scope.
-                    if (deleted < 256 && historyRetired(session, old, inventory))
+                    if (deleted < 256 && historyRetired(session, old, inventory)) {
                         deleted += reclaimRows(session, SystemCollections.CACHE_PIPELINE_RATE_HISTORY.on(database),
                                 new Document("scope", scope), 256 - (int) deleted);
+                        for (var history : List.of(SystemCollections.CACHE_PIPELINE_NODE_MINUTES,
+                                SystemCollections.CACHE_PIPELINE_EXECUTION_GRAPHS)) {
+                            if (deleted >= 256) break;
+                            deleted += reclaimRows(session, history.on(database), new Document("_id.scope", scope),
+                                    256 - (int) deleted);
+                        }
+                    }
                     if (deleted < 256)
                         deleted += MongoCachePipelineRunProgressStore.deleteOriginal(database, session, old);
                     var payloads=List.of(

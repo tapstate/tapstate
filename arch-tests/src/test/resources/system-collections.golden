@@ -85,6 +85,8 @@ connection_test_results | cache | MongoCacheConnectionTestResultStore | migrated
 connector_artifacts (gridfs) | cache | MongoCacheConnectorRegistry | immutable | 1 | metadata.connectorId
 derived_schemas | cache | MongoCacheDerivedSchemaStore | migrated | 1 | -
 pipeline_rate_history | cache | MongoCacheRateHistoryStore | migrated | 1 | observedAt (ttl 1296000s), pipelineId+observedAt+_id
+pipeline_node_minutes | cache | MongoCacheNodeMetricsStore | migrated | 1 | expiresAt (ttl 0s), _id.scope+_id.execution+_id.node+_id.minute+_id.collector, _id.scope.pipelineId
+pipeline_execution_graphs | cache | MongoCacheNodeMetricsStore | migrated | 1 | expiresAt (ttl 0s), _id.scope+startedAt+_id, _id.scope.pipelineId
 cluster_membership | cache | MongoCacheClusterMembershipStore | owned-elsewhere | 1 | -
 nest_state | cache | MongoCacheOperatorStateStore | migrated | 1 | _id.placement, _id.placement+_id.key (partial {"pendingRelease":true})
 join_facts | cache | MongoCacheOperatorStateStore | migrated | 1 | _id.placement

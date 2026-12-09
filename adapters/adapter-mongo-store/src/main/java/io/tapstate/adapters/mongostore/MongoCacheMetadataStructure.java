@@ -34,6 +34,8 @@ final class MongoCacheMetadataStructure {
             SystemCollections.CACHE_AGGREGATE_STATE, SystemCollections.CACHE_NEST_SHAPES, SystemCollections.CACHE_OPERATOR_CLEANUP,SystemCollections.CACHE_SINK_PREPARATIONS,
             SystemCollections.CACHE_SNAPSHOT_ORDERS,SystemCollections.CACHE_SNAPSHOT_COUNTS,
             SystemCollections.CACHE_NEST_WRITE_FENCES)).toList();
+    private static final List<SystemCollections> NODE_METRICS_TABLES = List.of(
+            SystemCollections.CACHE_PIPELINE_NODE_MINUTES, SystemCollections.CACHE_PIPELINE_EXECUTION_GRAPHS);
     private static final List<SystemCollections> RETAINED_OPERATOR_TABLES = List.of(
             SystemCollections.CACHE_AGGREGATE_STATE, SystemCollections.CACHE_NEST_WRITE_FENCES);
     private static final SystemCollections.IndexSpec FILE_NAMES = new SystemCollections.IndexSpec(
@@ -75,6 +77,18 @@ final class MongoCacheMetadataStructure {
 
     void preparePipelineRunProgressInTransaction(ClientSession session, Runnable requireActive) {
         prepareInTransaction(session, requireActive, List.of(SystemCollections.CACHE_PIPELINE_RUN_PROGRESS));
+    }
+
+    boolean hasNodeMetrics() {
+        return !collections(names(NODE_METRICS_TABLES)).isEmpty();
+    }
+
+    void prepareNodeMetricsInTransaction(ClientSession session, Runnable requireActive) {
+        prepareInTransaction(session, requireActive, NODE_METRICS_TABLES);
+    }
+
+    void verifyNodeMetrics(LongSupplier remainingMillis) {
+        verify(NODE_METRICS_TABLES, remainingMillis);
     }
 
     private void prepareInTransaction(ClientSession session, Runnable requireActive, List<SystemCollections> tables) {
@@ -179,10 +193,12 @@ final class MongoCacheMetadataStructure {
             for (var table : tables) {
                 var rows = readIndexes(table.indexTargetOn(metadataDatabase(remainingMillis)), remainingMillis != null);
                 verifyId(rows);
-                if (table != SystemCollections.CACHE_PIPELINE_RATE_HISTORY && rows.stream().anyMatch(row -> row.containsKey("expireAfterSeconds"))) throw unreadable("ttl-index");
-                for (var index : indexes(table)) verifyIndex(rows, index);
-                if (table == SystemCollections.CACHE_PIPELINE_RATE_HISTORY && rows.stream().anyMatch(row -> row.containsKey("expireAfterSeconds")
-                        && !indexes(table).getFirst().indexName().equals(row.get("name")))) throw unreadable("ttl-index");
+                var declaredIndexes = indexes(table);
+                for (var index : declaredIndexes) verifyIndex(rows, index);
+                var declaredTtl = declaredIndexes.stream().filter(index -> index.expireAfterSeconds() != null)
+                        .map(SystemCollections.IndexSpec::indexName).toList();
+                if (rows.stream().anyMatch(row -> row.containsKey("expireAfterSeconds")
+                        && !declaredTtl.contains(row.get("name")))) throw unreadable("ttl-index");
                 if (table == SystemCollections.CACHE_CONNECTOR_ARTIFACTS) {
                     verifyIndex(rows, FILE_NAMES);
                     var chunks = readIndexes(table.chunksOn(metadataDatabase(remainingMillis)), remainingMillis != null);

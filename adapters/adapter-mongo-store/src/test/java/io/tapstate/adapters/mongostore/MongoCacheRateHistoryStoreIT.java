@@ -12,6 +12,7 @@ import com.mongodb.event.CommandListener;
 import com.mongodb.event.CommandStartedEvent;
 import com.mongodb.event.CommandSucceededEvent;
 import io.tapstate.core.common.TapstateException;
+import io.tapstate.core.lifecycle.PipelineNodeMetrics;
 import io.tapstate.core.lifecycle.RateSample;
 import io.tapstate.spi.store.CacheAuthScope;
 import io.tapstate.spi.store.CacheBusinessScope;
@@ -61,6 +62,54 @@ class MongoCacheRateHistoryStoreIT {
     private static final Runnable ACTIVE = () -> {};
     private static final Instant T0 = Instant.now().truncatedTo(ChronoUnit.MILLIS);
     private static RateSample sample(long seconds, long count) { return new RateSample("orders", T0.plusSeconds(seconds), Map.of("records.out", count), Map.of("orders", 3L), T0.minusSeconds(100)); }
+
+    @Test void nodeMetricsPrepareAdditivelyAndKeepOriginalRateHistoryAndRunIdentity() {
+        withFixture(Duration.ofDays(15), f -> {
+            var original = sample(0, 1);
+            f.writer().append(original);
+            f.domain().prepareNodeMetrics(BUSINESS, ACTIVE);
+            f.domain().prepareNodeMetrics(BUSINESS, ACTIVE);
+
+            var allowance = Duration.ofSeconds(5);
+            var start = T0.minus(Duration.ofDays(10)).truncatedTo(ChronoUnit.MINUTES);
+            var end = start.plus(PipelineNodeMetrics.WINDOW);
+            var execution = new PipelineNodeMetrics.Execution(1, 2);
+            var node = new PipelineNodeMetrics.Node("map", PipelineNodeMetrics.NodeKind.TRANSFORM);
+            var graph = new PipelineNodeMetrics.Graph(execution, "config-1", start, List.of(node), List.of());
+            var counts = new PipelineNodeMetrics.Counts(3L, 2L, 0L, null, null);
+            var timing = new PipelineNodeMetrics.Timing(PipelineNodeMetrics.Metric.PROCESSING,
+                    PipelineNodeMetrics.Unit.EVENT, PipelineNodeMetrics.Outcome.SUCCESS, 2, 12_000L,
+                    new PipelineNodeMetrics.Distribution(1, List.of(2L, 0L)));
+            var first = new PipelineNodeMetrics.Minute(execution, node.id(), "collector-a", start, start, end, counts,
+                    List.of(timing));
+            var second = new PipelineNodeMetrics.Minute(execution, node.id(), "collector-b", start, start, end, counts,
+                    List.of(timing));
+
+            var reader = f.domain().pipelineNodeMetrics(SCOPE, null, ACTIVE);
+            var writer = f.domain().pipelineNodeMetrics(SCOPE, WorkloadClaimFence.from(f.claim()), ACTIVE);
+            assertCode(() -> reader.append(graph, end, List.of(first), allowance), IoError.CACHE_BUSINESS_FENCED);
+            writer.append(graph, end, List.of(second, first), allowance);
+            writer.append(graph, end, List.of(first), allowance);
+            var nextExecution = new PipelineNodeMetrics.Execution(1, 3);
+            var nextGraph = new PipelineNodeMetrics.Graph(nextExecution, "config-2", end, List.of(
+                    new PipelineNodeMetrics.Node("renamed", PipelineNodeMetrics.NodeKind.TRANSFORM)), List.of());
+            writer.append(nextGraph, end.plusSeconds(1), List.of(), allowance);
+
+            assertThat(reader.graphs(start, end.plusSeconds(2), 5, allowance).entries()).containsExactly(
+                    new MongoCacheNodeMetricsStore.GraphEntry(nextGraph, end.plusSeconds(1)),
+                    new MongoCacheNodeMetricsStore.GraphEntry(graph, end));
+            var page = reader.minutes(execution, node.id(), start, end, null, 1, allowance);
+            assertThat(page.entries()).containsExactly(first);
+            assertThat(page.hasMore()).isTrue();
+            var next = reader.minutes(execution, node.id(), start, end,
+                    new MongoCacheNodeMetricsStore.MinuteKey(start, first.collector()), 1, allowance);
+            assertThat(next.entries()).containsExactly(second);
+            assertThat(next.hasMore()).isFalse();
+            assertThat(reader.minutes(nextExecution, node.id(), start, end, null, 5, allowance).entries()).isEmpty();
+            assertThat(f.domain().pipelineRateHistory(SCOPE).readPage("orders", T0, T0.plusSeconds(1), null, 2).entries())
+                    .extracting(RateHistoryStore.Entry::sample).containsExactly(original);
+        });
+    }
 
     @Test void startupEvidenceRoundTripsAlongsideOriginalRows() {
         withFixture(Duration.ofDays(15), f -> {

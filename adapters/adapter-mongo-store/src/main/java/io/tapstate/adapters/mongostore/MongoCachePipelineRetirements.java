@@ -117,7 +117,9 @@ final class MongoCachePipelineRetirements implements PipelineCacheRetirements {
         for(var entry:List.of(Map.entry(SystemCollections.DIRECT_CHANNEL_OFFSETS,"_id.scope.pipelineId"),Map.entry(SystemCollections.DIRECT_BATCHES,"_id.channel.scope.pipelineId"),
                 Map.entry(SystemCollections.CACHE_NEST_SHAPES,"_id.scope.pipelineId"),Map.entry(SystemCollections.CACHE_SINK_PREPARATIONS,"_id.scope.pipelineId"),
                 Map.entry(SystemCollections.CACHE_SNAPSHOT_ORDERS,"_id.pipelineId"),Map.entry(SystemCollections.CACHE_SNAPSHOT_COUNTS,"_id.scope.pipelineId"),
-                Map.entry(SystemCollections.CACHE_PIPELINE_RATE_HISTORY,"scope.pipelineId")))
+                Map.entry(SystemCollections.CACHE_PIPELINE_RATE_HISTORY,"scope.pipelineId"),
+                Map.entry(SystemCollections.CACHE_PIPELINE_NODE_MINUTES,"_id.scope.pipelineId"),
+                Map.entry(SystemCollections.CACHE_PIPELINE_EXECUTION_GRAPHS,"_id.scope.pipelineId")))
             if(entry.getKey().on(database).find(session,new Document(entry.getValue(),scope.pipelineId())).first()!=null)throw rebuild(scope);
 
         var observations = SystemCollections.CACHE_PIPELINE_OBSERVATION;
