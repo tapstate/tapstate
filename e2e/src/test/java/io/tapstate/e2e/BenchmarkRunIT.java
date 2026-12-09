@@ -61,7 +61,9 @@ class BenchmarkRunIT {
     private static final String DUMMY = "dummy_orders";
     private static final String NODE_CALIBRATION_PROPERTY = "tapstate.e2e.node-calibration-evidence";
     private static final java.util.Set<String> NODE_CALIBRATION_CASES = java.util.Set.of(
-            "map.live.basic.standard", "mixed.snapshot.double-map.standard");
+            "map.live.basic.standard", "mixed.snapshot.double-map.standard",
+            "copy.snapshot.basic.standard", "copy.live.slow-target.large",
+            "join.snapshot.basic.standard", "nest.snapshot.basic.standard");
     private static final ObjectMapper JSON = new ObjectMapper();
 
     @Test
@@ -670,7 +672,22 @@ class BenchmarkRunIT {
                 .header("Authorization", "Bearer " + control.credential())
                 .GET()
                 .build();
+        long httpStarted = System.nanoTime();
         HttpResponse<String> response = client.send(request, HttpResponse.BodyHandlers.ofString());
+        long firstRequestNanos = System.nanoTime() - httpStarted;
+        long lastRequestNanos = firstRequestNanos;
+        int reads = 1;
+        if ("snapshot".equals(evidence.result.get("mode"))) {
+            // Snapshot completion need not wait for optional history publication.
+            while (response.statusCode() == 200 && JSON.readTree(response.body()).path("points").isEmpty()
+                    && System.nanoTime() - httpStarted < Duration.ofSeconds(5).toNanos()) {
+                Thread.sleep(150);
+                long nextRead = System.nanoTime();
+                response = client.send(request, HttpResponse.BodyHandlers.ofString());
+                lastRequestNanos = System.nanoTime() - nextRead;
+                reads++;
+            }
+        }
 
         var scope = new LinkedHashMap<String, Object>();
         scope.put("pipeline", PIPELINE);
@@ -680,6 +697,11 @@ class BenchmarkRunIT {
 
         var result = new LinkedHashMap<String, Object>();
         result.put("http_status", response.statusCode());
+        result.put("http_reads", reads);
+        result.put("http_first_request_nanos", firstRequestNanos);
+        result.put("http_last_request_nanos", lastRequestNanos);
+        result.put("http_probe_elapsed_nanos", System.nanoTime() - httpStarted);
+        result.put("http_response_bytes", response.body().getBytes(StandardCharsets.UTF_8).length);
         result.put("scope", scope);
         if (response.statusCode() >= 200 && response.statusCode() < 300) {
             result.put("response", nodeHistoryResponse(response.body(), control.credential()));
