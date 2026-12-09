@@ -267,15 +267,34 @@ class TargetIdentityResolverTest {
                 List.of(List.of("_id")), Set.of(), true, true, false, false, Set.of());
         assertThat(TargetIdentityResolver.resolve(docNonUnique, postPrepDoc).isAutomatic()).isTrue();
 
-        // Existing target that already carries (_unwind_source_id, position) unique index still succeeds.
+        // Existing target carrying a unique (_unwind_source_id, position) index conflicts with match_fields: [value].
         var existingWithProjected = new TargetIdentityFacts(true, true, List.of("_id"), Set.of("_id"), Set.of(),
                 List.of(List.of("_id"), List.of(PRESERVED, "position")), Set.of(), true, true, false, false, Set.of());
-        assertThat(TargetIdentityResolver.resolve(docNonUnique, existingWithProjected).isAutomatic()).isTrue();
+        assertThat(TargetIdentityResolver.resolve(docNonUnique, existingWithProjected).reason())
+                .isEqualTo("other-unique-constraint");
+
+        // Existing unique index covering the effective match key [value] is accepted alongside generated _id.
+        var existingCoveringMatchKey = new TargetIdentityFacts(true, true, List.of("_id"), Set.of("_id"), Set.of(),
+                List.of(List.of("_id"), List.of("value", "position")), Set.of(), true, true, false, false, Set.of());
+        assertThat(TargetIdentityResolver.resolve(docNonUnique, existingCoveringMatchKey).isAutomatic()).isTrue();
 
         // Unrelated secondary unique constraint still blocks automatic separation.
         var unrelatedUnique = new TargetIdentityFacts(true, true, List.of("_id"), Set.of("_id"), Set.of(),
                 List.of(List.of("_id"), List.of("email")), Set.of(), true, true, false, false, Set.of());
         assertThat(TargetIdentityResolver.resolve(docNonUnique, unrelatedUnique).reason())
+                .isEqualTo("other-unique-constraint");
+
+        // Compatible non-unwind-projected path also checks existing unique constraints against effective match_fields.
+        var compatibleNonUnique = new TargetTable("rows",
+                List.of(new TargetField("business_id", "string", true),
+                        new TargetField("position", "long", true),
+                        new TargetField("value", "string", false)),
+                List.of(), new UnwindIdentity(List.of("business_id"), PRESERVED),
+                List.of("value"), null, false, false);
+        assertThat(TargetIdentityResolver.resolve(compatibleNonUnique,
+                new TargetIdentityFacts(true, true, List.of("_id"), Set.of("_id"), Set.of(),
+                        List.of(List.of("_id"), List.of("business_id", "position")),
+                        Set.of(), true, true, false, false, Set.of())).reason())
                 .isEqualTo("other-unique-constraint");
 
         // Relational target with non-unique match_fields still checks target columns but skips unique index/nullable checks.

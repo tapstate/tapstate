@@ -95,6 +95,27 @@ class TargetTapTableTest {
     }
 
     @Test
+    void deferredDecimalMatchFieldKeepsKeyPositionOnWriteTableWhileOmittedFromStructure() {
+        var decimal = new io.tapstate.core.common.NumericType(64, true, true, false,
+                new java.math.BigDecimal("-99999999999999.9999"),
+                new java.math.BigDecimal("99999999999999.9999"), 18, 4);
+        var target = new TargetTable("orders", List.of(
+                new TargetField("id", "bigint", true, io.tapstate.core.common.TapstateType.INT64),
+                new TargetField("tenant", "varchar", false, io.tapstate.core.common.TapstateType.STRING),
+                TargetField.deferredDecimal("amount", decimal),
+                TargetField.deferredDecimal("discount", decimal)),
+                List.of(), null, List.of("tenant", "amount"), null, false, false);
+
+        var structure = TargetTapTable.build(target);
+        assertThat(structure.getNameFieldMap()).containsOnlyKeys("id", "tenant");
+
+        var write = TargetTapTable.buildForWrite(target);
+        assertThat(write.getNameFieldMap()).containsOnlyKeys("id", "tenant", "amount");
+        assertThat(write.primaryKeys(true)).containsExactly("tenant", "amount");
+        assertThat(write.getNameFieldMap().get("amount").getPrimaryKeyPos()).isEqualTo(2);
+    }
+
+    @Test
     void conflictingNumericAttributesCannotChangeAnExactDecimalToFloatingPoint() {
         var approximate = new io.tapstate.core.common.NumericType(64, false, false, null,
                 java.math.BigDecimal.ZERO, java.math.BigDecimal.TEN, 10, 2);

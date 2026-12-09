@@ -1167,6 +1167,7 @@ final class StoreBackedDagSource implements DagSource {
             }
             var retainedForNode = retainedSelections.getOrDefault(node, Map.of());
             var matchedRetained = new HashSet<String>();
+            var sharedTableModels = new HashMap<String, TargetTable>();
             for (var plan : streams.plans()) {
                 String stream = plan.output().stream();
                 if (stream == null) throw MatchFieldsRules.unavailableOutput(node, null, plan.diagnostic());
@@ -1216,6 +1217,13 @@ final class StoreBackedDagSource implements DagSource {
                     throw unverifiedSelection(pipeline.id(), node, table);
                 }
                 keys.put(matchTarget, new VerifiedKey(ordered, hash, keyUnique));
+                if (multiStreamTable) {
+                    var producerTable = producer.table();
+                    var candidateModel = new TargetTable(table, producerTable.fields(), producerTable.indexes(),
+                            producerTable.unwindIdentity(), ordered, hash, keyUnique, sync.createsMatchIndex());
+                    sharedTableModels.merge(table, candidateModel,
+                            (prev, next) -> TargetModelResolver.reconcileSharedTable(node, prev, next, false));
+                }
                 if (nested && keyUnique) sourceColumns.addAll(SourceMoveColumns.nestRootColumns(producer.table(), ordered, evidence));
                 verified.putIfAbsent(stream, producer.table());
             }
@@ -1632,7 +1640,7 @@ final class StoreBackedDagSource implements DagSource {
         Map<String, String> sourceIds = sourceIdByTable(pipeline, sourceVertices);
         requireFactKeyPublishedWhereAWriteMatchesOnIt(pipeline, compiledJoins, serving.streams());
         requirePublishedIdentityWhereAWriteMatchesOnIt(
-                pipeline, bySourceTable, assembled, serving.targets(), serving.landing(), sourceIds);
+                pipeline, bySourceTable, assembled, serving.targets(), serving.streams(), serving.landing(), sourceIds);
         Map<String, TargetTable> targets = serving.targets();
         Map<String, TargetTable> viewTargets = viewing.targets();
         Set<String> serveLanding = serving.landing();
@@ -3122,8 +3130,21 @@ final class StoreBackedDagSource implements DagSource {
     private static void requirePublishedIdentityWhereAWriteMatchesOnIt(
             PipelineResource pipeline, Map<String, TargetTable> bySourceTable,
             Map<String, TargetTable> assembled, Map<String, TargetTable> published,
-            Set<String> landing, Map<String, String> sourceIdByTable) {
+            Set<String> streams, Set<String> landing, Map<String, String> sourceIdByTable) {
         if (!(pipeline.serve() instanceof ServeBlock.Inline serve) || serve.sync() == null) {
+            return;
+        }
+        List<String> lostIdentityStreams = new ArrayList<>();
+        for (String stream : streams) {
+            TargetTable base = assembled.getOrDefault(stream, bySourceTable.get(stream));
+            TargetTable target = published.get(stream);
+            if (base != null && target != null
+                    && base.fields().stream().anyMatch(TargetField::primaryKey)
+                    && target.fields().stream().noneMatch(TargetField::primaryKey)) {
+                lostIdentityStreams.add(stream);
+            }
+        }
+        if (lostIdentityStreams.isEmpty()) {
             return;
         }
         for (SyncElement sync : serve.sync()) {
@@ -3133,14 +3154,9 @@ final class StoreBackedDagSource implements DagSource {
             }
             Map<String, TargetTable> effective =
                     TargetModelResolver.syncTargets(published, landing, sync, sourceIdByTable);
-            for (String stream : landing) {
-                TargetTable base = assembled.getOrDefault(stream, bySourceTable.get(stream));
-                TargetTable target = effective.get(stream);
-                if (base == null || target == null) {
-                    continue;
-                }
-                if (base.fields().stream().anyMatch(TargetField::primaryKey)
-                        && target.writeKey().isEmpty()) {
+            for (String stream : lostIdentityStreams) {
+                TargetTable target = effective.getOrDefault(stream, published.get(stream));
+                if (target != null && target.writeKey().isEmpty()) {
                     throw new TapstateException(ActuationError.SYNC_OUTPUT_IDENTITY_UNRESOLVED,
                             Map.of("pipeline", pipeline.id(), "stream", stream), null);
                 }

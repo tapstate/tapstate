@@ -534,6 +534,75 @@ class StoreBackedDagSourceTargetModelTest {
     }
 
     @Test
+    void sharedPhysicalTableWithExtraColumnReconcilesOnePreparationInputAndRejectsTypeConflict() {
+        var store = new InMemoryStorePort();
+        store.artifacts().save(new SourceResource("src", null, "mysql", Map.of("host", "h"),
+                SourceMode.CDC, List.of(TableRef.literal("orders_a"), TableRef.literal("orders_b")), null, null));
+        store.artifacts().save(new SourceResource("dest", null, "mongodb", Map.of("uri", "u"),
+                null, null, null, null));
+        store.schemas().save(new DiscoveredSourceModel("src", "mysql", 1, new SourceModel(List.of(
+                new SourceTable("orders_a", List.of(
+                        new SourceField("id", "bigint", TapstateType.INT64),
+                        new SourceField("tag", "varchar", TapstateType.STRING),
+                        new SourceField("note", "varchar", TapstateType.STRING)),
+                        List.of("id"), List.of()),
+                new SourceTable("orders_b", List.of(
+                        new SourceField("id", "bigint", TapstateType.INT64),
+                        new SourceField("tag", "varchar", TapstateType.STRING)),
+                        List.of("id"), List.of())))));
+        var pipeline = (PipelineResource) new DslParser().parse("""
+                version: tapstate/v1
+                kind: pipeline
+                id: shared_extra_col
+                source: [{id: src, srs: true}]
+                serve:
+                  from: [src.orders_a, src.orders_b]
+                  sync:
+                    - id: sync_1
+                      source: dest
+                      rename: {map: {orders_a: all_orders, orders_b: all_orders}}
+                      match_fields: [id]
+                """);
+        store.artifacts().save(pipeline);
+        OpenRingGenerations.forSources(store, "src");
+
+        var bound = new ArrayList<Map<String, TargetTable>>();
+        var planned = new StoreBackedDagSource(store, mapCapturingBinder(bound)).plannedDagFor("shared_extra_col", null);
+        // Routing remains keyed by stream while both streams bind one reconciled preparation model.
+        assertThat(planned.shape().sinkTargetsOf("serve.sync_1")).containsOnlyKeys("orders_a", "orders_b");
+        var boundTargets = bound.getLast();
+        assertThat(boundTargets).containsOnlyKeys("orders_a", "orders_b");
+        assertThat(boundTargets.get("orders_a")).isEqualTo(boundTargets.get("orders_b"));
+        assertThat(boundTargets.get("orders_a").fields()).extracting(TargetField::name)
+                .containsExactly("id", "tag", "note");
+
+        var scope = new io.tapstate.spi.store.PipelineIntentScope("cluster-a", 1, "cache-a", "shared_extra_col", 1L);
+        var factory = new PdkSinkWriterFactory("mongodb", Map.of("uri", "u"),
+                io.tapstate.spi.sink.WriteMode.UPSERT, io.tapstate.spi.sink.DdlPolicy.FAIL,
+                boundTargets, new PipelineNode("shared_extra_col", "sync_1"),
+                io.tapstate.spi.sink.OnFullLoad.APPEND, true);
+        var inputs = factory.preparationInputs(scope);
+        assertThat(inputs).hasSize(1);
+        assertThat(inputs.getFirst().key().target()).isEqualTo("all_orders");
+
+        // Incompatible column types across streams sharing one physical table fail closed during planning.
+        store.schemas().save(new DiscoveredSourceModel("src", "mysql", 2, new SourceModel(List.of(
+                new SourceTable("orders_a", List.of(
+                        new SourceField("id", "bigint", TapstateType.INT64),
+                        new SourceField("amount", "bigint", TapstateType.INT64)),
+                        List.of("id"), List.of()),
+                new SourceTable("orders_b", List.of(
+                        new SourceField("id", "bigint", TapstateType.INT64),
+                        new SourceField("amount", "varchar", TapstateType.STRING)),
+                        List.of("id"), List.of())))));
+        assertThatThrownBy(() -> new StoreBackedDagSource(store, mapCapturingBinder(new ArrayList<>()))
+                .plannedDagFor("shared_extra_col", null))
+                .isInstanceOf(DslException.class)
+                .hasMessageContaining("all_orders")
+                .hasMessageContaining("incompatible-field:amount");
+    }
+
+    @Test
     void nestWithNonUniqueExplicitAndInferredPeerSurvivesRestartRecovery() {
         var store = new InMemoryStorePort();
         store.artifacts().save(new SourceResource("src", null, "mysql", Map.of("host", "h"),

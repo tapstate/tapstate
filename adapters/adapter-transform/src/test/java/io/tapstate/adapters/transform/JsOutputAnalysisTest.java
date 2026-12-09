@@ -1209,7 +1209,7 @@ class JsOutputAnalysisTest {
                   const { ...custRest } = a.customer;
                   const { ...scalarRest } = 1;
                   const [h, , t = 'x', ...r1] = [1, 2, 3];
-                  const [...r2] = 1;
+                  const [...r2] = [1];
                   let assigned;
                   ({ a: assigned } = { a: 1 });
                   switch (a.vip) {
@@ -1286,6 +1286,20 @@ class JsOutputAnalysisTest {
                 .containsEntry("once", new Field(TapstateType.BOOLEAN, Presence.REQUIRED, Nulls.NON_NULL, null))
                 .doesNotContainKeys("never_sw", "never_sw2", "never_loop");
 
+        // Cross-check runtime execution reaches statements after array rest destructuring without throwing.
+        var runtimeRow = io.tapstate.core.event.Envelope.insert(1L, "t", Map.of(
+                "id", 1L, "vip", false,
+                "customer", Map.of("name", "c"),
+                "items", List.of("x")), null);
+        try (var js = StatelessTransforms.js(script)) {
+            var outAfter = js.transform(runtimeRow).getFirst().after();
+            assertThat(outAfter)
+                    .containsEntry("always_def", 1L)
+                    .containsEntry("once", true)
+                    .containsEntry("err_msg", "handled")
+                    .containsEntry("ok_try", true);
+        }
+
         // Deferred return in finally: override with null, override with new record, nested finally, and merged deferred returns.
         var finNull = output("try { return r; } finally { return null; }");
         assertThat(finNull.maxEmissions()).isZero();
@@ -1324,6 +1338,8 @@ class JsOutputAnalysisTest {
                 "function h(){ throw new Error('uncaught'); } function process(r){ h(); return r; }",
                 "function process(r){ const { a } = null; return r; }",
                 "function process(r){ const [a] = undefined; return r; }",
+                "function process(r){ const [...r2] = 1; return r; }",
+                "function process(r){ const [a] = true; return r; }",
                 "function process(r, c, extra){ return r; }",
                 "function filter(r, extra){ return true; } function process(r){ return r; }",
                 "function h(a, a){ return a; } function process(r){ h(1, 2); return r; }",
@@ -1847,6 +1863,130 @@ class JsOutputAnalysisTest {
         assertThat(finOverrideRecord.minEmissions()).isOne();
         assertThat(finOverrideRecord.after().fields())
                 .containsOnlyKeys("tag")
+                .containsEntry("tag", new Field(TapstateType.STRING, Presence.REQUIRED, Nulls.NON_NULL, null));
+    }
+
+    @Test void arrayDestructuringExhaustionLogicalAssignRecordCopyWriteAndPinnedObjectAssignBehaveSoundly() {
+        var row = Map.of(
+                "id", ID,
+                "vip", VIP,
+                "name", new Field(TapstateType.STRING, Presence.REQUIRED, Nulls.MAY_BE_NULL, new Slot(Role.AFTER, "name")),
+                "items", new Field(TapstateType.ARRAY, Presence.REQUIRED, Nulls.NON_NULL, new Slot(Role.AFTER, "items")));
+        var old = Map.of(
+                "id", OLD.get("id"),
+                "vip", OLD.get("vip"),
+                "name", new Field(TapstateType.STRING, Presence.REQUIRED, Nulls.MAY_BE_NULL, new Slot(Role.BEFORE, "name")),
+                "items", new Field(TapstateType.ARRAY, Presence.REQUIRED, Nulls.NON_NULL, new Slot(Role.BEFORE, "items")));
+
+        // Every adversarial script below mutates r.after.id on a real runtime execution path.
+        var mustNotRetainId = List.of(
+                // R4-4: array destructuring accounts for iterator exhaustion, holes, rest, unknown length, and mutation.
+                "function process(r){ if(r.after){ const [first, second=(r.after.id=0)] = [1]; } return r; }",
+                "function process(r){ if(r.after){ const [first, second=(r.after.id=0)] = [1, , 3]; } return r; }",
+                "function process(r){ if(r.after){ const [first=(r.after.id=0)] = []; } return r; }",
+                "function process(r){ if(r.after){ const [, ...rest] = [1]; const [x=(r.after.id=0)] = rest; } return r; }",
+                "function process(r){ if(r.after){ const [first, second=(r.after.id=0)] = r.after.items; } return r; }",
+                "function process(r){ if(r.after){ const arr=[1]; arr.push(2); const [a, b, c=(r.after.id=0)] = arr; } return r; }",
+                "function process(r){ if(r.after){ const arr = r.after.vip ? [1] : [1, 2]; const [a, b=(r.after.id=0)] = arr; } return r; }",
+                "function process(r){ if(r.after){ const [c1, c2=(r.after.id=0)] = 'a'; } return r; }",
+                "function process(r){ if(r.after){ const a={}, b={}; const [x, y] = [a, b]; a.row=r.after; if(x.row) x.row.id=0; } return r; }",
+                "function process(r){ if(r.after){ const xs=[undefined, 2]; const [a=(xs.pop(), 1), b=(r.after.id=0)] = xs; } return r; }",
+                "function process(r){ if(r.after){ const [first, second=(r.after.id=0)] = [...[1]]; } return r; }",
+                "function process(r){ if(r.after){ const a=[]; a.push(1); const [...rest]=a; const [x, y=(r.after.id=0)] = rest; } return r; }",
+                "function process(r){ if(r.after){ const a=[]; a.push(1); const b=[...a, 2]; const [x, y=(r.after.id=0)] = b; } return r; }",
+                "function process(r){ if(r.after){ const [first, second=(r.after.id=0)] = Array.of(1); } return r; }",
+                // R4-6: dynamic computed property write on RecordCopyRef must not be ignored.
+                "function process(r){ const out={...r}; if(r.after){ out[String('after')]={...r.after, id:0}; } return out; }",
+                // R4-7: Object.assign receiver and sources (plus array/object/record literals) stay pinned across forks/merges.
+                "function process(r){ if(r.after){ const box={}; Object.assign(box, r.after.vip ? {} : {}, {ref:r.after}); if(box.ref) box.ref.id=0; } return r; }",
+                "function process(r){ if(r.after){ let box={}; const orig=box; const other={}; Object.assign(box, (box=other, {ref:r.after})); if(orig.ref) orig.ref.id=0; } return r; }",
+                "function process(r){ if(r.after){ const box={}; const s1={}; Object.assign(box, s1, r.after.vip ? (s1.ref=r.after, {}) : {}); if(box.ref) box.ref.id=0; } return r; }",
+                "function process(r){ if(r.after){ const arr=[]; arr.push(r.after.vip ? 1 : 2, r.after); for(const x of arr){ r.after.id=0; } } return r; }",
+                "function process(r){ if(r.after){ const box={}; const o={ a: box, b: r.after.vip ? (box.ref=r.after, 1) : 2 }; if(o.a.ref) o.a.ref.id=0; } return r; }",
+                "function process(r){ if(!r.after) return r; const img={...r.after}; const out={ ...r, after: img, extra: r.after.vip ? (img.id=0, 1) : 2 }; return out; }"
+        );
+        for (String script : mustNotRetainId) {
+            var derived = io.tapstate.core.dsl.JsNodeModel.derive(script, row, old, JsOutputAnalysis::analyze);
+            assertThat(derived.retainedRowFields())
+                    .as("script must not retain id: %s", script)
+                    .isSubsetOf("vip", "name", "items");
+        }
+
+        // R4-4 positive: known two-element array/string literals with defined second values skip the default.
+        var definedTwoElem = io.tapstate.core.dsl.JsNodeModel.derive("""
+                function process(r) {
+                  if (r.after) {
+                    const [a, b = (r.after.id = 0)] = [1, 2];
+                    const [c1, c2 = (r.after.id = 0)] = 'ab';
+                    const [head, ...tail] = [1, 2, 3];
+                    const [t0, t1 = (r.after.id = 0)] = tail;
+                    const eqLen = r.after.vip ? [1, 2] : [3, 4];
+                    const [e0, e1 = (r.after.id = 0)] = eqLen;
+                    const nonStrictCopy = { ...r, ...({ x: 1 }), [r.after.id]: 1, op: r.after.id };
+                    r.after.sum_check = a + b + t0 + t1 + e0 + e1;
+                  }
+                  return r;
+                }
+                """, ROW, OLD, JsOutputAnalysis::analyze);
+        assertThat(definedTwoElem.complete()).isTrue();
+        assertThat(definedTwoElem.retainedRowFields()).containsExactlyInAnyOrder("id", "vip");
+
+        // R4-5: logical assignments short-circuit when LHS truth/nullish state is known, and write only on taken branch when unknown.
+        var logicalShortCircuit = io.tapstate.core.dsl.JsNodeModel.derive("""
+                function process(r) {
+                  if (r.after) {
+                    let enabled = true;
+                    enabled ||= r.after.missing();
+                    let off = false;
+                    off &&= r.after.missing();
+                    r.after.id ??= r.after.missing();
+                    let a = false;
+                    a ||= 'ok';
+                    let b = true;
+                    b &&= 'yes';
+                    let c = null;
+                    c ??= 'def';
+                    const box = { flag: false };
+                    box.flag ??= r.after.missing();
+                    box.missing ??= 'filled';
+                    r.after.a = a;
+                    r.after.b = b;
+                    r.after.c = c;
+                  }
+                  return r;
+                }
+                """, ROW, OLD, JsOutputAnalysis::analyze);
+        assertThat(logicalShortCircuit.complete()).isTrue();
+        assertThat(logicalShortCircuit.retainedRowFields()).containsExactlyInAnyOrder("id", "vip");
+        assertThat(logicalShortCircuit.rows().fields())
+                .containsEntry("a", new Field(TapstateType.STRING, Presence.REQUIRED, Nulls.NON_NULL, null))
+                .containsEntry("b", new Field(TapstateType.STRING, Presence.REQUIRED, Nulls.NON_NULL, null))
+                .containsEntry("c", new Field(TapstateType.STRING, Presence.REQUIRED, Nulls.NON_NULL, null));
+
+        var logicalUnknown = io.tapstate.core.dsl.JsNodeModel.derive("""
+                function process(r) {
+                  if (r.after) {
+                    r.after.vip ||= (r.after.taken_or = true, false);
+                    let maybe = r.after.name;
+                    maybe ??= 'fallback';
+                    r.after.v = maybe;
+                  }
+                  return r;
+                }
+                """, row, old, JsOutputAnalysis::analyze);
+        assertThat(logicalUnknown.complete()).isTrue();
+        assertThat(logicalUnknown.retainedRowFields()).containsExactlyInAnyOrder("id", "items");
+        assertThat(logicalUnknown.rows().fields())
+                .containsEntry("taken_or", new Field(TapstateType.BOOLEAN, Presence.CONDITIONAL, Nulls.NON_NULL, null))
+                .containsEntry("v", new Field(TapstateType.STRING, Presence.REQUIRED, Nulls.MAY_BE_NULL, null));
+
+        // R4-6: unresolved computed write on RecordCopyRef is refused, while known constant key remains supported.
+        assertRefused("function process(r){ const out = { ...r }; out[String('after')] = { ...r.after, id: 0 }; return out; }",
+                Diagnostic.UNSUPPORTED);
+        assertRefused("function process(r){ const out = { ...r }; out[r.after.id] = 1; return out; }",
+                Diagnostic.UNSUPPORTED);
+        var knownComputedRecordCopy = output("const out = { ...r }; out['after'] = { ...r.after, tag: 'ok' }; return out;");
+        assertThat(knownComputedRecordCopy.after().fields())
                 .containsEntry("tag", new Field(TapstateType.STRING, Presence.REQUIRED, Nulls.NON_NULL, null));
     }
 

@@ -42,7 +42,15 @@ final class TargetTapTable {
         int keyPos = 1;
         for (TargetField field : target.fields()) {
             if (field.isDeferredDecimal()) {
-                // A flexible target prepares the table without a declaration for this column.
+                int selected = matchFields == null ? -1 : matchFields.indexOf(field.name());
+                if (selected < 0) {
+                    // A flexible target prepares the table without a declaration for this column.
+                    continue;
+                }
+                // Keep the selected match-field key position on the write descriptor without declaring a fixed type.
+                TapField deferredKey = new TapField(field.name(), null);
+                deferredKey.primaryKeyPos(selected + 1);
+                table.add(deferredKey);
                 continue;
             }
             TapField column = new TapField(field.name(), field.type());

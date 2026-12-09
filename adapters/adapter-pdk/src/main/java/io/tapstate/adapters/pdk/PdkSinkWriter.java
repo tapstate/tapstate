@@ -66,7 +66,9 @@ final class PdkSinkWriter implements SinkWriter {
     private static final ThreadFactory WRITER_THREADS =
             Thread.ofPlatform().daemon().name("tapstate-sink-write-", 1).factory();
     private static final String PARAM_CONNECTOR = "connector";
+    private static final String PARAM_TABLE = "table";
     private static final String PARAM_DETAIL = "detail";
+    private static final String DOCUMENT_ID = "_id";
 
     private final PdkConnector connector;
     private final WriteRecordFunction write;
@@ -338,7 +340,7 @@ final class PdkSinkWriter implements SinkWriter {
                                 "append mode rejects a multi-table batch before any connector write"));
                     }
                     verifyBatchIdentities(batch.keys());
-                    return writeRows(rowsByTable, batch.logicalRows(), batch.skippedRows());
+                    return writeRows(rowsByTable, batch.logicalRows(), batch.envelopes(), batch.skippedRows());
                 }
                 var flushed = new FlushedTotals();
                 EncodedBatch batch = encodedRows(records, flushed);
@@ -347,7 +349,7 @@ final class PdkSinkWriter implements SinkWriter {
                     return new WriteResult(flushed.written, flushed.acknowledgedRows + batch.skippedRows());
                 }
                 verifyBatchIdentities(batch.keys());
-                WriteResult tail = writeRows(rowsByTable, batch.logicalRows(), batch.skippedRows());
+                WriteResult tail = writeRows(rowsByTable, batch.logicalRows(), batch.envelopes(), batch.skippedRows());
                 return new WriteResult(flushed.written + tail.written(),
                         flushed.acknowledgedRows + tail.acknowledgedRows());
             });
@@ -379,14 +381,38 @@ final class PdkSinkWriter implements SinkWriter {
 
     private record EncodedBatch(Map<String, List<TapRecordEvent>> rows,
             Map<String, Integer> logicalRows,
+            Map<String, List<Envelope>> envelopes,
             Map<String, List<Map<String, Object>>> keys,
             long skippedRows) { }
 
+    private record PreparedRow(Envelope row, TargetIdentityPlan identity, TargetTable target,
+            TapRecordEvent preview) { }
+
     private EncodedBatch encodedRows(List<Envelope> records, FlushedTotals flushed) throws Throwable {
+        List<PreparedRow> validated = validateBatchRows(records);
         Map<String, List<Map<String, Object>>> keys = new LinkedHashMap<>();
         Map<String, List<TapRecordEvent>> rowsByTable = new LinkedHashMap<>();
+        Map<String, List<Envelope>> envelopesByTable = new LinkedHashMap<>();
         Map<String, Integer> logicalRows = new LinkedHashMap<>();
         long skippedRows = 0;
+        for (PreparedRow item : validated) {
+            Envelope row = item.row();
+            List<TapRecordEvent> encodedEvents = new ArrayList<>(2);
+            if (appendEncodedRow(item, encodedEvents, rowsByTable, logicalRows, envelopesByTable, keys, flushed)) {
+                collectDocumentKeys(item.identity(), row, keys);
+                rowsByTable.computeIfAbsent(row.src(), ignored -> new ArrayList<>()).addAll(encodedEvents);
+                envelopesByTable.computeIfAbsent(row.src(), ignored -> new ArrayList<>()).add(row);
+                logicalRows.merge(row.src(), 1, Integer::sum);
+            } else {
+                skippedRows++;
+            }
+        }
+        return new EncodedBatch(rowsByTable, logicalRows, envelopesByTable, keys, skippedRows);
+    }
+
+    /** Validates every row in the batch before any lookup-driven flush can write to the connector. */
+    private List<PreparedRow> validateBatchRows(List<Envelope> records) {
+        List<PreparedRow> prepared = new ArrayList<>(records.size());
         for (Envelope env : records) {
             if (env.op() == Op.DDL) {
                 handleDdlEvent();
@@ -396,16 +422,30 @@ final class PdkSinkWriter implements SinkWriter {
             Envelope row = identity == null ? env : TargetIdentityProjection.apply(identity, env);
             TargetTable target = projectedTarget(row.src(), targets.get(row.src()));
             PdkSinkKeyConstraints.validateMatchFieldNames(connector.connectorId(), target);
-            List<TapRecordEvent> encodedEvents = new ArrayList<>(2);
-            if (appendEncodedRow(row, identity, target, encodedEvents, rowsByTable, logicalRows, keys, flushed)) {
-                collectDocumentKeys(identity, row, keys);
-                rowsByTable.computeIfAbsent(env.src(), ignored -> new ArrayList<>()).addAll(encodedEvents);
-                logicalRows.merge(env.src(), 1, Integer::sum);
-            } else {
-                skippedRows++;
+            TapRecordEvent preview = null;
+            if (mode != WriteMode.APPEND) {
+                if (selectedDocumentKey(target)) {
+                    requireImmutableDocumentId(target, row);
+                }
+                if (target != null && target.hasDeferredDecimal()) {
+                    var declared = tableModel(row.src(), target).write().getNameFieldMap();
+                    PdkDeferredDecimal.fields(target, declared, row.before());
+                    PdkDeferredDecimal.fields(target, declared, row.after());
+                }
+                if (target != null && target.matchFields() != null && target.uniqueMatchKey()
+                        && row.op() == Op.UPDATE) {
+                    preview = encode(row, target);
+                    verifyDocumentKeys(identity, row, preview);
+                    if (preview instanceof TapUpdateRecordEvent update && matchFieldsChanged(target, update)
+                            && connector.functions().getQueryByAdvanceFilterFunction() == null) {
+                        throw identityCheckFailed(target,
+                                "unique match_fields key move requires query support to verify destination key");
+                    }
+                }
             }
+            prepared.add(new PreparedRow(row, identity, target, preview));
         }
-        return new EncodedBatch(rowsByTable, logicalRows, keys, skippedRows);
+        return prepared;
     }
 
     private void handleDdlEvent() {
@@ -416,10 +456,13 @@ final class PdkSinkWriter implements SinkWriter {
         // ignore: drop the schema change. apply: applying it to the target is a later slice, so drop it too.
     }
 
-    private boolean appendEncodedRow(Envelope row, TargetIdentityPlan identity, TargetTable target,
-            List<TapRecordEvent> targetRows, Map<String, List<TapRecordEvent>> rowsByTable,
-            Map<String, Integer> logicalRows, Map<String, List<Map<String, Object>>> keys,
+    private boolean appendEncodedRow(PreparedRow item, List<TapRecordEvent> targetRows,
+            Map<String, List<TapRecordEvent>> rowsByTable, Map<String, Integer> logicalRows,
+            Map<String, List<Envelope>> envelopesByTable, Map<String, List<Map<String, Object>>> keys,
             FlushedTotals flushed) throws Throwable {
+        Envelope row = item.row();
+        TargetIdentityPlan identity = item.identity();
+        TargetTable target = item.target();
         if (mode == WriteMode.APPEND) {
             TapRecordEvent encoded = encode(asInsert(row), target);
             verifyDocumentKeys(identity, row, encoded);
@@ -431,8 +474,8 @@ final class PdkSinkWriter implements SinkWriter {
                 return appendNonUniqueMatchRow(row, identity, target, targetRows);
             }
             if (row.op() == Op.UPDATE) {
-                appendUniqueMatchKeyUpdate(row, identity, target, targetRows, rowsByTable, logicalRows, keys, flushed);
-                return true;
+                return appendUniqueMatchKeyUpdate(row, identity, target, item.preview(), targetRows,
+                        rowsByTable, logicalRows, envelopesByTable, keys, flushed);
             }
         }
         TapRecordEvent encoded = encode(row, target);
@@ -521,14 +564,14 @@ final class PdkSinkWriter implements SinkWriter {
         }
     }
 
-    private void appendUniqueMatchKeyUpdate(Envelope row, TargetIdentityPlan identity, TargetTable target,
-            List<TapRecordEvent> targetRows, Map<String, List<TapRecordEvent>> rowsByTable,
-            Map<String, Integer> logicalRows, Map<String, List<Map<String, Object>>> keys,
-            FlushedTotals flushed) throws Throwable {
-        TapRecordEvent encoded = encode(row, target);
-        verifyDocumentKeys(identity, row, encoded);
+    private boolean appendUniqueMatchKeyUpdate(Envelope row, TargetIdentityPlan identity, TargetTable target,
+            TapRecordEvent preview, List<TapRecordEvent> targetRows, Map<String, List<TapRecordEvent>> rowsByTable,
+            Map<String, Integer> logicalRows, Map<String, List<Envelope>> envelopesByTable,
+            Map<String, List<Map<String, Object>>> keys, FlushedTotals flushed) throws Throwable {
+        TapRecordEvent encoded = preview != null ? preview : encode(row, target);
         if (encoded instanceof TapUpdateRecordEvent update && matchFieldsChanged(target, update)) {
-            // Split provably unique key changes into DELETE(old_key) + UPSERT(new_key) via writeRecord.
+            // Split provably unique key changes into DELETE(old_key) + UPSERT(new_key) via writeRecord
+            // only after confirming the destination key is not owned by an unrelated row.
             Envelope deleteEnv = Envelope.delete(row.ts(), row.src(), row.before(), row.schema());
             Set<String> removed = removedAbsentFromAfter(row, row.after());
             Envelope upsertEnv = Envelope.update(row.ts(), row.src(), null, row.after(), row.schema())
@@ -537,43 +580,58 @@ final class PdkSinkWriter implements SinkWriter {
             TapUpdateRecordEvent upsert = (TapUpdateRecordEvent) encode(upsertEnv, target);
             verifyDocumentKeys(identity, deleteEnv, delete);
             verifyDocumentKeys(identity, upsertEnv, upsert);
-            preserveStoredFieldsOnKeyMove(row, target, delete, upsert, removed, rowsByTable, logicalRows, keys, flushed);
+            if (!verifyAndMergeKeyMove(row, target, delete, upsert, removed,
+                    rowsByTable, logicalRows, envelopesByTable, keys, flushed)) {
+                return false;
+            }
             targetRows.add(delete);
             targetRows.add(upsert);
         } else {
             targetRows.add(encoded);
         }
+        return true;
     }
 
-    private void preserveStoredFieldsOnKeyMove(Envelope row, TargetTable target, TapDeleteRecordEvent delete,
+    private boolean verifyAndMergeKeyMove(Envelope row, TargetTable target, TapDeleteRecordEvent delete,
             TapUpdateRecordEvent upsert, Set<String> removed, Map<String, List<TapRecordEvent>> rowsByTable,
-            Map<String, Integer> logicalRows, Map<String, List<Map<String, Object>>> keys,
-            FlushedTotals flushed) throws Throwable {
-        String omitted = firstOmittedDeclaredField(target, row);
-        boolean flexible = PdkTargetIdentityPlanner.hasFlexibleColumns(connector.connectorId());
-        if (omitted == null && !flexible) {
-            return;
-        }
+            Map<String, Integer> logicalRows, Map<String, List<Envelope>> envelopesByTable,
+            Map<String, List<Map<String, Object>>> keys, FlushedTotals flushed) throws Throwable {
         QueryByAdvanceFilterFunction query = connector.functions().getQueryByAdvanceFilterFunction();
         if (query == null) {
-            if (omitted != null) {
-                throw new TapstateException(ConnectorError.TARGET_IDENTITY_CHECK_FAILED,
-                        Map.of(PARAM_CONNECTOR, connector.connectorId(), "table", target.name(),
-                                PARAM_DETAIL, "unique match_fields key move requires full after image; missing field "
-                                        + omitted), null);
-            }
-            return;
+            throw identityCheckFailed(target,
+                    "unique match_fields key move requires query support to verify destination key");
         }
         if (flushed != null && rowsByTable.containsKey(row.src())) {
-            flushBufferedStream(row.src(), rowsByTable, logicalRows, keys, flushed);
+            flushBufferedStream(row.src(), rowsByTable, logicalRows, envelopesByTable, keys, flushed);
         }
-        Map<String, Object> stored = lookupStoredRowForKeyMove(row.src(), target, delete, query);
-        if (stored == null) {
-            return;
+        TapTable writeTable = prepareTableForWrite(row.src(), target, List.of(), List.of(row));
+        List<Map<String, Object>> oldFound = lookupStoredRows(writeTable, target, delete.getBefore(), query);
+        if (oldFound.size() > 1) {
+            throw identityCheckFailed(target,
+                    "unique match_fields key move matched multiple stored rows for " + target.matchFields());
         }
+        Map<String, Object> oldStored = oldFound.isEmpty() ? null : oldFound.getFirst();
+        List<Map<String, Object>> newFound = lookupStoredRows(writeTable, target, upsert.getAfter(), query);
+        if (!newFound.isEmpty()) {
+            if (oldStored == null && newFound.size() == 1
+                    && matchesAlreadyAppliedMove(newFound.getFirst(), upsert.getAfter(), removed)) {
+                return false;
+            }
+            throw identityCheckFailed(target,
+                    "unique match_fields key move destination already exists for " + target.matchFields());
+        }
+        if (oldStored != null) {
+            mergeStoredFields(row, oldStored, upsert, removed);
+        }
+        return true;
+    }
+
+    private void mergeStoredFields(Envelope row, Map<String, Object> stored, TapUpdateRecordEvent upsert,
+            Set<String> removed) {
+        boolean flexible = PdkTargetIdentityPlanner.hasFlexibleColumns(connector.connectorId());
         Map<String, Object> merged = new LinkedHashMap<>(stored);
-        if (flexible && (row.after() == null || !row.after().containsKey("_id"))) {
-            merged.remove("_id");
+        if (flexible && (row.after() == null || !row.after().containsKey(DOCUMENT_ID))) {
+            merged.remove(DOCUMENT_ID);
         }
         removed.forEach(path -> removeStoredField(merged, path));
         if (upsert.getAfter() != null) {
@@ -590,6 +648,35 @@ final class PdkSinkWriter implements SinkWriter {
             }
             upsert.setRemovedFields(remaining.isEmpty() ? null : remaining);
         }
+    }
+
+    private static boolean matchesAlreadyAppliedMove(Map<String, Object> stored, Map<String, Object> expectedAfter,
+            Set<String> removed) {
+        if (expectedAfter != null) {
+            for (Map.Entry<String, Object> entry : expectedAfter.entrySet()) {
+                if (!stored.containsKey(entry.getKey())
+                        || !Objects.deepEquals(
+                                normalizeKeyComponent(stored.get(entry.getKey())),
+                                normalizeKeyComponent(entry.getValue()))) {
+                    return false;
+                }
+            }
+        }
+        for (String path : removed) {
+            if (hasStoredField(stored, path)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean hasStoredField(Map<?, ?> container, String path) {
+        int dot = path.indexOf('.');
+        if (dot <= 0) {
+            return container.containsKey(path);
+        }
+        Object nested = container.get(path.substring(0, dot));
+        return nested instanceof Map<?, ?> map && hasStoredField(map, path.substring(dot + 1));
     }
 
     @SuppressWarnings("unchecked")
@@ -609,29 +696,29 @@ final class PdkSinkWriter implements SinkWriter {
     }
 
     private void flushBufferedStream(String stream, Map<String, List<TapRecordEvent>> rowsByTable,
-            Map<String, Integer> logicalRows, Map<String, List<Map<String, Object>>> keys,
-            FlushedTotals flushed) throws Throwable {
+            Map<String, Integer> logicalRows, Map<String, List<Envelope>> envelopesByTable,
+            Map<String, List<Map<String, Object>>> keys, FlushedTotals flushed) throws Throwable {
         List<TapRecordEvent> buffered = rowsByTable.remove(stream);
         Integer bufferedLogical = logicalRows.remove(stream);
+        List<Envelope> bufferedEnvelopes = envelopesByTable.remove(stream);
         List<Map<String, Object>> streamKeys = keys.remove(stream);
         if (streamKeys != null && !streamKeys.isEmpty()) {
             verifyBatchIdentities(Map.of(stream, streamKeys));
         }
         WriteResult partial = writeRows(Map.of(stream, buffered),
-                Map.of(stream, bufferedLogical == null ? buffered.size() : bufferedLogical), 0L);
+                Map.of(stream, bufferedLogical == null ? buffered.size() : bufferedLogical),
+                bufferedEnvelopes == null ? Map.of() : Map.of(stream, bufferedEnvelopes), 0L);
         flushed.written += partial.written();
         flushed.acknowledgedRows += partial.acknowledgedRows();
     }
 
-    private Map<String, Object> lookupStoredRowForKeyMove(String stream, TargetTable target,
-            TapDeleteRecordEvent delete, QueryByAdvanceFilterFunction query) throws Throwable {
-        TapTable writeTable = prepareTableForWrite(stream, target, List.of());
-        DataMap oldKey = DataMap.create();
-        Map<String, Object> before = delete.getBefore();
+    private List<Map<String, Object>> lookupStoredRows(TapTable writeTable, TargetTable target,
+            Map<String, Object> keyImage, QueryByAdvanceFilterFunction query) throws Throwable {
+        DataMap match = DataMap.create();
         for (String field : target.matchFields()) {
-            oldKey.put(field, before == null ? null : before.get(field));
+            match.put(field, keyImage == null ? null : keyImage.get(field));
         }
-        TapAdvanceFilter filter = TapAdvanceFilter.create().match(oldKey).limit(2).batchSize(2);
+        TapAdvanceFilter filter = TapAdvanceFilter.create().match(match).limit(2).batchSize(2);
         List<Map<String, Object>> found = new ArrayList<>(2);
         Throwable[] failure = new Throwable[1];
         connector.requireActive();
@@ -639,13 +726,7 @@ final class PdkSinkWriter implements SinkWriter {
         if (failure[0] != null) {
             throw failure[0];
         }
-        if (found.size() > 1) {
-            throw new TapstateException(ConnectorError.TARGET_IDENTITY_CHECK_FAILED,
-                    Map.of(PARAM_CONNECTOR, connector.connectorId(), "table", target.name(),
-                            PARAM_DETAIL, "unique match_fields key move matched multiple stored rows for "
-                                    + target.matchFields()), null);
-        }
-        return found.isEmpty() ? null : found.getFirst();
+        return found;
     }
 
     private static void collectKeyMoveLookup(FilterResults results, List<Map<String, Object>> found,
@@ -667,16 +748,10 @@ final class PdkSinkWriter implements SinkWriter {
         }
     }
 
-    private static String firstOmittedDeclaredField(TargetTable target, Envelope row) {
-        Map<String, Object> after = row.after();
-        Set<String> removed = row.removed();
-        for (TargetField field : target.fields()) {
-            String name = field.name();
-            if (after == null || (!after.containsKey(name) && !removed.contains(name))) {
-                return name;
-            }
-        }
-        return null;
+    private TapstateException identityCheckFailed(TargetTable target, String detail) {
+        return new TapstateException(ConnectorError.TARGET_IDENTITY_CHECK_FAILED,
+                Map.of(PARAM_CONNECTOR, connector.connectorId(), PARAM_TABLE, target.name(),
+                        PARAM_DETAIL, detail), null);
     }
 
     private static boolean documentIdentity(TargetIdentityPlan identity) {
@@ -696,13 +771,15 @@ final class PdkSinkWriter implements SinkWriter {
     }
 
     private WriteResult writeRows(Map<String, List<TapRecordEvent>> rowsByTable,
-            Map<String, Integer> logicalRowsByTable, long skippedRows) throws Throwable {
+            Map<String, Integer> logicalRowsByTable, Map<String, List<Envelope>> envelopesByTable,
+            long skippedRows) throws Throwable {
         long written = 0;
         long acknowledgedRows = 0;
         for (Map.Entry<String, List<TapRecordEvent>> entry : rowsByTable.entrySet()) {
             List<TapRecordEvent> rows = entry.getValue();
             TargetTable target = projectedTarget(entry.getKey(), targets.get(entry.getKey()));
-            TapTable table = prepareTableForWrite(entry.getKey(), target, rows);
+            List<Envelope> streamEnvelopes = envelopesByTable.getOrDefault(entry.getKey(), List.of());
+            TapTable table = prepareTableForWrite(entry.getKey(), target, rows, streamEnvelopes);
             if (target != null) {
                 // The connector receives both a table model and record events; its write path may
                 // route by the event table id, so both must name the resolved target collection.
@@ -771,9 +848,7 @@ final class PdkSinkWriter implements SinkWriter {
             Object newVal = normalizeKeyComponent(after.get(field));
             if (oldVal == null || newVal == null) {
                 if (selectedUniqueDocumentKey(target)) {
-                    throw new TapstateException(ConnectorError.TARGET_IDENTITY_CHECK_FAILED,
-                            Map.of(PARAM_CONNECTOR, connector.connectorId(), "table", target.name(),
-                                    PARAM_DETAIL, "missing match_fields value for field " + field), null);
+                    throw identityCheckFailed(target, "missing match_fields value for field " + field);
                 }
                 return false;
             }
@@ -818,12 +893,11 @@ final class PdkSinkWriter implements SinkWriter {
     /** Validate the whole batch before the connector can apply the preceding writes or modifier. */
     private void requireImmutableDocumentId(TargetTable target, Envelope row) {
         boolean changesId = row.op() == Op.UPDATE && row.before() != null && row.after() != null
-                && row.before().containsKey("_id") && row.after().containsKey("_id")
-                && !sameDocumentId(row.before().get("_id"), row.after().get("_id"));
+                && row.before().containsKey(DOCUMENT_ID) && row.after().containsKey(DOCUMENT_ID)
+                && !sameDocumentId(row.before().get(DOCUMENT_ID), row.after().get(DOCUMENT_ID));
         if (!changesId && (row.op() == Op.DELETE || row.removed().isEmpty()
-                || row.removed().stream().noneMatch(field -> field.equals("_id") || field.startsWith("_id.")))) return;
-        throw new TapstateException(ConnectorError.TARGET_IDENTITY_CHECK_FAILED, Map.of(
-                PARAM_CONNECTOR, connector.connectorId(), "table", target.name(), PARAM_DETAIL, "cannot change or remove immutable _id"), null);
+                || row.removed().stream().noneMatch(field -> field.equals(DOCUMENT_ID) || field.startsWith(DOCUMENT_ID + ".")))) return;
+        throw identityCheckFailed(target, "cannot change or remove immutable _id");
     }
 
     /** A BSON document's field order is part of its identity, including documents nested inside it. */
@@ -870,7 +944,8 @@ final class PdkSinkWriter implements SinkWriter {
                 Map.of(PARAM_CONNECTOR, connectorId, PARAM_DETAIL, detail(cause)), cause);
     }
 
-    private TapTable prepareTableForWrite(String stream, TargetTable target, List<TapRecordEvent> rows) throws Throwable {
+    private TapTable prepareTableForWrite(String stream, TargetTable target, List<TapRecordEvent> rows,
+            List<Envelope> envelopes) throws Throwable {
         if (target == null) {
             TapTable bare = TargetTapTable.bare(rows.get(0).getTableId());
             preparation.prepareForWrite(null, bare);
@@ -882,7 +957,7 @@ final class PdkSinkWriter implements SinkWriter {
         } else {
             preparation.prepareForWrite(target, models.structure());
         }
-        return models.write();
+        return PdkDeferredDecimal.writeTable(target, models.write(), envelopes, connector::resolveTargetTypes);
     }
 
     private static String detail(Throwable t) {
