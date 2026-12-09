@@ -52,6 +52,8 @@ import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.boot.SpringBootConfiguration;
 import org.springframework.boot.autoconfigure.EnableAutoConfiguration;
 import org.springframework.boot.builder.SpringApplicationBuilder;
@@ -270,6 +272,58 @@ class ControlApiTest {
                     assertThat(io.tapstate.core.model.canonical.CanonicalHash.of(resource))
                             .isEqualTo(source.contentHash()));
         }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"sync", "push"})
+    void missingSinkSourceUsesTheRemedyForTheRequestedScope(String sink) {
+        applyDrafts(SRC_ORA, TGT_MG);
+        String pipeline = sink.equals("sync") ? PIPELINE : """
+                version: tapstate/v1
+                kind: pipeline
+                id: ora2my_ods
+                source: src_ora
+                settings: { read_mode: snapshot_and_cdc }
+                serve:
+                  from: ORDERS
+                  push:
+                    - id: out
+                      source: tgt_mg
+                      topic: orders
+                """;
+        for (boolean resolveStored : List.of(false, true)) {
+            String target = resolveStored ? "missing_target" : "tgt_mg";
+            var drafts = List.of(Map.of("content", SRC_ORA),
+                    Map.of("content", pipeline.replace("tgt_mg", target)));
+            var request = Map.of("drafts", drafts, "resolveStored", resolveStored);
+            var validation = client().post().uri("/api/artifacts:validate")
+                    .contentType(MediaType.APPLICATION_JSON).body(request)
+                    .retrieve().body(ArtifactController.ValidationResponse.class);
+            assertThat(validation.valid()).isFalse();
+            assertThat(validation.diagnostics()).singleElement().satisfies(error ->
+                    assertMissingSinkSource(error, sink, target, resolveStored));
+
+            ApiError rejected = client().post().uri("/api/artifacts:apply")
+                    .contentType(MediaType.APPLICATION_JSON).body(request)
+                    .exchange((sent, response) -> {
+                        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
+                        return response.bodyTo(ApiError.class);
+                    });
+            assertMissingSinkSource(rejected, sink, target, resolveStored);
+        }
+        assertThat(context.getBean(ArtifactStore.class).list()).hasSize(2);
+        var request = Map.of("drafts", List.of(Map.of("content", pipeline)), "resolveStored", true);
+        var applied = client().post().uri("/api/artifacts:apply")
+                .contentType(MediaType.APPLICATION_JSON).body(request)
+                .retrieve().body(ApplyResult.class);
+        assertThat(applied.outcomes()).extracting(ArtifactOutcome::id).containsExactly("ora2my_ods");
+    }
+
+    private static void assertMissingSinkSource(ApiError error, String sink, String target, boolean resolveStored) {
+        assertThat(error.code()).isEqualTo("TS0010005");
+        assertThat(error.params()).containsEntry("ref", target).containsEntry("path", "serve." + sink + "[0].source");
+        assertThat(error.message()).contains(target);
+        assertThat(error.solution()).contains(resolveStored ? "Source ID" : "resolveStored");
     }
 
     @Test

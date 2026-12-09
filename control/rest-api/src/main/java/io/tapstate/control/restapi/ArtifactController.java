@@ -29,6 +29,7 @@ import org.springframework.web.bind.annotation.RestController;
 
 import java.util.List;
 import java.util.Map;
+import java.util.regex.Pattern;
 
 /**
  * The artifact verbs projected onto HTTP: apply and delete (write), get and list (read). Each handler is a thin
@@ -41,6 +42,8 @@ class ArtifactController {
 
     /** An {@code If-Match} carrying exactly one canonical content hash, quoted as an entity tag. */
     private static final String QUOTED_HASH = "\"[0-9a-f]{64}\"";
+
+    private static final Pattern SINK_SOURCE_PATH = Pattern.compile("serve\\.(?:sync|push)\\[[0-9]+\\]\\.source");
 
     private final ApplyService applyService;
     private final ArtifactQueryService queryService;
@@ -95,7 +98,9 @@ class ArtifactController {
     record PipelineInputHint(String sourceId, String message) {}
 
     private static boolean isMissingSource(String code, Map<String, Object> params) {
-        return DslError.MISSING_REFERENCE.code().equals(code) && "source".equals(params.get("path"));
+        return DslError.MISSING_REFERENCE.code().equals(code)
+                && params.get("path") instanceof String path
+                && ("source".equals(path) || SINK_SOURCE_PATH.matcher(path).matches());
     }
 
     static ApiError withSourceReferenceHint(ApiError error, boolean resolveStored, MessageCatalog catalog,
