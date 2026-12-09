@@ -93,7 +93,7 @@ class CdcStartAdmissionIT {
                 assertNoDesired(storage, "flow_unknown");
                 assertThat(System.getProperty(recording + ".reader")).isNull();
                 assertNoTargetWrites(storage);
-                assertThat(server.stopPublishingObservationsAndAwaitWorkers()).isOne();
+                assertThat(server.stopPublishingObservations()).isOne();
                 var allowed = control.start("flow_unknown", List.of(), null);
                 assertThat(allowed.status()).as("START with UNKNOWN: %s", allowed.body()).isEqualTo(200);
                 assertThat(allowed.findings()).anySatisfy(row -> {
@@ -128,7 +128,7 @@ class CdcStartAdmissionIT {
                         "source.tap.yml", endpoint("source_full", "FULL", recording, false),
                         "target.tap.yml", target(storage)));
                 awaitTargetCheck(control, "flow_deferred");
-                assertThat(server.stopPublishingObservationsAndAwaitWorkers()).isOne();
+                assertThat(server.stopPublishingObservations()).isOne();
                 var accepted = control.start("flow_deferred", List.of(), null);
                 assertThat(accepted.status()).as("START report: %s", accepted.body()).isEqualTo(200);
                 assertThat(System.getProperty(recording + ".probe")).isEqualTo("FULL");
@@ -181,7 +181,7 @@ class CdcStartAdmissionIT {
                 assertThat(first.status()).as("first START: %s", first.body()).isEqualTo(200);
                 String position = Await.answered("the first direct reader to publish a durable anchor", Duration.ofSeconds(30),
                         () -> control.durablePosition(flow, TABLE));
-                assertThat(server.stopPublishingObservationsAndAwaitWorkers()).isOne();
+                assertThat(server.stopPublishingObservations()).isOne();
                 var checkpoint = checkpoint(storage, flow);
                 assertThat(checkpoint).isNotNull();
 
