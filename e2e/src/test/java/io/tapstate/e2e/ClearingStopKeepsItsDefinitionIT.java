@@ -73,6 +73,8 @@ class ClearingStopKeepsItsDefinitionIT {
             var original = Map.of("orders", new TableSnapshot(1, 1L, 100, true));
             driveUntil(server, control, "the original load to land", () -> control.snapshotTables(PIPELINE).equals(original)
                     && control.initialLoad(PIPELINE).isPresent());
+            assertThat(SnapshotCommands.readWithinBudget(control, "")).contains("\"initialLoad\":");
+            assertThat(SnapshotCommands.readWithinBudget(control, "?view=current")).contains("\"initialLoad\":");
 
             files.seed(source, "orders", List.of(Map.of("id", 4L, "seq", 4L), Map.of("id", 5L, "seq", 5L)));
             files.seed(target, "orders", List.of());
@@ -116,24 +118,62 @@ class ClearingStopKeepsItsDefinitionIT {
     @Configuration(proxyBeanMethods = false)
     public static class SnapshotCommands {
         private static final AtomicReference<MongoFindGate> NEXT_READ = new AtomicReference<>();
+        private static final AtomicReference<CompletableFuture<Map<String, Object>>> NEXT_COMMANDS = new AtomicReference<>();
 
         @Bean FilterRegistrationBean<Filter> gateSnapshotRead() {
             var registration = new FilterRegistrationBean<Filter>((request, response, chain) -> {
                 var gate = "current".equals(request.getParameter("view")) ? NEXT_READ.getAndSet(null) : null;
-                if (gate == null) {
-                    chain.doFilter(request, response);
-                } else {
+                var commands = NEXT_COMMANDS.getAndSet(null);
+                if (commands != null) {
+                    try (var observation = MongoHttpDiagnosticsScope.open()) {
+                        try { chain.doFilter(request, response); }
+                        finally { commands.complete(observation.snapshot()); }
+                    }
+                } else if (gate != null) {
                     gate.doFilter(request, response, chain);
+                } else {
+                    chain.doFilter(request, response);
                 }
             });
             registration.addUrlPatterns(SNAPSHOT_PATH);
             registration.setOrder(Integer.MIN_VALUE);
             return registration;
         }
+
+        private static String readWithinBudget(ControlPlane control, String view) throws Exception {
+            var commands = new CompletableFuture<Map<String, Object>>();
+            assertThat(NEXT_COMMANDS.compareAndSet(null, commands)).isTrue();
+            try {
+                var response = control.sourceResponse("GET", SNAPSHOT_PATH + view, null, null);
+                assertThat(response.statusCode()).isEqualTo(200);
+                var receipt = commands.get(BOUND.toSeconds(), TimeUnit.SECONDS);
+                assertThat(receipt).containsEntry("complete", true);
+                var groups = ((List<?>) receipt.get("mongo_groups")).stream().<Map<?, ?>>map(row -> (Map<?, ?>) row).toList();
+                var totals = (Map<?, ?>) receipt.get("mongo");
+                assertThat(((Number) totals.get("started")).longValue())
+                        .as("MongoDB commands for snapshot view '%s': %s", view, groups).isLessThanOrEqualTo(39);
+                assertThat(((Number) totals.get("failures")).longValue()).isZero();
+                // Two existing guards still audit the binding. The snapshot intent contributes no third audit.
+                assertThat(started(groups, "find", SystemCollections.SOURCES.collectionName())).isEqualTo(2);
+                assertThat(started(groups, "find", SystemCollections.PDK_NOTE_SCOPES.collectionName())).isEqualTo(2);
+                assertThat(started(groups, "find", SystemCollections.PIPELINE_INTENTS.collectionName())).isOne();
+                assertThat(started(groups, "commitTransaction", "-")).isEqualTo(9);
+                assertThat(started(groups, "abortTransaction", "-")).isZero();
+                return response.body();
+            } finally {
+                NEXT_COMMANDS.compareAndSet(commands, null);
+            }
+        }
+
+        private static long started(List<Map<?, ?>> groups, String command, String collection) {
+            return groups.stream().filter(group -> command.equals(group.get("command"))
+                    && collection.equals(group.get("collection")))
+                    .mapToLong(group -> ((Number) group.get("started")).longValue()).sum();
+        }
     }
 
     private static void assertSnapshotDuringClearingStart(InProcessServer server, MongoConfigurationDomain config,
-            ControlPlane control, Path home, Map<String, TableSnapshot> previous) {
+            ControlPlane control, Path home, Map<String, TableSnapshot> previous) throws Exception {
         var original = intent(config);
         var rerun = cli(server, home, "restart", "--rerun", "-y", PIPELINE);
         assertThat(rerun.exitCode()).as("%s%n%s", rerun.stdout(), rerun.stderr()).isZero();
@@ -149,6 +189,8 @@ class ClearingStopKeepsItsDefinitionIT {
         assertThat(current.exitCode()).as("%s%n%s", current.stdout(), current.stderr()).isZero();
         assertThat(current.stdout().strip()).isEqualTo("no snapshot");
         assertThat(control.initialLoad(PIPELINE)).isEmpty();
+        assertThat(SnapshotCommands.readWithinBudget(control, "")).doesNotContain("\"initialLoad\":");
+        assertThat(SnapshotCommands.readWithinBudget(control, "?view=current")).doesNotContain("\"initialLoad\":");
     }
 
     private static CliOnce.Run cli(InProcessServer server, Path home, String... command) {

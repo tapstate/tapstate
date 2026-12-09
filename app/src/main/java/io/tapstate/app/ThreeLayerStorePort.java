@@ -794,7 +794,7 @@ final class ThreeLayerStorePort implements StorePort {
             try {
                 // Sample the committed intent after CACHE. An accepted clearing Start can precede
                 // the scope change, and the scope's progress belongs to the preceding run until then.
-                var intent = configuration.intents().load(pipeline);
+                var intent = configuration.loadSnapshotIntent(pipeline);
                 if (intent.isPresent() && !scope.equals(intent.orElseThrow().scope())) throw refused();
                 boolean clearingStart = intent.filter(value -> !value.deleted())
                         .map(PipelineIntentSnapshot::desired)

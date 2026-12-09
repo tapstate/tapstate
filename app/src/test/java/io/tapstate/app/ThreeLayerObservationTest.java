@@ -207,12 +207,10 @@ class ThreeLayerObservationTest {
 
     @Test void aSnapshotReadChecksForClearingStartAdmissionAfterReadingCache() {
         var f = new Fixture();
-        var intents = mock(PipelineIntentStore.class);
-        when(f.configuration.intents()).thenReturn(intents);
         var stopped = new DesiredState("pipeline", PipelineState.STOPPED, "hash", true);
         var clearing = new DesiredState("pipeline", PipelineState.RUNNING, "hash", true, "hash", true, 1L);
         var latest = new AtomicReference<>(new PipelineIntentSnapshot(f.scope, 2, stopped));
-        when(intents.load("pipeline")).thenAnswer(call -> Optional.of(latest.get()));
+        when(f.configuration.loadSnapshotIntent("pipeline")).thenAnswer(call -> Optional.of(latest.get()));
         var tables = Map.of("orders", new TableSnapshot(3, 3L, 100, true));
         var previous = new Observation("pipeline", PipelineState.RUNNING, Map.of(), tables, Map.of(), null, Instant.EPOCH);
         when(f.observations.read("pipeline")).thenReturn(Optional.of(previous));
