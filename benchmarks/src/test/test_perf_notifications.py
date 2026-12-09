@@ -216,7 +216,8 @@ class NotificationTest(unittest.TestCase):
             content = catalog.read_json(base / "no-comparison" / "card.json")["card"]["elements"][0]["content"]
             self.assertIn("\u6bd4\u8f83\u4e0d\u53ef\u7528", content)
             self.assertNotIn("**\u7591\u4f3c\u56de\u9000\u793a\u4f8b**", content)
-            self.assertIn("No cases eligible for comparison.", actions_report.summary(unavailable, REPOSITORY))
+            self.assertIn("No cases eligible for automatic metric regression assessment.",
+                          actions_report.summary(unavailable, REPOSITORY))
 
     def test_summary_averages_verified_repeat_rates_per_arm(self):
         with tempfile.TemporaryDirectory() as directory:

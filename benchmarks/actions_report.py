@@ -471,7 +471,7 @@ def summary(result, repository):
                   "Snapshot evidence that confirms root documents reports roots/s. "
                   "Backlog completion includes writes for the initial backlog and incoming changes covered "
                   "by the completion interval.", "",
-                  "| Case | Profile | Repeats | Execution | Comparison | Evidence qualification | "
+                  "| Case | Profile | Repeats | Execution | Metric verdict | Evidence qualification | "
                   "Configured OP heap (MiB) | Covered measurements | Avg confirmed target rate |",
                   "|---|---|---:|---|---|---|---:|---|---:|"])
     for case_id in result["selected_ids"]:
@@ -667,8 +667,9 @@ def regressions(result, repository, run_id):
     lines = ["", "## Suspected performance regressions", ""]
     groups = regression_groups(result)
     if not groups:
-        return lines + ["No suspected regressions in comparable cases."
-                        if result["comparison_coverage"].get("comparable") else "No cases eligible for comparison."]
+        return lines + ["No suspected regressions in automatically assessed metrics."
+                        if result["comparison_coverage"].get("comparable")
+                        else "No cases eligible for automatic metric regression assessment."]
     lines.extend(["A case may appear in more than one metric group.", "",
                   "| Metric | Cases | Example change |", "|---|---:|---|"])
     for metric, items in groups:
