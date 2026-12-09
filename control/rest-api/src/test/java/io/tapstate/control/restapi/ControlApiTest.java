@@ -112,10 +112,16 @@ class ControlApiTest {
     /** An audit store that captures every record it is asked to write. */
     static final class RecordingAuditStore implements AuditStore {
         final List<AuditRecord> records = new ArrayList<>();
+        final java.util.concurrent.atomic.AtomicReference<Runnable> beforeNextWrite =
+                new java.util.concurrent.atomic.AtomicReference<>();
 
         @Override
         public void record(AuditRecord record) {
             records.add(record);
+            Runnable callback = beforeNextWrite.getAndSet(null);
+            if (callback != null) {
+                callback.run();
+            }
         }
     }
 
@@ -136,6 +142,7 @@ class ControlApiTest {
     void resetStore() {
         ((InMemoryArtifactStore) context.getBean(ArtifactStore.class)).clear();
         context.getBean(RecordingAuditStore.class).records.clear();
+        context.getBean(RecordingAuditStore.class).beforeNextWrite.set(null);
     }
 
     private RestClient client() {
@@ -206,6 +213,83 @@ class ControlApiTest {
                 .extracting("code").isEqualTo("TS0010002");
         assertThat(context.getBean(ArtifactStore.class).list()).isEmpty();
         assertThat(context.getBean(RecordingAuditStore.class).records).isEmpty();
+    }
+
+    @Test
+    void artifactBatchCanExplicitlyResolveStoredReferencesWithoutRewritingThem() {
+        ApplyResult sources = applyDrafts(SRC_ORA, TGT_MG);
+        var drafts = List.of(Map.of("content", PIPELINE));
+
+        String standalone = client().post().uri("/api/artifacts:validate")
+                .contentType(MediaType.APPLICATION_JSON)
+                .body(Map.of("drafts", drafts))
+                .retrieve().body(String.class);
+        assertThat(standalone).contains("\"valid\":false", "TS0010005");
+
+        var request = Map.of("drafts", drafts, "resolveStored", true);
+        String checked = client().post().uri("/api/artifacts:validate")
+                .contentType(MediaType.APPLICATION_JSON)
+                .body(request)
+                .retrieve().body(String.class);
+        assertThat(checked).contains("\"valid\":true");
+        assertThat(context.getBean(ArtifactStore.class).list()).hasSize(2);
+        assertThat(standalone).contains("\"message\":", "\"solution\":", "resolveStored");
+
+        String missing = client().post().uri("/api/artifacts:validate")
+                .contentType(MediaType.APPLICATION_JSON)
+                .body(Map.of("drafts", List.of(Map.of("content", PIPELINE.replace("src_ora", "missing"))),
+                        "resolveStored", true))
+                .retrieve().body(String.class);
+        assertThat(missing).contains("\"valid\":false", "TS0010005", "missing", "\"message\":", "\"solution\":");
+
+        for (boolean resolveStored : List.of(false, true)) {
+            ApiError rejected = client().post().uri("/api/artifacts:apply")
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .body(Map.of("drafts", List.of(Map.of("content", PIPELINE.replace("src_ora", "missing"))),
+                            "resolveStored", resolveStored))
+                    .exchange((sent, response) -> {
+                        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
+                        return response.bodyTo(ApiError.class);
+                    });
+            assertThat(rejected.code()).isEqualTo("TS0010005");
+            assertThat(rejected.params()).containsEntry("ref", "missing").containsEntry("path", "source");
+            assertThat(rejected.message()).contains("missing");
+            assertThat(rejected.solution()).contains(resolveStored ? "Source ID" : "resolveStored");
+        }
+        assertThat(context.getBean(ArtifactStore.class).list()).hasSize(2);
+
+        ApplyResult applied = client().post().uri("/api/artifacts:apply")
+                .contentType(MediaType.APPLICATION_JSON)
+                .body(request)
+                .retrieve().body(ApplyResult.class);
+        assertThat(applied.outcomes()).extracting(ArtifactOutcome::id).containsExactly("ora2my_ods");
+        var artifactStore = context.getBean(ArtifactStore.class);
+        assertThat(artifactStore.list()).hasSize(3);
+        for (ArtifactOutcome source : sources.outcomes()) {
+            assertThat(artifactStore.get(source.id())).hasValueSatisfying(resource ->
+                    assertThat(io.tapstate.core.model.canonical.CanonicalHash.of(resource))
+                            .isEqualTo(source.contentHash()));
+        }
+    }
+
+    @Test
+    void applyWithStoredReferencesRefusesWhenADependencyChangesAtWriteTime() {
+        applyDrafts(SRC_ORA, TGT_MG);
+        ArtifactStore store = context.getBean(ArtifactStore.class);
+        Resource changedSource = new DslParser().parse(TGT_MG_CHANGED);
+        context.getBean(RecordingAuditStore.class).beforeNextWrite.set(() -> store.saveAll(List.of(changedSource)));
+
+        ApiError conflict = client().post().uri("/api/artifacts:apply")
+                .contentType(MediaType.APPLICATION_JSON)
+                .body(Map.of("drafts", List.of(Map.of("content", PIPELINE)), "resolveStored", true))
+                .exchange((sent, response) -> {
+                    assertThat(response.getStatusCode()).isEqualTo(HttpStatus.PRECONDITION_FAILED);
+                    return response.bodyTo(ApiError.class);
+                });
+        assertThat(conflict.code()).isEqualTo(io.tapstate.control.core.ArtifactError.VERSION_CONFLICT.code());
+        assertThat(conflict.params()).containsEntry("id", "tgt_mg");
+        assertThat(store.get("ora2my_ods")).isEmpty();
+        assertThat(store.get("tgt_mg")).contains(changedSource);
     }
 
     @Test

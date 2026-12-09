@@ -8,7 +8,12 @@ import io.tapstate.control.core.ArtifactMutationService;
 import io.tapstate.control.core.ArtifactQueryService;
 import io.tapstate.control.core.ArtifactValidationResult;
 import io.tapstate.control.core.StoredArtifact;
+import io.tapstate.control.core.ArtifactOutcome;
+import io.tapstate.control.core.ValidationDiagnostic;
 import io.tapstate.core.common.TapstateException;
+import io.tapstate.core.dsl.DslError;
+import io.tapstate.messages.MessageCatalog;
+import io.tapstate.messages.MessageCatalog.ArtifactHint;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
@@ -39,12 +44,14 @@ class ArtifactController {
     private final ApplyService applyService;
     private final ArtifactQueryService queryService;
     private final ArtifactMutationService mutationService;
+    private final MessageCatalog catalog;
 
     ArtifactController(ApplyService applyService, ArtifactQueryService queryService,
-                       ArtifactMutationService mutationService) {
+                       ArtifactMutationService mutationService, MessageCatalog catalog) {
         this.applyService = applyService;
         this.queryService = queryService;
         this.mutationService = mutationService;
+        this.catalog = catalog;
     }
 
     @Verb("artifact.apply")
@@ -53,14 +60,51 @@ class ArtifactController {
         // Refuse a body with no drafts array at the boundary as a coded 400, rather than letting a null trip
         // the service's bare invariant guard (a 500). A missing body is already a framework-level 400 upstream.
         List<ArtifactDraft> drafts = requireDrafts(request);
-        return applyService.apply(AuthenticatedCaller.subject(), drafts);
+        try {
+            return applyService.apply(AuthenticatedCaller.subject(), drafts, request.usesStoredReferences());
+        } catch (TapstateException failure) {
+            if (isMissingSource(failure.code().code(), failure.args())) {
+                throw new SourceReferenceRefusal(failure, request.usesStoredReferences());
+            }
+            throw failure;
+        }
     }
 
     @Verb("artifact.validate")
     @PostMapping("/artifacts:validate")
-    ArtifactValidationResult validate(@RequestBody ApplyRequest request) {
+    ValidationResponse validate(@RequestBody ApplyRequest request) {
         List<ArtifactDraft> drafts = requireDrafts(request);
-        return applyService.validate(drafts);
+        ArtifactValidationResult result = applyService.validate(drafts, request.usesStoredReferences());
+        var locale = ApiExceptionHandler.requestLocale();
+        List<ApiError> diagnostics = result.diagnostics().stream().map(diagnostic -> {
+            ApiError error = ApiError.render(diagnostic.code(), diagnostic.params(), Map.of(), catalog, locale);
+            return isMissingSource(error.code(), error.params())
+                    ? withSourceReferenceHint(error, request.usesStoredReferences(), catalog, locale) : error;
+        }).toList();
+        return new ValidationResponse(result.valid(), result.outcomes(), diagnostics, result.warnings());
+    }
+
+    record ValidationResponse(boolean valid, List<ArtifactOutcome> outcomes,
+                              List<ApiError> diagnostics, List<ValidationDiagnostic> warnings) {}
+
+    private static boolean isMissingSource(String code, Map<String, Object> params) {
+        return DslError.MISSING_REFERENCE.code().equals(code) && "source".equals(params.get("path"));
+    }
+
+    static ApiError withSourceReferenceHint(ApiError error, boolean resolveStored, MessageCatalog catalog,
+                                            java.util.Locale locale) {
+        ArtifactHint hint = resolveStored ? ArtifactHint.STORED_SOURCE_REFERENCE : ArtifactHint.BATCH_SOURCE_REFERENCE;
+        return new ApiError(error.code(), error.params(), error.message(),
+                catalog.artifactHint(hint, locale), error.diagnostic());
+    }
+
+    static final class SourceReferenceRefusal extends TapstateException {
+        final boolean resolveStored;
+
+        SourceReferenceRefusal(TapstateException failure, boolean resolveStored) {
+            super(failure.code(), failure.args(), failure);
+            this.resolveStored = resolveStored;
+        }
     }
 
     private static List<ArtifactDraft> requireDrafts(ApplyRequest request) {
