@@ -1,10 +1,13 @@
 package io.tapstate.runtime.scheduler;
 
+import io.tapstate.core.lifecycle.CheckpointDoc;
+import io.tapstate.spi.store.PendingPipelineResume;
 import io.tapstate.spi.store.WorkloadClaimFence;
 
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
+import java.util.function.Function;
 
 /**
  * A {@link LifecycleActuator} double that records the verb calls the converge loop makes, in order,
@@ -24,6 +27,8 @@ final class RecordingActuator implements LifecycleActuator {
     private Throwable lost;
     private boolean completed;
     private Completion completion;
+    private PendingPipelineResume preparedResume;
+    private Function<PendingPipelineResume, ResumeProgress> resumeContinuation = ignored -> ResumeProgress.YIELD;
     Runnable onComplete = () -> { };
 
     /**
@@ -57,6 +62,19 @@ final class RecordingActuator implements LifecycleActuator {
     @Override
     public void resume(String pipelineId) {
         calls.add("resume:" + pipelineId);
+    }
+
+    void resumeWith(PendingPipelineResume prepared, Function<PendingPipelineResume, ResumeProgress> continuation) {
+        preparedResume = prepared;
+        resumeContinuation = continuation;
+    }
+
+    @Override public Optional<PendingPipelineResume> prepareResume(CheckpointDoc paused) {
+        return Optional.ofNullable(preparedResume);
+    }
+
+    @Override public ResumeProgress continueResume(PendingPipelineResume resume) {
+        return resumeContinuation.apply(resume);
     }
 
     @Override

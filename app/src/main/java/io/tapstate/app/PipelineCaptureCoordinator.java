@@ -129,6 +129,11 @@ interface PipelineCaptureCoordinator {
         return new io.tapstate.core.common.FailureFact(failure);
     }
 
+    /** Qualified incremental streams in this execution's captured source roster. */
+    default java.util.Set<String> recoveryStreams(String pipelineId) { return java.util.Set.of(); }
+
+    default boolean recoverySourcesAccepted(String pipelineId) { return false; }
+
     /**
      * Whether every table this pipeline reads has had its initial load confirmed at this pipeline's target.
      *

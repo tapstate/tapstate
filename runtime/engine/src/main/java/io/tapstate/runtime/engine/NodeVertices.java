@@ -19,6 +19,7 @@ public final class NodeVertices {
 
     private final Map<String, List<String>> byNode = new LinkedHashMap<>();
     private final Map<String, List<String>> feeding = new LinkedHashMap<>();
+    private final Map<String, VertexBufferBound> buffers = new LinkedHashMap<>();
 
     /** Notes that {@code vertex} runs at {@code node}'s width. */
     void add(String node, String vertex) {
@@ -42,6 +43,12 @@ public final class NodeVertices {
      */
     public Map<String, List<String>> feedingByNode() {
         return copyOf(feeding);
+    }
+
+    public Map<String, VertexBufferBound> buffers() { return Map.copyOf(buffers); }
+
+    void buffer(String vertex, VertexBufferBound bound) {
+        if (buffers.putIfAbsent(vertex, bound) != null) throw new IllegalStateException("duplicate vertex buffer bound: " + vertex);
     }
 
     private static Map<String, List<String>> copyOf(Map<String, List<String>> source) {
