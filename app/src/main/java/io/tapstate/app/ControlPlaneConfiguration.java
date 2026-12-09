@@ -977,7 +977,27 @@ class ControlPlaneConfiguration {
         // A definition a start's answer changes is written together with the pipeline's draft, so the
         // editor's next publish neither undoes the answer nor is refused for being based on the old one.
         return new PipelineStartService(lifecycle, evaluator,
-                new DraftSyncingDefinitionWriter(applyService, storePort.drafts(), auditGate, clock));
+                new DraftSyncingDefinitionWriter(applyService, storePort.drafts(), auditGate, clock),
+                ControlPlaneConfiguration::logAcceptedCdcWarnings);
+    }
+
+    private static void logAcceptedCdcWarnings(io.tapstate.spi.store.PipelineIntentScope scope,
+            List<io.tapstate.control.core.StartFinding> findings) {
+        var log = org.slf4j.LoggerFactory.getLogger("io.tapstate.app.CdcStartAdmission");
+        var pipelineKey = io.tapstate.core.logging.PipelineAttribution.MDC_KEY;
+        var generationKey = io.tapstate.core.logging.PipelineAttribution.STATE_GENERATION_MDC_KEY;
+        var previousPipeline = org.slf4j.MDC.get(pipelineKey);
+        var previousGeneration = org.slf4j.MDC.get(generationKey);
+        org.slf4j.MDC.put(pipelineKey, scope.pipelineId());
+        org.slf4j.MDC.put(generationKey, Long.toString(scope.stateGeneration()));
+        try {
+            findings.forEach(finding -> log.warn("CDC startup warning {}: {}", finding.code().code(), finding.params()));
+        } finally {
+            if (previousPipeline == null) org.slf4j.MDC.remove(pipelineKey);
+            else org.slf4j.MDC.put(pipelineKey, previousPipeline);
+            if (previousGeneration == null) org.slf4j.MDC.remove(generationKey);
+            else org.slf4j.MDC.put(generationKey, previousGeneration);
+        }
     }
 
     @Bean

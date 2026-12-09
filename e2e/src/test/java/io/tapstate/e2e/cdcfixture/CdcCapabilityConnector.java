@@ -15,6 +15,11 @@ import io.tapdata.pdk.apis.entity.cdc.CdcEventCapability;
 import io.tapdata.pdk.apis.entity.cdc.CdcEventEmission;
 import io.tapdata.pdk.apis.functions.ConnectorFunctions;
 
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.util.List;
 import java.util.Map;
 import java.util.function.Consumer;
@@ -29,12 +34,17 @@ public final class CdcCapabilityConnector implements TapConnector {
         functions.supportCdcEventCapabilities((context, request) -> {
             String configured = String.valueOf(context.getConnectionConfig().get("before"));
             String mode = System.getProperty(key(context) + ".override", configured);
+            var capabilityFile = file(context, "capabilityFile");
+            if (capabilityFile != null && Files.exists(capabilityFile)) mode = Files.readString(capabilityFile).strip();
             if ("TIMEOUT".equals(mode)) {
                 java.util.concurrent.TimeUnit.SECONDS.sleep(8);
                 return new CdcEventCapabilitiesResult(1, Map.of(), Map.of());
             }
             var before = CdcBeforeImage.valueOf(mode);
             System.setProperty(key(context) + ".probe", before.name());
+            if (context.getConnectionConfig().get("table") instanceof String) {
+                for (String table : request.getTableIds()) System.setProperty(key(context) + ".probe." + table, before.name());
+            }
             return new CdcEventCapabilitiesResult(1, Map.of(
                     "UPDATE", new CdcEventCapability(CdcEventEmission.SUPPORTED, before),
                     "DELETE", new CdcEventCapability(CdcEventEmission.SUPPORTED, CdcBeforeImage.FULL)), Map.of());
@@ -45,12 +55,14 @@ public final class CdcCapabilityConnector implements TapConnector {
         });
         functions.supportStreamRead((context, tables, offset, size, consumer) -> {
             System.setProperty(key(context) + ".reader", "opened");
-            if (!Boolean.getBoolean(key(context) + ".allowReader")) {
+            var readerFile = file(context, "readerFile");
+            if (readerFile == null && !Boolean.getBoolean(key(context) + ".allowReader")) {
                 throw new AssertionError("a refused admission opened CDC");
             }
             heldReader = true;
             running = true;
             consumer.streamReadStarted();
+            if (readerFile != null) Files.writeString(readerFile, "opened\n", StandardOpenOption.CREATE, StandardOpenOption.APPEND);
             if (Boolean.getBoolean(key(context) + ".seedOne")) {
                 consumer.accept(List.of(TapInsertRecordEvent.create().table("orders")
                         .referenceTime(System.currentTimeMillis())
@@ -67,10 +79,21 @@ public final class CdcCapabilityConnector implements TapConnector {
         });
         functions.supportCountByPartitionFilterFunction((context, table, filter) -> 0L);
         functions.supportQueryIndexes((context, table, consumer) -> consumer.accept(List.of()));
-        functions.supportGetTableNamesFunction((context, size, consumer) -> consumer.accept(List.of("orders")));
+        functions.supportGetTableNamesFunction((context, size, consumer) -> consumer.accept(List.of(table(context))));
     }
 
-    @Override public void init(TapConnectionContext context) {}
+    @Override public void init(TapConnectionContext context) {
+        var gate = file(context, "sinkGate");
+        if (gate == null || !Files.exists(gate)) return;
+        try {
+            Files.writeString(file(context, "sinkGateReached"), "held");
+        } catch (IOException failure) {
+            throw new UncheckedIOException(failure);
+        }
+        while (Files.exists(gate) && !Thread.currentThread().isInterrupted()) {
+            java.util.concurrent.locks.LockSupport.parkNanos(10_000_000L);
+        }
+    }
     @Override public void stop(TapConnectionContext context) {
         if (heldReader) System.setProperty(key(context) + ".teardown", "stopped");
         running = false;
@@ -80,11 +103,21 @@ public final class CdcCapabilityConnector implements TapConnector {
     public void discoverSchema(TapConnectionContext context, List<String> tables, int size,
             Consumer<List<TapTable>> consumer) {
         boolean sink = Boolean.TRUE.equals(context.getConnectionConfig().get("sink"));
-        var table = new TapTable("orders");
-        table.add(new TapField("id", "string").primaryKeyPos(1));
-        table.add(new TapField("items", sink ? "string" : "array"));
-        if (sink) table.add(new TapField("ordinal", "integer").primaryKeyPos(2));
-        consumer.accept(tables.isEmpty() || tables.contains("orders") ? List.of(table) : List.of());
+        String name = table(context);
+        var table = new TapTable(name);
+        if ("children".equals(name)) {
+            table.add(new TapField("child_id", "string").primaryKeyPos(1));
+            table.add(new TapField("parent_id", "string"));
+            table.add(new TapField("value", "string"));
+        } else {
+            table.add(new TapField("id", "string").primaryKeyPos(1));
+            if ("parents".equals(name)) table.add(new TapField("name", "string"));
+            else {
+                table.add(new TapField("items", sink ? "string" : "array"));
+                if (sink) table.add(new TapField("ordinal", "integer").primaryKeyPos(2));
+            }
+        }
+        consumer.accept(tables.isEmpty() || tables.contains(name) ? List.of(table) : List.of());
     }
 
     @Override
@@ -94,6 +127,15 @@ public final class CdcCapabilityConnector implements TapConnector {
     }
 
     @Override public int tableCount(TapConnectionContext context) { return 1; }
+
+    private static String table(TapConnectionContext context) {
+        Object configured = context.getConnectionConfig().get("table");
+        return configured instanceof String name ? name : "orders";
+    }
+
+    private static Path file(TapConnectionContext context, String name) {
+        return context.getConnectionConfig().get(name) instanceof String path && !path.isBlank() ? Path.of(path) : null;
+    }
 
     private static String key(TapConnectionContext context) {
         return String.valueOf(context.getConnectionConfig().get("recordingKey"));

@@ -52,13 +52,18 @@ class CdcStartAdmissionIT {
                 control.registerConnector(CONNECTOR, Files.readAllBytes(connectorJar(directory)));
                 control.registerConnector("mongodb", ConnectorJars.bytesFor("mongodb"));
                 var cases = List.of("NONE", "PARTIAL", "UNKNOWN", "TIMEOUT");
+                var slowConfig = new LinkedHashMap<String, Object>(sourceConfig("TIMEOUT", recording));
+                slowConfig.put("table", "slow_orders");
                 var resources = new LinkedHashMap<String, String>();
                 resources.put("target.tap.yml", target(storage));
                 for (String before : cases) {
                     String suffix = before.toLowerCase(java.util.Locale.ROOT);
                     resources.put("source_" + suffix + ".tap.yml", endpoint("source_" + suffix, before, recording, false));
                 }
+                resources.put("source_slow.tap.yml", fileSource("source_slow", slowConfig, true)
+                        .replace("tables: [orders]", "tables: [slow_orders]"));
                 control.apply(resources);
+                control.discoverSchema("source_slow", CONNECTOR, slowConfig);
                 for (String before : cases) {
                     String suffix = before.toLowerCase(java.util.Locale.ROOT);
                     control.discoverSchema("source_" + suffix, CONNECTOR,
@@ -70,6 +75,23 @@ class CdcStartAdmissionIT {
                     pipelines.put("flow_" + suffix + ".tap.yml", pipeline("flow_" + suffix, "source_" + suffix));
                 }
                 resources.putAll(pipelines);
+                resources.put("flow_mixed.tap.yml", """
+                        version: tapstate/v1
+                        kind: pipeline
+                        id: flow_mixed
+                        source: [{ id: source_none, srs: false }, { id: source_slow, srs: false }]
+                        settings: { read_mode: cdc_only }
+                        transforms:
+                          - id: expanded
+                            from: [source_none.orders, source_slow.slow_orders]
+                            type: unwind
+                            path: items
+                            include_array_index: ordinal
+                            element_type: string
+                        serve:
+                          from: expanded
+                          sync: [{ source: target, write_mode: upsert }]
+                        """);
                 control.apply(resources);
                 for (String before : List.of("NONE", "PARTIAL")) {
                     String suffix = before.toLowerCase(java.util.Locale.ROOT);
@@ -112,6 +134,16 @@ class CdcStartAdmissionIT {
                     assertThat(((Map<?, ?>) row.get("params")).get("reason")).isEqualTo("deadline-exceeded");
                 });
                 assertThat(timeout.toString()).doesNotContain(probeSecret(recording), "fixture-offset");
+                var mixed = findings(control.startChecks("flow_mixed"));
+                assertCdcBlock(mixed, "source_none");
+                assertThat(mixed).anySatisfy(row -> {
+                    assertThat(row.get("check")).isEqualTo(CdcStartCheck.ID);
+                    assertThat(row.get("behavior")).isEqualTo("WARN");
+                    var params = (Map<?, ?>) row.get("params");
+                    assertThat(params.get("source")).isEqualTo("source_slow");
+                    assertThat(params.get("reason")).isEqualTo("deadline-exceeded");
+                });
+                assertNoDesired(storage, "flow_mixed");
                 assertThat(System.getProperty(recording + ".reader")).isNull();
                 assertNoTargetWrites(storage);
                 assertThat(server.stopPublishingObservations()).isOne();
@@ -121,11 +153,67 @@ class CdcStartAdmissionIT {
                     assertThat(row.get("check")).isEqualTo(CdcStartCheck.ID);
                     assertThat(row.get("behavior")).isEqualTo("WARN");
                 });
+                assertThat(control.logs("flow_unknown"))
+                        .contains(StartCheckCode.CDC_BEFORE_IMAGE_UNVERIFIED.code(), "source_unknown", "orders", "expanded")
+                        .doesNotContain(probeSecret(recording), "fixture-offset");
             }
         } finally {
             System.clearProperty(recording + ".probe");
             System.clearProperty(recording + ".reader");
             System.clearProperty(recording + ".writes");
+        }
+    }
+
+    @Test
+    void trackedNestRootBlocksOnNoneAndWarnsOnPartialWithoutBorrowingTheChildsFullEvidence(@TempDir Path directory)
+            throws Exception {
+        String recording = "tapstate.test.cdc-nest-admission." + UUID.randomUUID();
+        try (var storage = PreparedNativeStore.create()) {
+            MongoConfigurationDomain.enableStartAdmission(new MongoConnectionSettings(storage.configurationUri(), null,
+                    Duration.ofSeconds(5)), storage.clusterId());
+            try (var server = InProcessServer.startPrepared(storage,
+                    List.of("--" + ServerHandle.ALSO_ACCEPT_IDS_SETTING + "=" + CONNECTOR))) {
+                var control = new ControlPlane(server.baseUrl());
+                storage.loginAndAwaitBusiness(control);
+                control.registerConnector(CONNECTOR, Files.readAllBytes(connectorJar(directory)));
+                control.registerConnector("mongodb", ConnectorJars.bytesFor("mongodb"));
+                var resources = new LinkedHashMap<String, String>();
+                resources.put("target.tap.yml", target(storage));
+                resources.put("root_none.tap.yml", nestEndpoint("root_none", "parents", "NONE", recording));
+                resources.put("root_partial.tap.yml", nestEndpoint("root_partial", "parents", "PARTIAL", recording));
+                resources.put("child_full.tap.yml", nestEndpoint("child_full", "children", "FULL", recording));
+                control.apply(resources);
+                control.discoverSchema("root_none", CONNECTOR, nestConfig("parents", "NONE", recording));
+                control.discoverSchema("root_partial", CONNECTOR, nestConfig("parents", "PARTIAL", recording));
+                control.discoverSchema("child_full", CONNECTOR, nestConfig("children", "FULL", recording));
+                resources.put("nest_none.tap.yml", nestPipeline("nest_none", "root_none"));
+                resources.put("nest_partial.tap.yml", nestPipeline("nest_partial", "root_partial"));
+                control.apply(resources);
+                var none = findings(control.startChecks("nest_none"));
+                assertThat(none).anySatisfy(row -> assertNestFinding(row, "root_none", "BLOCK",
+                        StartCheckCode.CDC_BEFORE_IMAGE_REFUSED));
+                var refused = control.start("nest_none", List.of(), null);
+                assertThat(refused.status()).as("tracked Nest NONE START: %s", refused.body()).isEqualTo(409);
+                assertThat(refused.findings()).anySatisfy(row -> assertNestFinding(row, "root_none", "BLOCK",
+                        StartCheckCode.CDC_BEFORE_IMAGE_REFUSED));
+                assertNoDesired(storage, "nest_none");
+                awaitTargetCheck(control, "nest_partial");
+                var partial = findings(control.startChecks("nest_partial"));
+                assertThat(partial).anySatisfy(row -> assertNestFinding(row, "root_partial", "WARN",
+                        StartCheckCode.CDC_BEFORE_IMAGE_UNVERIFIED));
+                assertThat(partial).noneMatch(row -> CdcStartCheck.ID.equals(row.get("check"))
+                        && "BLOCK".equals(row.get("behavior")));
+                assertNoDesired(storage, "nest_partial");
+                assertThat(System.getProperty(recording + ".probe.parents")).isEqualTo("PARTIAL");
+                assertThat(System.getProperty(recording + ".reader")).isNull();
+                try (var target = MongoClients.create(storage.masterUri())) {
+                    assertThat(target.getDatabase(storage.masterDatabase()).listCollectionNames().into(new ArrayList<>())).isEmpty();
+                }
+            }
+        } finally {
+            for (String suffix : List.of(".probe", ".probe.parents", ".probe.children", ".reader", ".writes")) {
+                System.clearProperty(recording + suffix);
+            }
         }
     }
 
@@ -185,7 +273,7 @@ class CdcStartAdmissionIT {
         String recording = "tapstate.test.cdc-admission." + UUID.randomUUID();
         String flow = "flow_stamped";
         var args = List.of("--" + ServerHandle.ALSO_ACCEPT_IDS_SETTING + "=" + CONNECTOR);
-        try (var storage = PreparedNativeStore.create()) {
+        try (var storage = PreparedNativeStore.create().retainingConnectorDirectory()) {
             MongoConfigurationDomain.enableStartAdmission(new MongoConnectionSettings(storage.configurationUri(), null,
                     Duration.ofSeconds(5)), storage.clusterId());
             try (var server = InProcessServer.startPrepared(storage, args)) {
@@ -210,6 +298,8 @@ class CdcStartAdmissionIT {
                 assertThat(server.stopPublishingObservations()).isOne();
                 var checkpoint = checkpoint(storage, flow);
                 assertThat(checkpoint).isNotNull();
+                var originalExecution = executionGeneration(storage, flow);
+                assertThat(originalExecution).isPositive();
 
                 control.stop(flow, false);
                 var replacement = control.start(flow, List.of(), null);
@@ -222,7 +312,17 @@ class CdcStartAdmissionIT {
                 }, () -> control.pipelineStatus(flow).toString());
                 assertThat(System.getProperty(recording + ".teardown")).isNull();
                 assertThat(checkpoint(storage, flow)).isEqualTo(checkpoint);
+                assertThat(executionGeneration(storage, flow)).isEqualTo(originalExecution);
                 assertThat(control.durablePosition(flow, TABLE)).contains(position);
+                assertNoTargetWrites(storage);
+            }
+            System.clearProperty(recording + ".reader");
+            System.clearProperty(recording + ".override");
+            try (var server = InProcessServer.startPrepared(storage, args)) {
+                var control = new ControlPlane(server.baseUrl());
+                storage.loginAndAwaitBusiness(control);
+                assertThat(control.failureCode(flow)).contains(StartCheckCode.CDC_BEFORE_IMAGE_REFUSED.code());
+                assertThat(System.getProperty(recording + ".reader")).isNull();
                 assertNoTargetWrites(storage);
             }
         } finally {
@@ -284,11 +384,141 @@ class CdcStartAdmissionIT {
                 assertCdcBlock(refused.findings(), "source_none");
                 assertNoDesired(storage, "flow_history");
                 assertNoTargetWrites(storage);
+
+                Await.answered("the original consumer to confirm its retained ring position", Duration.ofSeconds(20),
+                        () -> control.durablePosition("seed", TABLE));
+                control.stop("seed", false);
+                Await.until("the original consumer to stop while retaining its position", Duration.ofSeconds(25),
+                        () -> control.state("seed").filter(io.tapstate.core.lifecycle.PipelineState.STOPPED::equals).isPresent(),
+                        () -> control.pipelineStatus("seed").toString());
+                // Retain the actual covered INSERT and remove only the optional proof for future events.
+                try (var cache = MongoClients.create(storage.cacheUri())) {
+                    var evidence = SystemCollections.SRS_CDC_CAPABILITIES.on(cache.getDatabase(storage.cacheDatabase()));
+                    assertThat(evidence.updateMany(new Document(), new Document("$set", new Document("enabled", false)))
+                            .getMatchedCount()).isPositive();
+                }
+                String retained = consumer.replace("id: flow_history", "id: seed");
+                control.apply(Map.of("source.tap.yml", source, "target.tap.yml", sink, "retained.tap.yml", retained));
+                var afterConfirmed = findings(control.startChecks("seed"));
+                assertThat(afterConfirmed).noneMatch(row -> CdcStartCheck.ID.equals(row.get("check"))
+                        && "BLOCK".equals(row.get("behavior")));
+                assertThat(afterConfirmed).anySatisfy(row -> {
+                    assertThat(row.get("check")).isEqualTo(CdcStartCheck.ID);
+                    assertThat(row.get("behavior")).isEqualTo("WARN");
+                    var params = (Map<?, ?>) row.get("params");
+                    assertThat(((Number) params.get("doneThrough")).longValue())
+                            .isGreaterThanOrEqualTo(((Number) params.get("latestSequence")).longValue());
+                });
+                assertThat(target.getDatabase(storage.masterDatabase()).getCollection("seed_orders").countDocuments()).isEqualTo(1);
+                assertNoTargetWrites(storage);
             }
         } finally {
             for (String key : List.of(".allowReader", ".seedOne", ".probe", ".reader", ".writes", ".teardown")) {
                 System.clearProperty(recording + key);
             }
+        }
+    }
+
+    @Test
+    void crashAfterReaderRegistrationKeepsTheOriginalRecoveryEligibility(@TempDir Path directory) throws Exception {
+        var mode = Files.writeString(directory.resolve("capability"), "FULL");
+        var readers = directory.resolve("readers");
+        var gate = directory.resolve("hold-target");
+        var reached = directory.resolve("target-held");
+        var jars = Files.readAllBytes(connectorJar(directory));
+        String flow = "recover_after_reader";
+        var config = new LinkedHashMap<String, Object>(sourceConfig("FULL", "fixture-recovery"));
+        config.put("capabilityFile", mode.toString());
+        config.put("readerFile", readers.toString());
+        var targetConfig = Map.<String, Object>of("before", "UNKNOWN", "recordingKey", "fixture-recovery-target",
+                "sink", true, "sinkGate", gate.toString(), "sinkGateReached", reached.toString());
+        String source = fileSource("source_full", config, true);
+        String target = fileSource("target", targetConfig, false);
+        var pipeline = """
+                version: tapstate/v1
+                kind: pipeline
+                id: recover_after_reader
+                source: [{ id: source_full, srs: false }]
+                settings: { read_mode: cdc_only }
+                transforms:
+                  - { id: guarded, from: orders, type: filter, expr: "after.id == 'seed-order'" }
+                serve:
+                  from: guarded
+                  sync: [{ source: target, write_mode: upsert }]
+                """;
+        try (var storage = PreparedNativeStore.create().retainingConnectorDirectory()) {
+            MongoConfigurationDomain.enableStartAdmission(new MongoConnectionSettings(storage.configurationUri(), null,
+                    Duration.ofSeconds(5)), storage.clusterId());
+            try (var server = recoveryServer(storage, "first")) {
+                var control = new ControlPlane(server.baseUrl());
+                storage.loginAndAwaitBusiness(control);
+                control.registerConnector(CONNECTOR, jars);
+                control.apply(Map.of("source.tap.yml", source, "target.tap.yml", target));
+                control.discoverSchema("source_full", CONNECTOR, config);
+                control.discoverSchema("target", CONNECTOR, targetConfig);
+                control.apply(Map.of("source.tap.yml", source, "target.tap.yml", target, "flow.tap.yml", pipeline));
+                Files.createFile(gate);
+                var accepted = control.start(flow, List.of(), null);
+                assertThat(accepted.status()).as("START: %s", accepted.body()).isEqualTo(200);
+                Await.until("registered source and blocked target preparation", Duration.ofSeconds(35),
+                        () -> Files.exists(readers) && Files.exists(reached), () -> control.pipelineStatus(flow).toString());
+                try (var client = MongoClients.create(storage.cacheUri())) {
+                    var cache = client.getDatabase(storage.cacheDatabase());
+                    assertThat(SystemCollections.DIRECT_CHANNEL_OFFSETS.on(cache)
+                            .countDocuments(new Document("current.anchor", new Document("$ne", null)))).isOne();
+                    assertThat(SystemCollections.CACHE_PIPELINE_OBSERVATION.on(cache)
+                            .countDocuments(new Document("pipelineId", flow).append("state", "RUNNING"))).isZero();
+                }
+                assertThat(admissionPhase(storage, flow)).isEqualTo("EFFECTS_POSSIBLE");
+                server.kill();
+            }
+            Files.delete(gate);
+            Files.writeString(mode, "NONE");
+            try (var restarted = recoveryServer(storage, "replacement")) {
+                var control = new ControlPlane(restarted.baseUrl());
+                storage.loginAndAwaitBusiness(control);
+                Await.until("the original intent to reopen its direct reader along recovery", Duration.ofSeconds(50),
+                        () -> openedReaders(readers) > 1,
+                        () -> control.pipelineStatus(flow).toString());
+                assertThat(admissionPhase(storage, flow)).isEqualTo("EFFECTS_POSSIBLE");
+                assertThat(control.failureCode(flow).orElse("")).isNotEqualTo(StartCheckCode.CDC_BEFORE_IMAGE_REFUSED.code());
+            }
+        }
+    }
+
+    private static int openedReaders(Path log) {
+        if (!Files.isRegularFile(log)) return 0;
+        try {
+            return Files.readAllLines(log).size();
+        } catch (IOException failure) {
+            throw new java.io.UncheckedIOException(failure);
+        }
+    }
+
+    private static RealProcessServer recoveryServer(PreparedNativeStore storage, String member) {
+        return RealProcessServer.startPrepared(storage.configurationUri(), "127.0.0.1", storage.connectorDirectory(),
+                port -> List.of("--tapstate.cluster.id=" + storage.clusterId(),
+                        "--tapstate.cluster.node-id=" + storage.clusterId() + "-" + member,
+                        "--tapstate.hz.member-port=0", "--tapstate.hz.jet.cooperative-thread-count=2",
+                        "--" + ServerHandle.ALSO_ACCEPT_IDS_SETTING + "=" + CONNECTOR));
+    }
+
+    private static String fileSource(String id, Map<String, Object> config, boolean captures) {
+        return """
+                version: tapstate/v1
+                kind: source
+                id: %s
+                connector: %s
+                config: %s
+                """.formatted(id, CONNECTOR, io.tapstate.core.common.JsonWriter.write(config))
+                + (captures ? "mode: cdc\ntables: [orders]\n" : "");
+    }
+
+    private static String admissionPhase(PreparedNativeStore storage, String pipeline) {
+        try (var client = MongoClients.create(storage.configurationUri())) {
+            var intent = SystemCollections.PIPELINE_INTENTS.on(client.getDatabase(storage.configurationDatabase()))
+                    .find(new Document("_id", pipeline)).first();
+            return java.util.Objects.requireNonNull(intent).get("startAdmission", Document.class).getString("phase");
         }
     }
 
@@ -300,9 +530,73 @@ class CdcStartAdmissionIT {
 
     private static Document checkpoint(PreparedNativeStore storage, String pipeline) {
         try (var client = MongoClients.create(storage.cacheUri())) {
+            // Existing predecessor observation refreshes can touch its storage fence without moving the checkpoint.
             return SystemCollections.CACHE_PIPELINE_STATE.on(client.getDatabase(storage.cacheDatabase()))
-                    .find(new Document("_id", pipeline)).first();
+                    .find(new Document("_id", pipeline))
+                    .projection(new Document("epoch", 1).append("scope", 1).append("stateJson", 1).append("touchMillis", 1))
+                    .first();
         }
+    }
+
+    private static long executionGeneration(PreparedNativeStore storage, String pipeline) {
+        try (var client = MongoClients.create(storage.cacheUri())) {
+            var claim = SystemCollections.CACHE_WORKLOAD_CLAIMS.on(client.getDatabase(storage.cacheDatabase()))
+                    .find(new Document("_id.resourceType", "PIPELINE_ACTUATION").append("_id.resourceId", pipeline))
+                    .first();
+            return java.util.Objects.requireNonNull(claim).getLong("executionGeneration");
+        }
+    }
+
+    private static void assertNestFinding(Map<String, Object> row, String source, String behavior, StartCheckCode code) {
+        assertThat(row.get("check")).isEqualTo(CdcStartCheck.ID);
+        assertThat(row.get("behavior")).isEqualTo(behavior);
+        assertThat(row.get("code")).isEqualTo(code.code());
+        var params = (Map<?, ?>) row.get("params");
+        assertThat(params.get("source")).isEqualTo(source);
+        assertThat(params.get("table")).isEqualTo("parents");
+        assertThat(params.get("operation")).isEqualTo("UPDATE");
+        assertThat(params.get("step")).isEqualTo("assembled");
+    }
+
+    private static Map<String, Object> nestConfig(String table, String before, String recording) {
+        var config = new LinkedHashMap<>(sourceConfig(before, recording));
+        config.put("table", table);
+        return Map.copyOf(config);
+    }
+
+    private static String nestEndpoint(String id, String table, String before, String recording) {
+        return """
+                version: tapstate/v1
+                kind: source
+                id: %s
+                connector: %s
+                config: { before: %s, table: %s, recordingKey: "%s", sink: false, probeSecret: "%s" }
+                mode: cdc
+                tables: [%s]
+                """.formatted(id, CONNECTOR, before, table, recording, probeSecret(recording), table);
+    }
+
+    private static String nestPipeline(String id, String rootSource) {
+        return """
+                version: tapstate/v1
+                kind: pipeline
+                id: %s
+                source: [{ id: %s, srs: false }, { id: child_full, srs: false }]
+                settings: { read_mode: cdc_only }
+                transforms:
+                  - id: assembled
+                    type: nest
+                    from: { root: %s.parents, child: child_full.children }
+                    root:
+                      from: root
+                      key: [id]
+                      trackKeyChanges: true
+                      embed:
+                        - { from: child, on: { parent_id: id }, as: array, path: children, key: [child_id] }
+                serve:
+                  from: assembled
+                  sync: [{ source: target, write_mode: upsert }]
+                """.formatted(id, rootSource, rootSource);
     }
 
     private static void assertCdcBlock(List<Map<String, Object>> findings, String source) {
@@ -406,8 +700,11 @@ class CdcStartAdmissionIT {
             output.putNextEntry(new JarEntry("cdc-capability-spec.json"));
             output.write(("""
                     {"properties":{"id":"%s"},"configOptions":{"connection":{"type":"object","properties":{
-                     "before":{"type":"string"},"recordingKey":{"type":"string"},"sink":{"type":"boolean"},
-                    "probeSecret":{"type":"string","x-component":"Password"}}}},
+                     "before":{"type":"string"},"recordingKey":{"type":"string"},"sink":{"type":"boolean"},"table":{"type":"string"},
+
+                    "probeSecret":{"type":"string","x-component":"Password"},
+                    "capabilityFile":{"type":"string"},"readerFile":{"type":"string"},
+                    "sinkGate":{"type":"string"},"sinkGateReached":{"type":"string"}}}},
                     "dataTypes":{"string":{"to":"TapString"},"integer":{"to":"TapNumber"},"array":{"to":"TapArray"}}}
                     """).formatted(CONNECTOR).getBytes(StandardCharsets.UTF_8));
             output.closeEntry();
