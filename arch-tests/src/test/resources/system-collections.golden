@@ -114,3 +114,4 @@ alert_node_lifecycles | config | MongoAlertNodeLifecycleStore | migrated | 1 | a
 ai_provider_settings | config | MongoConfigurationAiProviderSettingsStore | migrated | 2 | -
 retry_settings | config | MongoRetrySettingsStore | migrated | 1 | -
 srs_cdc_capabilities | cache | MongoSrsCdcCapabilities | owned-elsewhere | 1 | _id.cacheIncarnation+_id.ring+through
+validation_success_handoffs | config | MongoValidationSuccessHandoffStore | migrated | 2 | phase+_id

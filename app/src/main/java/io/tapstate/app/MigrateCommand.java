@@ -4,6 +4,7 @@ import io.tapstate.adapters.mongostore.MongoConfigurationDomain;
 import io.tapstate.adapters.mongostore.MongoConnection;
 import io.tapstate.adapters.mongostore.MongoConnectionSettings;
 import io.tapstate.adapters.mongostore.migration.MigrationRunner;
+import io.tapstate.spi.store.StorageBinding;
 import io.tapstate.core.common.Severity;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.messages.MessageCatalog;
@@ -19,6 +20,8 @@ import java.io.PrintStream;
 import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
+import java.util.UUID;
 
 /**
  * Offline inspection and explicit CONFIG maintenance run through the server binary.
@@ -42,6 +45,8 @@ final class MigrateCommand {
     private static final String LIST = "--list";
     private static final String PREPARE_COMPONENT_IDENTITY = "--prepare-config-component-identity";
     private static final String ENABLE_FIRST_CLEAR = "--enable-first-clearing-stop";
+    private static final String VALIDATION_ALERTS_STATUS = "--validation-alerts-status";
+    private static final String PREPARE_VALIDATION_ALERTS = "--prepare-validation-alerts";
     private static final String ENABLE_STOP_COMPLETION = "--enable-stop-completion";
     private static final String ENABLE_START_ADMISSION = "--enable-start-admission";
 
@@ -84,7 +89,20 @@ final class MigrateCommand {
             var given = Arrays.asList(args);
             var maintenance = List.of(PREPARE_COMPONENT_IDENTITY, ENABLE_FIRST_CLEAR, ENABLE_STOP_COMPLETION, ENABLE_START_ADMISSION)
                     .stream().filter(given::contains).toList();
-            if (!maintenance.isEmpty()) {
+            var validationPreparation = given.stream().filter(argument -> argument.equals(PREPARE_VALIDATION_ALERTS)
+                    || argument.startsWith(PREPARE_VALIDATION_ALERTS + "=")).toList();
+            boolean validationStatus = given.contains(VALIDATION_ALERTS_STATUS);
+            if (validationStatus || !validationPreparation.isEmpty()) {
+                if (given.contains(STATUS) || given.contains(DRY_RUN) || given.contains(LIST)
+                        || !maintenance.isEmpty()
+                        || validationPreparation.size() > 1 || validationStatus && !validationPreparation.isEmpty()) {
+                    throw new TapstateException(BootError.MIGRATION_MODE_CONFLICT, Map.of(), null);
+                }
+                UUID operation = validationStatus ? null : validationOperation(validationPreparation.getFirst());
+                var status = validationAlerts(properties, cloud, context.getEnvironment(), operation);
+                out.println("Validation alerts: " + (status.ready() ? "READY" : status.operationId() == null ? "NOT PREPARED" : "PREPARING"));
+                if (status.operationId() != null) out.println("Operation: " + status.operationId());
+            } else if (!maintenance.isEmpty()) {
                 if (given.contains(STATUS) || given.contains(DRY_RUN) || given.contains(LIST) || maintenance.size() != 1) {
                     throw new TapstateException(BootError.MIGRATION_MODE_CONFLICT, java.util.Map.of(), null);
                 }
@@ -113,6 +131,48 @@ final class MigrateCommand {
             }
             return e.code().severity() == Severity.ERROR ? EXIT_CODED_DIAGNOSTIC : 0;
         }
+    }
+
+    private static UUID validationOperation(String flag) {
+        String value = flag.substring(Math.min(flag.length(), PREPARE_VALIDATION_ALERTS.length() + 1));
+        try {
+            var operation = UUID.fromString(value);
+            if (operation.toString().equals(value)) return operation;
+        } catch (IllegalArgumentException invalid) {
+            // Use the existing coded migration-mode diagnostic without echoing the argument.
+        }
+        throw new TapstateException(BootError.MIGRATION_MODE_CONFLICT, Map.of(), null);
+    }
+
+    private static MongoConfigurationDomain.ValidationSuccessHandoffStatus validationAlerts(MongoProperties properties,
+            CloudRuntimeSettings cloud, ConfigurableEnvironment environment, UUID operation) {
+        if (cloud.cloud()) {
+            var settings = new MongoConnectionSettings(cloud.atlasUri(), properties.getTlsCaFile(), properties.getServerSelectionTimeout());
+            return validationAlerts(settings, cloud.clusterId(), "cloud-" + cloud.clusterId(), StorageBinding.Mode.CLOUD, operation);
+        }
+        String directory = environment.getProperty(OnPremInstallation.DIRECTORY_PROPERTY);
+        if (directory == null || directory.isBlank()) throw InstallationFiles.refused();
+        InstallationFiles files;
+        try { files = new InstallationFiles(Path.of(directory)); }
+        catch (java.nio.file.InvalidPathException invalid) { throw InstallationFiles.refused(); }
+        // Inspecting the installation files requires only reads; an explicit preparation uses the original installation lock.
+        if (operation == null) return installedValidationAlerts(files, properties, null);
+        return files.locked(() -> installedValidationAlerts(files, properties, operation));
+    }
+
+    private static MongoConfigurationDomain.ValidationSuccessHandoffStatus installedValidationAlerts(InstallationFiles files,
+            MongoProperties properties, UUID operation) {
+        var stage = files.stage();
+        if (!OnPremInstallation.configurationHash(OnPremInstallation.connection(files)).equals(stage.configurationHash()))
+            throw InstallationFiles.refused();
+        return validationAlerts(OnPremInstallation.settings(files, properties), stage.scope().clusterId(),
+                stage.scope().installationId(), StorageBinding.Mode.OP, operation);
+    }
+
+    private static MongoConfigurationDomain.ValidationSuccessHandoffStatus validationAlerts(MongoConnectionSettings settings,
+            String cluster, String installation, StorageBinding.Mode mode, UUID operation) {
+        return operation == null ? MongoConfigurationDomain.inspectValidationSuccessHandoff(settings, cluster)
+                : MongoConfigurationDomain.prepareValidationAlerts(settings, cluster, installation, mode, operation);
     }
 
     private static boolean prepareConfiguration(MongoProperties properties, CloudRuntimeSettings cloud,

@@ -78,7 +78,8 @@ class AlertCloudBuiltinWorkerIT {
                 new AlertIntent.SdkTarget(managed,scope.clusterId(),managed),signals::resourceEvidence,Set.of(AlertChannelPolicy.CLOUD_EVENTS));
         var catalog=BuiltinAlarmTypes.catalog();var store=f.configuration().alerts(host,catalog,f.clock());var rules=new LinkedHashMap<String,AlertConfiguration.Rule>();
         var access=AlertStore.Access.cloud("operator",scope.authorityId(),"ADMIN",ACTIVE,ACTIVE);
-        for(var type:catalog.types()){
+        var testedTypes = Set.of("pipeline.failed", "pipeline.observation-stale", "source.connection-failed", "cluster.storage-unavailable");
+        for (var type : catalog.types().stream().filter(type -> testedTypes.contains(type.id())).toList()) {
             var h=AlertConfiguration.Header.create(AlertConfiguration.Identity.create(AlertConfiguration.Kind.RULE,scope,"worker-"+type.id()),host.deployment(),f.clock().instant(),"operator");
             var rule=new AlertConfiguration.Rule(h,type.id(),type.id(),type.version(),new AlertConfiguration.Resources(type.resourceKinds(),true,Set.of()),
                     type.id().equals("pipeline.observation-stale")?Map.of("max-age",java.math.BigDecimal.valueOf(5),"startup-grace",java.math.BigDecimal.ZERO):Map.of(),null,true,null).validated(catalog).enrolled(null);

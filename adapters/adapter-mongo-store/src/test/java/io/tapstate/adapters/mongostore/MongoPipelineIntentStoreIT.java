@@ -656,6 +656,38 @@ class MongoPipelineIntentStoreIT {
     }
 
     @Test
+    void snapshotIntentChecksAdmittedCacheWithoutAuditingDefaultSource() {
+        withConfiguration((domain, database, scope) -> {
+            assertThat(domain.loadSnapshotIntent(scope.pipelineId())).isEmpty();
+            var desired = readyForActuation(domain, database, scope);
+            var expected = new PipelineIntentSnapshot(scope, 1, desired);
+            var defaultSource = new Document("_id", StorageBinding.defaultSourceId(StorageBinding.Mode.OP));
+            assertThat(SystemCollections.SOURCES.on(database).deleteOne(defaultSource).getDeletedCount()).isOne();
+
+            assertThatThrownBy(() -> domain.intents().load(scope.pipelineId())).satisfies(MongoPipelineIntentStoreIT::unreadable);
+            assertThat(domain.loadSnapshotIntent(scope.pipelineId())).contains(expected);
+
+            var material = SystemCollections.CLUSTER_KEYS.on(database).find().first().getString("material");
+            var ciphers = SourceConfigCipherProvider.fixed(new SourceConfigCipher(java.util.Base64.getUrlDecoder().decode(material)));
+            try (var client = MongoClients.create(MONGO.getReplicaSetUrl())) {
+                var db = client.getDatabase(database.getName());
+                var fallback = org.mockito.Mockito.mock(com.mongodb.client.MongoClient.class, org.mockito.AdditionalAnswers.delegatesTo(client));
+                org.mockito.Mockito.doReturn(org.mockito.Mockito.mock(com.mongodb.connection.ClusterDescription.class))
+                        .when(fallback).getClusterDescription();
+                var direct = new MongoPipelineIntentStore(fallback, db, scope.clusterId(), new MongoStorageBindingStore(fallback, db, ciphers));
+                assertThat(direct.loadForSnapshot(scope.pipelineId())).contains(expected);
+
+                var key = new Document("_id", scope.pipelineId());
+                assertThat(SystemCollections.PIPELINE_INTENTS.on(database).updateOne(key,
+                        new Document("$set", new Document("cacheIncarnation", UUID.randomUUID().toString())))
+                        .getModifiedCount()).isOne();
+                assertThatThrownBy(() -> domain.loadSnapshotIntent(scope.pipelineId())).satisfies(MongoPipelineIntentStoreIT::unreadable);
+                assertThatThrownBy(() -> direct.loadForSnapshot(scope.pipelineId())).satisfies(MongoPipelineIntentStoreIT::unreadable);
+            }
+        });
+    }
+
+    @Test
     void actuationRebuildsAllCapturedFactsAfterATransientTransactionFailure() {
         withConfiguration((domain, database, scope) -> {
             readyForActuation(domain, database, scope);

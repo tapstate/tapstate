@@ -161,7 +161,7 @@ final class MongoValidationPreparations {
         void requireStart(io.tapstate.spi.store.ValidationReportAdmission.Start start, boolean closed) {
             requireStart(start, closed, false);
         }
-        void requireBornStart(io.tapstate.spi.store.ValidationReportAdmission.Start start) { requireStart(start, false, true); }
+        boolean requireBornStart(io.tapstate.spi.store.ValidationReportAdmission.Start start) { return requireStart(start, false, true); }
         boolean currentResources(ClientSession session, io.tapstate.core.validation.ValidationTaskSpec spec) {
             if (!pipelineId().equals(spec.pipelineId())) throw fenced();
             return MongoValidationAdmissionStore.matchingResources(owner().artifacts.versionsInTransaction(session, spec.dependencyHashes().keySet()), spec);
@@ -172,11 +172,19 @@ final class MongoValidationPreparations {
             var owner = owner(); var store = new MongoValidationAdmissionStore(owner.client, owner.database, owner.clusterId, owner.active, this);
             return store.transaction(session -> store.savedDelayInTransaction(session, start, change.schedulingRevision(), change.commandId(), change.firstCheckDelayMillis()));
         }
-        void requireRunSnapshot(io.tapstate.spi.store.ValidationReportAdmission.Start start, io.tapstate.core.validation.ValidationRunSpec snapshot) {
+        boolean requireRunSnapshot(io.tapstate.spi.store.ValidationReportAdmission.Start start, io.tapstate.core.validation.ValidationRunSpec snapshot) {
             if (start == null || !pipelineId().equals(start.task().pipelineId()) || !owner().clusterId.equals(start.task().clusterId())) throw fenced();
             var owner = owner(); var store = new MongoValidationAdmissionStore(owner.client, owner.database, owner.clusterId, owner.active, this);
-            store.transaction(session -> { store.requireRunSnapshotInTransaction(session, start, snapshot); return null; });
+            return store.transaction(session -> store.requireRunSnapshotInTransaction(session, start, snapshot));
         }
+        void settleSuccessHandoff(io.tapstate.spi.store.ValidationReportAdmission.Start original, CacheBusinessScope scope,
+                MongoValidationControlStore.HandoffEvidence evidence) {
+            var owner = owner();
+            var store = new MongoValidationAdmissionStore(owner.client, owner.database, owner.clusterId, owner.active, this);
+            store.transaction(session -> new MongoValidationSuccessHandoffStore(owner.database, owner.clusterId)
+                    .settle(session, original, scope, evidence));
+        }
+
         boolean closedWithoutReport(io.tapstate.spi.store.ValidationReportAdmission.Start start){
             if(start==null||!pipelineId().equals(start.task().pipelineId())||!owner().clusterId.equals(start.task().clusterId()))throw fenced();
             var owner=owner();var store=new MongoValidationAdmissionStore(owner.client,owner.database,owner.clusterId,owner.active,this);
@@ -186,19 +194,16 @@ final class MongoValidationPreparations {
                         .projection(new Document("_id",1)).first()==null;
             });
         }
-        private void requireStart(io.tapstate.spi.store.ValidationReportAdmission.Start start, boolean closed, boolean born) {
+        private boolean requireStart(io.tapstate.spi.store.ValidationReportAdmission.Start start, boolean closed, boolean born) {
             if (start == null || !pipelineId().equals(start.task().pipelineId()) || !owner().clusterId.equals(start.task().clusterId())) throw fenced();
             var owner = owner();
             var store = new MongoValidationAdmissionStore(owner.client, owner.database, owner.clusterId, owner.active, this);
-            if (born && manualCount()) {
-                store.requireCountStartSnapshot(start);
-                return;
-            }
-            store.transaction(session -> {
+            if (born && manualCount()) return store.requireCountStartSnapshot(start);
+            return store.transaction(session -> {
                 if (!closed) requireCountStartOwner(session, start.run().owner());
-                if (born) store.requireBornInTransaction(session, start);
-                else store.requireOriginalInTransaction(session, start, closed);
-                return null;
+                if (born) return store.requireBornInTransaction(session, start);
+                store.requireOriginalInTransaction(session, start, closed);
+                return false;
             });
         }
     }

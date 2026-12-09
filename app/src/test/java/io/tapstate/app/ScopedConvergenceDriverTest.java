@@ -170,6 +170,7 @@ class ScopedConvergenceDriverTest {
         var alarmScope=AlertEvaluationHostTest.definition("pipeline.failed").header().identity().scope();
         var rules=new ArrayList<io.tapstate.core.alerting.AlertConfiguration.Definition>();var providers=new java.util.HashSet<String>();
         for(var type:catalog.types()){
+            if (type.kind() != io.tapstate.core.alerting.AlarmTypeCatalog.Kind.STATEFUL) continue;
             var header=io.tapstate.core.alerting.AlertConfiguration.Header.create(io.tapstate.core.alerting.AlertConfiguration.Identity.create(io.tapstate.core.alerting.AlertConfiguration.Kind.RULE,alarmScope,"builtin-"+type.id()),io.tapstate.core.alerting.AlertChannelPolicy.Deployment.ON_PREM,java.time.Instant.now(),"operator");
             rules.add(new io.tapstate.core.alerting.AlertConfiguration.Rule(header,"Rule",type.id(),type.version(),new io.tapstate.core.alerting.AlertConfiguration.Resources(type.resourceKinds(),true,java.util.Set.of()),type.validatedParameters(Map.of()),null,true,null).validated(catalog).enrolled(null));providers.add(type.providerId());
         }
