@@ -42,6 +42,7 @@ class PipelineDirectPreparationIT {
 
     @Test void retainedSharedStartsResolveTheirOwnCursorAndRestartKeepsIt() {
         withFixture(f -> {
+            f.enableSharedSource();
             f.configuration.artifacts().save(pipeline("input",true,ReadMode.CDC_ONLY,"latest",null));
             var models=SourceModelSnapshot.capture("flow",List.of(f.source()),f.cache.schemas(f.business(),ACTIVE));
             f.preparer(f.configuration,f.cache).prepare(f.scope,f.inputs());var claims=f.cache.workloadClaims(f.business());
@@ -321,6 +322,7 @@ class PipelineDirectPreparationIT {
 
     @Test void freshSharedCaptureRefusesPastTimeBeforeAllocatingAnEpoch() {
         withFixture(f -> {
+            f.enableSharedSource();
             f.configuration.artifacts().save(pipeline("input",true,ReadMode.CDC_ONLY,CLOCK.instant().minusSeconds(1).toString(),null));
             var models=SourceModelSnapshot.capture("flow",List.of(f.source()),f.cache.schemas(f.business(),ACTIVE));
             f.preparer(f.configuration,f.cache).prepare(f.scope,f.inputs());var claims=f.cache.workloadClaims(f.business());
@@ -376,6 +378,7 @@ class PipelineDirectPreparationIT {
     }
     @Test void actualSharedConsumersKeepSeparatePinsAndStoppingOneLeavesThePhysicalTailRunning() {
         withFixture(f -> {
+            f.enableSharedSource();
             f.configuration.artifacts().save(pipeline("input",true,ReadMode.SNAPSHOT_AND_CDC,"latest",null));
             var models=SourceModelSnapshot.capture("flow",List.of(f.source()),f.cache.schemas(f.business(),ACTIVE));
             f.preparer(f.configuration,f.cache).prepare(f.scope,f.inputs());var claims=f.cache.workloadClaims(f.business());
@@ -1839,6 +1842,14 @@ class PipelineDirectPreparationIT {
     }
     private record Fixture(MongoConfigurationDomain configuration,MongoCacheDomain cache,MongoDatabase configDatabase,MongoDatabase cacheDatabase,
             StorageBinding.Connection cacheConnection,PipelineIntentScope scope,WorkloadClaimFence node) {
+        void enableSharedSource() {
+            var original = source();
+            var srs = original.srs();
+            configuration.artifacts().save(new SourceResource(original.id(), original.metadata(), original.connector(),
+                    original.config(), original.mode(), original.tables(),
+                    new Srs(srs.key(), srs.retention(), srs.schemaEvolution(), srs.queryable(), true),
+                    original.execution(), original.experimental()));
+        }
         CacheBusinessScope business() { return new CacheBusinessScope(scope.clusterId(),scope.bindingVersion(),scope.cacheIncarnation()); }
         MongoConnectionSettings settings() { return new MongoConnectionSettings(CONFIG.getReplicaSetUrl(configDatabase.getName()),null,Duration.ofSeconds(5)); }
         SourceResource source() { var pipeline = pipeline(); return (SourceResource)configuration.artifacts().get(pipeline.sourceIds().getFirst()).orElseThrow(); }
