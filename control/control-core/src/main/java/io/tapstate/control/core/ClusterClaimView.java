@@ -1,5 +1,6 @@
 package io.tapstate.control.core;
 
+import java.time.Instant;
 /**
  * One workload claim, as a control-plane reader sees it.
  *
@@ -29,5 +30,10 @@ public record ClusterClaimView(
         long claimGeneration,
         long executionGeneration,
         long topologyRevision,
-        boolean leased) {
+        boolean leased,
+        Instant leaseUntil) {
+    public ClusterClaimView(String resourceId, String ownerNodeId, String ownerBootId, long claimGeneration,
+            long executionGeneration, long topologyRevision, boolean leased) {
+        this(resourceId, ownerNodeId, ownerBootId, claimGeneration, executionGeneration, topologyRevision, leased, null);
+    }
 }

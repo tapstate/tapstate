@@ -233,6 +233,20 @@ public final class MongoSrsChainStore implements SrsChainStore {
     static void requireCaptureRunning(Document root) {
         if (trimAuthority(root) != null) throw fenced();
     }
+
+    @Override public boolean hasAcceptedPosition(String chain, WorkloadClaimFence capture) {
+        requireName(chain);
+        return transaction(session -> {
+            var row = root(session, chain);
+            if (row == null || !WorkloadClaimDocuments.stored(capture).equals(row.get("captureFence"))) return false;
+            MongoSrsRecoveryControls.requireOrdinary(row);
+            if (readRetentionPolicy(row).filter(SrsRetentionPolicy::trimOnly).isPresent()) return false;
+            var held = readState(session, row, true);
+            return held.checkpoint() != null && held.checkpoint().position().order().epoch() == held.epoch()
+                    && held.checkpoint().position().order().seq() > 0;
+        });
+    }
+
     @Override public SrsChainState requestTables(String chain, Set<String> tables, WorkloadClaimFence fence) {
         requireName(chain); Set<String> captured = tables(tables);
         return changingChain(() -> transaction(session -> {

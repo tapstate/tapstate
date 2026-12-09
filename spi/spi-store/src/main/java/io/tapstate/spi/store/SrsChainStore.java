@@ -42,6 +42,9 @@ public interface SrsChainStore {
         throw new UnsupportedOperationException("SRS retention policy is not supported");
     }
 
+    /** The named capture opened this epoch and durably accepted a CDC position in it. */
+    default boolean hasAcceptedPosition(String miningChainId, WorkloadClaimFence originalCaptureFence) { return false; }
+
     /** Unions requests under the original live capture claim; an older narrow callback cannot certify them. */
     SrsChainState requestTables(String miningChainId, Set<String> tables, WorkloadClaimFence originalCaptureFence);
 

@@ -179,6 +179,8 @@ final class MongoCachePipelinePreparations implements PipelineCachePreparations 
                     .append("scope", MongoPipelinePreparationFacts.scope(old.scope()))
                     .append("epoch", old.epoch()).append("runtimeWriteFence", old.writeFence())).orElse(null);
             if (!MongoCachePipelineStateStore.seed(database, session, initial, retired)) throw rebuild(original.scope());
+            var history = new MongoCacheClusterHistory(database);
+            if (history.published(session)) history.seedPipeline(session, original.scope(), original.preparationId());
             if (admitted) MongoOperatorInventory.insertInitial(session, database, original.scope(), original.preparationId());
             else MongoOperatorInventory.prepareInitial(session, database, original.scope(), original.preparationId());
             if (!vacant || !inputs.directChannels().isEmpty())
@@ -305,9 +307,11 @@ final class MongoCachePipelinePreparations implements PipelineCachePreparations 
         var inputs = MongoPipelineSourcePreparations.retained(session,database,scope);
         MongoPipelineSourcePreparations.verifyInitial(session,database,scope,inputs);
         MongoSnapshotStateStore.verifyInitial(session,database,scope);
-        try { MongoOperatorInventory.requireInitial(session, database, scope,
-                claimRow(session, scope).get("pipelinePreparation", Document.class).getString("preparationId")); }
+        var preparationId = claimRow(session, scope).get("pipelinePreparation", Document.class).getString("preparationId");
+        try { MongoOperatorInventory.requireInitial(session, database, scope, preparationId); }
         catch (TapstateException invalid) { throw rebuild(scope); }
+        var history = new MongoCacheClusterHistory(database);
+        if (history.published(session)) history.requirePipeline(session, scope, preparationId);
     }
     private void requireInitialClaim(ClientSession session,WorkloadClaim claim, PipelineIntentScope scope) {
         // Reuse preserves the complete execution history; the captured terminal predecessor proves it.

@@ -100,6 +100,11 @@ public interface DesiredStore {
      */
     List<String> pipelineIds();
 
+    /** Coordinates of the same non-deleted intents as the ID listing, for observational joins. */
+    default List<PipelineIntentStore.ScanCandidate> topologyIntents() {
+        return pipelineIds().stream().map(id -> new PipelineIntentStore.ScanCandidate(id, 0)).toList();
+    }
+
     /**
      * Removes a pipeline's desired intent, so {@link #pipelineIds} no longer offers it to the converge
      * side. This is what keeps a removed pipeline from being reconciled forever against an artifact that

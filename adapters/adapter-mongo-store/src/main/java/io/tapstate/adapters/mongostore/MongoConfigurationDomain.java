@@ -22,15 +22,19 @@ import io.tapstate.spi.store.PipelineLayoutStore;
 import io.tapstate.spi.store.PipelineDraftStore;
 import io.tapstate.spi.store.PipelineStateMappings;
 import io.tapstate.spi.store.RequiredNoteStore;
+import io.tapstate.spi.store.StorageBinding;
 import io.tapstate.spi.store.StorageBindingStore;
+import io.tapstate.spi.store.StorageSetupStateStore;
 import io.tapstate.spi.store.IoError;
 import org.bson.Document;
 
 import io.tapstate.spi.store.CacheBusinessScope;
+import io.tapstate.spi.store.CacheAuthScope;
 import io.tapstate.spi.store.CachePreparation;
 import io.tapstate.spi.store.PipelineIntentSnapshot;
 import io.tapstate.spi.store.PipelinePreparation;
 import io.tapstate.spi.store.PipelineStateMapping;
+import io.tapstate.spi.store.StorageRecoveryCommands;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
@@ -276,6 +280,36 @@ public final class MongoConfigurationDomain implements AutoCloseable {
             if (identity == null || !(identity.get("clusterId") instanceof String clusterId) || clusterId.isBlank())
                 throw unreadable(CLUSTER_ROW_ID, IDENTITY_SLOT);
             return new MongoConfigurationDomain(connection, clusterId);
+        } catch (RuntimeException | Error failure) {
+            connection.close(); throw failure;
+        }
+    }
+
+    /** Continues only a retained, original Validation preparation before ordinary CONFIG opening. */
+    public static MongoConfigurationDomain openForBusinessStartup(MongoConnectionSettings settings, String expectedClusterId) {
+        var connection = MongoConnection.forConfiguration(settings);
+        try {
+            connection.verifyConnectivity();
+            var facts = openingFacts(connection.client(), connection.database());
+            if (facts.identity() == null || !(facts.identity().get("clusterId") instanceof String cluster)
+                    || cluster.isBlank() || expectedClusterId != null && !expectedClusterId.equals(cluster)
+                    || !LAYOUT.equals(facts.identity().get(LAYOUT_ID_FIELD))) throw unreadable(CLUSTER_ROW_ID, IDENTITY_SLOT);
+            if (MongoValidationSchema.configurationDeclaresValidation(facts.schema())) {
+                var marker = MongoValidationSchema.configurationMarker(facts.schema());
+                if ("PREPARING".equals(marker.get("phase"))) {
+                    java.util.UUID operation;
+                    try { operation = java.util.UUID.fromString(marker.getString("operationId")); }
+                    catch (IllegalArgumentException invalid) { throw MongoValidationSchema.unreadable("operationId"); }
+                    try (var preparation = resumeValidationSchema(settings, cluster, operation)) {
+                        var binding = preparation.bindings.load().orElseThrow(MongoValidationSchema::refused);
+                        try (var cache = MongoCacheDomain.connect(binding.cache(), settings.serverSelectionTimeout(), "validation-schema-continuation")) {
+                            preparation.prepareCache(cache);
+                            while (!preparation.advance(20).ready()) { /* Continue the retained bounded operation. */ }
+                        }
+                    }
+                }
+            }
+            return new MongoConfigurationDomain(connection, cluster);
         } catch (RuntimeException | Error failure) {
             connection.close(); throw failure;
         }
@@ -835,8 +869,9 @@ public final class MongoConfigurationDomain implements AutoCloseable {
             if (maximumPipelines < 1 || maximumPipelines > 20) throw new IllegalArgumentException("maintenance batch must contain 1 to 20 Pipelines");
             verifyOffline();
             MongoValidationSchema.verify(database, MongoValidationSchema.CONFIG);
-            ValidationSchemaStatus result = null;
-            for (int index = 0; index < maximumPipelines; index++) {
+            ValidationSchemaStatus result;
+            int remaining = maximumPipelines;
+            do {
                 var generation = java.util.UUID.randomUUID();
                 result = transaction(session -> {
                     requireOriginal(session); var schemas = SystemCollections.SCHEMA_MIGRATIONS.on(database);
@@ -872,8 +907,7 @@ public final class MongoConfigurationDomain implements AutoCloseable {
                             new Document("$set", new Document("validation", next))).getMatchedCount() != 1) throw MongoValidationSchema.refused();
                     return status(next);
                 });
-                if (result.ready()) return result;
-            }
+            } while (!result.ready() && --remaining > 0);
             return result;
         }
 
@@ -1515,8 +1549,15 @@ public final class MongoConfigurationDomain implements AutoCloseable {
                     var facts = status.facts();
                     var setup = storageSetupStateStore().view(facts);
                     var preparation = setup.cachePreparation();
+                    boolean completedCloudSetup = setup.status().phase() == StorageSetupStateStore.Phase.COMPLETE
+                            && preparation.filter(value -> value.authScope().mode() == StorageBinding.Mode.CLOUD).isPresent();
                     boolean recoveryAvailable = businessAdmitted
-                            || preparation.map(value -> value.authScope().authGeneration() > 1).orElse(false);
+                            || preparation.map(value -> value.authScope().authGeneration() > 1).orElse(false)
+                            || facts.loaded().filter(loaded -> {
+                                var recovery = loaded.recovery().row();
+                                return recovery.containsKey(MongoClusterHistoryResetControl.FIELD)
+                                        || completedCloudSetup && recovery.containsKey("pendingRecovery");
+                            }).isPresent();
                     var commands = new MongoStorageRecoveryCommands(connection.client(), connection.database(), bindings, artifacts, this::requireOpen);
                     var recovery = recoveryAvailable
                             ? commands.current(session, preparation.orElseThrow().authScope(), facts)
@@ -1542,9 +1583,185 @@ public final class MongoConfigurationDomain implements AutoCloseable {
         });
     }
 
+    /** The deployment has shut down and isolated legacy writers before this business startup. */
+    public void prepareClusterRecoveryStorage(io.tapstate.spi.store.CachePreparation original,
+            MongoCacheDomain cache, Runnable local) {
+        requireOpen(); local.run();
+        var binding = bindings.load().orElseThrow(MongoCacheIdentity::fenced);
+        bindings.requireAuthenticationPublished(original);
+        cache.requireRecoveryTarget(binding);
+        var database = connection.database();
+        var schema = StoreIo.call(() -> durable(SystemCollections.SCHEMA_MIGRATIONS.on(database))
+                .find(new Document("_id", "config")).first());
+        String validationOperation = MongoValidationSchema.configurationDeclaresValidation(schema)
+                ? MongoValidationSchema.readyConfiguration(schema).getString("operationId") : null;
+        cache.prepareLegacyClusterRecoveryInputs(original, validationOperation, local);
+        cache.prepareClusterRecoveryStorage(original, local, cursor -> StoreIo.call(() -> {
+            try (var session = connection.client().startSession()) {
+                return session.withTransaction(() -> {
+                    local.run();
+                    if (!bindings.cachePreparationForTransaction(session).filter(original::equals).isPresent())
+                        throw MongoCacheIdentity.fenced();
+                    var configRevision = ConfigurationVersion.read(session, SystemCollections.CONFIGURATION_VERSION.on(database));
+                    var actualSchema = SystemCollections.SCHEMA_MIGRATIONS.on(database)
+                            .find(session, new Document("_id", "config")).first();
+                    if (!schema.equals(actualSchema)) throw MongoCacheIdentity.fenced();
+                    var filter = cursor == null ? new Document() : new Document("_id", new Document("$gt", cursor));
+                    var ids = SystemCollections.PIPELINES.on(database).find(session, filter)
+                            .sort(new Document("_id", 1)).projection(new Document("_id", 1))
+                            .limit(MongoCacheClusterRecoveryPreparation.BATCH_SIZE).into(new java.util.ArrayList<>());
+                    var mappings = SystemCollections.OPERATOR_GENERATIONS.on(database);
+                    var prepared = new java.util.ArrayList<io.tapstate.spi.store.PipelinePreparation>(ids.size());
+                    boolean lifecyclePending = false;
+                    for (var id : ids) {
+                        if (!(id.get("_id") instanceof String pipeline) || pipeline.isBlank())
+                            throw MongoCacheClusterRecoveryPreparation.unreadable("pipelineId");
+                        var mapping = mappings.find(session, id).first();
+                        var identity = MongoPipelineStateMappings.decode(pipeline, mapping);
+                        if (identity.phase() == io.tapstate.spi.store.PipelineStateMapping.Phase.ACTIVE) {
+                            prepared.add(MongoPipelinePreparationFacts.decode(pipeline, mapping, clusterId));
+                        } else {
+                            lifecyclePending = true;
+                            prepared.add(new io.tapstate.spi.store.PipelinePreparation(pipeline, identity.stateGeneration(),
+                                    io.tapstate.spi.store.PipelinePreparation.Phase.UNASSIGNED, null, null, null));
+                        }
+                    }
+                    return new MongoCacheClusterRecoveryPreparation.Page(configRevision, java.util.List.copyOf(prepared), lifecyclePending);
+                }, TransactionOptions.builder().readConcern(ReadConcern.SNAPSHOT)
+                        .writeConcern(WriteConcern.MAJORITY.withJournal(true)).build());
+            }
+        }));
+    }
+
     public io.tapstate.spi.store.StorageRecoveryCommands recoveryCommands() {
         requireOpen();
-        return new MongoStorageRecoveryCommands(connection.client(), connection.database(), bindings, artifacts, this::requireOpen);
+        return recoveryControl(this::requireOpen);
+    }
+
+    private MongoStorageRecoveryCommands recoveryControl(Runnable active) {
+        return new MongoStorageRecoveryCommands(connection.client(), connection.database(), bindings, artifacts, active);
+    }
+
+    /** The original authored inventory and exact CACHE layout are sampled by their respective clients. */
+    public StorageRecoveryCommands.Manifest inspectClusterHistoryReset(CachePreparation original, MongoCacheDomain cache,
+            StorageRecoveryCommands.Selection selection, Runnable active) {
+        if (selection.extent() != StorageRecoveryCommands.Extent.CLUSTER_HISTORY_RESET) throw MongoCacheIdentity.fenced();
+        requireOpen(); active.run();
+        bindings.requireAuthenticationPublished(original);
+        var binding = bindings.load().orElseThrow(MongoCacheIdentity::fenced);
+        cache.requireRecoveryTarget(binding);
+        long revision = configurationRevision();
+        var pipelines = historyResetPipelines(original.authScope(), revision);
+        var affected = pipelines.stream().map(PipelinePreparation::pipelineId).collect(java.util.stream.Collectors.toSet());
+        var definitions = historyResetDefinitions(affected, io.tapstate.spi.store.StorageBinding.defaultSourceId(binding.mode()));
+        var inventory = cache.inspectClusterHistoryReset(original, pipelines, active);
+        if (configurationRevision() != revision) throw MongoCacheIdentity.fenced();
+        active.run();
+        return new StorageRecoveryCommands.Manifest(selection, affected, definitions, inventory.fingerprint(), revision, null, inventory);
+    }
+
+    private Map<String, String> historyResetDefinitions(java.util.Set<String> pipelines, String defaultSource) {
+        var resources = new java.util.HashMap<String, io.tapstate.core.model.Resource>();
+        for (var resource : artifacts.list()) resources.put(resource.id(), resource);
+        var frontier = new java.util.ArrayDeque<String>(pipelines);
+        frontier.add(defaultSource);
+        var definitions = new java.util.TreeMap<String, String>();
+        while (!frontier.isEmpty()) {
+            String id = frontier.removeFirst();
+            if (definitions.containsKey(id)) continue;
+            var resource = resources.get(id);
+            if (resource == null) throw MongoCacheIdentity.fenced();
+            definitions.put(id, io.tapstate.core.model.canonical.CanonicalHash.of(resource));
+            for (var edge : io.tapstate.core.dsl.ReferenceGraph.declaredReferences(resource)) frontier.add(edge.id());
+        }
+        return definitions;
+    }
+
+    private List<PipelinePreparation> historyResetPipelines(CacheAuthScope original, Long revision) {
+        var database = connection.database();
+        return StoreIo.call(() -> {
+            try (var session = connection.client().startSession()) {
+                return session.withTransaction(() -> {
+                    requireOpen();
+                    if (!bindings.cachePreparationForTransaction(session).map(CachePreparation::authScope).filter(original::equals).isPresent()
+                            || revision != null && revision != ConfigurationVersion.read(session, SystemCollections.CONFIGURATION_VERSION.on(database)))
+                        throw MongoCacheIdentity.fenced();
+                    var pipelines = new java.util.ArrayList<PipelinePreparation>();
+                    var mappings = SystemCollections.OPERATOR_GENERATIONS.on(database);
+                    try (var cursor = SystemCollections.PIPELINES.on(database).find(session).projection(new Document("_id", 1))
+                            .sort(new Document("_id", 1)).batchSize(MongoCacheClusterRecoveryPreparation.BATCH_SIZE).iterator()) {
+                        while (cursor.hasNext()) {
+                            var keys = new java.util.ArrayList<String>();
+                            while (keys.size() < MongoCacheClusterRecoveryPreparation.BATCH_SIZE && cursor.hasNext()) {
+                                if (!(cursor.next().get("_id") instanceof String id) || id.isBlank()) throw MongoCacheIdentity.fenced();
+                                keys.add(id);
+                            }
+                            var rows = new java.util.HashMap<String, Document>();
+                            mappings.find(session, new Document("_id", new Document("$in", keys)))
+                                    .forEach(row -> rows.put(row.getString("_id"), row));
+                            for (String id : keys) {
+                                var row = rows.get(id);
+                                if (MongoPipelineStateMappings.decode(id, row).phase() != PipelineStateMapping.Phase.ACTIVE)
+                                    throw MongoCacheIdentity.fenced();
+                                var preparation = MongoPipelinePreparationFacts.decode(id, row, clusterId);
+                                if (preparation.scope() != null && !preparation.scope().equals(new io.tapstate.spi.store.PipelineIntentScope(
+                                        original.clusterId(), original.bindingVersion(), original.cacheIncarnation(), id, preparation.stateGeneration())))
+                                    throw MongoCacheIdentity.fenced();
+                                pipelines.add(preparation);
+                            }
+                        }
+                    }
+                    return List.copyOf(pipelines);
+                }, TransactionOptions.builder().readConcern(ReadConcern.SNAPSHOT)
+                        .writeConcern(WriteConcern.MAJORITY.withJournal(true)).build());
+            }
+        });
+    }
+
+    /** A confirmed operation can continue from its own control record before authentication is available. */
+    public Optional<StorageRecoveryCommands.Plan> pendingClusterHistoryReset() {
+        if (setupStates().load().phase() != io.tapstate.spi.store.StorageSetupStateStore.Phase.COMPLETE) return Optional.empty();
+        return bindings.cachePreparation().flatMap(current -> recoveryControl(this::requireOpen).historyReset(current.authScope()))
+                .map(MongoClusterHistoryResetControl.State::plan)
+                .filter(plan -> plan.phase() == StorageRecoveryCommands.Phase.CONFIRMED || plan.phase() == StorageRecoveryCommands.Phase.RUNNING);
+    }
+
+    public void verifyStoppedRecoveryPreflight(CachePreparation current, MongoCacheDomain cache, Runnable local) {
+        var reset = recoveryControl(local).historyReset(current.authScope())
+                .filter(state -> state.step() == MongoClusterHistoryResetControl.Step.COMPLETE && current.equals(state.target()));
+        if (reset.isEmpty()) {
+            cache.verifyAuthenticationOnly(current.authScope());
+            return;
+        }
+        var plan = reset.orElseThrow().plan();
+        if (!cache.hasHistoryResetReplacement(current, plan.operationId(), plan.manifest().historyReset(), local))
+            throw MongoCacheIdentity.fenced();
+    }
+
+    public void continueClusterHistoryReset(StorageRecoveryCommands.Plan requested, MongoCacheDomain cache, Runnable local) {
+        var control = recoveryControl(() -> { requireOpen(); local.run(); });
+        var current = bindings.cachePreparation().orElseThrow(MongoCacheIdentity::fenced);
+        cache.requireRecoveryTarget(bindings.load().orElseThrow(MongoCacheIdentity::fenced));
+        var reset = control.historyReset(current.authScope(), requested.operationId()).orElseThrow(MongoCacheIdentity::fenced);
+        var original = reset.original();
+        var plan = reset.plan();
+        if (!plan.planHash().equals(requested.planHash()) || !plan.originalScope().equals(requested.originalScope()))
+            throw MongoCacheIdentity.fenced();
+        var inventory = plan.manifest().historyReset();
+        while (reset.step() != MongoClusterHistoryResetControl.Step.COMPLETE) {
+            local.run();
+            reset = switch (reset.step()) {
+                case CONFIRMED -> control.recordHistoryResetRetired(reset,
+                        cache.retireClusterHistoryReset(original, plan.operationId(), inventory,
+                                historyResetPipelines(original.authScope(), null), local));
+                case RETIRED -> control.recordHistoryResetSeal(reset,
+                        cache.sealClusterHistoryReset(original, plan.operationId(), inventory, local));
+                case PAYLOAD_SEALED -> control.allocateHistoryResetAuth(reset);
+                case AUTH_ALLOCATED -> control.completeHistoryReset(reset, cache.replaceClusterHistoryReset(original, reset.target(),
+                        plan.operationId(), inventory, reset.sealedRevision(), local));
+                default -> throw MongoCacheIdentity.fenced();
+            };
+        }
     }
     public io.tapstate.spi.store.SharedSrsRecoveryPreparations sharedRecoveryPreparations() {
         requireOpen();return new MongoStorageRecoveryCommands(connection.client(),connection.database(),bindings,artifacts,this::requireOpen);
@@ -1721,12 +1938,23 @@ public final class MongoConfigurationDomain implements AutoCloseable {
             }
         }
         cache.requireRecoveryTarget(bindings.load().orElseThrow(MongoCachePipelineAccess::fenced));
+        var newBusiness = new CachePreparation(running.operationId(), running.originalScope());
+        Runnable local = () -> { requireOpen(); localIsolationGuard.run(); };
+        var reset = running.previousOperationId() == null ? Optional.<MongoClusterHistoryResetControl.State>empty()
+                : recoveryControl(local).historyReset(running.originalScope(), running.previousOperationId())
+                        .filter(state -> state.step() == MongoClusterHistoryResetControl.Step.COMPLETE
+                                && state.target().authScope().equals(running.originalScope()));
         // CONFIG validation stays outside CACHE transactions; their callbacks only check this local lifecycle.
-        if (validation) cache.resumeValidationSchema(new io.tapstate.spi.store.CachePreparation(running.operationId(), running.originalScope()), running.operationId());
-        cache.prepareConfirmedInitialBusiness(new io.tapstate.spi.store.CachePreparation(running.operationId(),running.originalScope()),
-                () -> {requireOpen();localIsolationGuard.run();});
+        if (reset.isPresent()) {
+            var receipt = reset.orElseThrow();
+            cache.prepareClusterHistoryResetBusiness(newBusiness, receipt.plan().operationId(), receipt.plan().manifest().historyReset(),
+                    running.controlRevision(), validation ? running.operationId() : null, local);
+        } else {
+            if (validation) cache.resumeValidationSchema(newBusiness, running.operationId());
+            cache.prepareConfirmedInitialBusiness(newBusiness, local);
+            if (validation) cache.prepareValidationSchema(newBusiness, running.operationId());
+        }
         if (validation) {
-            cache.prepareValidationSchema(new io.tapstate.spi.store.CachePreparation(running.operationId(), running.originalScope()), running.operationId());
             recoveries.requireStopped(running); localIsolationGuard.run();
             publishValidationRecoverySchema(running, localIsolationGuard, session -> recoveries.requireStopped(session, running));
         }

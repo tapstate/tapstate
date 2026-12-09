@@ -17,5 +17,11 @@ public enum ClusterMemberState {
      * change in membership is a round trip on its own cadence -- and worth naming, because a node that
      * stays here is a node whose commit is not happening.
      */
-    JOINING
+    JOINING,
+
+    /** Previously observed in Hazelcast under this boot, and now absent from the live view. */
+    LOST,
+
+    /** Visible with a different execution profile from the admitted cluster profile. */
+    INCOMPATIBLE
 }

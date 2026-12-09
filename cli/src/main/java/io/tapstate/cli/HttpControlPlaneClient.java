@@ -906,9 +906,11 @@ final class HttpControlPlaneClient implements ControlPlaneClient {
         List<RemotePipeline> pipelines = new ArrayList<>();
         String clusterId = null;
         Long revision = null;
+        RemoteClusterDetails details = null;
         if (JsonReader.parse(body) instanceof Map<?, ?> map) {
             clusterId = stringOrNull(map.get("clusterId"));
             revision = map.get("topologyRevision") instanceof Number n ? n.longValue() : null;
+            details = clusterDetails(map);
             if (map.get("members") instanceof List<?> list) {
                 for (Object o : list) {
                     if (o instanceof Map<?, ?> m) {
@@ -918,13 +920,61 @@ final class HttpControlPlaneClient implements ControlPlaneClient {
                                 stringOrNull(m.get("bootId")),
                                 stringOrNull(m.get("hzAddress")),
                                 stringOrNull(m.get("controlUrl")),
-                                stringOrNull(m.get("state"))));
+                                stringOrNull(m.get("state")), stringOrNull(m.get("heartbeatDeadline")),
+                                m.get("sessionLeased") instanceof Boolean leased ? leased : null, stringOrNull(m.get("source"))));
                     }
                 }
             }
             pipelines.addAll(pipelines(map));
         }
-        return new ClusterMembersOutcome.Listed(clusterId, revision, members, pipelines);
+        return new ClusterMembersOutcome.Listed(clusterId, revision, members, pipelines, details);
+    }
+
+    private static RemoteClusterDetails clusterDetails(Map<?, ?> body) {
+        var observation = body.get("observation") instanceof Map<?, ?> o ? new RemoteClusterDetails.Observation(
+                stringOrNull(o.get("revision")), stringOrNull(o.get("measuredAt")),
+                o.get("quorumPresent") instanceof Boolean quorum ? quorum : null,
+                o.get("qualified") instanceof Boolean eligible ? eligible : null, stringOrNull(o.get("source"))) : null;
+        var recovery = body.get("recovery") instanceof Map<?, ?> r ? new RemoteClusterDetails.Recovery(
+                stringOrNull(r.get("status")), stringOrNull(r.get("cause"))) : null;
+        var rejection = body.get("lastProfileRejection") instanceof Map<?, ?> r ? new RemoteClusterDetails.ProfileRejection(
+                stringOrNull(r.get("nodeId")), stringOrNull(r.get("bootId")), stringOrNull(r.get("candidateProfileHash")),
+                stringOrNull(r.get("observedAt")), stringOrNull(r.get("state")), stringOrNull(r.get("code"))) : null;
+        return new RemoteClusterDetails(longOrNull(body.get("profileGeneration")), stringOrNull(body.get("profileHash")),
+                clusterCapacity(body.get("capacity")), observation, recovery, rejection);
+    }
+
+    private static RemoteClusterDetails.Capacity clusterCapacity(Object value) {
+        if (!(value instanceof Map<?, ?> capacity)) return null;
+        var inputs = new java.util.TreeMap<String, String>();
+        if (capacity.get("inputs") instanceof Map<?, ?> map) map.forEach((key, input) -> {
+            if (key instanceof String name && input instanceof String text) inputs.put(name, text);
+        });
+        var used = new java.util.TreeMap<String, Map<String, Long>>();
+        if (capacity.get("used") instanceof Map<?, ?> map) map.forEach((key, counters) -> {
+            if (key instanceof String name) used.put(name, longsByName(counters));
+        });
+        var refusal = capacity.get("lastRefusal") instanceof Map<?, ?> r ? new RemoteClusterDetails.Refusal(
+                stringOrNull(r.get("pipeline")), stringOrNull(r.get("member")), stringOrNull(r.get("dimension"))) : null;
+        return new RemoteClusterDetails.Capacity(longOrNull(capacity.get("profileGeneration")),
+                stringOrNull(capacity.get("profileHash")), inputs, longsByName(capacity.get("limits")), used, refusal);
+    }
+
+    private static RemoteClusterDetails.QueueItem queueItem(Object value) {
+        if (!(value instanceof Map<?, ?> item)) return null;
+        RemoteClusterDetails.Reason reason = null;
+        if (item.get("reason") instanceof Map<?, ?> r) {
+            Map<String, Object> params = new java.util.TreeMap<>();
+            if (r.get("params") instanceof Map<?, ?> arguments) arguments.forEach((key, argument) -> {
+                if (key instanceof String name) params.put(name, argument);
+            });
+            reason = new RemoteClusterDetails.Reason(stringOrNull(r.get("kind")), stringOrNull(r.get("code")), params);
+        }
+        return new RemoteClusterDetails.QueueItem(stringOrNull(item.get("cause")), stringOrNull(item.get("status")),
+                stringOrNull(item.get("phase")), longOrNull(item.get("sequence")), longOrNull(item.get("queuePosition")),
+                longOrNull(item.get("attempt")), longOrNull(item.get("intentRevision")), longOrNull(item.get("profileGeneration")),
+                longOrNull(item.get("oldExecutionGeneration")), longOrNull(item.get("newExecutionGeneration")),
+                stringOrNull(item.get("retryEligibleAt")), reason, stringOrNull(item.get("source")));
     }
 
     /** The pipeline half of a topology body; a field the server did not send stays null. */
@@ -972,7 +1022,8 @@ final class HttpControlPlaneClient implements ControlPlaneClient {
                     stringOrNull(m.get("measuredAt")),
                     measuredFrom,
                     awaiting,
-                    vertices));
+                    vertices, strings(m.get("participating")), stringOrNull(m.get("participationSource")),
+                    longOrNull(m.get("executionGeneration")), queueItem(m.get("recovery"))));
         }
         return pipelines;
     }
@@ -984,7 +1035,8 @@ final class HttpControlPlaneClient implements ControlPlaneClient {
                 stringOrNull(claim.get("ownerBootId")),
                 claim.get("claimGeneration") instanceof Number n ? n.longValue() : null,
                 claim.get("executionGeneration") instanceof Number n ? n.longValue() : null,
-                claim.get("leased") instanceof Boolean b ? b : null);
+                claim.get("leased") instanceof Boolean b ? b : null,
+                longOrNull(claim.get("topologyRevision")), stringOrNull(claim.get("leaseUntil")));
     }
 
     /** A map of names to whole numbers as the server sent it, keeping only the entries that are both. */
@@ -1014,7 +1066,10 @@ final class HttpControlPlaneClient implements ControlPlaneClient {
                             longsByName(p.get("frontierGaps")),
                             longsByName(p.get("frontierStalledMillis")),
                             longsByName(p.get("queuedByStream")),
-                            longsByName(p.get("inFlightByTable"))));
+                            longsByName(p.get("inFlightByTable")),
+                            p.get("context") instanceof Map<?, ?> c ? new RemoteProcessor.Context(
+                                    stringOrNull(c.get("source")), stringOrNull(c.get("measuredAt")),
+                                    strings(c.get("measuredFrom")), stringOrNull(c.get("localIndexSource"))) : null));
                 }
             }
         }
