@@ -2,6 +2,7 @@ package io.tapstate.cli;
 
 import java.net.URI;
 import java.util.List;
+import java.util.Objects;
 
 /**
  * The REPL's mutable connection state, carried across read-loop iterations. A session moves through
@@ -31,6 +32,7 @@ final class Session {
 
     /** The bearer credential presented on authenticated requests (opaque; {@code null} while unauthenticated). */
     private String credential;
+    private String issuer;
 
     /** The provenance of the bearer credential, or {@code null} while unauthenticated. */
     private CredentialKind credentialKind;
@@ -97,6 +99,10 @@ final class Session {
         return credential;
     }
 
+    String issuer() {
+        return issuer;
+    }
+
     /** The principal to display, or {@code null} while unauthenticated. */
     String principal() {
         return principal;
@@ -116,6 +122,7 @@ final class Session {
         this.membersDiscovered = false;
         // a fresh connect is a new transport target: never carry a credential the previous node issued
         this.credential = null;
+        this.issuer = null;
         this.credentialKind = null;
         this.principal = null;
         this.clusterName = null;
@@ -131,7 +138,8 @@ final class Session {
     }
 
     /** Records an authenticated session: the credential, the principal, an optional cluster name, and members. */
-    void authenticate(String credential, String principal, String clusterName, List<URI> members) {
+    void authenticate(String credential, String principal, String clusterName, List<URI> members, String issuer) {
+        this.issuer = Objects.requireNonNull(issuer);
         this.credential = credential;
         this.credentialKind = CredentialKind.HUMAN_ACCESS;
         this.principal = principal;
@@ -140,7 +148,8 @@ final class Session {
     }
 
     /** Records a verified machine bearer without associating it with a persisted human principal. */
-    void authenticateMachine(String credential, List<URI> members) {
+    void authenticateMachine(String credential, List<URI> members, String issuer) {
+        this.issuer = Objects.requireNonNull(issuer);
         this.credential = credential;
         this.credentialKind = CredentialKind.MACHINE;
         this.principal = "machine";
@@ -174,6 +183,7 @@ final class Session {
     /** Drops the credential while keeping the transport connection; members fall back to the seeds. */
     void logout() {
         this.credential = null;
+        this.issuer = null;
         this.credentialKind = null;
         this.principal = null;
         this.clusterName = null;
@@ -189,6 +199,7 @@ final class Session {
         this.landingNode = null;
         this.connected = false;
         this.credential = null;
+        this.issuer = null;
         this.credentialKind = null;
         this.principal = null;
         this.clusterName = null;

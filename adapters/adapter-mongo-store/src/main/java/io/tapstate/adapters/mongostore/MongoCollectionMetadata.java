@@ -20,6 +20,15 @@ final class MongoCollectionMetadata {
     static List<Document> matching(MongoDatabase database, Collection<String> names, boolean bounded) {
         Set<String> required = Set.copyOf(names);
         if (required.isEmpty()) return List.of();
+        return read(database, bounded, required);
+    }
+
+    /** Recovery needs a complete inventory, including unexpected namespaces. */
+    static List<Document> inventory(MongoDatabase database) {
+        return read(database, true, null);
+    }
+
+    private static List<Document> read(MongoDatabase database, boolean bounded, Set<String> required) {
         var result = new ArrayList<Document>();
         // Retain only requested descriptions while consuming every cursor batch and preserving type/options.
         var collections = database.listCollections();
@@ -27,7 +36,7 @@ final class MongoCollectionMetadata {
         try (var cursor = collections.iterator()) {
             while (cursor.hasNext()) {
                 Document row = cursor.next();
-                if (row.get("name") instanceof String name && required.contains(name)) result.add(row);
+                if (required == null || row.get("name") instanceof String name && required.contains(name)) result.add(row);
             }
         }
         return result;
