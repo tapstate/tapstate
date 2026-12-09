@@ -329,6 +329,48 @@ first clearing Stop setting. Restart with the upgraded binaries once the command
 Older binaries refuse to open CONFIG version 5. Rollback requires another full stop and restoration
 of the paired pre-upgrade backup. Verify restored positions and target effects before restarting work.
 
+### Prepare validation alerts on an existing installation
+
+Use the candidate server binary with the original installation settings. On-premises deployments
+use the retained installation directory. Managed deployments use their original Cloud settings.
+The maintenance process needs access to the original CONFIG and CACHE databases.
+
+1. Take a coordinated backup of CONFIG, its keyring, CACHE and deployment materials. Record the
+   versions, binding and cutover time. Pause manual and scheduled FULL starts and wait for active
+   validation runs and outstanding start permissions to settle, including starts without a run yet.
+   Stop and isolate every old producer, replacement member and cleanup process. Disable their
+   automatic restarts for the maintenance window.
+2. Read the current status. Prepare using one operator-assigned UUID and use that same UUID for
+   any retry. A retained PREPARING operation identifies the UUID to resume. The prepare command
+   checks the retained installation, validates CACHE drainage, and adds only missing built-in
+   validation failure and engine-unavailable rules. Existing rule edits, disabled and retired
+   rules, and subscriptions are preserved. Investigate a refusal or ownership conflict before
+   proceeding.
+
+   ```sh
+   ./bin/tapstate-server migrate --validation-alerts-status
+   ./bin/tapstate-server migrate --prepare-validation-alerts="$operation_id"
+   ./bin/tapstate-server migrate --validation-alerts-status
+   ```
+
+3. After READY, start compatible members only. Check the first FULL reservation, original run and
+   completion time, the original delivery ID, and the actual receiver receipt. Verify a run with no
+   matching subscription or with outbound delivery disabled creates no network request. Verify the
+   fault, repeated fault, recovery and subsequent fault produce cumulative counts of one, one,
+   one and two in a fault-only group. Keep operations-group changes with the configuration owner.
+4. Stop rollout if a completed run lacks its original evidence, replay creates a second logical
+   delivery, a recipient crosses its configured scope, or a full handoff budget blocks an otherwise
+   admissible incremental run. Stop also if pending work fails to advance within its normal
+   acceptance or channel deadline. Record pending and oldest handoffs, remaining capacity, refusal
+   and missing-evidence counts, and the original delivery IDs. Pause new FULL runs and keep the
+   compatible members running to settle existing work.
+
+A binary rollback before the first preparation write follows the existing maintenance procedure.
+After any preparation write, rehearse on a copy with the exact rollback binary. The binary must
+read and write the retained format and preserve the rules and subscriptions, and every pending
+handoff and frozen batch must be accounted for. If the binary refuses the marker, keep the
+compatible binary and fix forward. Keep the marker, ledger and post-upgrade data intact.
+
 ## Transfer selected configuration
 
 Use **Transfer configuration** in Settings with ordinary administrator authorization and admitted

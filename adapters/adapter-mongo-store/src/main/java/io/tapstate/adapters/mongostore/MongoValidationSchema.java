@@ -91,6 +91,8 @@ final class MongoValidationSchema {
             result.put("formatVersion", 2); result.put("scheduledAdmission", previous.get("scheduledAdmission"));
         }
         if (previous.containsKey(QUERY_INDEX_VERSION)) result.put(QUERY_INDEX_VERSION, queryIndexVersion(previous));
+        if (previous.containsKey(MongoValidationSuccessHandoffPreparation.FIELD))
+            result.put(MongoValidationSuccessHandoffPreparation.FIELD, previous.get(MongoValidationSuccessHandoffPreparation.FIELD));
         return validateMarker(result);
     }
     static Document scheduledMarker(String operation, String phase, Document cursor, long initialized) {
@@ -125,7 +127,13 @@ final class MongoValidationSchema {
     static Document validateMarker(Document value) {
         boolean covered = value != null && Integer.valueOf(2).equals(value.get("formatVersion"));
         var fields = new HashSet<>(Set.of("formatVersion", "operationId", "phase", "initializedPipelines", "scope"));
-        if (covered) fields.add("scheduledAdmission");
+        if (covered) {
+            fields.add("scheduledAdmission");
+            if (value.containsKey(MongoValidationSuccessHandoffPreparation.FIELD)) {
+                MongoValidationSuccessHandoffPreparation.validateMarker(value);
+                fields.add(MongoValidationSuccessHandoffPreparation.FIELD);
+            }
+        }
         if (value != null && value.containsKey(QUERY_INDEX_VERSION)) fields.add(QUERY_INDEX_VERSION);
         if (value == null || !value.keySet().equals(fields)
                 || !covered && !Integer.valueOf(1).equals(value.get("formatVersion")) || !(value.get("operationId") instanceof String operation)
@@ -229,6 +237,7 @@ final class MongoValidationSchema {
     static Document requireConfiguration(Document schema, String phase) {
         var marker = configurationMarker(schema);
         if (!phase.equals(marker.get("phase"))) throw refused();
+        if ("READY".equals(phase)) MongoValidationSuccessHandoffPreparation.requireAvailable(marker);
         return marker;
     }
 
