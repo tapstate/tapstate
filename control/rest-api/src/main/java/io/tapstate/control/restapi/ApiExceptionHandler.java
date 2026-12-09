@@ -76,7 +76,12 @@ class ApiExceptionHandler {
             e = new TapstateException(ControlError.STORAGE_QUOTA_EXCEEDED, Map.of(), null);
         markCloudError(e.code());
         // Sorted so the params render identically regardless of throw-site order (a stable machine contract).
-        ApiError body = diagnosed(ApiError.from(e, catalog, requestLocale()));
+        Locale locale = requestLocale();
+        ApiError body = ApiError.from(e, catalog, locale);
+        if (e instanceof ArtifactController.SourceReferenceRefusal refusal) {
+            body = ArtifactController.withSourceReferenceHint(body, refusal.resolveStored, catalog, locale);
+        }
+        body = diagnosed(body);
         HttpStatus status=statusFor(e.code());
         if(e.code()==io.tapstate.core.validation.ValidationError.VALUE_LIMIT_EXCEEDED
                 &&java.util.Set.of("validation.metadataFrames","validation.processEnvelope","validation.cooperativeHeadroom").contains(e.args().get("limit")))status=HttpStatus.TOO_MANY_REQUESTS;
