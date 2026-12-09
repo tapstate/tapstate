@@ -260,6 +260,12 @@ final class NativeValidationRuns implements AutoCloseable {
             reservation.rememberTerminal(terminal,lifecycle.status().admitted(),NativeValidationReportFailure.code(failure),lifecycle.reportBorn());
             var value=shared;if(value!=null){value.quota.retired(original,terminal,value.frame.references()>1);value.members.remove(original.identity());releaseShared(value);}
             reservation.releaseAfterKnownTerminal();retirementReleased=true;
+            var alerts=owners.alertFacts();
+            if(alerts!=null&&terminal==ValidationRunState.FAILED){
+                var diagnosis=NativeValidationReportFailure.capture(failure,reportRedactor);
+                if(lifecycle.admissionRejected())alerts.admissionRefused(original.admission(),clock.instant(),diagnosis);
+                else alerts.retired(terminalKnown,diagnosis,!lifecycle.reportBorn());
+            }
         }
         @Override public void processorsExited(){allocation.processorsExited();}
         @Override public void drained(){allocation.close();}

@@ -21,6 +21,48 @@ class MongoAlertStateEnvelopeTest {
         assertThatThrownBy(()->MongoAlertStateEnvelope.read(KEY,row,MongoAlertStateEnvelope.episode(value.episode()))).isInstanceOf(TapstateException.class);
     }
 
+    @Test void validationFaultEvidenceRetainsOriginalIdentityWithinTheHeadBudget() {
+        var task=new ValidationFaultEvidence.Task("\u0800".repeat(512),"\u0801".repeat(512),java.util.UUID.randomUUID(),"TS0300020");
+        var key=new AlarmKey(KEY.scope(),task.resource(),BuiltinAlarmTypes.VALIDATION_FAILED,KEY.qualifier());
+        var rule=new AlertRule(key,1,1,"validation-task",Duration.ZERO,Duration.ZERO,Duration.ofSeconds(15),Duration.ofSeconds(5));
+        var occurrences=new java.util.HashSet<String>();
+        for(int i=0;i<ValidationFaultEvidence.MAX_OCCURRENCES;i++) occurrences.add(String.format("%064x",i));
+        var original=new ValidationFaultEvidence(task,occurrences,20,0,"\u0801".repeat(512),T,false);
+        var value=new Head(AlertSnapshot.initial(rule),AlertChannelPolicy.Deployment.ON_PREM,AlertOwnership.unclaimed(),
+                null,false,null,null,null,original);
+        var encoded=MongoAlertStateEnvelope.head(value,1);
+        assertThat(encoded.getInteger("formatVersion")).isEqualTo(5);
+        assertThat(MongoAlertConfigurationCodec.size(encoded)).isLessThan(16*1024);
+        assertThat(MongoAlertStateEnvelope.read(key,encoded,null).value()).isEqualTo(value);
+        assertThatThrownBy(()->MongoAlertStateCodec.read(key,encoded,null)).isInstanceOf(TapstateException.class);
+        var saturated=original.failed("f".repeat(64),null,T.plusSeconds(1),21);
+        assertThat(saturated.exhausted()).isTrue();
+        assertThat(saturated.canRecover(Long.MAX_VALUE)).isFalse();
+        assertThat(saturated.occurrences()).isEqualTo(occurrences);
+    }
+
+    @Test void orderedValidationHeadsRetainTheLegacyFenceAndCurrentEpisodeWithinTheOriginalBudget() {
+        var task = new ValidationFaultEvidence.Task("\u0800".repeat(512), "\u0801".repeat(512),
+                java.util.UUID.randomUUID(), "TS0300020");
+        var key = new AlarmKey(KEY.scope(), task.resource(), BuiltinAlarmTypes.VALIDATION_FAILED, KEY.qualifier());
+        var rule = new AlertRule(key, 1, 1, "validation-task", Duration.ZERO, Duration.ZERO,
+                Duration.ofSeconds(15), Duration.ofSeconds(5));
+        var legacy = new java.util.HashSet<String>();
+        var newEpisode = new java.util.HashSet<String>();
+        for (int i = 0; i < ValidationFaultEvidence.MAX_OCCURRENCES; i++) {
+            legacy.add("%064x".formatted(i));
+            newEpisode.add("%064x".formatted(i + 100));
+        }
+        var replay = new ValidationFaultEvidence.Replay(legacy, 2, new ValidationFaultEvidence.ScheduleOrder(2, T));
+        var evidence = new ValidationFaultEvidence(task, newEpisode, 22, 21, "\u0801".repeat(512), T, false, replay);
+        var head = new Head(AlertSnapshot.initial(rule), AlertChannelPolicy.Deployment.ON_PREM,
+                AlertOwnership.unclaimed(), null, false, null, null, null, evidence);
+        var encoded = MongoAlertStateEnvelope.head(head, 1);
+        assertThat(encoded.getInteger("formatVersion")).isEqualTo(MongoAlertStateEnvelope.VALIDATION_HEAD);
+        assertThat(MongoAlertConfigurationCodec.size(encoded)).isLessThan(16 * 1024);
+        assertThat(MongoAlertStateEnvelope.read(key, encoded, null).value().validationFault()).isEqualTo(evidence);
+    }
+
     @Test void fullMetadataGoldenRetainsOriginalBindingAndOnlyOneCopyForTheSameCapture() throws Exception {
         var value = fired(); var row = MongoAlertStateEnvelope.head(value, 3); var ep = MongoAlertStateEnvelope.episode(value.episode());
         assertThat(MongoAlertStateEnvelope.read(KEY, row, ep)).isEqualTo(new MongoAlertStateEnvelope.Stored(3, value));

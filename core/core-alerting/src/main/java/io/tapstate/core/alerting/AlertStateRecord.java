@@ -33,10 +33,16 @@ public final class AlertStateRecord {
         public Diagnostics prune(Instant now) { return new Diagnostics(DiagnosticStatus.PRUNED, null, first, latest, now); }
     }
     public record Episode(AlertRule originalBinding, AlertSnapshot.Episode value, AlertIntent.Policy policy,
-            Diagnostics diagnostics, boolean summariesHandedOff) {
+            Diagnostics diagnostics, boolean summariesHandedOff, AlertIntent.BusinessFields businessFields) {
+        public Episode(AlertRule originalBinding, AlertSnapshot.Episode value, AlertIntent.Policy policy,
+                Diagnostics diagnostics, boolean summariesHandedOff) {
+            this(originalBinding,value,policy,diagnostics,summariesHandedOff,null);
+        }
         public Episode {
             Objects.requireNonNull(originalBinding, "originalBinding"); Objects.requireNonNull(value, "value");
             Objects.requireNonNull(policy, "policy"); Objects.requireNonNull(diagnostics, "diagnostics");
+            AlertValidation.require(businessFields==null||businessFields.typeId().equals(originalBinding.key().typeId())
+                    && !BuiltinAlarmTypes.VALIDATION_SUCCEEDED.equals(businessFields.typeId()),"businessFields","foreign-episode-type");
             if (diagnostics.first() != null) {
                 AlertValidation.require(diagnostics.first().episode() == value.number()
                         && diagnostics.first().bindingDigest().equals(AlarmDiagnostics.bindingDigest(originalBinding))
@@ -53,7 +59,12 @@ public final class AlertStateRecord {
         public Instant diagnosticUntil() { return AlarmDiagnostics.cutoff(policy.value(), value).orElse(null); }
     }
     public record Head(AlertSnapshot snapshot, AlertChannelPolicy.Deployment deployment,
-            AlertOwnership owner, Instant retiredAt, boolean summariesHandedOff, Episode episode, AlertIntent.Member binding, OperationalEvidence operationalEvidence) {
+            AlertOwnership owner, Instant retiredAt, boolean summariesHandedOff, Episode episode, AlertIntent.Member binding,
+            OperationalEvidence operationalEvidence, ValidationFaultEvidence validationFault) {
+        public Head(AlertSnapshot snapshot,AlertChannelPolicy.Deployment deployment,AlertOwnership owner,Instant retiredAt,
+                boolean handedOff,Episode episode,AlertIntent.Member binding,OperationalEvidence operationalEvidence) {
+            this(snapshot,deployment,owner,retiredAt,handedOff,episode,binding,operationalEvidence,null);
+        }
         public Head(AlertSnapshot snapshot,AlertChannelPolicy.Deployment deployment,AlertOwnership owner,Instant retiredAt,boolean handedOff,Episode episode,AlertIntent.Member binding) {
             this(snapshot,deployment,owner,retiredAt,handedOff,episode,binding,null);
         }
@@ -68,6 +79,10 @@ public final class AlertStateRecord {
                     || snapshot.episode().equals(episode.value()) && snapshot.rule().key().equals(episode.originalBinding().key())
                     && deployment == episode.policy().deployment()), "stateEpisode", "incomplete-or-foreign");
             AlertValidation.require(binding == null || binding.evaluation().equals(snapshot.rule()) && binding.episode() == snapshot.episodeSequence(), "stateBinding", "foreign-evaluation");
+            if(validationFault!=null) {
+                AlertValidation.require(operationalEvidence==null && snapshot.rule().key().typeId().equals(BuiltinAlarmTypes.VALIDATION_FAILED)
+                        && snapshot.rule().key().resource().equals(validationFault.task().resource()),"validationFault","foreign-rule-or-task");
+            }
             if(operationalEvidence!=null && operationalEvidence.version()==2) {
                 AlertValidation.require(binding!=null && !binding.ruleIdentity().incarnation().equals(snapshot.rule().key().qualifier())
                         && AlertOperationDomain.belongs(binding.ruleIdentity().incarnation(),snapshot.rule().key()),"operationalDomain","foreign-rule-or-key");
