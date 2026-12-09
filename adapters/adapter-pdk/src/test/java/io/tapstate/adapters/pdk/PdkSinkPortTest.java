@@ -339,6 +339,120 @@ class PdkSinkPortTest {
             assertThat(await(writer, List.of(Envelope.insert(1L, "orders", Map.of("id", 1, "customer_id", 7), null)))
                     .acknowledgedRows()).isEqualTo(1L);
         }
+
+        // Empty writeKey with create_match_index logs a diagnostic naming the table and skips creating an index.
+        var keyless = new TargetTable("keyless_orders", List.of(new TargetField("note", "varchar", false)),
+                List.of(), null, null, null, false, true);
+        var keylessIndexes = new java.util.ArrayList<io.tapdata.entity.schema.TapIndex>();
+        var keylessConnector = PdkConnector.open("demo", ref, Map.of());
+        keylessConnector.functions().supportCreateIndex((context, table, event) -> keylessIndexes.addAll(event.getIndexList()));
+        var prepLog = org.mockito.Mockito.mock(org.slf4j.Logger.class);
+        org.mockito.Mockito.when(prepLog.isWarnEnabled()).thenReturn(true);
+        try (var logs = org.mockito.Mockito.mockStatic(org.slf4j.LoggerFactory.class, org.mockito.Mockito.CALLS_REAL_METHODS)) {
+            logs.when(() -> org.slf4j.LoggerFactory.getLogger(PdkTargetPreparation.class)).thenReturn(prepLog);
+            var prep = new PdkTargetPreparation("demo", keylessConnector.context(), keylessConnector.functions(),
+                    io.tapstate.spi.sink.OnFullLoad.APPEND, true, null, null, false,
+                    io.tapstate.core.model.PipelineNode.Purpose.SYNC, () -> {}, null);
+            prep.prepareForWrite(keyless, TargetTapTable.build(keyless));
+            prep.prepareForWrite(keyless, TargetTapTable.build(keyless));
+        } finally {
+            keylessConnector.close();
+        }
+        assertThat(keylessIndexes).isEmpty();
+        org.mockito.Mockito.verify(prepLog, org.mockito.Mockito.times(1))
+                .warn(org.mockito.ArgumentMatchers.contains("skipping create_match_index"),
+                        org.mockito.ArgumentMatchers.eq("keyless_orders"),
+                        org.mockito.ArgumentMatchers.eq("demo"));
+    }
+
+    @Test
+    void automaticUnwindTargetWithNonUniqueMatchFieldsVerifiesUpsertWithoutBeforeImage(@TempDir Path dir) throws Throwable {
+        var jar = Synthetic.countingSink(dir);
+        var ref = provisioner(jar, "synthetic.CountingSink").resolve("demo");
+        var unwind = new io.tapstate.spi.sink.UnwindIdentity(List.of("_id"), "_unwind_source_id");
+        var target = new TargetTable("items_expanded", List.of(
+                new TargetField("_id", "bigint", true, io.tapstate.core.common.TapstateType.INT64),
+                new TargetField("position", "bigint", true, io.tapstate.core.common.TapstateType.INT64),
+                new TargetField("tag", "varchar", false, io.tapstate.core.common.TapstateType.STRING)),
+                List.of(new TargetIndex(List.of("_id", "position"), true)),
+                unwind, List.of("tag"), null, false, false);
+        var connector = PdkConnector.open("mongodb-atlas", ref, Map.of());
+        var unwindIndex = new io.tapdata.entity.schema.TapIndex().name("_unwind_source_id_1_position_1").unique(true)
+                .indexField(new io.tapdata.entity.schema.TapIndexField().name("_unwind_source_id").fieldAsc(true))
+                .indexField(new io.tapdata.entity.schema.TapIndexField().name("position").fieldAsc(true));
+        connector.functions().supportGetTableNamesFunction((context, batchSize, consumer) ->
+                consumer.accept(List.of("items_expanded")));
+        connector.functions().supportCreateIndex((context, table, event) -> {});
+        connector.functions().supportQueryIndexes((context, table, out) -> out.accept(List.of(unwindIndex)));
+        connector.functions().supportExecuteCommandFunction((context, command, out) -> out.accept(
+                new io.tapdata.pdk.apis.entity.ExecuteResult().result(List.of(Map.of("rows", List.of())))));
+        connector.functions().supportWriteRecord((context, events, table, result) -> {});
+        var config = new SinkConfig("mongodb-atlas", Map.of(), WriteMode.UPSERT, DdlPolicy.FAIL,
+                null, null, io.tapstate.spi.sink.OnFullLoad.APPEND, true);
+        var recorded = new java.util.ArrayList<io.tapdata.entity.event.dml.TapRecordEvent>();
+        var update = Envelope.update(1L, "items",
+                Map.of("_id", 10L, "position", 0L, "tag", "old"),
+                Map.of("_id", 10L, "position", 0L, "tag", "new"), null);
+        try (var writer = new PdkSinkWriter(connector, (context, events, table, result) -> {
+            recorded.addAll(events);
+            result.accept(new io.tapdata.pdk.apis.entity.WriteListResult<>(0L, (long) events.size(), 0L));
+        }, config, Map.of("items", target), null)) {
+            assertThat(await(writer, List.of(update)).acknowledgedRows()).isEqualTo(1L);
+        }
+        assertThat(recorded).singleElement().isInstanceOfSatisfying(
+                io.tapdata.entity.event.dml.TapUpdateRecordEvent.class,
+                upsert -> {
+                    assertThat(upsert.getBefore()).isNull();
+                    assertThat(upsert.getAfter())
+                            .containsEntry("_unwind_source_id", 10L)
+                            .containsEntry("position", 0L)
+                            .containsEntry("tag", "new");
+                });
+    }
+
+    @Test
+    void nonUniqueMatchKeySkipsDeleteMissingMatchFieldAndMaterializesNullOnInsertUpdate(@TempDir Path dir) throws Exception {
+        var ref = provisioner(Synthetic.countingSink(dir), "synthetic.CountingSink").resolve("demo");
+        var connector = PdkConnector.open("mongodb-atlas", ref, Map.of());
+        var target = new TargetTable("orders_enriched", List.of(
+                new TargetField("o_id", "int", true),
+                new TargetField("customer_id", "int", false)),
+                List.of(), null, List.of("customer_id"), null, false, false);
+        var recorded = new java.util.ArrayList<io.tapdata.entity.event.dml.TapRecordEvent>();
+        try (var writer = new PdkSinkWriter(connector, (context, events, table, result) -> {
+            recorded.addAll(events);
+            result.accept(new io.tapdata.pdk.apis.entity.WriteListResult<>(0L, (long) events.size(), 0L));
+        }, WriteMode.UPSERT, DdlPolicy.FAIL, Map.of("orders", target))) {
+            // Delete-only batch missing non-unique match field is skipped without failing and still acknowledged.
+            var skippedDelete = Envelope.delete(1L, "orders", Map.of("o_id", 2), null);
+            var skipOnly = await(writer, List.of(skippedDelete));
+            assertThat(skipOnly.written()).isZero();
+            assertThat(skipOnly.acknowledgedRows()).isEqualTo(1L);
+            assertThat(recorded).isEmpty();
+
+            // Mixed batch: missing conditional match field on insert/update is materialized as explicit null,
+            // missing match field on delete is skipped, and complete delete is delivered.
+            var insertNoCustomer = Envelope.insert(2L, "orders", Map.of("o_id", 3), null);
+            var updateNoCustomer = Envelope.update(3L, "orders", Map.of("o_id", 3), Map.of("o_id", 3), null);
+            var validDelete = Envelope.delete(4L, "orders", Map.of("o_id", 1, "customer_id", 101), null);
+            var mixed = await(writer, List.of(insertNoCustomer, updateNoCustomer, skippedDelete, validDelete));
+            assertThat(mixed.acknowledgedRows()).isEqualTo(4L);
+            assertThat(mixed.written()).isEqualTo(3L);
+            assertThat(recorded).hasSize(3);
+            assertThat(recorded.get(0)).isInstanceOfSatisfying(
+                    io.tapdata.entity.event.dml.TapInsertRecordEvent.class,
+                    ins -> assertThat(ins.getAfter()).containsEntry("customer_id", null));
+            assertThat(recorded.get(1)).isInstanceOfSatisfying(
+                    io.tapdata.entity.event.dml.TapUpdateRecordEvent.class,
+                    upd -> {
+                        assertThat(upd.getBefore()).isNull();
+                        assertThat(upd.getAfter()).containsEntry("customer_id", null);
+                    });
+            assertThat(recorded.get(2)).isInstanceOfSatisfying(
+                    io.tapdata.entity.event.dml.TapDeleteRecordEvent.class,
+                    del -> assertThat(del.getBefore()).containsEntry("customer_id", 101));
+            assertThat(writer.missingNonUniqueKeyWarned).containsExactly("delete:orders_enriched:customer_id");
+        }
     }
 
     @Test

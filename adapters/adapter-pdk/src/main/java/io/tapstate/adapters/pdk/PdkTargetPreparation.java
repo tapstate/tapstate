@@ -20,6 +20,7 @@ import java.time.Duration;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -263,6 +264,10 @@ final class PdkTargetPreparation {
     }
 
     private void createIndexes(TargetTable target, TapTable table, boolean primaryKeyAlreadyCreated) throws Throwable {
+        List<String> writeKey = target.writeKey();
+        if (target.createMatchIndex() && writeKey.isEmpty()) {
+            warnSkippedMatchIndex("empty-key", target, writeKey);
+        }
         if (functions.getCreateIndexFunction() != null) {
             var event = TargetTapTable.createIndexEvent(target, primaryKeyAlreadyCreated);
             if (event != null) {
@@ -273,13 +278,26 @@ final class PdkTargetPreparation {
                     return null;
                 });
             }
-        } else if (target.createMatchIndex() && !target.writeKey().isEmpty()
-                && missingCreateIndexWarned.add((connectorId == null ? "" : connectorId) + ":" + target.name())) {
-            var log = org.slf4j.LoggerFactory.getLogger(getClass());
-            if (log.isWarnEnabled()) {
-                log.warn("Connector {} does not provide CreateIndexFunction; skipping create_match_index on target table {} for {}",
-                        connectorId == null ? "(unknown)" : connectorId, target.name(), target.writeKey());
-            }
+        } else if (target.createMatchIndex() && !writeKey.isEmpty()) {
+            warnSkippedMatchIndex("no-function", target, writeKey);
+        }
+    }
+
+    private void warnSkippedMatchIndex(String reason, TargetTable target, List<String> writeKey) {
+        String connector = connectorId == null ? "(unknown)" : connectorId;
+        if (!missingCreateIndexWarned.add(reason + ":" + connector + ":" + target.name())) {
+            return;
+        }
+        var log = org.slf4j.LoggerFactory.getLogger(getClass());
+        if (!log.isWarnEnabled()) {
+            return;
+        }
+        if (writeKey.isEmpty()) {
+            log.warn("Target table {} has no write key; skipping create_match_index on connector {}",
+                    target.name(), connector);
+        } else {
+            log.warn("Connector {} does not provide CreateIndexFunction; skipping create_match_index on target table {} for {}",
+                    connector, target.name(), writeKey);
         }
     }
 

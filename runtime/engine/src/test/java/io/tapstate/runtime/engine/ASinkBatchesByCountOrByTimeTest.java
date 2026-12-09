@@ -242,6 +242,17 @@ class ASinkBatchesByCountOrByTimeTest {
     }
 
     @Test
+    void nonUniqueMatchFieldKeyChangesBatchNormallyWithoutQueuedMove() throws Exception {
+        var writer = new RecordingWriter();
+        var sink = sink(writer, null, null, 3, 20)
+                .withNativeTargets(Map.of("orders", new SinkTarget("orders", List.of("customer_id"), false, true)));
+        var before = Map.<String, Object>of("id", 4, "customer_id", 101);
+        var after = Map.<String, Object>of("id", 4, "customer_id", 103);
+        sink.process(0, inbox(row("orders", 1), Envelope.update(2, "orders", before, after, null), row("orders", 3)));
+        assertThat(writer.batches).containsExactly(List.of(1, 4, 3));
+    }
+
+    @Test
     void aSingleWriterChecksEverySelectedRowBeforeWritingAndStillBatchesStableUpdates() throws Exception {
         var writer = new RecordingWriter();
         var sink = sink(writer, null, null, 3, 20).withSerialMatchFields("copy",

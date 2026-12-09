@@ -206,6 +206,7 @@ final class AssistantWizardJson {
         Map<String, Object> candidate = view(wire, true);
         candidate.putIfAbsent(DESTINATION_MATCH_FIELDS, List.of());
         candidate.putIfAbsent(DESTINATION_MATCH_FIELDS_BY_TABLE, Map.of());
+        candidate.putIfAbsent(DESTINATION_CREATE_MATCH_INDEX, false);
         if (wire.containsKey(SOURCE_NODE_CONFIGS)) {
             candidate.put(SOURCE_NODE_CONFIGS, object(wire.get(SOURCE_NODE_CONFIGS)));
         }

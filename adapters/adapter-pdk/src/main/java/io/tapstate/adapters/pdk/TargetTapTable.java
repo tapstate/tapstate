@@ -38,6 +38,7 @@ final class TargetTapTable {
 
     private static TapTable build(TargetTable target, List<String> matchFields) {
         TapTable table = bare(target.name());
+        boolean nonUniqueMatch = target.matchFields() != null && !target.uniqueMatchKey();
         int keyPos = 1;
         for (TargetField field : target.fields()) {
             if (field.isDeferredDecimal()) {
@@ -70,7 +71,7 @@ final class TargetTapTable {
             if (matchFields != null) {
                 int selected = matchFields.indexOf(field.name());
                 if (selected >= 0) column.primaryKeyPos(selected + 1);
-            } else if (field.primaryKey()) {
+            } else if (field.primaryKey() && !nonUniqueMatch) {
                 column.primaryKeyPos(keyPos++);
             }
             table.add(column);
@@ -92,10 +93,14 @@ final class TargetTapTable {
     }
 
     static TapCreateIndexEvent createIndexEvent(TargetTable target, boolean newlyCreated) {
-        List<String> primaryKey = target.fields().stream().filter(TargetField::primaryKey)
-                .map(TargetField::name).toList();
+        boolean nonUniqueMatch = target.matchFields() != null && !target.uniqueMatchKey();
+        List<String> primaryKey = nonUniqueMatch ? List.of() : target.fields().stream()
+                .filter(TargetField::primaryKey).map(TargetField::name).toList();
         List<TapIndex> indexes = new ArrayList<>();
         for (TargetIndex index : target.indexes()) {
+            if (nonUniqueMatch && index.unique()) {
+                continue;
+            }
             if (!newlyCreated || !index.unique() || !index.fields().equals(primaryKey)) {
                 indexes.add(buildTapIndex(index.fields(), index.unique()));
             }
@@ -115,8 +120,9 @@ final class TargetTapTable {
         }
         boolean unique = target.matchFields() == null || target.uniqueMatchKey();
         boolean coveredByNewPk = newlyCreated && unique && writeKey.equals(primaryKey);
-        boolean coveredByDeclared = target.indexes().stream().anyMatch(index ->
-                index.fields().equals(writeKey) && (!unique || index.unique()));
+        boolean coveredByDeclared = indexes.stream().anyMatch(index ->
+                index.getIndexFields().stream().map(TapIndexField::getName).toList().equals(writeKey)
+                        && (!unique || Boolean.TRUE.equals(index.getUnique())));
         if (!coveredByNewPk && !coveredByDeclared) {
             indexes.add(buildTapIndex(writeKey, unique));
         }

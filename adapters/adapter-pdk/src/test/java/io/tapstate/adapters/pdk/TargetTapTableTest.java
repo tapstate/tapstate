@@ -70,6 +70,31 @@ class TargetTapTableTest {
     }
 
     @Test
+    void nonUniqueMatchFieldsOmitSourcePrimaryKeyAndUniqueIndexesOnTargetCreation() {
+        var fields = List.of(
+                new TargetField("o_w_id", "bigint", true),
+                new TargetField("o_id", "bigint", true),
+                new TargetField("customer_id", "bigint", false),
+                new TargetField("tag", "varchar", false));
+        var sourceIndexes = List.of(
+                new TargetIndex(List.of("o_w_id", "o_id"), true),
+                new TargetIndex(List.of("customer_id"), true),
+                new TargetIndex(List.of("tag"), false));
+        var nonUnique = new TargetTable("orders_enriched", fields, sourceIndexes, null,
+                List.of("customer_id"), null, false, true);
+
+        // Target structure omits source PK so non-unique upserts cannot hit E11000 on source PK.
+        assertThat(TargetTapTable.build(nonUnique).primaryKeys(true)).isEmpty();
+        assertThat(TargetTapTable.buildForWrite(nonUnique).primaryKeys(true)).containsExactly("customer_id");
+        // Unique source indexes are dropped; non-unique source index + requested non-unique match index remain.
+        assertThat(TargetTapTable.createIndexEvent(nonUnique, true).getIndexList())
+                .hasSize(2)
+                .allSatisfy(index -> assertThat(index.getUnique()).isFalse())
+                .extracting(index -> index.getIndexFields().stream().map(f -> f.getName()).toList())
+                .containsExactly(List.of("tag"), List.of("customer_id"));
+    }
+
+    @Test
     void conflictingNumericAttributesCannotChangeAnExactDecimalToFloatingPoint() {
         var approximate = new io.tapstate.core.common.NumericType(64, false, false, null,
                 java.math.BigDecimal.ZERO, java.math.BigDecimal.TEN, 10, 2);

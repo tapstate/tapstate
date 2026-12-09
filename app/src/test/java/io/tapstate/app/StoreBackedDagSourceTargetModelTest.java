@@ -347,6 +347,178 @@ class StoreBackedDagSourceTargetModelTest {
     }
 
     @Test
+    void twoStreamsSharingOnePhysicalTableResumeWithRetainedNonUniqueSelection() {
+        var store = new InMemoryStorePort();
+        store.artifacts().save(new SourceResource("src", null, "mysql", Map.of("host", "h"),
+                SourceMode.CDC, List.of(TableRef.literal("orders_a"), TableRef.literal("orders_b")), null, null));
+        store.artifacts().save(new SourceResource("dest", null, "mongodb", Map.of("uri", "u"),
+                null, null, null, null));
+        var cols = List.of(
+                new SourceField("id", "bigint", TapstateType.INT64),
+                new SourceField("tag", "varchar", TapstateType.STRING));
+        store.schemas().save(new DiscoveredSourceModel("src", "mysql", 1, new SourceModel(List.of(
+                new SourceTable("orders_a", cols, List.of("id"), List.of()),
+                new SourceTable("orders_b", cols, List.of("id"), List.of())))));
+        var pipeline = (PipelineResource) new DslParser().parse("""
+                version: tapstate/v1
+                kind: pipeline
+                id: shared_p
+                source: [{id: src, srs: true}]
+                serve:
+                  from: [src.orders_a, src.orders_b]
+                  sync:
+                    - id: sync_1
+                      source: dest
+                      rename: {map: {orders_a: all_orders, orders_b: all_orders}}
+                      match_fields: [id]
+                """);
+        store.artifacts().save(pipeline);
+        OpenRingGenerations.forSources(store, "src");
+
+        // First start computes non-unique deterministic origin hash across both streams.
+        var bound = new ArrayList<Map<String, TargetTable>>();
+        new StoreBackedDagSource(store, mapCapturingBinder(bound)).plannedDagFor("shared_p", null);
+        var firstBound = bound.getLast().values().iterator().next();
+        assertThat(firstBound.uniqueMatchKey()).isFalse();
+        assertThat(firstBound.matchFields()).containsExactly("id");
+        assertThat(firstBound.matchOriginHash()).isNotBlank();
+
+        // Restart with the retained physical table entry must succeed for both streams writing all_orders.
+        var scope = new io.tapstate.spi.store.PipelineIntentScope("cluster-a", 1, "cache-a", "shared_p", 1L);
+        var retained = new java.util.ArrayList<io.tapstate.spi.store.SinkPreparationStore.Input>();
+        retained.add(new io.tapstate.spi.store.SinkPreparationStore.Input(
+                new io.tapstate.spi.store.SinkPreparationStore.Key(scope, PipelineNode.Purpose.SYNC, "sync_1", "all_orders"),
+                "0".repeat(64), io.tapstate.core.model.OnFullLoad.APPEND, true,
+                List.of("id"), firstBound.matchOriginHash()));
+        var root = StoreBackedDagSource.scopedRoot(store, NestSettings.defaults(), StoreReachability.assumingReachable(),
+                SourcePlacement.anyMember(), false, () -> List.of("local"), ParallelismBudget.DEFAULTS,
+                mock(RequiredNoteStore.class), mock(ConnectorProvisioner.class),
+                store.artifacts(), ignored -> false, (fence, epochs) -> SinkAckFactory.NONE,
+                (p, defs, snap) -> new StoreBackedDagSource.CapturedStartGuard.Inspection(Map.of(), snap, retained));
+        var pass = mock(PipelineConvergencePass.class, RETURNS_DEEP_STUBS);
+        when(pass.scope()).thenReturn(scope);
+        when(pass.intent().desired().revision()).thenReturn(CanonicalHash.of(pipeline));
+        when(pass.derivedSchemas()).thenReturn(store.derivedSchemas());
+        assertThatCode(() -> root.prepareStart(pass, "default")).doesNotThrowAnyException();
+
+        // Changing the selection or having an unmapped retained table is still rejected.
+        retained.set(0, new io.tapstate.spi.store.SinkPreparationStore.Input(
+                new io.tapstate.spi.store.SinkPreparationStore.Key(scope, PipelineNode.Purpose.SYNC, "sync_1", "all_orders"),
+                "0".repeat(64), io.tapstate.core.model.OnFullLoad.APPEND, true,
+                List.of("tag"), "1".repeat(64)));
+        assertThatThrownBy(() -> root.prepareStart(pass, "default"))
+                .isInstanceOfSatisfying(TapstateException.class, failure ->
+                        assertThat(failure.code()).isEqualTo(io.tapstate.spi.store.IoError.SYNC_MATCH_CHANGE_UNVERIFIED));
+    }
+
+    @Test
+    void nestWithUniqueAndNullableNonUniqueDestinationsExcludesNonUniqueFromOutputHistory() {
+        var store = new InMemoryStorePort();
+        store.artifacts().save(new SourceResource("src", null, "mysql", Map.of("host", "h"),
+                SourceMode.CDC, List.of(TableRef.literal("orders"), TableRef.literal("customer")), null, null));
+        store.artifacts().save(new SourceResource("dest_a", null, "mongodb-atlas", Map.of("uri", "u1"),
+                null, null, null, null));
+        store.artifacts().save(new SourceResource("dest_b", null, "mongodb-atlas", Map.of("uri", "u2"),
+                null, null, null, null));
+        store.schemas().save(new DiscoveredSourceModel("src", "mysql", 1, new SourceModel(List.of(
+                new SourceTable("orders", List.of(
+                        new SourceField("o_id", "bigint", TapstateType.INT64),
+                        new SourceField("o_c_id", "bigint", TapstateType.INT64)),
+                        List.of("o_id"), List.of()),
+                new SourceTable("customer", List.of(
+                        new SourceField("c_id", "bigint", TapstateType.INT64),
+                        new SourceField("c_name", "varchar", TapstateType.STRING)),
+                        List.of("c_id"), List.of())))));
+        var pipeline = (PipelineResource) new DslParser().parse("""
+                version: tapstate/v1
+                kind: pipeline
+                id: mixed_nest
+                source: [{id: src, srs: true}]
+                transforms:
+                  - id: nest_orders
+                    from: {o: src.orders, c: src.customer}
+                    type: nest
+                    root:
+                      from: o
+                      key: [o_id]
+                      embed:
+                        - from: c
+                          as: object
+                          path: customer
+                          on: {c_id: o_c_id}
+                          key: [c_id]
+                serve:
+                  from: nest_orders
+                  sync:
+                    - id: sync_unique
+                      source: dest_a
+                      rename: {map: {orders: orders_unique}}
+                      match_fields: [o_id]
+                    - id: sync_non_unique
+                      source: dest_b
+                      rename: {map: {orders: orders_by_customer}}
+                      match_fields: [o_c_id]
+                """);
+        store.artifacts().save(pipeline);
+        OpenRingGenerations.forSources(store, "src");
+
+        var bound = new ArrayList<Map<String, TargetTable>>();
+        var dagSource = new StoreBackedDagSource(store, mapCapturingBinder(bound));
+        var owner = new io.tapstate.spi.store.WorkloadOwner("node", "boot");
+        var claim = new io.tapstate.spi.store.WorkloadClaimFence(
+                new io.tapstate.spi.store.WorkloadClaimKey("cluster-a", io.tapstate.spi.store.WorkloadClaimType.PIPELINE_ACTUATION, "mixed_nest"),
+                owner, 1L, 1L, 1L);
+        var scope = new io.tapstate.spi.store.PipelineIntentScope("cluster-a", 1, "cache-a", "mixed_nest", 1L);
+        var pass = mock(PipelineConvergencePass.class);
+        when(pass.claim()).thenReturn(claim);
+        when(pass.scope()).thenReturn(scope);
+        when(pass.intent()).thenReturn(new io.tapstate.spi.store.PipelineIntentSnapshot(scope, 1,
+                new io.tapstate.core.lifecycle.DesiredState("mixed_nest",
+                        io.tapstate.core.lifecycle.PipelineState.RUNNING, CanonicalHash.of(pipeline))));
+        when(pass.derivedSchemas()).thenReturn(store.derivedSchemas());
+        when(pass.sinkPreparations(org.mockito.ArgumentMatchers.any()))
+                .thenReturn(mock(io.tapstate.spi.store.SinkPreparationStore.class));
+        when(pass.nestShapes(org.mockito.ArgumentMatchers.anyString())).thenReturn(new io.tapstate.spi.store.NestShapeStore() {
+            @Override public java.util.Optional<java.util.Set<String>> read(String step) { return java.util.Optional.empty(); }
+            @Override public java.util.Optional<java.util.Set<String>> recordIfAbsent(String step, java.util.Set<String> paths) { return java.util.Optional.empty(); }
+        });
+        when(pass.guardOriginal(claim)).thenReturn(() -> {});
+        var prepared = dagSource.prepareStart(pass, "default");
+        stubCapturedBindings(prepared, pass, scope, claim);
+        var planned = prepared.plan().dagBuilder().apply(new ExecutionFence(scope, claim));
+
+        assertThat(planned.shape().sinkTargetsOf("serve.sync_unique").values()).singleElement()
+                .satisfies(target -> {
+                    assertThat(target.explicitMatchFields()).isTrue();
+                    assertThat(target.nonUniqueMatchFields()).isFalse();
+                });
+        assertThat(planned.shape().sinkTargetsOf("serve.sync_non_unique").values()).singleElement()
+                .satisfies(target -> {
+                    assertThat(target.explicitMatchFields()).isFalse();
+                    assertThat(target.nonUniqueMatchFields()).isTrue();
+                });
+
+        var model = new TargetTable("orders", List.of(
+                new TargetField("o_id", "bigint", true),
+                new TargetField("o_c_id", "bigint", false)));
+        var verified = new StoreBackedDagSource.VerifiedMatchPlan(
+                Map.of("nest_orders", model),
+                Map.of(
+                        new StoreBackedDagSource.MatchTarget("sync_unique", "orders_unique"),
+                        new StoreBackedDagSource.VerifiedKey(List.of("o_id"), "a".repeat(64), true),
+                        new StoreBackedDagSource.MatchTarget("sync_non_unique", "orders_by_customer"),
+                        new StoreBackedDagSource.VerifiedKey(List.of("o_c_id"), "b".repeat(64), false)),
+                java.util.Set.of("o_id"), true);
+        var boundNests = StoreBackedDagSource.bindNestOutputs(
+                prepared.operatorPlan().orElseThrow().compiledNests(), verified, pipeline,
+                Map.of(), ignored -> List.of(), new LinkedHashMap<>(), false);
+        assertThat(boundNests.get("nest_orders").outputs())
+                .extracting(io.tapstate.runtime.engine.nest.NestBinding.OutputTarget::node,
+                        io.tapstate.runtime.engine.nest.NestBinding.OutputTarget::key)
+                .containsExactly(tuple("sync_unique", List.of("o_id")));
+    }
+
+    @Test
     void aPlainMapPublishesItsRenamedPrimaryKeyToTheSyncTarget() {
         InMemoryStorePort store = seededProjectingPipeline(
                 Map.of("ORDER_ID", io.tapstate.core.model.FieldRule.rename("id")));

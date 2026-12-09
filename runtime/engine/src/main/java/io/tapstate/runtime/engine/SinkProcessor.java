@@ -625,7 +625,7 @@ public final class SinkProcessor extends AbstractProcessor implements Staged, Dy
         nativeTargets = targets;
         keyMove = row -> {
             var target = targets.get(row.src());
-            if (target == null) return false;
+            if (target == null || target.nonUniqueMatchFields()) return false;
             if (target.explicitMatchFields()) return RoutingKeys.selectedKeyChanges(writerOf, target, row);
             return row.op() == io.tapstate.core.event.Op.UPDATE && RoutingKeys.changesKey(row, target.keyColumns());
         };

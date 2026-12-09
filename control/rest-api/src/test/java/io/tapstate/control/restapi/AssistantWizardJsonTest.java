@@ -242,9 +242,23 @@ class AssistantWizardJsonTest {
 
         Map<String, Object> disabledView = new LinkedHashMap<>(indexedView);
         disabledView.put("destinationCreateMatchIndex", false);
+        Map<String, Object> disabledWire = AssistantWizardJson.wire(disabledView, indexedWizard);
         Map<String, Object> wiredDisabled = AssistantWizardJson.object(
-                AssistantWizardJson.object(AssistantWizardJson.wire(disabledView, indexedWizard).get("output")).get("config"));
+                AssistantWizardJson.object(disabledWire.get("output")).get("config"));
         assertThat(wiredDisabled).doesNotContainKeys("createMatchIndex", "create_match_index");
+
+        // candidateView preserves disabled flag so resubmitting candidateWizard does not restore original true.
+        Map<String, Object> disabledCandidate = AssistantWizardJson.candidateView(disabledWire);
+        assertThat(disabledCandidate).containsEntry("destinationCreateMatchIndex", false);
+        Map<String, Object> resubmittedConfig = AssistantWizardJson.object(
+                AssistantWizardJson.object(AssistantWizardJson.wire(disabledCandidate, indexedWizard).get("output")).get("config"));
+        assertThat(resubmittedConfig).doesNotContainKeys("createMatchIndex", "create_match_index");
+
+        // Omitting destinationCreateMatchIndex in an incoming proposal still preserves original true.
+        Map<String, Object> omittedView = new LinkedHashMap<>(indexedView);
+        omittedView.remove("destinationCreateMatchIndex");
+        Map<String, Object> preservedWire = AssistantWizardJson.wire(omittedView, indexedWizard);
+        assertThat(AssistantWizardJson.view(preservedWire)).containsEntry("destinationCreateMatchIndex", true);
 
         Map<String, Object> badCreateIndex = new LinkedHashMap<>(indexedView);
         badCreateIndex.put("destinationCreateMatchIndex", "yes");

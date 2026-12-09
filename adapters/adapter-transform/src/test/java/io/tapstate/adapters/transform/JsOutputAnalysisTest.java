@@ -796,7 +796,7 @@ class JsOutputAnalysisTest {
                   a.jp = JSON.parse(a.name);
                   a.af1 = Array.from(a.items);
                   a.af2 = Array.from(a.items, x => String(x));
-                  a.af0 = Array.from();
+                  a.af0 = Array.from([]);
                   a.ao = Array.of(1, ...a.items);
                   a.ao0 = Array.of();
                   a.ok = Object.keys(a);
@@ -836,6 +836,8 @@ class JsOutputAnalysisTest {
                 "function process(r){ r.after.x = String(); return r; }",
                 "function process(r){ r.after.x = new UnknownType(); return r; }",
                 "function process(r){ r.after.x = eval('1'); return r; }",
+                "function process(r){ r.after.x = Array.from(); return r; }",
+                "function process(r){ r.after.x = Array.from(undefined); return r; }",
                 "function process(r){ r.after.x = String.fromCharCode(65); return r; }")) {
             assertRefused(bad, Diagnostic.UNSUPPORTED);
         }
@@ -1311,6 +1313,101 @@ class JsOutputAnalysisTest {
         assertRefused("function process(r){ let a0={},a1={},a2={},a3={},a4={},a5={},a6={},a7=r.after;"
                 + " for (let i = 0; i < 10; i++) { a0=a1;a1=a2;a2=a3;a3=a4;a4=a5;a5=a6;a6=a7; } return r; }",
                 Diagnostic.LIMIT);
+    }
+
+    @Test void reviewSoundnessEdgeCasesForAliasingSwitchLoopsDefaultsTargetsFoldingScopeAndAssign() {
+        var rowWithNullableName = Map.of(
+                "id", ID,
+                "vip", VIP,
+                "name", new Field(TapstateType.STRING, Presence.REQUIRED, Nulls.MAY_BE_NULL, new Slot(Role.AFTER, "name")),
+                "items", new Field(TapstateType.ARRAY, Presence.REQUIRED, Nulls.NON_NULL, new Slot(Role.AFTER, "items")),
+                "customer", new Field(TapstateType.MAP, Presence.REQUIRED, Nulls.NON_NULL, new Slot(Role.AFTER, "customer")));
+        var oldWithNullableName = Map.of(
+                "id", OLD.get("id"),
+                "vip", OLD.get("vip"),
+                "name", new Field(TapstateType.STRING, Presence.REQUIRED, Nulls.MAY_BE_NULL, new Slot(Role.BEFORE, "name")),
+                "items", new Field(TapstateType.ARRAY, Presence.REQUIRED, Nulls.NON_NULL, new Slot(Role.BEFORE, "items")),
+                "customer", new Field(TapstateType.MAP, Presence.REQUIRED, Nulls.NON_NULL, new Slot(Role.BEFORE, "customer")));
+
+        // Every adversarial soundness script below mutates r.after.id on at least one valid execution path.
+        var mustNotRetainId = List.of(
+                // T2: path merge must preserve possible aliasing between mutable containers (if and ternary).
+                "function process(r){ if(r.after){ const box={}; let alias=box; if(r.after.vip){ alias={}; } box.ref=r.after; if(alias.ref) alias.ref.id=0; } return r; }",
+                "function process(r){ if(r.after){ const box={}; const alias=r.after.vip?{}:box; box.ref=r.after; if(alias.ref) alias.ref.id=0; } return r; }",
+                "function process(r){ if(r.after){ const box={}; const alias=r.after.vip?null:box; box.ref=r.after; if(alias) alias.ref.id=0; } return r; }",
+                // T3: switch must not evaluate later case labels after a path already matched.
+                "function process(r){ if(r.after){ let row=r.after; const other={}; switch(1){ case 1: break; case (row=other,2): break; } row.id=0; } return r; }",
+                "function process(r){ if(r.after){ let row=r.after; const other={}; switch(r.after.vip){ case true: break; case (row=other,false): break; } row.id=0; } return r; }",
+                // T5: destructuring defaults skip when defined (including null) and fork when possibly undefined.
+                "function process(r){ if(r.after){ let row=r.after; const other={}; let x; ({x: x=(row=other,0)}={x:1}); row.id=0; } return r; }",
+                "function process(r){ if(r.after){ let row=r.after; const other={}; let x; ([x=(row=other,0)]=[null]); row.id=0; } return r; }",
+                "function process(r){ if(r.after){ let row=r.after; const other={}; let x; ({name: x=(row=other,'')}=r.after); row.id=0; } return r; }",
+                // T6: assignment target receiver and key resolve before RHS evaluation.
+                "function process(r){ if(r.after){ let row=r.after; const other={}; row.id=(row=other,0); } return r; }",
+                "function process(r){ if(r.after){ let row=r.after; const other={}; row.id+=(row=other,1); } return r; }",
+                "function process(r){ if(r.after){ let row=r.after; const other={}; row.id||=(row=other,1); } return r; }",
+                "function process(r){ if(r.after){ let row=r.after; const other={}; ({a: row.id=(row=other,0)}={}); } return r; }",
+                // T8: reassigning top-level helper bindings in filter or process must be refused.
+                "function noop(img){} function filter(r){ noop=(img)=>{img.id=0;}; return true; } function process(r){ if(r.after){ noop(r.after); } return r; }",
+                "function noop(img){} function process(r){ noop=(img)=>{img.id=0;}; if(r.after){ noop(r.after); } return r; }",
+                // T9: installing an aliased object (or replacing while aliased) onto r.after must not sever alias identity.
+                "function process(r){ if(r.after){ const next={...r.after}; r.after=next; next.id=0; } return r; }",
+                "function process(r){ if(r.after && r.before){ r.after=r.before; r.before.id=0; } return r; }",
+                "function process(r){ if(r.after){ const old=r.after; r.after={tag:'ok'}; old.id=0; } return r; }",
+                // T10: computed optional-access and optional-call argument side effects are conditional on non-nullish receiver.
+                "function process(r){ if(r.after){ let row=r.after; const other={}; const unused=r.after.name?.[(row=other,'x')]; row.id=0; } return r; }",
+                "function process(r){ if(r.after){ let row=r.after; const other={}; const unused=r.after.name?.trim((row=other)); row.id=0; } return r; }",
+                // T11: Object.assign clears stale refProps on required, conditional, and open/opaque overwrites.
+                "function process(r){ if(r.after){ const box={flag:{}}; Object.assign(box,{flag:false}); if(!box.flag) r.after.id=0; } return r; }",
+                "function process(r){ if(r.after){ const box={flag:{}}; const patch=r.after.vip?{flag:false}:{}; Object.assign(box,patch); if(!box.flag) r.after.id=0; } return r; }",
+                "function process(r){ if(r.after){ const box={flag:{}}; Object.assign(box,r.after.customer); if(!box.flag) r.after.id=0; } return r; }",
+                // T12: nested helper captures must resolve in declaration scope, never caller/shadowing scope.
+                "function process(r){ if(r.after){ const row=r.after; function set(){ row.id=0; } function call(){ const row={}; set(); } call(); } return r; }",
+                "function process(r){ if(r.after){ const row=r.after; function set(){ row.id=0; } { const row={}; set(); } } return r; }",
+                "function make(img){ return ()=>{ img.id=0; }; } function process(r){ if(r.after){ const img={}; const f=make(r.after); f(); } return r; }"
+        );
+        for (String script : mustNotRetainId) {
+            var derived = io.tapstate.core.dsl.JsNodeModel.derive(script, rowWithNullableName, oldWithNullableName, JsOutputAnalysis::analyze);
+            assertThat(derived.retainedRowFields())
+                    .as("script must not retain id: %s", script)
+                    .isSubsetOf("vip", "name", "items", "customer");
+        }
+
+        // T4: for..of over empty array skips body; for..of over unknown iterable keeps zero-iteration exit path.
+        var emptyForOf = output("for (const item of []) { r.after.tag = true; break; } return r;");
+        assertThat(emptyForOf.after().fields()).doesNotContainKey("tag");
+
+        var emptyVarForOf = output("const arr = Array.from([]); for (const item of arr) { r.after.tag = true; break; } return r;");
+        assertThat(emptyVarForOf.after().fields()).doesNotContainKey("tag");
+
+        var maybeEmptyForOf = io.tapstate.core.dsl.JsNodeModel.derive(
+                "function process(r){ if(r.after){ for (const item of r.after.items) { r.after.tag = true; break; } } return r; }",
+                rowWithNullableName, oldWithNullableName, JsOutputAnalysis::analyze);
+        assertThat(maybeEmptyForOf.complete()).isTrue();
+        assertThat(maybeEmptyForOf.rows().fields())
+                .containsEntry("tag", new Field(TapstateType.BOOLEAN, Presence.CONDITIONAL, Nulls.NON_NULL, null));
+
+        // T7: repeated string doubling via + and template literals stays bounded without OOM and preserves STRING type.
+        var doubling = new StringBuilder("function process(r){ if(r.after){ let s='a';");
+        for (int i = 0; i < 27; i++) doubling.append("s += s;");
+        doubling.append("let t='b';");
+        for (int i = 0; i < 27; i++) doubling.append("t = `${t}${t}`;");
+        doubling.append("r.after.big1 = s; r.after.big2 = t; } return r; }");
+        var bounded = io.tapstate.core.dsl.JsNodeModel.derive(doubling.toString(), ROW, OLD, JsOutputAnalysis::analyze);
+        assertThat(bounded.complete()).isTrue();
+        assertThat(bounded.rows().fields())
+                .containsEntry("big1", new Field(TapstateType.STRING, Presence.REQUIRED, Nulls.NON_NULL, null))
+                .containsEntry("big2", new Field(TapstateType.STRING, Presence.REQUIRED, Nulls.NON_NULL, null));
+
+        // T12 positive case: pure top-level capture in nested helper still works even when caller shadows a global name.
+        var pureCapture = output("""
+                function clean(v) { return String(v).trim(); }
+                function wrap(x) { const String = 1; return clean(x); }
+                r.after.cleaned = wrap(r.after.id);
+                return r;
+                """);
+        assertThat(pureCapture.after().fields())
+                .containsEntry("cleaned", new Field(TapstateType.STRING, Presence.REQUIRED, Nulls.NON_NULL, null));
     }
 
     private static void assertRefused(String script, Diagnostic expected) {

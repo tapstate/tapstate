@@ -444,11 +444,11 @@ final class StoreBackedDagSource implements DagSource {
     }
 
     /** Refuse an explicit key before capture or model recording can start under an inferred key. */
-    private record MatchTarget(String node, String table) {}
+    record MatchTarget(String node, String table) {}
 
-    private record VerifiedKey(List<String> fields, String origin, boolean unique) {}
+    record VerifiedKey(List<String> fields, String origin, boolean unique) {}
 
-    private record VerifiedMatchPlan(Map<String, TargetTable> streams, Map<MatchTarget, VerifiedKey> keys,
+    record VerifiedMatchPlan(Map<String, TargetTable> streams, Map<MatchTarget, VerifiedKey> keys,
             Set<String> sourceColumns, boolean coordinated) {
         static final VerifiedMatchPlan EMPTY = new VerifiedMatchPlan(Map.of(), Map.of(), Set.of(), false);
 
@@ -1149,8 +1149,15 @@ final class StoreBackedDagSource implements DagSource {
             String node = syncNodeId(sync);
             var unmatched = new LinkedHashSet<String>();
             if (sync.matchFieldsByTable() != null) unmatched.addAll(sync.matchFieldsByTable().keySet());
-            var seen = new HashSet<String>();
-            var remaining = retainedSelections.get(node);
+            var tableStreamCounts = new HashMap<String, Integer>();
+            for (var plan : streams.plans()) {
+                String stream = plan.output().stream();
+                if (stream != null) {
+                    tableStreamCounts.merge(streams.finalTable(stream, sync), 1, Integer::sum);
+                }
+            }
+            var retainedForNode = retainedSelections.getOrDefault(node, Map.of());
+            var matchedRetained = new HashSet<String>();
             for (var plan : streams.plans()) {
                 String stream = plan.output().stream();
                 if (stream == null) throw MatchFieldsRules.unavailableOutput(node, null, plan.diagnostic());
@@ -1165,24 +1172,21 @@ final class StoreBackedDagSource implements DagSource {
                 // Row identity on one stream cannot prove uniqueness over another writer or stream.
                 // When uniqueness across the physical table is unproven, treat the target as non-unique.
                 boolean tableShared = shared.getOrDefault(node, Set.of()).contains(table);
-                boolean duplicateStream = !seen.add(table);
-                var prior = remaining == null ? null : remaining.remove(table);
+                boolean multiStreamTable = tableStreamCounts.getOrDefault(table, 0) > 1;
+                var prior = retainedForNode.get(table);
                 if (!retainedTargets.isEmpty() && prior == null) {
                     throw unverifiedSelection(pipeline.id(), node, table);
+                }
+                if (prior != null) {
+                    matchedRetained.add(table);
                 }
                 if (plan.diagnostic() != null) throw MatchFieldsRules.unavailableOutput(node, table, plan.diagnostic());
                 var producer = plan.derive().get();
                 var ordered = fields.orElseGet(producer.table()::writeKey);
                 var evidence = producer.output().evidence();
                 boolean provenUnique = MatchFieldsRules.validateOutput(node, table, ordered, evidence);
-                boolean keyUnique = provenUnique && !tableShared && !duplicateStream;
+                boolean keyUnique = provenUnique && !tableShared && !multiStreamTable;
                 var matchTarget = new MatchTarget(node, table);
-                if (duplicateStream) {
-                    var existing = keys.get(matchTarget);
-                    if (existing != null && existing.unique()) {
-                        keys.put(matchTarget, new VerifiedKey(existing.fields(), existing.origin(), false));
-                    }
-                }
                 String hash = matchOriginHash(node, table, ordered, evidence, streams.owners().get(stream), resources, keyUnique);
                 // A later explicit selection of the same columns still needs a verified cutoff.
                 if (fields.isEmpty()) {
@@ -1200,8 +1204,10 @@ final class StoreBackedDagSource implements DagSource {
             }
             if (!unmatched.isEmpty()) throw new TapstateException(ActuationError.SYNC_MATCH_TABLE_UNKNOWN,
                     Map.of("node", node, "table", unmatched.iterator().next()), null);
-            if (remaining != null && !remaining.isEmpty()) {
-                throw unverifiedSelection(pipeline.id(), node, remaining.keySet().iterator().next());
+            for (String retainedTable : retainedForNode.keySet()) {
+                if (!matchedRetained.contains(retainedTable)) {
+                    throw unverifiedSelection(pipeline.id(), node, retainedTable);
+                }
             }
         }
         if (nested && !inspectInferredNest && !anyUniqueExplicit) {
@@ -1214,25 +1220,20 @@ final class StoreBackedDagSource implements DagSource {
 
     private static String matchOriginHash(String node, String table, List<String> ordered,
             NodeModelEvidence evidence, String binding, Map<String, String> resources, boolean unique) {
-        // Field evidence names the physical artifact. The graph owns its (possibly aliased) binding.
-        var resource = resources.get(binding);
-        var origins = new ArrayList<List<String>>();
-        boolean allResolved = resource != null;
-        for (String field : ordered) {
-            var origin = evidence.fields().get(field).origin();
-            if (origin == null || !origin.source().equals(resource)) {
-                allResolved = false;
-                break;
-            }
-            origins.add(List.of(resource, binding, origin.table(), origin.field()));
-        }
-        if (allResolved) {
-            return CanonicalHash.ofText(JsonWriter.write(List.of("match-origin-v1", origins)));
-        }
         if (!unique) {
             return CanonicalHash.ofText(JsonWriter.write(List.of("match-non-unique-v1", node, table, ordered)));
         }
-        throw MatchFieldsRules.unavailableOutput(node, table, "unverified-match-origin");
+        // Field evidence names the physical artifact. The graph owns its (possibly aliased) binding.
+        var resource = resources.get(binding);
+        var origins = new ArrayList<List<String>>();
+        for (String field : ordered) {
+            var origin = evidence.fields().get(field).origin();
+            if (origin == null || !origin.source().equals(resource)) {
+                throw MatchFieldsRules.unavailableOutput(node, table, "unverified-match-origin");
+            }
+            origins.add(List.of(resource, binding, origin.table(), origin.field()));
+        }
+        return CanonicalHash.ofText(JsonWriter.write(List.of("match-origin-v1", origins)));
     }
 
     static TapstateException unverifiedSelection(String pipeline, String node, String table) {
@@ -3406,7 +3407,7 @@ final class StoreBackedDagSource implements DagSource {
                 List.copyOf(targets), baseline);
     }
 
-    private static Map<String, NestBinding.CompiledStep> bindNestOutputs(
+    static Map<String, NestBinding.CompiledStep> bindNestOutputs(
             Map<String, NestBinding.CompiledStep> steps, VerifiedMatchPlan verified, PipelineResource pipeline,
             Map<String, String> owners, Function<FromRef, List<String>> producers,
             Map<String, Set<String>> moveColumns, boolean streaming) {
@@ -3421,10 +3422,12 @@ final class StoreBackedDagSource implements DagSource {
         for (var sync : serve.sync()) {
             String node = syncNodeId(sync);
             String table = TargetModelResolver.renameForStream(step.id(), model, sync.rename(), owners).name();
-            var key = Objects.requireNonNull(verified.keys().get(new MatchTarget(node, table)));
+            var key = verified.keys().get(new MatchTarget(node, table));
+            if (key == null || !key.unique()) continue;
             var plan = CanonicalHash.ofText(JsonWriter.write(List.of("nest-output-v1", sync.source(), key.origin(), key.fields())));
             outputs.add(new NestBinding.OutputTarget(node, table, plan, key.fields(), conflicts));
         }
+        if (outputs.isEmpty()) return steps;
         if (streaming) {
             var root = ((FromClause.Aliases) step.from()).aliases().get(nest.root().from());
             for (var source : producers.apply(root)) {
