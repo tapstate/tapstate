@@ -478,7 +478,7 @@ final class TargetModelResolver {
     }
 
     private static final java.util.regex.Pattern LEGACY_DECIMAL =
-            java.util.regex.Pattern.compile("(?i)decimal\\(([1-9][0-9]*),([0-9]+)\\)");
+            java.util.regex.Pattern.compile("(?i)decimal\\(([1-9]\\d*),(\\d+)\\)");
 
     private static TargetField reconcileSharedField(
             String node, String tableName, TargetField first, TargetField second) {

@@ -587,6 +587,8 @@ final class PdkSinkWriter implements SinkWriter {
             Map<String, List<TapRecordEvent>> rowsByTable, Map<String, Integer> logicalRows,
             Map<String, List<Envelope>> envelopesByTable, Map<String, List<Map<String, Object>>> keys,
             FlushedTotals flushed) throws Throwable {
+        Objects.requireNonNull(target, "target");
+        List<String> matchFields = Objects.requireNonNull(target.matchFields(), "matchFields");
         QueryByAdvanceFilterFunction query = Objects.requireNonNull(
                 connector.functions().getQueryByAdvanceFilterFunction(), "query");
         List<TapRecordEvent> buffered = rowsByTable.get(row.src());
@@ -595,29 +597,29 @@ final class PdkSinkWriter implements SinkWriter {
             // exists unless an earlier buffered insert in this batch creates it. Otherwise a replay of
             // [delete(new), move(old->new)] or [update(old), delete(new), move(old->new)] would delete
             // the already-moved row and drop untouched fields.
-            if (bufferedKeyState(buffered, target.matchFields(), upsert.getAfter()) == BufferedKeyState.DELETED
-                    && bufferedKeyState(buffered, target.matchFields(), delete.getBefore()) != BufferedKeyState.CREATED) {
-                TapTable preFlushTable = prepareTableForWrite(row.src(), target, List.of(), List.of(row));
-                List<Map<String, Object>> oldBeforeFlush = lookupStoredRows(preFlushTable, target, delete.getBefore(), query);
+            if (bufferedKeyState(buffered, matchFields, upsert.getAfter()) == BufferedKeyState.DELETED
+                    && bufferedKeyState(buffered, matchFields, delete.getBefore()) != BufferedKeyState.CREATED) {
+                TapTable preFlushTable = prepareTargetTableForWrite(row.src(), target, List.of(row));
+                List<Map<String, Object>> oldBeforeFlush = lookupStoredRows(preFlushTable, matchFields, delete.getBefore(), query);
                 if (oldBeforeFlush.isEmpty()
-                        && !lookupStoredRows(preFlushTable, target, upsert.getAfter(), query).isEmpty()) {
+                        && !lookupStoredRows(preFlushTable, matchFields, upsert.getAfter(), query).isEmpty()) {
                     throw identityCheckFailed(target,
                             "unique match_fields key move cannot delete occupied destination when source row is absent");
                 }
             }
             flushBufferedStream(row.src(), target, rowsByTable, logicalRows, envelopesByTable, keys, flushed);
         }
-        TapTable writeTable = prepareTableForWrite(row.src(), target, List.of(), List.of(row));
-        List<Map<String, Object>> oldFound = lookupStoredRows(writeTable, target, delete.getBefore(), query);
+        TapTable writeTable = prepareTargetTableForWrite(row.src(), target, List.of(row));
+        List<Map<String, Object>> oldFound = lookupStoredRows(writeTable, matchFields, delete.getBefore(), query);
         if (oldFound.size() > 1) {
             throw identityCheckFailed(target,
-                    "unique match_fields key move matched multiple stored rows for " + target.matchFields());
+                    "unique match_fields key move matched multiple stored rows for " + matchFields);
         }
         Map<String, Object> oldStored = oldFound.isEmpty() ? null : oldFound.getFirst();
-        List<Map<String, Object>> newFound = lookupStoredRows(writeTable, target, upsert.getAfter(), query);
+        List<Map<String, Object>> newFound = lookupStoredRows(writeTable, matchFields, upsert.getAfter(), query);
         if (!newFound.isEmpty()) {
             throw identityCheckFailed(target,
-                    "unique match_fields key move destination already exists for " + target.matchFields());
+                    "unique match_fields key move destination already exists for " + matchFields);
         }
         if (oldStored != null) {
             mergeStoredFields(row, oldStored, upsert, removed);
@@ -634,7 +636,7 @@ final class PdkSinkWriter implements SinkWriter {
             collectDocumentKeys(identity, row, moveKeys);
             verifyBatchIdentities(moveKeys);
         }
-        writeUniqueKeyMove(row, target, writeTable, delete, upsert, oldStored, query, flushed);
+        writeUniqueKeyMove(row, target, matchFields, writeTable, delete, upsert, oldStored, query, flushed);
     }
 
     private String firstOmittedDeclaredField(TargetTable target, Map<String, Object> after, Set<String> removed) {
@@ -651,7 +653,7 @@ final class PdkSinkWriter implements SinkWriter {
         return null;
     }
 
-    private void writeUniqueKeyMove(Envelope row, TargetTable target, TapTable writeTable,
+    private void writeUniqueKeyMove(Envelope row, TargetTable target, List<String> matchFields, TapTable writeTable,
             TapDeleteRecordEvent delete, TapUpdateRecordEvent upsert, Map<String, Object> oldStored,
             QueryByAdvanceFilterFunction query, FlushedTotals flushed) throws Throwable {
         var functions = connector.functions();
@@ -698,18 +700,18 @@ final class PdkSinkWriter implements SinkWriter {
             flushed.acknowledgedRows += partial.acknowledgedRows();
         } catch (Throwable failure) {
             if (oldStored != null) {
-                compensateFailedKeyMove(row, target, writeTable, delete, upsert, oldStored, query, failure);
+                compensateFailedKeyMove(row, target, matchFields, writeTable, delete, upsert, oldStored, query, failure);
             }
             throw failure;
         }
     }
 
-    private void compensateFailedKeyMove(Envelope row, TargetTable target, TapTable writeTable,
+    private void compensateFailedKeyMove(Envelope row, TargetTable target, List<String> matchFields, TapTable writeTable,
             TapDeleteRecordEvent delete, TapUpdateRecordEvent upsert, Map<String, Object> oldStored,
             QueryByAdvanceFilterFunction query, Throwable failure) {
         try {
-            if (!lookupStoredRows(writeTable, target, delete.getBefore(), query).isEmpty()
-                    || !lookupStoredRows(writeTable, target, upsert.getAfter(), query).isEmpty()) {
+            if (!lookupStoredRows(writeTable, matchFields, delete.getBefore(), query).isEmpty()
+                    || !lookupStoredRows(writeTable, matchFields, upsert.getAfter(), query).isEmpty()) {
                 return;
             }
             TapInsertRecordEvent restore = TapInsertRecordEvent.create()
@@ -822,10 +824,10 @@ final class PdkSinkWriter implements SinkWriter {
         flushed.acknowledgedRows += partial.acknowledgedRows();
     }
 
-    private List<Map<String, Object>> lookupStoredRows(TapTable writeTable, TargetTable target,
+    private List<Map<String, Object>> lookupStoredRows(TapTable writeTable, List<String> matchFields,
             Map<String, Object> keyImage, QueryByAdvanceFilterFunction query) throws Throwable {
         DataMap match = DataMap.create();
-        for (String field : target.matchFields()) {
+        for (String field : matchFields) {
             match.put(field, keyImage == null ? null : keyImage.get(field));
         }
         TapAdvanceFilter filter = TapAdvanceFilter.create().match(match).limit(2).batchSize(2);
@@ -1060,6 +1062,11 @@ final class PdkSinkWriter implements SinkWriter {
             preparation.prepareForWrite(null, bare);
             return bare;
         }
+        return prepareTargetTableForWrite(stream, target, envelopes);
+    }
+
+    private TapTable prepareTargetTableForWrite(String stream, TargetTable target, List<Envelope> envelopes)
+            throws Throwable {
         var models = tableModel(stream, target);
         if (target.hasDeferredDecimal()) {
             prepareDeferredTarget(stream, target, models.structure());

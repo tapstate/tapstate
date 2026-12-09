@@ -2033,7 +2033,7 @@ class JsOutputAnalysisTest {
                 "function process(r){ if(r.after){ const xs = [{}]; if(!xs[-1]) r.after.id = 0; } return r; }",
                 "function process(r){ if(r.after){ const xs = [{}]; if(!xs.missing) r.after.id = 0; } return r; }",
                 "function process(r){ if(r.after){ const xs = [{}]; xs.pop(); if(!xs[0]) r.after.id = 0; } return r; }",
-                "function process(r){ if(r.after){ const obj = {}; const xs = [obj]; xs.pop(); if(xs[0]) xs[0].ref = r.after; if(obj.ref) obj.ref.id = 0; } return r; }",
+                "function process(r){ if(r.after){ const obj = {}; const xs = [obj]; if(r.after.vip) xs.pop(); if(xs[0]) xs[0].ref = r.after; if(obj.ref) obj.ref.id = 0; } return r; }",
                 "function process(r){ if(r.after){ const obj = {}; const xs = [obj]; const p = xs[r.after.id]; if(!p) r.after.id = 0; } return r; }",
                 "function process(r){ if(r.after){ const obj = {}; const xs = [obj]; const p = xs[r.after.id]; if(p) p.ref = r.after; if(obj.ref) obj.ref.id = 0; } return r; }",
                 "function process(r){ if(r.after){ const xs = []; if(xs[0]) {} else { r.after.id = 0; } } return r; }",
@@ -2127,6 +2127,107 @@ class JsOutputAnalysisTest {
 
         // Named non-canonical index write on array is rejected.
         assertRefused("function process(r){ const a = [1]; a['01'] = 2; return r; }", Diagnostic.UNSUPPORTED);
+    }
+
+    @Test void blockFunctionHoistingAnnexBAndSpreadSnapshotsBehaveSoundly() {
+        var mustNotRetainId = List.of(
+                // Block-scoped and function-scoped function declarations initialize at scope entry, not statement order.
+                "function process(r){ var change; if(r.after){ change = function(){ r.after.id = 0; }; function change(){} change(); } return r; }",
+                "function process(r){ if(!r.after) return r; change = function(){ r.after.id = 0; }; function change(){} change(); return r; }",
+                "function process(r){ if(r.after){ switch(1){ case 1: change = function(){ r.after.id = 0; }; function change(){} change(); } } return r; }",
+                // Annex B.3.3 sloppy-mode block function propagation to enclosing function scope.
+                "function process(r){ if(r.after){ function change(){ r.after.id = 0; } } change(); return r; }",
+                "function process(r){ var change = function(){}; if(r.after){ change = function(){ r.after.id = 0; }; function change(){} } change(); return r; }",
+                "function change(){} function process(r){ if(r.after){ function change(){ r.after.id = 0; } } change(); return r; }",
+                "function process(r){ if(r.after){ function String(){ r.after.id = 0; } } String(1); return r; }",
+                "function process(r){ if(r.after){ function f(){ r.after.id = 1; } { function f(){ r.after.id = 0; } } f(); } return r; }",
+                "function process(r){ function outer(){ var f = () => {}; if(r.after){ function f(){ r.after.id = 0; } } f(); } outer(); return r; }",
+                "function process(r){ if(r.after){ let target = r.after; function mutate(){ target.id = 0; } } mutate(); return r; }",
+                // Array literal spread snapshots membership before evaluating later elements while preserving element identity across forks.
+                "function process(r){ if(r.after){ const xs = [1]; const ys = [...xs, (xs.push(2), 3)]; const [a, b, c=(r.after.id=0)] = ys; } return r; }",
+                "function process(r){ if(r.after){ const xs = []; const ys = [...xs, (xs.push(1), 2)]; const [a, b=(r.after.id=0)] = ys; } return r; }",
+                "function process(r){ if(r.after){ const box = {}; const xs = [box]; const ys = [...xs, r.after.vip ? (box.ref = r.after, xs.push(1), 2) : 3]; if(ys[0].ref) ys[0].ref.id = 0; } return r; }",
+                "function process(r){ if(r.after){ const xs = [1]; xs.pop(); const ys = [...xs, (xs.push(2), 3)]; const [a, b=(r.after.id=0)] = ys; } return r; }"
+        );
+        for (String script : mustNotRetainId) {
+            var derived = io.tapstate.core.dsl.JsNodeModel.derive(script, ROW, OLD, JsOutputAnalysis::analyze);
+            assertThat(derived.retainedRowFields())
+                    .as("script must not retain id: %s", script)
+                    .isSubsetOf("vip");
+        }
+
+        // Cross-check runtime agreement for block function initialization, Annex B.3.3, spread snapshot, and conditional pop.
+        var runtimeVipTrue = io.tapstate.core.event.Envelope.insert(1L, "t", Map.of("id", 7L, "vip", true), null);
+        for (String runtimeScript : List.of(
+                "function process(r){ var change; if(r.after){ change = function(){ r.after.id = 0; }; function change(){} change(); } return r; }",
+                "function process(r){ var change = function(){}; if(r.after){ change = function(){ r.after.id = 0; }; function change(){} } change(); return r; }",
+                "function process(r){ function outer(){ var f = () => {}; if(r.after){ function f(){ r.after.id = 0; } } f(); } outer(); return r; }",
+                "function process(r){ if(r.after){ const xs = [1]; const ys = [...xs, (xs.push(2), 3)]; const [a, b, c=(r.after.id=0)] = ys; } return r; }"
+        )) {
+            try (var js = StatelessTransforms.js(runtimeScript)) {
+                assertThat(js.transform(runtimeVipTrue).getFirst().after()).containsEntry("id", 0L);
+            }
+        }
+        var runtimeVipFalse = io.tapstate.core.event.Envelope.insert(1L, "t", Map.of("id", 7L, "vip", false), null);
+        try (var js = StatelessTransforms.js(
+                "function process(r){ if(r.after){ const obj = {}; const xs = [obj]; if(r.after.vip) xs.pop(); if(xs[0]) xs[0].ref = r.after; if(obj.ref) obj.ref.id = 0; } return r; }")) {
+            assertThat(js.transform(runtimeVipFalse).getFirst().after()).containsEntry("id", 0L);
+        }
+
+        // Positive precision checks: strict mode, enclosing let/const/catch/for-let block Annex B.3.3 leak; spread snapshot preserves earlier elements across pop.
+        var positive = io.tapstate.core.dsl.JsNodeModel.derive("""
+                function process(r) {
+                  if (r.after) {
+                    const outerConst = function () {};
+                    { function outerConst() { r.after.id = 0; } }
+                    outerConst();
+                    let outerLet = function () {};
+                    { function outerLet() { r.after.id = 0; } }
+                    outerLet();
+                    var caughtFn = function () {};
+                    try {
+                      throw new Error('e');
+                    } catch (caughtFn) {
+                      { function caughtFn() { r.after.id = 0; } }
+                    }
+                    caughtFn();
+                    var iterFn = function () {};
+                    for (const iterFn of [1]) {
+                      { function iterFn() { r.after.id = 0; } }
+                    }
+                    iterFn();
+                    var swLex = function () {};
+                    switch (1) {
+                      case 1:
+                        let swLex = 1;
+                        { function swLex() { r.after.id = 0; } }
+                        break;
+                    }
+                    swLex();
+                    function strictCheck() {
+                      'use strict';
+                      var sfn = function () {};
+                      { function sfn() { r.after.id = 0; } }
+                      sfn();
+                    }
+                    strictCheck();
+                    const xs = [1, 2];
+                    const ys = [...xs, (xs.pop(), xs.pop(), 3)];
+                    const [a, b, c = (r.after.id = 0)] = ys;
+                    r.after.sum = a + b + c;
+                  }
+                  return r;
+                }
+                """, ROW, OLD, JsOutputAnalysis::analyze);
+        assertThat(positive.complete()).isTrue();
+        assertThat(positive.retainedRowFields()).containsExactlyInAnyOrder("id", "vip");
+        assertThat(positive.rows().fields())
+                .containsEntry("sum", new Field(TapstateType.UNKNOWN, Presence.REQUIRED, Nulls.NON_NULL, null));
+
+        // Unsupported async and non-simple-parameter block function declarations are refused at block entry.
+        assertRefused("function process(r){ if(r.after){ async function bad(){} } return r; }", Diagnostic.UNSUPPORTED);
+        assertRefused("function process(r){ if(r.after){ function bad(a = 1){} } return r; }", Diagnostic.UNSUPPORTED);
+        assertRefused("function process(r){ if(r.after){ function* bad(){} } return r; }", Diagnostic.UNSUPPORTED);
     }
 
     private static void assertRefused(String script, Diagnostic expected) {

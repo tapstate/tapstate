@@ -949,10 +949,6 @@ public final class JsOutputAnalysis {
         return joinBinding(left, right, new HashMap<>(), null, null);
     }
 
-    private Binding joinBinding(Binding left, Binding right, Map<IdentityPair, Binding> memo) {
-        return joinBinding(left, right, memo, null, null);
-    }
-
     private Binding joinBinding(Binding left, Binding right, Map<IdentityPair, Binding> memo,
             IdentityHashMap<Binding, Binding> leftPaired, IdentityHashMap<Binding, Binding> rightPaired) {
         if (left == null) return right;
@@ -1160,7 +1156,8 @@ public final class JsOutputAnalysis {
     }
 
     private record Function(String recordParam, String context, boolean filter, boolean helper,
-            List<String> params, Set<String> bindings, Map<String, FunctionRef> localFunctions, Set<String> freeVars) {
+            List<String> params, Set<String> bindings, Map<String, FunctionRef> localFunctions,
+            Set<VarNode> annexBDecls, Set<String> freeVars) {
         static Function of(FunctionNode function, boolean filter, boolean helper) {
             var paramNodes = function.getParameters();
             if (!helper && paramNodes.size() > (filter ? 1 : 2)) throw unsupported("extra function parameters");
@@ -1173,31 +1170,84 @@ public final class JsOutputAnalysis {
             String recordParam = helper || params.isEmpty() ? null : params.getFirst();
             String context = helper || filter || params.size() < 2 ? null : params.get(1);
             var localFunctions = new LinkedHashMap<String, FunctionRef>();
-            // Collect only function-scoped bindings (var and non-block-scoped function declarations);
-            // block-scoped let/const/catch bindings live in lexical block scopes rather than fn.bindings().
-            collectFunctionScopedBindings(function.getBody(), names, localFunctions);
+            var annexBDecls = new HashSet<VarNode>();
+            // Collect function-scoped bindings (var, non-block-scoped function declarations, and Annex B.3.3 block
+            // function var bindings); block-scoped let/const/catch bindings live in lexical block scopes.
+            var paramSet = Set.copyOf(params);
+            function.getBody().accept(functionBindingVisitor(function.isStrict(), paramSet, names,
+                    localFunctions, annexBDecls));
             var ownBindings = Set.copyOf(names);
             var freeVars = collectFreeVars(function.getBody(), ownBindings);
             return new Function(recordParam, context, filter, helper, List.copyOf(params), ownBindings,
-                    Map.copyOf(localFunctions), Set.copyOf(freeVars));
+                    Map.copyOf(localFunctions), Set.copyOf(annexBDecls), Set.copyOf(freeVars));
         }
 
-        private static void collectFunctionScopedBindings(Block body, Set<String> names,
-                Map<String, FunctionRef> localFunctions) {
-            body.accept(new NodeVisitor<LexicalContext>(new LexicalContext()) {
+        private static NodeVisitor<LexicalContext> functionBindingVisitor(boolean strict, Set<String> blockedLexical,
+                Set<String> names, Map<String, FunctionRef> localFunctions, Set<VarNode> annexBDecls) {
+            return new NodeVisitor<>(new LexicalContext()) {
                 @Override public boolean enterFunctionNode(FunctionNode nested) {
                     return false;
+                }
+
+                @Override public boolean enterBlock(Block block) {
+                    var lexical = collectBlockLexicalNonFunctionNames(block.getStatements());
+                    if (!lexical.isEmpty()) {
+                        var inner = functionBindingVisitor(strict, union(blockedLexical, lexical),
+                                names, localFunctions, annexBDecls);
+                        for (var stmt : block.getStatements()) stmt.accept(inner);
+                        return false;
+                    }
+                    return true;
+                }
+
+                @Override public boolean enterSwitchNode(SwitchNode sw) {
+                    var lexical = new HashSet<String>();
+                    for (var c : sw.getCases()) {
+                        lexical.addAll(collectBlockLexicalNonFunctionNames(c.getStatements()));
+                    }
+                    var inner = lexical.isEmpty() ? this : functionBindingVisitor(strict,
+                            union(blockedLexical, lexical), names, localFunctions, annexBDecls);
+                    for (var c : sw.getCases()) {
+                        for (var stmt : c.getStatements()) stmt.accept(inner);
+                    }
+                    return false;
+                }
+
+                @Override public boolean enterCatchNode(CatchNode cn) {
+                    var excNames = new HashSet<String>();
+                    var target = cn.getDestructuringPattern() != null ? cn.getDestructuringPattern() : cn.getException();
+                    if (target != null) collectPatternNames(target, excNames);
+                    var inner = excNames.isEmpty() ? this : functionBindingVisitor(strict,
+                            union(blockedLexical, excNames), names, localFunctions, annexBDecls);
+                    if (cn.getBody() != null) cn.getBody().accept(inner);
+                    return false;
+                }
+
+                @Override public boolean enterForNode(ForNode loop) {
+                    if (loop.isForInOrOf() && loop.hasPerIterationScope() && loop.getInit() != null) {
+                        var iterNames = new HashSet<String>();
+                        collectPatternNames(loop.getInit(), iterNames);
+                        if (loop.getBody() != null) {
+                            loop.getBody().accept(functionBindingVisitor(strict, union(blockedLexical, iterNames),
+                                    names, localFunctions, annexBDecls));
+                        }
+                        return false;
+                    }
+                    return true;
                 }
 
                 @Override public boolean enterVarNode(VarNode varNode) {
                     if (varNode.isFunctionDeclaration() && varNode.getInit() instanceof FunctionNode nested
                             && nested.hasSimpleParameterList() && !nested.isAsync() && !nested.isGenerator()) {
+                        String name = varNode.getName().getName();
                         if (!varNode.isBlockScoped()) {
-                            String name = varNode.getName().getName();
                             names.add(name);
                             if (localFunctions != null) {
                                 localFunctions.put(name, new FunctionRef(nested, Function.of(nested, false, true), false, -1, -1, false));
                             }
+                        } else if (!strict && !blockedLexical.contains(name)) {
+                            names.add(name);
+                            if (annexBDecls != null) annexBDecls.add(varNode);
                         }
                         return false;
                     }
@@ -1206,7 +1256,18 @@ public final class JsOutputAnalysis {
                     }
                     return true;
                 }
-            });
+            };
+        }
+
+        private static Set<String> collectBlockLexicalNonFunctionNames(List<Statement> statements) {
+            var names = new HashSet<String>();
+            for (var statement : statements) {
+                if (statement instanceof VarNode varNode && varNode.isBlockScoped()
+                        && !varNode.isFunctionDeclaration() && varNode.getName() != null) {
+                    names.add(varNode.getName().getName());
+                }
+            }
+            return names;
         }
 
         private static Set<String> collectFreeVars(Block body, Set<String> ownBindings) {
@@ -1227,7 +1288,8 @@ public final class JsOutputAnalysis {
                 @Override public boolean enterFunctionNode(FunctionNode nested) {
                     var nestedOwn = new HashSet<String>();
                     for (var p : nested.getParameters()) nestedOwn.add(p.getName());
-                    collectFunctionScopedBindings(nested.getBody(), nestedOwn, null);
+                    nested.getBody().accept(functionBindingVisitor(nested.isStrict(), Set.copyOf(nestedOwn),
+                            nestedOwn, null, null));
                     for (var name : collectFreeVars(nested.getBody(), nestedOwn)) {
                         if (!bound.contains(name)) free.add(name);
                     }
@@ -1338,7 +1400,7 @@ public final class JsOutputAnalysis {
                 for (var path : active) {
                     initFunctionBindings(path, topLevelBindings, filter);
                 }
-                for (var path : walk(functions.filter().getBody(), active, filter)) {
+                for (var path : walkFunctionBody(functions.filter().getBody(), active, filter)) {
                     if (path.thrown) throw unsupported("uncaught throw in filter");
                     if (!path.ended || path.filterVerdict != Truth.TRUE) canDrop = true;
                     if (path.ended && path.filterVerdict != Truth.FALSE) {
@@ -1360,7 +1422,7 @@ public final class JsOutputAnalysis {
             for (var path : active) {
                 initFunctionBindings(path, topLevelBindings, process);
             }
-            finished = walk(functions.process().getBody(), active, process);
+            finished = walkFunctionBody(functions.process().getBody(), active, process);
         } finally {
             popLexicalScope(processScope);
         }
@@ -1376,7 +1438,7 @@ public final class JsOutputAnalysis {
 
     private Map<String, Binding> evalTopLevel(List<VarNode> topLevelVars) {
         if (topLevelVars.isEmpty()) return Map.of();
-        var dummyFn = new Function(null, null, false, true, List.of(), Set.of(), Map.of(), Set.of());
+        var dummyFn = new Function(null, null, false, true, List.of(), Set.of(), Map.of(), Set.of(), Set.of());
         var dummyPath = new Path(null, null);
         dummyPath.bindings.putAll(helpers);
         for (var varNode : topLevelVars) {
@@ -1481,12 +1543,24 @@ public final class JsOutputAnalysis {
 
     private List<Path> walk(Block block, List<Path> paths, Function fn) {
         if (block == null) return paths;
-        return walkStatements(block.getStatements(), paths, fn, true);
+        return walkStatements(block.getStatements(), paths, fn, true, false);
+    }
+
+    private List<Path> walkFunctionBody(Block body, List<Path> paths, Function fn) {
+        if (body == null) return paths;
+        return walkStatements(body.getStatements(), paths, fn, true, true);
     }
 
     private List<Path> walkStatements(List<Statement> statements, List<Path> paths, Function fn, boolean scopedBlock) {
+        return walkStatements(statements, paths, fn, scopedBlock, false);
+    }
+
+    private List<Path> walkStatements(List<Statement> statements, List<Path> paths, Function fn, boolean scopedBlock,
+            boolean functionBody) {
         var blockScopedNames = scopedBlock ? collectBlockScopedNames(statements) : Set.<String>of();
         if (!blockScopedNames.isEmpty()) {
+            var blockFunctions = new LinkedHashMap<String, VarNode>();
+            collectBlockFunctions(statements, blockFunctions);
             int scopeId = nextScopeId++;
             String prefix = ":s:" + scopeId + ":";
             for (var path : paths) {
@@ -1500,6 +1574,10 @@ public final class JsOutputAnalysis {
             pushCatchFloor();
             List<Path> out;
             try {
+                if (functionBody && !fn.localFunctions().isEmpty()) {
+                    for (var path : paths) bindLocalFunctions(path, fn);
+                }
+                bindBlockFunctions(paths, blockFunctions);
                 out = walkStatementList(statements, paths, fn);
             } finally {
                 popLexicalScope(scopeId);
@@ -1523,6 +1601,46 @@ public final class JsOutputAnalysis {
             }
         }
         return names;
+    }
+
+    private static void collectBlockFunctions(List<Statement> statements, Map<String, VarNode> out) {
+        for (var statement : statements) {
+            if (statement instanceof VarNode varNode && varNode.isFunctionDeclaration()
+                    && varNode.isBlockScoped() && varNode.getName() != null) {
+                out.put(varNode.getName().getName(), varNode);
+            }
+        }
+    }
+
+    private static FunctionNode validateNestedFunction(VarNode varNode) {
+        if (varNode.getInit() instanceof FunctionNode nested && nested.hasSimpleParameterList()
+                && !nested.isAsync() && !nested.isGenerator()) {
+            return nested;
+        }
+        throw unsupported("unsupported nested function declaration");
+    }
+
+    private void bindBlockFunctions(List<Path> paths, Map<String, VarNode> blockFunctions) {
+        if (blockFunctions.isEmpty()) return;
+        for (var entry : blockFunctions.entrySet()) {
+            var nested = validateNestedFunction(entry.getValue());
+            var bound = bindNestedFunction(nested, Function.of(nested, false, true));
+            for (var path : paths) {
+                if (!path.halted()) {
+                    path.bindings.put(entry.getKey(), bound);
+                }
+            }
+        }
+    }
+
+    private void propagateAnnexBFunction(String name, Path path) {
+        int actId = scopeStack.isEmpty() ? -1 : scopeStack.getLast().activationId();
+        for (var frame : scopeStack) {
+            if (frame.activationId() == actId && frame.id() != actId && frame.declaredNames().contains(name)) {
+                path.bindings.put(":s:" + frame.id() + ":" + name, path.bindings.get(name));
+                return;
+            }
+        }
     }
 
     private List<Path> walkStatementList(List<Statement> statements, List<Path> paths, Function fn) {
@@ -1579,8 +1697,10 @@ public final class JsOutputAnalysis {
         var selector = eval(sw.getExpression(), path, fn);
         var cases = sw.getCases();
         var switchScopedNames = new LinkedHashSet<String>();
+        var switchBlockFunctions = new LinkedHashMap<String, VarNode>();
         for (var c : cases) {
             switchScopedNames.addAll(collectBlockScopedNames(c.getStatements()));
+            collectBlockFunctions(c.getStatements(), switchBlockFunctions);
         }
         int scopeId = switchScopedNames.isEmpty() ? -1 : pushShadowScope(path, switchScopedNames);
         if (scopeId >= 0) {
@@ -1591,6 +1711,7 @@ public final class JsOutputAnalysis {
         String selKey = ":sw:" + swId;
         path.bindings.put(selKey, selector);
         try {
+            bindBlockFunctions(List.of(path), switchBlockFunctions);
             int defaultIndex = -1;
             for (int i = 0; i < cases.size(); i++) {
                 if (cases.get(i).getTest() == null) defaultIndex = i;
@@ -2039,13 +2160,11 @@ public final class JsOutputAnalysis {
 
     private void applyVar(VarNode varNode, Path path, Function fn) {
         if (varNode.isFunctionDeclaration()) {
-            if (varNode.getInit() instanceof FunctionNode nested && nested.hasSimpleParameterList()
-                    && !nested.isAsync() && !nested.isGenerator()) {
-                path.bindings.put(varNode.getName().getName(),
-                        bindNestedFunction(nested, Function.of(nested, false, true)));
-                return;
+            validateNestedFunction(varNode);
+            if (varNode.isBlockScoped() && fn.annexBDecls().contains(varNode)) {
+                propagateAnnexBFunction(varNode.getName().getName(), path);
             }
-            throw unsupported("unsupported nested function declaration");
+            return;
         }
         if (varNode.isDestructuring()) {
             if (varNode.getInit() == null && varNode.getName() != null) {
@@ -2370,6 +2489,9 @@ public final class JsOutputAnalysis {
                 boolean spread = elem instanceof UnaryNode u && u.isTokenType(TokenType.SPREAD_ARRAY);
                 spreads[i] = spread;
                 Binding val = eval(spread ? ((UnaryNode) elem).getExpression() : elem, path, fn);
+                if (spread) {
+                    val = snapshotSpread(val);
+                }
                 keys.add(key);
                 path.bindings.put(key, val);
             }
@@ -2377,6 +2499,18 @@ public final class JsOutputAnalysis {
         } finally {
             for (var key : keys) path.bindings.remove(key);
         }
+    }
+
+    private Binding snapshotSpread(Binding spread) {
+        if (spread instanceof FreshArrayRef fa) {
+            List<Binding> elems = null;
+            if (fa.elements != null) {
+                charge(fa.elements.size());
+                elems = new ArrayList<>(fa.elements);
+            }
+            return new FreshArrayRef(fa.elementAlias, false, fa.definitelyEmpty, elems);
+        }
+        return spread;
     }
 
     private FreshArrayRef assembleArrayLiteral(List<Expression> rawElements, int arrId, boolean[] spreads, Path path) {
@@ -3846,7 +3980,7 @@ public final class JsOutputAnalysis {
             path.deferredReturn = null;
 
             pushCatchFloor();
-            var results = walk(ref.node().getBody(), List.of(path), meta);
+            var results = walkFunctionBody(ref.node().getBody(), List.of(path), meta);
             unwindCatchCall(prefix, topLevelScope, meta);
             Path joinedPath = null;
             for (var out : results) {

@@ -792,7 +792,7 @@ class PdkSinkPortTest {
             batches.clear();
             acknowledge.set(true);
             assertThat(await(writer, List.of(insert7, move7to8)).acknowledgedRows()).isEqualTo(2L);
-            assertThat(queries.get()).isGreaterThan(0);
+            assertThat(queries.get()).isPositive();
             assertThat(stored.get(8)).containsEntry("tag", "t8").containsEntry("untouched", "keep-7");
         }
     }

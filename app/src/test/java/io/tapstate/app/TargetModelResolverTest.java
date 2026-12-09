@@ -188,7 +188,7 @@ class TargetModelResolverTest {
                 Map.of("orders_a", a, "orders_b", b, "u_a", unwindA, "u_b", unwindB), false);
         assertThat(untouched.get("u_a").unwindIdentity()).isEqualTo(unwindA.unwindIdentity());
         assertThat(untouched.get("u_b").unwindIdentity()).isEqualTo(unwindB.unwindIdentity());
-        assertThat(untouched.get("orders_a")).isEqualTo(untouched.get("orders_b"));
+        assertThat(untouched).containsEntry("orders_a", untouched.get("orders_b"));
 
         // Legacy decimal declarations without NumericType reject incompatible precision/scale in any stream order,
         // while accepting case-only differences (DECIMAL(10,2) vs decimal(10,2)).
