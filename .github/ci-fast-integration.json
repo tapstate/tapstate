@@ -6,6 +6,7 @@
   {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoCacheOperatorStateStoreIT", "method": "stoppedNestRechecksExternalOwnershipAndNeverTreatsLostStateAsEmpty"},
   {"module": "app", "class": "io.tapstate.app.PipelineDirectPreparationIT", "method": "stoppedSnapshotSwitchVerifiesBothPrivateReadersBeforePublishing"},
   {"module": "app", "class": "io.tapstate.app.PipelineDirectPreparationIT", "method": "retainedSharedStartsResolveTheirOwnCursorAndRestartKeepsIt"},
+  {"module": "app", "class": "io.tapstate.app.PipelineDirectPreparationIT", "method": "anExplicitFullPublishesTheNewActualShapeBeforeRowsAndANewConsumerKeepsItsPendingCutAcrossAnotherEpoch"},
   {"module": "app", "class": "io.tapstate.app.PipelineDirectPreparationIT", "method": "freshSharedCaptureRefusesPastTimeBeforeAllocatingAnEpoch"},
   {"module": "app", "class": "io.tapstate.app.PipelineDirectPreparationIT", "method": "actualSharedConsumersKeepSeparatePinsAndStoppingOneLeavesThePhysicalTailRunning"},
   {"module": "app", "class": "io.tapstate.app.PipelineDirectPreparationIT", "method": "stoppedCdcOnlySwitchVerifiesBothPrivateReadersBeforePublishing"},

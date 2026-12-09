@@ -105,12 +105,11 @@ class PipelineDirectPreparationIT {
         nativeSharedRecoveryCase("ring-reopen");
     }
     private void nativeSharedRecoveryCase(String mode) {
-        withFixture(f -> {
+        withFixture(true, f -> {
+            f.enableSharedSource();
             f.configuration.artifacts().save(pipeline("input",true,ReadMode.SNAPSHOT_AND_CDC,"latest",null));
             var models=SourceModelSnapshot.capture("flow",List.of(f.source()),f.cache.schemas(f.business(),ACTIVE));
             f.preparer(f.configuration,f.cache).prepare(f.scope,f.inputs());
-            f.configuration.bindings().complete(new StorageSetupScope("cluster","installation","setup",1));
-            f.configuration.firstAdmin().create(f.configuration.firstAdmin().load().orElseThrow().scope(),new User("admin","fixture-hash","admin"));
             var claims=f.cache.workloadClaims(f.business());
             var fence=WorkloadClaimFence.from(claims.advanceExecution(claims.readPipeline(f.scope).orElseThrow().claim(),1,Set.of(OWNER.nodeId())).orElseThrow());
             var stores=f.cache.srs(f.business(),ACTIVE);var member=sharedMember(stores.log(),true);var ports=new CopyOnWriteArrayList<NativeSharedPort>();
@@ -640,6 +639,7 @@ class PipelineDirectPreparationIT {
     @ParameterizedTest @ValueSource(strings={"stable","changed-after-planning","unknown-model","replacement"})
     void anExplicitFullPublishesTheNewActualShapeBeforeRowsAndANewConsumerKeepsItsPendingCutAcrossAnotherEpoch(String mode) {
         withFixture(f -> {
+            f.enableSharedSource();
             boolean changesAfterPlanning=mode.equals("changed-after-planning"),replacement=mode.equals("replacement");
             f.configuration.artifacts().save(pipeline("input",true,ReadMode.SNAPSHOT_AND_CDC,"latest",null));
             f.preparer(f.configuration,f.cache).prepare(f.scope,f.inputs());var claims=f.cache.workloadClaims(f.business());
@@ -1807,6 +1807,10 @@ class PipelineDirectPreparationIT {
     }
 
     private static void withFixture(Scenario scenario) {
+        withFixture(false, scenario);
+    }
+
+    private static void withFixture(boolean clusterHistory, Scenario scenario) {
         String suffix = UUID.randomUUID().toString().replace("-",""); var configName = "direct_cfg_"+suffix; var cacheName = "direct_cache_"+suffix;
         try (var configClient = MongoClients.create(CONFIG.getReplicaSetUrl()); var cacheClient = MongoClients.create(CACHE.getReplicaSetUrl())) {
             var configDb = configClient.getDatabase(configName); var cacheDb = cacheClient.getDatabase(cacheName);
@@ -1815,8 +1819,14 @@ class PipelineDirectPreparationIT {
             try (var configuration = MongoConfigurationBootstrap.prepare(settings,"cluster","installation","setup",1);
                     var cache = MongoCacheDomain.connect(cacheConnection,Duration.ofSeconds(5),"direct-native")) {
                 var master = new SourceResource(StorageBinding.defaultSourceId(StorageBinding.Mode.OP),null,"mongodb",Map.of("uri","mongodb://master.invalid/master"),null,null,null,null);
-                var committed = configuration.bindings().commitWithFirstCache(new StorageSetupScope("cluster","installation","setup",1),StorageBinding.Mode.OP,cacheConnection,master);
+                var setup = new StorageSetupScope("cluster", "installation", "setup", 1);
+                var committed = configuration.bindings().commitWithFirstCache(setup, StorageBinding.Mode.OP, cacheConnection, master);
                 var business = committed.preparation().businessScope(); cache.prepareFirstAuth(committed.firstCreation().orElseThrow()); cache.prepareInitialBusiness(committed.preparation(),ACTIVE);
+                if (clusterHistory) {
+                    configuration.bindings().complete(setup);
+                    configuration.firstAdmin().create(configuration.firstAdmin().load().orElseThrow().scope(), new User("admin", "fixture-hash", "admin"));
+                    configuration.prepareClusterRecoveryStorage(committed.preparation(), cache, ACTIVE);
+                }
                 configuration.artifacts().create(source("input","x",null)); configuration.artifacts().create(pipeline("input",false,ReadMode.CDC_ONLY,"latest",null));
                 var scope = new PipelineIntentScope(business.clusterId(),business.bindingVersion(),business.cacheIncarnation(),"flow",1);
                 var claims = (DeadlineWorkloadClaimStore) cache.workloadClaims(business);
