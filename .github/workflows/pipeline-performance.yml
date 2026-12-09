@@ -42,9 +42,17 @@ on:
         description: Enable the experimental Join hot-update wide latency probe for this manual run
         type: boolean
         default: false
+      cdc_pacing_trace:
+        description: Record source pacing diagnostics for this manual run
+        type: boolean
+        default: false
 
 permissions:
   contents: read
+
+env:
+  # MongoDB 7.0.50
+  TAPSTATE_BENCHMARK_MONGO_IMAGE: mongo@sha256:9cd8fe3671ece58fce719a18daf16aab516a971f5f5ba59bed330ae10778c20f
 
 jobs:
   reject-rerun:
@@ -379,9 +387,9 @@ jobs:
           done <<< "$connector_ids"
           bash "$budget_script" "connector preparation" python3 -B deploy/cloud/prepare-test-inputs.py \
             --mongodb-only --with-dummy "${connector_args[@]}" --output "$RUNNER_TEMP/connectors" > "$output/connectors.log" 2>&1
-          bash "$budget_script" "MongoDB image pull" docker pull mongo:7.0 > "$output/mongo-pull.log" 2>&1
+          bash "$budget_script" "MongoDB image pull" docker pull "$TAPSTATE_BENCHMARK_MONGO_IMAGE" > "$output/mongo-pull.log" 2>&1
           bash "$budget_script" "MongoDB image inspection" \
-            docker image inspect mongo:7.0 --format '{{json .RepoDigests}}' > "$output/mongo-image.json"
+            docker image inspect "$TAPSTATE_BENCHMARK_MONGO_IMAGE" --format '{{json .RepoDigests}}' > "$output/mongo-image.json"
           for database in postgres:16 mysql:8.0; do
             connector="${database%%:*}"
             if grep -Fxq "$connector" <<< "$connector_ids"; then
@@ -410,6 +418,7 @@ jobs:
         env:
           STOP_AT: ${{ steps.budget.outputs.stop-at }}
           JOIN_WIDE_LATENCY_PROBE: ${{ github.event_name == 'workflow_dispatch' && inputs.join_wide_latency_probe }}
+          TAPSTATE_BENCHMARK_CDC_PACING_TRACE: ${{ github.event_name == 'workflow_dispatch' && inputs.cdc_pacing_trace }}
         shell: bash
         run: |
           set -euo pipefail
@@ -568,7 +577,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REVIEW_PR: ${{ inputs.review_pr }}
           BASELINE_VERSION: ${{ inputs.baseline_version }}
-          SINGLE_RUN_INPUTS: ${{ inputs.daily-batch-run != '' || inputs.mode != 'all' || inputs.group != '' || inputs.filters != '' || inputs.case_ids != '' || inputs.join_wide_latency_probe }}
+          SINGLE_RUN_INPUTS: ${{ inputs.daily-batch-run != '' || inputs.mode != 'all' || inputs.group != '' || inputs.filters != '' || inputs.case_ids != '' || inputs.join_wide_latency_probe || inputs.cdc_pacing_trace }}
         run: |
           if [[ "$SINGLE_RUN_INPUTS" == true ]]; then
             echo 'A review uses the case selection on the performance issue. Clear single-run inputs.' >&2

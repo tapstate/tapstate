@@ -270,6 +270,11 @@ def run_entries(entries, binding, args, manifest=None):
         f"-Dtapstate.e2e.resource-owner={run_id}",
         "-Dapi.version=1.44", "test",
     ]
+    mongo_image = os.environ.get("TAPSTATE_BENCHMARK_MONGO_IMAGE")
+    if mongo_image:
+        command.insert(-1, f"-Dtapstate.e2e.mongo-image={mongo_image}")
+    if os.environ.get("TAPSTATE_BENCHMARK_CDC_PACING_TRACE") == "true":
+        command.insert(-1, "-Dtapstate.benchmarks.cdc-pacing-trace=true")
     if args.offline:
         command.insert(1, "-o")
     upper_bound = 600 + sum(

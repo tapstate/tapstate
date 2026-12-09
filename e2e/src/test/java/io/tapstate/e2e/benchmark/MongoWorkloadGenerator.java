@@ -53,6 +53,13 @@ public final class MongoWorkloadGenerator {
     }
 
     private PressureObserver pressureObserver;
+    private final List<Map<String, Object>> pacingTrace = new ArrayList<>();
+    private String pacingPhase = "paced";
+
+    /** Available only when the source pacing diagnostic is explicitly enabled. */
+    public List<Map<String, Object>> pacingTrace() {
+        return pacingTrace;
+    }
 
     public void observePressure(PressureObserver observer) {
         pressureObserver = observer;
@@ -411,6 +418,7 @@ public final class MongoWorkloadGenerator {
             if (rate == null) {
                 prewriteBatches(states, lengths, delays);
             } else {
+                pacingPhase = name;
                 acknowledgedAfterWindow = injectPaced(states, lengths, rate, scheduledWindow, delays, start, seedWindow, resume);
             }
             duration = nanoClock.getAsLong() - start;
@@ -487,6 +495,9 @@ public final class MongoWorkloadGenerator {
 
     private boolean injectPaced(List<StreamState> states, Map<String, Integer> lengths, int rate, long windowNanos,
                                 Delays delays, long start, Duration seedWindow, Runnable resume) {
+        var trace = Boolean.getBoolean("tapstate.benchmarks.cdc-pacing-trace")
+                ? new PacingTrace(pacingPhase, start, rate, windowNanos, seedWindow) : null;
+        if (trace != null) pacingTrace.add(trace.result);
         long nextSample = start;
         long scoreStart = start;
         boolean seeding = seedWindow != null;
@@ -502,18 +513,30 @@ public final class MongoWorkloadGenerator {
                     continue;
                 }
                 long due = Math.min(next, deadline);
+                long entered = trace == null ? 0 : nanoClock.getAsLong();
                 long delay;
                 while ((delay = due - nanoClock.getAsLong()) > 0 && !Thread.currentThread().isInterrupted()) {
                     waitNanos.accept(delay);
                 }
                 if (nanoClock.getAsLong() >= deadline || Thread.currentThread().isInterrupted()) {
+                    if (trace != null) {
+                        long stopped = nanoClock.getAsLong();
+                        trace.record(seeding, entered, due, stopped, stopped, stopped,
+                                scoreStart, next, interval, 0, 0, state, false, false, false);
+                    }
                     break pacing;
                 }
                 long clock = nanoClock.getAsLong();
+                long woke = clock;
+                long sampleNanos = 0;
+                long resumeNanos = 0;
                 if (seeding && clock >= start + seedWindow.toNanos()) {
                     if (pressureObserver != null) samplePressure(states, clock - start);
+                    long resumeStarted = trace == null ? 0 : nanoClock.getAsLong();
+                    if (trace != null) sampleNanos = resumeStarted - woke;
                     resume.run();
                     scoreStart = nanoClock.getAsLong();
+                    if (trace != null) resumeNanos = scoreStart - resumeStarted;
                     deadline = scoreStart + windowNanos - seedWindow.toNanos();
                     next = scoreStart;
                     nextSample = scoreStart;
@@ -521,25 +544,38 @@ public final class MongoWorkloadGenerator {
                     if (pressureObserver != null) pressureObserver.begin("catch-up");
                 }
                 if (pressureObserver != null && !seeding && clock >= nextSample) {
+                    long sampleStarted = trace == null ? 0 : nanoClock.getAsLong();
                     samplePressure(states, Math.max(0, clock - scoreStart));
+                    if (trace != null) sampleNanos += nanoClock.getAsLong() - sampleStarted;
                     nextSample = clock + TimeUnit.SECONDS.toNanos(1);
                 }
                 var event = state.stream.next();
                 var command = write(state.name(), event, lengths.get(state.name()));
                 long now = nanoClock.getAsLong();
                 if (now >= deadline || Thread.currentThread().isInterrupted()) {
+                    if (trace != null) trace.record(seeding, entered, due, woke, now, now,
+                            scoreStart, next, interval, sampleNanos, resumeNanos, state, false, false, false);
                     break pacing;
                 }
-                if (!state.write(List.of(command), List.of(event), delays)) {
+                boolean written = state.write(List.of(command), List.of(event), delays);
+                long writtenAt = trace == null ? 0 : nanoClock.getAsLong();
+                if (!written) {
+                    if (trace != null) trace.record(seeding, entered, due, woke, now, writtenAt,
+                            scoreStart, next, interval, sampleNanos, resumeNanos, state, true, false, false);
                     break pacing;
                 }
                 if (nanoClock.getAsLong() > deadline) {
+                    if (trace != null) trace.record(seeding, entered, due, woke, now, writtenAt,
+                            scoreStart, next, interval, sampleNanos, resumeNanos, state, true, true, false);
                     late = true;
                     break pacing;
                 }
                 sent++;
+                long previousNext = next;
                 // A missed interval does not create an obligation to catch up to the planned total.
                 next = now - next >= interval ? now + interval : next + interval;
+                if (trace != null) trace.record(seeding, entered, due, woke, now, writtenAt,
+                        scoreStart, previousNext, interval, sampleNanos, resumeNanos, state, true, true, true);
             }
         }
         long remainder;
@@ -548,7 +584,98 @@ public final class MongoWorkloadGenerator {
         }
         if (seeding) throw new IllegalStateException("Paced backlog never reached the resume boundary");
         if (pressureObserver != null) samplePressure(states, Math.min(nanoClock.getAsLong(), deadline) - scoreStart);
+        if (trace != null) trace.result.put("finished_nanos", nanoClock.getAsLong() - start);
         return late;
+    }
+
+    private static final class PacingTrace {
+        private static final int MAX_STALLS = 2048;
+        private final long start;
+        private final Map<String, Object> result = new LinkedHashMap<>();
+        private final List<Map<String, Object>> buckets = new ArrayList<>();
+        private final List<Map<String, Object>> stalls = new ArrayList<>();
+        private final Map<String, Map<String, Object>> bySecond = new LinkedHashMap<>();
+        private int omitted;
+
+        PacingTrace(String phase, long start, int rate, long windowNanos, Duration seedWindow) {
+            this.start = start;
+            result.put("schema_version", 1);
+            result.put("phase", phase);
+            result.put("started_epoch_ms", System.currentTimeMillis());
+            result.put("rate", rate);
+            result.put("window_nanos", windowNanos);
+            result.put("seed_window_nanos", seedWindow == null ? 0 : seedWindow.toNanos());
+            result.put("seconds", buckets);
+            result.put("stalls", stalls);
+            result.put("omitted_stalls", 0);
+        }
+
+        void record(boolean seeding, long entered, long due, long woke, long ready, long writtenAt,
+                long scoreStart, long next, long interval, long sampleNanos, long resumeNanos,
+                StreamState state, boolean attempted, boolean written, boolean advanced) {
+            long second = TimeUnit.NANOSECONDS.toSeconds(woke - start);
+            String key = (seeding ? "seed/" : "scoring/") + second;
+            var bucket = bySecond.computeIfAbsent(key, ignored -> {
+                var row = new LinkedHashMap<String, Object>();
+                row.put("second", second);
+                row.put("seeding", seeding);
+                buckets.add(row);
+                return row;
+            });
+            long waitNanos = Math.max(0, woke - entered);
+            long wakeLateNanos = Math.max(0, woke - Math.max(due, entered));
+            long priorLateNanos = Math.max(0, entered - due);
+            long writeNanos = Math.max(0, writtenAt - ready);
+            long preparationNanos = Math.max(0, ready - woke - sampleNanos - resumeNanos);
+            long resetNanos = advanced ? Math.max(0, ready - next) : 0;
+            add(bucket, "write_attempts", attempted ? 1 : 0);
+            add(bucket, "successful_writes", written ? 1 : 0);
+            add(bucket, "wait_nanos", waitNanos);
+            add(bucket, "wake_late_nanos", wakeLateNanos);
+            add(bucket, "late_before_wait_nanos", priorLateNanos);
+            add(bucket, "frontier_sample_nanos", sampleNanos);
+            add(bucket, "resume_nanos", resumeNanos);
+            add(bucket, "preparation_nanos", preparationNanos);
+            add(bucket, "source_write_nanos", writeNanos);
+            add(bucket, "schedule_resets", resetNanos >= interval ? 1 : 0);
+            add(bucket, "discarded_schedule_nanos", resetNanos >= interval ? resetNanos : 0);
+            maximum(bucket, "max_wake_late_nanos", wakeLateNanos);
+            maximum(bucket, "max_frontier_sample_nanos", sampleNanos);
+            maximum(bucket, "max_source_write_nanos", writeNanos);
+            if (Math.max(Math.max(wakeLateNanos, priorLateNanos),
+                    Math.max(Math.max(sampleNanos, preparationNanos), writeNanos)) < interval) return;
+            if (stalls.size() == MAX_STALLS) {
+                result.put("omitted_stalls", ++omitted);
+                return;
+            }
+            var stall = new LinkedHashMap<String, Object>();
+            stall.put("table", state.name());
+            stall.put("write_attempted", attempted);
+            stall.put("write_succeeded", written);
+            stall.put("seeding", seeding);
+            stall.put("entered_nanos", entered - start);
+            stall.put("due_nanos", due - start);
+            stall.put("woke_nanos", woke - start);
+            stall.put("ready_nanos", ready - start);
+            stall.put("written_nanos", writtenAt - start);
+            stall.put("scoring_started_nanos", scoreStart - start);
+            stall.put("wake_late_nanos", wakeLateNanos);
+            stall.put("frontier_sample_nanos", sampleNanos);
+            stall.put("resume_nanos", resumeNanos);
+            stall.put("preparation_nanos", preparationNanos);
+            stall.put("source_write_nanos", writeNanos);
+            stall.put("discarded_schedule_nanos", resetNanos >= interval ? resetNanos : 0);
+            stall.put("acknowledged", state.acknowledged.total());
+            stalls.add(stall);
+        }
+
+        private static void add(Map<String, Object> bucket, String field, long value) {
+            bucket.put(field, ((Number) bucket.getOrDefault(field, 0L)).longValue() + value);
+        }
+
+        private static void maximum(Map<String, Object> bucket, String field, long value) {
+            bucket.put(field, Math.max(((Number) bucket.getOrDefault(field, 0L)).longValue(), value));
+        }
     }
 
     private void samplePressure(List<StreamState> states, long elapsed) {

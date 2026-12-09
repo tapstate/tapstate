@@ -479,6 +479,9 @@ class BenchmarkRunIT {
             var recipe = WorkloadRecipe.fromCatalog(definition, rowCounts, operators == null ? null : operators.fanout);
             evidence.result.put("effective_input_rows", rowCounts);
             var generator = new MongoWorkloadGenerator(sourceDb, recipe, text(evidence.request, "run_id"), 32);
+            if (Boolean.getBoolean("tapstate.benchmarks.cdc-pacing-trace")) {
+                evidence.result.put("source_pacing_trace", generator.pacingTrace());
+            }
             if (baseLengths.isEmpty()) {
                 baseLengths.putAll(generator.calibrateStringLengths());
             }
