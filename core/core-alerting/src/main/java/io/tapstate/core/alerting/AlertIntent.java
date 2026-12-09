@@ -190,6 +190,9 @@ public final class AlertIntent {
                     ValidationFaultEvidence.digest(List.of(fields.values().get("pipelineId"),fields.values().get("taskId"))),
                     taskGeneration.toString());
         }
+        public boolean silencedBy(AlarmKey.Scope scope, AlertConfiguration.Silence silence, Instant now) {
+            return silence.matches(new AlarmKey(scope, resource(), fields.typeId(), originalKey), now);
+        }
         public boolean matches(AlertConfiguration.Subscription route) {
             var match=route.match();
             return route.header().active()&&route.enabled()&&match.typeIds().contains(BuiltinAlarmTypes.VALIDATION_SUCCEEDED)

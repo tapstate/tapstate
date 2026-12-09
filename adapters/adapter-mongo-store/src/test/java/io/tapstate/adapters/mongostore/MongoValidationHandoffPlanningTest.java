@@ -22,6 +22,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.lang.reflect.InvocationTargetException;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
@@ -31,6 +32,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
@@ -326,6 +328,59 @@ class MongoValidationHandoffPlanningTest {
                 variant.equals("no-fault") ? null : evidence);
     }
 
+    @Test
+    void aScopeSilenceAddedAfterFreezeRejectsTheSameSuccessAtSendTime() throws Throwable {
+        var f = new Fixture();
+        var scope = f.host.scope();
+        var routeId = AlertConfiguration.Identity.create(AlertConfiguration.Kind.SUBSCRIPTION, scope, "successes");
+        var receiverId = AlertConfiguration.Identity.create(AlertConfiguration.Kind.RECEIVER, scope, "receiver");
+        var route = new AlertIntent.ConfiguredRoute(routeId, 1);
+        var target = new AlertIntent.ReceiverTarget(receiverId, 1, AlertDeliveryFixtures.email(), null);
+        var event = new AlertIntent.ValidationSuccess(MongoValidationSuccessHandoffStore.key(ORIGINAL), AT.minusSeconds(2),
+                new AlertIntent.BusinessFields(BuiltinAlarmTypes.VALIDATION_SUCCEEDED,
+                        Map.of("pipelineId", ORIGINAL.task().pipelineId(), "taskId", ORIGINAL.task().taskId(),
+                                "runId", ORIGINAL.run().runId())), ORIGINAL.task().generation());
+        var subscription = new AlertConfiguration.Subscription(
+                AlertConfiguration.Header.create(routeId, f.host.deployment(), AT.minusSeconds(5), "operator"),
+                "Validation successes", new AlertConfiguration.Match(
+                        new AlertConfiguration.Resources(Set.of(event.resource().kind()), true, Set.of()),
+                        Set.of(BuiltinAlarmTypes.VALIDATION_SUCCEEDED), Set.of()), true,
+                List.of(new AlertConfiguration.RouteChannel("email", List.of(receiverId), MessageSettings.empty())), Set.of(),
+                new AlertGroupingClock.Policy(Duration.ZERO, Duration.ofSeconds(1), Duration.ofMinutes(1)), List.of());
+        when(f.definitions.load(f.session, AlertConfiguration.Kind.SUBSCRIPTION, routeId.id()))
+                .thenReturn(Optional.of(new MongoAlertConfigurationCodec.Stored(subscription, 1)));
+        var round = new DeliveryKey.NotificationRound(scope, event.originalKey(), "validation-success-v1",
+                route.id(), route.incarnation(), DeliveryKey.Kind.EVENT, 1);
+        var frozen = new AlertIntent.Frozen(
+                new AlertIntent.Business(new DeliveryKey(round, "email", receiverId.incarnation(), "a@example.test")),
+                new AlertChannelPolicy.Capability("email", 1, AlertChannelPolicy.Family.OP_EXTERNAL), route, target,
+                new AlertIntent.Content("message/rfc822", AlertDeliveryFixtures.PAYLOAD.sha256(),
+                        new AlertIntent.Template("validation-success", 1, 1, "en", MessageSettings.empty()), false),
+                List.of(), ChannelRetryPolicy.emailDefaults(),
+                AlertIntent.Policy.capture(AlertRetentionPolicy.defaults(f.host.deployment())),
+                AT.minusSeconds(1), AT.minusSeconds(1).plus(ChannelRetryPolicy.emailDefaults().maximumAge()), null, event);
+
+        checkSendEligibility(f, frozen);
+        var silenceId = AlertConfiguration.Identity.create(AlertConfiguration.Kind.SILENCE, scope, "maintenance");
+        var silence = new AlertConfiguration.Silence(
+                AlertConfiguration.Header.create(silenceId, f.host.deployment(), AT, "operator"), "Maintenance",
+                new AlertSilenceWindow(scope, true, Set.of(), Set.of(), AT, Duration.ofMinutes(2), null, null));
+        f.silence = MongoAlertConfigurationCodec.write(silence, 0);
+        assertThatThrownBy(() -> checkSendEligibility(f, frozen))
+                .isInstanceOfSatisfying(TapstateException.class,
+                        error -> assertThat(error.args()).containsEntry("action", "notification-silenced"));
+    }
+
+    private static void checkSendEligibility(Fixture f, AlertIntent.Frozen frozen) throws Throwable {
+        var method = MongoAlertCoordinator.class.getDeclaredMethod("requireNotificationEligibility", ClientSession.class, AlertIntent.Frozen.class);
+        method.setAccessible(true);
+        try {
+            method.invoke(f.store, f.session, frozen);
+        } catch (InvocationTargetException failure) {
+            throw failure.getCause();
+        }
+    }
+
     private static AlertIntent.Record managedEvent(AlertStore.Host host, AlarmKey.Scope scope,
             AlertIntent.SystemRoute route, AlertIntent.SdkTarget target) {
         var event = new AlertIntent.ValidationSuccess(MongoValidationSuccessHandoffStore.key(ORIGINAL), AT,
@@ -375,6 +430,7 @@ class MongoValidationHandoffPlanningTest {
         boolean loseReply;
         AlertStateRecord.Head recoveryHead;
         Document currentTask;
+        Document silence;
         final List<Document> insertedBatches = new ArrayList<>();
 
         Fixture() { this(false); }
@@ -446,6 +502,15 @@ class MongoValidationHandoffPlanningTest {
                 return query(found);
             });
             var aggregate = aggregate();
+            if (name.equals(SystemCollections.ALERT_SILENCES.collectionName())) {
+                when(aggregate.into(any())).thenAnswer(call -> {
+                    var output = (java.util.Collection<Document>) call.getArgument(0);
+                    if (silence != null) output.add(new Document("_id", silence.get("_id"))
+                            .append("formatVersion", silence.get("formatVersion")).append("kind", silence.get("kind"))
+                            .append("record", silence));
+                    return output;
+                });
+            }
             when(rows.aggregate(eq(session), any(List.class))).thenReturn(aggregate);
             org.mockito.Mockito.doAnswer(call -> {
                 if (name.equals(SystemCollections.VALIDATION_SUCCESS_HANDOFFS.collectionName()))

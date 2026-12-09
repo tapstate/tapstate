@@ -104,6 +104,22 @@ class ValidationAlertEvaluationTest {
         assertThat(head.validationFault().firstOccurredAt()).isEqualTo(AT.minusSeconds(2));
     }
 
+    @Test void theSameRetainedFailureAdvancesTheTriggerWindowExactlyOnce() {
+        var binding = binding(BuiltinAlarmTypes.VALIDATION_FAILED, task.resource(), Map.of("trigger-for", BigDecimal.valueOf(2)));
+        String occurrence = "a".repeat(64);
+        var originalAt = AT.minusSeconds(1);
+        for (int second = 0; second <= 4; second++) {
+            var now = AT.plusSeconds(second);
+            fixture.now.set(now);
+            fixture.host.accept(binding, second, new AlertInput.Validation(now, task, occurrence, "original-run", originalAt, 2, false));
+        }
+        var head = fixture.rows.get(binding.key()).value();
+        assertThat(head.snapshot().status()).isEqualTo(AlertSnapshot.Status.FIRING);
+        assertThat(head.snapshot().episodeSequence()).isOne();
+        assertThat(head.validationFault().occurrences()).containsExactly(occurrence);
+        assertThat(head.episode().businessFields().values()).containsEntry("runId", "original-run");
+    }
+
     @ParameterizedTest
     @ValueSource(strings = {"out-of-memory", "node-session-lost", "unexpected-stop"})
     void engineBusinessFieldsCarryOnlyAConfirmedProductReason(String reason) {

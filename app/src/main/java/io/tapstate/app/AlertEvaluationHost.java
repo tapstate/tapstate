@@ -112,8 +112,8 @@ final class AlertEvaluationHost {
                     if (!BuiltinAlarmTypes.VALIDATION_FAILED.equals(rule.key().typeId())
                             || !fact.task().resource().equals(rule.key().resource())) return Result.IGNORED;
                     var next = fact.apply(validation);
-                    if (next == null || (fact.completed() ? original.status()!=AlertSnapshot.Status.FIRING
-                            : next.equals(validation))) return Result.IGNORED;
+                    if (next == null || (fact.completed() ? original.status() != AlertSnapshot.Status.FIRING
+                            : next.equals(validation) && !repeatsPendingValidation(original, validation, fact))) return Result.IGNORED;
                     validation=next;
                     condition=fact.completed()?AlertSignal.Condition.GOOD:AlertSignal.Condition.BAD;
                 } else if (input instanceof AlertInput.Conditions c) {
@@ -195,6 +195,12 @@ final class AlertEvaluationHost {
             return Result.ACCEPTED;
         }
         return Result.CONFLICT;
+    }
+
+    private static boolean repeatsPendingValidation(AlertSnapshot snapshot, ValidationFaultEvidence evidence,
+            AlertInput.Validation input) {
+        return snapshot.status() == AlertSnapshot.Status.PENDING && evidence.occurrences().contains(input.occurrence())
+                && input.sequence() > evidence.recoveredBy();
     }
 
     /** Only a complete, validated CONFIG snapshot may terminate definitions no longer enabled. */

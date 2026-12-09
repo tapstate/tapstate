@@ -1081,8 +1081,13 @@ final class MongoAlertCoordinator implements AlertStore {
         if(!clock.instant().isBefore(value.frozen().deadline())||!clock.instant().isBefore(permit.deadline())||!value.state().owner().owns(permit,clock.instant()))throw stale("material-permit-cutoff");
     }
     private void requireNotificationEligibility(ClientSession s,AlertIntent.Frozen value){
+        var success = value.validationSuccess();
         for(var definition:definitionSnapshot(s,Kind.SILENCE)){
-            var silence=(Silence)definition;for(var member:value.members())if(silence.matches(member.evaluation().key(),clock.instant()))throw stale("notification-silenced");
+            var silence=(Silence)definition;
+            if (success != null && value.route() instanceof AlertIntent.ConfiguredRoute
+                    && success.silencedBy(value.identity().scope(), silence, clock.instant()))
+                throw stale("notification-silenced");
+            for(var member:value.members())if(silence.matches(member.evaluation().key(),clock.instant()))throw stale("notification-silenced");
         }
         if(value.route() instanceof AlertIntent.ConfiguredRoute r){var subscription=(Subscription)definitions.load(s,Kind.SUBSCRIPTION,r.identity().id()).orElseThrow(()->stale("subscription")).definition();
             if(value.validationSuccess()!=null){

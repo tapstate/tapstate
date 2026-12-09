@@ -111,6 +111,20 @@ class ValidationEventPlannerTest {
         assertThat(installed).allSatisfy(record -> assertThat(record.state().payload()).isNotNull());
     }
 
+    @Test void aCurrentOpScopeSilenceSuppressesTheSuccessAtItsOriginalFreeze() {
+        var receiver = receiver("receiver", "https://hooks.example.test/events");
+        var route = subscription("route", receiver, Set.of("validation.succeeded"), Set.of(), EVENT.resource());
+        var id = AlertConfiguration.Identity.create(AlertConfiguration.Kind.SILENCE, SCOPE, "scope");
+        var header = AlertConfiguration.Header.create(id, AlertChannelPolicy.Deployment.ON_PREM, COMPLETED, "operator");
+        var active = new AlertConfiguration.Silence(header, "Maintenance",
+                new AlertSilenceWindow(SCOPE, true, Set.of(), Set.of(), ACCEPTED, Duration.ofMinutes(1), null, null));
+        var expired = new AlertConfiguration.Silence(header, "Finished maintenance",
+                new AlertSilenceWindow(SCOPE, true, Set.of(), Set.of(), COMPLETED, Duration.ofMinutes(1), null, null));
+
+        assertThat(freeze(op(List.of(receiver, route, expired)), EVENT)).hasSize(1);
+        assertThat(freeze(op(List.of(receiver, route, active)), EVENT)).isEmpty();
+    }
+
     @Test void managedSuccessUsesOneFiniteSdkDeliveryWithTheOriginalKey() throws Exception {
         var host = cloud(Set.of(AlertChannelPolicy.CLOUD_EVENTS));
         var view = view(host, List.of());

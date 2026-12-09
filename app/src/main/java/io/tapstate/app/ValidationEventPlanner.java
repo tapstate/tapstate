@@ -38,7 +38,7 @@ final class ValidationEventPlanner {
         if (view.isolatedRecords()) throw invalid("validation-event-incomplete-snapshot");
         var now = clock.instant();
         var destinations = view.host().deployment() == AlertChannelPolicy.Deployment.CLOUD_MANAGED
-                ? managed(view.host(), cloudOrigin) : configured(view, event);
+                ? managed(view.host(), cloudOrigin) : configured(view, event, now);
         var renderer = new NotificationRenderer();
         return destinations.stream().map(destination ->
                 freeze(view.host(), event, destination, cloudOrigin, now, retention, renderer)).toList();
@@ -53,8 +53,11 @@ final class ValidationEventPlanner {
                 target.incarnation(), target.logicalTargetId(), MessageSettings.empty(), 1));
     }
 
-    private static List<Destination> configured(AlertStore.Planning view, AlertIntent.ValidationSuccess event) {
+    private static List<Destination> configured(AlertStore.Planning view, AlertIntent.ValidationSuccess event, Instant now) {
         var scope = view.host().scope();
+        for (var definition : view.definitions()) {
+            if (definition instanceof AlertConfiguration.Silence silence && event.silencedBy(scope, silence, now)) return List.of();
+        }
         var receivers = new LinkedHashMap<AlertConfiguration.Identity, AlertReceiver>();
         view.definitions().stream().filter(AlertReceiver.class::isInstance).map(AlertReceiver.class::cast)
                 .filter(receiver -> receiver.header().active() && receiver.enabled() && receiver.header().identity().scope().equals(scope))
