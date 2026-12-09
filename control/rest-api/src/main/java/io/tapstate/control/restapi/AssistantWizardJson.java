@@ -38,6 +38,7 @@ final class AssistantWizardJson {
     private static final String PARENT_FIELD = "parentField";
     private static final String CONDITIONS = "conditions";
     private static final String CHILD_KEY = "childKey";
+    private static final String INVALID_PREFIX = "invalid ";
     private static final String FIELDS = "fields";
     private static final String SOFT_DELETE = "softDelete";
     private static final String OR_ON = "orOn";
@@ -92,7 +93,7 @@ final class AssistantWizardJson {
         }
         for (var entry : tables.entrySet()) {
             if (!(entry.getKey() instanceof String table) || table.isBlank()) {
-                throw new IllegalArgumentException("invalid " + DESTINATION_MATCH_FIELDS_BY_TABLE);
+                throw new IllegalArgumentException(INVALID_PREFIX + DESTINATION_MATCH_FIELDS_BY_TABLE);
             }
             validateMatchFieldList(entry.getValue(), DESTINATION_MATCH_FIELDS_BY_TABLE + "." + table, false);
         }
@@ -101,7 +102,7 @@ final class AssistantWizardJson {
     private static void validateDestinationCreateMatchIndex(Map<String, Object> view) {
         Object raw = view.get(DESTINATION_CREATE_MATCH_INDEX);
         if (raw != null && !(raw instanceof Boolean)) {
-            throw new IllegalArgumentException("invalid " + DESTINATION_CREATE_MATCH_INDEX);
+            throw new IllegalArgumentException(INVALID_PREFIX + DESTINATION_CREATE_MATCH_INDEX);
         }
     }
 
@@ -115,7 +116,7 @@ final class AssistantWizardJson {
         HashSet<String> seen = new HashSet<>();
         for (Object item : fields) {
             if (!(item instanceof String field) || field.isBlank() || !seen.add(field)) {
-                throw new IllegalArgumentException("invalid " + path);
+                throw new IllegalArgumentException(INVALID_PREFIX + path);
             }
         }
     }

@@ -275,9 +275,11 @@ final class PdkTargetPreparation {
             }
         } else if (target.createMatchIndex() && !target.writeKey().isEmpty()
                 && missingCreateIndexWarned.add((connectorId == null ? "" : connectorId) + ":" + target.name())) {
-            org.slf4j.LoggerFactory.getLogger(getClass()).warn(
-                    "Connector {} does not provide CreateIndexFunction; skipping create_match_index on target table {} for {}",
-                    connectorId == null ? "(unknown)" : connectorId, target.name(), target.writeKey());
+            var log = org.slf4j.LoggerFactory.getLogger(getClass());
+            if (log.isWarnEnabled()) {
+                log.warn("Connector {} does not provide CreateIndexFunction; skipping create_match_index on target table {} for {}",
+                        connectorId == null ? "(unknown)" : connectorId, target.name(), target.writeKey());
+            }
         }
     }
 

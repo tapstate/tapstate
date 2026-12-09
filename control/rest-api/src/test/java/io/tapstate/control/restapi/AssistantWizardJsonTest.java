@@ -221,10 +221,13 @@ class AssistantWizardJsonTest {
                     .isInstanceOf(IllegalArgumentException.class)
                     .hasMessageContaining("destinationMatchFieldsByTable");
         }
+    }
 
-        // destinationCreateMatchIndex round-trip: hydrates snake_case/camelCase, writes camelCase only when true, clears when false.
+    @Test void roundTripsValidatesAndClearsDestinationCreateMatchIndex() {
+        Map<String, Object> root = Map.of("id", "root", "sourceId", "orders", "table", "orders",
+                "key", List.of("id"), "preTransforms", List.of());
         Map<String, Object> indexedWizard = Map.of(
-                "root", baseWizard.get("root"),
+                "root", root,
                 "related", List.of(),
                 "transforms", List.of(),
                 "output", Map.of("kind", "atlas", "config", Map.of(

@@ -52,6 +52,19 @@ class JsModelParserTest {
         refused("function process(r){return " + "(".repeat(12_000) + "1" + ")".repeat(12_000) + ";}", Diagnostic.LIMIT);
     }
 
+    @Test void rejectsMissingEntryPointDuplicatesUnsupportedSignaturesAndTopLevelBindings() {
+        refused("function helper(x) { return x; }", Diagnostic.UNSUPPORTED);
+        refused("function process(r = {}) { return r; }", Diagnostic.UNSUPPORTED);
+        refused("function* process(r) { yield r; }", Diagnostic.UNSUPPORTED);
+        refused("function filter(r){return true;} function filter(r){return false;} function process(r){return r;}",
+                Diagnostic.UNSUPPORTED);
+        refused("function helper(){} function helper(){} function process(r){return r;}", Diagnostic.UNSUPPORTED);
+        refused("class Helper {} function process(r){return r;}", Diagnostic.UNSUPPORTED);
+        refused("const { a } = { a: 1 }; function process(r){return r;}", Diagnostic.UNSUPPORTED);
+        refused("const process = 1;", Diagnostic.UNSUPPORTED);
+        refused("const filter = 1; function process(r){return r;}", Diagnostic.UNSUPPORTED);
+    }
+
     private static void refused(String source, Diagnostic problem) {
         assertThatThrownBy(() -> JsModelParser.parse(source)).isInstanceOfSatisfying(JsModelParser.Refused.class,
                 refused -> assertThat(refused.problem).isEqualTo(problem));

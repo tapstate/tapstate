@@ -33,6 +33,7 @@ public final class OpenAiCompatibleClient implements AiProviderClient {
     private static final String TOOL_CALLS = "tool_calls";
     private static final String JSON_TYPE = "type";
     private static final String JSON_STRING = "string";
+    private static final String JSON_BOOLEAN = "boolean";
     private static final String JSON_OBJECT = "object";
     private static final String JSON_DESCRIPTION = "description";
     private static final String JSON_FUNCTION = "function";
@@ -116,7 +117,7 @@ public final class OpenAiCompatibleClient implements AiProviderClient {
         Map<String, Object> probe = new java.util.LinkedHashMap<>(body);
         probe.put("messages", List.of(Map.of("role", "user", "content", "Call connection_check with ok set to true.")));
         probe.put("tools", List.of(Map.of("type", "function", "function", Map.of("name", "connection_check",
-                "parameters", Map.of("type", "object", "properties", Map.of("ok", Map.of("type", "boolean")), "required", List.of("ok"))))));
+                "parameters", Map.of("type", "object", "properties", Map.of("ok", Map.of("type", JSON_BOOLEAN)), "required", List.of("ok"))))));
         probe.put("tool_choice", Map.of("type", "function", "function", Map.of("name", "connection_check")));
         Map<String, Object> checked = checkProbe(settings, probe);
         List<?> calls;
@@ -390,7 +391,7 @@ public final class OpenAiCompatibleClient implements AiProviderClient {
         Map<String, Object> mapConfig = schemaObject(Map.of(
                 "fields", schemaArray(mapRule),
                 "softDelete", Map.of(JSON_TYPE, JSON_STRING, JSON_DESCRIPTION, "Optional soft-delete marker column."),
-                "passthroughUnlisted", Map.of(JSON_TYPE, "boolean", JSON_DESCRIPTION, "Set true to preserve source fields without an explicit mapping rule.")),
+                "passthroughUnlisted", Map.of(JSON_TYPE, JSON_BOOLEAN, JSON_DESCRIPTION, "Set true to preserve source fields without an explicit mapping rule.")),
                 List.of("fields", "passthroughUnlisted"));
         Map<String, Object> unionConfig = schemaObject(Map.of(
                 "from", schemaArray(Map.of(JSON_TYPE, JSON_STRING,
@@ -400,7 +401,7 @@ public final class OpenAiCompatibleClient implements AiProviderClient {
                 "id", string,
                 "name", string,
                 "type", Map.of(JSON_TYPE, JSON_STRING, "enum", List.of("filter", "map", "unwind", "js", "union", "aggregate")),
-                "enabled", Map.of("type", "boolean"),
+                "enabled", Map.of("type", JSON_BOOLEAN),
                 "config", schemaObject(Map.of(
                         "map", mapConfig,
                         "filter", schemaObject(Map.of("expr", string), List.of("expr")),
@@ -438,7 +439,7 @@ public final class OpenAiCompatibleClient implements AiProviderClient {
                 "additionalProperties", schemaArray(string),
                 JSON_DESCRIPTION, "Optional per-table ordered target match fields for upsert mode, keyed by final destination table name. Omit to preserve existing table overrides; set an empty object only to clear all table overrides."));
         wizardProperties.put("destinationCreateMatchIndex", Map.of(
-                JSON_TYPE, "boolean",
+                JSON_TYPE, JSON_BOOLEAN,
                 JSON_DESCRIPTION, "Optional upsert-mode switch (default false). When true, target preparation creates a matching index on the effective write key (unique when proven unique, non-unique otherwise) if the connector supports index creation. Omit to preserve the existing setting."));
         wizardProperties.put("destinationOnFullLoad", Map.of(JSON_TYPE, JSON_STRING,
                 "enum", List.of("append", "clear", "fail"),

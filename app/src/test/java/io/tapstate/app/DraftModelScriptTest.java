@@ -309,7 +309,8 @@ class DraftModelScriptTest {
         assertThat((List<?>) json.get("candidateKeys")).singleElement().satisfies(entry -> {
             var key = (Map<?, ?>) entry;
             assertThat(key.get("unavailable")).isNull();
-            assertThat(key.get("outputNames")).isEqualTo(List.of(List.of("o_w_id"), List.of("o_d_id"), List.of("o_id")));
+            Object outputNames = key.get("outputNames");
+            assertThat(outputNames).isEqualTo(List.of(List.of("o_w_id"), List.of("o_d_id"), List.of("o_id")));
         });
     }
 

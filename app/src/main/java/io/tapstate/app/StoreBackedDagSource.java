@@ -486,18 +486,16 @@ final class StoreBackedDagSource implements DagSource {
 
     private VerifiedMatchPlan requireVerifiedMatchPlan(PipelineResource pipeline, PipelineConvergencePass pass,
             List<SinkPreparationStore.Input> retainedTargets) {
-        if (!(pipeline.serve() instanceof ServeBlock.Inline serve) || serve.sync() == null || serve.sync().isEmpty()) return VerifiedMatchPlan.EMPTY;
+        if (!(pipeline.serve() instanceof ServeBlock.Inline serve) || serve.sync() == null || serve.sync().isEmpty()) {
+            return VerifiedMatchPlan.EMPTY;
+        }
         var selection = serve.sync().stream().filter(SyncElement::hasMatchFields).findFirst();
         if (selection.isEmpty()) {
             // Check before capture records its snapshot seam. The roster transaction rechecks
             // every physical table, including sampled models, before opening any writer.
-            if (pass != null && pass.scope().stateGeneration() > 1 && !replacesPreviousTargets(pipeline, serve)
-                    && pass.sinkPreparations(pass.claim()).requiresFullReplacement()) {
-                var writer = serve.sync().stream().filter(sync -> onFullLoad(sync.onFullLoad()) != OnFullLoad.CLEAR)
-                        .findFirst().orElseGet(() -> serve.sync().getFirst());
-                throw new TapstateException(ActuationError.SYNC_MATCH_PLAN_UNVERIFIED,
-                        Map.of("pipeline", pipeline.id(), "node", syncNodeId(writer)), null);
-            }
+            var writer = serve.sync().stream().filter(sync -> onFullLoad(sync.onFullLoad()) != OnFullLoad.CLEAR)
+                    .findFirst().orElseGet(() -> serve.sync().getFirst());
+            requireNoPendingFullReplacement(pipeline, serve, pass, writer);
             return VerifiedMatchPlan.EMPTY;
         }
 
@@ -505,34 +503,33 @@ final class StoreBackedDagSource implements DagSource {
                 retainedTargets);
         var element = selection.orElseThrow();
         if (!verified.hasUniqueKeys()) {
-            if (pass != null && pass.scope().stateGeneration() > 1 && !replacesPreviousTargets(pipeline, serve)
-                    && pass.sinkPreparations(pass.claim()).requiresFullReplacement()) {
-                throw new TapstateException(ActuationError.SYNC_MATCH_PLAN_UNVERIFIED,
-                        Map.of("pipeline", pipeline.id(), "node", syncNodeId(element)), null);
-            }
+            requireNoPendingFullReplacement(pipeline, serve, pass, element);
             return verified.uncoordinated();
         }
         if (!supportsSelectedKeys(pipeline, serve)) {
             if (allowsUncoordinatedUniqueSelection(pipeline, serve)) {
-                if (pass != null && pass.scope().stateGeneration() > 1 && !replacesPreviousTargets(pipeline, serve)
-                        && pass.sinkPreparations(pass.claim()).requiresFullReplacement()) {
-                    throw new TapstateException(ActuationError.SYNC_MATCH_PLAN_UNVERIFIED,
-                            Map.of("pipeline", pipeline.id(), "node", syncNodeId(element)), null);
-                }
+                requireNoPendingFullReplacement(pipeline, serve, pass, element);
                 return verified.uncoordinated();
             }
-            throw new TapstateException(ActuationError.SYNC_MATCH_PLAN_UNVERIFIED,
-                    Map.of("pipeline", pipeline.id(), "node", syncNodeId(element)), null);
+            throw unverifiedMatchPlan(pipeline, element);
         }
-        if (pass == null) {
-            throw new TapstateException(ActuationError.SYNC_MATCH_PLAN_UNVERIFIED,
-                    Map.of("pipeline", pipeline.id(), "node", syncNodeId(element)), null);
-        }
-        if (pass.scope().stateGeneration() > 1 && !replacesPreviousTargets(pipeline, serve)) {
-            throw new TapstateException(ActuationError.SYNC_MATCH_PLAN_UNVERIFIED,
-                    Map.of("pipeline", pipeline.id(), "node", syncNodeId(element)), null);
+        if (pass == null || (pass.scope().stateGeneration() > 1 && !replacesPreviousTargets(pipeline, serve))) {
+            throw unverifiedMatchPlan(pipeline, element);
         }
         return verified;
+    }
+
+    private static void requireNoPendingFullReplacement(PipelineResource pipeline, ServeBlock.Inline serve,
+            PipelineConvergencePass pass, SyncElement element) {
+        if (pass != null && pass.scope().stateGeneration() > 1 && !replacesPreviousTargets(pipeline, serve)
+                && pass.sinkPreparations(pass.claim()).requiresFullReplacement()) {
+            throw unverifiedMatchPlan(pipeline, element);
+        }
+    }
+
+    private static TapstateException unverifiedMatchPlan(PipelineResource pipeline, SyncElement element) {
+        return new TapstateException(ActuationError.SYNC_MATCH_PLAN_UNVERIFIED,
+                Map.of(PIPELINE_PARAMETER, pipeline.id(), "node", syncNodeId(element)), null);
     }
 
     private boolean allowsUncoordinatedUniqueSelection(PipelineResource pipeline, ServeBlock.Inline serve) {

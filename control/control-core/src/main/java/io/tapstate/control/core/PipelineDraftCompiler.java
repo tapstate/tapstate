@@ -376,11 +376,11 @@ public final class PipelineDraftCompiler {
                 byTable.put(table, fieldNames(entry.getValue(), id + ".matchFieldsByTable." + table));
             }
         }
-        Boolean createMatchIndex = PipelineRepresentation.booleanTargetOption(
+        boolean createMatchIndex = PipelineRepresentation.booleanTargetOption(
                 config, "createMatchIndex", "create_match_index", id + ".createMatchIndex");
         var element = new SyncElement(id, destination, mode, rename, null, onFullLoad(config, id), null,
                 fields == null ? null : fieldNames(fields, id + ".matchFields"), byTable,
-                Boolean.TRUE.equals(createMatchIndex) ? Boolean.TRUE : null);
+                createMatchIndex ? Boolean.TRUE : null);
         MatchFieldsRules.validateElement(element, id);
         return element;
     }

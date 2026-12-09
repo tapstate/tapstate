@@ -20,6 +20,7 @@ import java.util.List;
 import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.catchThrowable;
 
 class MatchFieldsRulesTest {
@@ -79,12 +80,12 @@ class MatchFieldsRulesTest {
 
     @Test
     void allowsCreateMatchIndexFalseOnAppendAndTrueOnUpsert() {
-        Workspace.of(workspace(new SyncElement("out", "warehouse", WriteMode.APPEND, null, null, null, null,
-                null, null, false)));
-        Workspace.of(workspace(new SyncElement("out", "warehouse", WriteMode.UPSERT, null, null, null, null,
-                List.of("order_no"), null, true)));
-        Workspace.of(workspace(new SyncElement("out", "warehouse", null, null, null, null, null,
-                null, null, true)));
+        assertThatCode(() -> Workspace.of(workspace(new SyncElement("out", "warehouse", WriteMode.APPEND, null, null, null, null,
+                null, null, false)))).doesNotThrowAnyException();
+        assertThatCode(() -> Workspace.of(workspace(new SyncElement("out", "warehouse", WriteMode.UPSERT, null, null, null, null,
+                List.of("order_no"), null, true)))).doesNotThrowAnyException();
+        assertThatCode(() -> Workspace.of(workspace(new SyncElement("out", "warehouse", null, null, null, null, null,
+                null, null, true)))).doesNotThrowAnyException();
     }
 
     @Test

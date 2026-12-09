@@ -59,6 +59,8 @@ final class PdkSinkWriter implements SinkWriter {
     // PDK alternatives and target transactions can be keyed by thread name on a shared connector.
     private static final ThreadFactory WRITER_THREADS =
             Thread.ofPlatform().daemon().name("tapstate-sink-write-", 1).factory();
+    private static final String PARAM_CONNECTOR = "connector";
+    private static final String PARAM_DETAIL = "detail";
 
     private final PdkConnector connector;
     private final WriteRecordFunction write;
@@ -354,11 +356,7 @@ final class PdkSinkWriter implements SinkWriter {
         Map<String, Integer> logicalRows = new LinkedHashMap<>();
         for (Envelope env : records) {
             if (env.op() == Op.DDL) {
-                if (ddl == DdlPolicy.FAIL) {
-                    throw writeFailed(connector.connectorId(),
-                            new IllegalStateException("schema change reached a sink whose ddl policy is fail"));
-                }
-                // ignore: drop the schema change. apply: applying it to the target is a later slice, so drop it too.
+                handleDdlEvent();
                 continue;
             }
             TargetIdentityPlan identity = identities.get(env.src());
@@ -368,46 +366,64 @@ final class PdkSinkWriter implements SinkWriter {
             PdkSinkKeyConstraints.validateMatchFieldNames(connector.connectorId(), target);
             List<TapRecordEvent> targetRows = rowsByTable.computeIfAbsent(env.src(), ignored -> new ArrayList<>());
             logicalRows.merge(env.src(), 1, Integer::sum);
-            if (mode == WriteMode.APPEND) {
-                TapRecordEvent encoded = encode(asInsert(row), target);
-                verifyDocumentKeys(identity, row, encoded);
-                targetRows.add(encoded);
-                continue;
-            }
-            if (target != null && target.matchFields() != null && row.op() == Op.UPDATE) {
-                if (!target.uniqueMatchKey()) {
-                    if (selectedDocumentKey(target)) {
-                        requireImmutableDocumentId(target, row);
-                    }
-                    // Non-unique match fields upsert strictly by after; never filter or delete by before.
-                    Envelope upsert = Envelope.update(row.ts(), row.src(), null, row.after(), row.schema())
-                            .withRemoved(removedAbsentFromAfter(row));
-                    TapRecordEvent encoded = encode(upsert, target);
-                    verifyDocumentKeys(identity, row, encoded);
-                    targetRows.add(encoded);
-                    continue;
-                }
-                TapRecordEvent encoded = encode(row, target);
-                verifyDocumentKeys(identity, row, encoded);
-                if (encoded instanceof TapUpdateRecordEvent update && matchFieldsChanged(target, update)) {
-                    // Split provably unique key changes into DELETE(old_key) + UPSERT(new_key) via writeRecord.
-                    TapRecordEvent delete = encode(Envelope.delete(row.ts(), row.src(), row.before(), row.schema()), target);
-                    TapRecordEvent upsert = encode(
-                            Envelope.update(row.ts(), row.src(), null, row.after(), row.schema())
-                                    .withRemoved(removedAbsentFromAfter(row)),
-                            target);
-                    targetRows.add(delete);
-                    targetRows.add(upsert);
-                } else {
-                    targetRows.add(encoded);
-                }
-                continue;
-            }
-            TapRecordEvent encoded = encode(row, target);
-            verifyDocumentKeys(identity, row, encoded);
-            targetRows.add(encoded);
+            appendEncodedRow(row, identity, target, targetRows);
         }
         return new EncodedBatch(rowsByTable, logicalRows, keys);
+    }
+
+    private void handleDdlEvent() {
+        if (ddl == DdlPolicy.FAIL) {
+            throw writeFailed(connector.connectorId(),
+                    new IllegalStateException("schema change reached a sink whose ddl policy is fail"));
+        }
+        // ignore: drop the schema change. apply: applying it to the target is a later slice, so drop it too.
+    }
+
+    private void appendEncodedRow(Envelope row, TargetIdentityPlan identity, TargetTable target,
+            List<TapRecordEvent> targetRows) {
+        if (mode == WriteMode.APPEND) {
+            TapRecordEvent encoded = encode(asInsert(row), target);
+            verifyDocumentKeys(identity, row, encoded);
+            targetRows.add(encoded);
+            return;
+        }
+        if (target != null && target.matchFields() != null && row.op() == Op.UPDATE) {
+            appendMatchKeyUpdate(row, identity, target, targetRows);
+            return;
+        }
+        TapRecordEvent encoded = encode(row, target);
+        verifyDocumentKeys(identity, row, encoded);
+        targetRows.add(encoded);
+    }
+
+    private void appendMatchKeyUpdate(Envelope row, TargetIdentityPlan identity, TargetTable target,
+            List<TapRecordEvent> targetRows) {
+        if (!target.uniqueMatchKey()) {
+            if (selectedDocumentKey(target)) {
+                requireImmutableDocumentId(target, row);
+            }
+            // Non-unique match fields upsert strictly by after; never filter or delete by before.
+            Envelope upsert = Envelope.update(row.ts(), row.src(), null, row.after(), row.schema())
+                    .withRemoved(removedAbsentFromAfter(row));
+            TapRecordEvent encoded = encode(upsert, target);
+            verifyDocumentKeys(identity, row, encoded);
+            targetRows.add(encoded);
+            return;
+        }
+        TapRecordEvent encoded = encode(row, target);
+        verifyDocumentKeys(identity, row, encoded);
+        if (encoded instanceof TapUpdateRecordEvent update && matchFieldsChanged(target, update)) {
+            // Split provably unique key changes into DELETE(old_key) + UPSERT(new_key) via writeRecord.
+            TapRecordEvent delete = encode(Envelope.delete(row.ts(), row.src(), row.before(), row.schema()), target);
+            TapRecordEvent upsert = encode(
+                    Envelope.update(row.ts(), row.src(), null, row.after(), row.schema())
+                            .withRemoved(removedAbsentFromAfter(row)),
+                    target);
+            targetRows.add(delete);
+            targetRows.add(upsert);
+        } else {
+            targetRows.add(encoded);
+        }
     }
 
     private static boolean documentIdentity(TargetIdentityPlan identity) {
@@ -433,19 +449,7 @@ final class PdkSinkWriter implements SinkWriter {
         for (Map.Entry<String, List<TapRecordEvent>> entry : rowsByTable.entrySet()) {
             List<TapRecordEvent> rows = entry.getValue();
             TargetTable target = projectedTarget(entry.getKey(), targets.get(entry.getKey()));
-            TapTable table;
-            if (target == null) {
-                table = TargetTapTable.bare(rows.get(0).getTableId());
-                preparation.prepareForWrite(null, table);
-            } else {
-                var models = tableModel(entry.getKey(), target);
-                table = models.write();
-                if (target.hasDeferredDecimal()) {
-                    prepareDeferredTarget(entry.getKey(), target, models.structure());
-                } else {
-                    preparation.prepareForWrite(target, models.structure());
-                }
-            }
+            TapTable table = prepareTableForWrite(entry.getKey(), target, rows);
             if (target != null) {
                 // The connector receives both a table model and record events; its write path may
                 // route by the event table id, so both must name the resolved target collection.
@@ -515,8 +519,8 @@ final class PdkSinkWriter implements SinkWriter {
             if (oldVal == null || newVal == null) {
                 if (selectedUniqueDocumentKey(target)) {
                     throw new TapstateException(ConnectorError.TARGET_IDENTITY_CHECK_FAILED,
-                            Map.of("connector", connector.connectorId(), "table", target.name(),
-                                    "detail", "missing match_fields value for field " + field), null);
+                            Map.of(PARAM_CONNECTOR, connector.connectorId(), "table", target.name(),
+                                    PARAM_DETAIL, "missing match_fields value for field " + field), null);
                 }
                 return false;
             }
@@ -566,7 +570,7 @@ final class PdkSinkWriter implements SinkWriter {
         if (!changesId && (row.op() == Op.DELETE || row.removed().isEmpty()
                 || row.removed().stream().noneMatch(field -> field.equals("_id") || field.startsWith("_id.")))) return;
         throw new TapstateException(ConnectorError.TARGET_IDENTITY_CHECK_FAILED, Map.of(
-                "connector", connector.connectorId(), "table", target.name(), "detail", "cannot change or remove immutable _id"), null);
+                PARAM_CONNECTOR, connector.connectorId(), "table", target.name(), PARAM_DETAIL, "cannot change or remove immutable _id"), null);
     }
 
     /** A BSON document's field order is part of its identity, including documents nested inside it. */
@@ -610,7 +614,22 @@ final class PdkSinkWriter implements SinkWriter {
         if(cause instanceof Error invariant)throw invariant;
         if(cause instanceof PdkSinkPreparations.HostInvariant host)throw host.original;
         return new TapstateException(ConnectorError.WRITE_FAILED,
-                Map.of("connector", connectorId, "detail", detail(cause)), cause);
+                Map.of(PARAM_CONNECTOR, connectorId, PARAM_DETAIL, detail(cause)), cause);
+    }
+
+    private TapTable prepareTableForWrite(String stream, TargetTable target, List<TapRecordEvent> rows) throws Throwable {
+        if (target == null) {
+            TapTable bare = TargetTapTable.bare(rows.get(0).getTableId());
+            preparation.prepareForWrite(null, bare);
+            return bare;
+        }
+        var models = tableModel(stream, target);
+        if (target.hasDeferredDecimal()) {
+            prepareDeferredTarget(stream, target, models.structure());
+        } else {
+            preparation.prepareForWrite(target, models.structure());
+        }
+        return models.write();
     }
 
     private static String detail(Throwable t) {

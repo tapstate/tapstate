@@ -95,14 +95,28 @@ public final class JsOutputAnalysis {
             "getHours", "getUTCHours", "getMinutes", "getUTCMinutes", "getSeconds", "getUTCSeconds",
             "getMilliseconds", "getUTCMilliseconds", "getTimezoneOffset"
     );
+    private static final String M_FLAT_MAP = "flatMap";
+    private static final String M_TO_SORTED = "toSorted";
+    private static final String M_FIND_LAST = "findLast";
+    private static final String M_VALUE_OF = "valueOf";
+    private static final String M_REDUCE = "reduce";
+    private static final String M_REDUCE_RIGHT = "reduceRight";
+    private static final String M_FOR_EACH = "forEach";
+    private static final String M_SPLICE = "splice";
+    private static final String M_UNSHIFT = "unshift";
+    private static final String JS_STRING = "String";
+    private static final String JS_NUMBER = "Number";
+    private static final String JS_BOOLEAN = "Boolean";
+    private static final String FIN_PREFIX = ":fin:";
+
     private static final Set<String> PURE_ARRAY_METHODS = Set.of(
-            "split", "map", "filter", "flat", "flatMap", "toReversed", "toSorted", "toSpliced"
+            "split", "map", "filter", "flat", M_FLAT_MAP, "toReversed", M_TO_SORTED, "toSpliced"
     );
     private static final Set<String> PURE_UNKNOWN_METHODS = Set.of(
-            "find", "findLast", "reduce", "reduceRight", "match", "exec", "valueOf", "forEach"
+            "find", M_FIND_LAST, M_REDUCE, M_REDUCE_RIGHT, "match", "exec", M_VALUE_OF, M_FOR_EACH
     );
     private static final Set<String> MUTATING_ARRAY_METHODS = Set.of(
-            "push", "pop", "shift", "unshift", "splice", "sort", "reverse", "fill", "copyWithin"
+            "push", "pop", "shift", M_UNSHIFT, M_SPLICE, "sort", "reverse", "fill", "copyWithin"
     );
     private static final Set<String> MATH_METHODS = Set.of(
             "abs", "acos", "acosh", "asin", "asinh", "atan", "atan2", "atanh", "cbrt", "ceil",
@@ -118,14 +132,66 @@ public final class JsOutputAnalysis {
             "EPSILON", "NaN", "POSITIVE_INFINITY", "NEGATIVE_INFINITY"
     );
     private static final Set<String> CALLBACK_METHODS = Set.of(
-            "map", "filter", "forEach", "find", "findLast", "findIndex", "findLastIndex",
-            "some", "every", "flatMap", "reduce", "reduceRight", "sort", "toSorted"
+            "map", "filter", M_FOR_EACH, "find", M_FIND_LAST, "findIndex", "findLastIndex",
+            "some", "every", M_FLAT_MAP, M_REDUCE, M_REDUCE_RIGHT, "sort", M_TO_SORTED
     );
+    private static final String BEFORE = "before";
+    private static final String AFTER = "after";
+    private static final String LENGTH = "length";
+    private static final String UNDEFINED = "undefined";
+    private static final String ERR_TOO_MANY_PATHS = "too many JavaScript model paths";
+    private static final String ERR_EVENT_ALIAS_IN_IMAGE = "storing event or image reference inside a row image";
+    private static final String ERR_COERCION_HOOK = "custom coercion method on object: ";
+    private static final Set<String> RECORD_META_KEYS = Set.of("op", "src", "ts", "schema");
+    private static final Set<TokenType> UNARY_NUMERIC_OPS = Set.of(TokenType.ADD, TokenType.SUB, TokenType.BIT_NOT);
+    private static final Set<TokenType> INC_DEC_OPS = Set.of(
+            TokenType.INCPREFIX, TokenType.INCPOSTFIX, TokenType.DECPREFIX, TokenType.DECPOSTFIX
+    );
+    private static final Set<TokenType> COMMA_OPS = Set.of(TokenType.COMMARIGHT, TokenType.COMMALEFT);
+    private static final Set<TokenType> ASSIGN_PLAIN_OPS = Set.of(TokenType.ASSIGN, TokenType.ASSIGN_INIT);
+    private static final Set<TokenType> LOGICAL_ASSIGN_OPS = Set.of(
+            TokenType.ASSIGN_AND, TokenType.ASSIGN_OR, TokenType.ASSIGN_NULLCOAL
+    );
+    private static final Set<TokenType> EQUALITY_OPS = Set.of(
+            TokenType.EQ_STRICT, TokenType.NE_STRICT, TokenType.EQ, TokenType.NE
+    );
+    private static final Set<TokenType> RELATIONAL_OPS = Set.of(
+            TokenType.LT, TokenType.LE, TokenType.GT, TokenType.GE, TokenType.IN, TokenType.INSTANCEOF
+    );
+    private static final Set<TokenType> BINARY_NUMERIC_OPS = Set.of(
+            TokenType.SUB, TokenType.MUL, TokenType.DIV, TokenType.MOD, TokenType.EXP,
+            TokenType.BIT_AND, TokenType.BIT_OR, TokenType.BIT_XOR, TokenType.SHL, TokenType.SAR, TokenType.SHR
+    );
+    private static final Set<TokenType> SPREAD_ELEMENT_OPS = Set.of(TokenType.SPREAD_ARRAY, TokenType.SPREAD_OBJECT);
+    private static final Set<String> BUILTIN_CONSTRUCTORS = Set.of(
+            "Object", "Array", "Date", "RegExp", "Error", "Map", "Set", JS_STRING, JS_NUMBER, JS_BOOLEAN
+    );
+    private static final Set<String> ALLOWED_NEW_CONSTRUCTORS = Set.of(
+            "Date", "RegExp", "Error", "TypeError", "RangeError"
+    );
+    private static final Set<String> NUMBER_BOOL_METHODS = Set.of(
+            "isNaN", "isFinite", "isInteger", "isSafeInteger"
+    );
+    private static final Set<String> NUMBER_PARSE_METHODS = Set.of("parseInt", "parseFloat");
+    private static final Set<String> DATE_PARSE_METHODS = Set.of("parse", "UTC");
+    private static final Set<String> SPREAD_RECEIVER_METHODS = Set.of("push", M_UNSHIFT, "concat");
+    private static final Set<String> MUTATING_INSERT_METHODS = Set.of("push", M_UNSHIFT, "fill", M_SPLICE);
+    private static final Set<TapstateType> CONTAINER_TYPES = Set.of(
+            TapstateType.MAP, TapstateType.ARRAY, TapstateType.JSON
+    );
+    private static final Set<TapstateType> NESTED_READ_TYPES = Set.of(
+            TapstateType.MAP, TapstateType.ARRAY, TapstateType.JSON, TapstateType.UNKNOWN
+    );
+    private static final Set<TapstateType> NESTED_ASSIGN_KEEP_TYPES = Set.of(
+            TapstateType.STRING, TapstateType.BOOLEAN, TapstateType.MAP, TapstateType.ARRAY, TapstateType.JSON
+    );
+    private static final Set<TapstateType> LENGTH_VALUE_TYPES = Set.of(TapstateType.STRING, TapstateType.ARRAY);
+
     private static final Set<String> OPTIONAL_CALLBACK_ARG_METHODS = Set.of(
-            "replace", "replaceAll", "sort", "toSorted"
+            "replace", "replaceAll", "sort", M_TO_SORTED
     );
     private static final Set<String> COERCION_HOOKS = Set.of(
-            "toString", "valueOf", "toJSON", "toLocaleString"
+            "toString", M_VALUE_OF, "toJSON", "toLocaleString"
     );
 
     @FunctionalInterface
@@ -350,16 +416,36 @@ public final class JsOutputAnalysis {
         return result;
     }
 
-    private sealed interface Binding {}
-    private record RecordRef() implements Binding {}
-    private record ContextRef() implements Binding {}
-    private record ImageRef(String image) implements Binding {}
-    private record NestedFieldRef(String image, String rootField, boolean root, boolean nonNull) implements Binding {}
-    private record FunctionRef(FunctionNode node, Function meta, boolean topLevel) implements Binding {}
-    private record AmbiguousRef() implements Binding {}
+    private sealed interface Binding {
+        default boolean alwaysTruthy() { return true; }
+        default boolean isEventAlias() { return false; }
+        default boolean isLiveAlias() { return isEventAlias(); }
+    }
+    private record RecordRef() implements Binding {
+        @Override public boolean isEventAlias() { return true; }
+    }
+    private record ContextRef() implements Binding {
+        @Override public boolean isEventAlias() { return true; }
+    }
+    private record ImageRef(String image) implements Binding {
+        @Override public boolean alwaysTruthy() { return false; }
+        @Override public boolean isEventAlias() { return true; }
+    }
+    private record NestedFieldRef(String image, String rootField, boolean root, boolean nonNull) implements Binding {
+        @Override public boolean alwaysTruthy() { return false; }
+        @Override public boolean isLiveAlias() { return true; }
+    }
+    private record FunctionRef(FunctionNode node, Function meta, boolean topLevel) implements Binding {
+        @Override public boolean isLiveAlias() { return true; }
+    }
+    private record AmbiguousRef() implements Binding {
+        @Override public boolean alwaysTruthy() { return false; }
+        @Override public boolean isEventAlias() { return true; }
+    }
     private record ValueRef(Field field, String stringValue, Boolean boolValue, Double numberValue,
             NullKind nullKind) implements Binding {
         boolean nullOrUndefined() { return nullKind != NullKind.NONE; }
+        @Override public boolean alwaysTruthy() { return false; }
     }
 
     /** Local JS object literal shape plus tracked non-primitive property references. */
@@ -388,6 +474,8 @@ public final class JsOutputAnalysis {
             this.validMetadata = validMetadata;
             this.frozen = frozen;
         }
+
+        @Override public boolean isEventAlias() { return true; }
     }
 
     /** Fresh local array that tracks element references without severing object identity. */
@@ -432,16 +520,16 @@ public final class JsOutputAnalysis {
 
         Shape image(String name) {
             return switch (name) {
-                case "before" -> before;
-                case "after" -> after;
+                case BEFORE -> before;
+                case AFTER -> after;
                 default -> throw unsupported("unsupported event member");
             };
         }
 
         void setImage(String name, Shape value) {
             switch (name) {
-                case "before" -> before = value;
-                case "after" -> after = value;
+                case BEFORE -> before = value;
+                case AFTER -> after = value;
                 default -> throw unsupported("unsupported event member");
             }
         }
@@ -595,101 +683,40 @@ public final class JsOutputAnalysis {
     }
 
     private static boolean hasLiveAlias(Binding binding) {
-        return hasLiveAlias(binding, new IdentityHashMap<>());
-    }
-
-    private static boolean hasLiveAlias(Binding binding, IdentityHashMap<Binding, Boolean> seen) {
-        if (binding == null || seen.put(binding, Boolean.TRUE) != null) return false;
-        if (binding instanceof RecordRef || binding instanceof ContextRef || binding instanceof ImageRef
-                || binding instanceof NestedFieldRef || binding instanceof FunctionRef
-                || binding instanceof AmbiguousRef || binding instanceof RecordCopyRef) {
-            return true;
-        }
-        if (binding instanceof ObjectShapeRef obj) {
-            for (var v : obj.refProps.values()) {
-                if (hasLiveAlias(v, seen)) return true;
-            }
-            for (var v : obj.shape.aliases.values()) {
-                if (hasLiveAlias(v, seen)) return true;
-            }
-            return false;
-        }
-        if (binding instanceof FreshArrayRef arr) {
-            return hasLiveAlias(arr.elementAlias, seen);
-        }
-        return false;
+        return anyReachable(binding, Binding::isLiveAlias);
     }
 
     private static boolean containsEventAlias(Binding binding) {
-        return containsEventAlias(binding, new IdentityHashMap<>());
-    }
-
-    private static boolean containsEventAlias(Binding binding, IdentityHashMap<Binding, Boolean> seen) {
-        if (binding == null || seen.put(binding, Boolean.TRUE) != null) return false;
-        if (binding instanceof RecordRef || binding instanceof ContextRef || binding instanceof ImageRef
-                || binding instanceof AmbiguousRef || binding instanceof RecordCopyRef) {
-            return true;
-        }
-        if (binding instanceof ObjectShapeRef obj) {
-            for (var v : obj.refProps.values()) {
-                if (containsEventAlias(v, seen)) return true;
-            }
-            for (var v : obj.shape.aliases.values()) {
-                if (containsEventAlias(v, seen)) return true;
-            }
-            return false;
-        }
-        if (binding instanceof FreshArrayRef arr) {
-            return containsEventAlias(arr.elementAlias, seen);
-        }
-        return false;
+        return anyReachable(binding, Binding::isEventAlias);
     }
 
     private static boolean containsNestedAlias(Binding binding) {
-        return containsNestedAlias(binding, new IdentityHashMap<>());
-    }
-
-    private static boolean containsNestedAlias(Binding binding, IdentityHashMap<Binding, Boolean> seen) {
-        if (binding == null || seen.put(binding, Boolean.TRUE) != null) return false;
-        if (binding instanceof NestedFieldRef) return true;
-        if (binding instanceof ObjectShapeRef obj) {
-            for (var v : obj.refProps.values()) {
-                if (containsNestedAlias(v, seen)) return true;
-            }
-            for (var v : obj.shape.aliases.values()) {
-                if (containsNestedAlias(v, seen)) return true;
-            }
-            return false;
-        }
-        if (binding instanceof FreshArrayRef arr) {
-            return containsNestedAlias(arr.elementAlias, seen);
-        }
-        return false;
+        return anyReachable(binding, NestedFieldRef.class::isInstance);
     }
 
     private static boolean containsForeignNestedAlias(Binding binding, String image, String rootField) {
-        return containsForeignNestedAlias(binding, image, rootField, new IdentityHashMap<>());
+        return anyReachable(binding, b -> b instanceof NestedFieldRef n
+                && (!n.image().equals(image) || !n.rootField().equals(rootField)));
     }
 
-    private static boolean containsForeignNestedAlias(Binding binding, String image, String rootField,
+    private static boolean anyReachable(Binding binding, java.util.function.Predicate<Binding> match) {
+        return anyReachable(binding, match, new IdentityHashMap<>());
+    }
+
+    private static boolean anyReachable(Binding binding, java.util.function.Predicate<Binding> match,
             IdentityHashMap<Binding, Boolean> seen) {
         if (binding == null || seen.put(binding, Boolean.TRUE) != null) return false;
-        if (binding instanceof NestedFieldRef nested) {
-            return !nested.image().equals(image) || !nested.rootField().equals(rootField);
-        }
+        if (match.test(binding)) return true;
         if (binding instanceof ObjectShapeRef obj) {
             for (var v : obj.refProps.values()) {
-                if (containsForeignNestedAlias(v, image, rootField, seen)) return true;
+                if (anyReachable(v, match, seen)) return true;
             }
             for (var v : obj.shape.aliases.values()) {
-                if (containsForeignNestedAlias(v, image, rootField, seen)) return true;
+                if (anyReachable(v, match, seen)) return true;
             }
             return false;
         }
-        if (binding instanceof FreshArrayRef arr) {
-            return containsForeignNestedAlias(arr.elementAlias, image, rootField, seen);
-        }
-        return false;
+        return binding instanceof FreshArrayRef arr && anyReachable(arr.elementAlias, match, seen);
     }
 
     private static boolean bindingsMergeCompatible(Binding left, Binding right, Set<IdentityPair> seen) {
@@ -802,12 +829,10 @@ public final class JsOutputAnalysis {
             return new NestedFieldRef(a.image(), a.rootField(), a.root() && b.root(), a.nonNull() && b.nonNull());
         }
         if (left instanceof NestedFieldRef a && !hasLiveAlias(right)) {
-            boolean rightNonNull = !(right instanceof ValueRef vr) || (!vr.nullOrUndefined() && vr.field().nulls() == Nulls.NON_NULL);
-            return new NestedFieldRef(a.image(), a.rootField(), false, a.nonNull() && rightNonNull);
+            return joinNestedWithPure(a, right);
         }
         if (right instanceof NestedFieldRef b && !hasLiveAlias(left)) {
-            boolean leftNonNull = !(left instanceof ValueRef vr) || (!vr.nullOrUndefined() && vr.field().nulls() == Nulls.NON_NULL);
-            return new NestedFieldRef(b.image(), b.rootField(), false, b.nonNull() && leftNonNull);
+            return joinNestedWithPure(b, left);
         }
         if (hasLiveAlias(left) || hasLiveAlias(right)) {
             return AMBIGUOUS_REF;
@@ -815,6 +840,12 @@ public final class JsOutputAnalysis {
         var lf = pureFieldOf(left);
         var rf = pureFieldOf(right);
         return new ValueRef(join(lf, rf, false), null, null, null, NullKind.NONE);
+    }
+
+    private static NestedFieldRef joinNestedWithPure(NestedFieldRef nested, Binding pure) {
+        boolean pureNonNull = !(pure instanceof ValueRef vr)
+                || (!vr.nullOrUndefined() && vr.field().nulls() == Nulls.NON_NULL);
+        return new NestedFieldRef(nested.image(), nested.rootField(), false, nested.nonNull() && pureNonNull);
     }
 
     private static boolean isTrackedPropValue(Binding binding) {
@@ -901,7 +932,7 @@ public final class JsOutputAnalysis {
         return true;
     }
 
-    private record Function(String record, String context, boolean filter, boolean helper,
+    private record Function(String recordParam, String context, boolean filter, boolean helper,
             List<String> params, Set<String> bindings, Map<String, FunctionRef> localFunctions) {
         static Function of(FunctionNode function, boolean filter, boolean helper) {
             var paramNodes = function.getParameters();
@@ -912,7 +943,7 @@ public final class JsOutputAnalysis {
                 if (!names.add(param.getName())) throw unsupported("duplicate parameters");
                 params.add(param.getName());
             }
-            String record = helper || params.isEmpty() ? null : params.getFirst();
+            String recordParam = helper || params.isEmpty() ? null : params.getFirst();
             String context = helper || filter || params.size() < 2 ? null : params.get(1);
             var localFunctions = new LinkedHashMap<String, FunctionRef>();
             // Collect hoisted and local declarations within this function without descending into nested functions.
@@ -921,19 +952,16 @@ public final class JsOutputAnalysis {
                     return false;
                 }
 
-                @Override public boolean enterVarNode(VarNode var) {
-                    if (var.isFunctionDeclaration() && var.getInit() instanceof FunctionNode nested
+                @Override public boolean enterVarNode(VarNode varNode) {
+                    if (varNode.isFunctionDeclaration() && varNode.getInit() instanceof FunctionNode nested
                             && nested.hasSimpleParameterList() && !nested.isAsync() && !nested.isGenerator()) {
-                        String name = var.getName().getName();
+                        String name = varNode.getName().getName();
                         names.add(name);
                         localFunctions.put(name, new FunctionRef(nested, Function.of(nested, false, true), false));
                         return false;
                     }
-                    if (var.getName() != null) {
-                        names.add(var.getName().getName());
-                    }
-                    if (var.isDestructuring() && var.getInit() instanceof BinaryNode assign && assign.isAssignment()) {
-                        collectPatternNames(assign.getLhs(), names);
+                    if (varNode.getName() != null) {
+                        names.add(varNode.getName().getName());
                     }
                     return true;
                 }
@@ -943,7 +971,7 @@ public final class JsOutputAnalysis {
                     return true;
                 }
             });
-            return new Function(record, context, filter, helper, List.copyOf(params), Set.copyOf(names),
+            return new Function(recordParam, context, filter, helper, List.copyOf(params), Set.copyOf(names),
                     Map.copyOf(localFunctions));
         }
 
@@ -964,13 +992,9 @@ public final class JsOutputAnalysis {
                 }
             } else if (pattern instanceof LiteralNode<?> lit && lit.isArray()) {
                 for (var elem : lit.getElementExpressions()) {
-                    if (elem instanceof UnaryNode u && (u.isTokenType(TokenType.SPREAD_ARRAY) || u.isTokenType(TokenType.SPREAD_OBJECT))) {
-                        collectPatternNames(u.getExpression(), names);
-                    } else {
-                        collectPatternNames(elem, names);
-                    }
+                    collectPatternNames(elem, names);
                 }
-            } else if (pattern instanceof UnaryNode u && (u.isTokenType(TokenType.SPREAD_ARRAY) || u.isTokenType(TokenType.SPREAD_OBJECT))) {
+            } else if (pattern instanceof UnaryNode u && SPREAD_ELEMENT_OPS.contains(u.tokenType())) {
                 collectPatternNames(u.getExpression(), names);
             }
         }
@@ -1020,8 +1044,8 @@ public final class JsOutputAnalysis {
         var dummyFn = new Function(null, null, false, true, List.of(), Set.of(), Map.of());
         var dummyPath = new Path(null, null);
         dummyPath.bindings.putAll(helpers);
-        for (var var : topLevelVars) {
-            applyVar(var, dummyPath, dummyFn);
+        for (var varNode : topLevelVars) {
+            applyVar(varNode, dummyPath, dummyFn);
         }
         var result = new HashMap<String, Binding>();
         var seen = new IdentityHashMap<Binding, Boolean>();
@@ -1044,7 +1068,7 @@ public final class JsOutputAnalysis {
         path.bindings.putAll(helpers);
         path.bindings.putAll(topLevel);
         path.bindings.putAll(fn.localFunctions());
-        if (fn.record() != null) path.bindings.put(fn.record(), RECORD_REF);
+        if (fn.recordParam() != null) path.bindings.put(fn.recordParam(), RECORD_REF);
         if (fn.context() != null) path.bindings.put(fn.context(), CONTEXT_REF);
     }
 
@@ -1099,7 +1123,7 @@ public final class JsOutputAnalysis {
                 popShadowScope(path, scopeId, blockScopedNames);
             }
             var merged = mergePaths(out);
-            if (merged.size() > MAX_PATHS) throw limit("too many JavaScript model paths");
+            if (merged.size() > MAX_PATHS) throw limit(ERR_TOO_MANY_PATHS);
             return merged;
         }
         return walkStatementList(statements, paths, fn);
@@ -1108,13 +1132,8 @@ public final class JsOutputAnalysis {
     private static Set<String> collectBlockScopedNames(List<Statement> statements) {
         var names = new LinkedHashSet<String>();
         for (var statement : statements) {
-            if (statement instanceof VarNode var && var.isBlockScoped()) {
-                if (var.getName() != null) {
-                    names.add(var.getName().getName());
-                }
-                if (var.isDestructuring() && var.getInit() instanceof BinaryNode assign && assign.isAssignment()) {
-                    Function.collectPatternNames(assign.getLhs(), names);
-                }
+            if (statement instanceof VarNode varNode && varNode.isBlockScoped() && varNode.getName() != null) {
+                names.add(varNode.getName().getName());
             }
         }
         return names;
@@ -1145,11 +1164,11 @@ public final class JsOutputAnalysis {
                 }
                 if (next.size() > MAX_PATHS) {
                     next = new ArrayList<>(mergePaths(next));
-                    if (next.size() > MAX_PATHS) throw limit("too many JavaScript model paths");
+                    if (next.size() > MAX_PATHS) throw limit(ERR_TOO_MANY_PATHS);
                 }
             }
             paths = mergePaths(next);
-            if (paths.size() > MAX_PATHS) throw limit("too many JavaScript model paths");
+            if (paths.size() > MAX_PATHS) throw limit(ERR_TOO_MANY_PATHS);
         }
         return paths;
     }
@@ -1187,7 +1206,7 @@ public final class JsOutputAnalysis {
                 caseMatches[i] = Truth.FALSE;
             } else {
                 var caseVal = eval(test, path, fn);
-                Truth match = strictConstantEqual(selector, caseVal, path);
+                Truth match = compareBindings(selector, caseVal, true, path);
                 caseMatches[i] = match;
                 if (match == Truth.TRUE) {
                     if (definiteMatch == -1) definiteMatch = i;
@@ -1223,7 +1242,7 @@ public final class JsOutputAnalysis {
                 results.addAll(runSwitchFrom(cases, i, fork(path), fn));
                 if (results.size() > MAX_PATHS) {
                     results = new ArrayList<>(mergePaths(results));
-                    if (results.size() > MAX_PATHS) throw limit("too many JavaScript model paths");
+                    if (results.size() > MAX_PATHS) throw limit(ERR_TOO_MANY_PATHS);
                 }
                 if (i == definiteMatch) break;
             }
@@ -1233,34 +1252,6 @@ public final class JsOutputAnalysis {
             if (scopeId >= 0) popShadowScope(out, scopeId, switchScopedNames);
         }
         return mergePaths(results);
-    }
-
-    private Truth strictConstantEqual(Binding lhs, Binding rhs, Path path) {
-        if (lhs instanceof ValueRef lv && rhs instanceof ValueRef rv) {
-            if (lv.stringValue() != null && rv.stringValue() != null) {
-                return Truth.of(lv.stringValue().equals(rv.stringValue()));
-            }
-            if (lv.boolValue() != null && rv.boolValue() != null) {
-                return Truth.of(lv.boolValue().equals(rv.boolValue()));
-            }
-            if (lv.numberValue() != null && rv.numberValue() != null) {
-                return Truth.of(lv.numberValue().doubleValue() == rv.numberValue().doubleValue());
-            }
-        }
-        NullKind lk = nullKindOf(lhs, path);
-        NullKind rk = nullKindOf(rhs, path);
-        if (lk != NullKind.NONE && rk != NullKind.NONE) {
-            if ((lk == NullKind.NULL && rk == NullKind.NULL) || (lk == NullKind.UNDEFINED && rk == NullKind.UNDEFINED)) {
-                return Truth.TRUE;
-            }
-            if ((lk == NullKind.NULL && rk == NullKind.UNDEFINED) || (lk == NullKind.UNDEFINED && rk == NullKind.NULL)) {
-                return Truth.FALSE;
-            }
-        } else if ((lk != NullKind.NONE && isDefinitelyNonNull(rhs, path))
-                || (rk != NullKind.NONE && isDefinitelyNonNull(lhs, path))) {
-            return Truth.FALSE;
-        }
-        return Truth.UNKNOWN;
     }
 
     private List<Path> runSwitchFrom(List<CaseNode> cases, int startIndex, Path entry, Function fn) {
@@ -1456,9 +1447,9 @@ public final class JsOutputAnalysis {
                 var savedDeferred = p.deferredReturn;
                 var savedVerdict = p.filterVerdict;
                 int finId = nextScopeId++;
-                String finBeforeKey = ":fin:" + finId + ":b";
-                String finAfterKey = ":fin:" + finId + ":a";
-                String finRetKey = ":fin:" + finId + ":r";
+                String finBeforeKey = FIN_PREFIX + finId + ":b";
+                String finAfterKey = FIN_PREFIX + finId + ":a";
+                String finRetKey = FIN_PREFIX + finId + ":r";
                 boolean pinnedDeferred = savedDeferred != null && !savedDeferred.recordRef();
                 if (pinnedDeferred) {
                     if (savedDeferred.before() != null) p.bindings.put(finBeforeKey, savedDeferred.before());
@@ -1536,8 +1527,8 @@ public final class JsOutputAnalysis {
                 path.deferredReturn = null;
             }
             path.ended = true;
-        } else if (statement instanceof VarNode var) {
-            applyVar(var, path, fn);
+        } else if (statement instanceof VarNode varNode) {
+            applyVar(varNode, path, fn);
         } else if (statement instanceof ExpressionStatement expr) {
             evalStatementExpression(expr.getExpression(), path, fn);
         } else if (statement instanceof BreakNode brk) {
@@ -1554,31 +1545,26 @@ public final class JsOutputAnalysis {
         }
     }
 
-    private void applyVar(VarNode var, Path path, Function fn) {
-        if (var.isFunctionDeclaration()) {
-            if (var.getInit() instanceof FunctionNode nested && nested.hasSimpleParameterList()
+    private void applyVar(VarNode varNode, Path path, Function fn) {
+        if (varNode.isFunctionDeclaration()) {
+            if (varNode.getInit() instanceof FunctionNode nested && nested.hasSimpleParameterList()
                     && !nested.isAsync() && !nested.isGenerator()) {
-                path.bindings.put(var.getName().getName(),
+                path.bindings.put(varNode.getName().getName(),
                         new FunctionRef(nested, Function.of(nested, false, true), false));
                 return;
             }
             throw unsupported("unsupported nested function declaration");
         }
-        if (var.isDestructuring()) {
-            if (var.getInit() == null && var.getName() != null) {
+        if (varNode.isDestructuring()) {
+            if (varNode.getInit() == null && varNode.getName() != null) {
                 // GraalJS splits destructuring declarations into per-binding VarNodes followed by ASSIGN_INIT.
-                path.bindings.put(var.getName().getName(), UNDEFINED_VAL);
-                return;
-            }
-            if (var.getInit() instanceof BinaryNode assign && assign.isAssignment()) {
-                var rhs = eval(assign.getRhs(), path, fn);
-                bindPattern(assign.getLhs(), rhs, path, fn, true);
+                path.bindings.put(varNode.getName().getName(), UNDEFINED_VAL);
                 return;
             }
             throw unsupported("unsupported destructuring declaration");
         }
-        String name = var.getName().getName();
-        Binding init = var.getInit() == null ? UNDEFINED_VAL : eval(var.getInit(), path, fn);
+        String name = varNode.getName().getName();
+        Binding init = varNode.getInit() == null ? UNDEFINED_VAL : eval(varNode.getInit(), path, fn);
         path.bindings.put(name, init);
     }
 
@@ -1587,12 +1573,7 @@ public final class JsOutputAnalysis {
         if (pattern instanceof IdentNode id) {
             String name = id.getName();
             if (!declaration) {
-                if (!fn.bindings().contains(name) && !path.bindings.containsKey(name)) {
-                    throw unsupported("assignment to undeclared global: " + name);
-                }
-                if (topLevelConstNames.contains(name) && !fn.bindings().contains(name) && !isShadowedByScope(name, path)) {
-                    throw unsupported("reassignment to top-level const: " + name);
-                }
+                checkAssignableIdent(name, path, fn);
             }
             path.bindings.put(name, source == null ? UNDEFINED_VAL : source);
         } else if (pattern instanceof BaseNode && !declaration) {
@@ -1638,13 +1619,8 @@ public final class JsOutputAnalysis {
             }
             for (var elem : arr.getElementExpressions()) {
                 if (elem == null) continue;
-                if (elem instanceof UnaryNode u && (u.isTokenType(TokenType.SPREAD_ARRAY) || u.isTokenType(TokenType.SPREAD_OBJECT))) {
-                    Binding restVal = source instanceof NestedFieldRef nested
-                            ? new NestedFieldRef(nested.image(), nested.rootField(), false, false)
-                            : source instanceof FreshArrayRef fa ? new FreshArrayRef(fa.elementAlias, false)
-                            : source instanceof AmbiguousRef ? AMBIGUOUS_REF
-                            : new FreshArrayRef(UNKNOWN_VAL, false);
-                    bindPattern(u.getExpression(), restVal, path, fn, declaration);
+                if (elem instanceof UnaryNode u && SPREAD_ELEMENT_OPS.contains(u.tokenType())) {
+                    bindPattern(u.getExpression(), arrayRestBinding(source), path, fn, declaration);
                 } else {
                     bindPattern(elem, elementOf(source), path, fn, declaration);
                 }
@@ -1652,6 +1628,15 @@ public final class JsOutputAnalysis {
         } else {
             throw unsupported("unsupported destructuring target");
         }
+    }
+
+    private static Binding arrayRestBinding(Binding source) {
+        if (source instanceof NestedFieldRef nested) {
+            return new NestedFieldRef(nested.image(), nested.rootField(), false, false);
+        }
+        if (source instanceof FreshArrayRef fa) return new FreshArrayRef(fa.elementAlias, false);
+        if (source instanceof AmbiguousRef) return AMBIGUOUS_REF;
+        return new FreshArrayRef(UNKNOWN_VAL, false);
     }
 
     private Binding buildRestObject(Binding source, Set<String> extracted, boolean dynamicKey, Path path) {
@@ -1703,7 +1688,7 @@ public final class JsOutputAnalysis {
 
     private void evalStatementExpression(Expression expr, Path path, Function fn) {
         expr = unwrap(expr);
-        if (expr instanceof BinaryNode comma && (comma.isTokenType(TokenType.COMMARIGHT) || comma.isTokenType(TokenType.COMMALEFT))) {
+        if (expr instanceof BinaryNode comma && COMMA_OPS.contains(comma.tokenType())) {
             evalStatementExpression(comma.getLhs(), path, fn);
             evalStatementExpression(comma.getRhs(), path, fn);
             return;
@@ -1762,12 +1747,14 @@ public final class JsOutputAnalysis {
         }
         if (expr instanceof IdentNode id) {
             String name = id.getName();
-            if ("undefined".equals(name) && !fn.bindings().contains(name) && !path.bindings.containsKey(name)) {
-                return UNDEFINED_VAL;
-            }
-            if (("NaN".equals(name) || "Infinity".equals(name)) && !fn.bindings().contains(name) && !path.bindings.containsKey(name)) {
-                return new ValueRef(definite(TapstateType.DOUBLE), null, null,
-                        "NaN".equals(name) ? Double.NaN : Double.POSITIVE_INFINITY, NullKind.NONE);
+            if (!isShadowed(name, path, fn)) {
+                if (UNDEFINED.equals(name)) {
+                    return UNDEFINED_VAL;
+                }
+                if ("NaN".equals(name) || "Infinity".equals(name)) {
+                    return new ValueRef(definite(TapstateType.DOUBLE), null, null,
+                            "NaN".equals(name) ? Double.NaN : Double.POSITIVE_INFINITY, NullKind.NONE);
+                }
             }
             var bound = path.bindings.get(name);
             if (bound != null) return bound;
@@ -1831,13 +1818,12 @@ public final class JsOutputAnalysis {
             return new ValueRef(numberField(val), null, null, val, NullKind.NONE);
         }
         if (token == TokenType.NOT) {
-            Truth t = truth(unary.getExpression(), path, fn).negate();
-            Boolean b = t == Truth.TRUE ? Boolean.TRUE : t == Truth.FALSE ? Boolean.FALSE : null;
+            Boolean b = truth(unary.getExpression(), path, fn).negate().toBoolean();
             return new ValueRef(definite(TapstateType.BOOLEAN), null, b, null, NullKind.NONE);
         }
         if (token == TokenType.TYPEOF) {
             var operand = unwrap(unary.getExpression());
-            if (!(operand instanceof IdentNode id && !path.bindings.containsKey(id.getName()) && !fn.bindings().contains(id.getName()))) {
+            if (!(operand instanceof IdentNode id && !isShadowed(id.getName(), path, fn))) {
                 eval(operand, path, fn);
             }
             return new ValueRef(definite(TapstateType.STRING), null, null, null, NullKind.NONE);
@@ -1846,12 +1832,11 @@ public final class JsOutputAnalysis {
             eval(unary.getExpression(), path, fn);
             return UNDEFINED_VAL;
         }
-        if (token == TokenType.ADD || token == TokenType.SUB || token == TokenType.BIT_NOT) {
+        if (UNARY_NUMERIC_OPS.contains(token)) {
             eval(unary.getExpression(), path, fn);
             return new ValueRef(definite(TapstateType.UNKNOWN), null, null, null, NullKind.NONE);
         }
-        if (token == TokenType.INCPREFIX || token == TokenType.INCPOSTFIX
-                || token == TokenType.DECPREFIX || token == TokenType.DECPOSTFIX) {
+        if (INC_DEC_OPS.contains(token)) {
             var target = unwrap(unary.getExpression());
             eval(target, path, fn);
             var numResult = new ValueRef(definite(TapstateType.UNKNOWN), null, null, null, NullKind.NONE);
@@ -1869,11 +1854,11 @@ public final class JsOutputAnalysis {
 
     private Binding evalBinary(BinaryNode binary, Path path, Function fn) {
         var token = binary.tokenType();
-        if (token == TokenType.COMMARIGHT || token == TokenType.COMMALEFT) {
+        if (COMMA_OPS.contains(token)) {
             eval(binary.getLhs(), path, fn);
             return eval(binary.getRhs(), path, fn);
         }
-        if (token == TokenType.ASSIGN || token == TokenType.ASSIGN_INIT) {
+        if (ASSIGN_PLAIN_OPS.contains(token)) {
             var lhs = unwrap(binary.getLhs());
             var rhs = eval(binary.getRhs(), path, fn);
             if (lhs instanceof ObjectNode || (lhs instanceof LiteralNode<?> lit && lit.isArray())) {
@@ -1886,12 +1871,12 @@ public final class JsOutputAnalysis {
         if (binary.isAssignment()) {
             var lhs = unwrap(binary.getLhs());
             var leftVal = eval(lhs, path, fn);
-            if (token == TokenType.ASSIGN_AND || token == TokenType.ASSIGN_OR || token == TokenType.ASSIGN_NULLCOAL) {
+            if (LOGICAL_ASSIGN_OPS.contains(token)) {
                 exploredAlternatives = true;
                 var rightPath = fork(path);
                 var rhs = eval(binary.getRhs(), rightPath, fn);
                 joinTwo(path, rightPath);
-                var joined = joinBinding(stripRetained(leftVal, path), rhs);
+                var joined = joinBinding(stripRetained(leftVal), rhs);
                 assignTarget(lhs, joined, path, fn);
                 return joined;
             }
@@ -1902,62 +1887,17 @@ public final class JsOutputAnalysis {
             assignTarget(lhs, computed, path, fn);
             return computed;
         }
-        if (token == TokenType.AND) {
-            var leftVal = eval(binary.getLhs(), path, fn);
-            Truth leftTruth = truthOfBinding(leftVal, path);
-            if (leftTruth == Truth.FALSE) return leftVal;
-            if (leftTruth == Truth.TRUE) return eval(binary.getRhs(), path, fn);
-            exploredAlternatives = true;
-            var rightPath = fork(path);
-            var rightVal = eval(binary.getRhs(), rightPath, fn);
-            return joinTwoWithValue(path, leftVal, rightPath, rightVal);
-        }
-        if (token == TokenType.OR) {
-            var leftVal = eval(binary.getLhs(), path, fn);
-            Truth leftTruth = truthOfBinding(leftVal, path);
-            if (leftTruth == Truth.TRUE) return leftVal;
-            if (leftTruth == Truth.FALSE) return eval(binary.getRhs(), path, fn);
-            exploredAlternatives = true;
-            var rightPath = fork(path);
-            var rightVal = eval(binary.getRhs(), rightPath, fn);
-            return joinTwoWithValue(path, leftVal, rightPath, rightVal);
+        if (token == TokenType.AND || token == TokenType.OR) {
+            return evalLogicalBinary(binary, token == TokenType.AND, path, fn);
         }
         if (token == TokenType.NULLISHCOALESC) {
-            var leftVal = eval(binary.getLhs(), path, fn);
-            if (isDefinitelyNullOrUndefined(leftVal, path)) {
-                return eval(binary.getRhs(), path, fn);
-            }
-            if (isDefinitelyNonNull(leftVal, path)) {
-                return leftVal;
-            }
-            exploredAlternatives = true;
-            var rightPath = fork(path);
-            var rightVal = eval(binary.getRhs(), rightPath, fn);
-            var rightField = toAssignedField(rightVal, rightPath);
-            boolean nonNull = rightField.nulls() == Nulls.NON_NULL;
-            if (leftVal instanceof NestedFieldRef nested && !hasLiveAlias(rightVal)) {
-                joinTwo(path, rightPath);
-                return new NestedFieldRef(nested.image(), nested.rootField(), false, nonNull);
-            }
-            if (hasLiveAlias(leftVal) || hasLiveAlias(rightVal)
-                    || isTrackedPropValue(leftVal) || isTrackedPropValue(rightVal)) {
-                return joinTwoWithValue(path, leftVal, rightPath, rightVal);
-            }
-            joinTwo(path, rightPath);
-            var leftField = toAssignedField(leftVal, path);
-            var type = leftField.nulls() == Nulls.NULL_ONLY ? rightField.type()
-                    : leftField.type() == rightField.type() ? leftField.type() : TapstateType.UNKNOWN;
-            var nulls = nonNull ? Nulls.NON_NULL : Nulls.MAY_BE_NULL;
-            return new ValueRef(new Field(type, Presence.REQUIRED, nulls, null), null, null, null, NullKind.NONE);
+            return evalNullishCoalesce(binary, path, fn);
         }
-        if (token == TokenType.EQ_STRICT || token == TokenType.NE_STRICT
-                || token == TokenType.EQ || token == TokenType.NE) {
-            Truth t = evalEquality(binary.getLhs(), binary.getRhs(), token, path, fn);
-            Boolean b = t == Truth.TRUE ? Boolean.TRUE : t == Truth.FALSE ? Boolean.FALSE : null;
+        if (EQUALITY_OPS.contains(token)) {
+            Boolean b = evalEquality(binary.getLhs(), binary.getRhs(), token, path, fn).toBoolean();
             return new ValueRef(definite(TapstateType.BOOLEAN), null, b, null, NullKind.NONE);
         }
-        if (token == TokenType.LT || token == TokenType.LE || token == TokenType.GT || token == TokenType.GE
-                || token == TokenType.IN || token == TokenType.INSTANCEOF) {
+        if (RELATIONAL_OPS.contains(token)) {
             eval(binary.getLhs(), path, fn);
             if (token != TokenType.INSTANCEOF || !isKnownBuiltinConstructor(binary.getRhs(), path, fn)) {
                 eval(binary.getRhs(), path, fn);
@@ -1969,15 +1909,57 @@ public final class JsOutputAnalysis {
             var rightVal = eval(binary.getRhs(), path, fn);
             return evalAddResult(leftVal, rightVal, path);
         }
-        if (token == TokenType.SUB || token == TokenType.MUL || token == TokenType.DIV || token == TokenType.MOD
-                || token == TokenType.EXP || token == TokenType.BIT_AND || token == TokenType.BIT_OR
-                || token == TokenType.BIT_XOR || token == TokenType.SHL || token == TokenType.SAR
-                || token == TokenType.SHR) {
+        if (BINARY_NUMERIC_OPS.contains(token)) {
             eval(binary.getLhs(), path, fn);
             eval(binary.getRhs(), path, fn);
             return new ValueRef(definite(TapstateType.UNKNOWN), null, null, null, NullKind.NONE);
         }
         throw unsupported("unsupported binary expression");
+    }
+
+    private Binding evalLogicalBinary(BinaryNode binary, boolean isAnd, Path path, Function fn) {
+        var leftVal = eval(binary.getLhs(), path, fn);
+        Truth leftTruth = truthOfBinding(leftVal, path);
+        Truth shortCircuit = isAnd ? Truth.FALSE : Truth.TRUE;
+        if (leftTruth == shortCircuit) return leftVal;
+        if (leftTruth == shortCircuit.negate()) return eval(binary.getRhs(), path, fn);
+        exploredAlternatives = true;
+        var rightPath = fork(path);
+        var rightVal = eval(binary.getRhs(), rightPath, fn);
+        return joinTwoWithValue(path, leftVal, rightPath, rightVal);
+    }
+
+    private Binding evalNullishCoalesce(BinaryNode binary, Path path, Function fn) {
+        var leftVal = eval(binary.getLhs(), path, fn);
+        if (isDefinitelyNullOrUndefined(leftVal, path)) {
+            return eval(binary.getRhs(), path, fn);
+        }
+        if (isDefinitelyNonNull(leftVal, path)) {
+            return leftVal;
+        }
+        exploredAlternatives = true;
+        var rightPath = fork(path);
+        var rightVal = eval(binary.getRhs(), rightPath, fn);
+        var rightField = toAssignedField(rightVal, rightPath);
+        boolean nonNull = rightField.nulls() == Nulls.NON_NULL;
+        if (leftVal instanceof NestedFieldRef nested && !hasLiveAlias(rightVal)) {
+            joinTwo(path, rightPath);
+            return new NestedFieldRef(nested.image(), nested.rootField(), false, nonNull);
+        }
+        if (hasLiveAlias(leftVal) || hasLiveAlias(rightVal)
+                || isTrackedPropValue(leftVal) || isTrackedPropValue(rightVal)) {
+            return joinTwoWithValue(path, leftVal, rightPath, rightVal);
+        }
+        joinTwo(path, rightPath);
+        var leftField = toAssignedField(leftVal, path);
+        TapstateType type;
+        if (leftField.nulls() == Nulls.NULL_ONLY) {
+            type = rightField.type();
+        } else {
+            type = leftField.type() == rightField.type() ? leftField.type() : TapstateType.UNKNOWN;
+        }
+        var nulls = nonNull ? Nulls.NON_NULL : Nulls.MAY_BE_NULL;
+        return new ValueRef(new Field(type, Presence.REQUIRED, nulls, null), null, null, null, NullKind.NONE);
     }
 
     private Binding evalAddResult(Binding leftVal, Binding rightVal, Path path) {
@@ -1995,27 +1977,48 @@ public final class JsOutputAnalysis {
 
     private boolean isKnownBuiltinConstructor(Expression expr, Path path, Function fn) {
         return expr instanceof IdentNode id && !isShadowed(id.getName(), path, fn)
-                && Set.of("Object", "Array", "Date", "RegExp", "Error", "Map", "Set", "String", "Number", "Boolean").contains(id.getName());
+                && BUILTIN_CONSTRUCTORS.contains(id.getName());
+    }
+
+    private void checkAssignableIdent(String name, Path path, Function fn) {
+        if (!isShadowed(name, path, fn)) {
+            throw unsupported("assignment to undeclared global: " + name);
+        }
+        if (topLevelConstNames.contains(name) && !fn.bindings().contains(name) && !isShadowedByScope(name, path)) {
+            throw unsupported("reassignment to top-level const: " + name);
+        }
+    }
+
+    private static void checkNestedWriteValue(Binding value, NestedFieldRef nested) {
+        if (containsEventAlias(value)) {
+            throw unsupported("storing event or image reference inside a nested field");
+        }
+        if (containsForeignNestedAlias(value, nested.image(), nested.rootField())) {
+            throw unsupported("storing cross-field nested reference inside a nested field");
+        }
+    }
+
+    private static boolean isOptional(BaseNode base) {
+        return base.isOptional() || base.isOptionalChain();
+    }
+
+    private static boolean isOptional(CallNode call) {
+        return call.isOptional() || call.isOptionalChain();
     }
 
     private void assignTarget(Expression lhs, Binding value, Path path, Function fn) {
         lhs = unwrap(lhs);
         if (lhs instanceof IdentNode id) {
             String name = id.getName();
-            if (!fn.bindings().contains(name) && !path.bindings.containsKey(name)) {
-                throw unsupported("assignment to undeclared global: " + name);
-            }
-            if (topLevelConstNames.contains(name) && !fn.bindings().contains(name) && !isShadowedByScope(name, path)) {
-                throw unsupported("reassignment to top-level const: " + name);
-            }
+            checkAssignableIdent(name, path, fn);
             path.bindings.put(name, value);
             return;
         }
-        if (lhs instanceof BaseNode base && !base.isOptional() && !base.isOptionalChain()) {
+        if (lhs instanceof BaseNode base && !isOptional(base)) {
             var owner = eval(base.getBase(), path, fn);
             if (owner instanceof RecordRef) {
                 String prop = staticPropertyName(base, path, fn);
-                if ("before".equals(prop) || "after".equals(prop)) {
+                if (BEFORE.equals(prop) || AFTER.equals(prop)) {
                     path.setImage(prop, toImageShape(value, path));
                     return;
                 }
@@ -2024,24 +2027,19 @@ public final class JsOutputAnalysis {
             if (owner instanceof RecordCopyRef copyRef) {
                 if (copyRef.frozen) throw unsupported("mutation of top-level constant object");
                 String prop = staticPropertyName(base, path, fn);
-                if ("before".equals(prop)) {
+                if (BEFORE.equals(prop)) {
                     copyRef.before = value;
-                    return;
-                }
-                if ("after".equals(prop)) {
+                } else if (AFTER.equals(prop)) {
                     copyRef.after = value;
-                    return;
-                }
-                if ("op".equals(prop) || "src".equals(prop) || "ts".equals(prop) || "schema".equals(prop)) {
+                } else if (prop != null && RECORD_META_KEYS.contains(prop)) {
                     copyRef.validMetadata = false;
-                    return;
                 }
                 return;
             }
             if (owner instanceof ImageRef img) {
                 var shape = requireImage(img.image(), path);
                 if (containsEventAlias(value)) {
-                    throw unsupported("storing event or image reference inside a row image");
+                    throw unsupported(ERR_EVENT_ALIAS_IN_IMAGE);
                 }
                 String prop = staticPropertyName(base, path, fn);
                 if (prop == null) {
@@ -2058,12 +2056,7 @@ public final class JsOutputAnalysis {
             }
             if (owner instanceof NestedFieldRef nested) {
                 var shape = requireImage(nested.image(), path);
-                if (containsEventAlias(value)) {
-                    throw unsupported("storing event or image reference inside a nested field");
-                }
-                if (containsForeignNestedAlias(value, nested.image(), nested.rootField())) {
-                    throw unsupported("storing cross-field nested reference inside a nested field");
-                }
+                checkNestedWriteValue(value, nested);
                 var existing = shape.get(nested.rootField());
                 if (existing == null && !shape.open) {
                     throw unsupported("property write on absent nested field: " + nested.rootField());
@@ -2075,21 +2068,7 @@ public final class JsOutputAnalysis {
             }
             if (owner instanceof ObjectShapeRef objRef) {
                 if (objRef.frozen) throw unsupported("mutation of top-level constant object");
-                String prop = staticPropertyName(base, path, fn);
-                if (prop == null) {
-                    if (isCoercionRisk(value)) throw unsupported("dynamic function or ambiguous property on object");
-                    objRef.shape.invalidate();
-                    if (isTrackedPropValue(value)) {
-                        objRef.refProps.put("*", AMBIGUOUS_REF);
-                    }
-                } else {
-                    if (COERCION_HOOKS.contains(prop) && isCoercionRisk(value)) {
-                        throw unsupported("custom coercion method on object: " + prop);
-                    }
-                    objRef.shape.put(prop, toAssignedField(value, path));
-                    if (isTrackedPropValue(value)) objRef.refProps.put(prop, value);
-                    else objRef.refProps.remove(prop);
-                }
+                putObjectProperty(objRef.shape, objRef.refProps, staticPropertyName(base, path, fn), value, path, true);
                 return;
             }
             if (owner instanceof FreshArrayRef arrRef) {
@@ -2108,7 +2087,7 @@ public final class JsOutputAnalysis {
 
     private void evalDelete(Expression target, Path path, Function fn) {
         target = unwrap(target);
-        if (target instanceof BaseNode base && !base.isOptional() && !base.isOptionalChain()) {
+        if (target instanceof BaseNode base && !isOptional(base)) {
             var owner = eval(base.getBase(), path, fn);
             if (owner instanceof ImageRef img) {
                 var shape = requireImage(img.image(), path);
@@ -2143,8 +2122,7 @@ public final class JsOutputAnalysis {
     }
 
     private static void mutateNestedRoot(Shape shape, String rootField, Field existing) {
-        var type = existing != null && (existing.type() == TapstateType.MAP
-                || existing.type() == TapstateType.ARRAY || existing.type() == TapstateType.JSON)
+        var type = existing != null && CONTAINER_TYPES.contains(existing.type())
                 ? existing.type() : TapstateType.UNKNOWN;
         var presence = existing != null ? existing.presence() : Presence.CONDITIONAL;
         var nulls = existing != null ? existing.nulls() : Nulls.MAY_BE_NULL;
@@ -2152,16 +2130,16 @@ public final class JsOutputAnalysis {
     }
 
     private Binding evalMemberRead(BaseNode base, Path path, Function fn) {
-        if (base instanceof AccessNode access && !access.isOptional() && !access.isOptionalChain()
+        if (base instanceof AccessNode access && !isOptional(access)
                 && unwrap(access.getBase()) instanceof IdentNode ns && !isShadowed(ns.getName(), path, fn)) {
             if ("Math".equals(ns.getName()) && MATH_CONSTANTS.contains(access.getProperty())) {
                 return new ValueRef(definite(TapstateType.DOUBLE), null, null, null, NullKind.NONE);
             }
-            if ("Number".equals(ns.getName()) && NUMBER_CONSTANTS.contains(access.getProperty())) {
+            if (JS_NUMBER.equals(ns.getName()) && NUMBER_CONSTANTS.contains(access.getProperty())) {
                 return new ValueRef(definite(TapstateType.UNKNOWN), null, null, null, NullKind.NONE);
             }
         }
-        boolean optional = base.isOptional() || base.isOptionalChain();
+        boolean optional = isOptional(base);
         var owner = eval(base.getBase(), path, fn);
         if (optional && isDefinitelyNullOrUndefined(owner, path)) {
             return UNDEFINED_VAL;
@@ -2194,7 +2172,7 @@ public final class JsOutputAnalysis {
             var shape = path.image(img.image());
             if (shape == null) {
                 if (optional) return UNDEFINED_VAL;
-                requireImage(img.image(), path);
+                throw absentImage(img.image());
             }
             if (!shape.aliases.isEmpty()) return AMBIGUOUS_REF;
             return UNKNOWN_VAL;
@@ -2202,7 +2180,7 @@ public final class JsOutputAnalysis {
         if (owner instanceof NestedFieldRef nested) {
             if (path.image(nested.image()) == null) {
                 if (optional) return UNDEFINED_VAL;
-                requireImage(nested.image(), path);
+                throw absentImage(nested.image());
             }
             return new NestedFieldRef(nested.image(), nested.rootField(), false, false);
         }
@@ -2227,7 +2205,7 @@ public final class JsOutputAnalysis {
     private Binding readProperty(Binding owner, String prop, boolean optional, Path path) {
         if (owner instanceof RecordRef) {
             return switch (prop) {
-                case "before", "after" -> new ImageRef(prop);
+                case BEFORE, AFTER -> new ImageRef(prop);
                 case "op" -> new ValueRef(definite(TapstateType.STRING), event.op(), null, null, NullKind.NONE);
                 case "ts" -> new ValueRef(new Field(TapstateType.INT64, Presence.REQUIRED, Nulls.MAY_BE_NULL, null), null, null, null, NullKind.NONE);
                 case "src" -> new ValueRef(new Field(TapstateType.STRING, Presence.REQUIRED, Nulls.MAY_BE_NULL, null), null, null, null, NullKind.NONE);
@@ -2237,8 +2215,8 @@ public final class JsOutputAnalysis {
         }
         if (owner instanceof RecordCopyRef copyRef) {
             return switch (prop) {
-                case "before" -> copyRef.before == null ? NULL_VAL : copyRef.before;
-                case "after" -> copyRef.after == null ? NULL_VAL : copyRef.after;
+                case BEFORE -> copyRef.before == null ? NULL_VAL : copyRef.before;
+                case AFTER -> copyRef.after == null ? NULL_VAL : copyRef.after;
                 case "op" -> copyRef.validMetadata
                         ? new ValueRef(definite(TapstateType.STRING), event.op(), null, null, NullKind.NONE)
                         : UNKNOWN_VAL;
@@ -2249,7 +2227,7 @@ public final class JsOutputAnalysis {
             var shape = path.image(img.image());
             if (shape == null) {
                 if (optional) return UNDEFINED_VAL;
-                requireImage(img.image(), path);
+                throw absentImage(img.image());
             }
             var alias = shape.aliases.get(prop);
             if (alias != null) return alias;
@@ -2257,8 +2235,7 @@ public final class JsOutputAnalysis {
             if (input == null) {
                 return shape.open ? UNKNOWN_VAL : UNDEFINED_VAL;
             }
-            if (input.type() == TapstateType.MAP || input.type() == TapstateType.ARRAY
-                    || input.type() == TapstateType.JSON || input.type() == TapstateType.UNKNOWN) {
+            if (NESTED_READ_TYPES.contains(input.type())) {
                 boolean nonNull = input.presence() == Presence.REQUIRED && input.nulls() == Nulls.NON_NULL;
                 return new NestedFieldRef(img.image(), prop, true, nonNull);
             }
@@ -2269,14 +2246,14 @@ public final class JsOutputAnalysis {
             var shape = path.image(nested.image());
             if (shape == null) {
                 if (optional) return UNDEFINED_VAL;
-                requireImage(nested.image(), path);
+                throw absentImage(nested.image());
             }
             var root = shape.get(nested.rootField());
             if (root == null && !shape.open) {
                 if (optional) return UNDEFINED_VAL;
                 throw unsupported("property read on absent nested field: " + nested.rootField());
             }
-            if ("length".equals(prop) && root != null && root.type() == TapstateType.ARRAY && nested.root()) {
+            if (LENGTH.equals(prop) && root != null && root.type() == TapstateType.ARRAY && nested.root()) {
                 return new ValueRef(definite(TapstateType.INT64), null, null, null, NullKind.NONE);
             }
             return new NestedFieldRef(nested.image(), nested.rootField(), false, false);
@@ -2291,7 +2268,7 @@ public final class JsOutputAnalysis {
                     field.nulls() == Nulls.NULL_ONLY ? NullKind.NULL_OR_UNDEFINED : NullKind.NONE);
         }
         if (owner instanceof FreshArrayRef arrRef) {
-            if ("length".equals(prop)) {
+            if (LENGTH.equals(prop)) {
                 return new ValueRef(definite(TapstateType.INT64), null, null, null, NullKind.NONE);
             }
             return arrRef.elementAlias == null ? UNKNOWN_VAL : arrRef.elementAlias;
@@ -2301,7 +2278,7 @@ public final class JsOutputAnalysis {
                 if (optional) return UNDEFINED_VAL;
                 throw unsupported("property read on null or undefined value");
             }
-            if ("length".equals(prop) && (vr.field().type() == TapstateType.STRING || vr.field().type() == TapstateType.ARRAY)) {
+            if (LENGTH.equals(prop) && LENGTH_VALUE_TYPES.contains(vr.field().type())) {
                 return new ValueRef(definite(TapstateType.INT64), null, null, null, NullKind.NONE);
             }
             return UNKNOWN_VAL;
@@ -2332,13 +2309,15 @@ public final class JsOutputAnalysis {
         return null;
     }
 
+    private JsModelParser.Refused absentImage(String image) {
+        // A failure on one alternative cannot describe the behavior of an unvisited alternative.
+        var problem = exploredAlternatives ? Diagnostic.UNSUPPORTED : Diagnostic.ABSENT_IMAGE;
+        return new JsModelParser.Refused(problem, "property access on absent " + image + " image");
+    }
+
     private Shape requireImage(String image, Path path) {
         var shape = path.image(image);
-        if (shape == null) {
-            // A failure on one alternative cannot describe the behavior of an unvisited alternative.
-            var problem = exploredAlternatives ? Diagnostic.UNSUPPORTED : Diagnostic.ABSENT_IMAGE;
-            throw new JsModelParser.Refused(problem, "property access on absent " + image + " image");
-        }
+        if (shape == null) throw absentImage(image);
         return shape;
     }
 
@@ -2357,7 +2336,7 @@ public final class JsOutputAnalysis {
         if (call.isNew()) {
             if (callee instanceof IdentNode id && !isShadowed(id.getName(), path, fn)) {
                 evalArgs(args, path, fn, true);
-                if (Set.of("Date", "RegExp", "Error", "TypeError", "RangeError").contains(id.getName())) {
+                if (ALLOWED_NEW_CONSTRUCTORS.contains(id.getName())) {
                     return new ValueRef(definite(TapstateType.UNKNOWN), null, null, null, NullKind.NONE);
                 }
             }
@@ -2367,7 +2346,7 @@ public final class JsOutputAnalysis {
         // 2. Direct identifier call: String(...), Number(...), Boolean(...), parseInt(...), helper(...)
         if (callee instanceof IdentNode id) {
             String name = id.getName();
-            boolean optionalCall = call.isOptional() || call.isOptionalChain();
+            boolean optionalCall = isOptional(call);
             var bound = path.bindings.get(name);
             if (bound instanceof FunctionRef ref) {
                 var argVals = evalArgs(args, path, fn, false);
@@ -2386,15 +2365,14 @@ public final class JsOutputAnalysis {
         if (callee instanceof AccessNode access) {
             String method = access.getProperty();
             var receiverExpr = unwrap(access.getBase());
+            boolean optional = isOptional(access) || isOptional(call);
 
             // Static built-in namespaces (only when unshadowed)
-            if (receiverExpr instanceof IdentNode ns && !isShadowed(ns.getName(), path, fn)
-                    && !access.isOptional() && !access.isOptionalChain() && !call.isOptional() && !call.isOptionalChain()) {
+            if (receiverExpr instanceof IdentNode ns && !isShadowed(ns.getName(), path, fn) && !optional) {
                 var nsResult = evalBuiltinNamespaceCall(ns.getName(), method, args, path, fn);
                 if (nsResult != null) return nsResult;
             }
 
-            boolean optional = access.isOptional() || access.isOptionalChain() || call.isOptional() || call.isOptionalChain();
             var receiver = eval(receiverExpr, path, fn);
             if (optional && isDefinitelyNullOrUndefined(receiver, path)) {
                 return UNDEFINED_VAL;
@@ -2460,12 +2438,10 @@ public final class JsOutputAnalysis {
 
     private Binding evalGlobalCall(String name, List<Expression> args, Path path, Function fn) {
         var argVals = evalArgs(args, path, fn, false);
-        if (argVals.size() == 1 && ("String".equals(name) || "Boolean".equals(name) || "Number".equals(name))) {
-            return switch (name) {
-                case "String" -> new ValueRef(definite(TapstateType.STRING), null, null, null, NullKind.NONE);
-                case "Boolean" -> new ValueRef(definite(TapstateType.BOOLEAN), null, null, null, NullKind.NONE);
-                default -> new ValueRef(definite(TapstateType.UNKNOWN), null, null, null, NullKind.NONE);
-            };
+        if (argVals.size() == 1) {
+            if (JS_STRING.equals(name)) return new ValueRef(definite(TapstateType.STRING), null, null, null, NullKind.NONE);
+            if (JS_BOOLEAN.equals(name)) return new ValueRef(definite(TapstateType.BOOLEAN), null, null, null, NullKind.NONE);
+            if (JS_NUMBER.equals(name)) return new ValueRef(definite(TapstateType.UNKNOWN), null, null, null, NullKind.NONE);
         }
         return switch (name) {
             case "parseInt", "parseFloat" -> new ValueRef(definite(TapstateType.UNKNOWN), null, null, null, NullKind.NONE);
@@ -2487,40 +2463,37 @@ public final class JsOutputAnalysis {
             case "JSON" -> {
                 var argVals = evalArgs(args, path, fn, false);
                 invokeCallbackArgs(null, method, argVals, path, false);
-                if ("stringify".equals(method)) {
-                    yield new ValueRef(new Field(TapstateType.STRING, Presence.REQUIRED, Nulls.MAY_BE_NULL, null),
+                yield switch (method) {
+                    case "stringify" -> new ValueRef(new Field(TapstateType.STRING, Presence.REQUIRED, Nulls.MAY_BE_NULL, null),
                             null, null, null, NullKind.NONE);
-                }
-                if ("parse".equals(method)) {
-                    yield UNKNOWN_VAL;
-                }
-                throw unsupported("unsupported JSON method: " + method);
+                    case "parse" -> UNKNOWN_VAL;
+                    default -> throw unsupported("unsupported JSON method: " + method);
+                };
             }
             case "Array" -> {
-                boolean allowSpread = "of".equals(method);
-                var argVals = evalArgs(args, path, fn, allowSpread);
+                var argVals = evalArgs(args, path, fn, "of".equals(method));
                 Binding cbRet = invokeCallbackArgs(argVals.isEmpty() ? null : argVals.getFirst(), method, argVals, path, false);
-                if ("isArray".equals(method)) {
-                    yield new ValueRef(definite(TapstateType.BOOLEAN), null, null, null, NullKind.NONE);
-                }
-                if ("from".equals(method)) {
-                    Binding alias = cbRet != null ? cbRet
-                            : argVals.isEmpty() ? UNKNOWN_VAL : elementOf(argVals.getFirst());
-                    yield new FreshArrayRef(alias, false);
-                }
-                if ("of".equals(method)) {
-                    Binding alias = null;
-                    for (var v : argVals) alias = alias == null ? v : joinBinding(alias, v);
-                    yield new FreshArrayRef(alias == null ? UNKNOWN_VAL : alias, false);
-                }
-                throw unsupported("unsupported Array method: " + method);
+                yield switch (method) {
+                    case "isArray" -> new ValueRef(definite(TapstateType.BOOLEAN), null, null, null, NullKind.NONE);
+                    case "from" -> {
+                        Binding alias = cbRet;
+                        if (alias == null) alias = argVals.isEmpty() ? UNKNOWN_VAL : elementOf(argVals.getFirst());
+                        yield new FreshArrayRef(alias, false);
+                    }
+                    case "of" -> {
+                        Binding alias = null;
+                        for (var v : argVals) alias = alias == null ? v : joinBinding(alias, v);
+                        yield new FreshArrayRef(alias == null ? UNKNOWN_VAL : alias, false);
+                    }
+                    default -> throw unsupported("unsupported Array method: " + method);
+                };
             }
-            case "Number" -> {
+            case JS_NUMBER -> {
                 evalArgs(args, path, fn, false);
-                if ("isNaN".equals(method) || "isFinite".equals(method) || "isInteger".equals(method) || "isSafeInteger".equals(method)) {
+                if (NUMBER_BOOL_METHODS.contains(method)) {
                     yield new ValueRef(definite(TapstateType.BOOLEAN), null, null, null, NullKind.NONE);
                 }
-                if ("parseInt".equals(method) || "parseFloat".equals(method)) {
+                if (NUMBER_PARSE_METHODS.contains(method)) {
                     yield new ValueRef(definite(TapstateType.UNKNOWN), null, null, null, NullKind.NONE);
                 }
                 throw unsupported("unsupported Number method: " + method);
@@ -2528,7 +2501,7 @@ public final class JsOutputAnalysis {
             case "Date" -> {
                 evalArgs(args, path, fn, false);
                 if ("now".equals(method)) yield new ValueRef(definite(TapstateType.INT64), null, null, null, NullKind.NONE);
-                if ("parse".equals(method) || "UTC".equals(method)) {
+                if (DATE_PARSE_METHODS.contains(method)) {
                     yield new ValueRef(definite(TapstateType.UNKNOWN), null, null, null, NullKind.NONE);
                 }
                 throw unsupported("unsupported Date method: " + method);
@@ -2557,12 +2530,7 @@ public final class JsOutputAnalysis {
             }
             if (target instanceof NestedFieldRef nested) {
                 var shape = requireImage(nested.image(), path);
-                for (var src : sources) {
-                    if (containsEventAlias(src)) throw unsupported("storing event or image reference inside a nested field");
-                    if (containsForeignNestedAlias(src, nested.image(), nested.rootField())) {
-                        throw unsupported("storing cross-field nested reference inside a nested field");
-                    }
-                }
+                for (var src : sources) checkNestedWriteValue(src, nested);
                 var existing = shape.get(nested.rootField());
                 if (existing == null && !shape.open) throw unsupported("Object.assign on absent nested field");
                 mutateNestedRoot(shape, nested.rootField(), existing);
@@ -2587,7 +2555,7 @@ public final class JsOutputAnalysis {
                 if (targetImage != null) {
                     for (var entry : srcObj.refProps.entrySet()) {
                         if (containsEventAlias(entry.getValue())) {
-                            throw unsupported("storing event or image reference inside a row image");
+                            throw unsupported(ERR_EVENT_ALIAS_IN_IMAGE);
                         }
                         if (containsNestedAlias(entry.getValue())) {
                             target.aliases.put(entry.getKey(), entry.getValue());
@@ -2614,7 +2582,7 @@ public final class JsOutputAnalysis {
                 // Object.assign ignores null and undefined sources.
             } else {
                 if (targetImage != null && containsEventAlias(src)) {
-                    throw unsupported("storing event or image reference inside a row image");
+                    throw unsupported(ERR_EVENT_ALIAS_IN_IMAGE);
                 }
                 // Spreading an opaque or nested source can overwrite arbitrary properties.
                 target.dropRetainedAndOpen();
@@ -2650,8 +2618,8 @@ public final class JsOutputAnalysis {
                 throw unsupported("opaque callback function");
             }
         }
-        boolean isReduce = "reduce".equals(method) || "reduceRight".equals(method);
-        boolean isSort = "sort".equals(method) || "toSorted".equals(method);
+        boolean isReduce = M_REDUCE.equals(method) || M_REDUCE_RIGHT.equals(method);
+        boolean isSort = "sort".equals(method) || M_TO_SORTED.equals(method);
         boolean isIterMethod = CALLBACK_METHODS.contains(method) && !isReduce && !isSort;
         Binding overallReturn = null;
 
@@ -2767,88 +2735,15 @@ public final class JsOutputAnalysis {
     }
 
     private Binding evalValueMethodCall(Binding receiver, String method, List<Expression> args, Path path, Function fn) {
-        boolean allowSpread = "push".equals(method) || "unshift".equals(method) || "concat".equals(method);
-        var argVals = evalArgs(args, path, fn, allowSpread);
-
-        Binding cbRet;
-        if (CALLBACK_METHODS.contains(method)) {
-            boolean requireCb = !OPTIONAL_CALLBACK_ARG_METHODS.contains(method);
-            cbRet = invokeCallbackArgs(receiver, method, argVals, path, requireCb);
-        } else {
-            cbRet = invokeCallbackArgs(receiver, method, argVals, path, false);
-        }
+        var argVals = evalArgs(args, path, fn, SPREAD_RECEIVER_METHODS.contains(method));
+        boolean requireCb = CALLBACK_METHODS.contains(method) && !OPTIONAL_CALLBACK_ARG_METHODS.contains(method);
+        Binding cbRet = invokeCallbackArgs(receiver, method, argVals, path, requireCb);
 
         if (MUTATING_ARRAY_METHODS.contains(method)) {
-            if (receiver instanceof NestedFieldRef nested) {
-                var shape = requireImage(nested.image(), path);
-                for (var v : argVals) {
-                    if (containsEventAlias(v)) throw unsupported("storing event or image reference inside a nested array");
-                    if (containsForeignNestedAlias(v, nested.image(), nested.rootField())) {
-                        throw unsupported("storing cross-field nested reference inside a nested array");
-                    }
-                }
-                mutateNestedRoot(shape, nested.rootField(), shape.get(nested.rootField()));
-            } else if (receiver instanceof FreshArrayRef arr) {
-                if (arr.frozen) throw unsupported("mutation of top-level constant array");
-                if ("push".equals(method) || "unshift".equals(method) || "fill".equals(method) || "splice".equals(method)) {
-                    int start = "splice".equals(method) ? 2 : 0;
-                    int end = "fill".equals(method) ? Math.min(1, argVals.size()) : argVals.size();
-                    for (int i = start; i < end; i++) {
-                        var v = argVals.get(i);
-                        arr.elementAlias = arr.elementAlias == null ? v : joinBinding(arr.elementAlias, v);
-                    }
-                }
-            } else {
-                throw unsupported("mutating array method on untracked receiver: " + method);
-            }
-            if ("push".equals(method) || "unshift".equals(method)) {
-                return new ValueRef(definite(TapstateType.INT64), null, null, null, NullKind.NONE);
-            }
-            if ("pop".equals(method) || "shift".equals(method)) {
-                return joinBinding(elementOf(receiver), UNDEFINED_VAL);
-            }
-            if ("splice".equals(method)) {
-                return new FreshArrayRef(elementOf(receiver), false);
-            }
-            return receiver;
+            return evalMutatingArrayMethod(receiver, method, argVals, path);
         }
-        if ("slice".equals(method)) {
-            var type = receiverType(receiver, path);
-            if (type == TapstateType.STRING) {
-                return new ValueRef(definite(TapstateType.STRING), null, null, null, NullKind.NONE);
-            }
-            if (type == TapstateType.ARRAY) {
-                return new FreshArrayRef(elementOf(receiver), false);
-            }
-            return receiver instanceof NestedFieldRef nested
-                    ? new NestedFieldRef(nested.image(), nested.rootField(), false, false) : UNKNOWN_VAL;
-        }
-        if ("at".equals(method)) {
-            var type = receiverType(receiver, path);
-            if (type == TapstateType.STRING) {
-                return new ValueRef(new Field(TapstateType.STRING, Presence.REQUIRED, Nulls.MAY_BE_NULL, null),
-                        null, null, null, NullKind.NONE);
-            }
-            if (type == TapstateType.ARRAY) {
-                return joinBinding(elementOf(receiver), UNDEFINED_VAL);
-            }
-            return receiver instanceof NestedFieldRef nested
-                    ? new NestedFieldRef(nested.image(), nested.rootField(), false, false) : UNKNOWN_VAL;
-        }
-        if ("concat".equals(method)) {
-            var type = receiverType(receiver, path);
-            if (type == TapstateType.STRING) {
-                return new ValueRef(definite(TapstateType.STRING), null, null, null, NullKind.NONE);
-            }
-            if (type == TapstateType.ARRAY) {
-                Binding alias = elementOf(receiver);
-                for (var arg : argVals) {
-                    alias = joinBinding(alias, arg instanceof FreshArrayRef ? elementOf(arg) : arg);
-                }
-                return new FreshArrayRef(alias, false);
-            }
-            return hasLiveAlias(receiver) || argVals.stream().anyMatch(JsOutputAnalysis::hasLiveAlias)
-                    ? AMBIGUOUS_REF : UNKNOWN_VAL;
+        if ("slice".equals(method) || "at".equals(method) || "concat".equals(method)) {
+            return evalReceiverSpecializedMethod(receiver, method, argVals, path);
         }
         if (PURE_STRING_METHODS.contains(method)) {
             return new ValueRef(definite(TapstateType.STRING), null, null, null, NullKind.NONE);
@@ -2863,37 +2758,83 @@ public final class JsOutputAnalysis {
             return UNKNOWN_VAL;
         }
         if (PURE_ARRAY_METHODS.contains(method)) {
-            if ("split".equals(method)) {
-                return new FreshArrayRef(new ValueRef(definite(TapstateType.STRING), null, null, null, NullKind.NONE), false);
+            return switch (method) {
+                case "split" -> new FreshArrayRef(new ValueRef(definite(TapstateType.STRING), null, null, null, NullKind.NONE), false);
+                case "map", M_FLAT_MAP -> new FreshArrayRef(cbRet == null ? UNKNOWN_VAL : cbRet, false);
+                case "toSpliced" -> {
+                    Binding alias = elementOf(receiver);
+                    for (int i = 2; i < argVals.size(); i++) alias = joinBinding(alias, argVals.get(i));
+                    yield new FreshArrayRef(alias, false);
+                }
+                default -> new FreshArrayRef(elementOf(receiver), false);
+            };
+        }
+        if (PURE_UNKNOWN_METHODS.contains(method)) {
+            return switch (method) {
+                case "find", M_FIND_LAST -> joinBinding(elementOf(receiver), UNDEFINED_VAL);
+                case M_REDUCE, M_REDUCE_RIGHT -> cbRet == null ? UNKNOWN_VAL : cbRet;
+                case M_VALUE_OF -> receiver;
+                case M_FOR_EACH -> UNDEFINED_VAL;
+                default -> UNKNOWN_VAL;
+            };
+        }
+        throw unsupported("unresolved method call: " + method);
+    }
+
+    private Binding evalMutatingArrayMethod(Binding receiver, String method, List<Binding> argVals, Path path) {
+        if (receiver instanceof NestedFieldRef nested) {
+            var shape = requireImage(nested.image(), path);
+            for (var v : argVals) checkNestedWriteValue(v, nested);
+            mutateNestedRoot(shape, nested.rootField(), shape.get(nested.rootField()));
+        } else if (receiver instanceof FreshArrayRef arr) {
+            if (arr.frozen) throw unsupported("mutation of top-level constant array");
+            if (MUTATING_INSERT_METHODS.contains(method)) {
+                int start = M_SPLICE.equals(method) ? 2 : 0;
+                int end = "fill".equals(method) ? Math.min(1, argVals.size()) : argVals.size();
+                for (int i = start; i < end; i++) {
+                    var v = argVals.get(i);
+                    arr.elementAlias = arr.elementAlias == null ? v : joinBinding(arr.elementAlias, v);
+                }
             }
-            if ("map".equals(method) || "flatMap".equals(method)) {
-                return new FreshArrayRef(cbRet == null ? UNKNOWN_VAL : cbRet, false);
+        } else {
+            throw unsupported("mutating array method on untracked receiver: " + method);
+        }
+        return switch (method) {
+            case "push", M_UNSHIFT -> new ValueRef(definite(TapstateType.INT64), null, null, null, NullKind.NONE);
+            case "pop", "shift" -> joinBinding(elementOf(receiver), UNDEFINED_VAL);
+            case M_SPLICE -> new FreshArrayRef(elementOf(receiver), false);
+            default -> receiver;
+        };
+    }
+
+    private Binding evalReceiverSpecializedMethod(Binding receiver, String method, List<Binding> argVals, Path path) {
+        var type = receiverType(receiver, path);
+        if ("concat".equals(method)) {
+            if (type == TapstateType.STRING) {
+                return new ValueRef(definite(TapstateType.STRING), null, null, null, NullKind.NONE);
             }
-            if ("toSpliced".equals(method)) {
+            if (type == TapstateType.ARRAY) {
                 Binding alias = elementOf(receiver);
-                for (int i = 2; i < argVals.size(); i++) {
-                    alias = joinBinding(alias, argVals.get(i));
+                for (var arg : argVals) {
+                    alias = joinBinding(alias, arg instanceof FreshArrayRef ? elementOf(arg) : arg);
                 }
                 return new FreshArrayRef(alias, false);
             }
-            return new FreshArrayRef(elementOf(receiver), false);
+            return hasLiveAlias(receiver) || argVals.stream().anyMatch(JsOutputAnalysis::hasLiveAlias)
+                    ? AMBIGUOUS_REF : UNKNOWN_VAL;
         }
-        if (PURE_UNKNOWN_METHODS.contains(method)) {
-            if ("find".equals(method) || "findLast".equals(method)) {
-                return joinBinding(elementOf(receiver), UNDEFINED_VAL);
-            }
-            if ("reduce".equals(method) || "reduceRight".equals(method)) {
-                return cbRet == null ? UNKNOWN_VAL : cbRet;
-            }
-            if ("valueOf".equals(method)) {
-                return receiver;
-            }
-            if ("forEach".equals(method)) {
-                return UNDEFINED_VAL;
-            }
-            return UNKNOWN_VAL;
+        boolean isAt = "at".equals(method);
+        if (type == TapstateType.STRING) {
+            return new ValueRef(isAt
+                    ? new Field(TapstateType.STRING, Presence.REQUIRED, Nulls.MAY_BE_NULL, null)
+                    : definite(TapstateType.STRING), null, null, null, NullKind.NONE);
         }
-        throw unsupported("unresolved method call: " + method);
+        if (type == TapstateType.ARRAY) {
+            return isAt ? joinBinding(elementOf(receiver), UNDEFINED_VAL)
+                    : new FreshArrayRef(elementOf(receiver), false);
+        }
+        return receiver instanceof NestedFieldRef nested
+                ? new NestedFieldRef(nested.image(), nested.rootField(), false, false) : UNKNOWN_VAL;
     }
 
     private Binding invokeFunction(FunctionRef ref, List<Binding> argVals, Path path) {
@@ -3015,12 +2956,14 @@ public final class JsOutputAnalysis {
                 var shape = path.image(nested.image());
                 var existing = shape == null ? null : shape.get(nested.rootField());
                 if (existing != null) {
-                    var type = switch (existing.type()) {
-                        case STRING, BOOLEAN, MAP, ARRAY, JSON -> existing.type();
-                        default -> TapstateType.UNKNOWN;
-                    };
-                    var nulls = nested.nonNull() ? Nulls.NON_NULL
-                            : existing.presence() == Presence.CONDITIONAL ? Nulls.MAY_BE_NULL : existing.nulls();
+                    var type = NESTED_ASSIGN_KEEP_TYPES.contains(existing.type())
+                            ? existing.type() : TapstateType.UNKNOWN;
+                    Nulls nulls;
+                    if (nested.nonNull()) {
+                        nulls = Nulls.NON_NULL;
+                    } else {
+                        nulls = existing.presence() == Presence.CONDITIONAL ? Nulls.MAY_BE_NULL : existing.nulls();
+                    }
                     return new Field(type, Presence.REQUIRED, nulls, null);
                 }
             }
@@ -3029,13 +2972,12 @@ public final class JsOutputAnalysis {
         return UNKNOWN;
     }
 
-    private Binding stripRetained(Binding binding, Path path) {
+    private static Binding stripRetained(Binding binding) {
         if (binding instanceof ValueRef vr) {
             return new ValueRef(new Field(vr.field().type(), Presence.REQUIRED, vr.field().nulls(), null),
                     vr.stringValue(), vr.boolValue(), vr.numberValue(), vr.nullKind());
         }
-        if (isTrackedPropValue(binding)) return binding;
-        return new ValueRef(toAssignedField(binding, path), null, null, null, NullKind.NONE);
+        return binding;
     }
 
     private NullKind nullKindOf(Binding binding, Path path) {
@@ -3052,17 +2994,21 @@ public final class JsOutputAnalysis {
         if (binding instanceof ValueRef vr) return !vr.nullOrUndefined() && vr.field().nulls() == Nulls.NON_NULL;
         if (binding instanceof ImageRef img) return path.image(img.image()) != null;
         if (binding instanceof NestedFieldRef nested) return nested.nonNull();
-        if (binding instanceof ObjectShapeRef || binding instanceof FreshArrayRef || binding instanceof RecordCopyRef
-                || binding instanceof RecordRef || binding instanceof ContextRef || binding instanceof FunctionRef) {
-            return true;
-        }
-        return false;
+        return binding != null && binding.alwaysTruthy();
     }
 
     private enum Truth {
         TRUE, FALSE, UNKNOWN;
 
         static Truth of(boolean value) { return value ? TRUE : FALSE; }
+
+        Boolean toBoolean() {
+            return switch (this) {
+                case TRUE -> Boolean.TRUE;
+                case FALSE -> Boolean.FALSE;
+                case UNKNOWN -> null;
+            };
+        }
 
         Truth negate() {
             return switch (this) {
@@ -3079,29 +3025,18 @@ public final class JsOutputAnalysis {
         if (expr instanceof UnaryNode unary && unary.isTokenType(TokenType.NOT)) {
             return truth(unary.getExpression(), path, fn).negate();
         }
-        if (expr instanceof BinaryNode binary && binary.isTokenType(TokenType.AND)) {
+        if (expr instanceof BinaryNode binary && (binary.isTokenType(TokenType.AND) || binary.isTokenType(TokenType.OR))) {
+            Truth shortCircuit = binary.isTokenType(TokenType.AND) ? Truth.FALSE : Truth.TRUE;
             Truth left = truth(binary.getLhs(), path, fn);
-            if (left == Truth.FALSE) return Truth.FALSE;
-            if (left == Truth.TRUE) return truth(binary.getRhs(), path, fn);
+            if (left == shortCircuit) return shortCircuit;
+            if (left == shortCircuit.negate()) return truth(binary.getRhs(), path, fn);
             exploredAlternatives = true;
             var rightPath = fork(path);
             Truth right = truth(binary.getRhs(), rightPath, fn);
             joinTwo(path, rightPath);
-            return right == Truth.FALSE ? Truth.FALSE : Truth.UNKNOWN;
+            return right == shortCircuit ? shortCircuit : Truth.UNKNOWN;
         }
-        if (expr instanceof BinaryNode binary && binary.isTokenType(TokenType.OR)) {
-            Truth left = truth(binary.getLhs(), path, fn);
-            if (left == Truth.TRUE) return Truth.TRUE;
-            if (left == Truth.FALSE) return truth(binary.getRhs(), path, fn);
-            exploredAlternatives = true;
-            var rightPath = fork(path);
-            Truth right = truth(binary.getRhs(), rightPath, fn);
-            joinTwo(path, rightPath);
-            return right == Truth.TRUE ? Truth.TRUE : Truth.UNKNOWN;
-        }
-        if (expr instanceof BinaryNode comparison && (comparison.isTokenType(TokenType.EQ_STRICT)
-                || comparison.isTokenType(TokenType.NE_STRICT)
-                || comparison.isTokenType(TokenType.EQ) || comparison.isTokenType(TokenType.NE))) {
+        if (expr instanceof BinaryNode comparison && EQUALITY_OPS.contains(comparison.tokenType())) {
             return evalEquality(comparison.getLhs(), comparison.getRhs(), comparison.tokenType(), path, fn);
         }
         var value = eval(expr, path, fn);
@@ -3113,45 +3048,44 @@ public final class JsOutputAnalysis {
         var rhs = eval(rhsExpr, path, fn);
         boolean positive = op == TokenType.EQ_STRICT || op == TokenType.EQ;
         boolean strict = op == TokenType.EQ_STRICT || op == TokenType.NE_STRICT;
+        Truth eq = compareBindings(lhs, rhs, strict, path);
+        return positive ? eq : eq.negate();
+    }
 
+    private Truth compareBindings(Binding lhs, Binding rhs, boolean strict, Path path) {
         if (lhs instanceof ValueRef lv && rhs instanceof ValueRef rv) {
             if (lv.stringValue() != null && rv.stringValue() != null) {
-                return Truth.of(positive == lv.stringValue().equals(rv.stringValue()));
+                return Truth.of(lv.stringValue().equals(rv.stringValue()));
             }
             if (lv.boolValue() != null && rv.boolValue() != null) {
-                return Truth.of(positive == lv.boolValue().equals(rv.boolValue()));
+                return Truth.of(lv.boolValue().equals(rv.boolValue()));
             }
             if (lv.numberValue() != null && rv.numberValue() != null) {
-                return Truth.of(positive == (lv.numberValue().doubleValue() == rv.numberValue().doubleValue()));
+                return Truth.of(lv.numberValue().doubleValue() == rv.numberValue().doubleValue());
             }
         }
         NullKind lk = nullKindOf(lhs, path);
         NullKind rk = nullKindOf(rhs, path);
-        if (lk != NullKind.NONE) {
-            if (rk != NullKind.NONE) {
-                if (!strict) return Truth.of(positive);
-                if ((lk == NullKind.NULL && rk == NullKind.NULL) || (lk == NullKind.UNDEFINED && rk == NullKind.UNDEFINED)) {
-                    return Truth.of(positive);
-                }
-                if ((lk == NullKind.NULL && rk == NullKind.UNDEFINED) || (lk == NullKind.UNDEFINED && rk == NullKind.NULL)) {
-                    return Truth.of(!positive);
-                }
-                return Truth.UNKNOWN;
+        if (lk != NullKind.NONE && rk != NullKind.NONE) {
+            if (!strict) return Truth.TRUE;
+            if ((lk == NullKind.NULL && rk == NullKind.NULL) || (lk == NullKind.UNDEFINED && rk == NullKind.UNDEFINED)) {
+                return Truth.TRUE;
             }
-            if (isDefinitelyNonNull(rhs, path)) return Truth.of(!positive);
+            if ((lk == NullKind.NULL && rk == NullKind.UNDEFINED) || (lk == NullKind.UNDEFINED && rk == NullKind.NULL)) {
+                return Truth.FALSE;
+            }
+            return Truth.UNKNOWN;
         }
-        if (rk != NullKind.NONE && isDefinitelyNonNull(lhs, path)) {
-            return Truth.of(!positive);
+        if ((lk != NullKind.NONE && isDefinitelyNonNull(rhs, path))
+                || (rk != NullKind.NONE && isDefinitelyNonNull(lhs, path))) {
+            return Truth.FALSE;
         }
         return Truth.UNKNOWN;
     }
 
     private Truth truthOfBinding(Binding value, Path path) {
         if (value instanceof ImageRef img) return Truth.of(path.image(img.image()) != null);
-        if (value instanceof RecordRef || value instanceof ContextRef || value instanceof ObjectShapeRef
-                || value instanceof FreshArrayRef || value instanceof RecordCopyRef || value instanceof FunctionRef) {
-            return Truth.TRUE;
-        }
+        if (value.alwaysTruthy()) return Truth.TRUE;
         if (value instanceof ValueRef vr) {
             if (vr.nullOrUndefined()) return Truth.FALSE;
             if (vr.boolValue() != null) return Truth.of(vr.boolValue());
@@ -3176,38 +3110,9 @@ public final class JsOutputAnalysis {
         if (expr instanceof IdentNode id && path.bindings.get(id.getName()) instanceof RecordRef) {
             return new DeferredReturn(true, null, null);
         }
-        if (expr instanceof ObjectNode record) {
-            Binding oldImage = NULL_VAL;
-            Binding newImage = NULL_VAL;
-            for (var property : record.getElements()) {
-                if (isSpreadProperty(property)) {
-                    var spreadVal = eval(spreadTarget(property), path, fn);
-                    if (spreadVal instanceof RecordRef) {
-                        oldImage = new ImageRef("before");
-                        newImage = new ImageRef("after");
-                    } else if (spreadVal instanceof RecordCopyRef copyRef && copyRef.validMetadata) {
-                        oldImage = copyRef.before == null ? NULL_VAL : copyRef.before;
-                        newImage = copyRef.after == null ? NULL_VAL : copyRef.after;
-                    } else {
-                        throw unsupported("unsupported spread in emitted record");
-                    }
-                    continue;
-                }
-                String key = propertyName(property);
-                switch (key) {
-                    case "before" -> oldImage = eval(property.getValue(), path, fn);
-                    case "after" -> newImage = eval(property.getValue(), path, fn);
-                    case "op", "src", "ts", "schema" -> {
-                        // Rebuilding the event can copy its metadata verbatim. A changed op has different image semantics.
-                        var value = unwrap(property.getValue());
-                        if (!nullLiteral(value) && !isVerbatimRecordMetadata(value, key, path)) {
-                            throw unsupported("computed record metadata");
-                        }
-                    }
-                    default -> eval(property.getValue(), path, fn);
-                }
-            }
-            return new DeferredReturn(false, oldImage, newImage);
+        if (expr instanceof ObjectNode recordNode) {
+            var parsed = parseRecordLiteral(recordNode, path, fn, true);
+            return new DeferredReturn(false, parsed.before, parsed.after);
         }
         var evaluated = eval(expr, path, fn);
         if (evaluated instanceof RecordRef) {
@@ -3238,7 +3143,7 @@ public final class JsOutputAnalysis {
     }
 
     private boolean isVerbatimRecordMetadata(Expression expr, String key, Path path) {
-        if (expr instanceof AccessNode access && !access.isOptional() && !access.isOptionalChain()
+        if (expr instanceof AccessNode access && !isOptional(access)
                 && key.equals(access.getProperty()) && access.getBase() instanceof IdentNode id
                 && path.bindings.get(id.getName()) instanceof RecordRef) {
             return true;
@@ -3254,7 +3159,7 @@ public final class JsOutputAnalysis {
             var aliases = new HashMap<String, Binding>(objRef.shape.aliases);
             for (var entry : objRef.refProps.entrySet()) {
                 if (containsEventAlias(entry.getValue())) {
-                    throw unsupported("storing event or image reference inside a row image");
+                    throw unsupported(ERR_EVENT_ALIAS_IN_IMAGE);
                 }
                 if (containsNestedAlias(entry.getValue())) {
                     aliases.put(entry.getKey(), entry.getValue());
@@ -3271,55 +3176,74 @@ public final class JsOutputAnalysis {
                 var target = unwrap(spreadTarget(property));
                 if (target instanceof IdentNode id && (path.bindings.get(id.getName()) instanceof RecordRef
                         || path.bindings.get(id.getName()) instanceof RecordCopyRef)) {
-                    return evalRecordCopyLiteral(object, path, fn);
+                    return parseRecordLiteral(object, path, fn, false);
                 }
             }
         }
         return objectFields(object, path, fn);
     }
 
-    private RecordCopyRef evalRecordCopyLiteral(ObjectNode record, Path path, Function fn) {
+    private RecordCopyRef parseRecordLiteral(ObjectNode recordNode, Path path, Function fn, boolean strict) {
         Binding oldImage = NULL_VAL;
         Binding newImage = NULL_VAL;
         boolean validMeta = true;
-        for (var property : record.getElements()) {
+        for (var property : recordNode.getElements()) {
             if (isSpreadProperty(property)) {
                 var spreadVal = eval(spreadTarget(property), path, fn);
                 if (spreadVal instanceof RecordRef) {
-                    oldImage = new ImageRef("before");
-                    newImage = new ImageRef("after");
-                } else if (spreadVal instanceof RecordCopyRef copyRef) {
+                    oldImage = new ImageRef(BEFORE);
+                    newImage = new ImageRef(AFTER);
+                } else if (spreadVal instanceof RecordCopyRef copyRef && (!strict || copyRef.validMetadata)) {
                     oldImage = copyRef.before == null ? NULL_VAL : copyRef.before;
                     newImage = copyRef.after == null ? NULL_VAL : copyRef.after;
                     validMeta &= copyRef.validMetadata;
+                } else if (strict) {
+                    throw unsupported("unsupported spread in emitted record");
                 } else {
                     validMeta = false;
                 }
-                continue;
-            }
-            if (property.isAccessor() || property.isProto()) {
+            } else if (property.isAccessor() || property.isProto()) {
                 throw unsupported("accessor or __proto__ property");
-            }
-            if (property.isComputed()) {
+            } else if (property.isComputed()) {
+                if (strict) throw unsupported("computed, spread or accessor property");
                 eval(property.getKey(), path, fn);
                 eval(property.getValue(), path, fn);
                 validMeta = false;
-                continue;
-            }
-            String key = propertyName(property);
-            switch (key) {
-                case "before" -> oldImage = eval(property.getValue(), path, fn);
-                case "after" -> newImage = eval(property.getValue(), path, fn);
-                case "op", "src", "ts", "schema" -> {
+            } else {
+                String key = propertyName(property);
+                if (BEFORE.equals(key)) {
+                    oldImage = eval(property.getValue(), path, fn);
+                } else if (AFTER.equals(key)) {
+                    newImage = eval(property.getValue(), path, fn);
+                } else if (RECORD_META_KEYS.contains(key)) {
                     var value = unwrap(property.getValue());
                     if (!nullLiteral(value) && !isVerbatimRecordMetadata(value, key, path)) {
+                        if (strict) throw unsupported("computed record metadata");
                         validMeta = false;
                     }
+                } else {
+                    eval(property.getValue(), path, fn);
                 }
-                default -> eval(property.getValue(), path, fn);
             }
         }
         return new RecordCopyRef(oldImage, newImage, validMeta, false);
+    }
+
+    private void putObjectProperty(Shape shape, Map<String, Binding> refProps, String key, Binding valBinding,
+            Path path, boolean invalidateOnDynamic) {
+        if (key == null) {
+            if (isCoercionRisk(valBinding)) throw unsupported("dynamic function or ambiguous property on object");
+            if (invalidateOnDynamic) shape.invalidate();
+            else shape.dropRetainedAndOpen();
+            if (isTrackedPropValue(valBinding)) refProps.put("*", AMBIGUOUS_REF);
+            return;
+        }
+        if (COERCION_HOOKS.contains(key) && isCoercionRisk(valBinding)) {
+            throw unsupported(ERR_COERCION_HOOK + key);
+        }
+        shape.put(key, toAssignedField(valBinding, path));
+        if (isTrackedPropValue(valBinding)) refProps.put(key, valBinding);
+        else refProps.remove(key);
     }
 
     private ObjectShapeRef objectFields(ObjectNode object, Path path, Function fn) {
@@ -3327,71 +3251,29 @@ public final class JsOutputAnalysis {
         var refProps = new HashMap<String, Binding>();
         for (var property : object.getElements()) {
             if (isSpreadProperty(property)) {
-                var spreadVal = eval(spreadTarget(property), path, fn);
-                if (spreadVal instanceof ImageRef img) {
-                    var src = path.image(img.image());
-                    if (src != null) {
-                        if (src.open) result.dropRetainedAndOpen();
-                        materialize(src).forEach((k, v) -> mergeFieldIntoShape(result, k, v, true));
-                        src.aliases.forEach((k, v) -> {
-                            result.aliases.put(k, v);
-                            refProps.put(k, v);
-                        });
-                    }
-                } else if (spreadVal instanceof ObjectShapeRef objRef) {
-                    if (objRef.shape.open) result.dropRetainedAndOpen();
-                    materialize(objRef.shape).forEach((k, v) -> mergeFieldIntoShape(result, k, v, true));
-                    // Shallow spread preserves nested reference identity as in JavaScript.
-                    refProps.putAll(objRef.refProps);
-                } else if (spreadVal instanceof ValueRef vr && vr.nullOrUndefined()) {
-                    // Spreading null or undefined is a no-op in JS object literals.
-                } else {
-                    result.dropRetainedAndOpen();
-                    if (isTrackedPropValue(spreadVal)) refProps.put("*", AMBIGUOUS_REF);
-                }
-                continue;
-            }
-            if (property.isAccessor() || property.isProto()) {
+                applyAssignSources(result, refProps, List.of(eval(spreadTarget(property), path, fn)), path, null);
+            } else if (property.isAccessor() || property.isProto()) {
                 throw unsupported("accessor or __proto__ property");
-            }
-            if (property.isComputed()) {
+            } else if (property.isComputed()) {
                 var keyVal = eval(property.getKey(), path, fn);
                 var valBinding = eval(property.getValue(), path, fn);
-                var val = toAssignedField(valBinding, path);
-                if (keyVal instanceof ValueRef kv && kv.stringValue() != null) {
-                    if (COERCION_HOOKS.contains(kv.stringValue()) && isCoercionRisk(valBinding)) {
-                        throw unsupported("custom coercion method on object: " + kv.stringValue());
-                    }
-                    result.put(kv.stringValue(), val);
-                    if (isTrackedPropValue(valBinding)) refProps.put(kv.stringValue(), valBinding);
-                    else refProps.remove(kv.stringValue());
-                } else {
-                    if (isCoercionRisk(valBinding)) throw unsupported("dynamic function or ambiguous property on object");
-                    result.dropRetainedAndOpen();
-                    if (isTrackedPropValue(valBinding)) refProps.put("*", AMBIGUOUS_REF);
-                }
-                continue;
+                String key = keyVal instanceof ValueRef kv ? kv.stringValue() : null;
+                putObjectProperty(result, refProps, key, valBinding, path, false);
+            } else {
+                String key = propertyName(property);
+                putObjectProperty(result, refProps, key, eval(property.getValue(), path, fn), path, false);
             }
-            String key = propertyName(property);
-            var valBinding = eval(property.getValue(), path, fn);
-            if (COERCION_HOOKS.contains(key) && isCoercionRisk(valBinding)) {
-                throw unsupported("custom coercion method on object: " + key);
-            }
-            result.put(key, toAssignedField(valBinding, path));
-            if (isTrackedPropValue(valBinding)) refProps.put(key, valBinding);
-            else refProps.remove(key);
         }
         return new ObjectShapeRef(result, refProps, false);
     }
 
     private static boolean isSpreadProperty(PropertyNode property) {
         return property.isRest()
-                || (property.getKey() instanceof UnaryNode u && u.isTokenType(TokenType.SPREAD_OBJECT))
-                || (property.getKey() == null && property.getValue() instanceof UnaryNode u && u.isTokenType(TokenType.SPREAD_OBJECT));
+                || (property.getKey() instanceof UnaryNode u && u.isTokenType(TokenType.SPREAD_OBJECT));
     }
 
     private static Expression spreadTarget(PropertyNode property) {
-        var expr = property.getKey() != null ? property.getKey() : property.getValue();
+        var expr = property.getKey();
         return expr instanceof UnaryNode u && u.isTokenType(TokenType.SPREAD_OBJECT) ? u.getExpression() : expr;
     }
 
@@ -3413,7 +3295,7 @@ public final class JsOutputAnalysis {
     }
 
     private boolean undefinedIdent(Expression expr, Path path, Function fn) {
-        return expr instanceof IdentNode id && "undefined".equals(id.getName()) && !isShadowed("undefined", path, fn);
+        return expr instanceof IdentNode id && UNDEFINED.equals(id.getName()) && !isShadowed(UNDEFINED, path, fn);
     }
 
     private final class Summary {

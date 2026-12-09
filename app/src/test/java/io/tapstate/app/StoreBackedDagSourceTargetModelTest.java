@@ -265,34 +265,10 @@ class StoreBackedDagSourceTargetModelTest {
         stubCapturedBindings(nonUniquePrepared, pass, nonUniqueScope, nonUniqueClaim);
         var plannedNonUnique = nonUniquePrepared.plan()
                 .dagBuilder().apply(new ExecutionFence(nonUniqueScope, nonUniqueClaim));
-        assertThat(plannedNonUnique.shape().sinkTargetsOf("serve.sync_out").values()).singleElement()
-                .satisfies(sinkTarget -> {
-                    assertThat(sinkTarget.explicitMatchFields()).isFalse();
-                    assertThat(sinkTarget.nonUniqueMatchFields()).isTrue();
-                    assertThat(sinkTarget.keyColumns()).containsExactly("customer_id");
-                });
-        assertThat(boundNonUnique).last().satisfies(targets -> {
-            assertThat(targets.values()).singleElement().satisfies(table -> {
-                assertThat(table.matchFields()).containsExactly("customer_id");
-                assertThat(table.uniqueMatchKey()).isFalse();
-                assertThat(table.createMatchIndex()).isTrue();
-            });
-        });
+        assertSyncMatchBinding(plannedNonUnique, boundNonUnique, List.of("customer_id"), false, true);
         // Direct unscoped plannedDagFor also preserves VerifiedMatchPlan (streams, routing, uniqueMatchKey=false).
         var unscopedNonUnique = dagSource.plannedDagFor("p_non_unique", null);
-        assertThat(unscopedNonUnique.shape().sinkTargetsOf("serve.sync_out").values()).singleElement()
-                .satisfies(sinkTarget -> {
-                    assertThat(sinkTarget.explicitMatchFields()).isFalse();
-                    assertThat(sinkTarget.nonUniqueMatchFields()).isTrue();
-                    assertThat(sinkTarget.keyColumns()).containsExactly("customer_id");
-                });
-        assertThat(boundNonUnique).last().satisfies(targets -> {
-            assertThat(targets.values()).singleElement().satisfies(table -> {
-                assertThat(table.matchFields()).containsExactly("customer_id");
-                assertThat(table.uniqueMatchKey()).isFalse();
-                assertThat(table.createMatchIndex()).isTrue();
-            });
-        });
+        assertSyncMatchBinding(unscopedNonUnique, boundNonUnique, List.of("customer_id"), false, true);
 
         // 2. Proven unique composite PK after Nest + JS on MongoDB and JDBC targets succeeds too.
         for (String dest : List.of("mongo_dst", "pg_dst")) {
@@ -314,34 +290,10 @@ class StoreBackedDagSourceTargetModelTest {
             stubCapturedBindings(uniquePrepared, pass, uniqueScope, uniqueClaim);
             var plannedUnique = uniquePrepared.plan()
                     .dagBuilder().apply(new ExecutionFence(uniqueScope, uniqueClaim));
-            assertThat(plannedUnique.shape().sinkTargetsOf("serve.sync_out").values()).singleElement()
-                    .satisfies(sinkTarget -> {
-                        assertThat(sinkTarget.keyColumns()).containsExactly("o_w_id", "o_d_id", "o_id");
-                        assertThat(sinkTarget.explicitMatchFields()).isFalse();
-                        assertThat(sinkTarget.nonUniqueMatchFields()).isFalse();
-                    });
-            assertThat(boundNonUnique).last().satisfies(targets -> {
-                assertThat(targets.values()).singleElement().satisfies(table -> {
-                    assertThat(table.matchFields()).containsExactly("o_w_id", "o_d_id", "o_id");
-                    assertThat(table.uniqueMatchKey()).isTrue();
-                    assertThat(table.createMatchIndex()).isTrue();
-                });
-            });
+            assertSyncMatchBinding(plannedUnique, boundNonUnique, List.of("o_w_id", "o_d_id", "o_id"), true, false);
             // Uncoordinated unique selections also succeed on direct unscoped plannedDagFor with safe routing.
             var unscopedUnique = dagSource.plannedDagFor(pid, null);
-            assertThat(unscopedUnique.shape().sinkTargetsOf("serve.sync_out").values()).singleElement()
-                    .satisfies(sinkTarget -> {
-                        assertThat(sinkTarget.keyColumns()).containsExactly("o_w_id", "o_d_id", "o_id");
-                        assertThat(sinkTarget.explicitMatchFields()).isFalse();
-                        assertThat(sinkTarget.nonUniqueMatchFields()).isFalse();
-                    });
-            assertThat(boundNonUnique).last().satisfies(targets -> {
-                assertThat(targets.values()).singleElement().satisfies(table -> {
-                    assertThat(table.matchFields()).containsExactly("o_w_id", "o_d_id", "o_id");
-                    assertThat(table.uniqueMatchKey()).isTrue();
-                    assertThat(table.createMatchIndex()).isTrue();
-                });
-            });
+            assertSyncMatchBinding(unscopedUnique, boundNonUnique, List.of("o_w_id", "o_d_id", "o_id"), true, false);
         }
 
         // 3. Container field (customer: MAP) and absent field are still rejected with DslException.
@@ -353,6 +305,22 @@ class StoreBackedDagSourceTargetModelTest {
                     .isInstanceOfSatisfying(DslException.class, failure ->
                             assertThat(failure.path()).isEqualTo("sync_out.orders_enriched.match_fields"));
         }
+    }
+
+    private static void assertSyncMatchBinding(DagSource.PlannedDag planned, List<Map<String, TargetTable>> bound,
+            List<String> expectedKey, boolean expectedUnique, boolean expectedNonUniqueRouting) {
+        assertThat(planned.shape().sinkTargetsOf("serve.sync_out").values()).singleElement()
+                .satisfies(sinkTarget -> {
+                    assertThat(sinkTarget.keyColumns()).containsExactlyElementsOf(expectedKey);
+                    assertThat(sinkTarget.explicitMatchFields()).isFalse();
+                    assertThat(sinkTarget.nonUniqueMatchFields()).isEqualTo(expectedNonUniqueRouting);
+                });
+        assertThat(bound).last().satisfies(targets ->
+                assertThat(targets.values()).singleElement().satisfies(table -> {
+                    assertThat(table.matchFields()).containsExactlyElementsOf(expectedKey);
+                    assertThat(table.uniqueMatchKey()).isEqualTo(expectedUnique);
+                    assertThat(table.createMatchIndex()).isTrue();
+                }));
     }
 
     private static void stubCapturedBindings(DagSource.StartPreparation prepared, PipelineConvergencePass pass,

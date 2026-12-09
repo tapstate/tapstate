@@ -213,7 +213,7 @@ class JsOutputAnalysisTest {
         var merged = io.tapstate.core.dsl.JsNodeModel.derive(manyIfs, ROW, OLD, JsOutputAnalysis::analyze);
         assertThat(merged.complete()).isTrue();
         assertThat(merged.retainedRowFields()).containsExactlyInAnyOrder("id", "vip");
-        assertThat(merged.rows().fields().get("v")).isEqualTo(new Field(TapstateType.BOOLEAN, Presence.CONDITIONAL, Nulls.NON_NULL, null));
+        assertThat(merged.rows().fields()).containsEntry("v", new Field(TapstateType.BOOLEAN, Presence.CONDITIONAL, Nulls.NON_NULL, null));
     }
 
     @Test void idiomaticNullGuardsLogicalOpsLogAndNegativeLiteralsAgreeWithRuntime() {
@@ -331,7 +331,7 @@ class JsOutputAnalysisTest {
         );
         for (String script : cases) {
             var derived = io.tapstate.core.dsl.JsNodeModel.derive(script, ROW, OLD, JsOutputAnalysis::analyze);
-            assertThat(derived.retainedRowFields().contains("id")).as("script must not retain id: %s", script).isFalse();
+            assertThat(derived.retainedRowFields()).as("script must not retain id: %s", script).doesNotContain("id");
         }
     }
 
@@ -435,8 +435,8 @@ class JsOutputAnalysisTest {
                 "customer_id", "customer_first", "customer_last", "customer_phone");
         assertThat(derived.rows().fields().get("customer").type()).isEqualTo(TapstateType.MAP);
         for (String extracted : List.of("customer_id", "customer_first", "customer_last", "customer_phone")) {
-            assertThat(derived.rows().fields().get(extracted))
-                    .isEqualTo(new Field(TapstateType.UNKNOWN, Presence.CONDITIONAL, Nulls.MAY_BE_NULL, null));
+            assertThat(derived.rows().fields())
+                    .containsEntry(extracted, new Field(TapstateType.UNKNOWN, Presence.CONDITIONAL, Nulls.MAY_BE_NULL, null));
         }
 
         // Cross-check runtime execution matches static inference.
@@ -520,16 +520,17 @@ class JsOutputAnalysisTest {
         assertThat(derived.retainedRowFields()).containsExactlyInAnyOrder("id", "vip", "items");
         assertThat(derived.retainedRowFields()).doesNotContain("customer");
         var fields = derived.rows().fields();
-        assertThat(fields.get("tier")).isEqualTo(new Field(TapstateType.STRING, Presence.REQUIRED, Nulls.NON_NULL, null));
-        assertThat(fields.get("full_label")).isEqualTo(new Field(TapstateType.STRING, Presence.REQUIRED, Nulls.NON_NULL, null));
-        assertThat(fields.get("doubled")).isEqualTo(new Field(TapstateType.UNKNOWN, Presence.REQUIRED, Nulls.NON_NULL, null));
-        assertThat(fields.get("rounded")).isEqualTo(new Field(TapstateType.UNKNOWN, Presence.REQUIRED, Nulls.NON_NULL, null));
-        assertThat(fields.get("is_arr")).isEqualTo(new Field(TapstateType.BOOLEAN, Presence.REQUIRED, Nulls.NON_NULL, null));
-        assertThat(fields.get("item_count")).isEqualTo(new Field(TapstateType.INT64, Presence.REQUIRED, Nulls.NON_NULL, null));
-        assertThat(fields.get("synced_at")).isEqualTo(new Field(TapstateType.STRING, Presence.REQUIRED, Nulls.NON_NULL, null));
-        assertThat(fields.get("customer_name")).isEqualTo(new Field(TapstateType.STRING, Presence.CONDITIONAL, Nulls.NON_NULL, null));
-        assertThat(fields.get("note")).isEqualTo(new Field(TapstateType.STRING, Presence.REQUIRED, Nulls.NON_NULL, null));
-        assertThat(fields.get("kind")).isEqualTo(new Field(TapstateType.STRING, Presence.REQUIRED, Nulls.NON_NULL, null));
+        assertThat(fields)
+                .containsEntry("tier", new Field(TapstateType.STRING, Presence.REQUIRED, Nulls.NON_NULL, null))
+                .containsEntry("full_label", new Field(TapstateType.STRING, Presence.REQUIRED, Nulls.NON_NULL, null))
+                .containsEntry("doubled", new Field(TapstateType.UNKNOWN, Presence.REQUIRED, Nulls.NON_NULL, null))
+                .containsEntry("rounded", new Field(TapstateType.UNKNOWN, Presence.REQUIRED, Nulls.NON_NULL, null))
+                .containsEntry("is_arr", new Field(TapstateType.BOOLEAN, Presence.REQUIRED, Nulls.NON_NULL, null))
+                .containsEntry("item_count", new Field(TapstateType.INT64, Presence.REQUIRED, Nulls.NON_NULL, null))
+                .containsEntry("synced_at", new Field(TapstateType.STRING, Presence.REQUIRED, Nulls.NON_NULL, null))
+                .containsEntry("customer_name", new Field(TapstateType.STRING, Presence.CONDITIONAL, Nulls.NON_NULL, null))
+                .containsEntry("note", new Field(TapstateType.STRING, Presence.REQUIRED, Nulls.NON_NULL, null))
+                .containsEntry("kind", new Field(TapstateType.STRING, Presence.REQUIRED, Nulls.NON_NULL, null));
         assertThat(fields.get("payload_json").type()).isEqualTo(TapstateType.STRING);
     }
 
@@ -539,14 +540,14 @@ class JsOutputAnalysisTest {
                 ROW, OLD, JsOutputAnalysis::analyze);
         assertThat(spreadDerived.complete()).isTrue();
         assertThat(spreadDerived.retainedRowFields()).containsExactlyInAnyOrder("id", "vip");
-        assertThat(spreadDerived.rows().fields().get("tag")).isEqualTo(new Field(TapstateType.STRING, Presence.REQUIRED, Nulls.NON_NULL, null));
+        assertThat(spreadDerived.rows().fields()).containsEntry("tag", new Field(TapstateType.STRING, Presence.REQUIRED, Nulls.NON_NULL, null));
 
         var assignDerived = io.tapstate.core.dsl.JsNodeModel.derive(
                 "function process(r){ if(r.after){ Object.assign(r.after, { tag: 'ok' }); } return r; }",
                 ROW, OLD, JsOutputAnalysis::analyze);
         assertThat(assignDerived.complete()).isTrue();
         assertThat(assignDerived.retainedRowFields()).containsExactlyInAnyOrder("id", "vip");
-        assertThat(assignDerived.rows().fields().get("tag")).isEqualTo(new Field(TapstateType.STRING, Presence.REQUIRED, Nulls.NON_NULL, null));
+        assertThat(assignDerived.rows().fields()).containsEntry("tag", new Field(TapstateType.STRING, Presence.REQUIRED, Nulls.NON_NULL, null));
 
         // Loop fanout and callback mutation on key must both withhold retained identity.
         var loopEmit = io.tapstate.core.dsl.JsNodeModel.derive(
@@ -620,7 +621,7 @@ class JsOutputAnalysisTest {
         );
         for (String script : cases) {
             var derived = io.tapstate.core.dsl.JsNodeModel.derive(script, ROW, OLD, JsOutputAnalysis::analyze);
-            assertThat(derived.retainedRowFields().contains("id")).as("script must not retain id: %s", script).isFalse();
+            assertThat(derived.retainedRowFields()).as("script must not retain id: %s", script).doesNotContain("id");
         }
 
         // Cross-field nested alias copy mutated via copied key must strip source nested field retention.
@@ -640,7 +641,7 @@ class JsOutputAnalysisTest {
         var nestedSelfLeak = io.tapstate.core.dsl.JsNodeModel.derive(
                 "function process(r){ if(r.after){ r.after.customer.self=r.after; r.after.customer.self.id=1; } return r; }",
                 rowWithCust, oldWithCust, JsOutputAnalysis::analyze);
-        assertThat(nestedSelfLeak.retainedRowFields()).doesNotContain("id");
+        assertThat(nestedSelfLeak.retainedRowFields()).isEmpty();
 
         // Cyclic alias graph spanning Shape.aliases and ObjectShapeRef.refProps must fork without StackOverflowError.
         var cyclicShapeAlias = io.tapstate.core.dsl.JsNodeModel.derive(
@@ -655,16 +656,16 @@ class JsOutputAnalysisTest {
                 ROW, OLD, JsOutputAnalysis::analyze);
         assertThat(condPatch.complete()).isTrue();
         assertThat(condPatch.retainedRowFields()).containsExactly("vip");
-        assertThat(condPatch.rows().fields().get("id"))
-                .isEqualTo(new Field(TapstateType.UNKNOWN, Presence.REQUIRED, Nulls.NON_NULL, null));
+        assertThat(condPatch.rows().fields())
+                .containsEntry("id", new Field(TapstateType.UNKNOWN, Presence.REQUIRED, Nulls.NON_NULL, null));
 
         // Short-circuit RHS writes under an unknown condition must stay CONDITIONAL, not REQUIRED.
         var shortCircuitWrite = io.tapstate.core.dsl.JsNodeModel.derive(
                 "function process(r){ if(r.after){ r.after.vip && (r.after.tag = 'vip'); } return r; }",
                 ROW, OLD, JsOutputAnalysis::analyze);
         assertThat(shortCircuitWrite.complete()).isTrue();
-        assertThat(shortCircuitWrite.rows().fields().get("tag"))
-                .isEqualTo(new Field(TapstateType.STRING, Presence.CONDITIONAL, Nulls.NON_NULL, null));
+        assertThat(shortCircuitWrite.rows().fields())
+                .containsEntry("tag", new Field(TapstateType.STRING, Presence.CONDITIONAL, Nulls.NON_NULL, null));
     }
 
     @Test void switchWithoutDefaultRestDestructuringOptionalNullabilityAndBlockShadowingAnalyzeAccurately() {
@@ -721,12 +722,13 @@ class JsOutputAnalysisTest {
         assertThat(derived.operations().values()).allSatisfy(a -> assertThat(a.diagnostic()).isNull());
         assertThat(derived.retainedRowFields()).containsExactlyInAnyOrder("id", "items");
         var fields = derived.rows().fields();
-        assertThat(fields).doesNotContainKeys("vip", "never_set");
-        assertThat(fields.get("after_block")).isEqualTo(new Field(TapstateType.DOUBLE, Presence.REQUIRED, Nulls.NON_NULL, null));
-        assertThat(fields.get("trimmed")).isEqualTo(new Field(TapstateType.STRING, Presence.REQUIRED, Nulls.MAY_BE_NULL, null));
-        assertThat(fields.get("name_len")).isEqualTo(new Field(TapstateType.INT64, Presence.REQUIRED, Nulls.MAY_BE_NULL, null));
-        assertThat(fields.get("always_set")).isEqualTo(new Field(TapstateType.INT64, Presence.REQUIRED, Nulls.NON_NULL, null));
-        assertThat(fields.get("tag")).isEqualTo(new Field(TapstateType.STRING, Presence.REQUIRED, Nulls.NON_NULL, null));
+        assertThat(fields)
+                .doesNotContainKeys("vip", "never_set")
+                .containsEntry("after_block", new Field(TapstateType.DOUBLE, Presence.REQUIRED, Nulls.NON_NULL, null))
+                .containsEntry("trimmed", new Field(TapstateType.STRING, Presence.REQUIRED, Nulls.MAY_BE_NULL, null))
+                .containsEntry("name_len", new Field(TapstateType.INT64, Presence.REQUIRED, Nulls.MAY_BE_NULL, null))
+                .containsEntry("always_set", new Field(TapstateType.INT64, Presence.REQUIRED, Nulls.NON_NULL, null))
+                .containsEntry("tag", new Field(TapstateType.STRING, Presence.REQUIRED, Nulls.NON_NULL, null));
     }
 
     @Test void polymorphicStringAndArrayMethodsDispatchByReceiverType() {
@@ -757,13 +759,571 @@ class JsOutputAnalysisTest {
         var derived = io.tapstate.core.dsl.JsNodeModel.derive(script, row, old, JsOutputAnalysis::analyze);
         assertThat(derived.complete()).isTrue();
         var fields = derived.rows().fields();
-        assertThat(fields.get("top_items")).isEqualTo(new Field(TapstateType.ARRAY, Presence.REQUIRED, Nulls.NON_NULL, null));
-        assertThat(fields.get("first_item")).isEqualTo(new Field(TapstateType.UNKNOWN, Presence.REQUIRED, Nulls.MAY_BE_NULL, null));
-        assertThat(fields.get("more_items")).isEqualTo(new Field(TapstateType.ARRAY, Presence.REQUIRED, Nulls.NON_NULL, null));
-        assertThat(fields.get("name_prefix")).isEqualTo(new Field(TapstateType.STRING, Presence.REQUIRED, Nulls.NON_NULL, null));
-        assertThat(fields.get("name_char")).isEqualTo(new Field(TapstateType.STRING, Presence.REQUIRED, Nulls.MAY_BE_NULL, null));
-        assertThat(fields.get("name_full")).isEqualTo(new Field(TapstateType.STRING, Presence.REQUIRED, Nulls.NON_NULL, null));
-        assertThat(fields.get("unknown_slice")).isEqualTo(new Field(TapstateType.UNKNOWN, Presence.REQUIRED, Nulls.MAY_BE_NULL, null));
+        assertThat(fields)
+                .containsEntry("top_items", new Field(TapstateType.ARRAY, Presence.REQUIRED, Nulls.NON_NULL, null))
+                .containsEntry("first_item", new Field(TapstateType.UNKNOWN, Presence.REQUIRED, Nulls.MAY_BE_NULL, null))
+                .containsEntry("more_items", new Field(TapstateType.ARRAY, Presence.REQUIRED, Nulls.NON_NULL, null))
+                .containsEntry("name_prefix", new Field(TapstateType.STRING, Presence.REQUIRED, Nulls.NON_NULL, null))
+                .containsEntry("name_char", new Field(TapstateType.STRING, Presence.REQUIRED, Nulls.MAY_BE_NULL, null))
+                .containsEntry("name_full", new Field(TapstateType.STRING, Presence.REQUIRED, Nulls.NON_NULL, null))
+                .containsEntry("unknown_slice", new Field(TapstateType.UNKNOWN, Presence.REQUIRED, Nulls.MAY_BE_NULL, null));
+    }
+
+    @Test void globalFunctionsBuiltinNamespacesAndConstructorsProduceAccurateTypesAndRejectUnknowns() {
+        var row = Map.of(
+                "id", ID,
+                "name", new Field(TapstateType.STRING, Presence.REQUIRED, Nulls.NON_NULL, new Slot(Role.AFTER, "name")),
+                "items", new Field(TapstateType.ARRAY, Presence.REQUIRED, Nulls.NON_NULL, new Slot(Role.AFTER, "items")));
+        var old = Map.of(
+                "id", OLD.get("id"),
+                "name", new Field(TapstateType.STRING, Presence.REQUIRED, Nulls.NON_NULL, new Slot(Role.BEFORE, "name")),
+                "items", new Field(TapstateType.ARRAY, Presence.REQUIRED, Nulls.NON_NULL, new Slot(Role.BEFORE, "items")));
+        String script = """
+                function process(r) {
+                  if (!r.after) return r;
+                  const a = r.after;
+                  a.b = Boolean(a.id);
+                  a.pi = parseInt(a.name, 10);
+                  a.pf = parseFloat(a.name);
+                  a.nan = isNaN(a.id);
+                  a.fin = isFinite(a.id);
+                  a.enc = encodeURIComponent(a.name);
+                  a.mx = Math.max(...a.items);
+                  a.nis = Number.isInteger(a.id);
+                  a.npi = Number.parseInt(a.name);
+                  a.nmax = Number.MAX_SAFE_INTEGER;
+                  a.now = Date.now();
+                  a.dp = Date.parse(a.name);
+                  a.du = Date.UTC(2026, 0, 1);
+                  a.jp = JSON.parse(a.name);
+                  a.af1 = Array.from(a.items);
+                  a.af2 = Array.from(a.items, x => String(x));
+                  a.af0 = Array.from();
+                  a.ao = Array.of(1, ...a.items);
+                  a.ao0 = Array.of();
+                  a.ok = Object.keys(a);
+                  a.ov = Object.values(a);
+                  a.oe = Object.entries(a);
+                  a.oho = Object.hasOwn(a, 'id');
+                  a.ofe = Object.fromEntries(a.items);
+                  a.re = new RegExp('a+');
+                  a.err = new Error('msg');
+                  return r;
+                }
+                """;
+        var derived = io.tapstate.core.dsl.JsNodeModel.derive(script, row, old, JsOutputAnalysis::analyze);
+        assertThat(derived.complete()).isTrue();
+        assertThat(derived.retainedRowFields()).containsExactlyInAnyOrder("id", "name", "items");
+        var fields = derived.rows().fields();
+        assertThat(fields)
+                .containsEntry("b", new Field(TapstateType.BOOLEAN, Presence.REQUIRED, Nulls.NON_NULL, null))
+                .containsEntry("pi", new Field(TapstateType.UNKNOWN, Presence.REQUIRED, Nulls.NON_NULL, null))
+                .containsEntry("nan", new Field(TapstateType.BOOLEAN, Presence.REQUIRED, Nulls.NON_NULL, null))
+                .containsEntry("enc", new Field(TapstateType.STRING, Presence.REQUIRED, Nulls.NON_NULL, null))
+                .containsEntry("nis", new Field(TapstateType.BOOLEAN, Presence.REQUIRED, Nulls.NON_NULL, null))
+                .containsEntry("now", new Field(TapstateType.INT64, Presence.REQUIRED, Nulls.NON_NULL, null))
+                .containsEntry("af1", new Field(TapstateType.ARRAY, Presence.REQUIRED, Nulls.NON_NULL, null))
+                .containsEntry("ao", new Field(TapstateType.ARRAY, Presence.REQUIRED, Nulls.NON_NULL, null))
+                .containsEntry("ok", new Field(TapstateType.ARRAY, Presence.REQUIRED, Nulls.NON_NULL, null))
+                .containsEntry("oho", new Field(TapstateType.BOOLEAN, Presence.REQUIRED, Nulls.NON_NULL, null))
+                .containsEntry("ofe", new Field(TapstateType.MAP, Presence.REQUIRED, Nulls.NON_NULL, null));
+
+        for (String bad : List.of(
+                "function process(r){ r.after.x = Math.bad(1); return r; }",
+                "function process(r){ r.after.x = JSON.bad(1); return r; }",
+                "function process(r){ r.after.x = Array.bad(1); return r; }",
+                "function process(r){ r.after.x = Number.bad(1); return r; }",
+                "function process(r){ r.after.x = Date.bad(1); return r; }",
+                "function process(r){ r.after.x = Object.bad(1); return r; }",
+                "function process(r){ r.after.x = String(); return r; }",
+                "function process(r){ r.after.x = new UnknownType(); return r; }",
+                "function process(r){ r.after.x = eval('1'); return r; }",
+                "function process(r){ r.after.x = String.fromCharCode(65); return r; }")) {
+            assertRefused(bad, Diagnostic.UNSUPPORTED);
+        }
+    }
+
+    @Test void valueMethodsMutatingArraysCallbacksAndRecursionLimitsBehaveSoundly() {
+        var row = Map.of(
+                "id", ID,
+                "vip", VIP,
+                "name", new Field(TapstateType.STRING, Presence.REQUIRED, Nulls.NON_NULL, new Slot(Role.AFTER, "name")),
+                "items", new Field(TapstateType.ARRAY, Presence.REQUIRED, Nulls.NON_NULL, new Slot(Role.AFTER, "items")),
+                "customer", new Field(TapstateType.MAP, Presence.REQUIRED, Nulls.NON_NULL, new Slot(Role.AFTER, "customer")));
+        var old = Map.of(
+                "id", OLD.get("id"),
+                "vip", OLD.get("vip"),
+                "name", new Field(TapstateType.STRING, Presence.REQUIRED, Nulls.NON_NULL, new Slot(Role.BEFORE, "name")),
+                "items", new Field(TapstateType.ARRAY, Presence.REQUIRED, Nulls.NON_NULL, new Slot(Role.BEFORE, "items")),
+                "customer", new Field(TapstateType.MAP, Presence.REQUIRED, Nulls.NON_NULL, new Slot(Role.BEFORE, "customer")));
+        String script = """
+                function process(r) {
+                  if (!r.after) return r;
+                  const a = r.after;
+                  a.sw = a.name.startsWith('a');
+                  a.idx = a.name.indexOf('a');
+                  a.cc = a.name.charCodeAt(0);
+                  a.parts = a.name.split(',');
+                  const parts = a.name.split(',');
+                  a.filt = parts.filter((el, idx, arr) => idx >= 0 && arr.length > 0);
+                  a.flat = parts.flatMap(el => [el]);
+                  a.spliced = parts.toSpliced(0, 1, 'z');
+                  a.rev = parts.toReversed();
+                  a.sorted = parts.toSorted((x, y) => x.localeCompare(y));
+                  a.found = parts.find(x => x.length > 0);
+                  a.red = parts.reduce((acc, cur, idx, arr) => acc + cur, '');
+                  a.redNoInit = parts.reduceRight((acc, cur) => acc);
+                  a.mappedItems = a.items.map(el => el);
+                  a.matched = a.name.match(/a/);
+                  a.val = a.name.valueOf();
+                  a.fe = parts.forEach(x => {});
+                  const local = [1, 2];
+                  a.pLen = local.push(3, ...parts);
+                  local.unshift(0);
+                  a.popped = local.pop();
+                  a.shifted = local.shift();
+                  a.sp = local.splice(0, 1, 'a');
+                  local.fill('b', 0, 1);
+                  local.sort();
+                  local.reverse();
+                  a.items.push('extra');
+                  a.unkSlice = a.id.slice(0, 1);
+                  a.unkAt = a.id.at(0);
+                  a.unkConcat = a.id.concat(1);
+                  a.nestedAt = a.customer.tags.at(0);
+                  const nestedConcat = a.customer.tags.concat(1);
+                  return r;
+                }
+                """;
+        var derived = io.tapstate.core.dsl.JsNodeModel.derive(script, row, old, JsOutputAnalysis::analyze);
+        assertThat(derived.complete()).as("%s", derived.operations()).isTrue();
+        assertThat(derived.retainedRowFields()).containsExactlyInAnyOrder("id", "vip", "name", "customer");
+        assertThat(derived.retainedRowFields()).doesNotContain("items");
+        var fields = derived.rows().fields();
+        assertThat(fields)
+                .containsEntry("sw", new Field(TapstateType.BOOLEAN, Presence.REQUIRED, Nulls.NON_NULL, null))
+                .containsEntry("idx", new Field(TapstateType.INT64, Presence.REQUIRED, Nulls.NON_NULL, null))
+                .containsEntry("parts", new Field(TapstateType.ARRAY, Presence.REQUIRED, Nulls.NON_NULL, null))
+                .containsEntry("pLen", new Field(TapstateType.INT64, Presence.REQUIRED, Nulls.NON_NULL, null))
+                .containsEntry("val", new Field(TapstateType.STRING, Presence.REQUIRED, Nulls.NON_NULL, null));
+
+        // Callback emitting records scales maxEmissions to fanout.
+        var cbEmit = io.tapstate.core.dsl.JsNodeModel.derive(
+                "function process(r, c){ if (r.after) { [1, 2].forEach(() => c.emit(r)); } return null; }",
+                ROW, OLD, JsOutputAnalysis::analyze);
+        assertThat(cbEmit.operations().get(Case.INSERT).output().maxEmissions()).isGreaterThan(1);
+        assertThat(cbEmit.retainedRowFields()).isEmpty();
+
+        var eventWithNested = new Event("u", old, row);
+        for (String bad : List.of(
+                "const A = [1]; function process(r){ A.push(2); return r; }",
+                "function process(r){ r.after.name.push(1); return r; }",
+                "function process(r){ r.after.items.push(r.after); return r; }",
+                "function process(r){ r.after.items.push(r.after.customer); return r; }",
+                "function process(r){ r.after.name.unknownMethod(); return r; }",
+                "function process(r){ r.after.items.map(r.after.id); return r; }",
+                "function process(r){ const f = r.after.vip ? (x => x) : r.after; [1].map(f); return r; }")) {
+            assertRefused(bad, eventWithNested, Diagnostic.UNSUPPORTED);
+        }
+        assertRefused("function rec(n){ return rec(n - 1); } function process(r){ rec(1); return r; }", Diagnostic.LIMIT);
+    }
+
+    @Test void unaryBinaryOperatorsNullishCoalescingAndLiteralEdgeCases() {
+        var row = Map.of(
+                "id", ID,
+                "vip", VIP,
+                "name", new Field(TapstateType.STRING, Presence.REQUIRED, Nulls.MAY_BE_NULL, new Slot(Role.AFTER, "name")),
+                "customer", new Field(TapstateType.MAP, Presence.CONDITIONAL, Nulls.MAY_BE_NULL, new Slot(Role.AFTER, "customer")));
+        var old = Map.of(
+                "id", OLD.get("id"),
+                "vip", OLD.get("vip"),
+                "name", new Field(TapstateType.STRING, Presence.REQUIRED, Nulls.MAY_BE_NULL, new Slot(Role.BEFORE, "name")),
+                "customer", new Field(TapstateType.MAP, Presence.CONDITIONAL, Nulls.MAY_BE_NULL, new Slot(Role.BEFORE, "customer")));
+        String script = """
+                function process(r) {
+                  if (!r.after) return r;
+                  const a = r.after;
+                  a.tUndef = typeof noSuchGlobal;
+                  a.tId = typeof a.id;
+                  a.v = void (a.seen = true);
+                  a.uPlus = +a.id;
+                  a.uNeg = -a.id;
+                  a.uNot = ~a.id;
+                  let n = 1;
+                  ++n;
+                  --n;
+                  n--;
+                  n += 2;
+                  n -= 1;
+                  let s = 'a';
+                  s += 'b';
+                  let flag = a.vip;
+                  flag &&= true;
+                  flag ||= false;
+                  flag ??= true;
+                  a.comma = (n = 3, s);
+                  a.andFalse = false && a.id;
+                  a.andTrue = true && 'yes';
+                  a.orTrue = true || a.id;
+                  a.orFalse = false || 'no';
+                  a.orUnk = a.vip || 'fallback';
+                  a.ncNull = null ?? 'fromNull';
+                  a.ncUndef = undefined ?? 'fromUndef';
+                  a.ncNonNull = 'keep' ?? 'drop';
+                  a.ncName = a.name ?? 'anon';
+                  a.ncNameNull = a.name ?? null;
+                  a.ncCust = a.customer ?? 'none';
+                  a.ncObj = (a.vip ? { k: 1 } : null) ?? { k: 2 };
+                  a.rel = a.id > 0 && a.id <= 10 && ('id' in a) && (a.customer instanceof Date) && (a.customer instanceof a.vip);
+                  a.arith = (a.id - 1) * 2 / 3 % 4 ** 2;
+                  a.bits = (a.id & 1) | (a.id ^ 2) | (a.id << 1) | (a.id >> 1) | (a.id >>> 1);
+                  a['fold' + 'ed'] = `k${'ey'}`;
+                  a.eq = (true === true) && (1 === 1) && (null == undefined) && (null !== undefined) && (null === null) && (undefined === undefined);
+                  a.nan = NaN;
+                  a.inf = Infinity;
+                  a.re = /abc/g;
+                  const arr = [1, , ...[2, 3]];
+                  const empty = [];
+                  if (true && a.vip) { a.ifAndTrue = 1; }
+                  if (false && a.vip) { a.neverAnd = 1; }
+                  if (true || a.vip) { a.alwaysOr = 1; }
+                  if (false || a.vip) { a.ifOrFalse = 1; }
+                  if (a.vip || true) { a.alwaysOrRight = 1; }
+                  if (a.vip && false) { a.neverAndRight = 1; }
+                  if ('' || 0 || NaN || null || undefined) { a.neverFalsy = 1; }
+                  if ('ok' && 5 && arr && empty) { a.alwaysTruthy = 1; }
+                  a.ternTrue = true ? 't' : 'f';
+                  a.ternFalse = false ? 't' : 'f';
+                  return r;
+                }
+                """;
+        var derived = io.tapstate.core.dsl.JsNodeModel.derive(script, row, old, JsOutputAnalysis::analyze);
+        assertThat(derived.complete()).as("%s", derived.operations()).isTrue();
+        var fields = derived.rows().fields();
+        assertThat(fields)
+                .containsEntry("tUndef", new Field(TapstateType.STRING, Presence.REQUIRED, Nulls.NON_NULL, null))
+                .containsEntry("folded", new Field(TapstateType.STRING, Presence.REQUIRED, Nulls.NON_NULL, null))
+                .containsEntry("ncName", new Field(TapstateType.STRING, Presence.REQUIRED, Nulls.NON_NULL, null))
+                .containsEntry("alwaysOr", new Field(TapstateType.INT64, Presence.REQUIRED, Nulls.NON_NULL, null))
+                .containsEntry("alwaysOrRight", new Field(TapstateType.INT64, Presence.REQUIRED, Nulls.NON_NULL, null))
+                .containsEntry("alwaysTruthy", new Field(TapstateType.INT64, Presence.REQUIRED, Nulls.NON_NULL, null))
+                .doesNotContainKeys("neverAnd", "neverAndRight", "neverFalsy");
+
+        for (String bad : List.of(
+                "function tag(s){ return s; } function process(r){ r.after.x = tag`hi`; return r; }",
+                "function process(r){ const f = async () => 1; return r; }",
+                "function process(r){ const f = (x = 1) => x; return r; }",
+                "function process(r){ async function inner(){} return r; }")) {
+            assertRefused(bad, Diagnostic.UNSUPPORTED);
+        }
+    }
+
+    @Test void propertyAccessAssignmentDeleteObjectAssignAndRecordMetadata() {
+        var row = Map.of(
+                "id", ID,
+                "vip", VIP,
+                "name", new Field(TapstateType.STRING, Presence.REQUIRED, Nulls.MAY_BE_NULL, new Slot(Role.AFTER, "name")),
+                "customer", new Field(TapstateType.MAP, Presence.REQUIRED, Nulls.NON_NULL, new Slot(Role.AFTER, "customer")),
+                "items", new Field(TapstateType.ARRAY, Presence.REQUIRED, Nulls.NON_NULL, new Slot(Role.AFTER, "items")));
+        var old = Map.of(
+                "id", OLD.get("id"),
+                "vip", OLD.get("vip"),
+                "name", new Field(TapstateType.STRING, Presence.REQUIRED, Nulls.MAY_BE_NULL, new Slot(Role.BEFORE, "name")),
+                "customer", new Field(TapstateType.MAP, Presence.REQUIRED, Nulls.NON_NULL, new Slot(Role.BEFORE, "customer")),
+                "items", new Field(TapstateType.ARRAY, Presence.REQUIRED, Nulls.NON_NULL, new Slot(Role.BEFORE, "items")));
+        String script = """
+                const SHADOW = 1;
+                function process(r) {
+                  {
+                    let SHADOW = 2;
+                    SHADOW = 3;
+                  }
+                  const meta = [r.ts, r.src, r.schema, r.extra];
+                  const dyn = r.op;
+                  if (r.op === 'd') {
+                    const optId = r.after?.id;
+                    const optDyn = r.after?.[dyn];
+                    const optCust = r.after?.customer?.x;
+                    const optCustDyn = r.after?.customer?.[dyn];
+                    const optHas = r.after?.hasOwnProperty('id');
+                    const n = null;
+                    const optN = n?.x;
+                    const optNIdx = n?.[0];
+                    const optNMethod = n?.trim();
+                    const optNCall = n?.();
+                    r.before.opt_checked = optId == null && optDyn == null && optCust == null && optCustDyn == null
+                        && optHas == null && optN == null && optNIdx == null && optNMethod == null && optNCall == null;
+                    return r;
+                  }
+                  if (!r.after) return r;
+                  const a = r.after;
+                  const local = { ['k']: 1, [a.id]: 2, ...null, ...undefined };
+                  local.x = 'hi';
+                  const lv = local.x;
+                  const lm = local.missing;
+                  const ld = local[a.id];
+                  delete local.x;
+                  delete local[a.id];
+                  const withRef = { n: a.customer };
+                  const rd = withRef[a.id];
+                  const arr = ['a'];
+                  arr[0] = 'b';
+                  arr[a.id] = 'c';
+                  const alen = arr.length;
+                  const a0 = arr[0];
+                  const adyn = arr[a.id];
+                  const custDyn = a.customer[a.id];
+                  const imgDyn = a[a.id];
+                  a.copy_c = a.customer;
+                  const imgAliasDyn = a[a.id];
+                  delete a.copy_c;
+                  delete a.customer.old_field;
+                  Object.assign(a.customer, { p: 1 });
+                  Object.assign(local, a);
+                  const c1 = { ...r, after: { ...a, tag: 'v1' }, extraProp: 1 };
+                  const c2 = { ...c1, before: null };
+                  const cOp = c2.op;
+                  const cExtra = c2.other;
+                  c2.before = r.before;
+                  c2.after = c1.after;
+                  return c2;
+                }
+                """;
+        var derived = io.tapstate.core.dsl.JsNodeModel.derive(script, row, old, JsOutputAnalysis::analyze);
+        assertThat(derived.complete()).isTrue();
+        assertThat(derived.retainedRowFields()).contains("id", "vip").doesNotContain("customer");
+        assertThat(derived.rows().fields()).containsEntry("tag", new Field(TapstateType.STRING, Presence.REQUIRED, Nulls.NON_NULL, null));
+
+        // Direct image reassignment, dynamic delete, Object.assign from before/open sources, and literal matching op.
+        var reassign = output("r.after = { tag: 'ok' }; r.before = null; return r;");
+        assertThat(reassign.before()).isNull();
+        assertThat(reassign.after().fields()).containsOnlyKeys("tag");
+
+        var dynDel = output("delete r.after[r.after.id]; r.after.ok = true; return r;");
+        assertThat(dynDel.after().additionalFieldsUnknown()).isTrue();
+        assertThat(dynDel.after().fields()).containsOnlyKeys("ok");
+
+        var assignBefore = io.tapstate.core.dsl.JsNodeModel.derive(
+                "function process(r){ if (r.after) { Object.assign(r.after, r.before, r.after.customer); } return r; }",
+                row, old, JsOutputAnalysis::analyze);
+        assertThat(assignBefore.complete()).isTrue();
+        assertThat(assignBefore.retainedRowFields()).isEmpty();
+        assertThat(assignBefore.rows().additionalFieldsUnknown()).isTrue();
+
+        var literalOp = JsOutputAnalysis.analyze(
+                "function process(r){ return { op: 'u', after: { tag: 'ok' } }; }", List.of(UPDATE)).getFirst();
+        assertThat(literalOp.diagnostic()).isNull();
+        assertThat(literalOp.output().after().fields()).containsOnlyKeys("tag");
+
+        var optAbsentNested = io.tapstate.core.dsl.JsNodeModel.derive(
+                "function process(r){ if (r.after) { const c = r.after.customer; delete r.after.customer; r.after.v = c?.x; } return r; }",
+                row, old, JsOutputAnalysis::analyze);
+        assertThat(optAbsentNested.complete()).isTrue();
+
+        var eventWithNested = new Event("u", old, row);
+        assertRefused("function process(r){ const v = r.after[0]; return r; }", DELETE, Diagnostic.ABSENT_IMAGE);
+        for (String bad : List.of(
+                "function process(r){ r.op = 'i'; return r; }",
+                "function process(r){ const c = { ...r }; c.op = 'i'; return c; }",
+                "const C = { a: 1 }; function process(r){ C.a = 2; return r; }",
+                "const C = { a: 1 }; function process(r){ delete C.a; return r; }",
+                "const C = { a: 1 }; function process(r){ Object.assign(C, { b: 2 }); return r; }",
+                "function process(r){ undeclared = 1; return r; }",
+                "function process(r){ ({ a: undeclared } = { a: 1 }); return r; }",
+                "const K = 1; function process(r){ K = 2; return r; }",
+                "function process(r){ const c = r.after.customer; delete r.after.customer; c.x = 1; return r; }",
+                "function process(r){ const c = r.after.customer; delete r.after.customer; delete c.x; return r; }",
+                "function process(r){ const c = r.after.customer; delete r.after.customer; Object.assign(c, { x: 1 }); return r; }",
+                "function process(r){ const c = r.after.customer; delete r.after.customer; const v = c.x; return r; }",
+                "function process(r){ const n = null; const v = n.x; return r; }",
+                "function process(r){ const n = null; const v = n[0]; return r; }",
+                "function process(r){ const n = null; n.trim(); return r; }",
+                "function process(r){ const v = r[r.after.id]; return r; }",
+                "function process(r){ const c = { ...r }; const v = c[r.after.id]; return r; }",
+                "function process(r){ Object.assign(1, {}); return r; }",
+                "function process(r){ Object.assign(r.after, ...[{}]); return r; }",
+                "function process(r){ Object.assign(r.after.customer, { x: r.after }); return r; }",
+                "function process(r){ Object.assign(r.after.customer, { x: r.after.items }); return r; }",
+                "function process(r){ delete r.op; return r; }",
+                "function process(r){ r.after.name.x = 1; return r; }",
+                "function process(r){ r.after[r.after.id] = r.after.customer; return r; }",
+                "function process(r){ const o = { get a() { return 1; } }; return r; }",
+                "function process(r){ const o = { __proto__: {} }; return r; }",
+                "function process(r){ return { ...r, get a() { return 1; } }; }",
+                "function process(r){ return { [r.op]: 1, after: {} }; }",
+                "function process(r){ return { op: 'x', after: {} }; }",
+                "function process(r){ return { ...r.after }; }",
+                "function process(r){ return { after: 123 }; }",
+                "function filter(r, c){ c.log(r); return true; } function process(r){ return r; }",
+                "function process(r, c){ c.unknown(r); return r; }",
+                "function process(r, c){ c.emit(...[r]); return r; }",
+                "function process(r){ r.after.unknownMethod(); return r; }",
+                "function process(r){ const o = { [r.after.id]: () => 1 }; return r; }",
+                "function process(r){ const a = r.after.vip ? r.after : r.before; const v = a.x; return r; }",
+                "function process(r){ const a = r.after.vip ? r.after : r.before; a.trim(); return r; }")) {
+            assertRefused(bad, eventWithNested, Diagnostic.UNSUPPORTED);
+        }
+    }
+
+    @Test void destructuringRestPatternsSwitchLoopsAndTryCatchFinallyEdgeCases() {
+        var row = Map.of(
+                "id", ID,
+                "vip", VIP,
+                "customer", new Field(TapstateType.MAP, Presence.REQUIRED, Nulls.NON_NULL, new Slot(Role.AFTER, "customer")),
+                "items", new Field(TapstateType.ARRAY, Presence.REQUIRED, Nulls.NON_NULL, new Slot(Role.AFTER, "items")));
+        var old = Map.of(
+                "id", OLD.get("id"),
+                "vip", OLD.get("vip"),
+                "customer", new Field(TapstateType.MAP, Presence.REQUIRED, Nulls.NON_NULL, new Slot(Role.BEFORE, "customer")),
+                "items", new Field(TapstateType.ARRAY, Presence.REQUIRED, Nulls.NON_NULL, new Slot(Role.BEFORE, "items")));
+        String script = """
+                function emptyRet(a, b) { return; }
+                function process(r, c) {
+                  debugger;
+                  ;
+                  if (!r.after) return r;
+                  function inner(v) { return v; }
+                  const a = r.after;
+                  a.inner_v = inner(emptyRet());
+                  const obj = { a: { b: 1 }, c: 2, d: 3 };
+                  const { a: { b = 'd' } = {}, ['c']: cc, [a.id]: dynV, ...restObj } = obj;
+                  const { ...custRest } = a.customer;
+                  const { ...scalarRest } = 1;
+                  const [h, , t = 'x', ...r1] = [1, 2, 3];
+                  const [...r2] = 1;
+                  let assigned;
+                  ({ a: assigned } = { a: 1 });
+                  switch (a.vip) {
+                    case false:
+                    case true:
+                      a.sw_bool = 'matched';
+                      break;
+                    default:
+                      a.sw_bool = 'other';
+                  }
+                  switch (a.id) {
+                    case 1:
+                      a.sw_num = 1;
+                      break;
+                  }
+                  switch (true) {
+                    case a.vip:
+                      a.sw_def = 1;
+                      break;
+                    case true:
+                      a.sw_def = 2;
+                      break;
+                    default:
+                      a.sw_def = 3;
+                  }
+                  switch ('z') {
+                    case 'a':
+                      a.never_sw = 1;
+                      break;
+                  }
+                  switch ('z') {
+                    case 'a':
+                      a.never_sw2 = 1;
+                      break;
+                    default:
+                      a.always_def = 1;
+                  }
+                  for (let i = 0; false; i++) { a.never_loop = 1; }
+                  for (var item of a.items) {
+                    if (a.vip) continue;
+                    a.var_loop = item;
+                  }
+                  let outerVar;
+                  for (outerVar of a.items) {
+                    a.outer_loop = outerVar;
+                    break;
+                  }
+                  for (const [k, v = 0, ...more] of [[1, 2]]) {
+                    a.pair_k = k;
+                  }
+                  while (a.vip) {
+                    if (a.id > 0) continue;
+                    break;
+                  }
+                  do { a.once = true; } while (false);
+                  try {
+                    throw new Error('handled');
+                  } catch ({ message, ...errRest }) {
+                    a.err_msg = message;
+                  }
+                  try {
+                    a.ok_try = true;
+                  } catch {
+                    a.ok_catch = true;
+                  }
+                  return r;
+                }
+                """;
+        var derived = io.tapstate.core.dsl.JsNodeModel.derive(script, row, old, JsOutputAnalysis::analyze);
+        assertThat(derived.complete()).isTrue();
+        var fields = derived.rows().fields();
+        assertThat(fields)
+                .containsEntry("always_def", new Field(TapstateType.INT64, Presence.REQUIRED, Nulls.NON_NULL, null))
+                .containsEntry("once", new Field(TapstateType.BOOLEAN, Presence.REQUIRED, Nulls.NON_NULL, null))
+                .doesNotContainKeys("never_sw", "never_sw2", "never_loop");
+
+        // Deferred return in finally: override with null, override with new record, nested finally, and merged deferred returns.
+        var finNull = output("try { return r; } finally { return null; }");
+        assertThat(finNull.maxEmissions()).isZero();
+
+        var finNested = output("""
+                try {
+                  try {
+                    if (r.after.vip) return { ...r, after: { tag: 'a' } };
+                    return { ...r, after: { tag: 'b' } };
+                  } finally { c.log('inner'); }
+                } finally { c.log('outer'); }
+                """);
+        assertThat(finNested.minEmissions()).isOne();
+        assertThat(finNested.after().fields()).containsEntry("tag", new Field(TapstateType.STRING, Presence.REQUIRED, Nulls.NON_NULL, null));
+
+        var finOverride = output("try { return r; } finally { if (r.after.vip) return { ...r, after: { tag: 'over' } }; }");
+        assertThat(finOverride.minEmissions()).isOne();
+        assertThat(finOverride.after().fields()).containsKey("tag");
+
+        // Derivation cache reuses prepared script and enforces event-count bound.
+        var analyzer = JsOutputAnalysis.forDerivation();
+        var first = analyzer.analyze("function process(r){ return r; }", List.of(UPDATE));
+        var second = analyzer.analyze("function process(r){ return r; }", List.of(UPDATE));
+        assertThat(first).hasSize(1);
+        assertThat(second).hasSize(1);
+        var tooManyEvents = java.util.Collections.nCopies(17, UPDATE);
+        org.assertj.core.api.Assertions.assertThatThrownBy(
+                () -> JsOutputAnalysis.analyze("function process(r){ return r; }", tooManyEvents))
+                .isInstanceOf(IllegalArgumentException.class);
+
+        for (String bad : List.of(
+                "function process(r){ lbl: for (let i = 0; i < 2; i++) { break lbl; } return r; }",
+                "function process(r){ lbl: for (let i = 0; i < 2; i++) { continue lbl; } return r; }",
+                "function process(r){ throw new Error('uncaught'); }",
+                "function filter(r){ throw new Error('uncaught'); } function process(r){ return r; }",
+                "function h(){ throw new Error('uncaught'); } function process(r){ h(); return r; }",
+                "function process(r){ const { a } = null; return r; }",
+                "function process(r){ const [a] = undefined; return r; }",
+                "function process(r, c, extra){ return r; }",
+                "function filter(r, extra){ return true; } function process(r){ return r; }",
+                "function h(a, a){ return a; } function process(r){ h(1, 2); return r; }",
+                "function process(r){ const x = r.after.vip ? (r.after = null) : 0; return r; }")) {
+            assertRefused(bad, Diagnostic.UNSUPPORTED);
+        }
+        assertRefused("function process(r){ let a0={},a1={},a2={},a3={},a4={},a5={},a6={},a7=r.after;"
+                + " for (let i = 0; i < 10; i++) { a0=a1;a1=a2;a2=a3;a3=a4;a4=a5;a5=a6;a6=a7; } return r; }",
+                Diagnostic.LIMIT);
+    }
+
+    private static void assertRefused(String script, Diagnostic expected) {
+        assertRefused(script, UPDATE, expected);
+    }
+
+    private static void assertRefused(String script, Event event, Diagnostic expected) {
+        var result = JsOutputAnalysis.analyze(script, List.of(event)).getFirst();
+        assertThat(result.diagnostic()).as("expected %s for script: %s", expected, script).isEqualTo(expected);
+        assertThat(result.output()).isNull();
     }
 
     private static Output output(String body) {

@@ -52,23 +52,25 @@ public final class MatchFieldsRules {
             return;
         }
         validateFields(element.matchFields(), elementPath + ".match_fields");
-        Map<String, List<String>> byTable = element.matchFieldsByTable();
-        if (byTable != null) {
-            if (byTable.isEmpty()) {
-                throw invalid(elementPath + ".match_fields_by_table", "{}", "a nonempty table map");
+        validateFieldsByTable(element.matchFieldsByTable(), elementPath + ".match_fields_by_table");
+    }
+
+    private static void validateFieldsByTable(Map<String, List<String>> byTable, String path) {
+        if (byTable == null) {
+            return;
+        }
+        if (byTable.isEmpty()) {
+            throw invalid(path, "{}", "a nonempty table map");
+        }
+        for (Map.Entry<String, List<String>> entry : byTable.entrySet()) {
+            String table = entry.getKey();
+            if (table == null || table.isBlank()) {
+                throw invalid(path, String.valueOf(table), "a nonblank final table name");
             }
-            for (Map.Entry<String, List<String>> entry : byTable.entrySet()) {
-                String table = entry.getKey();
-                if (table == null || table.isBlank()) {
-                    throw invalid(elementPath + ".match_fields_by_table", String.valueOf(table),
-                            "a nonblank final table name");
-                }
-                if (entry.getValue() == null) {
-                    throw invalid(elementPath + ".match_fields_by_table." + table, "(absent)",
-                            "a nonempty ordered field list");
-                }
-                validateFields(entry.getValue(), elementPath + ".match_fields_by_table." + table);
+            if (entry.getValue() == null) {
+                throw invalid(path + "." + table, "(absent)", "a nonempty ordered field list");
             }
+            validateFields(entry.getValue(), path + "." + table);
         }
     }
 

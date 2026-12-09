@@ -12,6 +12,10 @@ import java.util.Set;
 
 /** Reads the complete target catalog without relying on the portable index projection. */
 final class PdkSinkKeyConstraints {
+    private static final String PARAM_CONNECTOR = "connector";
+    private static final String PARAM_TABLE = "table";
+    private static final String PARAM_DETAIL = "detail";
+
     private PdkSinkKeyConstraints() { }
 
     /**
@@ -34,8 +38,8 @@ final class PdkSinkKeyConstraints {
                     case INT64 -> List.of("int", "long");
                     case STRING -> List.of("string");
                     case null, default -> throw new TapstateException(ConnectorError.TARGET_IDENTITY_CHECK_FAILED,
-                            Map.of("connector", connector.connectorId(), "table", target.name(),
-                                    "detail", "unsupported match_fields type for field " + field.name()), null);
+                            Map.of(PARAM_CONNECTOR, connector.connectorId(), PARAM_TABLE, target.name(),
+                                    PARAM_DETAIL, "unsupported match_fields type for field " + field.name()), null);
                 };
                 valid.add(Map.of("$in", List.of(Map.of("$type", "$" + field.name()), allowed)));
             }
@@ -46,8 +50,8 @@ final class PdkSinkKeyConstraints {
                     Map.of("collection", target.name(), "pipeline", pipeline));
             if (rows.size() != 1 || !(rows.getFirst().get("invalid") instanceof List<?> invalid) || !invalid.isEmpty()) {
                 throw new TapstateException(ConnectorError.TARGET_IDENTITY_CHECK_FAILED,
-                        Map.of("connector", connector.connectorId(), "table", target.name(),
-                                "detail", "cannot verify stored BSON types for match_fields " + target.matchFields()), null);
+                        Map.of(PARAM_CONNECTOR, connector.connectorId(), PARAM_TABLE, target.name(),
+                                PARAM_DETAIL, "cannot verify stored BSON types for match_fields " + target.matchFields()), null);
             }
         }
     }
@@ -65,8 +69,8 @@ final class PdkSinkKeyConstraints {
                 && PdkTargetIdentityPlanner.hasFlexibleColumns(connectorId)
                 && !target.matchFields().stream().allMatch(MongoIdentityKeys::validFieldName)) {
             throw new TapstateException(ConnectorError.TARGET_IDENTITY_CHECK_FAILED,
-                    Map.of("connector", connectorId, "table", target.name(),
-                            "detail", "match_fields must name top-level MongoDB fields without dots, leading $ or NUL"), null);
+                    Map.of(PARAM_CONNECTOR, connectorId, PARAM_TABLE, target.name(),
+                            PARAM_DETAIL, "match_fields must name top-level MongoDB fields without dots, leading $ or NUL"), null);
         }
     }
 
@@ -106,8 +110,8 @@ final class PdkSinkKeyConstraints {
         }
         if (!lost.isEmpty()) {
             throw new TapstateException(ConnectorError.TARGET_IDENTITY_CHECK_FAILED,
-                    Map.of("connector", connector.connectorId(), "table", lost.iterator().next(),
-                            "detail", "previously prepared target collection is missing"), null);
+                    Map.of(PARAM_CONNECTOR, connector.connectorId(), PARAM_TABLE, lost.iterator().next(),
+                            PARAM_DETAIL, "previously prepared target collection is missing"), null);
         }
         checkCatalogs(connector, targets, checks, table -> !missing.contains(table), fallback);
         return Set.copyOf(missing);
@@ -131,8 +135,8 @@ final class PdkSinkKeyConstraints {
                         .anyMatch(key -> key.size() == columns.size() && Set.copyOf(key).equals(selected));
         if (!proven) {
             throw new TapstateException(ConnectorError.TARGET_IDENTITY_CHECK_FAILED,
-                    Map.of("connector", connector.connectorId(), "table", target.name(),
-                            "detail", "cannot verify target unique index for match_fields " + columns), null);
+                    Map.of(PARAM_CONNECTOR, connector.connectorId(), PARAM_TABLE, target.name(),
+                            PARAM_DETAIL, "cannot verify target unique index for match_fields " + columns), null);
         }
     }
 
