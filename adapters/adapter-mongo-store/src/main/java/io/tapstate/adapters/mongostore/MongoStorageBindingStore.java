@@ -568,6 +568,27 @@ public final class MongoStorageBindingStore implements StorageBindingStore {
     /** Rechecks the durable scope of a previously admitted runtime without reopening its connection. */
     Optional<CachePreparation> admittedCachePreparation(ClientSession session) {
         if (!MongoBindingReadFacts.supported(client)) return cachePreparationForTransaction(session);
+        return readAdmittedCachePreparation(session, () -> admittedFacts(session, false).preparation());
+    }
+
+    /** Checks the admitted binding and recovery record without a storage audit. */
+    Optional<CachePreparation> snapshotCachePreparation(ClientSession session) {
+        if (!MongoBindingReadFacts.supported(client)) return readSnapshotCachePreparation(session);
+        return readAdmittedCachePreparation(session, () -> readSnapshotCachePreparation(session));
+    }
+
+    private Optional<CachePreparation> readSnapshotCachePreparation(ClientSession session) {
+        var key = new Document("_id", SINGLETON_ID);
+        var cluster = identity.find(session, key).first();
+        var state = setup.find(session, key).first();
+        var stored = bindings.find(session, key).projection(new Document("cache", 0)).first();
+        return admittedFacts(cluster, state, stored, null,
+                (owner, mode, version, stage) -> MongoStorageRecoveryStore.read(session, database, owner, mode, version, stage)
+                        .preparation()).preparation();
+    }
+
+    private Optional<CachePreparation> readAdmittedCachePreparation(ClientSession session,
+            java.util.function.Supplier<Optional<CachePreparation>> fallback) {
         var stages = MongoStartConfigRead.root();
         stages.add(new Document("$project", new Document("root", MongoStartConfigRead.boundedValue())));
         appendAdmittedPreparation(stages);
@@ -578,7 +599,7 @@ public final class MongoStorageBindingStore implements StorageBindingStore {
         if (row != null && row.get("root") instanceof Document root && SINGLETON_ID.equals(root.get("_id"))
                 && bound != null && stage != null && recovery != null)
             return admittedObservationFacts(root, stage, bound, null, recovery).preparation();
-        return admittedFacts(session, false).preparation();
+        return fallback.get();
     }
 
     static void appendAdmittedPreparation(List<Document> stages) {
