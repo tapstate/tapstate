@@ -20,7 +20,7 @@ class NodeMetricReadsTest {
     void combinesOnlyTheCompleteFactFromOneScrapeAndExecution() {
         var facts = new LinkedHashMap<String, List<Measurement>>();
         for (var part : NodeMetricReads.Part.values()) {
-            if (part.ordinal() >= NodeMetricReads.Part.QUEUED.ordinal()) continue;
+            if (part.ordinal() >= NodeMetricReads.Part.WAIT_COUNT.ordinal()) continue;
             long value = switch (part) {
                 case COVERED_FROM -> 69_000;
                 case INPUTS -> 3;
@@ -29,7 +29,7 @@ class NodeMetricReadsTest {
                 case OUTPUTS -> 0;
                 case FAILED -> 1;
                 case FAILURE_NANOS -> 8_000;
-                case QUEUED, QUEUE_NANOS -> throw new AssertionError(part);
+                case WAIT_COUNT, WAIT_NANOS -> throw new AssertionError(part);
             };
             long secondScrape = part == NodeMetricReads.Part.FAILED ? 120_200 : 120_100;
             facts.put(part.metric, List.of(

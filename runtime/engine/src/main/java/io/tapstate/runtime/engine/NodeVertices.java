@@ -23,15 +23,18 @@ public final class NodeVertices {
 
     private List<PipelineNodeMetrics.Node> logicalNodes = List.of();
     private List<PipelineNodeMetrics.Edge> logicalEdges = List.of();
+    private Map<String, String> sourceNodes = Map.of();
 
-    void rememberLogicalGraph(List<PipelineNodeMetrics.Node> nodes, List<PipelineNodeMetrics.Edge> edges) {
+    void rememberLogicalGraph(List<PipelineNodeMetrics.Node> nodes, List<PipelineNodeMetrics.Edge> edges,
+            Map<String, String> sources) {
         logicalNodes = List.copyOf(nodes);
         logicalEdges = List.copyOf(edges);
+        sourceNodes = Map.copyOf(sources);
     }
 
     public PipelineNodeMetrics.Definition metricsDefinition(String revision, int plannedMembers) {
         return logicalNodes.isEmpty() ? null : new PipelineNodeMetrics.Definition(revision, logicalNodes, logicalEdges,
-                plannedMembers);
+                plannedMembers, sourceNodes);
     }
 
     /** Notes that {@code vertex} runs at {@code node}'s width. */

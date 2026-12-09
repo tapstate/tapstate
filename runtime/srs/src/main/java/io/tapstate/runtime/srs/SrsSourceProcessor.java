@@ -1,5 +1,6 @@
 package io.tapstate.runtime.srs;
 
+import io.tapstate.runtime.engine.SourceNodeObservation;
 import io.tapstate.runtime.engine.StageTimer;
 import com.hazelcast.function.SupplierEx;
 import com.hazelcast.internal.metrics.DynamicMetricsProvider;
@@ -94,6 +95,7 @@ public final class SrsSourceProcessor extends AbstractProcessor implements Stage
     private SourceKeyMovePreflight.Check sourceImages;
     private SourceKeyMovePreflight.PreparedRows preparedRows;
     private Object pendingEmission;
+    private volatile SourceNodeObservation nodeObservation;
 
     @Override public void withKeyMovePreflight(SourceKeyMovePreflight.Check check) {
         preflight = Objects.requireNonNull(check);
@@ -103,6 +105,8 @@ public final class SrsSourceProcessor extends AbstractProcessor implements Stage
     @Override
     public void provideDynamicMetrics(MetricDescriptor descriptor, MetricsCollectionContext context) {
         if (preflight instanceof DynamicMetricsProvider provider) provider.provideDynamicMetrics(descriptor, context);
+        SourceNodeObservation measured = nodeObservation;
+        if (measured != null) measured.collect(descriptor, context);
     }
 
     private int admittedRows;
@@ -209,6 +213,7 @@ public final class SrsSourceProcessor extends AbstractProcessor implements Stage
     private void initialize(Context context) {
         this.timer = StageTimer.of(stage(), context);
         this.arrivals = SourceArrivals.of(context);
+        this.nodeObservation = SourceNodeObservation.forProcessor(context);
         // Take what the capture side has already buffered for this ring before opening the ring reader, so
         // the source emits every snapshot row (op r, no source position) ahead of the first cdc change -- the
         // ordering that keeps a stale snapshot from landing at the sink after a newer change of the same key.
@@ -238,7 +243,9 @@ public final class SrsSourceProcessor extends AbstractProcessor implements Stage
             holding = true;
             nextLookNanos = System.nanoTime();
         }
+        long initialRead = nodeObservation == null ? 0 : nodeObservation.startRead();
         drainBuffered();
+        if (nodeObservation != null) nodeObservation.finishRead(initialRead);
         if (ringTail != null) {
             // Both of these are local lookups. Where the reader starts is not -- it is a guarded operation on
             // the ring -- and it is deliberately left to the first pass below. Asking for it here would put
@@ -333,6 +340,7 @@ public final class SrsSourceProcessor extends AbstractProcessor implements Stage
         // not a unit and is not timed, or the distribution would be swamped by the idle polls between rows.
         long started = timer.begin();
         int pendingBefore = pending.size();
+        long readStarted = nodeObservation == null ? 0 : nodeObservation.startRead();
         // Whatever the capture has handed over since the last pass, ahead of the ring as always.
         drainBuffered();
         // A durable record keeps the generation it was captured under. Replacing the member does not make
@@ -346,6 +354,7 @@ public final class SrsSourceProcessor extends AbstractProcessor implements Stage
                     SourceOrder order = orderOf(item, seq);
                     Envelope row = SrsProjection.toEnvelope(item, src, order);
                     arrivals.received(src, row);
+                    if (nodeObservation != null) nodeObservation.read(row);
                     pending.add(row);
                     read = order;
                 }, readBatch);
@@ -357,6 +366,7 @@ public final class SrsSourceProcessor extends AbstractProcessor implements Stage
                 waitOut(refusal);
             }
         }
+        if (nodeObservation != null) nodeObservation.finishRead(readStarted);
         if (pending.size() > pendingBefore) {
             timer.end(started);
         }
@@ -473,6 +483,7 @@ public final class SrsSourceProcessor extends AbstractProcessor implements Stage
         }
         for (Envelope row : rows) {
             arrivals.received(src, row);
+            if (nodeObservation != null) nodeObservation.read(row);
             if (holding && (!held.isEmpty() || !isLoadRow(row))) {
                 held.add(row);
             } else {
@@ -641,9 +652,9 @@ public final class SrsSourceProcessor extends AbstractProcessor implements Stage
             Envelope row = pending.peek();
             if (preparedRows != null) {
                 if (pendingEmission == null) pendingEmission = preparedRows.emission(row);
-                if (!tryEmit(pendingEmission)) return false;
+                if (!offerRow(row, pendingEmission)) return false;
                 pendingEmission = null;
-            } else if (!tryEmit(row)) return false;
+            } else if (!offerRow(row, row)) return false;
             pending.remove();
             admittedRows--;
             boolean epochEnded = admittedRows == 0 && !pending.isEmpty();
@@ -656,6 +667,12 @@ public final class SrsSourceProcessor extends AbstractProcessor implements Stage
         directRowsSinceBound = 0;
         stampWhatHasLeft();
         return announce();
+    }
+
+    private boolean offerRow(Envelope row, Object item) {
+        boolean accepted = tryEmit(item);
+        if (nodeObservation != null) nodeObservation.offered(row, accepted);
+        return accepted;
     }
 
     /** A watermark for the first capture generation must leave before a later generation is admitted. */

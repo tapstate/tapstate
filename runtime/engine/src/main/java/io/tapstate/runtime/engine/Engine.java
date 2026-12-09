@@ -80,7 +80,7 @@ public final class Engine {
 
     /** Reserved job metadata carrying the submitting caller's immutable complete execution identity. */
     public static final String RUN_IDENTITY_ARGUMENT = io.tapstate.core.lifecycle.ExecutionFailureRecorder.EXECUTION_IDENTITY_ARGUMENT;
-    private static final String NODE_METRICS_DEFINITION = "tapstate.node-metrics-definition";
+    static final String NODE_METRICS_DEFINITION = "tapstate.node-metrics-definition";
     public static final String OPERATOR_MANIFEST_ARGUMENT = "tapstate.operator-manifest";
 
     private final HazelcastInstance member;

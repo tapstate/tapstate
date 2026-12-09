@@ -5,6 +5,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.stream.Collectors;
@@ -41,12 +42,13 @@ public final class PipelineNodeMetrics {
     }
 
     /** A definition pinned when compiling the graph, before Jet allocates an attempt. */
-    public record Definition(String revision, List<Node> nodes, List<Edge> edges, int plannedMembers)
-            implements Serializable {
+    public record Definition(String revision, List<Node> nodes, List<Edge> edges, int plannedMembers,
+            Map<String, String> sourceNodes) implements Serializable {
         public Definition {
             requireText(revision, "definition");
             nodes = List.copyOf(nodes);
             edges = List.copyOf(edges);
+            sourceNodes = Map.copyOf(sourceNodes == null ? Map.of() : sourceNodes);
             if (plannedMembers < 1) throw new IllegalArgumentException("an execution graph needs a member");
         }
 

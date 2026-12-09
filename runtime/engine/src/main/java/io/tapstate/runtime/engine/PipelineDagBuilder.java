@@ -683,7 +683,8 @@ public final class PipelineDagBuilder {
             }
         }
         drawn.rememberLogicalGraph(nodes.entrySet().stream()
-                .map(entry -> new PipelineNodeMetrics.Node(entry.getKey(), entry.getValue())).toList(), List.copyOf(edges));
+                .map(entry -> new PipelineNodeMetrics.Node(entry.getKey(), entry.getValue())).toList(), List.copyOf(edges),
+                sourceNodes);
     }
 
     private static List<SinkNode> wireTargetInputs(DAG dag, SelectedPaths selected, NodeVertices drawn, DagBindings bindings,

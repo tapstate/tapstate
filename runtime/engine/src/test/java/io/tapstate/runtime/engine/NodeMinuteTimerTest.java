@@ -64,6 +64,34 @@ class NodeMinuteTimerTest {
                 new NodeMinuteTimer.Reading(60_000, 1, Duration.ofSeconds(10).toNanos(), 11, 0, 0, 11));
     }
 
+    @Test
+    void keepsTheDispatchQueueAndConnectorReceiptInTheirOwnMinutes() {
+        var sink = new NodeMinuteTimer(wallMillis::get, nanoTime::get, NodeMetricReads.Mode.ACK);
+        long dispatched = sink.begin();
+        sink.recordQueue(wallMillis.get(), 2, 4_000_000);
+        elapse(Duration.ofSeconds(7));
+        sink.finishAt(dispatched, nanoTime.get(), wallMillis.get(), true, 2, 2);
+        elapse(Duration.ofMinutes(2));
+        assertThat(sink.completedMinutes()).containsExactly(
+                new NodeMinuteTimer.Reading(0, 0, 0, 0, 0, 0, 0, 2, 4_000_000),
+                new NodeMinuteTimer.Reading(60_000, 1, Duration.ofSeconds(7).toNanos(), 2, 0, 0, 2));
+    }
+
+    @Test
+    void keepsSourceBatchAndBusinessOutputsIndependentAcrossWindows() {
+        var source = new NodeMinuteTimer(wallMillis::get, nanoTime::get, NodeMetricReads.Mode.SOURCE);
+        long started = source.begin();
+        elapse(Duration.ofSeconds(2));
+        source.finishAt(started, nanoTime.get(), wallMillis.get(), true, 0, 0);
+        source.recordEmission(wallMillis.get(), false, 0);
+        elapse(Duration.ofSeconds(8));
+        source.recordEmission(wallMillis.get(), true, Duration.ofSeconds(8).toNanos());
+        elapse(Duration.ofMinutes(1));
+        assertThat(source.completedMinutes()).containsExactly(
+                new NodeMinuteTimer.Reading(0, 1, Duration.ofSeconds(2).toNanos(), 1, 0, 0, 0),
+                new NodeMinuteTimer.Reading(60_000, 0, 0, 1, 0, 0, 0, 1, Duration.ofSeconds(8).toNanos()));
+    }
+
     private void elapse(Duration duration) {
         wallMillis.addAndGet(duration.toMillis());
         nanoTime.addAndGet(duration.toNanos());

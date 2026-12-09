@@ -73,11 +73,11 @@ final class NodeMinuteTimer {
                     reading.failedAttempts());
             context.collect(minute, NodeMetricReads.Part.FAILURE_NANOS.metric, ProbeLevel.INFO, ProbeUnit.NS,
                     reading.failedDurationNanos());
-            if (mode == NodeMetricReads.Mode.ACK) {
-                context.collect(minute, NodeMetricReads.Part.QUEUED.metric, ProbeLevel.INFO, ProbeUnit.COUNT,
-                        reading.queued());
-                context.collect(minute, NodeMetricReads.Part.QUEUE_NANOS.metric, ProbeLevel.INFO, ProbeUnit.NS,
-                        reading.queueNanos());
+            if (mode.waitMetric != null) {
+                context.collect(minute, NodeMetricReads.Part.WAIT_COUNT.metric, ProbeLevel.INFO, ProbeUnit.COUNT,
+                        reading.waitCount());
+                context.collect(minute, NodeMetricReads.Part.WAIT_NANOS.metric, ProbeLevel.INFO, ProbeUnit.NS,
+                        reading.waitNanos());
             }
         }
     }
@@ -102,6 +102,11 @@ final class NodeMinuteTimer {
         slots[Math.floorMod(minute, slots.length)].addQueue(minute, count, sumNanos);
     }
 
+    void recordEmission(long acceptedMillis, boolean hadWait, long waitNanos) {
+        long minute = Math.floorDiv(acceptedMillis, MINUTE_MILLIS);
+        slots[Math.floorMod(minute, slots.length)].addEmission(minute, hadWait, waitNanos);
+    }
+
     List<Reading> completedMinutes() {
         long openMinute = Math.floorDiv(wallMillis.getAsLong(), MINUTE_MILLIS);
         // The sink tasklet validates completed connector receipts on its next turn.
@@ -116,7 +121,7 @@ final class NodeMinuteTimer {
 
     record Reading(
             long startMillis, long successfulInputs, long successfulDurationNanos, long outputs,
-            long failedAttempts, long failedDurationNanos, long attemptedInputs, long queued, long queueNanos) {
+            long failedAttempts, long failedDurationNanos, long attemptedInputs, long waitCount, long waitNanos) {
         Reading(long startMillis, long successfulInputs, long successfulDurationNanos, long outputs,
                 long failedAttempts, long failedDurationNanos, long attemptedInputs) {
             this(startMillis, successfulInputs, successfulDurationNanos, outputs, failedAttempts, failedDurationNanos,
@@ -139,8 +144,8 @@ final class NodeMinuteTimer {
         private long failedAttempts;
         private long failedDurationNanos;
         private long attemptedInputs;
-        private long queued;
-        private long queueNanos;
+        private long waitCount;
+        private long waitNanos;
 
         void add(long completionMinute, long elapsed, boolean succeeded, int inputRows, int outputRows) {
             // One processor writes this slot. Its reader only validates an optimistic snapshot.
@@ -167,8 +172,23 @@ final class NodeMinuteTimer {
             if (stamp == 0) return;
             try {
                 if (!useMinute(completionMinute)) return;
-                queued += count;
-                queueNanos += sumNanos;
+                waitCount += count;
+                waitNanos += sumNanos;
+            } finally {
+                version.unlockWrite(stamp);
+            }
+        }
+
+        void addEmission(long completionMinute, boolean hadWait, long elapsed) {
+            long stamp = version.tryWriteLock();
+            if (stamp == 0) return;
+            try {
+                if (!useMinute(completionMinute)) return;
+                outputs++;
+                if (hadWait) {
+                    waitCount++;
+                    waitNanos += elapsed;
+                }
             } finally {
                 version.unlockWrite(stamp);
             }
@@ -184,8 +204,8 @@ final class NodeMinuteTimer {
                 failedAttempts = 0;
                 failedDurationNanos = 0;
                 attemptedInputs = 0;
-                queued = 0;
-                queueNanos = 0;
+                waitCount = 0;
+                waitNanos = 0;
             }
             return true;
         }
@@ -195,7 +215,7 @@ final class NodeMinuteTimer {
             long captured = minute;
             if (stamp == 0 || captured < oldestMinute || captured >= openMinute) return null;
             var reading = new Reading(captured * MINUTE_MILLIS, successfulInputs, successfulDurationNanos,
-                    outputs, failedAttempts, failedDurationNanos, attemptedInputs, queued, queueNanos);
+                    outputs, failedAttempts, failedDurationNanos, attemptedInputs, waitCount, waitNanos);
             return version.validate(stamp) ? reading : null;
         }
     }
