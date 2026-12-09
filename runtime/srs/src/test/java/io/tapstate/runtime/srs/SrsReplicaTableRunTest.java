@@ -11,6 +11,7 @@ import io.tapstate.spi.capture.SourcePosition;
 import io.tapstate.spi.sink.SinkWriter;
 import io.tapstate.spi.sink.WriteResult;
 import io.tapstate.spi.store.CacheBusinessScope;
+import io.tapstate.spi.store.SrsLogBounds;
 import io.tapstate.spi.store.SrsLogRecord;
 import io.tapstate.spi.store.SrsLogStore;
 import io.tapstate.spi.store.SrsModelKey;
@@ -124,6 +125,34 @@ class SrsReplicaTableRunTest {
         assertThatThrownBy(() -> blocked.run(-1).pump()).isInstanceOf(TapstateException.class);
         assertThat(blocked.clearCalled).isFalse();
         assertThat(blocked.snapshotOpened).isFalse();
+    }
+
+    @Test
+    void expiredDurableReplayNeverAppliesTheSameSequenceStillInTheHotRing() {
+        var catchUp = initial().finishScan(OWNER, new SrsTableCheckpoint(MODEL, 0));
+        var fixture = new Fixture(catchUp);
+        fixture.change(0, new SrsItem(null, Op.INSERT, 1, null, Map.of("id", 7), 0, null, 1));
+        fixture.trimmedThrough = 0;
+        var run = fixture.run(0);
+        assertThatThrownBy(run::pump).isInstanceOfSatisfying(TapstateException.class, failure ->
+                assertThat(failure.code()).isEqualTo(CaptureError.SRS_RESUME_WINDOW_EXPIRED));
+        assertThat(fixture.target.writeCalls).isZero();
+        assertThat(fixture.store.current).isEqualTo(catchUp);
+        assertThat(fixture.hotReads).isEmpty();
+        run.close();
+    }
+
+    @Test
+    void anOutOfScopeSnapshotRowFailsTheRunBeforeWritingOrPublishing() {
+        var fixture = new Fixture(initial());
+        fixture.snapshot.add(Envelope.read(0, "items", Map.of("id", 3), null));
+        var run = fixture.run(-1);
+        assertThatThrownBy(run::pump).isInstanceOf(TapstateException.class);
+        assertThatThrownBy(run::pump).isInstanceOf(TapstateException.class);
+        assertThat(fixture.target.writeCalls).isZero();
+        assertThat(fixture.store.current).isEqualTo(initial());
+        run.close();
+        assertThat(fixture.snapshotClosed).isTrue();
     }
 
     @org.junit.jupiter.params.ParameterizedTest
@@ -245,6 +274,7 @@ class SrsReplicaTableRunTest {
         private final AtomicBoolean snapshotOpened = new AtomicBoolean();
         private final AtomicBoolean snapshotClosed = new AtomicBoolean();
         private long hotHead;
+        private long trimmedThrough = -1;
         private boolean forbidSnapshot;
 
         private Fixture(SrsReplicaControl control) { store = new Control(control); }
@@ -274,6 +304,7 @@ class SrsReplicaTableRunTest {
                             value.before(), value.after(), value.schemaVer(), 1));
                 }
                 @Override public long largestSequence(String ring) { return changes.isEmpty() ? -1 : changes.lastKey(); }
+                @Override public SrsLogBounds bounds(String ring) { return new SrsLogBounds(largestSequence(ring), trimmedThrough); }
                 @Override public void trim(String ring, long through) { throw new UnsupportedOperationException(); }
             };
             return new SrsReplicaTableRun(store, store.current, owner, target, () -> {

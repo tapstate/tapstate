@@ -3,13 +3,20 @@ package io.tapstate.app;
 import io.tapstate.adapters.mongostore.MongoCacheDomain;
 import io.tapstate.adapters.mongostore.MongoConfigurationDomain;
 import io.tapstate.core.common.TapstateException;
+import io.tapstate.core.lifecycle.DesiredState;
+import io.tapstate.core.lifecycle.PipelineState;
+import io.tapstate.core.model.FromClause;
+import io.tapstate.core.model.FromRef;
+import io.tapstate.core.model.PipelineNode;
 import io.tapstate.core.model.PipelineResource;
 import io.tapstate.core.model.PipelineSourceConfig;
 import io.tapstate.core.model.SourceMode;
 import io.tapstate.core.model.SourceResource;
 import io.tapstate.core.model.SourceRef;
 import io.tapstate.core.model.Srs;
+import io.tapstate.core.model.Step;
 import io.tapstate.core.model.TableRef;
+import io.tapstate.core.model.TransformBody;
 import io.tapstate.core.model.canonical.SourceCaptureIdentity;
 import io.tapstate.runtime.srs.SrsRingbuffer;
 import io.tapstate.spi.store.*;
@@ -171,6 +178,88 @@ class NativeSrsManagementTest {
         assertThat(fixture.management.replica(SOURCE, override, TABLE, null)).isEmpty();
     }
 
+    @Test
+    void onlyAnActiveDependentOfTheCurrentCaptureCanBlockDisable() {
+        var fixture = new Fixture();
+        fixture.schema(List.of("_id"));
+        var configured = fixture.configured(2);
+        when(fixture.settings.get(fixture.identity)).thenReturn(Optional.of(configured));
+        var preparation = fixture.preparations.readForSource(CACHE.businessScope(), SOURCE, fixture.capture).orElseThrow();
+        String baseChain = PipelineSourceConfig.chain(SourceRef.bare(SOURCE), fixture.source);
+        when(preparation.canonicalChainId()).thenReturn(baseChain);
+        var ref = new SourceRef.Spec(SOURCE, true, Map.of(), "history");
+        var aggregate = Step.inline("counts", FromClause.list(FromRef.literal("history.orders")),
+                new TransformBody.Aggregate(List.of("_id"), null, Map.of(), Map.of()), null);
+        var published = new PipelineResource("published", null, List.of(ref), List.of(aggregate), null, null, null, null);
+        var copyOnly = new PipelineResource("copy-only", null, List.of(ref), null, null, null, null, null);
+        when(fixture.artifacts.list()).thenReturn(List.of(fixture.source, published, copyOnly));
+        var state = mock(StateStore.class);
+        var desired = mock(DesiredStore.class);
+        when(fixture.port.state()).thenReturn(state);
+        when(fixture.port.desired()).thenReturn(desired);
+        when(desired.read(published.id())).thenReturn(Optional.of(new DesiredState(
+                published.id(), PipelineState.RUNNING, "intent-revision", false)));
+
+        assertThat(fixture.management.dependents(SOURCE, fixture.capture, TABLE)).containsExactly(published.id());
+        assertThat(fixture.management.dependents(SOURCE, fixture.capture, "items")).isEmpty();
+        assertThatThrownBy(() -> fixture.management.update(SOURCE, fixture.capture, TABLE, false, null, 2L, null))
+                .isInstanceOfSatisfying(TapstateException.class, error -> {
+                    assertThat(error.code()).isEqualTo(IoError.SRS_REPLICA_IN_USE);
+                    assertThat(error.args()).containsEntry("pipelines", Set.of(published.id()));
+                });
+        verify(fixture.settings, never()).compareAndSave(any(), anyLong(), anyBoolean(), any());
+
+        when(desired.read(published.id())).thenReturn(Optional.empty());
+        var disabled = new SrsReplicaSettingsStore.Settings(fixture.identity, false, DISCOVERED_KEY, 2);
+        when(fixture.settings.compareAndSave(fixture.identity, CONFIG_REVISION, false, DISCOVERED_KEY)).thenAnswer(call -> {
+            when(fixture.settings.get(fixture.identity)).thenReturn(Optional.of(disabled));
+            return Optional.of(disabled);
+        });
+        assertThat(fixture.management.update(SOURCE, fixture.capture, TABLE, false, null, 2L, null))
+                .hasValueSatisfying(view -> {
+                    assertThat(view.state()).isEqualTo(DISABLED);
+                    assertThat(view.actions()).containsExactly("enable");
+                });
+    }
+
+    @Test
+    void anOverrideRequiresItsEffectiveConnectorBindingWhenOneHasBeenPublished() {
+        var fixture = new Fixture();
+        var ref = new SourceRef.Spec(SOURCE, true, Map.of("preImage", true), "history");
+        var published = new PipelineResource("published", null, List.of(ref), null, null, null, null, null);
+        when(fixture.artifacts.list()).thenReturn(List.of(fixture.source, published));
+        var baseChain = PipelineSourceConfig.chain(ref, fixture.source);
+        var digest = "a".repeat(64);
+        var chain = SourceCaptureIdentity.versionedSharedChain(baseChain, digest, null);
+        var capture = SourceCaptureIdentity.sharedCapture(chain);
+        var preparation = mock(CapturePreparation.class);
+        when(preparation.mode()).thenReturn(CapturePreparation.Mode.SHARED_SRS);
+        when(preparation.chainId()).thenReturn(chain);
+        when(preparation.canonicalChainId()).thenReturn(chain);
+        when(preparation.captureId()).thenReturn(capture);
+        when(preparation.sourceIdentityHash()).thenReturn(SourceCaptureIdentity.physical(
+                fixture.source.connector(), PipelineSourceConfig.settings(ref, fixture.source)));
+        when(fixture.preparations.read(CACHE.businessScope(), capture)).thenReturn(Optional.of(preparation));
+        var id = new SrsReplicaId(CACHE.businessScope(), SOURCE, capture, "events", "", TABLE);
+        var held = new SrsReplicaControl(id, id.shortName(0), 1, 1, 1,
+                SrsReplicaControl.Phase.READY, "writer", null,
+                new SrsTableCheckpoint(new SrsModelKey(chain, TABLE, "cache", 1, 1), 0), 0L, 0);
+        when(fixture.controls.load(id)).thenReturn(Optional.of(held));
+        var scope = new PipelineIntentScope("cluster", 1, "cache", published.id(), 1);
+        var notes = new RequiredNoteScope(new RequiredNoteOwner(1, "pdk.chain." + chain,
+                RequiredNoteOwner.Kind.CHAIN, chain, 0), 1);
+        var binding = new ConnectorRunBindings.Binding(ref.binding(), PipelineNode.Purpose.CAPTURE,
+                fixture.source.connector(), "1.0", digest, notes, capture, chain);
+
+        assertThat(fixture.management.tableLogPreparation(SOURCE, capture, TABLE)).isEmpty();
+        when(fixture.bindings.loadCurrent(published.id())).thenReturn(Optional.of(
+                new ConnectorRunBindings(scope, 1, List.of(binding), null)));
+        assertThat(fixture.management.tableLogPreparation(SOURCE, capture, TABLE)).contains(preparation);
+        assertThat(fixture.management.tableLogPreparation(SOURCE, capture, "items")).isEmpty();
+        when(fixture.settings.configurationRevision()).thenReturn(CONFIG_REVISION, CONFIG_REVISION + 1);
+        assertThat(fixture.management.tableLogPreparation(SOURCE, capture, TABLE)).isEmpty();
+    }
+
     private static SourceResource saved(String id, boolean enabled) {
         return new SourceResource(id, null, "mongodb", Map.of("database", "events"), SourceMode.CDC,
                 List.of(TableRef.literal(TABLE)), new Srs(null, "3d", null, null, enabled), null);
@@ -188,6 +277,7 @@ class NativeSrsManagementTest {
         final SrsChainStore chains = mock(SrsChainStore.class);
         final SrsLogStore log = mock(SrsLogStore.class);
         final SchemaStore schemas = mock(SchemaStore.class);
+        final ConnectorBindingStore bindings = mock(ConnectorBindingStore.class);
         final WorkloadClaimStore claims = mock(WorkloadClaimStore.class);
         final ThreeLayerStorePort port = mock(ThreeLayerStorePort.class);
         final NativeSrsManagement management;
@@ -206,7 +296,7 @@ class NativeSrsManagementTest {
             when(config.srsReplicaSettings()).thenReturn(settings);
             when(config.capturePreparations()).thenReturn(preparations);
             var intents = mock(PipelineIntentStore.class);
-            when(intents.connectorBindings()).thenReturn(mock(ConnectorBindingStore.class));
+            when(intents.connectorBindings()).thenReturn(bindings);
             when(config.intents()).thenReturn(intents);
             when(settings.configurationRevision()).thenReturn(CONFIG_REVISION);
             when(port.artifacts()).thenReturn(artifacts);

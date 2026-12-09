@@ -98,6 +98,65 @@ class SrsReplicaControlTest {
                 .isInstanceOf(IllegalStateException.class);
     }
 
+    @Test
+    void onlyAnExactRejectionClearsThePendingReceiptWithoutAcknowledgingIt() {
+        var ready = initial().startBuild("old", 1, START).finishScan("old", START).publishReady("old");
+        var batch = new SrsReplicaControl.Write("batch", 4);
+        var pending = ready.beginWrite("old", batch);
+        assertThatThrownBy(() -> pending.rejectWrite("other", batch)).isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> pending.rejectWrite("old", null)).isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> pending.rejectWrite("old", new SrsReplicaControl.Write("different", 4)))
+                .isInstanceOf(IllegalStateException.class);
+        var rejected = pending.rejectWrite("old", batch);
+        assertThat(rejected.pendingWrite()).isNull();
+        assertThat(rejected.acknowledgedThrough()).isEqualTo(3);
+        assertThatThrownBy(() -> rejected.confirmWrite("old", batch)).isInstanceOf(IllegalStateException.class);
+        var released = rejected.release("old");
+        assertThatThrownBy(() -> released.resume("new", 2)).isInstanceOf(IllegalStateException.class);
+        var resumed = released.resume("new", 1);
+        assertThat(resumed.nextSequence()).isEqualTo(4);
+        assertThat(resumed.generation()).isEqualTo(ready.generation());
+        assertThat(resumed.collection()).isEqualTo(ready.collection());
+    }
+
+    @Test
+    void catchUpCannotBorrowAnotherCaptureBoundaryOrMoveBeforeTheScan() {
+        var scanning = initial().startBuild("writer", 1, START);
+        for (var foreign : java.util.List.of(new SrsModelKey("different", "orders", "incarnation", 1, 0),
+                new SrsModelKey("chain", "items", "incarnation", 1, 0),
+                new SrsModelKey("chain", "orders", "old-incarnation", 1, 0))) {
+            assertThatThrownBy(() -> scanning.finishScan("writer", new SrsTableCheckpoint(foreign, 3)))
+                    .isInstanceOf(IllegalStateException.class);
+        }
+        assertThatThrownBy(() -> scanning.finishScan("writer", new SrsTableCheckpoint(START.model(), 2)))
+                .isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> scanning.release("writer").resume("other", 1)).isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> scanning.publishReady("writer")).isInstanceOf(IllegalStateException.class);
+        assertThat(scanning.finishScan("writer", START).publishReady("writer").canRead(1, 1, 3)).isTrue();
+    }
+
+    @Test
+    void recoveryCannotCreateAWriterForALegacyReleasedOrPendingHandoffRecord() {
+        var legacy = initial().startBuild("old", 1, START).finishScan("old", START).publishReady("old");
+        assertThatThrownBy(() -> legacy.recoverWriter("new")).isInstanceOf(IllegalStateException.class);
+        var home = new SrsReplicaControl.Placement("a".repeat(64), "a".repeat(64));
+        var released = legacy.release("old").place(home);
+        assertThat(released.place(home)).isSameAs(released);
+        var unrelated = new SrsReplicaControl.Placement("b".repeat(64), "b".repeat(64));
+        assertThatThrownBy(() -> released.place(unrelated)).isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> released.recoverWriter("new")).isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> released.resume("", 1)).isInstanceOf(IllegalStateException.class);
+        var owned = released.resume("old", 1);
+        assertThatThrownBy(() -> owned.recoverWriter("old")).isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> owned.recoverWriter("handoff:request")).isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> owned.recoverWriter("  ")).isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> owned.transfer("old", "", 3)).isInstanceOf(IllegalStateException.class);
+        var grant = owned.transfer("old", "handoff:one", 3);
+        assertThatThrownBy(() -> grant.recoverWriter("new")).isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> grant.acceptHandoff("handoff:other")).isInstanceOf(IllegalStateException.class);
+        assertThat(grant.acceptHandoff("new").nextSequence()).isEqualTo(4);
+    }
+
     private static SrsReplicaControl initial() {
         return SrsReplicaControl.reserved(REPLICA, REPLICA.shortName(0), 1);
     }

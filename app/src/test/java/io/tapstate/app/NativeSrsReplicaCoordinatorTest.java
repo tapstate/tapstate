@@ -1,0 +1,132 @@
+package io.tapstate.app;
+
+import com.hazelcast.core.HazelcastInstance;
+import io.tapstate.adapters.mongostore.MongoCacheDomain;
+import io.tapstate.adapters.mongostore.MongoConfigurationDomain;
+import io.tapstate.adapters.pdk.ConnectorProvisioner;
+import io.tapstate.adapters.pdk.PdkCapturePort;
+import io.tapstate.core.common.TapstateException;
+import io.tapstate.core.model.PipelineNode;
+import io.tapstate.core.model.SourceMode;
+import io.tapstate.core.model.SourceResource;
+import io.tapstate.runtime.srs.SrsRingbuffer;
+import io.tapstate.spi.capture.CaptureConfig;
+import io.tapstate.spi.store.*;
+import org.junit.jupiter.api.Test;
+
+import java.util.List;
+import java.util.Map;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyMap;
+import static org.mockito.Mockito.*;
+
+class NativeSrsReplicaCoordinatorTest {
+    private static final CachePreparation CACHE = new CachePreparation("setup",
+            new CacheAuthScope("cluster", 1, StorageBinding.Mode.OP, "cache", 1));
+    private static final String SOURCE = "input";
+    private static final String CAPTURE = "capture";
+    private static final String CHAIN = "chain";
+    private static final String TABLE = "orders";
+    private static final SrsReplicaControl.Placement HOME = new SrsReplicaControl.Placement("a".repeat(64), "a".repeat(64));
+    private static final SrsReplicaId ID = new SrsReplicaId(CACHE.businessScope(), SOURCE, CAPTURE, "db", "", TABLE);
+    private static final SrsTableCheckpoint ANCHOR = new SrsTableCheckpoint(new SrsModelKey(CHAIN, TABLE, "cache", 1, 1), 0);
+    private static final Runnable ACTIVE = () -> {};
+
+    @Test
+    void aLegacyWriterBlocksPlacementUntilItDrains() {
+        var fixture = new Fixture();
+        var legacy = new SrsReplicaControl(ID, ID.shortName(0), 1, 1, 1, SrsReplicaControl.Phase.READY,
+                "legacy", null, ANCHOR, 0L, 2);
+        fixture.held(legacy);
+        fixture.reconcile();
+        verify(fixture.controls, never()).placeDrained(anyMap());
+        verify(fixture.controls, never()).replace(any(), any());
+        verifyNoInteractions(fixture.member);
+    }
+
+    @Test
+    void anUnresolvedWriteHoldsItsOriginalAuthorityAfterLogExpiry() {
+        var fixture = new Fixture();
+        var pending = new SrsReplicaControl.Write("unresolved", 3);
+        var original = new SrsReplicaControl(ID, ID.shortName(0), 1, 1, 1, SrsReplicaControl.Phase.READY,
+                "writer", pending, ANCHOR, 0L, 2, HOME);
+        fixture.held(original);
+        when(fixture.log.bounds(SrsRingbuffer.ringName(CHAIN, TABLE))).thenReturn(new SrsLogBounds(8, 3));
+        fixture.reconcile();
+        verify(fixture.controls, never()).replace(any(), any());
+        verify(fixture.controls, never()).beginBuild(any(), any());
+        verifyNoInteractions(fixture.member);
+    }
+
+    @Test
+    void aReplacedWriterCannotBeginARebuildAfterLosingItsAuthorityCheck() {
+        var fixture = new Fixture();
+        var original = new SrsReplicaControl(ID, ID.shortName(0), 1, 1, 1, SrsReplicaControl.Phase.READY,
+                "writer", null, ANCHOR, 0L, 2, HOME);
+        fixture.held(original);
+        when(fixture.log.bounds(SrsRingbuffer.ringName(CHAIN, TABLE))).thenReturn(new SrsLogBounds(8, 3));
+        fixture.reconcile();
+        verify(fixture.controls).replace(original, original.release("writer"));
+        verify(fixture.controls, never()).beginBuild(any(), any());
+        verifyNoInteractions(fixture.member);
+    }
+
+    @Test
+    void anUnprovedPhysicalNameReportsItsDiagnosticWithoutOpeningATarget() {
+        var fixture = new Fixture();
+        when(fixture.controls.reserveFirst(ID, 1)).thenThrow(new TapstateException(IoError.DOCUMENT_UNREADABLE,
+                Map.of("id", TABLE, "field", "collection"), null));
+        fixture.reconcile();
+        assertThat(fixture.coordinator.failure(ID).code()).isEqualTo(IoError.DOCUMENT_UNREADABLE.code());
+        verify(fixture.controls, never()).beginBuild(any(), any());
+        verifyNoInteractions(fixture.member);
+    }
+
+    private static final class Fixture {
+        final SrsReplicaControlStore controls = mock(SrsReplicaControlStore.class);
+        final SrsLogStore log = mock(SrsLogStore.class);
+        final HazelcastInstance member = mock(HazelcastInstance.class);
+        final PdkCapturePort sourcePort = mock(PdkCapturePort.class);
+        final CapturePreparation capture = mock(CapturePreparation.class);
+        final SourceResource source = new SourceResource(SOURCE, null, "mongodb", Map.of("database", "db"),
+                SourceMode.CDC, null, null, null);
+        final NativeSrsReplicaCoordinator coordinator;
+
+        Fixture() {
+            var configuration = mock(MongoConfigurationDomain.class);
+            var settings = mock(SrsReplicaSettingsStore.class);
+            when(configuration.srsReplicaSettings()).thenReturn(settings);
+            var identity = new SrsReplicaSettingsStore.Identity(SOURCE, CAPTURE, "db", "", TABLE);
+            var key = new SrsReplicaSettingsStore.RowKey(SrsReplicaSettingsStore.KeyKind.DISCOVERED, List.of("_id"));
+            when(settings.configured(SOURCE, CAPTURE)).thenReturn(List.of(new SrsReplicaSettingsStore.Settings(identity, true, key, 1)));
+            when(capture.captureId()).thenReturn(CAPTURE);
+            when(capture.chainId()).thenReturn(CHAIN);
+            var bound = mock(StorageRuntime.Bound.class);
+            var cache = mock(MongoCacheDomain.class);
+            when(bound.cache()).thenReturn(cache);
+            when(bound.preparation()).thenReturn(CACHE);
+            when(cache.srsReplicaControls(CACHE.businessScope(), ACTIVE)).thenReturn(controls);
+            when(controls.placeDrained(anyMap())).thenReturn(true);
+            var stores = new SrsStores(mock(SrsChainStore.class), mock(SrsModelStore.class), log, mock(SrsConsumerStore.class));
+            when(cache.runtimeSrs(CACHE.businessScope(), ACTIVE)).thenReturn(stores);
+            var port = mock(ThreeLayerStorePort.class);
+            var management = mock(NativeSrsManagement.class);
+            when(port.srsManagement()).thenReturn(management);
+            when(management.cacheConnection()).thenReturn(new ConnectionConfig("cache", "mongodb", Map.of()));
+            coordinator = new NativeSrsReplicaCoordinator(configuration, bound, port, member, mock(ConnectorProvisioner.class), ACTIVE);
+        }
+
+        void held(SrsReplicaControl original) {
+            when(controls.loadAll(List.of(ID))).thenReturn(Map.of(ID, original));
+        }
+
+        void reconcile() {
+            var model = new SourceModel(List.of(new SourceTable(TABLE, List.of(new SourceField("_id", "objectId")),
+                    List.of("_id"), List.of())));
+            var config = new CaptureConfig("mongodb", source.config(), List.of(TABLE), new PipelineNode("flow", SOURCE), null);
+            coordinator.reconcile(source, capture, config, model, sourcePort, ACTIVE);
+        }
+    }
+}

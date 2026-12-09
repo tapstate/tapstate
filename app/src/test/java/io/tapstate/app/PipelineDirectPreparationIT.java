@@ -346,6 +346,7 @@ class PipelineDirectPreparationIT {
     @ParameterizedTest @ValueSource(booleans={false,true})
     void sharedMetadataPreflightDoesNotCancelTheOriginalTailBeforeItsStartCallback(boolean snapshot) {
         withFixture(f -> {
+            f.enableSharedSource();
             f.configuration.artifacts().save(pipeline("input",true,snapshot?ReadMode.SNAPSHOT_AND_CDC:ReadMode.CDC_ONLY,"latest",null));
             var models=SourceModelSnapshot.capture("flow",List.of(f.source()),f.cache.schemas(f.business(),ACTIVE));
             f.preparer(f.configuration,f.cache).prepare(f.scope,f.inputs());var claims=f.cache.workloadClaims(f.business());
@@ -430,6 +431,7 @@ class PipelineDirectPreparationIT {
     @ParameterizedTest @ValueSource(strings={"healthy","RUNNING","PAUSED","release-before","release-after"})
     void aForeignSharedConsumerWidensTheOriginalTailAndTakesOverWithoutChangingItsReadFloor(String retainedStatus) {
         withFixture(f -> {
+            f.enableSharedSource();
             var firstSource=f.source();f.configuration.artifacts().save(new SourceResource(firstSource.id(),null,firstSource.connector(),firstSource.config(),firstSource.mode(),List.of(TableRef.literal("orders")),firstSource.srs(),null));
             f.configuration.artifacts().save(pipeline("input",true,ReadMode.CDC_ONLY,"latest",null));
             var otherSource=new SourceResource("other-input",null,firstSource.connector(),firstSource.config(),firstSource.mode(),List.of(TableRef.literal("quiet")),firstSource.srs(),null);

@@ -41,7 +41,9 @@ class MongoCacheSrsStoresIT {
             SystemCollections.SRS_MODEL_CONTEXTS,SystemCollections.SRS_EVENTS,SystemCollections.SRS_LOG_BOUNDS,
             SystemCollections.SRS_CONSUMERS,SystemCollections.CACHE_SRS_CONSUMER_OFFSETS,SystemCollections.CACHE_WORKLOAD_CLAIMS);
 
-    @Test void routeHandoffKeepsBothCheckpointsOnRefusalAndTranslatesTheConfirmedBoundaryInBothDirections() {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void routeHandoffKeepsBothCheckpointsOnRefusalAndTranslatesTheConfirmedBoundaryInBothDirections(boolean expired) {
         withFixture(f -> {
             var prepared = f.pipeline();
             var claims = f.domain.workloadClaims(f.scope);
@@ -100,6 +102,24 @@ class MongoCacheSrsStoresIT {
             assertThat(f.snapshot()).isEqualTo(before);
 
             stores.batchCheckpoints().index(CHAIN, f.capture, List.of(checkpoint), checkpoint, sourceCheckpoint.checkpointAt());
+            if (expired) {
+                var later = new ChainPosition(new SourceOrder(1, 2), "later");
+                stores.log().store(RING, 1, new SrsLogRecord(later.token(), Op.INSERT, 2,
+                        null, Map.of("id", 2), 0, f.capture, 1));
+                var advanced = new SrsCaptureCheckpoint(later, Map.of("orders", new SrsTableCheckpoint(model.key(), 1)));
+                assertThat(stores.chains().checkpoint(CHAIN, sourceCheckpoint.checkpointRevision(), advanced, f.capture)).isPresent();
+                stores.log().trim(RING, 1, f.capture);
+                assertThat(stores.log().bounds(RING).trimmedThrough()).isEqualTo(1);
+                assertThat(stores.batchCheckpoints().exact(CHAIN, sharedCapture.preparation().captureId(), token.token(), tables))
+                        .contains(Map.of("orders", 0L));
+                var afterTrim = f.snapshot();
+                assertThatThrownBy(() -> captureAuthority.commitRoutes(prepared.scope, sharedInputs, execution,
+                        Map.of("source", sharedCapture), false)).isInstanceOfSatisfying(TapstateException.class, failure ->
+                                assertThat(failure.code()).isEqualTo(IoError.DIRECT_TO_SRS_WINDOW_EXPIRED));
+                assertThat(f.snapshot()).isEqualTo(afterTrim);
+                assertThat(privateStore.load(channel).cursor().sinkAcked()).isEqualTo(token);
+                return;
+            }
             captureAuthority.commitRoutes(prepared.scope, sharedInputs, execution, Map.of("source", sharedCapture), false);
             var context = new SrsConsumerContext(f.consumer(), prepared.scope.stateGeneration());
             assertThat(stores.consumers().progress(context).orElseThrow().ringDoneThrough()).isEqualTo(Map.of("orders", 0L));
