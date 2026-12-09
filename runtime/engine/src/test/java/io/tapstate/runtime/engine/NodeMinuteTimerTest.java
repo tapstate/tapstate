@@ -61,7 +61,7 @@ class NodeMinuteTimerTest {
 
         elapse(Duration.ofSeconds(59));
         assertThat(sink.completedMinutes()).containsExactly(
-                new NodeMinuteTimer.Reading(60_000, 1, Duration.ofSeconds(10).toNanos(), 11, 0, 0, 11));
+                new NodeMinuteTimer.Reading(60_000, 1, Duration.ofSeconds(10).toNanos(), 11, 0, 0, 11, 0, 0, 11));
     }
 
     @Test
@@ -74,7 +74,7 @@ class NodeMinuteTimerTest {
         elapse(Duration.ofMinutes(2));
         assertThat(sink.completedMinutes()).containsExactly(
                 new NodeMinuteTimer.Reading(0, 0, 0, 0, 0, 0, 0, 2, 4_000_000),
-                new NodeMinuteTimer.Reading(60_000, 1, Duration.ofSeconds(7).toNanos(), 2, 0, 0, 2));
+                new NodeMinuteTimer.Reading(60_000, 1, Duration.ofSeconds(7).toNanos(), 2, 0, 0, 2, 0, 0, 2));
     }
 
     @Test
@@ -88,7 +88,7 @@ class NodeMinuteTimerTest {
         source.recordEmission(wallMillis.get(), true, Duration.ofSeconds(8).toNanos());
         elapse(Duration.ofMinutes(1));
         assertThat(source.completedMinutes()).containsExactly(
-                new NodeMinuteTimer.Reading(0, 1, Duration.ofSeconds(2).toNanos(), 1, 0, 0, 0),
+                new NodeMinuteTimer.Reading(0, 1, Duration.ofSeconds(2).toNanos(), 1, 0, 0, 0, 0, 0, 0),
                 new NodeMinuteTimer.Reading(60_000, 0, 0, 1, 0, 0, 0, 1, Duration.ofSeconds(8).toNanos()));
     }
 

@@ -25,6 +25,9 @@ final class NodeMetricReads {
     enum Mode {
         EVENT(PipelineNodeMetrics.Metric.PROCESSING, PipelineNodeMetrics.Unit.EVENT, null),
         SOURCE(PipelineNodeMetrics.Metric.PROCESSING, PipelineNodeMetrics.Unit.BATCH, PipelineNodeMetrics.Metric.BACKPRESSURE),
+        MERGE(null, null, PipelineNodeMetrics.Metric.BACKPRESSURE),
+        WORK(PipelineNodeMetrics.Metric.PROCESSING, PipelineNodeMetrics.Unit.SHARED_WORK, PipelineNodeMetrics.Metric.BACKPRESSURE),
+        NEST(PipelineNodeMetrics.Metric.PROCESSING, PipelineNodeMetrics.Unit.SHARED_WORK, PipelineNodeMetrics.Metric.BACKPRESSURE),
         ACK(PipelineNodeMetrics.Metric.ACKNOWLEDGEMENT, PipelineNodeMetrics.Unit.BATCH, PipelineNodeMetrics.Metric.QUEUE);
 
         final PipelineNodeMetrics.Metric metric;
@@ -41,6 +44,7 @@ final class NodeMetricReads {
     enum Part {
         COVERED_FROM("node.processing.covered.from"),
         INPUTS("node.processing.input.count"),
+        SUCCESS_INPUTS("node.processing.success.input.count"),
         SUCCEEDED("node.processing.success.count"),
         SUCCESS_NANOS("node.processing.success.duration"),
         OUTPUTS("node.processing.output.count"),
@@ -125,16 +129,22 @@ final class NodeMetricReads {
                 var counts = switch (mode) {
                     case EVENT -> new Counts(inputs, successes, outputs, null, null);
                     case ACK -> new Counts(inputs, outputs, null, outputs, successes);
-                    case SOURCE -> new Counts(null, outputs, outputs, null, null);
+                    case WORK -> new Counts(inputs, values.get(Part.SUCCESS_INPUTS), outputs, null, null);
+                    case NEST -> new Counts(null, null, outputs, null, null);
+                    case SOURCE, MERGE -> new Counts(null, outputs, outputs, null, null);
                 };
-                var successTiming = new Timing(mode.metric, mode.unit, PipelineNodeMetrics.Outcome.SUCCESS, successes,
-                        values.get(Part.SUCCESS_NANOS), null);
-                var failureTiming = new Timing(mode.metric, mode.unit, PipelineNodeMetrics.Outcome.FAILURE, failures,
-                        values.get(Part.FAILURE_NANOS), null);
-                var series = mode.waitMetric == null ? List.of(successTiming, failureTiming)
-                        : List.of(successTiming, failureTiming, new Timing(mode.waitMetric, PipelineNodeMetrics.Unit.EVENT,
-                                PipelineNodeMetrics.Outcome.NOT_APPLICABLE, values.get(Part.WAIT_COUNT),
-                                values.get(Part.WAIT_NANOS), null));
+                var series = new java.util.ArrayList<Timing>(3);
+                if (mode.metric != null) {
+                    series.add(new Timing(mode.metric, mode.unit, PipelineNodeMetrics.Outcome.SUCCESS, successes,
+                            values.get(Part.SUCCESS_NANOS), null));
+                    series.add(new Timing(mode.metric, mode.unit, PipelineNodeMetrics.Outcome.FAILURE, failures,
+                            values.get(Part.FAILURE_NANOS), null));
+                }
+                if (mode.waitMetric != null) {
+                    series.add(new Timing(mode.waitMetric, PipelineNodeMetrics.Unit.EVENT,
+                            PipelineNodeMetrics.Outcome.NOT_APPLICABLE, values.get(Part.WAIT_COUNT),
+                            values.get(Part.WAIT_NANOS), null));
+                }
                 return new Minute(execution, key.node(), key.collector(), start, coveredFrom, end, counts, series);
             } catch (IllegalArgumentException unavailable) {
                 return null;

@@ -1,11 +1,15 @@
 package io.tapstate.runtime.engine;
 
 import com.hazelcast.function.SupplierEx;
+import com.hazelcast.internal.metrics.DynamicMetricsProvider;
+import com.hazelcast.internal.metrics.MetricDescriptor;
+import com.hazelcast.internal.metrics.MetricsCollectionContext;
 import com.hazelcast.jet.core.AbstractProcessor;
 import com.hazelcast.jet.core.Processor;
 import com.hazelcast.jet.core.ProcessorMetaSupplier;
 import com.hazelcast.jet.core.ProcessorSupplier;
 import com.hazelcast.jet.core.Watermark;
+import io.tapstate.core.event.Envelope;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -27,9 +31,10 @@ import java.util.Objects;
  * chains that edge was compiled to carry, and this vertex promises the lowest of them. Holding nothing
  * back is the whole of its own contribution.
  */
-public final class PassthroughProcessor extends AbstractProcessor {
+public final class PassthroughProcessor extends AbstractProcessor implements DynamicMetricsProvider {
 
     private final LevelBounds bounds;
+    private volatile NodeFlowObservation observation;
 
     public PassthroughProcessor() {
         this(null);
@@ -96,8 +101,21 @@ public final class PassthroughProcessor extends AbstractProcessor {
     }
 
     @Override
+    protected void init(Processor.Context context) {
+        observation = NodeFlowObservation.forMerge(context);
+    }
+
+    @Override
+    public void provideDynamicMetrics(MetricDescriptor descriptor, MetricsCollectionContext context) {
+        NodeFlowObservation measured = observation;
+        if (measured != null) measured.collect(descriptor, context);
+    }
+
+    @Override
     protected boolean tryProcess(int ordinal, Object item) {
-        return tryEmit(item);
+        boolean accepted = tryEmit(item);
+        if (observation != null && item instanceof Envelope row) observation.offered(row, accepted);
+        return accepted;
     }
 
     /**

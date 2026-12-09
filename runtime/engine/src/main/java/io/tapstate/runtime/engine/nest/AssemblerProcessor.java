@@ -1,6 +1,10 @@
 package io.tapstate.runtime.engine.nest;
 
 import io.tapstate.runtime.engine.StageTimer;
+import io.tapstate.runtime.engine.NodeFlowObservation;
+import com.hazelcast.internal.metrics.DynamicMetricsProvider;
+import com.hazelcast.internal.metrics.MetricDescriptor;
+import com.hazelcast.internal.metrics.MetricsCollectionContext;
 import com.hazelcast.jet.datamodel.Tuple2;
 import com.hazelcast.jet.core.AbstractProcessor;
 import com.hazelcast.jet.core.Inbox;
@@ -52,7 +56,14 @@ import java.util.function.Function;
  * nothing later removes. A root that is deleted is the one thing that still goes out, because the sink
  * has a document to remove; it carries the key and nothing else, and is not an assembled document.
  */
-public final class AssemblerProcessor extends AbstractProcessor implements Staged {
+public final class AssemblerProcessor extends AbstractProcessor implements Staged, DynamicMetricsProvider {
+    private String logicalNode;
+    private volatile NodeFlowObservation observation;
+
+    AssemblerProcessor withLogicalNode(String node) {
+        logicalNode = vertex.pathId().isEmpty() ? node : null;
+        return this;
+    }
 
     @Override
     public Stage stage() {
@@ -642,6 +653,13 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
         this.failures = NestFailureRecording.of(context);
         this.timer = StageTimer.of(stage(), context);
         this.logger = context.logger();
+        this.observation = NodeFlowObservation.forNest(context, logicalNode);
+    }
+
+    @Override
+    public void provideDynamicMetrics(MetricDescriptor descriptor, MetricsCollectionContext context) {
+        NodeFlowObservation measured = observation;
+        if (measured != null) measured.collect(descriptor, context);
     }
 
     private NestOutputHistory initialOutputs;
@@ -1946,6 +1964,22 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
 
     private void settle(Map<Object, Touched> touched, boolean allowMissingReferences, boolean allowMissingObjects,
             Map<String, Map<Object, Map<String, Object>>> snapshots, boolean batchLeaf, RootWrites writes) {
+        if (observation == null || touched.isEmpty()) {
+            settleRoots(touched, allowMissingReferences, allowMissingObjects, snapshots, batchLeaf, writes);
+            return;
+        }
+        long started = System.nanoTime();
+        boolean settled = false;
+        try {
+            settleRoots(touched, allowMissingReferences, allowMissingObjects, snapshots, batchLeaf, writes);
+            settled = true;
+        } finally {
+            observation.recordWork(System.nanoTime() - started, settled, 0);
+        }
+    }
+
+    private void settleRoots(Map<Object, Touched> touched, boolean allowMissingReferences, boolean allowMissingObjects,
+            Map<String, Map<Object, Map<String, Object>>> snapshots, boolean batchLeaf, RootWrites writes) {
         Map<String, Map<Object, Map<String, Object>>> resolved = snapshots == null
                 ? resolveReferences(touched) : snapshots;
         touched.forEach((key, document) -> {
@@ -2598,7 +2632,9 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
         long rendered = 0;
         while (!outgoing.isEmpty()) {
             Object next = outgoing.peek();
-            if (!tryEmit(next)) break;
+            boolean accepted = tryEmit(next);
+            if (observation != null && next instanceof Envelope row) observation.offered(row, accepted);
+            if (!accepted) break;
             if (vertex.pathId().isEmpty() && next instanceof Envelope document && document.op() == io.tapstate.core.event.Op.INSERT) {
                 rendered++;
             }

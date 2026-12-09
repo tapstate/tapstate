@@ -24,6 +24,7 @@ class NodeMetricReadsTest {
             long value = switch (part) {
                 case COVERED_FROM -> 69_000;
                 case INPUTS -> 3;
+                case SUCCESS_INPUTS -> 2;
                 case SUCCEEDED -> 2;
                 case SUCCESS_NANOS -> 12_000;
                 case OUTPUTS -> 0;

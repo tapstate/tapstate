@@ -64,6 +64,8 @@ final class NodeMinuteTimer {
                     Math.max(observingSinceMillis, reading.startMillis()));
             context.collect(minute, NodeMetricReads.Part.INPUTS.metric, ProbeLevel.INFO, ProbeUnit.COUNT,
                     reading.attemptedInputs());
+            context.collect(minute, NodeMetricReads.Part.SUCCESS_INPUTS.metric, ProbeLevel.INFO, ProbeUnit.COUNT,
+                    reading.successfulRecordInputs());
             context.collect(minute, NodeMetricReads.Part.SUCCEEDED.metric, ProbeLevel.INFO, ProbeUnit.COUNT,
                     reading.successfulInputs());
             context.collect(minute, NodeMetricReads.Part.SUCCESS_NANOS.metric, ProbeLevel.INFO, ProbeUnit.NS,
@@ -121,11 +123,17 @@ final class NodeMinuteTimer {
 
     record Reading(
             long startMillis, long successfulInputs, long successfulDurationNanos, long outputs,
-            long failedAttempts, long failedDurationNanos, long attemptedInputs, long waitCount, long waitNanos) {
+            long failedAttempts, long failedDurationNanos, long attemptedInputs, long waitCount, long waitNanos, long successfulRecordInputs) {
         Reading(long startMillis, long successfulInputs, long successfulDurationNanos, long outputs,
                 long failedAttempts, long failedDurationNanos, long attemptedInputs) {
             this(startMillis, successfulInputs, successfulDurationNanos, outputs, failedAttempts, failedDurationNanos,
-                    attemptedInputs, 0, 0);
+                    attemptedInputs, 0, 0, successfulInputs);
+        }
+
+        Reading(long startMillis, long successfulInputs, long successfulDurationNanos, long outputs,
+                long failedAttempts, long failedDurationNanos, long attemptedInputs, long waitCount, long waitNanos) {
+            this(startMillis, successfulInputs, successfulDurationNanos, outputs, failedAttempts, failedDurationNanos,
+                    attemptedInputs, waitCount, waitNanos, successfulInputs);
         }
 
         Reading(long startMillis, long successfulInputs, long successfulDurationNanos, long outputs,
@@ -144,6 +152,7 @@ final class NodeMinuteTimer {
         private long failedAttempts;
         private long failedDurationNanos;
         private long attemptedInputs;
+        private long successfulRecordInputs;
         private long waitCount;
         private long waitNanos;
 
@@ -156,6 +165,7 @@ final class NodeMinuteTimer {
                 attemptedInputs += inputRows;
                 if (succeeded) {
                     successfulInputs++;
+                    successfulRecordInputs += inputRows;
                     successfulDurationNanos += elapsed;
                     outputs += outputRows;
                 } else {
@@ -204,6 +214,7 @@ final class NodeMinuteTimer {
                 failedAttempts = 0;
                 failedDurationNanos = 0;
                 attemptedInputs = 0;
+                successfulRecordInputs = 0;
                 waitCount = 0;
                 waitNanos = 0;
             }
@@ -215,7 +226,7 @@ final class NodeMinuteTimer {
             long captured = minute;
             if (stamp == 0 || captured < oldestMinute || captured >= openMinute) return null;
             var reading = new Reading(captured * MINUTE_MILLIS, successfulInputs, successfulDurationNanos,
-                    outputs, failedAttempts, failedDurationNanos, attemptedInputs, waitCount, waitNanos);
+                    outputs, failedAttempts, failedDurationNanos, attemptedInputs, waitCount, waitNanos, successfulRecordInputs);
             return version.validate(stamp) ? reading : null;
         }
     }

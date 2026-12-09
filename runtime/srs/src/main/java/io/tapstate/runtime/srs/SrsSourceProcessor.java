@@ -1,6 +1,6 @@
 package io.tapstate.runtime.srs;
 
-import io.tapstate.runtime.engine.SourceNodeObservation;
+import io.tapstate.runtime.engine.NodeFlowObservation;
 import io.tapstate.runtime.engine.StageTimer;
 import com.hazelcast.function.SupplierEx;
 import com.hazelcast.internal.metrics.DynamicMetricsProvider;
@@ -95,7 +95,7 @@ public final class SrsSourceProcessor extends AbstractProcessor implements Stage
     private SourceKeyMovePreflight.Check sourceImages;
     private SourceKeyMovePreflight.PreparedRows preparedRows;
     private Object pendingEmission;
-    private volatile SourceNodeObservation nodeObservation;
+    private volatile NodeFlowObservation nodeObservation;
 
     @Override public void withKeyMovePreflight(SourceKeyMovePreflight.Check check) {
         preflight = Objects.requireNonNull(check);
@@ -105,7 +105,7 @@ public final class SrsSourceProcessor extends AbstractProcessor implements Stage
     @Override
     public void provideDynamicMetrics(MetricDescriptor descriptor, MetricsCollectionContext context) {
         if (preflight instanceof DynamicMetricsProvider provider) provider.provideDynamicMetrics(descriptor, context);
-        SourceNodeObservation measured = nodeObservation;
+        NodeFlowObservation measured = nodeObservation;
         if (measured != null) measured.collect(descriptor, context);
     }
 
@@ -213,7 +213,7 @@ public final class SrsSourceProcessor extends AbstractProcessor implements Stage
     private void initialize(Context context) {
         this.timer = StageTimer.of(stage(), context);
         this.arrivals = SourceArrivals.of(context);
-        this.nodeObservation = SourceNodeObservation.forProcessor(context);
+        this.nodeObservation = NodeFlowObservation.forSource(context);
         // Take what the capture side has already buffered for this ring before opening the ring reader, so
         // the source emits every snapshot row (op r, no source position) ahead of the first cdc change -- the
         // ordering that keeps a stale snapshot from landing at the sink after a newer change of the same key.
