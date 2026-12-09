@@ -80,6 +80,55 @@ class AlertDeliveryNetworkIT {
             assertThat(store.active(null,10,f.reads()).total()).isZero();assertThat(store.definitions(AlertConfiguration.Kind.RECEIVER,null,10,access()).rows()).isEmpty();assertThat(smtp.bodies.getFirst()).contains("MIME-Version");
         });}
     }
+    @Test void existingBlockingTypesKeepOneManagedDeliveryPerNotificationKind() throws Exception {
+        var org = new org.bson.types.ObjectId().toHexString();
+        var cluster = new org.bson.types.ObjectId().toHexString();
+        var token = "local-builtin-matrix";
+        var received = new java.util.concurrent.ConcurrentHashMap<String, Map<String, Object>>();
+        var collisions = new AtomicInteger();
+        var json = new com.fasterxml.jackson.databind.ObjectMapper();
+        var server = com.sun.net.httpserver.HttpsServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
+        server.setHttpsConfigurator(new com.sun.net.httpserver.HttpsConfigurator(serverTls));
+        server.createContext("/v1/api/clusters/" + cluster + "/events", exchange -> {
+            try (exchange) {
+                if (!("Bearer " + token).equals(exchange.getRequestHeaders().getFirst("Authorization"))) {
+                    exchange.sendResponseHeaders(401, -1);
+                    return;
+                }
+                var request = AlertHttpModel.object(io.tapstate.core.common.JsonReader.parse(
+                        new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8)));
+                String dedupeKey = String.valueOf(request.get("dedupeKey"));
+                String eventId = new org.bson.types.ObjectId().toHexString();
+                if (received.putIfAbsent(dedupeKey, request) != null) collisions.incrementAndGet();
+                byte[] body = json.writeValueAsBytes(Map.of("code", "ok", "opId", "fixture", "data", Map.of(
+                        "id", eventId, "orgId", org, "type", request.get("type"), "dedupeKey", dedupeKey,
+                        "source", "cluster", "schemaVersion", 1, "payload", Map.of("clusterId", cluster))));
+                exchange.getResponseHeaders().set("Content-Type", "application/json");
+                exchange.sendResponseHeaders(200, body.length);
+                exchange.getResponseBody().write(body);
+            }
+        });
+        server.start();
+        try {
+            var rows = new ArrayList<Map<String, Object>>();
+            var origin = URI.create("https://localhost:" + server.getAddress().getPort());
+            var ssl = AlertChannels.trust(pem);
+            AlertEvaluationHostIT.withFixture(false, true, new AlarmKey.Scope(org, cluster),
+                    fixture -> AlertCloudBuiltinWorkerIT.exercise(fixture, origin, ssl, token, rows));
+            assertThat(collisions).hasValue(0);
+            assertThat(received).hasSize(9);
+            assertThat(rows.stream().map(row -> row.get("eventId"))).doesNotHaveDuplicates();
+            for (var body : received.values()) {
+                String type = String.valueOf(body.get("type"));
+                assertThat(body.get("severity")).isEqualTo(type.endsWith(".recovery") ? "INFO" : "CRITICAL");
+                String originalSeverity = type.startsWith("cluster.alert.cluster.storage-unavailable.") ? "CRITICAL" : "MAJOR";
+                assertThat(AlertHttpModel.object(body.get("payload"))).containsEntry("originalSeverity", originalSeverity);
+            }
+        } finally {
+            server.stop(0);
+        }
+    }
+
     @Test void managedWorkerUsesRealGeneratedSdkBearerAndDurableEventReceiptOnce()throws Exception {
         String cluster="012345678901234567890123",org="112345678901234567890123",event="212345678901234567890123";
         var executor=Executors.newFixedThreadPool(2);var server=com.sun.net.httpserver.HttpsServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(),0),2);

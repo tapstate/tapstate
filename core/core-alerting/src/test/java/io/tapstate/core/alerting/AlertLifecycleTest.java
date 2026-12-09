@@ -78,6 +78,29 @@ class AlertLifecycleTest {
         assertThat(s.status()).isEqualTo(Status.RESOLVED);
         assertThat(s.episode().recoveredAt()).isEqualTo(T.plusSeconds(37));
     }
+    @Test void aPendingValidationFailureSurvivesTimerChecksUntilItsOriginalEvidenceIsReplayed() {
+        var validationKey = new AlarmKey(new AlarmKey.Scope("org", "cluster"),
+                new AlarmKey.Resource(ValidationFaultEvidence.RESOURCE_KIND, "task", "generation"),
+                BuiltinAlarmTypes.VALIDATION_FAILED, "rule");
+        var validation = new AlertRule(validationKey, 1, 1, "task", Duration.ofSeconds(2),
+                Duration.ofSeconds(10), Duration.ofSeconds(15), Duration.ofSeconds(5));
+
+        var pending = sample(AlertSnapshot.initial(validation), 1, 0, BAD);
+        assertThat(AlertLifecycle.tick(pending, T.plusSeconds(64)).snapshot()).isEqualTo(pending);
+        assertThat(AlertLifecycle.tick(pending, T.minusSeconds(1)).snapshot().quality()).isEqualTo(Quality.CLOCK_INVALID);
+        assertThat(AlertLifecycle.discontinuity(pending, T.plusSeconds(64)).snapshot().pendingSince()).isNull();
+        var skipped = sample(pending, 3, 64, BAD);
+        assertThat(skipped.pendingSince()).isEqualTo(T.plusSeconds(64));
+        assertThat(skipped.status()).isEqualTo(Status.PENDING);
+
+        var replayed = sample(pending, 2, 64, BAD);
+        assertThat(replayed.status()).isEqualTo(Status.FIRING);
+        var recovering = sample(replayed, 3, 65, GOOD);
+        var afterGap = sample(recovering, 4, 76, GOOD);
+        assertThat(afterGap.status()).isEqualTo(Status.FIRING);
+        assertThat(afterGap.recoverySince()).isEqualTo(T.plusSeconds(76));
+    }
+
     @Test void unknownAndGapsRestartContinuityInsteadOfFakingRecovery() {
         AlertSnapshot s = sample(AlertSnapshot.initial(rule(1, 10, 10)), 1, 0, BAD);
         s = sample(s, 2, 5, UNKNOWN);

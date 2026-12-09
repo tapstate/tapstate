@@ -2,6 +2,7 @@ package io.tapstate.adapters.alerting;
 
 import io.tapstate.core.alerting.AlarmKey;
 import io.tapstate.core.alerting.AlarmSeverity;
+import io.tapstate.core.alerting.AlertIntent;
 import io.tapstate.core.alerting.DeliveryEvidence;
 import io.tapstate.core.alerting.MessageSettings;
 import io.tapstate.core.common.JsonWriter;
@@ -30,7 +31,13 @@ public final class NotificationRenderer {
     public enum State { FIRING, RESOLVED, EVENT }
     public enum Failure { INVALID_FACTS, PAYLOAD_BUDGET }
     public record Item(AlarmKey key, Long episode, State state, AlarmSeverity severity,
-            String displayName, String reason, Instant occurredAt, Instant observedAt, Instant recoveredAt) { }
+            String displayName, String reason, Instant occurredAt, Instant observedAt, Instant recoveredAt,
+            AlertIntent.BusinessFields businessFields) {
+        public Item(AlarmKey key,Long episode,State state,AlarmSeverity severity,String displayName,String reason,
+                Instant occurredAt,Instant observedAt,Instant recoveredAt) {
+            this(key,episode,state,severity,displayName,reason,occurredAt,observedAt,recoveredAt,null);
+        }
+    }
     public record Previous(String deliveryId, DeliveryEvidence.Outcome outcome) { }
     public record Facts(Kind kind, String deliveryId, long logicalSequence, Instant createdAt,
             List<Item> items, int totalItems, URI detailsUrl, List<Previous> previous,
@@ -112,12 +119,14 @@ public final class NotificationRenderer {
                 value.put("observedAt", item.observedAt() == null ? null : item.observedAt().toString());
                 value.put("recoveredAt", item.recoveredAt() == null ? null : item.recoveredAt().toString());
                 value.put("displayName", shorten(item.displayName(), 256)); value.put("reason", reason);
+                if(item.businessFields()!=null)value.putAll(orderedBusinessFields(item.businessFields()));
                 renderedItems.add(value);
                 text.append(word("name")).append(": ").append(shorten(item.displayName(), 256)).append('\n');
                 appendTextRow(text, word("alarm-type"), alarmType(item));
                 appendTextRow(text, word("summary"), explanation(item));
                 appendTextRow(text, word("state"), word("state." + wire(item.state())));
                 appendTextRow(text, word("severity"), word("severity." + wire(item.severity())));
+                appendBusinessText(text,item.businessFields());
                 if (item.occurredAt() != null) appendTextRow(text, word("occurred"), testTime(item.occurredAt()));
                 if (item.recoveredAt() != null) appendTextRow(text, word("recovered"), testTime(item.recoveredAt()));
                 if (duration(item) != null) appendTextRow(text, word("duration"), duration(item));
@@ -165,6 +174,51 @@ public final class NotificationRenderer {
         }
         return new Result(new Snapshot(TEMPLATE_VERSION, "en", subject, plain, html, json), null);
     }
+    public Result renderValidationSuccess(AlarmKey.Scope scope,String deliveryId,long logicalSequence,Instant createdAt,
+            Instant completedAt,AlertIntent.BusinessFields fields,MessageSettings settings) {
+        Objects.requireNonNull(settings,"settings");
+        if(scope==null || !identifier(deliveryId) || logicalSequence<1 || createdAt==null || completedAt==null
+                || fields==null || !"validation.succeeded".equals(fields.typeId()))return new Result(null,Failure.INVALID_FACTS);
+        var values=orderedBusinessFields(fields);
+        int available=256-count(settings.titlePrefix())-count(settings.titleSuffix());
+        String subject=settings.titlePrefix()+shorten(word("kind.event")+" [Info] "+word("alarm-type.validation.succeeded"),available)+settings.titleSuffix();
+        var item=new LinkedHashMap<String,Object>();
+        item.put("scope",ordered("authorityId",scope.authorityId(),"clusterId",scope.clusterId()));
+        item.put("alarmTypeId",fields.typeId());item.put("state","event");item.put("severity","info");
+        item.put("occurredAt",completedAt.toString());item.put("displayName",word("alarm-type.validation.succeeded"));
+        item.putAll(values);
+        var root=new LinkedHashMap<String,Object>();
+        root.put("schemaVersion",1);root.put("purpose","alert");root.put("isTest",false);root.put("deliveryId",deliveryId);
+        root.put("logicalSequence",logicalSequence);root.put("kind","event");root.put("createdAt",createdAt.toString());
+        root.put("templateVersion",TEMPLATE_VERSION);root.put("locale","en");root.put("title",subject);
+        root.put("custom",ordered("messageNote",settings.messageNote(),"footerText",settings.footerText()));
+        root.put("items",List.of(item));root.put("totalItems",1);root.put("omittedItems",0);root.put("previous",List.of());
+        var text=new StringBuilder(subject).append('\n').append(word("source")).append('\n');
+        appendTextRow(text,word("summary"),word("summary.validation.succeeded"));
+        appendTextRow(text,word("state"),word("state.event"));appendTextRow(text,word("severity"),"Info");
+        appendTextRow(text,word("occurred"),testTime(completedAt));appendBusinessText(text,fields);
+        if(!settings.messageNote().isEmpty())appendTextRow(text,word("user-note"),settings.messageNote());
+        if(!settings.footerText().isEmpty())appendTextRow(text,word("user-footer"),settings.footerText());
+        text.append('\n').append(word("technical-details")).append('\n');
+        appendTextRow(text,word("delivery-id"),deliveryId);appendTextRow(text,word("created"),createdAt.toString());
+        appendTextRow(text,word("scope"),scope.authorityId()+"/"+scope.clusterId());
+        var html=new StringBuilder("<!doctype html><html lang=\"en\"><body><h1>").append(escape(subject))
+                .append("</h1><p>").append(escape(word("source"))).append("</p><p>")
+                .append(escape(word("summary.validation.succeeded"))).append("</p><table>");
+        appendHtmlRow(html,word("state"),word("state.event"));appendHtmlRow(html,word("severity"),"Info");
+        appendHtmlRow(html,word("occurred"),testTime(completedAt));appendBusinessHtml(html,fields);
+        html.append("</table>");
+        if(!settings.messageNote().isEmpty())html.append("<p>").append(escape(settings.messageNote())).append("</p>");
+        if(!settings.footerText().isEmpty())html.append("<p>").append(escape(settings.footerText())).append("</p>");
+        html.append("<h2>").append(escape(word("technical-details"))).append("</h2><table>");
+        appendHtmlRow(html,word("delivery-id"),deliveryId);appendHtmlRow(html,word("created"),createdAt.toString());
+        appendHtmlRow(html,word("scope"),scope.authorityId()+"/"+scope.clusterId());html.append("</table></body></html>");
+        byte[] json=JsonWriter.write(root).getBytes(StandardCharsets.UTF_8);
+        if(json.length>WEBHOOK_LIMIT || text.toString().getBytes(StandardCharsets.UTF_8).length
+                +html.toString().getBytes(StandardCharsets.UTF_8).length>160*1024)return new Result(null,Failure.PAYLOAD_BUDGET);
+        return new Result(new Snapshot(TEMPLATE_VERSION,"en",subject,text.toString(),html.toString(),json),null);
+    }
+
     private String html(Facts facts, MessageSettings settings, String subject, List<Item> items, boolean test) {
         StringBuilder out = new StringBuilder(2048);
         out.append("<!doctype html><html lang=\"en\"><body style=\"margin:0;padding:24px;background:#1b1c1e;color:#f3f4f5;font-family:Arial,Helvetica,sans-serif\">")
@@ -192,6 +246,7 @@ public final class NotificationRenderer {
                         .append(escape(explanation(item))).append("</td></tr>");
                 appendHtmlRow(out, word("state"), word("state." + wire(item.state())));
                 appendHtmlRow(out, word("severity"), word("severity." + wire(item.severity())));
+                appendBusinessHtml(out,item.businessFields());
                 if (item.occurredAt() != null) appendHtmlRow(out, word("occurred"), testTime(item.occurredAt()));
                 if (item.recoveredAt() != null) appendHtmlRow(out, word("recovered"), testTime(item.recoveredAt()));
                 if (duration(item) != null) appendHtmlRow(out, word("duration"), duration(item));
@@ -260,6 +315,26 @@ public final class NotificationRenderer {
         for (Previous previous : facts.previous()) appendHtmlRow(out, word("previous"), previous.deliveryId() + " " + wire(previous.outcome()));
         out.append("</table></td></tr>");
     }
+    private void appendBusinessText(StringBuilder out,AlertIntent.BusinessFields fields) {
+        if(fields==null)return;
+        for(var entry:orderedBusinessFields(fields).entrySet())
+            appendTextRow(out,word("business."+entry.getKey()),businessValue(fields,entry.getKey(),entry.getValue()));
+    }
+    private void appendBusinessHtml(StringBuilder out,AlertIntent.BusinessFields fields) {
+        if(fields==null)return;
+        for(var entry:orderedBusinessFields(fields).entrySet())
+            appendHtmlRow(out,word("business."+entry.getKey()),businessValue(fields,entry.getKey(),entry.getValue()));
+    }
+    private static Map<String,String> orderedBusinessFields(AlertIntent.BusinessFields fields) {
+        var ordered=new LinkedHashMap<String,String>();
+        for(String key:List.of("pipelineId","taskId","errorCode","runId","nodeId","reason"))
+            if(fields.values().containsKey(key))ordered.put(key,fields.values().get(key));
+        return ordered;
+    }
+    private String businessValue(AlertIntent.BusinessFields fields,String key,String value) {
+        return fields.typeId().equals("cluster.engine-unavailable")&&key.equals("reason")
+                ?word("engine-reason."+value):value;
+    }
     private static boolean recovery(Item item) { return item.state() == State.RESOLVED; }
     private String explanation(Item item) {
         if (recovery(item)) return word("summary.recovered");
@@ -322,6 +397,7 @@ public final class NotificationRenderer {
         for (Item item : f.items()) {
             if (item.key() == null || item.state() == null || item.severity() == null || item.displayName() == null
                     || !validPlain(item.displayName(), 2048) || item.reason() != null && !validPlain(item.reason(), 8192)) { return false; }
+            if(item.businessFields()!=null&&!item.businessFields().typeId().equals(item.key().typeId()))return false;
             if (f.kind() == Kind.EVENT) {
                 if (item.state() != State.EVENT || item.episode() != null || item.recoveredAt() != null) { return false; }
             } else if (item.episode() == null || item.episode() <= 0) { return false; }
