@@ -54,6 +54,7 @@ final class ValidationOperatorProgram {
             if (!binding.rules().equals(expected)) throw invalid("rules");
             requireSide(mapping.source(), binding.source(), artifacts);
             requireSide(mapping.target(), binding.target(), artifacts);
+            if (ValidationReplay.needed(output) || saved.aggregates.containsKey(mapping.mappingId())) continue;
             if (!binding.branches().isEmpty()) {
                 if (!(ValidationSelectedDeclarations.singleOperator(output).orElseThrow().body() instanceof TransformBody.Union))
                     throw invalid("unionShape");
@@ -94,10 +95,8 @@ final class ValidationOperatorProgram {
     static ValidationTaskSpec.Keys keys(ValidationTaskSpec.Mapping mapping) {
         var op = mapping.operator();
         if (op == null) return mapping.keys();
-        if (op.comparisonKey().stream().anyMatch(part -> part.origin() != ValidationOperatorBinding.Origin.FIELD)
-                || !op.comparisonKey().stream().map(ValidationOperatorBinding.Component::binding).toList().equals(op.source().physicalKey()))
-            throw invalid("comparisonKey");
-        return new ValidationTaskSpec.Keys(mapping.mappingId(), op.source().physicalKey(), op.target().physicalKey());
+        var fields=op.comparisonKey().stream().map(ValidationOperatorBinding.Component::binding).toList();
+        return new ValidationTaskSpec.Keys(mapping.mappingId(),fields,op.target().physicalKey());
     }
 
     private static TapstateException invalid(String field) {

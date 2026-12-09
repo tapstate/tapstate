@@ -1,0 +1,168 @@
+package io.tapstate.app;
+
+import io.tapstate.adapters.transform.*;
+import io.tapstate.core.common.TapstateException;
+import io.tapstate.core.dsl.ValidationDeclarations;
+import io.tapstate.core.dsl.UnwindWriteKeys;
+import io.tapstate.core.event.Envelope;
+import io.tapstate.core.event.ConvertedValue;
+import io.tapstate.core.model.*;
+import io.tapstate.core.validation.*;
+import io.tapstate.spi.transform.TransformPort;
+import java.util.*;
+
+import static io.tapstate.app.ValidationOperatorProgram.ROW;
+
+/** A per-run, bounded source expansion. No produced envelope is sent to a sink. */
+final class ValidationReplay implements AutoCloseable {
+    private static final long WINDOW = 4L * 1024 * 1024;
+    private final List<Operation> operations=new ArrayList<>();
+    private final List<AutoCloseable> resources=new ArrayList<>();
+    private final String source;
+    private final List<String> parentFields;
+    private final List<String> outputFields;
+    private final boolean append;
+    private final Runnable guard;
+
+    private record Operation(TransformBody body,java.util.function.Function<Envelope,List<Envelope>> apply) {}
+
+    static boolean needed(ValidationDeclarations.Inspection inspection) {
+        return inspection.steps().values().stream().anyMatch(step -> step.body() instanceof TransformBody.Js
+                || step.body() instanceof TransformBody.Unwind || step.body() instanceof TransformBody.MapProjection map
+                && map.fields().values().stream().anyMatch(FieldRule.Computed.class::isInstance));
+    }
+
+    ValidationReplay(ValidationDeclarations.Inspection output,List<String> primary,String source,Runnable guard) {
+        this.source=source;
+        parentFields=List.copyOf(primary);
+        append=output.sync().writeMode()==WriteMode.APPEND;
+        this.guard=guard;
+        var keys=new ArrayList<>(primary);
+        try {
+            for(var step:output.routes().getFirst().steps()) {
+                var body=step.body();
+                if(body instanceof TransformBody.Js js) {
+                    var script=new ValidationScript(js.script(),guard,WINDOW,256);
+                    resources.add(script);
+                    operations.add(new Operation(body, event->script.replay(event.src(),event.after())));
+                    continue;
+                }
+                TransformPort port=switch(body){
+                    case TransformBody.Unwind unwind -> {
+                        var spec=UnwindSpec.from(unwind,keys);
+                        keys.add(UnwindWriteKeys.elementLocator(unwind));
+                        yield StatelessTransforms.unwind(spec);
+                    }
+                    case TransformBody.MapProjection map -> StatelessTransforms.map(MapSpec.from(map));
+                    case TransformBody.Filter filter -> StatelessTransforms.filter(filter.expr());
+                    default -> throw new TapstateException(ValidationError.FULL_REPLAY_UNAVAILABLE,Map.of("node",step.id()),null);
+                };
+                resources.add(port::close);
+                operations.add(new Operation(body,port::transform));
+            }
+            outputFields=output.sync().matchFieldsForTable(io.tapstate.core.model.TableRename.apply(source,output.sync().rename())).orElse(List.copyOf(keys));
+            if(!append && (outputFields.size()<primary.size() || !outputFields.subList(0,primary.size()).equals(primary)))throw identity();
+        }catch(RuntimeException|Error failed){close();throw failed;}
+    }
+
+    List<ValidationValues.Row> apply(ValidationValues.Row row) {
+        guard.run();
+        var carriers=new IdentityHashMap<ConvertedValue,ValidationValues.Typed>();
+        var batch=List.of(Envelope.read(0,source,carry(row.fields(),carriers),null));
+        long remaining=WINDOW;
+        for(var step:operations){
+            guard.run();
+            var next=new ArrayList<Envelope>();
+            for(var record:batch){
+                guard.run();
+                var fields=record.after();
+                long count=1;
+                if(step.body() instanceof TransformBody.Unwind unwind && ConvertedValue.unwrap(fields.get(unwind.path())) instanceof List<?> list)
+                    count=Math.max(1,list.size());
+                long size=512L+128L*fields.size()+row.accountedBytes();
+                if(count>4096-next.size() || count*size>remaining) throw limit();
+                remaining-=count*size;
+                var emitted=step.apply().apply(record);
+                if(emitted.size()>4096-next.size())throw limit();
+                for(var item:emitted){
+                    guard.run();
+                    long bytes=ValidationValues.ownRow(restore(item.after(),carriers),ROW).accountedBytes();
+                    if(bytes>remaining)throw limit();
+                    remaining-=bytes;
+                    next.add(item);
+                }
+            }
+            batch=next;
+        }
+        guard.run();
+        var result=new ArrayList<ValidationValues.Row>();
+        var seen=new HashSet<List<Object>>();
+        for(var event:batch) {
+            var output=ValidationValues.ownRow(restore(event.after(),carriers),ROW);
+            if(!append) {
+                for(var field:parentFields) if(!row.fields().containsKey(field) || !Objects.equals(row.fields().get(field),output.fields().get(field)))
+                    throw identity();
+                var key=outputFields.stream().map(name->plainValue(output.fields().get(name))).toList();
+                if(key.stream().anyMatch(Objects::isNull) || !seen.add(key))throw identity();
+            }
+            result.add(output);
+        }
+        return result;
+    }
+
+    private static TapstateException identity() {
+        return new TapstateException(ValidationError.INVALID_CONTRACT,Map.of("field","validation.replayIdentity"),null);
+    }
+
+    private static Map<String,Object> carry(Map<?,?> fields,IdentityHashMap<ConvertedValue,ValidationValues.Typed> carriers){
+        var result=new LinkedHashMap<String,Object>();
+        fields.forEach((name,value)->result.put((String)name,carryValue(value,carriers)));
+        return result;
+    }
+    private static Object carryValue(Object value,IdentityHashMap<ConvertedValue,ValidationValues.Typed> carriers){
+        if(value instanceof ValidationValues.Typed typed) {
+            if(typed.value()==null)return null;
+            var carrier=new ConvertedValue(carryValue(typed.value(),carriers),typed.nativeType());
+            carriers.put(carrier,typed);
+            return carrier;
+        }
+        if(value instanceof Map<?,?> fields)return carry(fields,carriers);
+        if(value instanceof List<?> list)return list.stream().map(item->carryValue(item,carriers)).toList();
+        return value;
+    }
+    private static Map<String,Object> restore(Map<?,?> fields,IdentityHashMap<ConvertedValue,ValidationValues.Typed> carriers){
+        var result=new LinkedHashMap<String,Object>();
+        fields.forEach((name,value)->result.put((String)name,restoreValue(value,carriers)));
+        return result;
+    }
+    private static Object restoreValue(Object value,IdentityHashMap<ConvertedValue,ValidationValues.Typed> carriers){
+        if(value instanceof ConvertedValue carrier) {
+            var original=carriers.get(carrier);
+            if(original==null)throw identity();
+            return original;
+        }
+        if(value instanceof Map<?,?> fields)return restore(fields,carriers);
+        if(value instanceof List<?> list)return list.stream().map(item->restoreValue(item,carriers)).toList();
+        return value;
+    }
+
+    static Map<String,Object> plain(Map<?,?> fields) {
+        var result=new LinkedHashMap<String,Object>();
+        fields.forEach((key,value)->result.put((String)key,plainValue(value)));
+        return result;
+    }
+    private static Object plainValue(Object value) {
+        if(value instanceof ValidationValues.Typed typed)return plainValue(typed.value());
+        if(value instanceof Map<?,?> object)return plain(object);
+        if(value instanceof List<?> list)return list.stream().map(ValidationReplay::plainValue).toList();
+        return value;
+    }
+    @Override public void close() {
+        for(var item:resources)try{item.close();}
+        catch(RuntimeException failed){throw failed;}
+        catch(Exception failure){throw new IllegalStateException(failure);}
+    }
+    private static TapstateException limit(){
+        return new TapstateException(ValidationError.VALUE_LIMIT_EXCEEDED,Map.of("limit","validation.replay"),null);
+    }
+}

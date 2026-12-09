@@ -294,6 +294,92 @@ class ValidationLinearRulesTest {
         }
     }
 
+    @Test
+    void streamsContiguousGroupsAndPreservesAnEmptyGlobalAtTrueEof() {
+        var table=new ValidationTaskSpec.Table("src","src",null,null,"orders","model","codec");
+        var key=List.of(binding(List.of("region")).components().getFirst(),binding(List.of("id")).components().getFirst());
+        var side=new ValidationOperatorBinding.Side(ValidationOperatorBinding.Strategy.ORDERED_SCAN,key,"1".repeat(64),"2".repeat(64));
+        var mapping=new ValidationTaskSpec.Mapping("mapping",ValidationTaskSpec.OutputKind.SYNC,"output",table,table,null,
+                new ValidationOperatorBinding(side,side,List.of(),List.of(),List.of()));
+        for(boolean global:List.of(false,true)){
+            var totals=new io.tapstate.core.model.TransformBody.Aggregate(List.of("region","id"),null,
+                    global?Map.of():Map.of("region","$region"),Map.of(
+                    "n",io.tapstate.core.model.RollupField.of(io.tapstate.core.model.RollupFunction.COUNT,true,null,null,null),
+                    "total",io.tapstate.core.model.RollupField.of(io.tapstate.core.model.RollupFunction.SUM,"$amount",null,null,null)));
+            var type=io.tapstate.core.dsl.aggregate.ValueType.INT64;
+            var spec=io.tapstate.core.dsl.AggregateStepRules.compile("totals",totals,Map.of("region",type,"id",type,"amount",type),
+                    true,List.of("region","id"),"orders");
+            var input=new Cursor(global?List.of():List.of(row(Map.of("region",1L,"id",1L,"amount",9007199254740993L)),
+                    row(Map.of("region",1L,"id",2L,"amount",2L)),row(Map.of("region",2L,"id",3L,"amount",4L))));
+            try(var groups=new ValidationAggregateRows(input,mapping,spec,true,()->{})){
+                try(var first=groups.next().orElseThrow()){
+                    if(global)assertThat(first.values().fields()).containsEntry("n",0L).containsEntry("aggregate","totals").containsEntry("total",null);
+                    else assertThat(first.values().fields()).containsEntry("n",2L).containsEntry("region",1L).containsEntry("total",9007199254740995L);
+                }
+                if(!global)try(var tail=groups.next().orElseThrow()){
+                    assertThat(tail.values().fields()).containsEntry("n",1L).containsEntry("region",2L).containsEntry("total",4L);
+                }
+                assertThat(groups.next()).isEmpty();
+            }
+            assertThat(input.closedRows).isEqualTo(global?0:3);
+        }
+    }
+
+    @Test
+    void nestedExpansionPreservesOriginalOrdinalsAndAppliesTheSavedFilter() {
+        var declaration=declarations("""
+                transforms:
+                  - { id: outerrows, type: unwind, from: src.orders, path: a, include_array_index: outerIndex }
+                  - { id: innerrows, type: unwind, from: outerrows, path: b, include_array_index: innerIndex }
+                  - { id: selected, type: filter, from: innerrows, expr: 'after.innerIndex == 1' }
+                serve: { from: selected, sync: [{ id: output, source: target }] }
+                """);
+        try(var program=new ValidationReplay(declaration,List.of("id"),"orders",()->{})){
+            var rows=program.apply(row(Map.of("id",7L,"a",List.of(3L,4L),"b",List.of(5L,6L))));
+            assertThat(rows).hasSize(2);
+            assertThat(rows.getFirst().fields()).containsEntry("outerIndex",0L).containsEntry("innerIndex",1L).containsEntry("b",6L);
+            assertThat(rows.getLast().fields()).containsEntry("outerIndex",1L).containsEntry("innerIndex",1L).containsEntry("a",4L);
+        }
+    }
+
+    @Test
+    void replayPreservesTheLogicalTypeOfUntouchedSlots() {
+        var script=declarations("""
+                transforms: [{ id: untouched, from: src.orders, type: js, script: 'function process(r){return r;}' }]
+                serve: { from: untouched, sync: [{ id: output, source: target }] }
+                """);
+        var id=new ValidationValues.Typed("object-id","ObjectId","codec","aa0011223344556677889900");
+        try(var program=new ValidationReplay(script,List.of("id"),"orders",()->{})){
+            var result=program.apply(row(Map.of("id",7L,"token",id)));
+            assertThat(result.getFirst().fields()).containsEntry("token",id);
+        }
+    }
+
+    @Test
+    void changingParentKeysCannotCertifyAReplayCount() {
+        var script=declarations("""
+                transforms: [{ id: constant, from: src.orders, type: js, script: 'function process(r){r.after.id=1;return r;}' }]
+                serve: { from: constant, sync: [{ id: output, source: target }] }
+                """);
+        assertThatThrownBy(()->{
+            try(var program=new ValidationReplay(script,List.of("id"),"orders",()->{})){
+                var cursor=new Cursor(List.of(row(Map.of("id",1L)),row(Map.of("id",2L))));
+                ValidationOperatorScan.fold(cursor,binding(List.of("id")),"orders",()->{},input->program.apply(input).size());
+            }
+        }).isInstanceOf(TapstateException.class);
+    }
+
+    @Test
+    void scanUnionRespectsAppendAndUpsertForTheSameOverlappingBranches() {
+        for(var mode:io.tapstate.core.model.WriteMode.values()){
+            var branches=List.of("orders","history").stream().map(table -> new ValidationUnionRows.Input(
+                    new ValidationTaskSpec.Table("src","src",null,null,table,"model","codec"),binding(List.of("id")),
+                    new Cursor(List.of(row(Map.of("id",7L)))))).toList();
+            assertThat(ValidationUnionRows.count(branches,mode,()->{})).as(mode.name())
+                    .isEqualTo(mode==io.tapstate.core.model.WriteMode.APPEND?2:1);
+        }
+    }
+
     private static ValidationKeyBinding binding(List<String> path) {
         return new ValidationKeyBinding("explicit-key", List.of(new ValidationKeyBinding.Component(path,
                 ValidationKey.Kind.EXACT_NUMBER, java.util.Set.of("exact-number"))), java.util.Set.of("json"), ROW);

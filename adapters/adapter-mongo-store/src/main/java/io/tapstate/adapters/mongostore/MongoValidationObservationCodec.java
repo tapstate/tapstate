@@ -35,7 +35,7 @@ final class MongoValidationObservationCodec {
     }
 
     static Document operatorPayload(ValidationRootCheck check) {
-        return encode(check).append("evidenceVersion", 2).append("noSourceRow", false).append("sourceExhausted", false)
+        return encode(check).append("evidenceVersion", 2).append("noSourceRow", check.noSourceRow()).append("sourceExhausted", check.noSourceRow())
                 .append("operands", check.operands().stream().map(fact -> new Document("finding", finding(fact.finding()))
                         .append("ruleStepId", fact.ruleStepId()).append("source", operand(fact.source()))
                         .append("target", operand(fact.target()))).toList()).append("unboundMembers", List.of());

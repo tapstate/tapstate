@@ -124,6 +124,7 @@ final class NativeValidationMetadata {
                 throw new TapstateException(ValidationError.FULL_BINDING_UNVERIFIED,
                         Map.of("node",comparison.pipelineId(),"field","startup"),null);
             saved.bindJoins(scope.joins);
+            saved.aggregates.putAll(scope.aggregates);
         }
     }
 
@@ -173,6 +174,7 @@ final class NativeValidationMetadata {
         private Map<String,Projection> projections=Map.of();
         private final Map<String,ConnectorRef> artifacts=new HashMap<>();private final List<Mapping> results=new ArrayList<>();
         private final Map<String,ValidationRelationEvidence> relations=new HashMap<>();
+        final Map<String,io.tapstate.core.dsl.aggregate.AggregateStepSpec> aggregates=new HashMap<>();
         private final Map<String,io.tapstate.core.sql.JoinPlan> joins=new HashMap<>();
         io.tapstate.core.sql.JoinPlan join(String id) { return joins.get(id); }
         private final Map<ValidationTaskSpec.Table,Optional<SchemaStore.TableObservation>> cachedModels = new HashMap<>();
@@ -240,7 +242,7 @@ final class NativeValidationMetadata {
             long bytes = 0;
             for (var mapping : selected.operatorMappings()) {
                 var output = selected.output(mapping.outputId());
-                if (output.steps().values().stream().anyMatch(step -> step.body() instanceof io.tapstate.core.model.TransformBody.Js)) continue;
+                if (!writesEnabled() && output.steps().values().stream().anyMatch(step -> step.body() instanceof io.tapstate.core.model.TransformBody.Js)) continue;
                 var tables = new LinkedHashSet<ValidationTaskSpec.Table>();
                 tables.add(physical(mapping.source()));
                 for (var route : output.routes()) {

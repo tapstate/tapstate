@@ -42,12 +42,53 @@ final class ValidationOperatorCompiler {
                     || output.routes().size()>4 || inputs.size()!=output.routes().size()+1))return null;
             if (inputs.size()<2 || !output.pending().isEmpty()) return null;
             if (linear && (inputs.size()!=2 || output.routes().size()!=1)) return null;
-            if (linear && output.steps().values().stream().anyMatch(step -> !(step.body() instanceof TransformBody.MapProjection
+            var stepNode=ValidationSelectedDeclarations.singleOperator(output).orElse(null);
+            var aggregate=stepNode!=null && stepNode.body() instanceof TransformBody.Aggregate group?group:null;
+            boolean replay=linear && ValidationReplay.needed(output);
+            if (linear && aggregate==null && !replay && output.steps().values().stream().anyMatch(step -> !(step.body() instanceof TransformBody.MapProjection
                     || step.body() instanceof TransformBody.Filter))) return null;
-            if (linear) ValidationLinearRules.compile(output,ValidationOperatorProgram.LIMITS);
+            if (linear && aggregate==null && !replay) ValidationLinearRules.compile(output,ValidationOperatorProgram.LIMITS);
             var confirmed = confirmations.get(draft.mappingId());
-            if (!preservesIdentity(scope,output,draft,inputs.getFirst(),confirmed)) return null;
-            boolean preservesRoots = output.steps().values().stream().noneMatch(step -> step.body() instanceof TransformBody.Filter);
+            if (aggregate==null && !replay && !preservesIdentity(scope,output,draft,inputs.getFirst(),confirmed)) return null;
+            List<String> physicalFields=null;
+            var derived=new HashMap<String,String>();
+            if(aggregate!=null){
+                var model=scope.operatorModel(draft.source());
+                if(model==null)return null;
+                var types=new LinkedHashMap<String,io.tapstate.core.dsl.aggregate.ValueType>();
+                var original=model.model().model();
+                original.fields().forEach(field->types.put(field.name(),io.tapstate.core.dsl.aggregate.ValueType.of(field.type())));
+                var spec=io.tapstate.core.dsl.AggregateStepRules.compile(stepNode.id(),aggregate,types,true,original.primaryKey(),draft.source().table());
+                physicalFields=spec.key();
+                if(physicalFields.size()<spec.groupBy().size())return null;
+                int part=0;
+                for(var expression:aggregate.groupBy().values())if(!expression.equals("$"+physicalFields.get(part++)))return null;
+                if (confirmed!=null && (!confirmed.fields().stream().map(ValidationTaskCompiler.Pair::source).toList().equals(spec.outputKey())
+                        || !confirmed.fields().stream().map(ValidationTaskCompiler.Pair::target).toList().equals(spec.outputKey())))return null;
+                scope.aggregates.put(draft.mappingId(),spec);
+            }
+            if(replay){
+                var model=scope.operatorModel(draft.source());
+                if(model==null || model.model().model().primaryKey().isEmpty())return null;
+                physicalFields=model.model().model().primaryKey();
+                var projected=new ArrayList<>(physicalFields);
+                for(var step:output.routes().getFirst().steps()){
+                    if(step.body() instanceof TransformBody.Unwind unwind){
+                        var locator=io.tapstate.core.dsl.UnwindWriteKeys.elementLocator(unwind);
+                        if(locator==null || projected.contains(locator))return null;
+                        projected.add(locator);
+                        if(unwind.elementKey()==null)derived.put(locator,step.id());
+                    }
+                    if(step.body() instanceof TransformBody.MapProjection map && map.fields().values().stream()
+                            .anyMatch(rule->rule instanceof FieldRule.Computed computed && !computed.celExpr().matches(
+                                    "after[.][a-zA-Z_][a-zA-Z_0-9]*( *[-+*/] *[0-9]+)?")))return null;
+                }
+                var writeKey=output.sync().matchFieldsForTable(draft.target().table()).orElse(projected);
+                if(confirmed!=null && (!confirmed.fields().stream().map(ValidationTaskCompiler.Pair::target).toList().equals(writeKey)
+                        || !confirmed.fields().stream().map(ValidationTaskCompiler.Pair::source).toList().equals(writeKey)))return null;
+                try(var ignored=new ValidationReplay(output,physicalFields,draft.source().table(),scope::require)){scope.require();}
+            }
+            boolean preservesRoots = aggregate==null && !replay && output.steps().values().stream().noneMatch(step -> step.body() instanceof TransformBody.Filter);
             if(union)preservesRoots=output.sync().writeMode()==WriteMode.APPEND;
             if (join!=null) {
                 var fact=join.factSource();
@@ -56,14 +97,17 @@ final class ValidationOperatorCompiler {
                 preservesRoots=scope.relations(draft.mappingId()).relations().stream().allMatch(rel->"LEFT".equals(rel.direction()));
             }
             var source = side(scope,draft.source(),inputs.getFirst(),count && preservesRoots,
-                    count ? null : confirmed.fields().stream().map(ValidationTaskCompiler.Pair::source).toList());
+                    replay || aggregate!=null ? physicalFields : count ? null : confirmed.fields().stream().map(ValidationTaskCompiler.Pair::source).toList());
             var target = side(scope,draft.target(),inputs.getLast(),count,
                     count ? null : confirmed.fields().stream().map(ValidationTaskCompiler.Pair::target).toList());
             if (source == null || target == null) return null;
+            if(replay && source.binding.strategy()!=ORDERED_SCAN)return null;
             var rules = ValidationOperatorProgram.confirmed(ValidationOperatorProgram.rules(output,hashes.get(pipeline)),
                     confirmed==null?null:confirmed.id());
-            var keys = count ? List.<ValidationOperatorBinding.Component>of() : source.binding.physicalKey().stream()
-                    .map(field -> new ValidationOperatorBinding.Component(ValidationOperatorBinding.Origin.FIELD,null,field)).toList();
+            var keys = count ? List.<ValidationOperatorBinding.Component>of() : (replay||aggregate!=null?target:source).binding.physicalKey().stream()
+                    .map(field -> aggregate!=null?new ValidationOperatorBinding.Component(ValidationOperatorBinding.Origin.DECLARATION,stepNode.id(),field):derived.containsKey(field.path().getFirst())
+                            ? new ValidationOperatorBinding.Component(ValidationOperatorBinding.Origin.ORDINAL,derived.get(field.path().getFirst()),field)
+                            : new ValidationOperatorBinding.Component(ValidationOperatorBinding.Origin.FIELD,null,field)).toList();
             var relations = new ArrayList<ValidationOperatorBinding.Relation>();
             var branches=new ArrayList<ValidationOperatorBinding.Branch>();
             if (union) {
@@ -178,7 +222,7 @@ final class ValidationOperatorCompiler {
         var keys = new ArrayList<ValidationKeyBinding.Component>();
         for (var name : index.fields()) {
             var field = fields.get(name);
-            if (field == null || field.domain() != ValidationKey.Kind.EXACT_NUMBER
+            if (field == null || field.domain() != ValidationKey.Kind.EXACT_NUMBER && !(field.domain()==ValidationKey.Kind.TEXT && name.equals("aggregate") && input.role().equals("TARGET") && !scope.aggregates.isEmpty())
                     || field.numericPolicy() != ValidationKeyBinding.NumericPolicy.EXACT_ONLY) return null;
             keys.add(field);
         }

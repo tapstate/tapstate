@@ -25,6 +25,17 @@ final class ValidationUnionRows implements ValidationRowCursor {
         this.guard=guard;
     }
 
+    static long count(List<Input> inputs,io.tapstate.core.model.WriteMode mode,Runnable guard) {
+        try(var rows=new ValidationUnionRows(inputs,mode!=io.tapstate.core.model.WriteMode.APPEND,guard)){
+            long count=0;
+            while(true){
+                var next=rows.next();
+                if(next.isEmpty())return count;
+                try(var row=next.orElseThrow()){count=ValidationOperatorScan.add(count,1);}
+            }
+        }
+    }
+
     ValidationOrderedGroups.Key key(){return current;}
 
     private void advance(Input input,ValidationKey prior,long ordinal) {

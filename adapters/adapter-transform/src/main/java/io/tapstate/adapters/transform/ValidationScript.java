@@ -130,7 +130,9 @@ public final class ValidationScript implements AutoCloseable {
         void input(Object value, int depth) {
             if (depth > 32) throw TransformErrors.scriptOutputInvalid("validation replay depth limit");
             charge(128);
-            if (value instanceof Map<?,?> map) {
+            if (value instanceof io.tapstate.core.event.ConvertedValue carrier) {
+                input(carrier.value(),depth+1);
+            } else if (value instanceof Map<?,?> map) {
                 for (var entry : map.entrySet()) {
                     charge(96L + 2L * ((String)entry.getKey()).length());
                     input(entry.getValue(),depth+1);

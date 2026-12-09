@@ -33,6 +33,14 @@ final class NativeValidationEvaluation implements ValidationEvaluationProbe {
             if(enabled && request.inspectMetadata() && canCompile)
                 compiled=ValidationOperatorCompiler.compile(scope,confirmations,request.previous(),
                         request.choices().stream().map(ValidationEvaluation.Choice::mappingId).toList());
+            if(enabled && !request.inspectMetadata() && request.previous()!=null && request.previous().hasOperatorBindings()
+                    && request.previousMethod()==request.method() && sameSelection(request)) {
+                var previous=request.previous();
+                compiled=new ValidationTaskCompiler.Compiled(previous,ValidationTaskCompiler.fingerprint(previous,request.method(),List.of(),
+                        scope.declarations().original().parentGeneration()),request.method());
+            }
+            var pinned=new HashMap<String,ValidationTaskSpec.Mapping>();
+            if(compiled!=null)for(var item:compiled.comparison().mappings())pinned.put(item.mappingId(),item);
             var mappings=new ArrayList<ValidationEvaluation.Mapping>();long projected=0;
             var actual=new HashMap<String,NativeValidationMetadata.Mapping>();scope.mappings().forEach(value->actual.put(value.id(),value));
             for(var declared:scope.declarations().mappings()){
@@ -62,10 +70,27 @@ final class NativeValidationEvaluation implements ValidationEvaluationProbe {
                 if(request.inspectMetadata() && compiled==null)findings.add(new ValidationEvaluation.Finding(ValidationError.FULL_BINDING_UNVERIFIED.code(),
                         Map.of("node",output.output().id(),"field","output")));
                 var inputs=scope.inputs(mapping.mappingId());
-                var source=operatorSide(scope,mapping.source(),inputs.isEmpty() ? null : inputs.getFirst(),true);
-                var target=operatorSide(scope,mapping.target(),inputs.isEmpty() ? null : inputs.getLast(),false);
+                var bound=pinned.get(mapping.mappingId());
+                if (bound!=null && !inputs.isEmpty()) {
+                    var verified=new ArrayList<ValidationEvaluation.Input>();
+                    for(var input:inputs){
+                        var strategy=switch(input.role()){
+                            case "SOURCE" -> bound.operator().source().strategy().name();
+                            case "TARGET" -> bound.operator().target().strategy().name();
+                            default -> bound.operator().branches().stream().filter(branch->branch.table().sourceId().equals(input.sourceId())
+                                    && branch.table().table().equals(input.table())).map(branch->branch.read().strategy().name())
+                                    .findFirst().orElse(bound.operator().relations().isEmpty()?null:"LOOKUP");
+                        };
+                        verified.add(new ValidationEvaluation.Input(input.role(),input.sourceId(),input.database(),input.schema(),input.table(),
+                                input.artifactHash(),input.present(),input.partitionCount(),input.batchCount(),input.batchRead(),
+                                input.advancedQuery(),input.indexQuery(),input.declaredKeys(),strategy));
+                    }
+                    inputs=List.copyOf(verified);
+                }
+                var source=operatorSide(scope,bound==null?mapping.source():bound.source(),inputs.isEmpty()?null:inputs.getFirst(),true);
+                var target=operatorSide(scope,bound==null?mapping.target():bound.target(),inputs.isEmpty() ? null : inputs.getLast(),false);
                 var confirmation = request.confirmations().get(mapping.mappingId());
-                if (confirmation != null) {
+                if (confirmation != null && bound==null) {
                     for (var pair : confirmation.fields()) {
                         requireObservedField(source,pair.source(),findings);
                         requireObservedField(target,pair.target(),findings);
@@ -82,7 +107,7 @@ final class NativeValidationEvaluation implements ValidationEvaluationProbe {
                 }
                 var evidence=scope.relations(mapping.mappingId());
                 var relations=evidence==null?List.<ValidationEvaluation.Relation>of():evidence.relations();
-                var replayRules=request.inspectMetadata()?replayRules(output,findings):List.<ValidationEvaluation.ReplayRule>of();
+                var replayRules=request.inspectMetadata()?replayRules(output,findings,compiled!=null):List.<ValidationEvaluation.ReplayRule>of();
                 projected+=replayRules.stream().mapToLong(rule->256L+2L*(rule.node().length()+rule.kind().length()+rule.digest().length())).sum();
                 projected+=projectionBytes(source)+projectionBytes(target);
                 if(evidence!=null)projected+=evidence.retainedBytes();
@@ -91,7 +116,7 @@ final class NativeValidationEvaluation implements ValidationEvaluationProbe {
                 if(projected>8L*1024*1024)throw new io.tapstate.core.common.TapstateException(ValidationError.VALUE_LIMIT_EXCEEDED,
                         Map.of("limit","validation.evaluationProjection"),null);
                 mappings.add(new ValidationEvaluation.Mapping(mapping.mappingId(),source,target,
-                        unavailable?ValidationEvaluation.Readiness.UNAVAILABLE:compiled!=null?ValidationEvaluation.Readiness.AVAILABLE:
+                        unavailable?ValidationEvaluation.Readiness.UNAVAILABLE:compiled!=null&&request.inspectMetadata()?ValidationEvaluation.Readiness.AVAILABLE:
                                 !enabled?ValidationEvaluation.Readiness.WRITE_DISABLED:!canCompile?ValidationEvaluation.Readiness.KEY_CONFIRMATION_REQUIRED:
                                 ValidationEvaluation.Readiness.NOT_CHECKED,findings,relations,replayRules,inputs));
             }
@@ -103,14 +128,37 @@ final class NativeValidationEvaluation implements ValidationEvaluationProbe {
             return new Evaluated(scope,view,compiled==null?null:compiled.comparison());
         }catch(RuntimeException|Error failed){scope.close();throw failed;}
     }
+    private static boolean sameSelection(ValidationEvaluation.Request request) {
+        var previous=request.previous().mappings();
+        if(request.choices().size()!=previous.size())return false;
+        for(int i=0;i<previous.size();i++) {
+            var mapping=previous.get(i);
+            var choice=request.choices().get(i);
+            if(!mapping.mappingId().equals(choice.mappingId()) || !mapping.outputId().equals(choice.outputId())
+                    || !mapping.source().sourceId().equals(choice.sourceId()) || !mapping.source().table().equals(choice.table()))return false;
+            if(request.method()==ValidationMethod.COUNT)continue;
+            var confirmed=request.confirmations().get(mapping.mappingId());
+            if(confirmed==null)return false;
+            var keys=ValidationOperatorProgram.keys(mapping);
+            String id=mapping.operator()==null?keys.confirmationId():mapping.operator().rules().getFirst().version();
+            if(!confirmed.id().toString().equals(id) || confirmed.fields().size()!=keys.sourcePaths().size())return false;
+            for(int part=0;part<confirmed.fields().size();part++){
+                var pair=confirmed.fields().get(part);
+                if(!keys.sourcePaths().get(part).equals(List.of(pair.source()))
+                        || !keys.targetPaths().get(part).equals(List.of(pair.target())))return false;
+            }
+        }
+        return true;
+    }
+
     private static List<ValidationEvaluation.ReplayRule> replayRules(io.tapstate.core.dsl.ValidationDeclarations.Inspection output,
-                                                                    List<ValidationEvaluation.Finding> findings){
+                                                                    List<ValidationEvaluation.Finding> findings,boolean compiled){
         var evidence=new ArrayList<ValidationEvaluation.ReplayRule>();
         output.steps().values().stream().sorted(Comparator.comparing(io.tapstate.core.model.Step.Inline::id)).forEach(step->{
             if(step.body() instanceof io.tapstate.core.model.TransformBody.Js script){
                 evidence.add(new ValidationEvaluation.ReplayRule(step.id(),"JS",
                         io.tapstate.core.model.canonical.CanonicalHash.ofText(script.script())));
-                findings.add(new ValidationEvaluation.Finding(ValidationError.FULL_REPLAY_UNAVAILABLE.code(),Map.of("node",step.id())));
+                if(!compiled)findings.add(new ValidationEvaluation.Finding(ValidationError.FULL_REPLAY_UNAVAILABLE.code(),Map.of("node",step.id())));
             }
         });
         return evidence;
@@ -152,7 +200,7 @@ final class NativeValidationEvaluation implements ValidationEvaluationProbe {
         if (observed.isEmpty()) {
             String count = "NATIVE_COUNT".equals(input.readCandidate()) ? input.partitionCount() ? "PARTITION_FILTER" : "BATCH_COUNT" : null;
             return new ValidationEvaluation.Side(table.nodeId(),table.sourceId(),table.database(),table.schema(),table.table(),
-                    null,null,count,List.of(),List.of(),!source);
+                    table.modelVersion(),table.codecBinding(),count,List.of(),List.of(),!source);
         }
         var discovery = observed.orElseThrow();
         var model = discovery.table();
@@ -168,7 +216,7 @@ final class NativeValidationEvaluation implements ValidationEvaluationProbe {
             candidates.add(new ValidationEvaluation.Candidate(index.primary() ? "PRIMARY_KEY" : "UNIQUE_INDEX",index.fields(),issues));
         }
         return new ValidationEvaluation.Side(table.nodeId(),table.sourceId(),table.database(),table.schema(),table.table(),
-                "discovery:" + discovery.generation(),null,null,fields,candidates,!source);
+                table.modelVersion()==null ? "discovery:" + discovery.generation() : table.modelVersion(),table.codecBinding(),null,fields,candidates,!source);
     }
     private static ValidationEvaluation.Side side(ValidationTaskSpec.Table table,NativeValidationMetadata.Side observed,boolean source){
         if (observed == null) return new ValidationEvaluation.Side(table.nodeId(), table.sourceId(), table.database(), table.schema(),

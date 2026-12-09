@@ -71,6 +71,7 @@ final class NativeValidationPdkPlans implements NativeValidationFullJob.Factory 
         private final Map<String,ValidationLinearRules> programs;
         private final java.util.concurrent.atomic.AtomicReference<ValidationReadHandle> scan = new java.util.concurrent.atomic.AtomicReference<>();
         private final java.util.concurrent.atomic.AtomicReference<ValidationReadHandle> child=new java.util.concurrent.atomic.AtomicReference<>();
+        private final Map<String,ValidationReplay> replays=new HashMap<>();
         private final Set<ValidationReadHandle> unionReaders=java.util.concurrent.ConcurrentHashMap.newKeySet();
         private final AtomicBoolean reading=new AtomicBoolean();
         private volatile boolean closed;
@@ -82,6 +83,10 @@ final class NativeValidationPdkPlans implements NativeValidationFullJob.Factory 
             var compiled=new ArrayList<ValidationCountScan.Mapping>();
             for(int index=0;index<declarations.size();index++){
                 int selected=index;var id=declarations.get(index).mapping().mappingId();
+                var mapping=declarations.get(index).mapping();
+                var output=saved.mapping(id);
+                if(ValidationReplay.needed(output))replays.put(id,new ValidationReplay(output,
+                        mapping.operator().source().physicalKey().stream().map(field->field.path().getFirst()).toList(),mapping.source().table(),this::require));
                 compiled.add(new ValidationCountScan.Mapping(id,guard->read(selected,true,guard),guard->read(selected,false,guard)));
             }
             mappings=List.copyOf(compiled);
@@ -103,13 +108,13 @@ final class NativeValidationPdkPlans implements NativeValidationFullJob.Factory 
                 for(var branch:op.branches())count=ValidationOperatorScan.add(count,readSingle(index,true,guard,branch.table()).count());
             }else{
                 if(!reading.compareAndSet(false,true))throw invalid("concurrentRead");
-                try{count=unionCount(mapping,guard);}
+                try{count=unionCount(mapping,declarations.get(index).sync().writeMode(),guard);}
                 finally{reading.set(false);clearDrainedMetadata();}
             }
             return new ValidationCountScan.Scalar(mapping.source(),count,new ValidationCheckEvent.ReadBoundary(
                     UUID.randomUUID().toString(),"union-count-v1",begin,clock.instant()));
         }
-        private long unionCount(ValidationTaskSpec.Mapping mapping,Runnable guard){
+        private long unionCount(ValidationTaskSpec.Mapping mapping,io.tapstate.core.model.WriteMode mode,Runnable guard){
             var inputs=new ArrayList<ValidationUnionRows.Input>();
             var refs=new ArrayList<ValidationOperatorBinding.Branch>();
             refs.add(new ValidationOperatorBinding.Branch(mapping.source(),mapping.operator().source()));
@@ -136,9 +141,7 @@ final class NativeValidationPdkPlans implements NativeValidationFullJob.Factory 
                         unionReaders.add(handle);
                         inputs.add(new ValidationUnionRows.Input(table,key,handle));
                     }
-                    try(var rows=new ValidationUnionRows(inputs,true,active)){
-                        return ValidationOperatorScan.count(rows,inputs.getFirst().key(),null,mapping.source().table(),active);
-                    }
+                    return ValidationUnionRows.count(inputs,mode,active);
                 }finally{
                     for(var reader:unionReaders)reader.close();
                     for(var reader:unionReaders)java.util.concurrent.CompletableFuture.allOf(reader.workersExited().toCompletableFuture(),
@@ -161,7 +164,7 @@ final class NativeValidationPdkPlans implements NativeValidationFullJob.Factory 
                 if (op!=null) {
                     var side=source?op.source():op.target();
                     if (side.strategy()==ValidationOperatorBinding.Strategy.ORDERED_SCAN)
-                        return scan(resource,artifact,table,side,source?programs.get(declared.mapping().mappingId()):null,
+                        return scan(resource,artifact,table,side,source?declared.mapping():null,source?replays.get(declared.mapping().mappingId()):null,source?programs.get(declared.mapping().mappingId()):null,
                                 source && saved.join(declared.mapping().mappingId())!=null ?
                                         new ValidationJoinProgram(saved.join(declared.mapping().mappingId()),op):null,guard);
                 }
@@ -192,12 +195,13 @@ final class NativeValidationPdkPlans implements NativeValidationFullJob.Factory 
             }
         }
         private ValidationCountScan.Scalar scan(SourceResource resource, ConnectorRef artifact, ValidationTaskSpec.Table table,
-                ValidationOperatorBinding.Side side, ValidationLinearRules program, ValidationJoinProgram join, Runnable guard) {
+                ValidationOperatorBinding.Side side, ValidationTaskSpec.Mapping sourceMapping, ValidationReplay replay, ValidationLinearRules program, ValidationJoinProgram join, Runnable guard) {
             Runnable active=()->{require();guard.run();};
             active.run();
             var allocation=original.resources();
             var limits=ValidationOperatorProgram.ROW;
             var key=new ValidationKeyBinding("count-physical",side.physicalKey(),Set.of(),limits);
+            var aggregate=sourceMapping==null?null:saved.aggregates.get(sourceMapping.mappingId());
             long bytes=NativeValidationPdkRows.rowReadBytes(artifact);
             var envelope=allocation.budget().envelope();
             long related=join==null?0:artifacts.values().stream().mapToLong(NativeValidationPdkRows::rowReadBytes).max().orElse(0);
@@ -208,11 +212,20 @@ final class NativeValidationPdkPlans implements NativeValidationFullJob.Factory 
                 var begin=clock.instant();
                 var handle=PdkValidationReads.scan(NativeValidationPdkRows.rowConnection(resource,artifact),artifact,
                         CanonicalHash.of(resource),table.table(),new PdkValidationReads.Binding(table.modelVersion(),table.codecBinding()),
-                        side.physicalKey(),program!=null || join!=null,active,allocation.queryExecutor(),allocation.decodeExecutor(),2,limits);
+                        side.physicalKey(),aggregate!=null || replay!=null || program!=null || join!=null,active,allocation.queryExecutor(),allocation.decodeExecutor(),2,limits);
                 scan.set(handle);
                 long total;
                 try(handle){
-                    if(join==null) total=ValidationOperatorScan.count(handle,key,program,table.table(),active);
+                    if(aggregate!=null){
+                        var groups=new ValidationAggregateRows(handle,sourceMapping,aggregate,false,active);
+                        total=0;
+                        for(;;){
+                            var next=groups.next();
+                            if(next.isEmpty())break;
+                            try(var row=next.orElseThrow()){total=ValidationOperatorScan.add(total,1);}
+                        }
+                    }else if(replay!=null)total=ValidationOperatorScan.fold(handle,key,table.table(),active,row->replay.apply(row).size());
+                    else if(join==null) total=ValidationOperatorScan.count(handle,key,program,table.table(),active);
                     else total=ValidationOperatorScan.fold(handle,key,table.table(),active,row->{
                         var result=join.evaluate(row,(relation,parent)->lookup(relation,parent,active),clock,active,false);
                         return switch(result.disposition()){
@@ -262,6 +275,7 @@ final class NativeValidationPdkPlans implements NativeValidationFullJob.Factory 
         @Override public void close(){
             closed=true;List<Owned> retiring;synchronized(owned){retiring=List.copyOf(owned);}
             var failed=new ValidationFailureLatch();
+            for(var replay:replays.values())try{replay.close();}catch(RuntimeException|Error cleanup){failed.record(cleanup);}
             for(var reader:unionReaders)try{reader.close();}catch(RuntimeException|Error cleanup){failed.record(cleanup);}
             var lookup=child.get();
             if(lookup!=null)try{lookup.close();}catch(RuntimeException|Error cleanup){failed.record(cleanup);}

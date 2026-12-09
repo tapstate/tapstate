@@ -150,6 +150,8 @@ public final class ValidationRootCheck {
         }
     }
     public record Comparison(Finding finding, String ruleStepId, Operand source, Operand target) {}
+    private final boolean noSourceRow;
+    public boolean noSourceRow(){return noSourceRow;}
     private final List<Comparison> operands;
     public List<Comparison> operands() { return operands; }
     private final ValidationObservation observation;
@@ -179,6 +181,7 @@ public final class ValidationRootCheck {
         reads = List.copyOf(builder.reads.values());
         samples = List.copyOf(builder.samples);
         operands = List.copyOf(builder.operands.values());
+        noSourceRow=builder.noSourceRow;
         samplesTruncated = builder.samplesTruncated;
         accountedBytes = builder.bytes;
     }
@@ -225,6 +228,8 @@ public final class ValidationRootCheck {
         private final List<Sample> samples = new ArrayList<>();
         private final Map<Finding,Comparison> operands = new LinkedHashMap<>();
         private String ruleStepId;
+        private boolean noSourceRow;
+        public Builder declarationAfterEof(){return mutate(()->noSourceRow=true);}
         private final Set<String> pendingSourceReads = new LinkedHashSet<>();
         private final ValidationFailureLatch failure = new ValidationFailureLatch();
         private long bytes;

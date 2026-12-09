@@ -114,6 +114,11 @@ public final class ValidationFullScan {
                 try(var pair=next.orElseThrow()) {
                     var source=pair.source();var target=pair.target();
                     source.ifPresent(group->{
+                        if (group.key().declarationOnly()) {
+                            if(declared.operator()==null || declared.operator().comparisonKey().stream().noneMatch(
+                                    key->key.origin()==ValidationOperatorBinding.Origin.DECLARATION))throw invalid("declarationKey");
+                            return;
+                        }
                         var actual=group.key().physical();
                         if(declared.operator()!=null && declared.operator().branches().stream().anyMatch(branch ->
                                 matches(actual,branch.table()) && actual.keyFields().equals(branch.read().physicalKey().stream()

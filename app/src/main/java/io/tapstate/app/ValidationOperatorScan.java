@@ -79,6 +79,7 @@ final class ValidationOperatorScan {
         var original = sample(source, pair.sourceRead());
         try (var root = ValidationRootCheck.pending(observation, method, limits)) {
             root.read(Side.SOURCE, pair.sourceRead());
+            if(source.key().declarationOnly())root.declarationAfterEof();
             if (source.occurrences() > 1) {
                 var duplicate = new Finding(Kind.SOURCE_DUPLICATE, whole, Optional.of(new Multiplicity(source.occurrences(), true)));
                 return uncertain(root, duplicate, original, whole, guard);
@@ -106,7 +107,7 @@ final class ValidationOperatorScan {
                 if (target.occurrences() == 1) {
                     guard.run();
                     content.check(new ValidationRootReader.Pair(
-                            new ValidationRelationRows.Sample(source.sampleValues(), classified.row().working(), classified.row().physical()),
+                            new ValidationRelationRows.Sample(original.map(SampledSide::row).orElse(source.sampleValues()), classified.row().working(), classified.row().physical()),
                             pair.sourceRead(), new ValidationRelationRows.Sample(target.sampleValues(), target.sampleValues(),
                             Optional.of(target.key().physical())), pair.targetRead(), classified.evidence()), root);
                 }
@@ -133,6 +134,6 @@ final class ValidationOperatorScan {
     }
 
     private static Optional<SampledSide> sample(ValidationOrderedGroups.Group group, ValidationCheckEvent.ReadBoundary read) {
-        return group == null ? Optional.empty() : Optional.of(new SampledSide(group.key().physical(), group.sampleValues(), read.readId()));
+        return group == null || group.key().declarationOnly() ? Optional.empty() : Optional.of(new SampledSide(group.key().physical(), group.key().original()==null?group.sampleValues():group.key().original(), read.readId()));
     }
 }
