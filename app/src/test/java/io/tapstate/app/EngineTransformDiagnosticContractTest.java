@@ -16,7 +16,7 @@ class EngineTransformDiagnosticContractTest {
         codes.addAll(List.of(EngineError.values()));
         codes.addAll(List.of(TransformError.values()));
         codes.addAll(List.of(NestSizingError.values()));
-        assertThat(codes).hasSize(30);
+        assertThat(codes).hasSize(31);
         assertThat(EngineError.FILTER_VISIBILITY_UNPROVEN.code()).isEqualTo("TS0440019");
         var catalog = MessageCatalog.bundled();
         for (var code : codes) {
@@ -31,7 +31,7 @@ class EngineTransformDiagnosticContractTest {
             if (code == EngineError.FILTER_VISIBILITY_UNPROVEN) {
                 assertThat(catalog.render(legacy, params)).isEqualTo(new MessageCatalog.Rendered(legacy, null));
             } else if (code != EngineError.KEY_MOVE_WRITE_UNCONFIRMED && code != EngineError.TARGET_KEY_ORDER_UNKNOWN
-                    && code != EngineError.SINK_WRITE_UNCONFIRMED) {
+                    && code != EngineError.SINK_WRITE_UNCONFIRMED && code != TransformError.ROW_EXPANSION_LIMIT) {
                 var historical = catalog.render(legacy, params);
                 assertThat(catalog.render(code.code(), params).message()).isEqualTo(historical.message());
                 if (code != EngineError.EXECUTION_LEASE_LOST && code != EngineError.EXECUTION_RENEWAL_FAILED)

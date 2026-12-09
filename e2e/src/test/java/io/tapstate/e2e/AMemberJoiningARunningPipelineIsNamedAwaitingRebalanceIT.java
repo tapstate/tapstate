@@ -18,6 +18,9 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.stream.Collectors;
+import com.mongodb.client.MongoClients;
+import io.tapstate.adapters.mongostore.SystemCollections;
+import org.bson.Document;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -76,9 +79,11 @@ class AMemberJoiningARunningPipelineIsNamedAwaitingRebalanceIT {
                 ControlPlane control = cluster.first();
                 control.registerConnector(E2eConnectorJar.CONNECTOR_ID, connector);
                 files.seed(sourceAddress, TABLE, SeedRows.generated(SEEDED_ROWS));
-                control.discoverSchema(SOURCE, E2eConnectorJar.CONNECTOR_ID, Map.of("uri", source.toString()));
+                control.discoverSchema(SOURCE, E2eConnectorJar.CONNECTOR_ID,
+                        Map.of("uri", source.toString(), "resume_offsets", "true"));
                 Map<String, String> resources = new LinkedHashMap<>();
-                resources.put(SOURCE + ".tap.yml", Workspaces.cdcSourceYaml(SOURCE, source));
+                resources.put(SOURCE + ".tap.yml", Workspaces.cdcSourceYaml(
+                        SOURCE, source, List.of(TABLE), Map.of("resume_offsets", "true")));
                 resources.put(TARGET + ".tap.yml", Workspaces.targetYaml(TARGET, target));
                 resources.put(PIPELINE + ".tap.yml", Workspaces.pipelineYaml(PIPELINE, SOURCE, TARGET, TABLE, WRITERS));
                 control.apply(resources);
@@ -148,14 +153,63 @@ class AMemberJoiningARunningPipelineIsNamedAwaitingRebalanceIT {
                                     + beforeTheChange + "; the pipeline is " + control.state(PIPELINE));
                     assertThat(control.state(PIPELINE)).contains(PipelineState.RUNNING);
 
-                    control.stop(PIPELINE, false);
+                    ControlPlane spectator = cluster.signedInAt(third);
+                    spectator.lifecycle(PIPELINE, LifecycleVerb.PAUSE);
+                    Await.until("both endpoints to see the original execution paused", Duration.ofMinutes(1),
+                            () -> control.state(PIPELINE).filter(PipelineState.PAUSED::equals).isPresent()
+                                    && spectator.state(PIPELINE).filter(PipelineState.PAUSED::equals).isPresent(),
+                            () -> control.pipelineStatus(PIPELINE) + " / " + spectator.pipelineStatus(PIPELINE));
+                    assertThat(control.executionGenerationOf(PIPELINE)).contains(generation);
+                    assertThat(control.membersCarryingPartOf(PIPELINE)).doesNotContain(JOINING);
+                    spectator.lifecycle(PIPELINE, LifecycleVerb.RESUME);
+                    Await.until("the accepted resume to produce a successor or a terminal failure", Duration.ofMinutes(1),
+                            () -> control.executionGenerationOf(PIPELINE).filter(value -> value > generation).isPresent()
+                                    || control.state(PIPELINE).filter(PipelineState.FAILED::equals).isPresent(),
+                            () -> control.pipelineStatus(PIPELINE).toString());
+                    assertThat(control.executionGenerationOf(PIPELINE))
+                            .as("exactly one successor after a cross-member resume, status %s", control.pipelineStatus(PIPELINE))
+                            .contains(generation + 1);
+                    long beforeResumedChange = files.count(targetAddress, TABLE);
+                    // The CSV source supplies offsets with new batches. Send the proof batch before
+                    // waiting for status publication, which follows acknowledgement of the resume.
+                    files.cdc(sourceAddress, TABLE, CdcOp.INSERT, 1);
+                    Await.until("a new change after the resume to arrive", Duration.ofMinutes(1),
+                            () -> files.count(targetAddress, TABLE) == beforeResumedChange + 1,
+                            () -> control.pipelineStatus(PIPELINE).toString());
+                    Await.until("the successor to carry the committed three-member plan", Duration.ofMinutes(1),
+                            () -> control.executionPlan(PIPELINE).filter(plan -> plan.members().contains(JOINING)).isPresent(),
+                            () -> control.pipelineStatus(PIPELINE).toString());
+                    assertThat(spectator.executionGenerationOf(PIPELINE)).contains(generation + 1);
+                    try (var mongo = MongoClients.create(storage.cacheUri())) {
+                        var state = SystemCollections.CACHE_PIPELINE_STATE.on(mongo.getDatabase(storage.cacheDatabase()));
+                        var key = new Document("_id", PIPELINE);
+                        Await.until("the accepted resume to be acknowledged before another lifecycle command",
+                                Duration.ofMinutes(1), () -> state.find(key).first().get("pendingResume") == null,
+                                () -> state.find(key).first().toString());
+
+                        var resumedExecution = executionIds(control);
+                        control.lifecycle(PIPELINE, LifecycleVerb.PAUSE);
+                        Await.until("the successor to pause on the unchanged cohort", Duration.ofMinutes(1),
+                                () -> spectator.state(PIPELINE).filter(PipelineState.PAUSED::equals).isPresent(),
+                                () -> spectator.pipelineStatus(PIPELINE).toString());
+                        spectator.lifecycle(PIPELINE, LifecycleVerb.RESUME);
+                        Await.until("the same Job to acknowledge a new native execution", Duration.ofMinutes(1),
+                                () -> control.state(PIPELINE).filter(PipelineState.RUNNING::equals).isPresent()
+                                        && !executionIds(control).isEmpty()
+                                        && !executionIds(control).equals(resumedExecution)
+                                        && state.find(key).first().get("pendingResume") == null,
+                                () -> control.pipelineStatus(PIPELINE) + " / " + state.find(key).first());
+                        assertThat(spectator.executionGenerationOf(PIPELINE)).contains(generation + 1);
+                    }
+
+                    spectator.stop(PIPELINE, false);
                     Await.until("the original run to stop before an explicit restart", Duration.ofMinutes(1),
                             () -> control.state(PIPELINE).filter(PipelineState.STOPPED::equals).isPresent(),
                             () -> "state=" + control.state(PIPELINE));
-                    control.lifecycle(PIPELINE, LifecycleVerb.START);
+                    spectator.lifecycle(PIPELINE, LifecycleVerb.START);
                     Await.until("the explicit restart to use the committed three-member topology", Duration.ofMinutes(1),
                             () -> control.state(PIPELINE).filter(PipelineState.RUNNING::equals).isPresent()
-                                    && control.executionGenerationOf(PIPELINE).filter(value -> value == generation + 1).isPresent(),
+                                    && control.executionGenerationOf(PIPELINE).filter(value -> value == generation + 2).isPresent(),
                             () -> "state=" + control.state(PIPELINE) + ", generation=" + control.executionGenerationOf(PIPELINE));
                     var restarted = control.executionPlan(PIPELINE).orElseThrow();
                     assertThat(restarted.members()).containsExactlyInAnyOrder(TwoMemberCluster.NODE_A, TwoMemberCluster.NODE_B, JOINING);

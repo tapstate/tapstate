@@ -12,6 +12,7 @@ import io.tapstate.testsupport.DockerGate;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -38,6 +39,8 @@ import org.junit.jupiter.params.provider.EnumSource;
  * writes on known sides of stream teardown and startup; the result is read independently from the target.
  */
 class ACdcOnlyPipelineDoesNotBorrowAnotherPipelinesSnapshotSeamIT {
+
+    private enum CaptureCase { RETAINED_CONSUMER, CLEARED_CONSUMER, FRESH_CAPTURE_AFTER_CLEAR }
 
     private static final Duration TIMEOUT = Duration.ofSeconds(90);
     private static final String FIRST_SOURCE = "seam_owner_source";
@@ -67,18 +70,26 @@ class ACdcOnlyPipelineDoesNotBorrowAnotherPipelinesSnapshotSeamIT {
     @EnumSource(Tiers.class)
     void clearingAPipelineConsumerKeepsTheSharedCheckpointForANewCdcOnlyConsumer(
             Tiers tier, @TempDir Path temporary) throws Exception {
-        run(tier, temporary, true);
+        run(tier, temporary, CaptureCase.CLEARED_CONSUMER);
+    }
+
+    @ParameterizedTest
+    @EnumSource(Tiers.class)
+    void theNewCaptureAfterClearingStartsAtItsOwnPresent(Tiers tier, @TempDir Path temporary) throws Exception {
+        run(tier, temporary, CaptureCase.FRESH_CAPTURE_AFTER_CLEAR);
     }
 
     @ParameterizedTest
     @EnumSource(Tiers.class)
     void aCdcOnlyPipelineOnAHeldSourceCarriesOnFromTheCheckpointAndNotTheSeam(
             Tiers tier, @TempDir Path temporary) throws Exception {
-        run(tier, temporary, false);
+        run(tier, temporary, CaptureCase.RETAINED_CONSUMER);
     }
 
-    private static void run(Tiers tier, Path temporary, boolean clearState) throws Exception {
-        String suffix = (clearState ? "cleared_" : "held_") + tier.name().toLowerCase(Locale.ROOT);
+    private static void run(Tiers tier, Path temporary, CaptureCase scenario) throws Exception {
+        boolean clearState = scenario != CaptureCase.RETAINED_CONSUMER;
+        boolean freshCapture = scenario == CaptureCase.FRESH_CAPTURE_AFTER_CLEAR;
+        String suffix = scenario.name().toLowerCase(Locale.ROOT) + "_" + tier.name().toLowerCase(Locale.ROOT);
         String sourceDatabase = "cdc_own_start_source_" + suffix;
         String sourceUri = SharedMongo.replicaSetUrl(sourceDatabase);
         String targetUri = SharedMongo.replicaSetUrl("cdc_own_start_target_" + suffix);
@@ -140,6 +151,7 @@ class ACdcOnlyPipelineDoesNotBorrowAnotherPipelinesSnapshotSeamIT {
                     () -> tailLines(tail).size() == 2 && tailLines(tail).getLast().equals("END"),
                     () -> tailLines(tail).toString());
 
+            long beforeStartSecond = 0;
             if (clearState) {
                 NativePipelineScopes.awaitCleared(control, storage, originalScope, TIMEOUT);
                 String originalConsumer = SrsConsumerId.of(FIRST_PIPELINE, FIRST_SOURCE).value();
@@ -154,7 +166,7 @@ class ACdcOnlyPipelineDoesNotBorrowAnotherPipelinesSnapshotSeamIT {
                         () -> "membership=" + documents.consumerMembership(chain, originalConsumer)
                                 + ", cursor=" + documents.consumerOffset(chain, originalConsumer)
                                 + ", chain=" + documents.chain(chain));
-                seed(source, sourceDatabase, SECOND_COLLECTION, BEFORE_START);
+                beforeStartSecond = seed(source, sourceDatabase, SECOND_COLLECTION, BEFORE_START);
             } else {
                 assertThat(documents.chain(chain)).as("keeping state retains the shared checkpoint").isNotNull();
                 assertThat(ownerConsumer(documents, chain)).as("keeping state retains the source's own consumer")
@@ -162,11 +174,24 @@ class ACdcOnlyPipelineDoesNotBorrowAnotherPipelinesSnapshotSeamIT {
                 insert(source, sourceDatabase, SECOND_COLLECTION, 2, BEFORE_START);
                 insert(source, sourceDatabase, FIRST_COLLECTION, 3, WHILE_STOPPED);
             }
-            control.apply(workspace(
+            var newcomer = workspace(
                     SECOND_SOURCE, SECOND_TARGET, SECOND_PIPELINE, SECOND_COLLECTION,
-                    "cdc_only", sourceUri, targetUri));
+                    "cdc_only", sourceUri, targetUri);
+            if (freshCapture) {
+                // Clearing retires private state. A new key asks for a fresh capture on the same database.
+                newcomer.compute(SECOND_SOURCE + ".tap.yml", (file, yaml) -> yaml + "srs: { key: fresh_after_clear }\n");
+            }
+            control.apply(newcomer);
             control.discoverSchema(
                     SECOND_SOURCE, "mongodb", Map.of("uri", sourceUri, "database", sourceDatabase));
+            long preStartSourceSecond = beforeStartSecond;
+            if (freshCapture) {
+                // This connector uses whole seconds. Put the pre-start write strictly before that boundary.
+                Await.until("the present request to be in a later second than the source write", TIMEOUT,
+                        () -> Instant.now().getEpochSecond() > preStartSourceSecond,
+                        () -> "source second=" + preStartSourceSecond);
+                Files.writeString(witness.resolveSibling(witness.getFileName() + ".observe-start-second"), "");
+            }
             Path hold = witness.resolveSibling(witness.getFileName() + ".hold-tail");
             Files.writeString(hold, "");
             try {
@@ -177,10 +202,17 @@ class ACdcOnlyPipelineDoesNotBorrowAnotherPipelinesSnapshotSeamIT {
                         () -> tailLines(tail).toString());
 
                 var newcomerScope = NativePipelineScopes.current(storage, SECOND_PIPELINE);
-                Await.until("the newcomer to persist its own initial ring cursor before source replay", TIMEOUT,
-                        () -> hasInitialCursor(documents, chain, newcomerScope),
-                        () -> String.valueOf(documents.consumerOffset(chain,
-                                SrsConsumerId.of(SECOND_PIPELINE, SECOND_SOURCE).value())));
+                String newcomerChain = Await.answered("the newcomer's own cursor before source replay", TIMEOUT,
+                        () -> documents.miningChainIds().stream()
+                                .filter(id -> hasInitialCursor(documents, id, newcomerScope)).findFirst());
+                if (freshCapture) {
+                    assertThat(newcomerChain).isNotEqualTo(chain);
+                    assertThat(Long.parseLong(tailLines(tail).getLast().substring("START ".length())))
+                            .as("the real connector reads from a source second after the pre-start insert")
+                            .isGreaterThan(preStartSourceSecond);
+                } else {
+                    assertThat(newcomerChain).isEqualTo(chain);
+                }
             } finally {
                 Files.deleteIfExists(hold);
             }
@@ -191,7 +223,9 @@ class ACdcOnlyPipelineDoesNotBorrowAnotherPipelinesSnapshotSeamIT {
                             + ", state=" + control.state(SECOND_PIPELINE)
                             + ", logs=" + control.logs(SECOND_PIPELINE));
 
-            if (clearState) {
+            if (freshCapture) {
+                assertThat(names(mongo, target, SECOND_COLLECTION)).containsExactly(AFTER_START);
+            } else if (clearState) {
                 assertThat(names(mongo, target, SECOND_COLLECTION))
                         .as("clearing private consumer state preserves the shared capture's source checkpoint")
                         .containsExactly(AFTER_START, BEFORE_START);
@@ -335,16 +369,23 @@ class ACdcOnlyPipelineDoesNotBorrowAnotherPipelinesSnapshotSeamIT {
                         pipelineId.equals(SECOND_PIPELINE) ? "op == 'i'" : "true", targetId);
     }
 
-    private static void seed(
+    private static long seed(
             MongoClient source, String database, String collection, String name) {
-        source.getDatabase(database).getCollection(collection).drop();
-        insert(source, database, collection, 1, name);
+        var rows = source.getDatabase(database).getCollection(collection);
+        rows.drop();
+        try (var session = source.startSession()) {
+            rows.insertOne(session, row(1, name));
+            return Integer.toUnsignedLong(session.getOperationTime().getTime());
+        }
     }
 
     private static void insert(
             MongoClient source, String database, String collection, int id, String name) {
-        source.getDatabase(database).getCollection(collection)
-                .insertOne(new Document("_id", id).append("oid", id).append("name", name));
+        source.getDatabase(database).getCollection(collection).insertOne(row(id, name));
+    }
+
+    private static Document row(int id, String name) {
+        return new Document("_id", id).append("oid", id).append("name", name);
     }
 
     private static List<String> names(

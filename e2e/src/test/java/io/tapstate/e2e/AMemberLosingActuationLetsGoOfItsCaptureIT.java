@@ -1,14 +1,17 @@
 package io.tapstate.e2e;
 
+import com.mongodb.client.MongoClients;
 import io.tapstate.adapters.mongostore.MongoCacheDomain;
 import io.tapstate.adapters.mongostore.MongoConfigurationDomain;
 import io.tapstate.adapters.mongostore.MongoConnectionSettings;
+import io.tapstate.adapters.mongostore.SystemCollections;
 import io.tapstate.core.lifecycle.LifecycleVerb;
 import io.tapstate.core.lifecycle.PipelineState;
 import io.tapstate.core.lifecycle.TableSnapshot;
 import io.tapstate.spi.store.WorkloadClaimKey;
 import io.tapstate.spi.store.WorkloadClaimType;
 import io.tapstate.testsupport.DockerGate;
+import org.bson.Document;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
@@ -79,6 +82,7 @@ class AMemberLosingActuationLetsGoOfItsCaptureIT {
                 });
                 WorkloadClaimKey actuation = new WorkloadClaimKey(
                         control.clusterId(), WorkloadClaimType.PIPELINE_ACTUATION, PIPELINE);
+                long originalExecution = claims.read(actuation).orElseThrow().claim().executionGeneration();
 
                 documents.handPipelineTo(control.clusterId(), PIPELINE, oldNode, successor);
                 Instant handedOffLease = claims.read(actuation).orElseThrow().claim().leaseUntil();
@@ -97,6 +101,7 @@ class AMemberLosingActuationLetsGoOfItsCaptureIT {
                                 .filter(reading -> reading.claim().owner().nodeId().equals(successor)
                                         && reading.claim().leaseUntil().isAfter(adoptedLease)).isPresent(),
                         () -> "actuation=" + claims.read(actuation));
+                var originalScope = NativePipelineScopes.current(storage, PIPELINE);
                 control.stop(PIPELINE, true);
                 Await.until("the successor to drive the purging stop", BOUND,
                         () -> control.state(PIPELINE).filter(PipelineState.STOPPED::equals).isPresent(),
@@ -107,17 +112,29 @@ class AMemberLosingActuationLetsGoOfItsCaptureIT {
                                 .isEmpty(),
                         () -> "capture=" + claims.read(capture));
                 assertThat(cluster.processCarrying(oldNode).isAlive()).isTrue();
+                var clearedScope = NativePipelineScopes.awaitCleared(control, storage, originalScope, BOUND);
+                String preparation = configuration.preparations().read(PIPELINE).orElseThrow().preparationId();
+                var key = new Document("_id", NativePipelineScopes.document(clearedScope));
+                try (var client = MongoClients.create(storage.cacheUri())) {
+                    var database = client.getDatabase(storage.cacheDatabase());
+                    assertThat(SystemCollections.CACHE_CLUSTER_CAPACITY_OCCUPANCY.on(database).find(key).first())
+                            .containsEntry("preparationId", preparation).containsEntry("receiptCount", 0L);
+                    assertThat(SystemCollections.CACHE_CLUSTER_RECOVERY_QUEUE.on(database).find(key).first())
+                            .containsEntry("preparationId", preparation).containsEntry("state", "IDLE");
+                }
 
                 // Purging capture state requires a full load; retain the target rows from the first run.
                 control.startAnswering(PIPELINE, "target-not-empty", "keep");
                 Await.until("the restarted pipeline to run", BOUND,
                         () -> control.state(PIPELINE).filter(PipelineState.RUNNING::equals).isPresent(),
-                        () -> "state=" + control.state(PIPELINE));
+                        () -> "state=" + control.state(PIPELINE) + ", failure=" + control.failure(PIPELINE));
                 long before = mongo.count(target, TABLE);
                 mongo.cdc(source, TABLE, CdcOp.INSERT, 1);
                 Await.until("a change to reach the restarted pipeline", BOUND,
                         () -> mongo.count(target, TABLE) > before,
                         () -> "target rows=" + mongo.count(target, TABLE) + ", before=" + before);
+                assertThat(claims.read(actuation).orElseThrow().claim().executionGeneration())
+                        .isGreaterThan(originalExecution);
                 assertThat(cluster.processCarrying(oldNode).isAlive()).isTrue();
                 control.stop(PIPELINE, false);
             }
