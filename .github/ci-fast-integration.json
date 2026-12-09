@@ -37,6 +37,7 @@
   {"module": "app", "class": "io.tapstate.app.NativeValidationApiIT"},
   {"module": "app", "class": "io.tapstate.app.PreparedSrsSnapshotIT", "method": "aNestWatermarkDoesNotPreventRecoveryOfAnEmptyTableLog"},
   {"module": "app", "class": "io.tapstate.app.NativeConnectorHandoffIT"},
+  {"module": "app", "class": "io.tapstate.app.NativeSrsManagementIT"},
   {"module": "app", "class": "io.tapstate.app.SourceConfigEncryptionIT"},
   {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.ReadableArtifactInventoryIT", "method": "mongoRetainsNumericCollectionCollation"},
   {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoConnectionReplicaSetIT"},
