@@ -411,6 +411,36 @@ class HttpControlClientTest {
     }
 
     @Test
+    void putCarriesJsonBodyAndQuotedIfMatchHeader() throws Exception {
+        AtomicReference<String> method = new AtomicReference<>();
+        AtomicReference<String> ifMatch = new AtomicReference<>();
+        AtomicReference<String> contentType = new AtomicReference<>();
+        AtomicReference<String> body = new AtomicReference<>();
+        HttpServer server = server(exchange -> {
+            method.set(exchange.getRequestMethod());
+            ifMatch.set(exchange.getRequestHeaders().getFirst("If-Match"));
+            contentType.set(exchange.getRequestHeaders().getFirst("Content-Type"));
+            body.set(new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
+            answer(exchange, 200, "{\"id\":\"orders\",\"contentHash\":\"next-hash\"}");
+        });
+        try (HttpControlClient client = new HttpControlClient(Duration.ofSeconds(1), Duration.ofSeconds(2))) {
+            ControlResponse response = client.put(
+                    baseOf(server), "token", "/api/sources/orders",
+                    Map.of("id", "orders", "connector", "mysql", "config", Map.of("host", "db")),
+                    RequestBudget.HEAVY, "prev-hash");
+
+            assertThat(response).isEqualTo(new ControlResponse.Success(
+                    200, Map.of("id", "orders", "contentHash", "next-hash")));
+            assertThat(method.get()).isEqualTo("PUT");
+            assertThat(ifMatch.get()).isEqualTo("\"prev-hash\"");
+            assertThat(contentType.get()).isEqualTo("application/json");
+            assertThat(body.get()).contains("\"connector\":\"mysql\"");
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
     void anAsyncResponseHandlerFailureIsRethrownWithoutWrapping() throws Exception {
         IllegalStateException rejected = new IllegalStateException("response handler rejected the response");
         HttpServer server = server(exchange -> answer(exchange, 200, "{}"));

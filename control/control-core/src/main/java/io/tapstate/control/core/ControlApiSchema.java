@@ -60,6 +60,7 @@ public final class ControlApiSchema {
         bind(refs, "source.get", "SourceGet");
         bind(refs, "source.reveal-config", "SourceRevealConfig");
         bind(refs, "source.create", "SourceCreate");
+        bind(refs, "source.update", "SourceUpdate");
         bind(refs, "source.draft", "SourceDraft");
         bind(refs, "source.schema", "SourceSchema");
         bind(refs, "source.discover-schema", "SourceDiscoverSchema");
@@ -143,14 +144,7 @@ public final class ControlApiSchema {
                                 "config", object(List.of(), Map.of(), true)),
                         false));
 
-        Map<String, Object> sourceProperties = new LinkedHashMap<>();
-        sourceProperties.put("id", id);
-        sourceProperties.put("metadata", object(List.of(), Map.of(
-                "labels", Map.of("type", "object", "additionalProperties", Map.of("type", "string")),
-                "description", string("Free-text Source description")), false));
-        sourceProperties.put("connector", string("Registered connector id"));
-        sourceProperties.put("config", object(List.of(), Map.of(), true));
-        sourceProperties.put("mode", enumString("snapshot", "cdc", "stream", "file", "api"));
+        Map<String, Object> sourceMode = enumString("snapshot", "cdc", "stream", "file", "api");
         Map<String, Object> table = object(List.of("type"), Map.of(
                 "type", enumString("literal", "regex", "spec"),
                 "name", string("Literal table name"),
@@ -158,20 +152,53 @@ public final class ControlApiSchema {
                 "filter", string("Row filter expression"),
                 "pk", array(string("Primary-key field name")),
                 "options", opaque), false);
-        sourceProperties.put("tables", array(table));
-        sourceProperties.put("options", opaque);
-        sourceProperties.put("srs", object(List.of(), Map.of(
+        Map<String, Object> sourceSrs = object(List.of(), Map.of(
                 "key", string("Shared Record Store key"),
                 "retention", string("Shared Record Store retention duration"),
                 "schemaEvolution", enumString("track", "ignore"),
                 "queryable", Map.of("type", "boolean"),
-                "enabled", Map.of("type", "boolean")), false));
-        sourceProperties.put("execution", execution());
+                "enabled", Map.of("type", "boolean")), false);
+        Map<String, Object> sourceExecution = execution();
+        Map<String, Object> sourceClearSecrets = array(string("Config secret field to clear"));
+
+        Map<String, Object> sourceProperties = new LinkedHashMap<>();
+        sourceProperties.put("id", id);
+        sourceProperties.put("metadata", sourceMetadata);
+        sourceProperties.put("connector", string("Registered connector id"));
+        sourceProperties.put("config", object(List.of(), Map.of(), true));
+        sourceProperties.put("mode", sourceMode);
+        sourceProperties.put("tables", array(table));
+        sourceProperties.put("options", opaque);
+        sourceProperties.put("srs", sourceSrs);
+        sourceProperties.put("execution", sourceExecution);
         sourceProperties.put("experimental", opaque);
-        sourceProperties.put("clearSecrets", array(string("Config secret field to clear")));
+        sourceProperties.put("clearSecrets", sourceClearSecrets);
         Map<String, Object> sourceRequest =
                 object(List.of("id", "connector", "config"), sourceProperties, false);
         pair(defs, "SourceCreate", sourceRequest, opaque);
+
+        Map<String, Object> sourceUpdateProperties = new LinkedHashMap<>();
+        sourceUpdateProperties.put("id", id);
+        sourceUpdateProperties.put("expectedContentHash",
+                string("Current Source contentHash from source_get, source_create, or artifact_get"));
+        sourceUpdateProperties.put("metadata", nullable(sourceMetadata));
+        sourceUpdateProperties.put("connector",
+                string("Registered connector id; omit to keep the current connector"));
+        sourceUpdateProperties.put("config", withDescription(object(List.of(), Map.of(), true),
+                "Updated connector connection settings including user-supplied credentials; omit to keep "
+                        + "current settings and secrets. When supplied for the same connector, omitted secret "
+                        + "fields remain preserved unless listed in clearSecrets."));
+        sourceUpdateProperties.put("mode", nullable(sourceMode));
+        sourceUpdateProperties.put("tables", nullable(array(table)));
+        sourceUpdateProperties.put("options", nullable(opaque));
+        sourceUpdateProperties.put("srs", nullable(sourceSrs));
+        sourceUpdateProperties.put("execution", nullable(sourceExecution));
+        sourceUpdateProperties.put("experimental", nullable(opaque));
+        sourceUpdateProperties.put("clearSecrets", sourceClearSecrets);
+        pair(defs, "SourceUpdate",
+                object(List.of("id", "expectedContentHash"), sourceUpdateProperties, false),
+                opaque);
+
         pair(defs, "SourceDraft", sourceRequest, object(
                 List.of("yaml"),
                 Map.of("yaml", string("Canonical tapstate/v1 Source YAML")),

@@ -14,6 +14,13 @@ public interface ControlTransport {
 
     ControlResponse post(String path, Object body, RequestBudget budget, String expectedContentHash);
 
+    default ControlResponse put(String path, Object body, RequestBudget budget, String expectedContentHash) {
+        throw new TapstateException(
+                ControlError.MALFORMED_REQUEST,
+                Map.of("reason", "PUT transport is not supported for path: " + path),
+                null);
+    }
+
     ControlResponse delete(String path, String expectedContentHash);
 
     default ControlResponse post(String path, Object body, RequestBudget budget) {

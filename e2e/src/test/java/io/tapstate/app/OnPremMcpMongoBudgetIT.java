@@ -160,18 +160,19 @@ class OnPremMcpMongoBudgetIT {
                                 .append("principal", writeTokenId));
                 assertThat(auditMatches).isGreaterThanOrEqualTo(1L);
 
-                // 6. Admin token is clamped to 31 remote-safe tools (no storage/admin tools).
+                // 6. Admin token is clamped to 34 remote-safe tools (no storage/admin tools).
                 var adminList = mcpRequest(http, origin, adminToken,
                         Map.of("jsonrpc", "2.0", "id", 4, "method", "tools/list"));
                 assertThat(adminList.status()).isEqualTo(200);
                 List<?> adminTools = (List<?>) ((Map<?, ?>) adminList.body().get("result")).get("tools");
-                assertThat(adminTools).hasSize(31);
+                assertThat(adminTools).hasSize(34);
                 List<String> adminToolNames = new ArrayList<>();
                 for (Object item : adminTools) {
                     adminToolNames.add(String.valueOf(((Map<?, ?>) item).get("name")));
                 }
                 assertThat(adminToolNames)
-                        .contains("source_schema", "source_discover_schema", "artifact_apply", "pipeline_preview")
+                        .contains("source_get", "source_create", "source_update",
+                                "source_schema", "source_discover_schema", "artifact_apply", "pipeline_preview")
                         .doesNotContain("storage_status", "configuration_export", "token_create");
 
                 // 7. Revoking writeToken immediately causes 401 on POST /mcp.

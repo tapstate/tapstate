@@ -129,6 +129,7 @@ try:
         "pipeline_start_checks",
         "pipeline_status",
         "source_draft",
+        "source_get",
         "source_list",
         "source_schema",
         "storage_recovery_status",
@@ -140,8 +141,8 @@ try:
         f"unexpected tools: {sorted(tool_names - expected)}; "
         f"missing tools: {sorted(expected - tool_names)}"
     )
-    # Source list and schema are intentionally read-only on MCP; mutating and single-resource CRUD stay off it.
-    assert tool_names.isdisjoint({"source_create", "source_get", "source_update", "source_delete", "source_discover_schema"})
+    # Write-scoped Source mutations and deletion stay off the read-only default MCP surface.
+    assert tool_names.isdisjoint({"source_create", "source_update", "source_delete", "source_discover_schema"})
     assert tool_names.isdisjoint({
         "storage_test", "storage_setup_commit", "storage_recovery_plan", "storage_recovery_confirm",
         "configuration_export", "configuration_import_preflight", "configuration_import_commit",

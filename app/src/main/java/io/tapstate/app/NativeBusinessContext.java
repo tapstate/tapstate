@@ -236,7 +236,7 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
 
     Object hostedMcpCall(io.tapstate.hostedmcp.HostedMcpCredentialVerifier.VerifiedRequest request,
             io.tapstate.control.core.Operation operation, java.util.Map<String, Object> arguments,
-            io.tapstate.hostedmcp.HostedMcpSourceProfiles profiles, java.time.Clock clock) {
+            java.time.Clock clock) {
         if (!available()) throw StorageRuntime.unavailable();
         original.requireBusiness();
         return new io.tapstate.hostedmcp.HostedMcpOperations(
@@ -244,7 +244,6 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
                 context.getBean(io.tapstate.control.core.PipelineViewService.class),
                 context.getBean(io.tapstate.control.core.PipelineDraftService.class),
                 context.getBean(io.tapstate.control.core.AuditGate.class),
-                profiles,
                 clock)
                 .execute(request, operation, arguments);
     }

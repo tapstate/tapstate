@@ -17,8 +17,8 @@ class McpOperationCatalogTest {
         List<Operation> readOps = McpOperationCatalog.remoteOnPremOperations(false);
         List<Operation> writeOps = McpOperationCatalog.remoteOnPremOperations(true);
 
-        assertThat(readOps).hasSize(22);
-        assertThat(writeOps).hasSize(31);
+        assertThat(readOps).hasSize(23);
+        assertThat(writeOps).hasSize(34);
         assertThat(readOps).allSatisfy(op -> {
             assertThat(op.scope()).isEqualTo(Scope.READ);
             assertThat(StorageControlClient.OPERATIONS).doesNotContain(op.id());
@@ -28,17 +28,20 @@ class McpOperationCatalogTest {
             assertThat(StorageControlClient.OPERATIONS).doesNotContain(op.id());
         });
         assertThat(readOps).extracting(McpOperationCatalog::toolName)
-                .contains("source_schema", "source_list", "connector_list", "pipeline_preview", "pipeline_status", "data_browser_find")
-                .doesNotContain("source_discover_schema", "artifact_apply", "storage_status", "token_create");
+                .contains("source_get", "source_schema", "source_list", "connector_list",
+                        "pipeline_preview", "pipeline_status", "data_browser_find")
+                .doesNotContain("source_create", "source_update", "source_discover_schema",
+                        "artifact_apply", "storage_status", "token_create");
         assertThat(writeOps).extracting(McpOperationCatalog::toolName)
-                .contains("source_schema", "source_discover_schema", "artifact_apply", "pipeline_preview", "pipeline_start")
+                .contains("source_get", "source_create", "source_update", "source_schema",
+                        "source_discover_schema", "artifact_apply", "pipeline_preview", "pipeline_start")
                 .doesNotContain("storage_status", "configuration_export", "token_create");
     }
 
     @Test
-    void cloudReadOnlyExtensionsAreFourteenReadOnlySchemaConnectorDataPreviewAndObservabilityOperations() {
+    void cloudReadOnlyExtensionsAreFifteenReadOnlySchemaConnectorDataPreviewAndObservabilityOperations() {
         List<Operation> extensions = McpOperationCatalog.cloudReadOnlyExtensions();
-        assertThat(extensions).hasSize(14);
+        assertThat(extensions).hasSize(15);
         assertThat(extensions).allSatisfy(op -> {
             assertThat(op.scope()).isEqualTo(Scope.READ);
             assertThat(op.schema()).isNotNull();
@@ -48,6 +51,7 @@ class McpOperationCatalogTest {
                 ControlOperations.SOURCE_SCHEMA.id(),
                 ControlOperations.CONNECTOR_LIST.id(),
                 ControlOperations.CONNECTOR_GET.id(),
+                ControlOperations.CONNECTION_TEST_RESULT.id(),
                 ControlOperations.DATA_BROWSER_COLLECTIONS.id(),
                 ControlOperations.DATA_BROWSER_FIND.id(),
                 ControlOperations.DATA_BROWSER_STATS.id(),
@@ -59,6 +63,20 @@ class McpOperationCatalogTest {
                 ControlOperations.PIPELINE_LOGS.id(),
                 ControlOperations.PIPELINE_METRICS_HISTORY.id(),
                 ControlOperations.PIPELINE_EXPLAIN.id());
+    }
+
+    @Test
+    void cloudWriteExtensionsAreNarrowProbeOperationsOnly() {
+        List<Operation> extensions = McpOperationCatalog.cloudWriteExtensions();
+        assertThat(extensions).hasSize(2);
+        assertThat(extensions).allSatisfy(op -> {
+            assertThat(op.scope()).isEqualTo(Scope.WRITE);
+            assertThat(op.schema()).isNotNull();
+            assertThat(op.description()).isNotBlank();
+        });
+        assertThat(extensions).extracting(Operation::id).containsExactlyInAnyOrder(
+                ControlOperations.SOURCE_DISCOVER_SCHEMA.id(),
+                ControlOperations.CONNECTION_TEST.id());
     }
 
     @Test

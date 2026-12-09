@@ -89,6 +89,19 @@ public final class HttpControlClient implements AutoCloseable {
     }
 
     /**
+     * Replaces the resource at {@code path} with JSON {@code body}, carrying {@code expectedContentHash}
+     * as a quoted entity tag when present.
+     */
+    public ControlResponse put(
+            URI baseUrl, String token, String path, Object body, RequestBudget budget, String expectedContentHash) {
+        HttpRequest.BodyPublisher publisher = body == null
+                ? HttpRequest.BodyPublishers.noBody()
+                : HttpRequest.BodyPublishers.ofString(JsonWriter.write(body), StandardCharsets.UTF_8);
+        String ifMatch = expectedContentHash == null ? null : "\"" + expectedContentHash + "\"";
+        return exchange(baseUrl, token, path, "PUT", publisher, ifMatch, "application/json", budget, false);
+    }
+
+    /**
      * Removes the resource at {@code path}, carrying {@code expectedContentHash} as a quoted entity tag
      * so the server can refuse a caller holding a stale version. A null hash sends no {@code If-Match} at
      * all rather than an empty one: "I supplied no precondition" and "I supplied a malformed one" are

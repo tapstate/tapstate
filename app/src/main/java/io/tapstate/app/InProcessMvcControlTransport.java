@@ -95,6 +95,12 @@ final class InProcessMvcControlTransport implements ControlTransport {
     }
 
     @Override
+    public ControlResponse put(String path, Object body, RequestBudget budget, String expectedContentHash) {
+        Objects.requireNonNull(budget, "budget");
+        return dispatch("PUT", path, body, expectedContentHash, ACCEPT_JSON, false);
+    }
+
+    @Override
     public ControlResponse delete(String path, String expectedContentHash) {
         return dispatch("DELETE", path, null, expectedContentHash, ACCEPT_JSON, false);
     }

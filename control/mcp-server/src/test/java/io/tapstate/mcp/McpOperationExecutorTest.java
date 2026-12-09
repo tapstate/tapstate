@@ -288,6 +288,14 @@ class McpOperationExecutorTest {
                     Map.entry(ControlOperations.CONNECTOR_LIST, Map.of()),
                     Map.entry(ControlOperations.CONNECTOR_GET, Map.of("id", "mysql")),
                     Map.entry(ControlOperations.SOURCE_LIST, Map.of()),
+                    Map.entry(ControlOperations.SOURCE_GET, Map.of("id", "orders")),
+                    Map.entry(ControlOperations.SOURCE_CREATE, Map.of(
+                            "id", "orders", "connector", "mysql", "config", Map.of("host", "db"))),
+                    Map.entry(ControlOperations.SOURCE_UPDATE, Map.of(
+                            "id", "orders",
+                            "expectedContentHash", "a".repeat(64),
+                            "connector", "mysql",
+                            "config", Map.of("host", "db"))),
                     Map.entry(ControlOperations.SOURCE_DRAFT, Map.of(
                             "id", "orders", "connector", "mysql", "config", Map.of("host", "db"))),
                     Map.entry(ControlOperations.SOURCE_SCHEMA, Map.of("id", "orders")),
@@ -344,6 +352,7 @@ class McpOperationExecutorTest {
                     // CLI also reads while connecting, and a second one would be a second truth.
                     "/version",
                     "/api/connectors", "/api/connectors/mysql", "/api/sources?limit=50&offset=0",
+                    "/api/sources", "/api/sources/orders",
                     "/api/connections:test",
                     "/api/sources:draft",
                     "/api/sources/orders/schema",
@@ -1090,6 +1099,79 @@ class McpOperationExecutorTest {
         return executeSourceDraft(Map.of(),
                 Map.of("id", "orders", "connector", "mysql", "config", Map.of()),
                 connectorStatus, connectorBody, draftBody).result();
+    }
+
+    @Test
+    void sourceCreateAndUpdateForwardWebFormParametersWithIfMatchAndMergeOmittedFields() throws Exception {
+        List<String> requests = Collections.synchronizedList(new ArrayList<>());
+        AtomicReference<Map<?, ?>> createdBody = new AtomicReference<>();
+        AtomicReference<Map<?, ?>> updatedBody = new AtomicReference<>();
+        AtomicReference<String> updateIfMatch = new AtomicReference<>();
+        HttpServer server = server(exchange -> {
+            String key = exchange.getRequestMethod() + " " + exchange.getRequestURI().getPath();
+            requests.add(key);
+            if ("POST /api/sources".equals(key)) {
+                createdBody.set((Map<?, ?>) JsonReader.parse(
+                        new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8)));
+                answer(exchange, 201, """
+                        {"id":"orders","connector":"mysql","config":{"host":"db.example","port":3306,"database":"orders","username":"app"},
+                         "configuredSecrets":["password"],"mode":"cdc","contentHash":"hash-v1"}
+                        """);
+            } else if ("GET /api/sources/orders".equals(key)) {
+                answer(exchange, 200, """
+                        {"id":"orders","connector":"mysql","config":{"host":"db.example","port":3306,"database":"orders","username":"app"},
+                         "configuredSecrets":["password"],"mode":"cdc","metadata":{"description":"Orders DB"},
+                         "tables":[{"type":"literal","name":"orders"}],"contentHash":"hash-v1"}
+                        """);
+            } else if ("PUT /api/sources/orders".equals(key)) {
+                updateIfMatch.set(exchange.getRequestHeaders().getFirst("If-Match"));
+                updatedBody.set((Map<?, ?>) JsonReader.parse(
+                        new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8)));
+                answer(exchange, 200, """
+                        {"id":"orders","connector":"mysql","config":{"host":"db.example","port":3306,"database":"orders","username":"app"},
+                         "configuredSecrets":["password"],"mode":"cdc","metadata":{"description":"Orders DB"},
+                         "tables":[{"type":"literal","name":"orders"},{"type":"literal","name":"customers"}],"contentHash":"hash-v2"}
+                        """);
+            } else {
+                answer(exchange, 404, "{\"code\":\"TS0220001\",\"message\":\"not found\"}");
+            }
+        });
+        try (HttpControlClient client = new HttpControlClient(Duration.ofSeconds(10), Duration.ofSeconds(30))) {
+            McpOperationExecutor executor = new McpOperationExecutor(
+                    baseOf(server), "token", Map.of("DB_PASS", "resolved-secret"), client);
+
+            McpResult created = executor.execute(ControlOperations.SOURCE_CREATE, Map.of(
+                    "id", "orders",
+                    "connector", "mysql",
+                    "mode", "cdc",
+                    "config", Map.of("host", "db.example", "port", 3306, "database", "orders",
+                            "username", "app", "password", "${DB_PASS}")));
+            assertThat(created.error()).isFalse();
+            assertThat(created.body()).containsEntry("contentHash", "hash-v1");
+            assertThat(((Map<?, ?>) createdBody.get().get("config")).get("password")).isEqualTo("resolved-secret");
+
+            McpResult updated = executor.execute(ControlOperations.SOURCE_UPDATE, Map.of(
+                    "id", "orders",
+                    "expectedContentHash", "hash-v1",
+                    "tables", List.of(
+                            Map.of("type", "literal", "name", "orders"),
+                            Map.of("type", "literal", "name", "customers"))));
+            assertThat(updated.error()).isFalse();
+            assertThat(updated.body()).containsEntry("contentHash", "hash-v2");
+            assertThat(updateIfMatch.get()).isEqualTo("\"hash-v1\"");
+            assertThat(updatedBody.get().get("connector")).isEqualTo("mysql");
+            assertThat(updatedBody.get().get("mode")).isEqualTo("cdc");
+            assertThat(updatedBody.get().containsKey("configuredSecrets")).isFalse();
+            assertThat(updatedBody.get().containsKey("contentHash")).isFalse();
+            assertThat(((Map<?, ?>) updatedBody.get().get("config")).get("host")).isEqualTo("db.example");
+
+            McpResult rejectedProfile = executor.execute(ControlOperations.SOURCE_CREATE, Map.of(
+                    "id", "orders", "profileId", "legacy-profile"));
+            assertThat(rejectedProfile.error()).isTrue();
+            assertThat(rejectedProfile.body()).containsEntry("code", "TS0210001");
+        } finally {
+            server.stop(0);
+        }
     }
 
     private static SourceDraftExchange executeSourceDraft(

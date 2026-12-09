@@ -79,15 +79,16 @@ class HostedMcpReadExtensionsTest {
         List<String> readNames = toolNames(readList);
         assertThat(readNames).hasSize(22)
                 .contains(
-                        "source_list", "source_get", "source_profile_list", "source_schema",
-                        "connector_list", "connector_get",
+                        "source_list", "source_get", "source_schema",
+                        "connector_list", "connector_get", "connection_test_result",
                         "data_browser_collections", "data_browser_find", "data_browser_stats",
                         "pipeline_list", "pipeline_get", "pipeline_preview",
                         "pipeline_draft_list", "pipeline_draft_get", "pipeline_draft_preview",
                         "pipeline_start_checks", "pipeline_status", "pipeline_metrics",
                         "pipeline_snapshot", "pipeline_logs", "pipeline_metrics_history", "pipeline_explain")
                 .doesNotContain(
-                        "source_create", "source_update",
+                        "source_profile_list",
+                        "source_create", "source_update", "source_discover_schema", "connection_test",
                         "pipeline_draft_create", "pipeline_draft_replace", "pipeline_draft_publish",
                         "pipeline_start", "pipeline_stop", "pipeline_pause", "pipeline_resume", "artifact_apply");
 
@@ -95,16 +96,18 @@ class HostedMcpReadExtensionsTest {
                 credential(listBody, "tools/list", null, List.of("workload:read", "workload:write")));
         assertThat(writeList.statusCode()).isEqualTo(200);
         List<String> writeNames = toolNames(writeList);
-        assertThat(writeNames).hasSize(27)
+        assertThat(writeNames).hasSize(29)
                 .containsAll(readNames)
-                .contains("source_create", "source_update",
+                .contains("source_create", "source_update", "source_discover_schema", "connection_test",
                         "pipeline_draft_create", "pipeline_draft_replace", "pipeline_draft_publish")
-                .doesNotContain("pipeline_start", "pipeline_stop", "pipeline_pause", "pipeline_resume", "artifact_apply");
+                .doesNotContain("source_profile_list",
+                        "pipeline_start", "pipeline_stop", "pipeline_pause", "pipeline_resume", "artifact_apply");
 
         // Invoking expanded read-only tools succeeds under workload:read.
         for (Map.Entry<String, Map<String, Object>> entry : List.<Map.Entry<String, Map<String, Object>>>of(
                 Map.entry("source_schema", Map.of("id", "orders")),
                 Map.entry("connector_list", Map.of()),
+                Map.entry("connection_test_result", Map.of("id", "orders")),
                 Map.entry("data_browser_find", Map.of("sourceId", "orders", "collection", "users")),
                 Map.entry("pipeline_preview", Map.of("pipelineId", "sync_orders", "rootLimit", 5)),
                 Map.entry("pipeline_status", Map.of("id", "sync_orders")),
@@ -122,8 +125,31 @@ class HostedMcpReadExtensionsTest {
             assertThat(result.path("structuredContent").path("operation").asString()).isEqualTo(LAST_OPERATION.get());
         }
 
-        // Lifecycle write tools remain strictly closed (400).
-        for (String closedTool : List.of("pipeline_start", "pipeline_stop", "pipeline_pause", "pipeline_resume", "artifact_apply")) {
+        // Write probe extensions require workload:write (403 under workload:read, 200 under workload:write).
+        for (Map.Entry<String, Map<String, Object>> entry : List.<Map.Entry<String, Map<String, Object>>>of(
+                Map.entry("source_discover_schema", Map.of("id", "orders")),
+                Map.entry("connection_test", Map.of(
+                        "id", "orders", "connectorId", "mysql", "settings", Map.of("host", "db.example"))))) {
+            byte[] callBody = json.writeValueAsBytes(Map.of(
+                    "jsonrpc", "2.0",
+                    "id", 5,
+                    "method", "tools/call",
+                    "params", Map.of("name", entry.getKey(), "arguments", entry.getValue())));
+            HttpResponse<String> readDenied = post(callBody,
+                    credential(callBody, "tools/call", entry.getKey(), List.of("workload:read")));
+            assertThat(readDenied.statusCode()).as(entry.getKey()).isEqualTo(403);
+
+            HttpResponse<String> writeOk = post(callBody,
+                    credential(callBody, "tools/call", entry.getKey(), List.of("workload:read", "workload:write")));
+            assertThat(writeOk.statusCode()).as(entry.getKey()).isEqualTo(200);
+            JsonNode result = json.readTree(writeOk.body()).path("result");
+            assertThat(result.path("isError").asBoolean()).as(entry.getKey()).isFalse();
+            assertThat(result.path("structuredContent").path("operation").asString()).isEqualTo(LAST_OPERATION.get());
+        }
+
+        // Lifecycle write tools and removed source_profile_list remain strictly closed (400).
+        for (String closedTool : List.of("source_profile_list",
+                "pipeline_start", "pipeline_stop", "pipeline_pause", "pipeline_resume", "artifact_apply")) {
             byte[] callBody = json.writeValueAsBytes(Map.of(
                     "jsonrpc", "2.0",
                     "id", 3,
@@ -133,6 +159,19 @@ class HostedMcpReadExtensionsTest {
                     credential(callBody, "tools/call", closedTool, List.of("workload:read", "workload:write")));
             assertThat(refused.statusCode()).as(closedTool).isEqualTo(400);
         }
+
+        // Error from write extension is also scrubbed to safe coded fields only.
+        byte[] writeErrBody = json.writeValueAsBytes(Map.of(
+                "jsonrpc", "2.0",
+                "id", 6,
+                "method", "tools/call",
+                "params", Map.of("name", "source_discover_schema", "arguments", Map.of("id", "trigger-error"))));
+        HttpResponse<String> writeErrResp = post(writeErrBody,
+                credential(writeErrBody, "tools/call", "source_discover_schema",
+                        List.of("workload:read", "workload:write")));
+        assertThat(writeErrResp.statusCode()).isEqualTo(200);
+        assertThat(json.readTree(writeErrResp.body()).path("result").path("isError").asBoolean()).isTrue();
+        assertThat(writeErrResp.body()).doesNotContain("secret-extra-field");
 
         // Error from read extension is scrubbed to safe coded fields only.
         byte[] errorBody = json.writeValueAsBytes(Map.of(
@@ -237,6 +276,20 @@ class HostedMcpReadExtensionsTest {
                     return new McpResult(true, Map.of(
                             "code", ControlError.MALFORMED_REQUEST.code(),
                             "message", "Source schema is unavailable",
+                            "rawDetail", "secret-extra-field"));
+                }
+                return McpResult.success(Map.of("operation", operation.id(), "subject", verified.subject()));
+            };
+        }
+
+        @Bean
+        HostedMcpWriteExtensions writeExtensions() {
+            return (verified, operation, arguments) -> {
+                LAST_OPERATION.set(operation.id());
+                if ("trigger-error".equals(arguments.get("id"))) {
+                    return new McpResult(true, Map.of(
+                            "code", ControlError.MALFORMED_REQUEST.code(),
+                            "message", "Schema discovery refused",
                             "rawDetail", "secret-extra-field"));
                 }
                 return McpResult.success(Map.of("operation", operation.id(), "subject", verified.subject()));

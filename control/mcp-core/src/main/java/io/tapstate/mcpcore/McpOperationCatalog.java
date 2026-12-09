@@ -15,6 +15,7 @@ public final class McpOperationCatalog {
             ControlOperations.SOURCE_SCHEMA,
             ControlOperations.CONNECTOR_LIST,
             ControlOperations.CONNECTOR_GET,
+            ControlOperations.CONNECTION_TEST_RESULT,
             ControlOperations.DATA_BROWSER_COLLECTIONS,
             ControlOperations.DATA_BROWSER_FIND,
             ControlOperations.DATA_BROWSER_STATS,
@@ -26,6 +27,10 @@ public final class McpOperationCatalog {
             ControlOperations.PIPELINE_LOGS,
             ControlOperations.PIPELINE_METRICS_HISTORY,
             ControlOperations.PIPELINE_EXPLAIN);
+
+    private static final List<Operation> CLOUD_WRITE_EXTENSIONS = List.of(
+            ControlOperations.SOURCE_DISCOVER_SCHEMA,
+            ControlOperations.CONNECTION_TEST);
 
     private McpOperationCatalog() {
     }
@@ -57,5 +62,10 @@ public final class McpOperationCatalog {
     /** Read-only schema, connector, data-browser, and pipeline observability operations shared with Cloud MCP. */
     public static List<Operation> cloudReadOnlyExtensions() {
         return CLOUD_READ_ONLY_EXTENSIONS;
+    }
+
+    /** Narrow write probe operations shared with Cloud MCP under workload:write without opening lifecycle writes. */
+    public static List<Operation> cloudWriteExtensions() {
+        return CLOUD_WRITE_EXTENSIONS;
     }
 }

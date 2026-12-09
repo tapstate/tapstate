@@ -314,7 +314,7 @@ class ControlOperationsTest {
                         "storage.status", "storage.test", "storage.setup.commit", "storage.setup.status", "storage.setup.activate", "storage.recovery.plan", "storage.recovery.confirm", "storage.recovery.status",
                         "configuration.export", "configuration.import.preflight", "configuration.import.commit", "configuration.import.status", "system.version",
                         "connector.list", "connector.get",
-                        "source.draft", "source.list", "source.schema", "source.discover-schema",
+                        "source.create", "source.draft", "source.list", "source.get", "source.schema", "source.discover-schema", "source.update",
                         "connection.test", "connection.test-result",
                         "connection.discover-schema", "connection.schema",
                         "artifact.validate", "artifact.apply", "artifact.delete", "artifact.get",

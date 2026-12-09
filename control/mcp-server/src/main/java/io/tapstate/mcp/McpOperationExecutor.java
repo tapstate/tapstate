@@ -43,6 +43,12 @@ final class McpOperationExecutor {
             }
 
             @Override
+            public ControlResponse put(
+                    String path, Object body, RequestBudget budget, String expectedContentHash) {
+                return http.put(target, credential, path, body, budget, expectedContentHash);
+            }
+
+            @Override
             public ControlResponse delete(String path, String expectedContentHash) {
                 return http.delete(target, credential, path, expectedContentHash);
             }

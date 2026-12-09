@@ -17,7 +17,7 @@ class ControlApiSchemaTest {
             "storage.status", "storage.test", "storage.setup.commit", "storage.setup.status", "storage.setup.activate", "storage.recovery.plan", "storage.recovery.confirm", "storage.recovery.status",
             "configuration.export", "configuration.import.preflight", "configuration.import.commit", "configuration.import.status", "system.version",
             "connector.list", "connector.get",
-            "source.draft", "source.list", "source.schema", "source.discover-schema",
+            "source.create", "source.draft", "source.list", "source.get", "source.schema", "source.discover-schema", "source.update",
             "connection.test", "connection.test-result", "connection.discover-schema", "connection.schema",
             "artifact.validate", "artifact.apply", "artifact.delete", "artifact.get",
             "pipeline.list", "pipeline.preview", "pipeline.start", "pipeline.start-checks", "pipeline.stop", "pipeline.pause",
@@ -256,6 +256,20 @@ class ControlApiSchemaTest {
      * - the rows are correct - so a caller told how to address the field and not what it costs will reach
      * for it exactly as readily as for an indexed one.
      */
+    @Test
+    void sourceUpdateSchemaAlignsWithWebFormAndRequiresOptimisticConcurrencyHash() {
+        Map<?, ?> request = ControlApiSchema.resolve(ControlOperations.SOURCE_UPDATE.schema().params());
+        assertThat(request.get("additionalProperties")).isEqualTo(false);
+        assertThat(request.get("required")).isEqualTo(List.of("id", "expectedContentHash"));
+        Map<?, ?> properties = (Map<?, ?>) request.get("properties");
+        assertThat(properties.keySet().stream().map(String::valueOf).toList()).containsExactlyInAnyOrder(
+                "id", "expectedContentHash", "metadata", "connector", "config", "mode", "tables",
+                "options", "srs", "execution", "experimental", "clearSecrets");
+        Map<?, ?> config = (Map<?, ?>) properties.get("config");
+        assertThat(config.get("type")).isEqualTo("object");
+        assertThat(config.get("additionalProperties")).isEqualTo(true);
+    }
+
     @Test
     void pipelinePreviewDeclaresBoundedClosedRequestAndStructuredResultSchemas() {
         Map<?, ?> request = ControlApiSchema.resolve(ControlOperations.PIPELINE_PREVIEW.schema().params());

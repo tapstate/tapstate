@@ -111,24 +111,27 @@ class OnPremMcpHttpTest {
                 READ_TOKEN, null, "application/json");
         assertThat(ping.statusCode()).isEqualTo(200);
 
-        // Read-only token lists 22 read tools only.
+        // Read-only token lists 23 read tools only.
         HttpResponse<String> readList = post(
                 "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\"}",
                 READ_TOKEN, "2025-11-25", "application/json");
         assertThat(readList.statusCode()).isEqualTo(200);
         List<String> readTools = toolNames(readList);
-        assertThat(readTools).hasSize(22)
-                .contains("source_schema", "source_list", "connector_list", "pipeline_preview", "pipeline_status", "data_browser_find")
-                .doesNotContain("source_discover_schema", "artifact_apply", "pipeline_start", "storage_status", "token_create");
+        assertThat(readTools).hasSize(23)
+                .contains("source_get", "source_schema", "source_list", "connector_list",
+                        "pipeline_preview", "pipeline_status", "data_browser_find")
+                .doesNotContain("source_create", "source_update", "source_discover_schema",
+                        "artifact_apply", "pipeline_start", "storage_status", "token_create");
 
-        // Write token lists 31 remote-safe read + write tools.
+        // Write token lists 34 remote-safe read + write tools.
         HttpResponse<String> writeList = post(
                 "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/list\"}",
                 WRITE_TOKEN, "2025-11-25", "application/json");
         assertThat(writeList.statusCode()).isEqualTo(200);
         List<String> writeTools = toolNames(writeList);
-        assertThat(writeTools).hasSize(31)
-                .contains("source_schema", "source_discover_schema", "artifact_apply", "pipeline_preview", "pipeline_start")
+        assertThat(writeTools).hasSize(34)
+                .contains("source_get", "source_create", "source_update", "source_schema",
+                        "source_discover_schema", "artifact_apply", "pipeline_preview", "pipeline_start")
                 .doesNotContain("storage_status", "configuration_export", "token_create");
 
         // Admin token is clamped to WRITE and never sees admin or storage tools.
@@ -179,6 +182,32 @@ class OnPremMcpHttpTest {
         assertThat(LAST_BODY.get()).isInstanceOf(Map.class);
         Map<?, ?> posted = (Map<?, ?>) LAST_BODY.get();
         assertThat(((Map<?, ?>) posted.get("settings")).get("password")).isEqualTo("${PATH}");
+
+        // Server-side ${ENV_VAR} expansion is strictly disabled on remote HTTP MCP for source_create as well.
+        HttpResponse<String> sourceCreateResp = post(
+                """
+                {"jsonrpc":"2.0","id":16,"method":"tools/call","params":{
+                  "name":"source_create",
+                  "arguments":{"id":"orders","connector":"mysql","mode":"cdc",
+                    "config":{"host":"db.example","port":3306,"database":"orders","username":"app","password":"${PATH}"}}}}
+                """,
+                WRITE_TOKEN, "2025-11-25", "application/json");
+        assertThat(sourceCreateResp.statusCode()).isEqualTo(200);
+        assertThat(LAST_PATH.get()).isEqualTo("/api/sources");
+        assertThat(((Map<?, ?>) ((Map<?, ?>) LAST_BODY.get()).get("config")).get("password")).isEqualTo("${PATH}");
+
+        // Server-side ${ENV_VAR} expansion is strictly disabled on remote HTTP MCP for source_update as well.
+        HttpResponse<String> sourceUpdateResp = post(
+                """
+                {"jsonrpc":"2.0","id":17,"method":"tools/call","params":{
+                  "name":"source_update",
+                  "arguments":{"id":"orders","expectedContentHash":"hash-1","connector":"mysql","mode":"cdc",
+                    "config":{"host":"db.example","port":3306,"database":"orders","username":"app","password":"${PATH}"}}}}
+                """,
+                WRITE_TOKEN, "2025-11-25", "application/json");
+        assertThat(sourceUpdateResp.statusCode()).isEqualTo(200);
+        assertThat(LAST_PATH.get()).isEqualTo("/api/sources/orders");
+        assertThat(((Map<?, ?>) ((Map<?, ?>) LAST_BODY.get()).get("config")).get("password")).isEqualTo("${PATH}");
 
         // Read token calling pipeline_preview aggregates NDJSON preview output and never expands server env vars.
         HttpResponse<String> previewResp = post(
@@ -415,6 +444,11 @@ class OnPremMcpHttpTest {
                                             "truncated", false)),
                             Map.of("runId", "op-run-1", "candidateHash", "op-hash-1", "seq", 2L,
                                     "kind", "run.completed", "payload", Map.of("rowCount", 1L))));
+                }
+
+                @Override
+                public ControlResponse put(String path, Object body, RequestBudget budget, String expectedContentHash) {
+                    return handle(path, body);
                 }
 
                 @Override

@@ -15,6 +15,9 @@ import io.tapstate.control.core.PipelinePreviewService;
 import io.tapstate.control.core.PlanAdvisories;
 import io.tapstate.control.core.SchemaDerivation;
 import io.tapstate.control.core.Scope;
+import io.tapstate.control.core.SourceProjectionService;
+import io.tapstate.control.core.SourceRepresentation;
+import io.tapstate.control.core.SourceSchemaQueryService;
 import io.tapstate.control.core.TapstatePrincipal;
 import io.tapstate.control.core.VerifiedToken;
 import io.tapstate.control.restapi.RestApiConfiguration;
@@ -22,6 +25,8 @@ import io.tapstate.control.restapi.TapstateSecurityContexts;
 import io.tapstate.core.catalog.TapstateCatalog;
 import io.tapstate.core.dsl.DslParser;
 import io.tapstate.core.model.Resource;
+import io.tapstate.core.model.SourceResource;
+import io.tapstate.core.model.canonical.CanonicalHash;
 import io.tapstate.mcpcore.McpOperationExecutor;
 import io.tapstate.mcpcore.McpResult;
 import io.tapstate.mcpcore.VariableExpander;
@@ -29,6 +34,7 @@ import io.tapstate.mcphttp.OnPremMcpConcurrency;
 import io.tapstate.runtime.probe.PipelinePreviewEvent;
 import io.tapstate.runtime.probe.PipelinePreviewProbe;
 import io.tapstate.runtime.probe.PipelinePreviewStream;
+import io.tapstate.spi.store.ArtifactMutation;
 import io.tapstate.spi.store.ArtifactStore;
 import io.tapstate.spi.store.DiscoveredSourceModel;
 import io.tapstate.spi.store.SchemaStore;
@@ -107,6 +113,8 @@ class OnPremMcpModeSwitchTest {
         assertThatThrownBy(() -> transport.get("/auth/login"))
                 .isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> transport.post("/mcp", Map.of(), RequestBudget.LIGHT))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> transport.put("/mcp", Map.of(), RequestBudget.LIGHT, null))
                 .isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> transport.executeStorage("storage.status", Map.of()))
                 .isInstanceOf(UnsupportedOperationException.class);
@@ -191,6 +199,45 @@ class OnPremMcpModeSwitchTest {
             assertThat(missing.error()).isTrue();
             assertThat(missing.body()).containsEntry("code", ControlError.MALFORMED_REQUEST.code());
             assertThat(probe.cancelCalls.get()).isEqualTo(3);
+
+            // 5. Direct Web-form source_create -> source_get -> source_update through real SourceController + PUT If-Match.
+            TapstatePrincipal opWrite = TapstatePrincipal.machineToken(new VerifiedToken("token:write-1", Scope.WRITE));
+            McpResult createdSource = TapstateSecurityContexts.runAs(opWrite, null, () -> executor.execute(
+                    ControlOperations.SOURCE_CREATE,
+                    Map.of(
+                            "id", "mvc_mysql",
+                            "connector", "mysql",
+                            "mode", "cdc",
+                            "metadata", Map.of("description", "Direct Web-form source"),
+                            "config", Map.of("host", "db.example", "port", 3306, "database", "orders",
+                                    "username", "app", "password", "${PATH}"))));
+            assertThat(createdSource.error()).as(String.valueOf(createdSource.body())).isFalse();
+            assertThat(createdSource.body()).containsEntry("id", "mvc_mysql").containsEntry("mode", "cdc");
+            assertThat(createdSource.body().get("configuredSecrets")).isEqualTo(List.of("password"));
+            assertThat(String.valueOf(createdSource.body())).doesNotContain("${PATH}");
+            String hashV1 = String.valueOf(createdSource.body().get("contentHash"));
+
+            ArtifactStore store = context.getBean(ArtifactStore.class);
+            SourceResource storedV1 = (SourceResource) store.get("mvc_mysql").orElseThrow();
+            assertThat(storedV1.config()).containsEntry("password", "${PATH}");
+
+            McpResult gotSource = TapstateSecurityContexts.runAs(opRead, null, () -> executor.execute(
+                    ControlOperations.SOURCE_GET, Map.of("id", "mvc_mysql")));
+            assertThat(gotSource.error()).as(String.valueOf(gotSource.body())).isFalse();
+            assertThat(gotSource.body()).containsEntry("contentHash", hashV1);
+            assertThat(String.valueOf(gotSource.body())).doesNotContain("${PATH}");
+
+            McpResult updatedSource = TapstateSecurityContexts.runAs(opWrite, null, () -> executor.execute(
+                    ControlOperations.SOURCE_UPDATE,
+                    Map.of(
+                            "id", "mvc_mysql",
+                            "expectedContentHash", hashV1,
+                            "tables", List.of(Map.of("type", "literal", "name", "orders")))));
+            assertThat(updatedSource.error()).as(String.valueOf(updatedSource.body())).isFalse();
+            assertThat(updatedSource.body().get("contentHash")).isNotEqualTo(hashV1);
+            SourceResource storedV2 = (SourceResource) store.get("mvc_mysql").orElseThrow();
+            assertThat(storedV2.config()).containsEntry("password", "${PATH}");
+            assertThat(storedV2.tables()).hasSize(1);
         }
     }
 
@@ -258,7 +305,7 @@ class OnPremMcpModeSwitchTest {
             useDefaultFilters = false,
             includeFilters = @ComponentScan.Filter(
                     type = FilterType.REGEX,
-                    pattern = ".*\\.(PipelinePreviewController|ArtifactController|ApiExceptionHandler)$"))
+                    pattern = ".*\\.(PipelinePreviewController|ArtifactController|SourceController|ApiExceptionHandler)$"))
     static class PreviewMvcApp {
 
         @Bean
@@ -270,10 +317,43 @@ class OnPremMcpModeSwitchTest {
                 stored.put(resource.id(), resource);
             }
             return new ArtifactStore() {
+                @Override
+                public ArtifactMutation create(Resource artifact) {
+                    if (stored.containsKey(artifact.id())) {
+                        return ArtifactMutation.ALREADY_EXISTS;
+                    }
+                    stored.put(artifact.id(), artifact);
+                    return ArtifactMutation.CREATED;
+                }
+
+                @Override
+                public ArtifactMutation replace(String id, String expectedContentHash, Resource replacement) {
+                    Resource current = stored.get(id);
+                    if (current == null) {
+                        return ArtifactMutation.NOT_FOUND;
+                    }
+                    if (!CanonicalHash.of(current).equals(expectedContentHash)) {
+                        return ArtifactMutation.VERSION_CONFLICT;
+                    }
+                    stored.put(id, replacement);
+                    return ArtifactMutation.REPLACED;
+                }
+
                 @Override public void saveAll(List<Resource> resources) { resources.forEach(r -> stored.put(r.id(), r)); }
                 @Override public Optional<Resource> get(String id) { return Optional.ofNullable(stored.get(id)); }
                 @Override public List<Resource> list() { return List.copyOf(stored.values()); }
             };
+        }
+
+        @Bean
+        SourceProjectionService sourceProjectionService(
+                ApplyService apply, ArtifactQueryService queries, ArtifactMutationService mutations) {
+            return new SourceProjectionService(apply, queries, mutations, new SourceRepresentation(TapstateCatalog.load()));
+        }
+
+        @Bean
+        SourceSchemaQueryService sourceSchemaQueryService() {
+            return Mockito.mock(SourceSchemaQueryService.class);
         }
 
         @Bean

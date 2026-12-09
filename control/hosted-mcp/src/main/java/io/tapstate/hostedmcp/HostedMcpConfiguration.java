@@ -62,10 +62,14 @@ public class HostedMcpConfiguration {
     @Bean
     HostedMcpTools hostedMcpTools(ObjectProvider<HostedMcpAccess> accessProvider,
             ObjectProvider<HostedMcpReadAccess> readsProvider,
-            ObjectProvider<HostedMcpReadExtensions> readExtensionsProvider) {
+            ObjectProvider<HostedMcpReadExtensions> readExtensionsProvider,
+            ObjectProvider<HostedMcpWriteExtensions> writeExtensionsProvider) {
         HostedMcpAccess access = accessProvider.getIfAvailable();
         if (access != null) {
-            return new HostedMcpTools(access, readExtensionsProvider.getIfAvailable());
+            return new HostedMcpTools(
+                    access,
+                    readExtensionsProvider.getIfAvailable(),
+                    writeExtensionsProvider.getIfAvailable());
         }
         return HostedMcpTools.readOnly(adaptReadAccess(readsProvider.getObject()));
     }

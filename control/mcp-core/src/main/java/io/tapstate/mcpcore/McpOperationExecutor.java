@@ -30,6 +30,14 @@ public final class McpOperationExecutor {
             Set.of("pipelineId", "outputId", "rootLimit", "sampleId", "drafts", "draftModel");
     private static final Set<String> PREVIEW_DRAFT_FIELDS =
             Set.of("source", "content", "expectedContentHash");
+    private static final Set<String> SOURCE_CREATE_FIELDS = Set.of(
+            "id", "metadata", "connector", "config", "mode", "tables",
+            "options", "srs", "execution", "experimental", "clearSecrets");
+    private static final Set<String> SOURCE_UPDATE_FIELDS = Set.of(
+            "id", "expectedContentHash", "metadata", "connector", "config", "mode", "tables",
+            "options", "srs", "execution", "experimental", "clearSecrets");
+    private static final List<String> SOURCE_PRESERVED_FIELDS = List.of(
+            "metadata", "mode", "tables", "srs", "execution", "experimental");
 
     private final ControlTransport transport;
     private final VariableExpander expander;
@@ -53,6 +61,9 @@ public final class McpOperationExecutor {
                 case "connector.list" -> get("/api/connectors");
                 case "connector.get" -> get("/api/connectors/" + segment(required(args, "id")));
                 case "source.list" -> sourceList(args);
+                case "source.get" -> get("/api/sources/" + segment(required(args, "id")));
+                case "source.create" -> sourceCreate(args);
+                case "source.update" -> sourceUpdate(args);
                 case "source.draft" -> sourceDraft(args);
                 case "source.schema" -> get("/api/sources/" + segment(required(args, "id")) + "/schema");
                 case "source.discover-schema" -> post(
@@ -495,6 +506,77 @@ public final class McpOperationExecutor {
         Map<String, Object> expanded = new LinkedHashMap<>(arguments);
         expanded.put("settings", expander.expand(arguments.get("settings")));
         return post(path, expanded, RequestBudget.CONNECTION);
+    }
+
+    private McpResult sourceCreate(Map<String, Object> arguments) {
+        rejectUnknownKeys(arguments, SOURCE_CREATE_FIELDS, "source create request");
+        required(arguments, "id");
+        required(arguments, "connector");
+        Object rawConfig = arguments.get("config");
+        if (!(rawConfig instanceof Map<?, ?>)) {
+            throw malformedListArgument("`config` must be an object");
+        }
+        Map<String, Object> payload = new LinkedHashMap<>(arguments);
+        payload.put("config", expander.expand(rawConfig));
+        return post("/api/sources", payload, RequestBudget.HEAVY);
+    }
+
+    private McpResult sourceUpdate(Map<String, Object> arguments) {
+        rejectUnknownKeys(arguments, SOURCE_UPDATE_FIELDS, "source update request");
+        String id = required(arguments, "id");
+        String expectedContentHash = required(arguments, "expectedContentHash");
+        if (arguments.containsKey("connector")) {
+            required(arguments, "connector");
+        }
+        if (arguments.containsKey("config") && !(arguments.get("config") instanceof Map<?, ?>)) {
+            throw malformedListArgument("`config` must be an object");
+        }
+        Map<?, ?> current = Map.of();
+        if (needsSourceSnapshot(arguments)) {
+            ControlResponse fetched = transport.get("/api/sources/" + segment(id));
+            if (!(fetched instanceof ControlResponse.Success success)) {
+                return McpResult.from(fetched);
+            }
+            if (!(success.body() instanceof Map<?, ?> body)) {
+                return invalidServerResponse("source.update");
+            }
+            current = body;
+        }
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("id", id);
+        payload.put("connector", arguments.containsKey("connector")
+                ? arguments.get("connector")
+                : current.get("connector"));
+        payload.put("config", arguments.containsKey("config")
+                ? expander.expand(arguments.get("config"))
+                : current.get("config"));
+        for (String field : SOURCE_PRESERVED_FIELDS) {
+            if (arguments.containsKey(field)) {
+                payload.put(field, arguments.get(field));
+            } else if (current.containsKey(field)) {
+                payload.put(field, current.get(field));
+            }
+        }
+        if (arguments.containsKey("options")) {
+            payload.put("options", arguments.get("options"));
+        }
+        if (arguments.containsKey("clearSecrets")) {
+            payload.put("clearSecrets", arguments.get("clearSecrets"));
+        }
+        return McpResult.from(transport.put(
+                "/api/sources/" + segment(id), payload, RequestBudget.HEAVY, expectedContentHash));
+    }
+
+    private static boolean needsSourceSnapshot(Map<String, Object> arguments) {
+        if (!arguments.containsKey("connector") || !arguments.containsKey("config")) {
+            return true;
+        }
+        for (String field : SOURCE_PRESERVED_FIELDS) {
+            if (!arguments.containsKey(field)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private McpResult sourceDraft(Map<String, Object> arguments) {
