@@ -3,6 +3,7 @@ package io.tapstate.control.restapi;
 import io.tapstate.control.core.SchemaReport;
 import io.tapstate.control.core.SourceSchemaQueryService;
 import io.tapstate.control.core.SourceLogQueryService;
+import io.tapstate.control.core.SourceLogViews;
 import io.tapstate.control.core.SourceInput;
 import io.tapstate.control.core.SourceError;
 import io.tapstate.control.core.SourceProjectionService;
@@ -76,7 +77,7 @@ class SourceController {
 
     @Verb("source.schema")
     @GetMapping("/sources/{id}/srs/logs/{table}")
-    ResponseEntity<io.tapstate.spi.store.SrsLogDetails> logDetails(@PathVariable("id") String id,
+    ResponseEntity<SourceLogViews.Details> logDetails(@PathVariable("id") String id,
             @PathVariable("table") String table, @RequestParam("capture") String capture,
             @RequestParam(name = "days", defaultValue = "7") int days) {
         var queries = sharedLogs.getIfAvailable();
@@ -85,7 +86,7 @@ class SourceController {
 
     @Verb("source.list")
     @GetMapping("/sources/srs")
-    java.util.List<io.tapstate.spi.store.SrsManagementViews.Source> sharedSources(
+    java.util.List<SourceLogViews.Source> sharedSources(
             @RequestParam(name = "limit", required = false) Integer limit,
             @RequestParam(name = "offset", required = false) Integer offset) {
         var page = ListWindow.window(limit, offset);
@@ -95,14 +96,14 @@ class SourceController {
 
     @Verb("source.get")
     @GetMapping("/sources/{id}/srs")
-    ResponseEntity<io.tapstate.spi.store.SrsManagementViews.Source> sharedSource(@PathVariable("id") String id) {
+    ResponseEntity<SourceLogViews.Source> sharedSource(@PathVariable("id") String id) {
         var queries = sharedLogs.getIfAvailable();
         return queries == null ? ResponseEntity.notFound().build() : ResponseEntity.of(queries.source(id));
     }
 
     @Verb("source.schema")
     @GetMapping("/sources/{id}/srs/tables")
-    java.util.List<io.tapstate.spi.store.SrsManagementViews.Table> sharedTables(@PathVariable("id") String id,
+    java.util.List<SourceLogViews.Table> sharedTables(@PathVariable("id") String id,
             @RequestParam("capture") String capture, @RequestParam(name = "limit", required = false) Integer limit,
             @RequestParam(name = "offset", required = false) Integer offset) {
         var page = ListWindow.window(limit, offset);
@@ -112,17 +113,17 @@ class SourceController {
 
     @Verb("source.schema")
     @GetMapping("/sources/{id}/srs/replicas/{table}")
-    ResponseEntity<io.tapstate.spi.store.SrsManagementViews.Replica> replica(@PathVariable("id") String id,
+    ResponseEntity<SourceLogViews.Replica> replica(@PathVariable("id") String id,
             @PathVariable("table") String table, @RequestParam("capture") String capture) {
         var queries = sharedLogs.getIfAvailable();
         return queries == null ? ResponseEntity.notFound().build() : ResponseEntity.of(queries.replica(id, capture, table));
     }
 
-    record ReplicaEdit(boolean enabled, io.tapstate.spi.store.SrsReplicaSettingsStore.RowKey rowKey, Long expectedKeyVersion) {}
+    record ReplicaEdit(boolean enabled, SourceLogViews.RowKey rowKey, Long expectedKeyVersion) {}
 
     @Verb("source.update")
     @PutMapping("/sources/{id}/srs/replicas/{table}")
-    ResponseEntity<io.tapstate.spi.store.SrsManagementViews.Replica> updateReplica(@PathVariable("id") String id,
+    ResponseEntity<SourceLogViews.Replica> updateReplica(@PathVariable("id") String id,
             @PathVariable("table") String table, @RequestParam("capture") String capture, @RequestBody ReplicaEdit edit) {
         var queries = sharedLogs.getIfAvailable();
         return queries == null ? ResponseEntity.notFound().build()
@@ -133,7 +134,7 @@ class SourceController {
 
     @Verb("source.update")
     @PostMapping("/sources/{id}/srs/replicas/{table}/rebuild")
-    ResponseEntity<io.tapstate.spi.store.SrsManagementViews.Replica> rebuildReplica(@PathVariable("id") String id,
+    ResponseEntity<SourceLogViews.Replica> rebuildReplica(@PathVariable("id") String id,
             @PathVariable("table") String table, @RequestParam("capture") String capture, @RequestBody ReplicaRebuild request) {
         var queries = sharedLogs.getIfAvailable();
         return queries == null ? ResponseEntity.notFound().build() : ResponseEntity.of(queries.rebuildReplica(id,

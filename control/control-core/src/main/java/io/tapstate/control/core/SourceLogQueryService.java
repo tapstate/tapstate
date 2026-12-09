@@ -1,51 +1,67 @@
 package io.tapstate.control.core;
 
 import io.tapstate.core.common.TapstateException;
-import io.tapstate.spi.store.SrsLogDetails;
-import io.tapstate.spi.store.StorePort;
-import io.tapstate.spi.store.DataBrowser;
 import io.tapstate.spi.store.SrsManagementViews;
 import io.tapstate.spi.store.SrsReplicaSettingsStore;
+import io.tapstate.spi.store.StorePort;
 
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 
 /** On-demand statistics for a table belonging to the requested saved Source and capture. */
 public final class SourceLogQueryService {
     private final StorePort store;
-    private final DataBrowser browser;
+    private final ReplicaAccess replicas;
 
-    public SourceLogQueryService(StorePort store) { this(store, null); }
-
-    public SourceLogQueryService(StorePort store, DataBrowser browser) {
-        this.store = java.util.Objects.requireNonNull(store);
-        this.browser = browser;
+    /** Source management operations bound to the runtime browser by the application. */
+    public interface ReplicaAccess {
+        Optional<SrsManagementViews.Replica> read(String source, String capture, String table);
+        Optional<SrsManagementViews.Replica> update(String source, String capture, String table,
+                boolean enabled, SrsReplicaSettingsStore.RowKey key, Long expectedKeyVersion);
+        Optional<SrsManagementViews.Replica> rebuild(String source, String capture, String table,
+                long expectedKeyVersion, long expectedGeneration, long configurationRevision);
     }
 
-    public List<SrsManagementViews.Source> sources(int offset, int limit) { return store.srsManagement().sources(offset, limit); }
-    public Optional<SrsManagementViews.Source> source(String id) { return store.srsManagement().source(id); }
-    public List<SrsManagementViews.Table> tables(String source, String capture, int offset, int limit) {
-        return store.srsManagement().tables(source, capture, offset, limit);
-    }
-    public Optional<SrsManagementViews.Replica> replica(String source, String capture, String table) {
-        return store.srsManagement().replica(source, capture, table, browser);
-    }
-    public Optional<SrsManagementViews.Replica> updateReplica(String source, String capture, String table,
-            boolean enabled, SrsReplicaSettingsStore.RowKey key, Long expectedKeyVersion) {
-        return store.srsManagement().update(source, capture, table, enabled, key, expectedKeyVersion, browser);
+    public SourceLogQueryService(StorePort store, ReplicaAccess replicas) {
+        this.store = Objects.requireNonNull(store);
+        this.replicas = Objects.requireNonNull(replicas);
     }
 
-    public Optional<SrsManagementViews.Replica> rebuildReplica(String source, String capture, String table,
+    public List<SourceLogViews.Source> sources(int offset, int limit) {
+        return store.srsManagement().sources(offset, limit).stream().map(SourceLogViews.Source::from).toList();
+    }
+
+    public Optional<SourceLogViews.Source> source(String id) {
+        return store.srsManagement().source(id).map(SourceLogViews.Source::from);
+    }
+
+    public List<SourceLogViews.Table> tables(String source, String capture, int offset, int limit) {
+        return store.srsManagement().tables(source, capture, offset, limit).stream().map(SourceLogViews.Table::from).toList();
+    }
+
+    public Optional<SourceLogViews.Replica> replica(String source, String capture, String table) {
+        return replicas.read(source, capture, table).map(SourceLogViews.Replica::from);
+    }
+
+    public Optional<SourceLogViews.Replica> updateReplica(String source, String capture, String table,
+            boolean enabled, SourceLogViews.RowKey key, Long expectedKeyVersion) {
+        return replicas.update(source, capture, table, enabled, key == null ? null : key.toStore(), expectedKeyVersion)
+                .map(SourceLogViews.Replica::from);
+    }
+
+    public Optional<SourceLogViews.Replica> rebuildReplica(String source, String capture, String table,
             long expectedKeyVersion, long expectedGeneration, long configurationRevision) {
-        return store.srsManagement().rebuild(source, capture, table, expectedKeyVersion, expectedGeneration, configurationRevision, browser);
+        return replicas.rebuild(source, capture, table, expectedKeyVersion, expectedGeneration, configurationRevision)
+                .map(SourceLogViews.Replica::from);
     }
 
-    public Optional<SrsLogDetails> detail(String source, String capture, String table, int days) {
+    public Optional<SourceLogViews.Details> detail(String source, String capture, String table, int days) {
         if (capture.isBlank() || table.isBlank() || table.length() > 512 || days != 7 && days != 14 && days != 30) {
             throw new TapstateException(ControlError.MALFORMED_REQUEST,
                     Map.of("reason", "A capture, table and a UTC range of 7, 14 or 30 days are required"), null);
         }
-        return store.srsLogDetails(source, capture, table, days);
+        return store.srsLogDetails(source, capture, table, days).map(SourceLogViews.Details::from);
     }
 }

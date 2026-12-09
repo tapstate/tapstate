@@ -10,6 +10,9 @@ import com.hazelcast.jet.core.Processor;
 import com.hazelcast.jet.core.ProcessorMetaSupplier;
 import com.hazelcast.jet.core.ProcessorSupplier;
 import io.tapstate.core.common.TapstateException;
+import io.tapstate.core.lifecycle.Stage;
+import io.tapstate.core.lifecycle.Staged;
+import io.tapstate.runtime.engine.StageTimer;
 import io.tapstate.spi.store.IoError;
 
 import java.util.Collection;
@@ -116,11 +119,18 @@ public final class SrsLogJob {
         }
     }
 
-    private static final class LogProcessor extends AbstractProcessor {
+    private static final class LogProcessor extends AbstractProcessor implements Staged {
         private final Opening opening;
         private NativeSrsCaptureRunUnit.Tail tail;
+        private StageTimer timer;
 
         LogProcessor(Opening opening) { this.opening = opening; }
+
+        @Override public Stage stage() { return Stage.SOURCE; }
+
+        @Override protected void init(Context context) {
+            timer = StageTimer.of(stage(), context);
+        }
 
         @Override public boolean isCooperative() { return false; }
 
@@ -128,7 +138,10 @@ public final class SrsLogJob {
             if (opening.stopping.get()) return true;
             if (tail == null) {
                 try {
+                    // Time opening the physical reader once. The tail runs outside this processor.
+                    long started = timer.begin();
                     tail = opening.source.get();
+                    timer.end(started);
                     opening.started.complete(tail);
                 } catch (RuntimeException | Error failure) {
                     opening.started.completeExceptionally(failure);

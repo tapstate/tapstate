@@ -93,6 +93,7 @@ import org.springframework.beans.factory.annotation.Value;
 import tools.jackson.databind.json.JsonMapper;
 import io.tapstate.control.core.SourceRepresentation;
 import io.tapstate.control.core.SourceSchemaQueryService;
+import io.tapstate.control.core.SourceLogQueryService;
 import io.tapstate.control.core.SessionService;
 import io.tapstate.control.core.SourceProjectionService;
 import io.tapstate.control.core.TokenSecrets;
@@ -135,6 +136,8 @@ import io.tapstate.spi.store.SchemaDiscoverer;
 import io.tapstate.spi.store.SchemaStore;
 import io.tapstate.spi.store.SessionStore;
 import io.tapstate.spi.store.CloudSessionStore;
+import io.tapstate.spi.store.SrsManagementViews;
+import io.tapstate.spi.store.SrsReplicaSettingsStore;
 import io.tapstate.spi.store.StorePort;
 import io.tapstate.spi.store.WorkloadClaimStore;
 import io.tapstate.spi.store.TokenStore;
@@ -153,6 +156,7 @@ import java.security.SecureRandom;
 import java.time.Clock;
 import java.util.concurrent.Executors;
 import java.util.List;
+import java.util.Optional;
 import java.util.function.Supplier;
 
 /**
@@ -789,8 +793,23 @@ class ControlPlaneConfiguration {
         return new SourceSchemaQueryService(artifactStore, schemaStore);
     }
 
-    @Bean io.tapstate.control.core.SourceLogQueryService sourceLogQueryService(StorePort storePort, DataBrowser browser) {
-        return new io.tapstate.control.core.SourceLogQueryService(storePort, browser);
+    @Bean SourceLogQueryService sourceLogQueryService(StorePort storePort, DataBrowser browser) {
+        return new SourceLogQueryService(storePort, new SourceLogQueryService.ReplicaAccess() {
+            @Override public Optional<SrsManagementViews.Replica> read(String source, String capture, String table) {
+                return storePort.srsManagement().replica(source, capture, table, browser);
+            }
+
+            @Override public Optional<SrsManagementViews.Replica> update(String source, String capture, String table,
+                    boolean enabled, SrsReplicaSettingsStore.RowKey key, Long expectedKeyVersion) {
+                return storePort.srsManagement().update(source, capture, table, enabled, key, expectedKeyVersion, browser);
+            }
+
+            @Override public Optional<SrsManagementViews.Replica> rebuild(String source, String capture, String table,
+                    long expectedKeyVersion, long expectedGeneration, long configurationRevision) {
+                return storePort.srsManagement().rebuild(source, capture, table, expectedKeyVersion, expectedGeneration,
+                        configurationRevision, browser);
+            }
+        });
     }
 
     // The read face over a declared source's own database. Unlike the two connection probes, the browser

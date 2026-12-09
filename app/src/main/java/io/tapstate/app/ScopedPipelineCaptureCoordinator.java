@@ -3,6 +3,7 @@ package io.tapstate.app;
 import io.tapstate.adapters.pdk.ConnectorProvisioner;
 import io.tapstate.core.common.FailureFact;
 import io.tapstate.core.common.RetryPolicy;
+import io.tapstate.adapters.mongostore.MongoSourceDiagnostics;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.event.Envelope;
 import io.tapstate.core.event.Op;
@@ -1552,25 +1553,13 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         if (source.shared || !"mongodb".equals(source.selected.config().connectorId())) return null;
         Throwable cause = failure;
         for (int depth = 0; cause != null && depth < 32; depth++, cause = cause.getCause()) {
-            if (mongoHistoryLost(cause)) {
+            if (MongoSourceDiagnostics.changeStreamHistoryLost(cause)) {
                 var code = switching ? IoError.SRS_TO_DIRECT_SOURCE_WINDOW_EXPIRED : IoError.DIRECT_SOURCE_WINDOW_EXPIRED;
                 return new TapstateException(code, Map.of("pipeline", session.original.pipelineId(),
                         "source", source.sourceId, "node", source.id), failure);
             }
         }
         return null;
-    }
-
-    private static boolean mongoHistoryLost(Throwable failure) {
-        if (failure instanceof com.mongodb.MongoCommandException mongo)
-            return "ChangeStreamHistoryLost".equals(mongo.getErrorCodeName());
-        // The original PDK loads its Mongo driver separately from the host.
-        if (!failure.getClass().getName().equals(com.mongodb.MongoCommandException.class.getName())) return false;
-        try {
-            return "ChangeStreamHistoryLost".equals(failure.getClass().getMethod("getErrorCodeName").invoke(failure));
-        } catch (ReflectiveOperationException unverified) {
-            return false;
-        }
     }
 
     private void startSourceOwned(

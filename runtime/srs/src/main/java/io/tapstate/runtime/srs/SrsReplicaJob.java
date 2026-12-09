@@ -9,6 +9,9 @@ import com.hazelcast.jet.core.DAG;
 import com.hazelcast.jet.core.Processor;
 import com.hazelcast.jet.core.ProcessorMetaSupplier;
 import io.tapstate.core.common.TapstateException;
+import io.tapstate.core.lifecycle.Stage;
+import io.tapstate.core.lifecycle.Staged;
+import io.tapstate.runtime.engine.StageTimer;
 import io.tapstate.spi.store.IoError;
 import io.tapstate.spi.store.SrsReplicaControl;
 
@@ -172,14 +175,23 @@ public final class SrsReplicaJob {
         }
     }
 
-    private static final class TableProcessor extends AbstractProcessor {
+    private static final class TableProcessor extends AbstractProcessor implements Staged {
         private final Slot slot;
         private SrsReplicaTableRun run;
         private CompletableFuture<SrsReplicaControl> work;
+        private StageTimer timer;
+        private long workStarted;
+        private long workRevision;
         private int acknowledgementRetries;
 
         private TableProcessor(Slot slot) {
             this.slot = slot;
+        }
+
+        @Override public Stage stage() { return Stage.SINK; }
+
+        @Override protected void init(Context context) {
+            timer = StageTimer.of(stage(), context);
         }
 
         @Override public boolean isCooperative() { return false; }
@@ -193,12 +205,16 @@ public final class SrsReplicaJob {
                 }
                 if (work != null) {
                     if (!work.isDone()) return false;
-                    work.join();
+                    var completed = work.join();
                     work = null;
+                    // An empty replay poll leaves the replica revision unchanged.
+                    if (completed.revision() != workRevision) timer.end(workStarted);
                     acknowledgementRetries = 0;
                 }
                 Handoff handoff = slot.pendingHandoff();
                 if (handoff == null) {
+                    workRevision = run.control().revision();
+                    workStarted = timer.begin();
                     work = run.pump().toCompletableFuture();
                     return false;
                 }
