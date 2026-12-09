@@ -287,19 +287,19 @@ class StorageSetupServiceTest {
         assertThat(f.binding.inserts).isEqualTo(1);
     }
 
-    @Test void aCloudStorageKindMustFollowItsConnectionUriScheme() {
+    @Test void aCloudCandidateKeepsTheDeclaredKindRegardlessOfItsUriScheme() {
         var f = new Fixture(); f.mode = StorageBinding.Mode.CLOUD;
         var service = f.service();
-        var relabelledSrv = new StorageBinding.Connection(StorageBinding.Connection.Kind.MONGODB,
+        var srvAsMongodb = new StorageBinding.Connection(StorageBinding.Connection.Kind.MONGODB,
                 "mongodb+srv://user:secret@customer/cache", "cache", null);
-        var srvCandidate = new StorageSetupService.Candidate(null, relabelledSrv, connection("master"));
-        assertThatThrownBy(() -> service.test(SCOPE, () -> {}, srvCandidate, StorageSetupService.Layer.CACHE))
-                .isInstanceOf(TapstateException.class).hasMessageStartingWith(ControlError.MALFORMED_REQUEST.code());
-        var relabelledPlain = new StorageBinding.Connection(StorageBinding.Connection.Kind.ATLAS,
+        assertThatCode(() -> service.test(SCOPE, () -> {},
+                new StorageSetupService.Candidate(null, srvAsMongodb, connection("master")), StorageSetupService.Layer.CACHE))
+                .doesNotThrowAnyException();
+        var plainAsAtlas = new StorageBinding.Connection(StorageBinding.Connection.Kind.ATLAS,
                 "mongodb://user:secret@customer/cache", "cache", null);
-        var plainCandidate = new StorageSetupService.Candidate(null, relabelledPlain, connection("master"));
-        assertThatThrownBy(() -> service.test(SCOPE, () -> {}, plainCandidate, StorageSetupService.Layer.CACHE))
-                .isInstanceOf(TapstateException.class).hasMessageStartingWith(ControlError.MALFORMED_REQUEST.code());
+        assertThatCode(() -> service.test(SCOPE, () -> {},
+                new StorageSetupService.Candidate(null, plainAsAtlas, connection("master")), StorageSetupService.Layer.CACHE))
+                .doesNotThrowAnyException();
     }
 
     @Test void savingRetainsOnlyTheCurrentCandidatesVerifiedChecksWhileRecheckingConnections() {
