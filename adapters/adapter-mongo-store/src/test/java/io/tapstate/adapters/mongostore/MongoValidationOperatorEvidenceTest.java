@@ -90,12 +90,22 @@ class MongoValidationOperatorEvidenceTest {
 
     @Test
     void memberSamplesCannotUseAnotherMembersPhysicalKey() throws IOException {
+        verifyMemberEvidence(false);
+    }
+
+    @Test
+    void memberEvidenceKeepsPhysicalRowIdentitySeparateFromTheEmbeddedKey() throws IOException {
+        verifyMemberEvidence(true);
+    }
+
+    private static void verifyMemberEvidence(boolean distinct) throws IOException {
         var direct = MongoValidationTaskCodec.snapshot(legacyTask(), "cluster").comparison();
         var legacy = direct.mappings().getFirst();
         var field = legacy.keys().source().getFirst();
+        var grouping = distinct ? new ValidationKeyBinding.Component(List.of("local_id"),field.domain(),field.logicalTypes()) : field;
         var table = new ValidationTaskSpec.Table("input", "input", "source", null, "items", "model", "codec");
         var relation = new ValidationOperatorBinding.Relation("items", null, List.of("items"), ValidationOperatorBinding.Shape.ARRAY,
-                table, List.of(field), List.of(field), List.of(field), List.of(field), HASH, HASH);
+                table, List.of(field), List.of(field), List.of(grouping), List.of(grouping), HASH, HASH, List.of(field));
         var example = comparison(direct, ValidationOperatorBinding.Origin.DECLARATION);
         var mapping = example.mappings().getFirst();
         var operator = mapping.operator();
@@ -105,6 +115,18 @@ class MongoValidationOperatorEvidenceTest {
                 List.of(new ValidationTaskSpec.Mapping(mapping.mappingId(), mapping.outputKind(), mapping.outputId(),
                         mapping.source(), mapping.target(), null, bound))), ValidationMode.FULL, ValidationMethod.FULL_COLUMN);
 
+        var encoded = MongoValidationTaskCodec.run(spec);
+        assertThat(MongoValidationTaskCodec.run(copy(encoded))).isEqualTo(spec);
+        var relationship = encoded.get("comparison", Document.class).getList("mappings", Document.class).getFirst()
+                .get("operator", Document.class).getList("relations", Document.class).getFirst();
+        assertThat(relationship.containsKey("sourcePhysicalKey")).isEqualTo(distinct);
+        if (distinct) {
+            relationship.remove("sourcePhysicalKey");
+            unreadable(() -> MongoValidationTaskCodec.run(copy(encoded)));
+        } else {
+            assertThat(spec.task().fingerprint()).isEqualTo("a94d1c8209c6c21bfb357f6cc4ff4e621c484df8e509bba89f5ef322eb25e81f");
+            assertThat(spec.fingerprint()).isEqualTo("d12e63a60b7083673c2f8ccf5d86d4e7334005bbd2d6bb01a93ac813227c0886");
+        }
         var row = legacy("validation_differences");
         var root = row.get("root", Document.class);
         var payload = row.get("payload", Document.class);
@@ -119,16 +141,54 @@ class MongoValidationOperatorEvidenceTest {
         sample.put("finding", reference);
         var physical = sample.get("source", Document.class).get("identity", Document.class);
         physical.put("table", "items");
-        physical.put("actualKey", MongoValidationObservationCodec.root(new ValidationRoot("mapping", "out", member, List.of())).get("key"));
+        var actualRowKey = distinct ? new ValidationKey(List.of(ValidationKey.Part.number(801))) : member;
+        physical.put("actualKey", MongoValidationObservationCodec.root(new ValidationRoot("mapping", "out", actualRowKey, List.of())).get("key"));
+        if(distinct){
+            sample.get("source",Document.class).put("row",MongoValidationObservationCodec.value(Map.of("id",801L,"local_id",501L),0));
+        }
         var operand = new Document("finding", reference).append("ruleStepId", "transform")
                 .append("source", unavailable("SAMPLE_NOT_RETAINED")).append("target", unavailable("SAMPLE_NOT_RETAINED"));
         payload.append("evidenceVersion", 2).append("noSourceRow", false).append("sourceExhausted", false)
                 .append("operands", List.of(operand)).append("unboundMembers", List.of());
         assertThat(MongoValidationStoredObservation.validate(root, payload, spec).mappingId()).isEqualTo("mapping");
 
+        if (distinct) {
+            var captured = sample.get("source", Document.class);
+            var original = captured.put("row", MongoValidationObservationCodec.value(Map.of("id",801L,"local_id",502L),0));
+            unreadable(() -> MongoValidationStoredObservation.validate(root, payload, spec));
+            captured.put("row", original);
+        }
         physical.put("actualKey", MongoValidationObservationCodec.root(new ValidationRoot("mapping", "out",
                 new ValidationKey(List.of(ValidationKey.Part.number(999))), List.of())).get("key"));
         unreadable(() -> MongoValidationStoredObservation.validate(root, payload, spec));
+    }
+
+    @Test
+    void distinctPhysicalKeysShareTheOriginalComparisonMetadataBudget() throws IOException {
+        var direct = MongoValidationTaskCodec.snapshot(legacyTask(), "cluster").comparison();
+        var example = comparison(direct, ValidationOperatorBinding.Origin.DECLARATION);
+        var mapping = example.mappings().getFirst();
+        var operator = mapping.operator();
+        var field = direct.mappings().getFirst().keys().source().getFirst();
+        var components = new java.util.ArrayList<ValidationKeyBinding.Component>();
+        for (int i = 0; i < ValidationKey.MAX_COMPONENTS; i++) {
+            var segment = "x".repeat(510) + i;
+            components.add(new ValidationKeyBinding.Component(java.util.Collections.nCopies(32, segment),
+                    field.domain(), field.logicalTypes()));
+        }
+        var relations = List.of("one", "two").stream().map(id -> new ValidationOperatorBinding.Relation(id, null,
+                List.of(id), ValidationOperatorBinding.Shape.ARRAY, mapping.source(), List.of(field), List.of(field),
+                List.of(field), List.of(field), HASH, HASH, components)).toList();
+        var large = new ValidationOperatorBinding(operator.source(), operator.target(), operator.comparisonKey(),
+                relations, operator.rules());
+        var selected = new ValidationTaskSpec.Mapping(mapping.mappingId(), mapping.outputKind(), mapping.outputId(),
+                mapping.source(), mapping.target(), null, large);
+        assertThatThrownBy(() -> new ValidationTaskSpec(example.pipelineId(), example.dependencyHashes(),
+                example.mappingRevision(), example.comparisonRulesVersion(), List.of(selected)))
+                .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                    assertThat(failure.code()).isEqualTo(ValidationError.VALUE_LIMIT_EXCEEDED);
+                    assertThat(failure.args()).containsEntry("limit", "validation.specMetadata");
+                });
     }
 
     private static Document unavailable(String state) {

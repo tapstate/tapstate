@@ -77,12 +77,19 @@ final class MongoValidationStoredObservation {
                     if (relation == null && Boolean.TRUE.equals(payload.get("noSourceRow"))) throw unreadable();
                     var identity = sample(document(row, "source"), ValidationRootCheck.Side.SOURCE, reads,
                             relation == null ? mapping.source() : relation.source(),
-                            relation == null ? binding.source().physicalKey() : relation.sourceMemberKey());
-                    if (relation != null && !identity.actualKey().equals(scope.ancestors().getLast().key())) throw unreadable();
+                            relation == null ? binding.source().physicalKey() : relation.sourcePhysicalKey());
+                    if (relation != null) {
+                        var member = scope.ancestors().getLast().key();
+                        if (relation.hasDistinctPhysicalKey()) {
+                            var retained = ValidationValues.ownRow(identity.fields(), SAMPLE_LIMITS);
+                            requireRowKey(retained, relation.sourcePhysicalKey(), identity.identity().actualKey());
+                            requireRowKey(retained, relation.sourceMemberKey(), member);
+                        } else if (!identity.identity().actualKey().equals(member)) throw unreadable();
+                    }
                 }
                 if (row.get("target") != null) {
                     var identity = sample(document(row, "target"), ValidationRootCheck.Side.TARGET, reads, mapping.target(), binding.target().physicalKey());
-                    if (!identity.actualKey().equals(scope.rootKey())) throw unreadable();
+                    if (!identity.identity().actualKey().equals(scope.rootKey())) throw unreadable();
                 }
             }
         }
@@ -147,7 +154,7 @@ final class MongoValidationStoredObservation {
             var side = ValidationRootCheck.Side.valueOf(string(row, "side"));
             if (!reads.contains(side.name() + ":" + string(row, "readId"))) throw unreadable();
             var expectedTable = side == ValidationRootCheck.Side.SOURCE ? relation.source() : mapping.target();
-            var expectedKey = side == ValidationRootCheck.Side.SOURCE ? relation.sourceMemberKey() : binding.target().physicalKey();
+            var expectedKey = side == ValidationRootCheck.Side.SOURCE ? relation.sourcePhysicalKey() : binding.target().physicalKey();
             var identity = physical(document(row, "identity"), expectedTable, expectedKey);
             if (side == ValidationRootCheck.Side.TARGET && !identity.actualKey().equals(root.rootKey())) throw unreadable();
         }
@@ -162,12 +169,21 @@ final class MongoValidationStoredObservation {
         } else if (row.get("logicalType") != null || row.get("value") != null) throw unreadable();
     }
 
-    private static ValidationPhysicalIdentity sample(Document row,ValidationRootCheck.Side side,Set<String> reads,ValidationTaskSpec.Table expected,
+    private static final ValidationValues.Limits SAMPLE_LIMITS = new ValidationValues.Limits(1024 * 1024, 65536, 64);
+    private record Sample(ValidationPhysicalIdentity identity, Map<String, ?> fields) {}
+
+    private static void requireRowKey(ValidationValues.Row row, List<ValidationKeyBinding.Component> components, ValidationKey expected) {
+        var binding = new ValidationKeyBinding("relation", components, Set.of(), SAMPLE_LIMITS);
+        if (!(binding.read(row) instanceof ValidationKeyBinding.Bound bound) || !bound.key().equals(expected)) throw unreadable();
+    }
+
+    @SuppressWarnings("unchecked") // OBJECT decoding constructs maps with string keys.
+    private static Sample sample(Document row,ValidationRootCheck.Side side,Set<String> reads,ValidationTaskSpec.Table expected,
                                List<ValidationKeyBinding.Component> expectedKey){
         fields(row,"identity","readId","row");if(!reads.contains(side.name()+":"+string(row,"readId")))throw unreadable();
         var identity = physical(document(row, "identity"), expected, expectedKey);
-        var value=value(document(row,"row"),0);if(!(value instanceof Map<?,?>))throw unreadable();
-        return identity;
+        var value=value(document(row,"row"),0);if(!(value instanceof Map<?,?> fields))throw unreadable();
+        return new Sample(identity, (Map<String, ?>) fields);
     }
 
     private static ValidationPhysicalIdentity physical(Document id, ValidationTaskSpec.Table expected, List<ValidationKeyBinding.Component> expectedKey) {

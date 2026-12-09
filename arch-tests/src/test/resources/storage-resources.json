@@ -4942,15 +4942,15 @@
     },
     {
       "id": "mongo.config.validation_tasks",
-      "resourceVersion": 3,
-      "proposalVersion": 5,
+      "resourceVersion": 4,
+      "proposalVersion": 6,
       "kind": "COLLECTION",
       "layer": "CONFIG",
       "database": "CONFIG",
       "physicalNames": [
         "validation_tasks"
       ],
-      "responsibility": "Pipeline-bound validation configuration and bounded report-birth permissions. Task row format 2 additionally retains one FULL scheduled-admission high-watermark for the current configuration revision; manual FULL starts preserve it. No request history or per-occurrence rows. Comparison formats 1 and 2 retain their original direct bindings and fingerprints. A separate bounded format 3 holds method-specific ordered physical and derived keys, relationship scopes, and comparison and connector evidence. Compatible readers precede admission of newly authored format 3 records.",
+      "responsibility": "Pipeline-bound validation configuration and bounded report-birth permissions. Task row format 2 additionally retains one FULL scheduled-admission high-watermark for the current configuration revision; manual FULL starts preserve it. No request history or per-occurrence rows. Comparison formats 1 and 2 retain their original direct bindings and fingerprints. A separate bounded format 3 holds method-specific ordered physical and derived keys, relationship scopes, and comparison and connector evidence. Compatible readers precede admission of newly authored format 3 records. An optional bounded relation source physical key is interpreted independently from the embedded comparison member key. The original form with a shared key keeps its fingerprint.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoValidationAdmissionStore",
         "io.tapstate.adapters.mongostore.MongoValidationAdmissionStore$Definitions"
@@ -4969,15 +4969,15 @@
     },
     {
       "id": "mongo.config.validation_reports",
-      "resourceVersion": 2,
-      "proposalVersion": 5,
+      "resourceVersion": 3,
+      "proposalVersion": 6,
       "kind": "COLLECTION",
       "layer": "CONFIG",
       "database": "CONFIG",
       "physicalNames": [
         "validation_reports"
       ],
-      "responsibility": "Original validation report identity, publication epoch, known terminal mirror and retained bounded scope/diagnostic summaries. Only the exact OPEN task permission may create a report; publish never creates one. Per-pair failures are published to the original report and open epoch in the same CONFIG transaction. Stored per-pair diagnostic codes accept both legacy lowercase identifiers and canonical TS product codes with nonzero module and serial components. New product failures retain their canonical code; historical records are neither rewritten nor assigned guessed codes. Report snapshots read comparison formats 1 through 3 with their original fingerprints. The original report snapshot supplies the scope and version for interpreting roots even after the authored definition changes. No new snapshot is admitted for writing during the compatibility phase.",
+      "responsibility": "Original validation report identity, publication epoch, known terminal mirror and retained bounded scope/diagnostic summaries. Only the exact OPEN task permission may create a report; publish never creates one. Per-pair failures are published to the original report and open epoch in the same CONFIG transaction. Stored per-pair diagnostic codes accept both legacy lowercase identifiers and canonical TS product codes with nonzero module and serial components. New product failures retain their canonical code; historical records are neither rewritten nor assigned guessed codes. Report snapshots read comparison formats 1 through 3 with their original fingerprints. The original report snapshot supplies the scope and version for interpreting roots even after the authored definition changes. No new snapshot is admitted for writing during the compatibility phase. Report snapshots retain the independently bound relation physical key when it differs from the embedded member key.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoValidationResultStore",
         "io.tapstate.adapters.mongostore.MongoValidationAdmissionStore"
@@ -4998,15 +4998,15 @@
     },
     {
       "id": "mongo.config.validation_differences",
-      "resourceVersion": 2,
-      "proposalVersion": 3,
+      "resourceVersion": 3,
+      "proposalVersion": 4,
       "kind": "COLLECTION",
       "layer": "CONFIG",
       "database": "CONFIG",
       "physicalNames": [
         "validation_differences"
       ],
-      "responsibility": "Complete atomic root observations for an original report, including typed physical identity, bounded findings/samples and latest repair or read-only annotations. Root payload format 2 records scoped ancestor and member evidence, typed comparison operands and explicit availability states. A declared derived root may lack a physical source row; this is distinct from an omitted optional sample. Existing format 1 retains its original interpretation. Compatible readers recognize both payload versions before new-format publication is enabled.",
+      "responsibility": "Complete atomic root observations for an original report, including typed physical identity, bounded findings/samples and latest repair or read-only annotations. Root payload format 2 records scoped ancestor and member evidence, typed comparison operands and explicit availability states. A declared derived root may lack a physical source row; this is distinct from an omitted optional sample. Existing format 1 retains its original interpretation. Compatible readers recognize both payload versions before new-format publication is enabled. Samples with different physical and embedded member keys are verified against both original bindings and the retained source row.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoValidationResultStore"
       ],
@@ -5024,15 +5024,15 @@
     },
     {
       "id": "mongo.cache.validation_runs",
-      "resourceVersion": 3,
-      "proposalVersion": 4,
+      "resourceVersion": 4,
+      "proposalVersion": 5,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "validation_runs"
       ],
-      "responsibility": "Original validation runs and Pipeline owner/counting control, task-mode slots and problem-limit latch, with separate immutable run identities and six execution states. No business rows, pending keys or resumable checkpoints. Birth/control/run identities retain independent CONFIG generation/preparation. One current Pipeline root also arbitrates PREPARED/CANCELLED/RETIRED first-birth outcomes and the closing gate; no production pipelineScope authorizes it. Immutable run snapshots read bounded comparison formats 1 through 3. Retirement and recovery retain the original fenced run identity and fingerprint. The compatibility phase does not create runs with a new-format snapshot.",
+      "responsibility": "Original validation runs and Pipeline owner/counting control, task-mode slots and problem-limit latch, with separate immutable run identities and six execution states. No business rows, pending keys or resumable checkpoints. Birth/control/run identities retain independent CONFIG generation/preparation. One current Pipeline root also arbitrates PREPARED/CANCELLED/RETIRED first-birth outcomes and the closing gate; no production pipelineScope authorizes it. Immutable run snapshots read bounded comparison formats 1 through 3. Retirement and recovery retain the original fenced run identity and fingerprint. The compatibility phase does not create runs with a new-format snapshot. Run snapshots also retain the independently bound relation physical identity when it differs from the member key.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoValidationControlStore",
         "io.tapstate.adapters.mongostore.MongoValidationCachePreparations"

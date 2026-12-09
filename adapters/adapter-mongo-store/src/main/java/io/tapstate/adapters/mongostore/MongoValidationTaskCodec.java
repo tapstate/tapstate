@@ -216,14 +216,20 @@ final class MongoValidationTaskCodec {
         return new Document("source", side(binding.source())).append("target", side(binding.target()))
                 .append("comparisonKey", binding.comparisonKey().stream().map(component -> new Document("origin", component.origin().name())
                         .append("stepId", component.stepId()).append("binding", keys(List.of(component.binding())).getFirst())).toList())
-                .append("relations", binding.relations().stream().map(relation -> new Document("id", relation.id())
+                .append("relations", binding.relations().stream().map(MongoValidationTaskCodec::relation).toList())
+                .append("rules", binding.rules().stream().map(rule -> new Document("stepId", rule.stepId())
+                        .append("kind", rule.kind()).append("version", rule.version()).append("digest", rule.digest())).toList());
+    }
+
+    private static Document relation(ValidationOperatorBinding.Relation relation) {
+        var entry = new Document("id", relation.id())
                         .append("parentId", relation.parentId()).append("path", relation.path()).append("shape", relation.shape().name())
                         .append("source", table(relation.source())).append("parentKey", keys(relation.parentKey()))
                         .append("lookupKey", keys(relation.lookupKey())).append("sourceMemberKey", keys(relation.sourceMemberKey()))
                         .append("targetMemberKey", keys(relation.targetMemberKey())).append("artifactHash", relation.artifactHash())
-                        .append("capabilityHash", relation.capabilityHash())).toList())
-                .append("rules", binding.rules().stream().map(rule -> new Document("stepId", rule.stepId())
-                        .append("kind", rule.kind()).append("version", rule.version()).append("digest", rule.digest())).toList());
+                        .append("capabilityHash", relation.capabilityHash());
+        if (relation.hasDistinctPhysicalKey()) entry.append("sourcePhysicalKey", keys(relation.sourcePhysicalKey()));
+        return entry;
     }
 
     private static ValidationOperatorBinding operator(Document value) {
@@ -234,7 +240,8 @@ final class MongoValidationTaskCodec {
                 .map(entry -> new ValidationOperatorBinding.Relation(entry.getString("id"), entry.getString("parentId"), strings(entry, "path", 32),
                         ValidationOperatorBinding.Shape.valueOf(entry.getString("shape")), table(entry.get("source", Document.class)),
                         keys(entry, "parentKey"), keys(entry, "lookupKey"), keys(entry, "sourceMemberKey"), keys(entry, "targetMemberKey"),
-                        entry.getString("artifactHash"), entry.getString("capabilityHash"))).toList();
+                        entry.getString("artifactHash"), entry.getString("capabilityHash"),
+                        keys(entry, entry.containsKey("sourcePhysicalKey") ? "sourcePhysicalKey" : "sourceMemberKey"))).toList();
         var rules = documents(value, "rules", ValidationOperatorBinding.MAX_RULES).stream()
                 .map(entry -> new ValidationOperatorBinding.Rule(entry.getString("stepId"), entry.getString("kind"),
                         entry.getString("version"), entry.getString("digest"))).toList();

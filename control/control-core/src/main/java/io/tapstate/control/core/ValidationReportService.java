@@ -24,7 +24,7 @@ public final class ValidationReportService {
     public record ReadStrategy(String strategy,List<Component> physicalKey,String artifactHash,String capabilityHash) {}
     public record DerivedComponent(String origin,String stepId,Component binding) {}
     public record Relation(String id,String parentId,List<String> path,String shape,Table source,
-            List<Component> parentKey,List<Component> lookupKey,List<Component> sourceMemberKey,List<Component> targetMemberKey,
+            List<Component> parentKey,List<Component> lookupKey,List<Component> sourceMemberKey,List<Component> targetMemberKey,List<Component> sourcePhysicalKey,
             String artifactHash,String capabilityHash) {}
     public record Rule(String stepId,String kind,String version,String digest) {}
     public record Operator(ReadStrategy source,ReadStrategy target,List<DerivedComponent> comparisonKey,
@@ -113,7 +113,7 @@ public final class ValidationReportService {
     private static Operator operator(ValidationOperatorBinding value){
         var key=value.comparisonKey().stream().map(c->new DerivedComponent(c.origin().name(),c.stepId(),component(c.binding()))).toList();
         var relations=value.relations().stream().map(r->new Relation(r.id(),r.parentId(),r.path(),r.shape().name(),table(r.source()),
-                components(r.parentKey()),components(r.lookupKey()),components(r.sourceMemberKey()),components(r.targetMemberKey()),
+                components(r.parentKey()),components(r.lookupKey()),components(r.sourceMemberKey()),components(r.targetMemberKey()),components(r.sourcePhysicalKey()),
                 r.artifactHash(),r.capabilityHash())).toList();
         var rules=value.rules().stream().map(r->new Rule(r.stepId(),r.kind(),r.version(),r.digest())).toList();
         return new Operator(strategy(value.source()),strategy(value.target()),key,relations,rules);

@@ -46,7 +46,18 @@ public record ValidationOperatorBinding(Side source, Side target, List<Component
     public record Relation(String id, String parentId, List<String> path, Shape shape,
                            ValidationTaskSpec.Table source, List<ValidationKeyBinding.Component> parentKey,
                            List<ValidationKeyBinding.Component> lookupKey, List<ValidationKeyBinding.Component> sourceMemberKey,
-                           List<ValidationKeyBinding.Component> targetMemberKey, String artifactHash, String capabilityHash) {
+                           List<ValidationKeyBinding.Component> targetMemberKey, String artifactHash, String capabilityHash,
+                           List<ValidationKeyBinding.Component> sourcePhysicalKey) {
+        public Relation(String id, String parentId, List<String> path, Shape shape, ValidationTaskSpec.Table source,
+                        List<ValidationKeyBinding.Component> parentKey, List<ValidationKeyBinding.Component> lookupKey,
+                        List<ValidationKeyBinding.Component> sourceMemberKey, List<ValidationKeyBinding.Component> targetMemberKey,
+                        String artifactHash, String capabilityHash) {
+            this(id, parentId, path, shape, source, parentKey, lookupKey, sourceMemberKey, targetMemberKey,
+                    artifactHash, capabilityHash, sourceMemberKey);
+        }
+        public boolean hasDistinctPhysicalKey() {
+            return !sourcePhysicalKey.equals(sourceMemberKey);
+        }
         public Relation {
             ValidationError.identifier(id, "spec.operator.relation");
             if (parentId != null) ValidationError.identifier(parentId, "spec.operator.parent");
@@ -58,6 +69,7 @@ public record ValidationOperatorBinding(Side source, Side target, List<Component
             parentKey = key(parentKey, true);
             lookupKey = key(lookupKey, true);
             sourceMemberKey = key(sourceMemberKey, false);
+            sourcePhysicalKey = key(sourcePhysicalKey, !sourceMemberKey.equals(sourcePhysicalKey));
             targetMemberKey = key(targetMemberKey, false);
             compatible(parentKey, lookupKey);
             compatible(sourceMemberKey, targetMemberKey);
@@ -135,6 +147,17 @@ public record ValidationOperatorBinding(Side source, Side target, List<Component
             text(output, rule.kind());
             text(output, rule.version());
             text(output, rule.digest());
+        }
+    }
+
+    void writeDistinctPhysicalKeys(DataOutputStream output, String mappingId) throws IOException {
+        for (var relation : relations) {
+            if (relation.hasDistinctPhysicalKey()) {
+                text(output, "relation-source-physical-key-v1");
+                text(output, mappingId);
+                text(output, relation.id());
+                keys(output, relation.sourcePhysicalKey());
+            }
         }
     }
 

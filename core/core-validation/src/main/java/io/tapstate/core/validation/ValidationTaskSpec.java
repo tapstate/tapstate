@@ -139,7 +139,7 @@ public record ValidationTaskSpec(String pipelineId, Map<String, String> dependen
                     if (!dependencyHashes.containsKey(relation.source().sourceId()))
                         throw ValidationError.invalid("spec.operator.unpinnedSource");
                 }
-                bytes += operatorBytes(mapping.operator());
+                bytes += operatorBytes(mapping);
             }
             if (bytes > MAX_METADATA_BYTES) throw limit();
         }
@@ -200,6 +200,9 @@ public record ValidationTaskSpec(String pipelineId, Map<String, String> dependen
                         if (mapping.operator() != null) mapping.operator().write(data);
                     }
                 }
+                for (var mapping : mappings) {
+                    if (mapping.operator() != null) mapping.operator().writeDistinctPhysicalKeys(data, mapping.mappingId());
+                }
             }
             return HexFormat.of().formatHex(digest.digest());
         } catch (NoSuchAlgorithmException | IOException impossible) { throw new IllegalStateException("validation fingerprint could not be encoded", impossible); }
@@ -225,14 +228,15 @@ public record ValidationTaskSpec(String pipelineId, Map<String, String> dependen
         if (value == null) { data.writeInt(-1); return; }
         var bytes = value.getBytes(StandardCharsets.UTF_8); data.writeInt(bytes.length); data.write(bytes);
     }
-    private static long operatorBytes(ValidationOperatorBinding binding) {
+    private static long operatorBytes(Mapping mapping) {
         var counter = new OutputStream() {
             long bytes;
             @Override public void write(int value) { bytes++; }
             @Override public void write(byte[] value, int offset, int length) { bytes += length; }
         };
         try (var data = new DataOutputStream(counter)) {
-            binding.write(data);
+            mapping.operator().write(data);
+            mapping.operator().writeDistinctPhysicalKeys(data, mapping.mappingId());
             return counter.bytes;
         } catch (IOException impossible) {
             throw new IllegalStateException("validation binding could not be counted", impossible);
