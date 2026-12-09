@@ -3,6 +3,7 @@ package io.tapstate.e2e;
 import io.tapstate.app.Bootstrap;
 import io.tapstate.app.IsolatedConnectionDiagnostics;
 import io.tapstate.app.ObservationWorkerFixture;
+import io.tapstate.core.lifecycle.RateSample;
 import io.tapstate.runtime.engine.nest.NestOutputReplay;
 import io.tapstate.runtime.scheduler.LifecycleActuator;
 import io.tapstate.spi.store.OperatorPlacement;
@@ -448,6 +449,11 @@ final class InProcessServer implements ServerHandle {
     void rejectInitialLoadSample(PipelineIntentScope scope, WorkloadClaimFence claim, Runnable beforeRejection) {
         ObservationWorkerFixture.rejectInitialLoadSample(refreshedContexts.stream()
                 .filter(owner -> owner.isActive() && belongsToThisServer(owner)).toList(), scope, claim, beforeRejection);
+    }
+
+    void offerInitialLoadSample(PipelineIntentScope scope, WorkloadClaimFence claim, RateSample sample) {
+        ObservationWorkerFixture.offerInitialLoadSample(refreshedContexts.stream()
+                .filter(owner -> owner.isActive() && belongsToThisServer(owner)).toList(), scope, claim, sample);
     }
 
     void awaitStopWorkerIdle(String pipeline) {

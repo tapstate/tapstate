@@ -24,12 +24,23 @@ record RemotePipeline(
         String measuredAt,
         List<String> measuredFrom,
         List<String> awaitingRebalance,
-        List<RemoteVertex> vertices) {
+        List<RemoteVertex> vertices,
+        List<String> participating,
+        String participationSource,
+        Long executionGeneration,
+        RemoteClusterDetails.QueueItem recovery) {
+
+    RemotePipeline(String pipelineId, RemoteClaim controllerClaim, List<RemoteClaim> captureClaims,
+            String measuredAt, List<String> measuredFrom, List<String> awaitingRebalance, List<RemoteVertex> vertices) {
+        this(pipelineId, controllerClaim, captureClaims, measuredAt, measuredFrom, awaitingRebalance, vertices,
+                null, null, null, null);
+    }
 
     RemotePipeline {
         captureClaims = List.copyOf(captureClaims);
         measuredFrom = List.copyOf(measuredFrom);
         awaitingRebalance = List.copyOf(awaitingRebalance);
         vertices = List.copyOf(vertices);
+        if (participating != null) participating = List.copyOf(participating);
     }
 }

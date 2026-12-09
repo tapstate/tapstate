@@ -246,6 +246,36 @@ class ScopedPipelineCaptureCoordinatorTest {
             assertThat(sample.positions()).contains(Map.of("orders", "cdc-target-confirmed"));
         }
     }
+
+    @Test void aRemoteSharedSourceProvesReadinessThroughItsOriginalDurableCaptureFence() {
+        try (var f = new Fixture(ReadMode.CDC_ONLY)) {
+            var run = f.coordinator.forRun(SCOPE, PIPELINE, ORIGINAL);
+            run.startCapture("flow", f.snapshot(), f.models());
+            var chains = f.sources.srs(BUSINESS, () -> {}).chains();
+            var remote = WorkloadClaimFence.from(f.capture);
+
+            assertThat(run.recoveryStreams("flow")).containsExactly("orders");
+            assertThat(run.recoverySourcesAccepted("flow")).isFalse();
+            when(chains.hasAcceptedPosition(SHARED_CHAIN, remote)).thenReturn(true);
+
+            assertThat(run.recoverySourcesAccepted("flow")).isTrue();
+            verify(chains, times(2)).hasAcceptedPosition(SHARED_CHAIN, remote);
+        }
+    }
+
+    @Test void aLocalSharedTailNeedsAPositionEvenWhenItAlreadyHasAnActiveHandle() {
+        try (var f = new Fixture(ReadMode.SNAPSHOT_AND_CDC)) {
+            var owned = ownedShared(f);
+            var listener = owned.tail().health().recording(mock(CaptureListener.class));
+            assertThat(owned.run().recoveryStreams("flow")).containsExactly("orders");
+
+            listener.onBatch(List.of(), Optional.empty());
+            assertThat(owned.run().recoverySourcesAccepted("flow")).isFalse();
+            listener.onBatch(List.of(), Optional.of(new SourcePosition("original-seam")));
+
+            assertThat(owned.run().recoverySourcesAccepted("flow")).isTrue();
+        }
+    }
     @ParameterizedTest @ValueSource(booleans = {false, true})
     void healthyMaintenanceNeverChecksRemoteAuthorizationUnderTheCoordinatorMonitor(boolean localOwner) throws Exception {
         try (var f = new Fixture(ReadMode.SNAPSHOT_AND_CDC)) {
@@ -408,6 +438,8 @@ class ScopedPipelineCaptureCoordinatorTest {
             }).when(f.runtime).beginSnapshotOnly(any(), anyLong(), any(), any(), any());
             var run = f.coordinator.forRun(SCOPE, PIPELINE, ORIGINAL);
             run.startCapture("flow", f.snapshot(), f.models());
+            assertThat(run.recoveryStreams("flow")).isEmpty();
+            assertThat(run.recoverySourcesAccepted("flow")).isFalse();
             assertThatThrownBy(() -> run.validationRoute("input", "orders")).isInstanceOf(TapstateException.class);
             assertThat(physical.get().awaitLoaded(Duration.ofSeconds(3))).isTrue();
             assertThat(physical.get().failure()).isEmpty();
@@ -490,7 +522,7 @@ class ScopedPipelineCaptureCoordinatorTest {
             var plans = mock(ExecutionPlanRecorder.class);
             var ports = new ScopedEngineLifecycleActuator.Ports((manifest, capacities, roster, guard) -> {},
                     ignored -> {}, (stopped, manifest) -> {}, (fixed, command) -> plans,
-                    ignored -> false, null, readiness::closeOriginalCapture);
+                    ignored -> false, null, null, null, ignored -> false, readiness::closeOriginalCapture);
             var actuator = new ScopedEngineLifecycleActuator(pass, engine, mock(DagSource.class), local,
                     ownership, "cache", ConnectorReadiness.NONE, Clock.systemUTC(), ports,
                     new ScopedEngineLifecycleActuator.Submissions());

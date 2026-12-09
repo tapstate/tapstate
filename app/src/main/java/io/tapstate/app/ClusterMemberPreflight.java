@@ -184,6 +184,26 @@ final class ClusterMemberPreflight {
         return new Identity(identity.clusterId(), identity.nodeId(), identity.controlUrl(), attempt.claim());
     }
 
+    static Identity reserveProfile(Identity identity, ClusterProperties cluster, ClusterIdentityStore identities,
+            WorkloadClaimStore claims, String bootId, io.tapstate.spi.store.ClusterExecutionProfile profile) {
+        if (identities == null || claims == null)
+            throw new TapstateException(BootError.COORDINATION_STORE_REQUIRED, Map.of(), null);
+        var stored = identities.find().orElseThrow(() -> new TapstateException(BootError.CLUSTER_ID_REQUIRED, Map.of(), null));
+        if (!stored.clusterId().equals(identity.clusterId())) throw new TapstateException(BootError.CLUSTER_ID_MISMATCH,
+                Map.of("configured", identity.clusterId(), "stored", stored.clusterId()), null);
+        var owner = new WorkloadOwner(identity.nodeId(), bootId);
+        var key = new WorkloadClaimKey(identity.clusterId(), WorkloadClaimType.NODE_SESSION, identity.nodeId());
+        var admission = claims.acquireClusterNode(key, owner, profile, cluster.getNodeSessionTtl()).orElseThrow(() -> {
+            org.slf4j.LoggerFactory.getLogger(ClusterMemberPreflight.class).warn(
+                    "Execution profile {} cannot join cluster {} while the previous profile retains authorization.",
+                    profile.hash(), identity.clusterId());
+            return new TapstateException(BootError.CLUSTER_PROFILE_INVALID, Map.of(), null);
+        });
+        if (!admission.attempt().acquired()) throw new TapstateException(BootError.NODE_ID_IN_USE, Map.of("nodeId", identity.nodeId()), null);
+        return new Identity(identity.clusterId(), identity.nodeId(), identity.controlUrl(), admission.attempt().claim(),
+                admission.generation(), admission.hash());
+    }
+
     /** Ordinary single-node startup cannot repair a missing configuration identity. */
     static Identity reserveExisting(Identity identity, ClusterProperties cluster, ClusterIdentityStore identities,
                                      WorkloadClaimStore claims, String bootId) {
@@ -255,7 +275,12 @@ final class ClusterMemberPreflight {
         }
     }
 
-    record Identity(String clusterId, String nodeId, URI controlUrl, WorkloadClaim nodeSession) {
+    record Identity(String clusterId, String nodeId, URI controlUrl, WorkloadClaim nodeSession,
+            long profileGeneration, String profileHash) {
+
+        Identity(String clusterId, String nodeId, URI controlUrl, WorkloadClaim nodeSession) {
+            this(clusterId, nodeId, controlUrl, nodeSession, 0, null);
+        }
 
         Identity(String clusterId, String nodeId, URI controlUrl) {
             this(clusterId, nodeId, controlUrl, null);

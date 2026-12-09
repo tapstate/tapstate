@@ -46,7 +46,8 @@ class AReplStreamCanBeCancelledDuringUpgradeIT {
             var repl = new Repl(commandLine, workspace, client);
             URI member = URI.create("http://127.0.0.1:" + peer.getAddress().getPort());
             repl.session().connect(List.of(member), member);
-            repl.session().authenticate("loopback-token", "operator", null, List.of(member));
+            repl.session().authenticate("loopback-token", "operator", null, List.of(member),
+                    "urn:tapstate:cluster:loopback");
 
             var dispatch = caller.submit(() -> repl.dispatch("logs pl1 --follow"));
             try {

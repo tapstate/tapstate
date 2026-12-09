@@ -118,6 +118,12 @@
     },
     {
       "module": "adapters/adapter-mongo-store",
+      "class": "io.tapstate.adapters.mongostore.MongoCacheClusterHistoryIT",
+      "nightly": "basic",
+      "reason": "R-BASIC: Prepared Cluster recovery history must refuse a missing Pipeline root without recreating it."
+    },
+    {
+      "module": "adapters/adapter-mongo-store",
       "class": "io.tapstate.adapters.mongostore.MongoCacheClusterMembershipStoreIT",
       "nightly": "feature",
       "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. onlyKnownGenesisIsEmptyAndReadOnlyViewsCannotTurnItIntoACommittedMembership, aMembershipReadExhaustsItsRetryBudgetBeforeTheHttpCallerDeadline"
@@ -139,6 +145,12 @@
       "class": "io.tapstate.adapters.mongostore.MongoCacheDomainIT",
       "nightly": "feature",
       "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. requestAuthenticationUsesOneSnapshotAndRejectsChangedGenerationOrSchema, connectivityAndOrdinaryLoadNeverInitializeAnEmptyCache"
+    },
+    {
+      "module": "adapters/adapter-mongo-store",
+      "class": "io.tapstate.adapters.mongostore.MongoCacheHistoryResetIT",
+      "nightly": "basic",
+      "reason": "R-BASIC: Original CACHE writers must lose their authority at the sealed replacement and a substituted physical namespace must refuse retirement."
     },
     {
       "module": "adapters/adapter-mongo-store",
@@ -1201,6 +1213,12 @@
       "class": "io.tapstate.app.NativeAlertManagementIT",
       "nightly": "feature",
       "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. originalNativeHumanSessionOwnsAlertAuthoringWithoutCallerSelectedScope"
+    },
+    {
+      "module": "app",
+      "class": "io.tapstate.app.ClusterProjectionReadBudgetIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: L3/F-DESIGN under 2026-12-03-r1. Authenticated recovery projection and CLI parity across real HTTP endpoints, with bounded Mongo enrichment by returned Pipeline scope."
     },
     {
       "module": "app",
@@ -2434,6 +2452,24 @@
     },
     {
       "module": "e2e",
+      "class": "io.tapstate.e2e.ColdClusterRecoveryIT",
+      "nightly": "feature",
+      "reason": "F-DESIGN L3: A complete cluster restart resumes retained positions, handles interrupted or unpositioned starts, and preserves stopped pipelines. Expired source positions fail while healthy pipelines continue."
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.ColdClusterUpgradeIT",
+      "nightly": "feature",
+      "reason": "F-COLLAB L3: The fixed published installation follows the same takeover contract after offline upgrade as after a whole-cluster restart."
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.ColdRecoveryStartupAuthorityIT",
+      "nightly": "feature",
+      "reason": "F-COLLAB L3: Real member processes never reissue a consumed cold-start authority and retain the sole permit across a coordinator handoff until the original startup is proved."
+    },
+    {
+      "module": "e2e",
       "class": "io.tapstate.e2e.ColdViewsConnectorLoadingIT",
       "nightly": "feature",
       "reason": "R-FEATURE: Exercises first use of a cold Atlas connector, checks private dependency loading and verifies live View statistics after an insert."
@@ -2695,6 +2731,12 @@
       "class": "io.tapstate.e2e.McpOnlineControlIT",
       "nightly": "feature",
       "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. readinessProbeTimesOutWhenPeerDoesNotRespond, sourceDraftOverStdioCannotReadAnExistingSourceSecretOrWriteAnArtifact"
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.MemberLossRebuildsPipelinesOneAtATimeIT",
+      "nightly": "feature",
+      "reason": "F-COLLAB L3: Three native executions resume their distinct durable positions after a member kill, pause below quorum, and continue past a capacity refusal."
     },
     {
       "module": "e2e",

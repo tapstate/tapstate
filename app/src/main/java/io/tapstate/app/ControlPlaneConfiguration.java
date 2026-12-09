@@ -254,13 +254,14 @@ class ControlPlaneConfiguration {
             ObjectProvider<HazelcastInstance> member,
             ObjectProvider<ClusterMembershipStore> membership,
             ClusterPipelineTopologyService pipelines,
-            ClusterProperties clusterProperties) {
+            ClusterProperties clusterProperties,
+            ObjectProvider<io.tapstate.spi.store.ClusterCapacityStore> capacity) {
         HazelcastInstance engine = member.getIfAvailable();
         return new ClusterTopologyService(
                 engine == null ? LiveClusterMembers.none() : new HazelcastLiveClusterMembers(engine),
                 membership.getIfAvailable(),
                 pipelines,
-                clusterProperties.getId());
+                clusterProperties.getId(), capacity.getIfAvailable());
     }
 
     /**
@@ -276,7 +277,8 @@ class ControlPlaneConfiguration {
             ObjectProvider<HazelcastInstance> member,
             ObjectProvider<WorkloadClaimStore> claims,
             StorePort storePort,
-            ClusterProperties clusterProperties) {
+            ClusterProperties clusterProperties,
+            ObjectProvider<io.tapstate.spi.store.ClusterRecoveryStore> recovery) {
         HazelcastInstance engine = member.getIfAvailable();
         return new ClusterPipelineTopologyService(
                 engine == null ? LivePipelineRuns.none() : new HazelcastLivePipelineRuns(engine),
@@ -284,7 +286,8 @@ class ControlPlaneConfiguration {
                 claims.getIfAvailable(),
                 storePort.desired(),
                 clusterProperties.getId(),
-                executionPlans(engine));
+                executionPlans(engine),
+                clusterProperties.getProfile() == ClusterProperties.Profile.SINGLE ? null : recovery.getIfAvailable());
     }
 
     /**
@@ -892,8 +895,14 @@ class ControlPlaneConfiguration {
             ArtifactQueryService artifactQueryService, StorePort storePort, ObjectProvider<HazelcastInstance> member,
             ObjectProvider<io.tapstate.control.core.PipelineStatusDiagnostics> diagnostics) {
         HazelcastInstance engine = member.getIfAvailable();
-        return new PipelineObservationQueryService(artifactQueryService, storePort.observations(),
-                executionPlans(engine), dataMembers(engine), diagnostics.getIfAvailable(() -> io.tapstate.control.core.PipelineStatusDiagnostics.NONE));
+        var observations = storePort.observations();
+        var statusDiagnostics = diagnostics.getIfAvailable(() -> io.tapstate.control.core.PipelineStatusDiagnostics.NONE);
+        if (storePort instanceof ThreeLayerStorePort scoped) {
+            return new PipelineObservationQueryService(artifactQueryService, observations,
+                    executionPlans(engine), dataMembers(engine), statusDiagnostics, Clock.systemUTC(), scoped::readSnapshot);
+        }
+        return new PipelineObservationQueryService(artifactQueryService, observations,
+                executionPlans(engine), dataMembers(engine), statusDiagnostics);
     }
 
     @Bean

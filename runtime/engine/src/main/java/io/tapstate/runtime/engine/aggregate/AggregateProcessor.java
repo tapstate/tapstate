@@ -239,6 +239,12 @@ public final class AggregateProcessor extends AbstractProcessor implements Stage
     /** How many entries of one group a check or a repair holds in memory; a larger group is inconclusive. */
     static final int AUDIT_ENTRIES = 50_000;
 
+    public static io.tapstate.runtime.engine.VertexBufferBound bufferBound() {
+        // Repair holds one capped group's audit at a time, one capped findings/result page, and
+        // a batch's before/after membership changes plus their group outcomes and queued rows.
+        return new io.tapstate.runtime.engine.VertexBufferBound(4L * AUDIT_ENTRIES + 4L * AggregateRequests.MAX_GROUPS + 2, 16, true);
+    }
+
     /**
      * Answers one waiting check or repair. It runs where events are applied and between two drains, so
      * the groups it reads are not being written, and what a repair sends on is queued behind everything

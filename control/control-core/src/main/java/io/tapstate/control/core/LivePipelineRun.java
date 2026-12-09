@@ -1,5 +1,6 @@
 package io.tapstate.control.core;
 
+import io.tapstate.spi.store.PipelineIntentScope;
 import java.time.Instant;
 import java.util.List;
 import java.util.Objects;
@@ -28,7 +29,15 @@ public record LivePipelineRun(
         String executionId,
         Instant measuredAt,
         Set<String> measuredFrom,
-        List<LivePipelineVertex> vertices) {
+        List<LivePipelineVertex> vertices,
+        PipelineIntentScope scope,
+        Long claimGeneration,
+        Long executionGeneration) {
+
+    public LivePipelineRun(String pipelineId, String executionId, Instant measuredAt, Set<String> measuredFrom,
+            List<LivePipelineVertex> vertices) {
+        this(pipelineId, executionId, measuredAt, measuredFrom, vertices, null, null, null);
+    }
 
     public LivePipelineRun {
         pipelineId = Objects.requireNonNull(pipelineId, "pipelineId");

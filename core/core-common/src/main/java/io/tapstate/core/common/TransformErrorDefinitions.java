@@ -23,6 +23,8 @@ public final class TransformErrorDefinitions {
             DEFINITIONS.define(7, Severity.ERROR, Set.of("path", "detail"));
     public static final ProductErrorDefinition UNWIND_ROWS_SHARE_A_KEY =
             DEFINITIONS.define(8, Severity.WARNING, Set.of("path", "key"));
+    public static final ProductErrorDefinition ROW_EXPANSION_LIMIT =
+            DEFINITIONS.define(9, Severity.ERROR, Set.of("limit"));
 
     private TransformErrorDefinitions() {}
 

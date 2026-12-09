@@ -2,6 +2,8 @@ package io.tapstate.runtime.scheduler;
 
 import io.tapstate.core.lifecycle.DeliveryReading;
 import java.util.Optional;
+import io.tapstate.core.lifecycle.CheckpointDoc;
+import io.tapstate.spi.store.PendingPipelineResume;
 import io.tapstate.spi.store.WorkloadClaimFence;
 
 /**
@@ -22,6 +24,16 @@ public interface LifecycleActuator {
         return null;
     }
 
+    default Optional<PendingPipelineResume> prepareResume(CheckpointDoc paused) { return Optional.empty(); }
+
+    enum ResumeProgress { WAITING, PROVED, YIELD }
+
+    /** Applies a persisted resume without replacing a still-unresolved allocated execution. */
+    default ResumeProgress continueResume(PendingPipelineResume resume) { return ResumeProgress.YIELD; }
+
+    /** Continues an accepted stamped start when its predecessor still carries the recorded job. */
+    default boolean continueStampedStart(CheckpointDoc accepted) { return false; }
+
     record SourceRecovery(io.tapstate.core.common.FailureFact failure) {}
 
     /** Handles a recoverable source exit while the original running intent remains current. */
@@ -32,6 +44,12 @@ public interface LifecycleActuator {
 
     /** Begins a fresh run of the pipeline: submits its topology as the pipeline's one job. */
     void start(String pipelineId);
+
+    /** False while the durable request still awaits a permit or a usable start plan. */
+    default boolean startRecovery(String pipelineId) {
+        start(pipelineId);
+        return true;
+    }
 
     /** Holds the pipeline's running job so it can be resumed later. */
     void pause(String pipelineId);
