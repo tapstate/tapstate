@@ -123,6 +123,11 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         var failure = sourceLogFailures.get(source);
         return failure != null && capture.equals(failure.capture()) ? failure : null;
     }
+    synchronized boolean isSourceLogAttached(String source, String capture) {
+        var owner = owners.get(capture);
+        return owner != null && owner.sourceDemand.containsKey(source);
+    }
+
     private final Map<DirectRetryKey, DirectRetry> directRetries = new ConcurrentHashMap<>();
 
     ScopedPipelineCaptureCoordinator withReadRetries(Function<String, RetryPolicy> policies) {

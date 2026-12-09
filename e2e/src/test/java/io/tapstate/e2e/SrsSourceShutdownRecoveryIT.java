@@ -139,8 +139,15 @@ class SrsSourceShutdownRecoveryIT {
             assertThat(fixture.documents.chain(chain)).containsEntry("captureId", capture)
                     .containsEntry("epoch", original.getLong("epoch")).containsEntry("captureFence", original.get("captureFence"));
             assertThat(control.state(pipeline(b))).contains(PipelineState.RUNNING);
+            Await.until("the disabled Source to detach while its peer keeps the shared log running", WAIT,
+                    () -> "STOPPED".equals(control.srsDetails(SOURCE, "").get("logState")),
+                    () -> control.srsDetails(SOURCE, "") + " " + control.srsDetails(peer, ""));
+            assertThat(control.srsDetails(peer, "")).containsEntry("logState", "RUNNING");
 
             ok(logs(control, fixture, true));
+            Await.until("the detached Source to rejoin the shared log", WAIT,
+                    () -> "RUNNING".equals(control.srsDetails(SOURCE, "").get("logState")),
+                    () -> control.srsDetails(SOURCE, "").toString());
             var kept = fixture.confirmed(chain);
             control.lifecycle(pipeline(a), LifecycleVerb.RESUME);
             Await.until("A to consume the peer's retained marker and advance its original ACK", WAIT,

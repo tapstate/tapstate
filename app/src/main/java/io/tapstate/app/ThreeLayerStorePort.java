@@ -449,6 +449,11 @@ final class ThreeLayerStorePort implements StorePort {
         return coordinator == null ? null : coordinator.logFailure(source, capture);
     }
 
+    boolean isSourceLogAttached(String source, String capture) {
+        var coordinator = srsCapture;
+        return coordinator != null && coordinator.isSourceLogAttached(source, capture);
+    }
+
     @Override public SrsManagementViews srsManagement() {
         active();
         return new NativeSrsManagement(configuration, bound, this, this::active, this::metadataStores, srsReplicas);

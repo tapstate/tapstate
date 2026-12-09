@@ -35,25 +35,46 @@ final class NativeSrsManagement implements SrsManagementViews {
     }
 
     @Override public List<Source> sources(int offset, int limit) {
-        return port.artifacts().list().stream().filter(SourceResource.class::isInstance).map(SourceResource.class::cast)
-                .sorted(Comparator.comparing(SourceResource::id)).skip(offset).limit(limit).map(this::summary).toList();
+        var sources = savedSources();
+        var enabledCaptures = enabledCaptures(sources);
+        return sources.stream().sorted(Comparator.comparing(SourceResource::id)).skip(offset).limit(limit)
+                .map(source -> summary(source, () -> enabledCaptures)).toList();
     }
 
-    @Override public Optional<Source> source(String id) { return saved(id).map(this::summary); }
+    @Override public Optional<Source> source(String id) {
+        return saved(id).map(source -> summary(source, () -> enabledCaptures(savedSources())));
+    }
 
-    private Source summary(SourceResource saved) {
+    private List<SourceResource> savedSources() {
+        return port.artifacts().list().stream().filter(SourceResource.class::isInstance)
+                .map(SourceResource.class::cast).toList();
+    }
+
+    private static Set<String> enabledCaptures(List<SourceResource> sources) {
+        return sources.stream().filter(NativeSrsManagement::logsEnabled).map(NativeSrsManagement::canonicalCapture)
+                .collect(java.util.stream.Collectors.toUnmodifiableSet());
+    }
+
+    private static boolean logsEnabled(SourceResource source) {
+        return source.srsEnabled() && (source.mode() == SourceMode.CDC
+                || source.mode() == null && source.srs() != null && Boolean.TRUE.equals(source.srs().enabled()));
+    }
+
+    private Source summary(SourceResource saved, Supplier<Set<String>> enabledCaptures) {
         String captureId = canonicalCapture(saved);
         var capture = preparation(saved, captureId);
         var running = capture.flatMap(value -> port.workloadClaims().read(
                         new WorkloadClaimKey(scope().clusterId(), WorkloadClaimType.CAPTURE, value.captureId())))
                 .filter(value -> !value.leaseRemaining().isZero() && !value.leaseRemaining().isNegative());
-        boolean enabled = saved.srsEnabled() && (saved.mode() == SourceMode.CDC
-                || saved.mode() == null && saved.srs() != null && Boolean.TRUE.equals(saved.srs().enabled()));
+        boolean enabled = logsEnabled(saved);
         var chain = capture.flatMap(value -> srs.get().chains().load(value.chainId()));
         boolean capturing = running.isPresent() && chain.isPresent()
                 && srs.get().chains().retentionPolicy(chain.orElseThrow().miningChainId()).filter(SrsRetentionPolicy::trimOnly).isEmpty();
+        // A peer can keep the physical capture alive after this Source has detached.
+        boolean stopping = !enabled && capturing && (port.isSourceLogAttached(saved.id(), captureId)
+                || !enabledCaptures.get().contains(captureId));
         var state = enabled ? capturing && chain.orElseThrow().checkpoint() != null ? LogState.RUNNING : LogState.STARTING
-                : capturing ? LogState.STOPPING : LogState.STOPPED;
+                : stopping ? LogState.STOPPING : LogState.STOPPED;
         var failure = port.srsLogFailure(saved.id(), captureId);
         if (enabled && failure != null && failure.stopped()) state = LogState.FAILED;
         String retention = saved.srs() == null ? null : saved.srs().retention();
