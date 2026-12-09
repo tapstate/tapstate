@@ -14,7 +14,7 @@ import java.util.UUID;
 
 /** Bounded original validation failure evidence for a single task generation and cause. */
 public record ValidationFaultEvidence(Task task, Set<String> occurrences, long recoveryFloor, long recoveredBy,
-        String firstRunId, Instant firstOccurredAt, boolean exhausted) {
+        String firstRunId, Instant firstOccurredAt, boolean exhausted, Replay replay) {
     public static final int MAX_OCCURRENCES = 64;
     public static final String RESOURCE_KIND = "validation-task";
 
@@ -27,6 +27,43 @@ public record ValidationFaultEvidence(Task task, Set<String> occurrences, long r
         public AlarmKey.Resource resource() {
             return new AlarmKey.Resource(RESOURCE_KIND, digest(List.of(pipelineId, taskId)), generation + ":" + errorCode);
         }
+    }
+
+    /** A scheduler observation is original to its configuration revision and exact due time. */
+    public record ScheduleOrder(long revision, Instant due) {
+        public ScheduleOrder {
+            if (revision < 1) throw new IllegalArgumentException("invalid validation schedule revision");
+        }
+    }
+
+    /** Legacy identities have no reusable source order, so their original identity fence is retained. */
+    public record Replay(Set<String> legacy, long discoveryRevision, ScheduleOrder scheduled) {
+        public Replay {
+            legacy = Set.copyOf(legacy);
+            if (legacy.size() > MAX_OCCURRENCES || legacy.stream().anyMatch(id -> !fingerprint(id))
+                    || discoveryRevision < 0 || scheduled != null && scheduled.due() == null)
+                throw new IllegalArgumentException("invalid validation failure replay evidence");
+        }
+
+        boolean knows(String occurrence, ScheduleOrder order) {
+            if (legacy.contains(occurrence)) return true;
+            if (order == null) return false;
+            if (order.revision() < discoveryRevision || scheduled != null && order.revision() < scheduled.revision()) return true;
+            if (order.due() == null) return discoveryRevision == order.revision();
+            return scheduled != null && (scheduled.revision() > order.revision()
+                    || scheduled.revision() == order.revision() && !order.due().isAfter(scheduled.due()));
+        }
+
+        Replay observed(ScheduleOrder order) {
+            if (order == null) return this;
+            if (order.due() == null) return new Replay(legacy, order.revision(), scheduled);
+            return new Replay(legacy, discoveryRevision, order);
+        }
+    }
+
+    public ValidationFaultEvidence(Task task, Set<String> occurrences, long recoveryFloor, long recoveredBy,
+            String firstRunId, Instant firstOccurredAt, boolean exhausted) {
+        this(task, occurrences, recoveryFloor, recoveredBy, firstRunId, firstOccurredAt, exhausted, null);
     }
 
     public ValidationFaultEvidence {
@@ -53,19 +90,37 @@ public record ValidationFaultEvidence(Task task, Set<String> occurrences, long r
         }
     }
 
-    public static ValidationFaultEvidence first(ValidationFaultEvidence.Task task, String occurrence, String runId, Instant occurredAt, long recoveryFloor) {
-        return new ValidationFaultEvidence(task, Set.of(occurrence), recoveryFloor, 0, runId, occurredAt, false);
+    public static ValidationFaultEvidence first(Task task, String occurrence, String runId, Instant occurredAt, long floor) {
+        return first(task, occurrence, runId, occurredAt, floor, null);
+    }
+
+    static ValidationFaultEvidence first(Task task, String occurrence, String runId, Instant occurredAt, long floor,
+            ScheduleOrder order) {
+        return new ValidationFaultEvidence(task, Set.of(occurrence), floor, 0, runId, occurredAt, false,
+                new Replay(Set.of(), 0, null).observed(order));
     }
 
     public ValidationFaultEvidence failed(String occurrence, String runId, Instant occurredAt, long floor) {
-        if (occurrences.contains(occurrence) || recoveredBy >= floor) return this;
-        if (occurrences.size() == MAX_OCCURRENCES)
-            return new ValidationFaultEvidence(task, occurrences, Math.max(recoveryFloor, floor), recoveredBy, firstRunId, firstOccurredAt, true);
-        var seen = new HashSet<>(occurrences);
-        seen.add(occurrence);
+        return failed(occurrence, runId, occurredAt, floor, null);
+    }
+
+    ValidationFaultEvidence failed(String occurrence, String runId, Instant occurredAt, long floor, ScheduleOrder order) {
+        var history = replay == null ? new Replay(occurrences, 0, null) : replay;
+        if (occurrences.contains(occurrence) || recoveredBy >= floor || history.knows(occurrence, order)) return this;
         boolean firstAfterRecovery = recoveredBy >= recoveryFloor;
+        var seen = new HashSet<>(firstAfterRecovery ? Set.<String>of() : occurrences);
+        if (seen.size() == MAX_OCCURRENCES)
+            return new ValidationFaultEvidence(task, occurrences, Math.max(recoveryFloor, floor), recoveredBy,
+                    firstRunId, firstOccurredAt, true, replay);
+        seen.add(occurrence);
         return new ValidationFaultEvidence(task, seen, Math.max(recoveryFloor, floor), recoveredBy,
-                firstAfterRecovery ? runId : firstRunId, firstAfterRecovery ? occurredAt : firstOccurredAt, exhausted);
+                firstAfterRecovery ? runId : firstRunId, firstAfterRecovery ? occurredAt : firstOccurredAt, exhausted,
+                history.observed(order));
+    }
+
+    public boolean covers(String occurrence, long floor, ScheduleOrder order) {
+        return occurrences.contains(occurrence) || recoveredBy >= floor
+                || replay != null && replay.knows(occurrence, order);
     }
 
     public boolean canRecover(long fullSequence) {
@@ -74,6 +129,7 @@ public record ValidationFaultEvidence(Task task, Set<String> occurrences, long r
 
     public ValidationFaultEvidence recovered(long fullSequence) {
         if (!canRecover(fullSequence)) throw new IllegalArgumentException("unproven validation recovery");
-        return new ValidationFaultEvidence(task, occurrences, recoveryFloor, fullSequence, firstRunId, firstOccurredAt, false);
+        var history = replay == null ? new Replay(occurrences, 0, null) : replay;
+        return new ValidationFaultEvidence(task, Set.of(), recoveryFloor, fullSequence, firstRunId, firstOccurredAt, false, history);
     }
 }

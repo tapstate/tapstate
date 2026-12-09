@@ -192,7 +192,7 @@ final class NativeValidationScheduler implements AutoCloseable {
         writer.publish(new ValidationScheduleObservations.Fact(task,revision,origin,at,next,last,state,reason,command,run,sequence));
         // A refused coordinator can supply a deterministic candidate ID even if CONFIG never admitted it.
         if(state==ValidationScheduleObservations.State.FAILED&&alertFacts!=null)
-            alertFacts.schedule(task,revision,at,command==null?null:command.toString(),reason,cause);
+            alertFacts.schedule(task,revision,at,command==null?null:command.toString(),last,reason,cause);
     }
     private void require(){if(closed)throw new TapstateException(ValidationError.INVALID_CONTRACT,Map.of("field","schedule.contextClosed"),null);active.run();}
     @Override public synchronized void close(){

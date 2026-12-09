@@ -1,11 +1,14 @@
 package io.tapstate.app;
 
+import io.tapstate.adapters.mongostore.MongoConfigurationDomain;
 import io.tapstate.core.alerting.AlertChannelPolicy;
 import io.tapstate.core.alerting.AlertConfiguration;
 import io.tapstate.core.alerting.AlertInput;
 import io.tapstate.core.alerting.AlertSnapshot;
 import io.tapstate.core.alerting.BuiltinAlarmTypes;
 import io.tapstate.core.alerting.ValidationFaultEvidence;
+import io.tapstate.core.lifecycle.PipelineState;
+import io.tapstate.core.logging.SecretRedactor;
 import io.tapstate.core.validation.ValidationError;
 import io.tapstate.core.validation.ValidationMode;
 import io.tapstate.spi.store.AlertStore;
@@ -14,8 +17,11 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.IntStream;
 import org.junit.jupiter.api.Test;
 import org.springframework.test.util.ReflectionTestUtils;
@@ -25,6 +31,7 @@ import static org.awaitility.Awaitility.await;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.Mockito.clearInvocations;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
@@ -64,6 +71,95 @@ class PipelineValidationPublicationTest {
             assertThat(all.snapshot().episodeSequence()).isEqualTo(originalEpisode);
             assertThat(all.snapshot().status()).isEqualTo(AlertSnapshot.Status.FIRING);
             assertThat(all.episode().businessFields()).isEqualTo(first.episode().businessFields());
+        }
+    }
+
+    @Test void durablePublicationReleasesTheCapturedFailure() {
+        var configuration = mock(MongoConfigurationDomain.class);
+        when(configuration.validationFullRecoveryFloor(any(), any(), any())).thenReturn(Optional.of(3L));
+        when(configuration.validationSuccessCompletions(any(), anyInt())).thenReturn(List.of());
+        when(fixture.fixture.store.evaluationRules(any(), anyInt()))
+                .thenReturn(new AlertStore.DefinitionPage(List.of(definition(true)), null));
+        try (var captured = new NativeValidationAlertFacts(configuration, () -> {}, new SecretRedactor());
+                var runtime = fixture.runtime()) {
+            runtime.validationFacts(captured, ignored -> { throw new AssertionError("No success completion"); }, null);
+            runtime.tick();
+            drained(runtime);
+            captured.schedule(task, 1, AT, "original", CODE, null);
+            await().atMost(Duration.ofSeconds(3)).until(() -> captured.snapshot().failures().size() == 1);
+            for (int turn = 0; turn < 2; turn++) {
+                ReflectionTestUtils.invokeMethod(runtime, "publishValidationFailures");
+                drained(runtime);
+            }
+            assertThat(fixture.rows).hasSize(1);
+            assertThat(fixture.rows.values().iterator().next().value().snapshot().status()).isEqualTo(AlertSnapshot.Status.FIRING);
+            assertThat(captured.snapshot().failures()).isEmpty();
+        }
+    }
+
+    @Test void aPipelineCanCompleteItsStopReceiptAfterValidationFillsTheObjectBudget() {
+        var pipelineRule = AlertEvaluationHostTest.definition("pipeline.failed");
+        when(fixture.fixture.store.evaluationRules(any(), anyInt()))
+                .thenReturn(new AlertStore.DefinitionPage(List.of(definition(true), pipelineRule), null));
+        try (var runtime = fixture.runtime()) {
+            runtime.tick();
+            drained(runtime);
+            for (int index = 0; index < PipelineAlertRuntime.MAX_OBJECTS; index++) {
+                var fact = failure(index);
+                var original = fact.occurrence().task();
+                var resource = new ValidationFaultEvidence.Task(original.pipelineId(), original.taskId(),
+                        original.generation(), CODE);
+                runtime.validationInput(new AlertInput.Validation(AT, resource, "a".repeat(64), fact.runId(),
+                        fact.occurredAt(), fact.firstLaterFullSequence(), false), null, null);
+                drained(runtime);
+            }
+            assertThat(fixture.rows).hasSize(PipelineAlertRuntime.MAX_OBJECTS);
+
+            var pass = fixture.pass("new-pipeline");
+            var observation = PipelineAlertRuntimeTest.observation("new-pipeline", AT, PipelineState.STOPPED);
+            var terminal = TerminalPublication.from(pass, 7, observation);
+            var receipt = runtime.terminalPublished(pass, terminal, observation, null, true);
+            await().atMost(Duration.ofSeconds(3)).until(() -> receipt.status() != TerminalPublication.Status.PENDING);
+            assertThat(receipt.status()).isEqualTo(TerminalPublication.Status.COMPLETE);
+        }
+    }
+
+    @Test void aBlockedValidationQueueCannotOccupyPipelineWorkersOrAdmission() throws Exception {
+        var rule = AlertEvaluationHostTest.definition("pipeline.failed");
+        when(fixture.fixture.store.evaluationRules(any(), anyInt()))
+                .thenReturn(new AlertStore.DefinitionPage(List.of(definition(true), rule), null));
+        var blocked = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        doAnswer(invocation -> {
+            var alarm = invocation.getArgument(0, io.tapstate.core.alerting.AlarmKey.class);
+            if (alarm.resource().kind().equals(ValidationFaultEvidence.RESOURCE_KIND)) {
+                blocked.countDown();
+                assertThat(release.await(5, TimeUnit.SECONDS)).isTrue();
+            }
+            return Optional.ofNullable(fixture.rows.get(alarm));
+        }).when(fixture.fixture.store).state(any(), any());
+        try (var runtime = fixture.runtime()) {
+            runtime.tick();
+            drained(runtime);
+            try {
+                for (int index = 0; index < PipelineAlertRuntime.QUEUE_SIZE; index++) {
+                    var observed = failure(index);
+                    var original = observed.occurrence().task();
+                    var resource = new ValidationFaultEvidence.Task(original.pipelineId(), original.taskId(),
+                            original.generation(), CODE);
+                    runtime.validationInput(new AlertInput.Validation(AT, resource, "a".repeat(64), observed.runId(),
+                            observed.occurredAt(), observed.firstLaterFullSequence(), false), null, null);
+                }
+                assertThat(blocked.await(2, TimeUnit.SECONDS)).isTrue();
+                var pass = fixture.pass("independent-pipeline");
+                var observation = PipelineAlertRuntimeTest.observation("independent-pipeline", AT, PipelineState.STOPPED);
+                var receipt = runtime.terminalPublished(pass, TerminalPublication.from(pass, 7, observation), observation, null, true);
+                await().atMost(Duration.ofSeconds(2)).until(() -> receipt.status() != TerminalPublication.Status.PENDING);
+                assertThat(receipt.status()).isEqualTo(TerminalPublication.Status.COMPLETE);
+            } finally {
+                release.countDown();
+            }
+            drained(runtime);
         }
     }
 
@@ -124,6 +220,6 @@ class PipelineValidationPublicationTest {
     }
 
     private static void drained(PipelineAlertRuntime runtime) {
-        await().atMost(Duration.ofSeconds(3)).until(() -> runtime.health().queuedInputs() == 0);
+        await().pollInterval(Duration.ofMillis(1)).atMost(Duration.ofSeconds(3)).until(() -> runtime.health().queuedInputs() == 0);
     }
 }

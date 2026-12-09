@@ -417,7 +417,7 @@ class NativeValidationOwnerReservationsIT {
                 org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(5)).until(()->facts.snapshot().failures().size()==1);
                 try(var delayed=new NativeValidationAlertFacts(f.configuration,()->{},new io.tapstate.core.logging.SecretRedactor())){
                     var reads=new AtomicInteger();
-                    delayed.takeover(()->reads.incrementAndGet()==1?Optional.empty():
+                    delayed.takeover(old.admission().task(), ()->reads.incrementAndGet()==1?Optional.empty():
                             current.history().terminal(WorkloadClaimFence.from(f.node),old));
                     org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(5))
                             .until(()->delayed.snapshot().complete()&&delayed.snapshot().failures().size()==1);

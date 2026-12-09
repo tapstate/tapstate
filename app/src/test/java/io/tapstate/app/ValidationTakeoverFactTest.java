@@ -212,7 +212,7 @@ class ValidationTakeoverFactTest {
         Supplier<Optional<ValidationControlStore.Status>> receipt() {
             @SuppressWarnings("unchecked")
             ArgumentCaptor<Supplier<Optional<ValidationControlStore.Status>>> receipt = ArgumentCaptor.forClass(Supplier.class);
-            verify(facts).takeover(receipt.capture());
+            verify(facts).takeover(eq(run.admission().task()), receipt.capture());
             return receipt.getValue();
         }
         @Override public void close() { reservations.close(); timers.close(); }

@@ -531,6 +531,13 @@ public final class MongoConfigurationDomain implements AutoCloseable {
                 () -> { requireOpen(); active.run(); }).fullRecoveryFloor(task, scheduleRevision);
     }
 
+    /** A replay of the exact original failure reuses its first confirmed FULL admission floor. */
+    public Optional<Long> validationFailureRecoveryFloor(io.tapstate.spi.store.ValidationReportAdmission.Start original,
+            boolean confirmedWithoutReport, Runnable active) {
+        return new MongoValidationAdmissionStore(connection.client(), connection.database(), clusterId,
+                () -> { requireOpen(); active.run(); }).stableAlertFailureFloor(original, confirmedWithoutReport);
+    }
+
     /** Original successes after CONFIG has durable possession of the completion time. */
     public List<ValidationSuccessCompletion> validationSuccessCompletions(String after, int limit) {
         requireOpen();

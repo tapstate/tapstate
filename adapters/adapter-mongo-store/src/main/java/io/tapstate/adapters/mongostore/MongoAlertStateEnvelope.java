@@ -17,7 +17,8 @@ final class MongoAlertStateEnvelope {
     private static final Set<String> EPISODE_EXTRA = Set.of("originalBinding", "policy", "diagnostics", "summariesHandedOff",
             "historyUntil", "diagnosticUntil", "cleanupAt", "endedSecondOrder", "endedNanoOrder");
     private static final Set<String> TRANSITION_EXTRA = Set.of("endReason", "diagnosticStatus", "diagnosticReference", "policy", "cleanupAt");
-    static final int VALIDATION_HEAD = 5;
+    static final int LEGACY_VALIDATION_HEAD = 5;
+    static final int VALIDATION_HEAD = 6;
     private MongoAlertStateEnvelope() { }
     static Document head(Head value, long revision) {
         Document row = MongoAlertStateCodec.head(value.snapshot(), revision);
@@ -34,12 +35,21 @@ final class MongoAlertStateEnvelope {
         }
         if (value.validationFault()!=null) {
             var original=value.validationFault();var task=original.task();
-            row.put("formatVersion",VALIDATION_HEAD);
-            row.append("validationFault",new Document("pipelineId",task.pipelineId()).append("taskId",task.taskId())
+            var replay = original.replay();
+            row.put("formatVersion", replay == null ? LEGACY_VALIDATION_HEAD : VALIDATION_HEAD);
+            var encoded = new Document("pipelineId",task.pipelineId()).append("taskId",task.taskId())
                     .append("generation",task.generation().toString()).append("errorCode",task.errorCode())
                     .append("occurrences",original.occurrences().stream().sorted().toList())
                     .append("recoveryFloor",original.recoveryFloor()).append("recoveredBy",original.recoveredBy())
-                    .append("firstRunId",original.firstRunId()).append("firstOccurredAt",time(original.firstOccurredAt())).append("exhausted",original.exhausted()));
+                    .append("firstRunId",original.firstRunId()).append("firstOccurredAt",time(original.firstOccurredAt())).append("exhausted",original.exhausted());
+            if (replay != null) {
+                var scheduled = replay.scheduled();
+                encoded.append("replay", new Document("legacy", replay.legacy().stream().sorted().toList())
+                        .append("discoveryRevision", replay.discoveryRevision())
+                        .append("scheduled", scheduled == null ? null
+                                : new Document("revision", scheduled.revision()).append("due", time(scheduled.due()))));
+            }
+            row.append("validationFault", encoded);
         }
         var snapshot = value.snapshot();
         Instant recent = snapshot.episode() == null ? snapshot.lastObservedAt() : snapshot.episode().firedAt();
@@ -80,13 +90,15 @@ final class MongoAlertStateEnvelope {
                 compatibleHead.remove("operationalEvidence"); compatibleHead.put("formatVersion", AlertStateRecord.FORMAT_VERSION);
             }
             ValidationFaultEvidence validation=null;
-            if(Integer.valueOf(VALIDATION_HEAD).equals(head.get("formatVersion"))) {
+            boolean orderedValidation = Integer.valueOf(VALIDATION_HEAD).equals(head.get("formatVersion"));
+            if (orderedValidation || Integer.valueOf(LEGACY_VALIDATION_HEAD).equals(head.get("formatVersion"))) {
                 var encoded=doc(head,"validationFault");
                 var task=new ValidationFaultEvidence.Task(text(encoded,"pipelineId"),text(encoded,"taskId"),
                         UUID.fromString(text(encoded,"generation")),text(encoded,"errorCode"));
                 validation=new ValidationFaultEvidence(task,Set.copyOf(encoded.getList("occurrences",String.class)),
                         encoded.getLong("recoveryFloor"),encoded.getLong("recoveredBy"),encoded.getString("firstRunId"),
-                        instant(encoded,"firstOccurredAt",false),bool(encoded,"exhausted"));
+                        instant(encoded,"firstOccurredAt",false),bool(encoded,"exhausted"),
+                        orderedValidation ? replay(doc(encoded, "replay")) : null);
                 compatibleHead.remove("validationFault");compatibleHead.put("formatVersion",AlertStateRecord.FORMAT_VERSION);
             }
             Document commonHead = legacy(compatibleHead, HEAD_EXTRA);
@@ -98,6 +110,15 @@ final class MongoAlertStateEnvelope {
             require(head.equals(head(value, common.recordRevision()))); return new Stored(common.recordRevision(), value);
         } catch (IllegalArgumentException | NullPointerException | java.time.DateTimeException | TapstateException invalid) { throw unreadable(); }
     }
+    private static ValidationFaultEvidence.Replay replay(Document row) {
+        fields(row, Set.of("legacy", "discoveryRevision", "scheduled"));
+        var position = row.get("scheduled", Document.class);
+        var scheduled = position == null ? null
+                : new ValidationFaultEvidence.ScheduleOrder(position.getLong("revision"), instant(position, "due", false));
+        return new ValidationFaultEvidence.Replay(Set.copyOf(row.getList("legacy", String.class)),
+                row.getLong("discoveryRevision"), scheduled);
+    }
+
     static Episode readEpisode(AlarmKey key, long number, Document row) {
         try {
             var common = MongoAlertStateCodec.readEpisode(key, number, legacyEpisode(row));

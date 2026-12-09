@@ -477,8 +477,9 @@ final class NativeValidationOwnerReservations implements ValidationOwnerRouter.L
     }
 
     private void observeTakeover(Pipeline local, ValidationControlStore.Status old) {
-        if (alertFacts == null || old.state().terminal() && old.state() != ValidationRunState.FAILED) return;
-        alertFacts.takeover(() -> {
+        var original = old.run().admission();
+        if (alertFacts == null || original == null || old.state().terminal() && old.state() != ValidationRunState.FAILED) return;
+        alertFacts.takeover(original.task(), () -> {
             var retained = configuration.loadValidationAccess(local.pipeline,scope,cache,this::requireActive);
             return retained.history().terminal(node.get(),old.run());
         });

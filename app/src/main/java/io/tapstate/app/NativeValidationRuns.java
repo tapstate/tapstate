@@ -264,7 +264,7 @@ final class NativeValidationRuns implements AutoCloseable {
             if(alerts!=null&&terminal==ValidationRunState.FAILED){
                 var diagnosis=NativeValidationReportFailure.capture(failure,reportRedactor);
                 if(lifecycle.admissionRejected())alerts.admissionRefused(original.admission(),clock.instant(),diagnosis);
-                else alerts.retired(terminalKnown,diagnosis);
+                else alerts.retired(terminalKnown,diagnosis,!lifecycle.reportBorn());
             }
         }
         @Override public void processorsExited(){allocation.processorsExited();}

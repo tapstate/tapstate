@@ -920,7 +920,12 @@ final class MongoAlertCoordinator implements AlertStore {
         var handoffs=new MongoValidationSuccessHandoffStore(db,host.scope().clusterId());
         if(!handoffs.enabled(session))throw stale("validation-handoff-not-prepared");
         var proof=checkedValidationProof(change);
-        if(proof==null || !proof.input().completed())return;
+        if (proof == null) return;
+        var scheduleOrder = proof.input().scheduleOrder();
+        if (scheduleOrder != null && !MongoValidationAdmissionStore.currentAlertTask(
+                db, session, host.scope().clusterId(), after.task(), scheduleOrder.revision()))
+            throw stale("validation-schedule-revision");
+        if (!proof.input().completed()) return;
         var original=proof.completion();
         if(proof.episode()!=null){
             var recovery=new ValidationRecovery(change.after().snapshot().rule().key(),proof.episode());

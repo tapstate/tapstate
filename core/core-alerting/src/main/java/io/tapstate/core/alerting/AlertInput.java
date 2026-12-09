@@ -39,17 +39,22 @@ public sealed interface AlertInput permits AlertInput.Conditions, AlertInput.Met
     }
     /** A failure carries the first provably later FULL sequence. A recovery carries the completed FULL sequence. */
     record Validation(Instant observedAt, ValidationFaultEvidence.Task task, String occurrence, String runId,
-            Instant originalAt, long sequence, boolean completed) implements AlertInput {
+            Instant originalAt, long sequence, boolean completed, ValidationFaultEvidence.ScheduleOrder scheduleOrder) implements AlertInput {
+        public Validation(Instant observedAt, ValidationFaultEvidence.Task task, String occurrence, String runId,
+                Instant originalAt, long sequence, boolean completed) {
+            this(observedAt, task, occurrence, runId, originalAt, sequence, completed, null);
+        }
+
         public Validation {
             Objects.requireNonNull(observedAt); Objects.requireNonNull(task); Objects.requireNonNull(originalAt);
-            if (sequence < 1 || (completed ? occurrence != null || runId == null : !ValidationFaultEvidence.fingerprint(occurrence)))
+            if (sequence < 1 || (completed ? occurrence != null || runId == null || scheduleOrder != null : !ValidationFaultEvidence.fingerprint(occurrence)))
                 throw new IllegalArgumentException("invalid validation signal");
         }
         public ValidationFaultEvidence apply(ValidationFaultEvidence retained) {
-            if (retained == null) return completed ? null : ValidationFaultEvidence.first(task, occurrence, runId, originalAt, sequence);
+            if (retained == null) return completed ? null : ValidationFaultEvidence.first(task, occurrence, runId, originalAt, sequence, scheduleOrder);
             if (!retained.task().equals(task)) return null;
             return completed ? retained.canRecover(sequence) ? retained.recovered(sequence) : null
-                    : retained.failed(occurrence, runId, originalAt, sequence);
+                    : retained.failed(occurrence, runId, originalAt, sequence, scheduleOrder);
         }
     }
     record Discontinuity(Instant observedAt) implements AlertInput {

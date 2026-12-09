@@ -192,9 +192,11 @@ class NativeValidationReportHistoryIT {
                 await(() -> received.size() == 1);
                 var firstItem = faultWebhookItem(received.getFirst(), "fault");
                 assertThat(firstItem).containsEntry("errorCode", cause.code().code()).doesNotContainKeys("runId", "commandId");
-                assertThat(facts.snapshot().failures()).singleElement().satisfies(failure ->
-                        assertThat(failure.occurredAt()).isEqualTo(scheduledAt));
                 assertThat(Instant.parse((String) firstItem.get("occurredAt"))).isEqualTo(scheduledAt);
+                assertThat(store.planning().states()).filteredOn(state -> state.value().validationFault() != null)
+                        .singleElement().satisfies(state ->
+                                assertThat(state.value().validationFault().firstOccurredAt()).isEqualTo(scheduledAt));
+                await(() -> facts.snapshot().failures().isEmpty());
 
                 var reserved = f.owners.reserve(f.request("FULL", 1));
                 assertThat(reserved.outcome()).isEqualTo(ValidationOwnerRouter.Outcome.ACCEPTED);

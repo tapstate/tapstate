@@ -567,7 +567,7 @@ final class MongoValidationResultStore implements ValidationResultStore,Validati
         if(value instanceof List<?> list){var copied=new ArrayList<Object>();for(var child:list)copied.add(portable(child,depth+1));return copied;}
         throw unreadable("report-payload-type");
     }
-    private static void requireReportCapacity(Document report){
+    static void requireReportCapacity(Document report){
         requireReportCapacity(report,countSummaryBytes(report)+tableFailureBytes(report));
     }
     private static void requireReportCapacity(Document report,long embeddedResults){

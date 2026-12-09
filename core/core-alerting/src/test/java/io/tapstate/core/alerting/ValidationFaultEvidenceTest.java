@@ -54,6 +54,50 @@ class ValidationFaultEvidenceTest {
     }
 
     @Test
+    void sixtyFourRecoveredEpisodesDoNotExhaustTheNextFault() {
+        var evidence = ValidationFaultEvidence.first(TASK, fingerprint(1), "run-1", FIRST, 2).recovered(2);
+        for (int observed = 2; observed <= ValidationFaultEvidence.MAX_OCCURRENCES; observed++) {
+            evidence = evidence.failed(fingerprint(observed), "run-" + observed, FIRST.plusSeconds(observed), observed + 1)
+                    .recovered(observed + 1);
+        }
+        var late = evidence.failed(fingerprint(1), "run-1", FIRST, 2);
+        assertThat(late).isSameAs(evidence);
+
+        int next = ValidationFaultEvidence.MAX_OCCURRENCES + 1;
+        var fault = evidence.failed(fingerprint(next), "next-run", FIRST.plusSeconds(next), next + 1);
+        assertThat(fault.firstRunId()).isEqualTo("next-run");
+        assertThat(fault.occurrences()).contains(fingerprint(next));
+        assertThat(fault.canRecover(next + 1)).isTrue();
+    }
+
+    @Test
+    void aRecoveredScheduledOccurrenceCannotReopenWithARecomputedFloor() {
+        var discovery = new ValidationFaultEvidence.ScheduleOrder(4, null);
+        var scheduled = new ValidationFaultEvidence.ScheduleOrder(4, FIRST);
+        var initial = ValidationFaultEvidence.first(TASK, FIRST_ID, null, FIRST, 2, discovery);
+        var recovered = initial.failed(NEXT_ID, null, FIRST, 3, scheduled).recovered(3);
+        assertThat(recovered.occurrences()).isEmpty();
+        assertThat(recovered.failed(FIRST_ID, null, LATER, 4, discovery)).isSameAs(recovered);
+        assertThat(recovered.failed(NEXT_ID, null, LATER, 4, scheduled)).isSameAs(recovered);
+        var laterDue = new ValidationFaultEvidence.ScheduleOrder(4, LATER);
+        var reopened = recovered.failed(fingerprint(3), null, LATER, 5, laterDue);
+        assertThat(reopened.occurrences()).containsExactly(fingerprint(3));
+        assertThat(reopened.failed(NEXT_ID, null, LATER.plusSeconds(20), 6, scheduled)).isSameAs(reopened);
+        assertThat(reopened.canRecover(4)).isFalse();
+        assertThat(reopened.canRecover(5)).isTrue();
+    }
+
+    @Test
+    void legacyIdentitiesSurviveRecoveryWhenTheirOriginalSourceOrderWasUnavailable() {
+        var legacy = new ValidationFaultEvidence(TASK, Set.of(FIRST_ID), 3, 0, "old-run", FIRST, false);
+        var recovered = legacy.recovered(3);
+        assertThat(recovered.occurrences()).isEmpty();
+        assertThat(recovered.replay().legacy()).containsExactly(FIRST_ID);
+        assertThat(recovered.failed(FIRST_ID, "old-run", FIRST, 4)).isSameAs(recovered);
+        assertThat(recovered.failed(NEXT_ID, "new-run", LATER, 4).firstRunId()).isEqualTo("new-run");
+    }
+
+    @Test
     void exhaustingOriginalIdentitiesPreventsAnUnprovableRecovery() {
         var all = occurrences(ValidationFaultEvidence.MAX_OCCURRENCES);
         var full = new ValidationFaultEvidence(TASK, all, 5, 0, "first", FIRST, false);

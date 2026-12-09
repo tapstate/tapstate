@@ -28,6 +28,7 @@ import org.springframework.test.util.ReflectionTestUtils;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
@@ -116,7 +117,7 @@ class NativeValidationAlertCaptureTest {
             @SuppressWarnings("unchecked")
             Supplier<Optional<ValidationControlStore.Status>> receipt = mock(Supplier.class);
             when(receipt.get()).thenReturn(Optional.empty(), Optional.of(status));
-            f.facts.takeover(receipt);
+            f.facts.takeover(f.task, receipt);
             f.runNext();
             assertThat(f.facts.snapshot().complete()).isFalse();
             verify(f.worker).schedule(any(Runnable.class), eq(1L), eq(TimeUnit.SECONDS));
@@ -137,7 +138,7 @@ class NativeValidationAlertCaptureTest {
             when(f.configuration.validationReports(f.active)).thenReturn(f.reports);
             when(f.reports.find(any())).thenReturn(Optional.empty());
             var run = f.run("missing-report");
-            f.facts.takeover(() -> Optional.of(new ValidationControlStore.Status(run, ValidationRunState.FAILED, true, AT)));
+            f.facts.takeover(f.task, () -> Optional.of(new ValidationControlStore.Status(run, ValidationRunState.FAILED, true, AT)));
             f.runNext();
             assertThat(f.facts.snapshot().failures()).singleElement().satisfies(failure -> {
                 assertThat(failure.runId()).isEqualTo(run.identity().runId());
@@ -149,7 +150,7 @@ class NativeValidationAlertCaptureTest {
     @Test void aKnownNonFailureTakeoverRequiresNoReportLookup() {
         try (var f = new Fixture()) {
             var status = new ValidationControlStore.Status(f.run("completed"), ValidationRunState.COMPLETED, true, AT);
-            f.facts.takeover(() -> Optional.of(status));
+            f.facts.takeover(f.task, () -> Optional.of(status));
             f.runNext();
             assertThat(f.facts.snapshot().complete()).isTrue();
             assertThat(f.facts.snapshot().failures()).isEmpty();
@@ -232,6 +233,63 @@ class NativeValidationAlertCaptureTest {
         }
     }
 
+    @Test void overflowDamagesOnlyTheTaskWhoseOriginalCouldNotBeRetained() {
+        try (var f = new Fixture()) {
+            var other = new ValidationReportAdmission.Task("cluster", "flow", "other", UUID.randomUUID());
+            when(f.configuration.validationFullRecoveryFloor(eq(other), any(), eq(f.active))).thenReturn(Optional.of(4L));
+            for (int index = 0; index < 512; index++) {
+                f.facts.schedule(f.task, 1, AT, "command-" + index, CODE, null);
+                f.runNext();
+            }
+            f.facts.schedule(other, 1, AT, "omitted", CODE, null);
+            f.runNext();
+            var snapshot = f.facts.snapshot();
+            assertThat(snapshot.complete(f.task)).isTrue();
+            assertThat(snapshot.complete(other)).isFalse();
+
+            f.facts.acknowledge(snapshot.failures().getFirst());
+            f.facts.schedule(f.task, 1, AT, "next", CODE, null);
+            f.runNext();
+            assertThat(f.facts.snapshot().failures()).anySatisfy(failure ->
+                    assertThat(failure.occurrence().command()).isEqualTo("next"));
+        }
+    }
+
+    @Test void acknowledgementOfAnEarlierCaptureDoesNotRemoveAConcurrentEnrichment() {
+        try (var f = new Fixture()) {
+            f.facts.schedule(f.task, 1, AT, "original", CODE, null);
+            f.runNext();
+            var earlier = f.facts.snapshot().failures().getFirst();
+            var admission = f.start("original", ValidationMode.FULL, 2);
+            f.facts.admissionRefused(admission, AT.plusSeconds(1), diagnosis());
+            f.runNext();
+
+            f.facts.acknowledge(earlier);
+            assertThat(f.facts.snapshot().failures()).singleElement()
+                    .satisfies(failure -> assertThat(failure.original()).isEqualTo(admission));
+        }
+    }
+
+    @Test void onlyAuthoritativeTaskRetirementClearsAMissingEvidenceMarker() {
+        try (var f = new Fixture()) {
+            for (int index = 0; index < 129; index++) f.facts.schedule(f.task, 1, AT, "command-" + index, CODE, null);
+            f.drain();
+            assertThat(f.facts.snapshot().complete(f.task)).isFalse();
+
+            f.facts.checkLostTaskGeneration();
+            f.facts.checkLostTaskGeneration();
+            assertThat(f.queued).hasSize(1);
+            f.runNext();
+            assertThat(f.facts.snapshot().complete(f.task)).isFalse();
+
+            when(f.configuration.validationFullRecoveryFloor(f.task, null, f.active)).thenReturn(Optional.empty());
+            f.facts.checkLostTaskGeneration();
+            f.runNext();
+            assertThat(f.facts.snapshot().complete(f.task)).isTrue();
+            assertThat(f.facts.snapshot().failures()).isEmpty();
+        }
+    }
+
     @Test void closingDiscardsLocalFactsAndPreventsNewWork() {
         var f = new Fixture();
         f.facts.schedule(f.task, 1, AT, null, CODE, null);
@@ -279,7 +337,7 @@ class NativeValidationAlertCaptureTest {
 
     @Test void closureDuringAnUnconfirmedTakeoverPreventsAnotherReadAttempt() {
         try (var f = new Fixture()) {
-            f.facts.takeover(() -> {
+            f.facts.takeover(f.task, () -> {
                 f.facts.close();
                 return Optional.empty();
             });
@@ -315,6 +373,10 @@ class NativeValidationAlertCaptureTest {
             doAnswer(call -> { queued.add(call.getArgument(0)); return mock(ScheduledFuture.class); })
                     .when(worker).schedule(any(Runnable.class), eq(1L), eq(TimeUnit.SECONDS));
             when(configuration.validationFullRecoveryFloor(eq(task), any(), eq(active))).thenReturn(Optional.of(3L));
+            when(configuration.validationFailureRecoveryFloor(any(), anyBoolean(), eq(active))).thenAnswer(call -> {
+                var original = call.getArgument(0, ValidationReportAdmission.Start.class);
+                return configuration.validationFullRecoveryFloor(original.task(), null, active);
+            });
         }
 
         ValidationReportAdmission.Start start(String command, ValidationMode mode, long sequence) {

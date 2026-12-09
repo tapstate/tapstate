@@ -32,6 +32,9 @@ import java.util.function.Function;
 /** Prepared CONFIG resources only. Neither missing tasks nor missing reports are recreated by retry. */
 final class MongoValidationAdmissionStore implements ValidationReportAdmission {
     static final int MAX_TASKS_PER_PIPELINE = 1024;
+    static final String ALERT_REFUSAL_ORDER = "alertRefusalOrder";
+    private static final String ALERT_FAILURE_FLOOR = "alertFailureFloor";
+    private static final int MAX_REFUSALS_PER_MODE = 128;
     private static final TransactionOptions TRANSACTION = TransactionOptions.builder().readConcern(ReadConcern.SNAPSHOT)
             .writeConcern(WriteConcern.MAJORITY.withJournal(true)).readPreference(ReadPreference.primary()).build();
     private final MongoClient client;
@@ -90,12 +93,116 @@ final class MongoValidationAdmissionStore implements ValidationReportAdmission {
         });
     }
 
+    Optional<Long> stableAlertFailureFloor(Start start) {
+        return stableAlertFailureFloor(start, false);
+    }
+
+    Optional<Long> stableAlertFailureFloor(Start start, boolean confirmedWithoutReport) {
+        requireStart(start);
+        var observedFloor = fullRecoveryFloor(start.task(), null);
+        if (observedFloor.isEmpty()) return Optional.empty();
+        return transaction(session -> {
+            if (!new MongoValidationSuccessHandoffStore(database, clusterId).enabled(session)) return observedFloor;
+            var task = tasks.find(session, new Document("_id", taskId(start.task()))).first();
+            if (task == null || !Boolean.FALSE.equals(task.get("closed"))
+                    || !start.task().generation().toString().equals(task.get("taskGeneration"))) return Optional.empty();
+            long floor = Math.max(observedFloor.orElseThrow(), mode(task, ValidationMode.FULL).getLong("nextStartSequence"));
+            var original = new Document("_id", reportId(start.run()));
+            var report = reports.find(session, original).first();
+            if (report == null) return refusalFloor(session, task, start, floor, confirmedWithoutReport);
+            // A recycled run identity cannot borrow another admission's observation.
+            if (!identity(start).equals(report.get("admission"))) return Optional.empty();
+            requireReport(report, start);
+            if (report.containsKey(ALERT_FAILURE_FLOOR)) {
+                if (!(report.get(ALERT_FAILURE_FLOOR) instanceof Long saved) || saved < 1) throw unreadable("original-alert-floor");
+                return Optional.of(saved);
+            }
+            MongoValidationResultStore.requireReportCapacity(new Document(report).append(ALERT_FAILURE_FLOOR, floor));
+            // Successful handoff and ordinary FULL admission use this CONFIG fence as well.
+            ConfigurationVersion.advanceAlert(session, SystemCollections.CONFIGURATION_VERSION.on(database));
+            if (reports.updateOne(session, original.append("admission", identity(start))
+                            .append(ALERT_FAILURE_FLOOR, new Document("$exists", false)),
+                    new Document("$set", new Document(ALERT_FAILURE_FLOOR, floor))).getMatchedCount() != 1)
+                throw unreadable("original-alert-floor");
+            return Optional.of(floor);
+        });
+    }
+
+    private Optional<Long> refusalFloor(ClientSession session, Document task, Start start, long floor,
+            boolean confirmedWithoutReport) {
+        if (!Long.valueOf(start.configurationRevision()).equals(task.get("revision"))) return Optional.empty();
+        var name = modeName(start.run().mode());
+        var mode = mode(task, start.run().mode());
+        long frontier = mode.getLong("nextStartSequence");
+        var held = matching(mode, start);
+        // A refusal has no report. An exact reportless terminal can still hold the current closed permission.
+        if (frontier != start.sequence() && (held == null || !"CLOSED".equals(phase(held)))) return Optional.empty();
+        var checkpoint = refusalOrders(task);
+        var original = checkpoint.get(name, Document.class);
+        var orders = original == null || !Long.valueOf(frontier).equals(original.get("frontier"))
+                ? new Document() : new Document(original.get("orders", Document.class));
+        String key = io.tapstate.core.alerting.ValidationFaultEvidence.digest(java.util.List.of(start.run().mode().name(), "command", start.commandId()));
+        if (orders.get(key) instanceof Long saved) return Optional.of(saved);
+        // A closed permission alone cannot distinguish a discarded report from one that never opened.
+        if (frontier != start.sequence() && !confirmedWithoutReport) return Optional.empty();
+        if (orders.size() == MAX_REFUSALS_PER_MODE) throw Definitions.taskLimit("validation.alertRefusalProof");
+        orders.put(key, floor);
+        var next = new Document(checkpoint).append(name, new Document("frontier", frontier).append("orders", orders));
+        // Order against task authoring and its existing shared byte-budget write.
+        ConfigurationVersion.advanceAlert(session, SystemCollections.CONFIGURATION_VERSION.on(database));
+        taskCapacity(session, start.task().pipelineId(), task, new Document(task).append(ALERT_REFUSAL_ORDER, next));
+        Document filter = new Document("_id", task.get("_id")).append("taskGeneration", task.get("taskGeneration"))
+                .append("revision", task.get("revision")).append("modes", task.get("modes"));
+        if (tasks.updateOne(session, filter, new Document("$set", new Document(ALERT_REFUSAL_ORDER, next))).getMatchedCount() != 1)
+            throw unreadable("alert-refusal-order");
+        return Optional.of(floor);
+    }
+
+    static Document refusalOrders(Document task) {
+        if (!task.containsKey(ALERT_REFUSAL_ORDER)) return new Document();
+        if (!(task.get(ALERT_REFUSAL_ORDER) instanceof Document checkpoint)
+                || !Set.of("full", "incremental").containsAll(checkpoint.keySet())) throw unreadable("alert-refusal-order");
+        for (var entry : checkpoint.values()) {
+            if (!(entry instanceof Document mode) || !mode.keySet().equals(Set.of("frontier", "orders"))
+                    || !(mode.get("frontier") instanceof Long frontier) || frontier < 1
+                    || !(mode.get("orders") instanceof Document orders) || orders.isEmpty() || orders.size() > MAX_REFUSALS_PER_MODE)
+                throw unreadable("alert-refusal-order");
+            if (orders.entrySet().stream().anyMatch(order -> !io.tapstate.core.alerting.ValidationFaultEvidence.fingerprint(order.getKey())
+                    || !(order.getValue() instanceof Long first) || first < 1)) throw unreadable("alert-refusal-order");
+        }
+        return checkpoint;
+    }
+
+    private void taskCapacity(ClientSession session, String pipeline, Document previous, Document next) {
+        long needed = MongoValidationTaskCodec.reservedBytes(next), prior = previous == null ? 0 : MongoValidationTaskCodec.reservedBytes(previous);
+        if (needed > MongoValidationTaskCodec.MAX_TASK_BYTES) throw Definitions.taskLimit("validation.taskBytes");
+        var samePipeline = new Document("$eq", java.util.List.of("$_id.pipelineId", new Document("$literal", pipeline)));
+        var size = MongoValidationTaskCodec.reservedBytesExpression();
+        var sums = tasks.aggregate(session, java.util.List.of(new Document("$match", new Document("_id.clusterId", clusterId)),
+                new Document("$group", new Document("_id", null).append("clusterBytes", new Document("$sum", size))
+                        .append("pipelineBytes", new Document("$sum", new Document("$cond", java.util.List.of(samePipeline, size, 0L))))
+                        .append("pipelineCount", new Document("$sum", new Document("$cond", java.util.List.of(samePipeline, 1L, 0L))))))).first();
+        long clusterBytes = sums == null ? 0 : Definitions.aggregateNumber(sums, "clusterBytes"), pipelineBytes = sums == null ? 0 : Definitions.aggregateNumber(sums, "pipelineBytes");
+        long count = sums == null ? 0 : Definitions.aggregateNumber(sums, "pipelineCount");
+        if (clusterBytes < prior || pipelineBytes < prior) throw unreadable("task-accounting");
+        if (previous == null && count >= MAX_TASKS_PER_PIPELINE) throw Definitions.taskLimit("validation.taskCount");
+        long increase = needed - prior;
+        if (increase > 0 && pipelineBytes > MongoValidationTaskCodec.MAX_PIPELINE_TASK_BYTES - increase) throw Definitions.taskLimit("validation.pipelineTaskBytes");
+        if (increase > 0 && clusterBytes > MongoValidationTaskCodec.MAX_CLUSTER_TASK_BYTES - increase) throw Definitions.taskLimit("validation.clusterTaskBytes");
+    }
+
     static boolean currentAlertTask(MongoDatabase database, ClientSession session, String cluster,
             io.tapstate.core.alerting.ValidationFaultEvidence.Task task) {
+        return currentAlertTask(database, session, cluster, task, null);
+    }
+
+    static boolean currentAlertTask(MongoDatabase database, ClientSession session, String cluster,
+            io.tapstate.core.alerting.ValidationFaultEvidence.Task task, Long scheduleRevision) {
         var identity=new Task(cluster,task.pipelineId(),task.taskId(),task.generation());
         var row=SystemCollections.VALIDATION_TASKS.on(database).find(session,new Document("_id",taskId(identity)))
-                .projection(new Document("taskGeneration",1).append("closed",1)).first();
-        return row!=null && Boolean.FALSE.equals(row.get("closed")) && task.generation().toString().equals(row.get("taskGeneration"));
+                .projection(new Document("taskGeneration",1).append("closed",1).append("revision",1)).first();
+        return row!=null && Boolean.FALSE.equals(row.get("closed")) && task.generation().toString().equals(row.get("taskGeneration"))
+                && (scheduleRevision == null || scheduleRevision.equals(row.get("revision")));
     }
 
     static ValidationTaskStore taskDefinitions(MongoClient client, MongoDatabase database, String cluster, Runnable active,
@@ -203,7 +310,7 @@ final class MongoValidationAdmissionStore implements ValidationReportAdmission {
                 if (!currentResources(session, command.comparison())) return Write.CONFLICT;
                 var row = MongoValidationTaskCodec.initial(command, MongoValidationSchema.scheduledReady(owner.database, session));
                 ConfigurationVersion.advance(session, SystemCollections.CONFIGURATION_VERSION.on(owner.database), owner.client);
-                capacity(session, command.task().pipelineId(), null, row);
+                owner.taskCapacity(session, command.task().pipelineId(), null, row);
                 owner.tasks.insertOne(session, row); return Write.APPLIED;
             });
         }
@@ -224,7 +331,7 @@ final class MongoValidationAdmissionStore implements ValidationReportAdmission {
                 if(!currentResources(session,command.comparison()))return new Created(Write.CONFLICT,null);
                 if(!MongoValidationPreparations.taskParentGeneration(session,owner.database,owner.clusterId,command.pipelineId(),true).equals(parent))throw MongoValidationPreparations.fenced();
                 var row=MongoValidationTaskCodec.initial(new Create(task,command.comparison(),command.settings(),command.commandId()), MongoValidationSchema.scheduledReady(owner.database, session));
-                revision.advance();capacity(session,task.pipelineId(),null,row);
+                revision.advance();owner.taskCapacity(session,task.pipelineId(),null,row);
                 owner.tasks.insertOne(session,row);return new Created(Write.APPLIED,candidate);
             });
         }
@@ -247,7 +354,7 @@ final class MongoValidationAdmissionStore implements ValidationReportAdmission {
                 if (!currentResources(session, command.comparison())) return Write.CONFLICT;
                 var next = MongoValidationTaskCodec.update(previous, current, command);
                 revision.advance();
-                capacity(session, command.task().pipelineId(), previous, next);
+                owner.taskCapacity(session, command.task().pipelineId(), previous, next);
                 if (owner.tasks.replaceOne(session, new Document("_id", previous.get("_id")).append("taskGeneration", previous.get("taskGeneration"))
                         .append("revision", current.revision()), next).getMatchedCount() != 1) throw unreadable("task-definition-cas");
                 return Write.APPLIED;
@@ -266,7 +373,7 @@ final class MongoValidationAdmissionStore implements ValidationReportAdmission {
                 if(current.revision()!=command.expectedRevision())return Write.CONFLICT;
                 var full=current.settings().full();var settings=new Settings(new Full(full.method(),full.maxConcurrentTables(),full.schedule(),false,full.historyLimit()),current.settings().incremental());
                 var next=MongoValidationTaskCodec.update(previous,current,new Update(current.task(),current.revision(),current.comparison(),settings,command.commandId()));
-                ConfigurationVersion.advance(session, SystemCollections.CONFIGURATION_VERSION.on(owner.database), owner.client);capacity(session,current.task().pipelineId(),previous,next);
+                ConfigurationVersion.advance(session, SystemCollections.CONFIGURATION_VERSION.on(owner.database), owner.client);owner.taskCapacity(session,current.task().pipelineId(),previous,next);
                 if(owner.tasks.replaceOne(session,new Document("_id",previous.get("_id")).append("taskGeneration",previous.get("taskGeneration")).append("revision",current.revision()),next).getMatchedCount()!=1)throw unreadable("task-schedule-cas");
                 return Write.APPLIED;
             });
@@ -298,24 +405,6 @@ final class MongoValidationAdmissionStore implements ValidationReportAdmission {
             var row = owner.definitionDocument(session, pipeline, task);
             if (row != null) MongoValidationSchema.requireTaskCoverage(owner.database, session, row);
             return row;
-        }
-
-        private void capacity(ClientSession session, String pipeline, Document previous, Document next) {
-            long needed = MongoValidationTaskCodec.reservedBytes(next), prior = previous == null ? 0 : MongoValidationTaskCodec.reservedBytes(previous);
-            if (needed > MongoValidationTaskCodec.MAX_TASK_BYTES) throw taskLimit("validation.taskBytes");
-            var samePipeline = new Document("$eq", java.util.List.of("$_id.pipelineId", new Document("$literal", pipeline)));
-            var size = MongoValidationTaskCodec.reservedBytesExpression();
-            var sums = owner.tasks.aggregate(session, java.util.List.of(new Document("$match", new Document("_id.clusterId", owner.clusterId)),
-                    new Document("$group", new Document("_id", null).append("clusterBytes", new Document("$sum", size))
-                            .append("pipelineBytes", new Document("$sum", new Document("$cond", java.util.List.of(samePipeline, size, 0L))))
-                            .append("pipelineCount", new Document("$sum", new Document("$cond", java.util.List.of(samePipeline, 1L, 0L))))))).first();
-            long clusterBytes = sums == null ? 0 : aggregateNumber(sums, "clusterBytes"), pipelineBytes = sums == null ? 0 : aggregateNumber(sums, "pipelineBytes");
-            long count = sums == null ? 0 : aggregateNumber(sums, "pipelineCount");
-            if (clusterBytes < prior || pipelineBytes < prior) throw unreadable("task-accounting");
-            if (previous == null && count >= MAX_TASKS_PER_PIPELINE) throw taskLimit("validation.taskCount");
-            long increase = needed - prior;
-            if (increase > 0 && pipelineBytes > MongoValidationTaskCodec.MAX_PIPELINE_TASK_BYTES - increase) throw taskLimit("validation.pipelineTaskBytes");
-            if (increase > 0 && clusterBytes > MongoValidationTaskCodec.MAX_CLUSTER_TASK_BYTES - increase) throw taskLimit("validation.clusterTaskBytes");
         }
 
         private <T> T call(Function<ClientSession, T> action) {
@@ -866,8 +955,10 @@ final class MongoValidationAdmissionStore implements ValidationReportAdmission {
         bounded(admissionMetadata(task, modes), 16 * 1024);
         var filter = new Document("_id", task.get("_id")).append("taskGeneration", task.get("taskGeneration"))
                 .append("revision", task.get("revision")).append("modes", task.get("modes"));
-        if (tasks.updateOne(session, filter, new Document("$set", new Document("modes", modes))).getMatchedCount() != 1)
-            throw unreadable("permission-cas");
+        var update = new Document("$set", new Document("modes", modes));
+        if (next.getLong("nextStartSequence") > mode(task, start.run().mode()).getLong("nextStartSequence"))
+            update.append("$unset", new Document(ALERT_REFUSAL_ORDER + "." + modeName(start.run().mode()), ""));
+        if (tasks.updateOne(session, filter, update).getMatchedCount() != 1) throw unreadable("permission-cas");
     }
     private static void requireReport(Document report, Start start) {
         if (report == null || !reportId(start.run()).equals(report.get("_id")) || !Integer.valueOf(1).equals(report.get("formatVersion"))
