@@ -44,7 +44,9 @@ final class HazelcastLiveClusterMembers implements LiveClusterMembers {
                         peer.getUuid() == null ? null : peer.getUuid().toString(),
                         peer.getAttribute(ClusterMembershipGate.BOOT_ID_ATTRIBUTE),
                         peer.getAddress() == null ? null : peer.getAddress().toString(),
-                        peer.getAttribute(ClusterMembershipGate.CONTROL_URL_ATTRIBUTE)));
+                        peer.getAttribute(ClusterMembershipGate.CONTROL_URL_ATTRIBUTE),
+                        peer.getAttribute(ClusterMembershipGate.PROFILE_GENERATION_ATTRIBUTE),
+                        peer.getAttribute(ClusterMembershipGate.PROFILE_HASH_ATTRIBUTE)));
             }
         } catch (HazelcastInstanceNotActiveException notActive) {
             // Not a failure of this process: the member this one is shuts its instance down when it can

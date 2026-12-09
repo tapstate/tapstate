@@ -168,6 +168,7 @@ final class StoreBackedDagSource implements DagSource {
     // The one member a source built without a cluster plans over: no cluster names it, so it is named here.
     private static final String LOCAL_MEMBER = "local";
     private final ParallelismBudget parallelismBudget;
+    private DagCapacityInspection.Sizing capacitySizing;
     interface CapturedStartGuard {
         record Inspection(Map<String, String> connectorHashes, SourceModelSnapshot models,
                 List<SinkPreparationStore.Input> retainedTargets) {
@@ -328,6 +329,7 @@ final class StoreBackedDagSource implements DagSource {
         StoreBackedDagSource captured = new StoreBackedDagSource(
                 storePort, sinkWriterBinder, nestSettings, storeReachability, sourcePlacement, snapshot,
                 requireMarkedStore, members, parallelismBudget, records, models::modelForBinding, boundedLoads, CapturedStartGuard.NONE, initialReceipts);
+        captured.capacitySizing = capacitySizing;
         var verifiedStreams = captured.requireVerifiedMatchPlan(pipeline, pass, inspection.retainedTargets());
         captured.requireDiscovered(pipeline);
         Map<String, String> sinkConnectors = captured.sinkConnectors(pipelineId);
@@ -383,6 +385,11 @@ final class StoreBackedDagSource implements DagSource {
             binder.connectorExecutions = executions;
             binder.defaultSourceId = Objects.requireNonNull(defaultSourceId);
         }
+        return this;
+    }
+
+    StoreBackedDagSource withCapacitySizing(DagCapacityInspection.Sizing sizing) {
+        capacitySizing = sizing;
         return this;
     }
 
@@ -1512,8 +1519,11 @@ final class StoreBackedDagSource implements DagSource {
         // was never derived from a step that could not be described.
         derivedSteps.addAll(recordStepSchemas(pipelineId,
                 deriveSteps(pipeline, sourceVertices, compiledJoins, sourceColumns, false, scripts), stepRecorder));
-        if (staged == null) pinWhatThisRunHolds(pipelineId, derivedSteps);
-        else modelRecords.recordAndPinMany(pipelineId, staged.changes);
+        boolean readOnlyPlanning = capacitySizing != null && operators != null;
+        if (staged == null) {
+            if (readOnlyPlanning) throw new TapstateException(IoError.WORKLOAD_CLAIM_FENCED, Map.of(), null);
+            pinWhatThisRunHolds(pipelineId, derivedSteps);
+        } else if (!readOnlyPlanning) modelRecords.recordAndPinMany(pipelineId, staged.changes);
         // An assembly emits under its step id. Seed its output model before resolving the rows that
         // reach each terminal, so downstream transforms can project it like a source table.
         Map<String, TargetTable> assembled =
@@ -1563,6 +1573,10 @@ final class StoreBackedDagSource implements DagSource {
                                 serveLanding,
                                 viewLanding,
                                 sourceIdByTable(pipeline, sourceVertices), verified));
+        var pendingModels = staged;
+        var budget = readOnlyPlanning ? inspectCapacity(builtPipeline, pipeline, sourceVertices, sourceKeyByTable,
+                sourceKeysById, stepIds, frontier, shape, planned, targets, viewTargets, serveLanding, viewLanding,
+                operators, compiledJoins, bySourceTable, verified) : Optional.<CapacityDraft>empty();
         return new PlannedTopology(
                 planned,
                 fence -> {
@@ -1622,6 +1636,8 @@ final class StoreBackedDagSource implements DagSource {
                                     frontier,
                                     shape,
                                     drawn);
+                    if (budget.isPresent() && !budget.orElseThrow().geometry().equals(DagCapacityInspection.geometry(dag, capacitySizing)))
+                        throw new TapstateException(IoError.WORKLOAD_CLAIM_FENCED, Map.of(), null);
                     if (original != null)
                         targetPreparations.publish(operators.pass(), original.claim(), pipeline.serve());
                     return new PlannedDag(
@@ -1630,9 +1646,75 @@ final class StoreBackedDagSource implements DagSource {
                             planned,
                             nodeBatches(pipeline, runSources),
                             drawn.byNode(),
-                            drawn.feedingByNode());
-                });
+                                    drawn.feedingByNode());
+                }, budget.map(CapacityDraft::demand), readOnlyPlanning ? () -> modelRecords.recordAndPinMany(pipelineId, pendingModels.changes) : () -> {});
     }
+
+    private record CapacityDraft(DagCapacityInspection.Geometry geometry, io.tapstate.spi.store.ClusterCapacity demand) { }
+
+    private Optional<CapacityDraft> inspectCapacity(PipelineResource built, PipelineResource pipeline,
+            Map<String, SourceVertex> sources, Map<String, String> keys, Map<String, List<String>> bySource,
+            Set<String> steps, FrontierBinding frontier, ExecutionShape shape, List<String> members,
+            Map<String, TargetTable> targets, Map<String, TargetTable> viewTargets, Set<String> serveLanding, Set<String> viewLanding,
+            PreparedOperators operators, Map<String, CompiledJoin> joins, Map<String, TargetTable> sourceTargets,
+            VerifiedMatchPlan verified) {
+        var expansionRows = new HashMap<String, Long>();
+        for (var step : pipeline.transforms() == null ? List.<Step>of() : pipeline.transforms()) {
+            if (!(step instanceof Step.Inline inline)) return Optional.empty();
+            switch (inline.body()) {
+                case TransformBody.Js ignored -> expansionRows.put(step.id(), 2L * StatelessTransforms.CLUSTER_EXPANSION_LIMIT);
+                case TransformBody.Unwind ignored -> expansionRows.put(step.id(), 4L * StatelessTransforms.CLUSTER_EXPANSION_LIMIT);
+                case TransformBody.MapProjection ignored -> { }
+                case TransformBody.Filter ignored -> { }
+                case TransformBody.Union ignored -> { }
+                case TransformBody.Nest ignored -> { }
+                case TransformBody.Join ignored -> { }
+                case TransformBody.Aggregate ignored -> { }
+            }
+        }
+        var aggregates = compiledAggregates(pipeline, sourceTargets, sources, joins);
+        var nest = new NestBinding(operators.tables()::get, INSPECTION_NEST_STORES,
+                (from, child) -> { throw inspectionOnly(); }, nestSettings)
+                .withCompiledSteps(pipeline.id(), operators.coordinates().compiledNests());
+        var bindings = new DagBindings(key -> com.hazelcast.jet.core.ProcessorMetaSupplier.forceTotalParallelismOne(
+                    com.hazelcast.jet.core.ProcessorSupplier.of((com.hazelcast.function.SupplierEx<com.hazelcast.jet.core.Processor>)
+                            () -> { throw inspectionOnly(); }), key),
+                step -> () -> { throw inspectionOnly(); },
+                sink -> () -> { throw inspectionOnly(); },
+                reference -> upstreams(reference, keys, bySource, sources, steps), bySource::get,
+                view -> () -> { throw inspectionOnly(); }, nest, joinBinding(joins))
+                .withAggregate(new AggregateBinding(step -> aggregates.get(step.id()), (member, step, kind) -> { throw inspectionOnly(); },
+                        ReplayFloorFactory.NONE, io.tapstate.runtime.engine.aggregate.AggregateProcessor.Sweep.DEFAULT));
+        var geometry = new NodeVertices();
+        var draft = PipelineDagBuilder.build(built, bindings, null, frontier, shape, geometry);
+        var writers = sinksOf(pipeline, targets, serveLanding, viewLanding, sourceIdByTable(pipeline, sources), verified)
+                .stream().map(ExecutionShapes.Sink::vertex).collect(java.util.stream.Collectors.toUnmodifiableSet());
+        // A table may have its own reader. Charging per source vertex covers that case and shared sessions.
+        int captures = sources.size();
+        if (captures > 0 && capacitySizing.captureRowsPerSource().isEmpty()) return Optional.empty();
+        try {
+            var demand = DagCapacityInspection.demand(draft, geometry, sources.keySet(), writers, Set.of(),
+                    nodeBatches(pipeline, sources), expansionRows, members.size(), Math.multiplyExact(2, captures),
+                    Math.multiplyExact((long) captures, capacitySizing.captureRowsPerSource().orElse(0)), capacitySizing);
+            return Optional.of(new CapacityDraft(DagCapacityInspection.geometry(draft, capacitySizing), demand));
+        } catch (ArithmeticException unrepresentable) {
+            return Optional.empty();
+        }
+    }
+
+    // Jet checks supplier serialization while the graph is drawn, including during inspection.
+    private static final NestBinding.NestStores INSPECTION_NEST_STORES = new NestBinding.NestStores() {
+        @Override public boolean hasTypedPlacements() { return true; }
+        @Override public boolean hasReleaseRecovery() { return true; }
+        @Override public io.tapstate.runtime.engine.nest.NestStore<io.tapstate.runtime.engine.nest.ResolverState> forResolver(
+                io.tapstate.runtime.engine.nest.NestVertex vertex) { throw inspectionOnly(); }
+        @Override public io.tapstate.runtime.engine.nest.NestStore<io.tapstate.runtime.engine.nest.RootAssembly> forAssembler(
+                io.tapstate.runtime.engine.nest.NestVertex vertex) { throw inspectionOnly(); }
+        @Override public io.tapstate.runtime.engine.nest.NestStore<io.tapstate.runtime.engine.nest.ParkedSubtree> forParking(
+                io.tapstate.runtime.engine.nest.NestVertex vertex) { throw inspectionOnly(); }
+    };
+
+    private static IllegalStateException inspectionOnly() { return new IllegalStateException("a capacity inspection cannot execute"); }
 
     private static OriginalOperators originalOperators(
             PreparedOperators operators, ExecutionFence fence) {
@@ -3519,13 +3601,14 @@ final class StoreBackedDagSource implements DagSource {
             Map<String, Step.Inline> steps, Map<String, SourceVertex> vertices,
             Map<String, String> keysByTable, Map<String, List<String>> keysBySource, Set<String> stepIds,
             String previewExecutionId) {
+        boolean bounded = capacitySizing != null && previewExecutionId == null;
         if (!(step instanceof Step.Inline inline)) {
-            return transformPort(step, List.of(), previewExecutionId);
+            return transformPort(step, List.of(), previewExecutionId, bounded);
         }
         String guardedPath = (inline.body() instanceof TransformBody.MapProjection || inline.body() instanceof TransformBody.Js)
                 ? downstreamUnwindPath(step.id(), steps, new HashSet<>()) : null;
         if (!(inline.body() instanceof TransformBody.Unwind) && guardedPath == null) {
-            return transformPort(step, List.of(), previewExecutionId);
+            return transformPort(step, List.of(), previewExecutionId, bounded);
         }
         Function<FromRef, Map<String, SourceTable>> sourceTables = ref -> {
             Map<String, SourceTable> byStream = new LinkedHashMap<>();
@@ -3551,21 +3634,21 @@ final class StoreBackedDagSource implements DagSource {
                 if (!renames.isEmpty()) guardedRenames.put(stream, renames);
             });
         }
-        return transformPortByStream(step, keys, guardedPath, guardedStreams, guardedRenames, previewExecutionId);
+        return transformPortByStream(step, keys, guardedPath, guardedStreams, guardedRenames, previewExecutionId, bounded);
     }
 
     /** Capture a serializable factory per logical stream; input tables need not share their key names. */
     static SupplierEx<? extends TransformPort> transformPortByStream(Step step,
             Map<String, List<String>> parentKeys, String guardedPath) {
-        return transformPortByStream(step, parentKeys, guardedPath, Set.copyOf(parentKeys.keySet()), Map.of(), null);
+        return transformPortByStream(step, parentKeys, guardedPath, Set.copyOf(parentKeys.keySet()), Map.of(), null, false);
     }
 
     private static SupplierEx<? extends TransformPort> transformPortByStream(Step step,
             Map<String, List<String>> parentKeys, String guardedPath, Set<String> guardedStreams,
-            Map<String, Map<String, String>> guardedRenames, String previewExecutionId) {
+            Map<String, Map<String, String>> guardedRenames, String previewExecutionId, boolean bounded) {
         Map<String, SupplierEx<? extends TransformPort>> factories = new LinkedHashMap<>();
         parentKeys.forEach((stream, key) -> factories.put(stream,
-                transformPort(step, key, previewExecutionId)));
+                transformPort(step, key, previewExecutionId, bounded)));
         if (parentKeys.isEmpty()) {
             throw unresolvedParentKey(step.id(), "unknown", "no source identity reaches this step");
         }
@@ -5138,11 +5221,11 @@ final class StoreBackedDagSource implements DagSource {
      * other kind is a function of its own body alone.
      */
     static SupplierEx<? extends TransformPort> transformPort(Step step, List<String> parentKey) {
-        return transformPort(step, parentKey, null);
+        return transformPort(step, parentKey, null, false);
     }
 
     private static SupplierEx<? extends TransformPort> transformPort(
-            Step step, List<String> parentKey, String previewExecutionId) {
+            Step step, List<String> parentKey, String previewExecutionId, boolean bounded) {
         if (!(step instanceof Step.Inline inline)) {
             throw new IllegalStateException("transform step '" + step.id() + "' is not inline");
         }
@@ -5158,12 +5241,12 @@ final class StoreBackedDagSource implements DagSource {
             }
             case TransformBody.Unwind unwind -> {
                 UnwindSpec spec = UnwindSpec.from(unwind, parentKey);
-                yield (SupplierEx<TransformPort>) () -> StatelessTransforms.unwind(spec);
+                yield (SupplierEx<TransformPort>) () -> bounded ? StatelessTransforms.boundedUnwind(spec) : StatelessTransforms.unwind(spec);
             }
             case TransformBody.Js js -> {
                 String script = js.script();
                 yield (SupplierEx<TransformPort>) () -> previewExecutionId == null
-                        ? StatelessTransforms.js(script)
+                        ? (bounded ? StatelessTransforms.boundedJs(script) : StatelessTransforms.js(script))
                         : StatelessTransforms.previewJs(script, previewExecutionId);
             }
             default -> throw new IllegalStateException("transform step '" + step.id()

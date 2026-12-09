@@ -15,6 +15,7 @@ import io.tapstate.core.model.Resource;
 import io.tapstate.core.model.canonical.CanonicalHash;
 import io.tapstate.spi.store.CacheAuthScope;
 import io.tapstate.spi.store.CachePreparation;
+import io.tapstate.spi.store.ClusterHistoryResetInventory;
 import io.tapstate.spi.store.IoError;
 import io.tapstate.spi.store.StorageRecoveryCommands;
 import java.util.ArrayList;
@@ -28,6 +29,9 @@ import java.util.TreeSet;
 import java.util.UUID;
 import java.util.function.Function;
 import org.bson.Document;
+
+import io.tapstate.adapters.mongostore.MongoClusterHistoryResetControl.State;
+import io.tapstate.adapters.mongostore.MongoClusterHistoryResetControl.Step;
 
 /** A current recovery summary on the existing Cluster recovery authority, using CONFIG write competition. */
 final class MongoStorageRecoveryCommands implements StorageRecoveryCommands,io.tapstate.spi.store.SharedSrsRecoveryPreparations {
@@ -51,7 +55,10 @@ final class MongoStorageRecoveryCommands implements StorageRecoveryCommands,io.t
         String id = UUID.randomUUID().toString();
         return transaction(session -> {
             Document root = root(session, current);
-            Plan previous = pending(root).orElse(null);
+            if (verified.selection().extent() == Extent.CLUSTER_HISTORY_RESET)
+                return planHistoryReset(session, root, current, verified, operationId, previousOperationId, id);
+            MongoClusterHistoryResetControl.requireOrdinaryMutation(root);
+            Plan previous = ordinaryPredecessor(root).orElse(null);
             boolean replaceStaleInitial = previous != null && !previous.originalScope().equals(current)
                     && operationId == null && previous.operationId().equals(previousOperationId)
                     && previous.originalScope().authGeneration() < current.authGeneration()
@@ -109,7 +116,7 @@ final class MongoStorageRecoveryCommands implements StorageRecoveryCommands,io.t
         });
     }
     @Override public Optional<Plan> current(CacheAuthScope current) {
-        return transaction(session -> pending(root(session, current)));
+        return transaction(session -> visible(root(session, current)));
     }
     @Override public Optional<Plan> currentForCompletion(CachePreparation current) {
         var rows = StoreIo.call(() -> {
@@ -126,11 +133,133 @@ final class MongoStorageRecoveryCommands implements StorageRecoveryCommands,io.t
 
     @Override public Optional<Plan> find(CacheAuthScope current, String originalId) {
         Objects.requireNonNull(originalId, "originalId");
-        return transaction(session -> pending(root(session, current)).filter(plan -> plan.operationId().equals(originalId)));
+        return transaction(session -> {
+            var root = root(session, current);
+            return MongoClusterHistoryResetControl.read(root).map(State::plan).filter(plan -> plan.operationId().equals(originalId))
+                    .or(() -> pending(root).filter(plan -> plan.operationId().equals(originalId)));
+        });
     }
-    @Override public Plan confirm(Plan original) { return transition(original, Phase.PLANNED, Phase.CONFIRMED, true); }
+    @Override public Plan confirm(Plan original) {
+        if (original.manifest().selection().extent() == Extent.CLUSTER_HISTORY_RESET) return confirmHistoryReset(original);
+        return transition(original, Phase.PLANNED, Phase.CONFIRMED, true);
+    }
     @Override public Plan start(Plan confirmed) { return transition(confirmed, Phase.CONFIRMED, Phase.RUNNING, true); }
     @Override public Plan complete(Plan running) { return transition(running, Phase.RUNNING, Phase.COMPLETE, false); }
+
+    Optional<State> historyReset(CacheAuthScope current) {
+        return transaction(session -> MongoClusterHistoryResetControl.read(root(session, current)));
+    }
+
+    Optional<State> historyReset(CacheAuthScope current, String operationId) {
+        Objects.requireNonNull(operationId, "operationId");
+        return historyReset(current).filter(state -> state.plan().operationId().equals(operationId));
+    }
+
+    State recordHistoryResetRetired(State expected, long retiredRevision) {
+        return advanceHistoryReset(expected, Step.CONFIRMED, Step.RETIRED, retiredRevision, null, null);
+    }
+
+    State recordHistoryResetSeal(State expected, long sealedRevision) {
+        return advanceHistoryReset(expected, Step.RETIRED, Step.PAYLOAD_SEALED, expected.retiredRevision(), sealedRevision, null);
+    }
+
+    State allocateHistoryResetAuth(State expected) {
+        var source = expected.original().authScope();
+        if (source.authGeneration() >= Long.MAX_VALUE - 1) throw refused();
+        var target = new CachePreparation(expected.plan().operationId(), new CacheAuthScope(source.clusterId(),
+                source.bindingVersion(), source.mode(), UUID.randomUUID().toString(), source.authGeneration() + 1));
+        return advanceHistoryReset(expected, Step.PAYLOAD_SEALED, Step.AUTH_ALLOCATED, expected.retiredRevision(),
+                expected.sealedRevision(), target);
+    }
+
+    State completeHistoryReset(State expected, CachePreparation replacement) {
+        if (!Objects.equals(expected.target(), replacement) || replacement == null) throw refused();
+        return advanceHistoryReset(expected, Step.AUTH_ALLOCATED, Step.COMPLETE, expected.retiredRevision(),
+                expected.sealedRevision(), replacement);
+    }
+
+    private Plan planHistoryReset(ClientSession session, Document root, CacheAuthScope current, Manifest verified,
+            String operationId, String previousOperationId, String freshId) {
+        requireCompleteSetup(session);
+        var retained = MongoClusterHistoryResetControl.read(root).orElse(null);
+        if (pending(root).filter(plan -> plan.phase() != Phase.COMPLETE).isPresent()
+                || MongoStorageRecoveryStore.AUTH_PREPARING.equals(root.get("phase"))) throw refused();
+        var previous = visible(root).orElse(null);
+        long version = revision(session);
+        String predecessor;
+        if (operationId != null) {
+            if (previousOperationId != null || retained == null || previous == null || !previous.operationId().equals(operationId)
+                    || !retained.plan().operationId().equals(operationId)
+                    || !retained.plan().originalScope().equals(current)) throw refused();
+            if (retained.step() != Step.PLANNED || retained.plan().controlRevision() == version
+                    && sameClosure(retained.plan().manifest(), verified)) return retained.plan();
+            predecessor = retained.plan().previousOperationId();
+        } else {
+            if (retained != null && retained.plan().equals(previous) && retained.plan().originalScope().equals(current)
+                    && Objects.equals(retained.plan().previousOperationId(), previousOperationId)) return retained.plan();
+            if (previous != null && (previous.phase() != Phase.COMPLETE || !previous.operationId().equals(previousOperationId))
+                    || previous == null && previousOperationId != null) throw refused();
+            predecessor = previousOperationId;
+        }
+        if (version != verified.configurationRevision()) throw refused();
+        requireManifest(session, verified);
+        var plan = new Plan(operationId == null ? freshId : operationId, predecessor, current, verified, hash(verified),
+                version + 1, Phase.PLANNED);
+        var state = new State(plan, Step.PLANNED, new CachePreparation(root.getString("recoveryId"), current), null, null, null,
+                root.getLong("revision") + 1);
+        writeHistoryReset(session, root, state);
+        return plan;
+    }
+
+    private Plan confirmHistoryReset(Plan original) {
+        return transaction(session -> {
+            var root = root(session, original.originalScope());
+            requireCompleteSetup(session);
+            var state = MongoClusterHistoryResetControl.read(root).orElseThrow(MongoStorageRecoveryCommands::refused);
+            if (!sameOriginal(state.plan(), original) || state.plan().controlRevision() != original.controlRevision()) throw refused();
+            if (state.step() != Step.PLANNED) return state.plan();
+            if (original.phase() != Phase.PLANNED || revision(session) != original.controlRevision()
+                    || pending(root).filter(plan -> plan.phase() != Phase.COMPLETE).isPresent()) throw refused();
+            requireManifest(session, original.manifest());
+            var next = state.advance(Step.CONFIRMED, null, null, null);
+            writeHistoryReset(session, root, next);
+            return next.plan();
+        });
+    }
+
+    private State advanceHistoryReset(State expected, Step from, Step to, Long retiredRevision, Long sealedRevision,
+            CachePreparation target) {
+        if (expected.step() != from) throw refused();
+        return transaction(session -> {
+            var facts = bindings.readForStorageLifecycle(session);
+            if (facts.setup() == null || !"COMPLETE".equals(facts.setup().get("phase"))) throw refused();
+            var root = facts.loaded().orElseThrow(MongoStorageRecoveryCommands::refused).recovery().row();
+            var current = MongoClusterHistoryResetControl.read(root).orElseThrow(MongoStorageRecoveryCommands::refused);
+            if (!sameOriginal(current.plan(), expected.plan()) || current.plan().controlRevision() != expected.plan().controlRevision()
+                    || !current.original().equals(expected.original())) throw refused();
+            if (current.step().ordinal() >= to.ordinal()) {
+                if (!Objects.equals(current.retiredRevision(), retiredRevision)
+                        || sealedRevision != null && !Objects.equals(current.sealedRevision(), sealedRevision)
+                        || to == Step.COMPLETE && !current.target().equals(target)) throw refused();
+                return current;
+            }
+            if (!current.equals(expected)) throw refused();
+            requireManifest(session, expected.plan().manifest());
+            var next = current.advance(to, retiredRevision, sealedRevision, target);
+            writeHistoryReset(session, root, next);
+            return next;
+        });
+    }
+
+    private void requireCompleteSetup(ClientSession session) {
+        var setup = SystemCollections.STORAGE_SETUP.on(database).find(session, new Document("_id", "cluster")).first();
+        if (setup == null || !"COMPLETE".equals(setup.get("phase"))) throw refused();
+    }
+
+    private void writeHistoryReset(ClientSession session, Document root, State state) {
+        ConfigurationVersion.advance(session, SystemCollections.CONFIGURATION_VERSION.on(database), client);
+        MongoClusterHistoryResetControl.save(session, database, root, state);
+    }
     @Override public io.tapstate.spi.store.SharedSrsRecoveryPreparation reserve(Plan confirmed) {
         Objects.requireNonNull(confirmed,"confirmed");
         if(confirmed.manifest().selection().extent()!=Extent.SHARED_SRS || confirmed.phase()!=Phase.CONFIRMED && confirmed.phase()!=Phase.RUNNING)throw refused();
@@ -422,7 +551,7 @@ final class MongoStorageRecoveryCommands implements StorageRecoveryCommands,io.t
         return root(session, expected, bindings.readForStorageLifecycle(session));
     }
     Optional<Plan> current(ClientSession session, CacheAuthScope expected, MongoStorageBindingStore.TransactionFacts facts) {
-        return pending(root(session, expected, facts));
+        return visible(root(session, expected, facts));
     }
     private Document root(ClientSession session, CacheAuthScope expected, MongoStorageBindingStore.TransactionFacts facts) {
         var loaded = facts.loaded().orElseThrow(MongoStorageRecoveryCommands::refused);
@@ -457,7 +586,7 @@ final class MongoStorageRecoveryCommands implements StorageRecoveryCommands,io.t
             var dependency = found.get(edge.id());
             if (dependency == null || !dependency.kind().equals(edge.kind())) throw refused();
         }
-        if (manifest.selection().extent() == Extent.CLUSTER) {
+        if (manifest.selection().extent() == Extent.CLUSTER || manifest.selection().extent() == Extent.CLUSTER_HISTORY_RESET) {
             var actual = new TreeSet<String>();
             try (var cursor = SystemCollections.PIPELINES.on(database).find(session).iterator()) {
                 while (cursor.hasNext()) {
@@ -470,6 +599,7 @@ final class MongoStorageRecoveryCommands implements StorageRecoveryCommands,io.t
         }
     }
     private void save(ClientSession session, Document root, Plan value) {
+        MongoClusterHistoryResetControl.requireOrdinaryMutation(root);
         Document filter = new Document("_id", "cluster").append("clusterId", root.get("clusterId"))
                 .append("bindingVersion", root.get("bindingVersion")).append("revision", root.get("revision"))
                 .append("pendingRecovery", root.containsKey("pendingRecovery") ? root.get("pendingRecovery") : new Document("$exists", false));
@@ -483,9 +613,28 @@ final class MongoStorageRecoveryCommands implements StorageRecoveryCommands,io.t
     }
     static Optional<Plan> pending(Document root) {
         if (!root.containsKey("pendingRecovery")) return Optional.empty();
+        return Optional.of(decodePlan(root, root.get("pendingRecovery"), null));
+    }
+
+    private static Optional<Plan> visible(Document root) {
+        var ordinary = pending(root);
+        var reset = MongoClusterHistoryResetControl.read(root).map(State::plan);
+        return latest(ordinary, reset);
+    }
+
+    private static Optional<Plan> ordinaryPredecessor(Document root) {
+        return latest(pending(root), MongoClusterHistoryResetControl.read(root)
+                .filter(state -> state.step() == Step.COMPLETE).map(State::plan));
+    }
+
+    private static Optional<Plan> latest(Optional<Plan> ordinary, Optional<Plan> reset) {
+        return reset.filter(plan -> ordinary.isEmpty() || plan.controlRevision() > ordinary.orElseThrow().controlRevision())
+                .or(() -> ordinary);
+    }
+
+    static Plan decodePlan(Document root, Object encoded, ClusterHistoryResetInventory inventory) {
         try {
-            Object value = root.get("pendingRecovery");
-            if (!(value instanceof Document row))throw unreadable();
+            if (!(encoded instanceof Document row))throw unreadable();
             boolean shared=Integer.valueOf(2).equals(row.get("formatVersion"));
             var fields=new java.util.HashSet<>(Set.of("formatVersion", "operationId", "previousOperationId", "scope", "selection",
                     "affectedPipelineIds", "definitionHashes", "dependencyHash", "configurationRevision", "planHash", "controlRevision", "phase"));
@@ -500,17 +649,17 @@ final class MongoStorageRecoveryCommands implements StorageRecoveryCommands,io.t
             Document selected = row.get("selection", Document.class);
             if (selected == null || !selected.keySet().equals(shared?Set.of("extent","pipelineIds","canonicalChain","physicalChain"):Set.of("extent", "pipelineIds"))) throw unreadable();
             var extent=Extent.valueOf(selected.getString("extent"));
-            if(shared!=(extent==Extent.SHARED_SRS))throw unreadable();
+            if(shared!=(extent==Extent.SHARED_SRS) || (inventory != null) != (extent == Extent.CLUSTER_HISTORY_RESET))throw unreadable();
             var selection = new Selection(extent, strings(selected.get("pipelineIds")),shared?selected.getString("canonicalChain"):null,shared?selected.getString("physicalChain"):null);
             Document hashes = row.get("definitionHashes", Document.class);
             if (hashes == null || hashes.values().stream().anyMatch(hash -> !(hash instanceof String))) throw unreadable();
             var definitions = new TreeMap<String,String>(); hashes.forEach((key, hash) -> definitions.put(key, (String) hash));
             var manifest = new Manifest(selection, strings(row.get("affectedPipelineIds")), definitions, row.getString("dependencyHash"), row.getLong("configurationRevision"),
-                    shared?MongoSharedSrsRecoveryFacts.decode(row.get("sharedSrs",Document.class)):null);
+                    shared?MongoSharedSrsRecoveryFacts.decode(row.get("sharedSrs",Document.class)):null, inventory);
             var result = new Plan(row.getString("operationId"), row.getString("previousOperationId"), auth, manifest, row.getString("planHash"), row.getLong("controlRevision"), Phase.valueOf(row.getString("phase")));
             if (!result.planHash().equals(hash(manifest))) throw unreadable();
-            if(shared && !encode(result).equals(row))throw unreadable();
-            return Optional.of(result);
+            if((shared || inventory != null) && !encode(result).equals(row))throw unreadable();
+            return result;
         } catch (IllegalArgumentException | ClassCastException | NullPointerException invalid) { throw unreadable(); }
     }
     private static Set<String> strings(Object values) {
@@ -538,13 +687,17 @@ final class MongoStorageRecoveryCommands implements StorageRecoveryCommands,io.t
     }
     private static String hash(Manifest manifest) {
         if(manifest.selection().extent()==Extent.SHARED_SRS)return MongoSharedSrsRecoveryFacts.hash(manifest);
+        if (manifest.selection().extent() == Extent.CLUSTER_HISTORY_RESET)
+            return CanonicalHash.ofText(JsonWriter.write(List.of(manifest.selection().extent().name(),
+                    new ArrayList<>(manifest.affectedPipelineIds()), manifest.definitionHashes(), manifest.dependencyHash(),
+                    manifest.configurationRevision(), MongoClusterHistoryResetControl.encodeInventory(manifest.historyReset()))));
         return CanonicalHash.ofText(JsonWriter.write(List.of(manifest.selection().extent().name(), new ArrayList<>(manifest.selection().pipelineIds()),
                 new ArrayList<>(manifest.affectedPipelineIds()), manifest.definitionHashes(), manifest.dependencyHash(), manifest.configurationRevision())));
     }
     private static boolean sameClosure(Manifest a, Manifest b) {
         return a.selection().equals(b.selection()) && a.affectedPipelineIds().equals(b.affectedPipelineIds())
                 && a.definitionHashes().equals(b.definitionHashes()) && a.dependencyHash().equals(b.dependencyHash())
-                && Objects.equals(a.sharedSrs(),b.sharedSrs());
+                && Objects.equals(a.sharedSrs(),b.sharedSrs()) && Objects.equals(a.historyReset(), b.historyReset());
     }
     private static boolean sameOriginal(Plan a, Plan b) {
         return a.operationId().equals(b.operationId()) && Objects.equals(a.previousOperationId(), b.previousOperationId()) && a.originalScope().equals(b.originalScope())

@@ -269,6 +269,8 @@ final class MongoCachePipelineRebuilds implements PipelineCacheRebuilds {
                 .append(STATE_JSON, StateJson.of(PipelineState.STOPPED)).append(EPOCH, epoch)
                 .append(RUNTIME_WRITE_FENCE, writeFence).append("touchMillis", ctx.touchTime().toEpochMilli());
         if (!MongoCachePipelineStateStore.update(database, session, state, new Document("$set", checkpoint))) throw fenced();
+        var history = new MongoCacheClusterHistory(database);
+        if (history.published(session)) history.seedPipeline(session, target, original.preparationId());
         MongoOperatorInventory.prepareInitial(session, database, target, original.preparationId());
         MongoPipelineSourcePreparations.seedInitial(session, database, target, request.inputs());
         MongoSnapshotStateStore.seedInitial(session, database, target);
@@ -306,6 +308,8 @@ final class MongoCachePipelineRebuilds implements PipelineCacheRebuilds {
             MongoOperatorInventory.requireRetired(session, database, original);
             MongoPipelineSourcePreparations.verifyInitial(session, database, target, original.request().inputs());
             MongoSnapshotStateStore.verifyInitial(session,database,target);
+            var history = new MongoCacheClusterHistory(database);
+            if (history.published(session)) history.requirePipeline(session, target, original.preparationId());
             return receipt;
         } catch (IllegalArgumentException | NullPointerException | ClassCastException invalid) { throw rebuild(target); }
     }

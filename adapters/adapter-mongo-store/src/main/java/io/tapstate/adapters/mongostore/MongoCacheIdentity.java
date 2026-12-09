@@ -49,7 +49,7 @@ final class MongoCacheIdentity {
         transaction(session -> {
             requireReady(session); new MongoCacheBusinessIdentity(database, business).requireValidationPreparation(session, operation);
             var row = schemas.find(session, new Document("_id", "business")).first();
-            if (Integer.valueOf(2).equals(row.get("installedVersion"))) {
+            if (row.containsKey("validation")) {
                 var marker = requireValidationOperation(row, business, operation);
                 if (configurationComplete && READY.equals(marker.get("phase"))) return null;
             } else {
@@ -79,7 +79,7 @@ final class MongoCacheIdentity {
         });
     }
 
-    private void requireStoppedClaims(ClientSession session, io.tapstate.spi.store.CacheBusinessScope business) {
+    void requireStoppedClaims(ClientSession session, io.tapstate.spi.store.CacheBusinessScope business) {
         var unsafe = new Document("_id.clusterId", business.clusterId()).append("$or", java.util.List.of(
                 new Document("leaseUntil", java.util.Date.from(io.tapstate.spi.store.ProcessNodeSession.PROCESS_OWNED)),
                 new Document("leaseUntil", new Document("$not", new Document("$type", "date"))),
@@ -98,10 +98,11 @@ final class MongoCacheIdentity {
                     var row = schemas.find(session, new Document("_id", "business")).first();
                     var marker = requireValidationOperation(row, business, operation);
                     if (READY.equals(marker.get("phase"))) return null;
+                    requireStoppedClaims(session, business);
                     fence(session);
                     MongoValidationSchema.requireAbsent(database, MongoValidationSchema.CACHE);
                     MongoValidationSchema.create(session, database, MongoValidationSchema.CACHE);
-                    if (schemas.updateOne(session, new Document("_id", "business").append("installedVersion", 2).append("validation", marker),
+                    if (schemas.updateOne(session, new Document("_id", "business").append("installedVersion", row.get("installedVersion")).append("validation", marker),
                             new Document("$set", new Document("validation", MongoValidationSchema.marker(operation, READY, 0, business)))).getMatchedCount() != 1)
                         throw refused();
                     active.run(); return null;
@@ -119,14 +120,16 @@ final class MongoCacheIdentity {
         transaction(session -> {
             active.run(); requireReady(session);
             var row = schemas.find(session, new Document("_id", "business")).first();
-            if (row != null && Integer.valueOf(1).equals(row.get("installedVersion")) && !row.containsKey("validation")) {
+            if (row != null && (Integer.valueOf(1).equals(row.get("installedVersion"))
+                    || MongoCacheClusterRecoveryPreparation.published(row)) && !row.containsKey("validation")) {
                 new MongoCacheBusinessIdentity(database, business).requireAdmissionState(session);
                 fence(session);
                 requireStoppedClaims(session, business);
                 MongoValidationSchema.requireAbsent(database, MongoValidationSchema.CACHE);
                 if (SystemCollections.CACHE_WORKLOAD_CLAIMS.on(database).find(session, new Document("_id.clusterId", business.clusterId())
                         .append("_id.resourceType", io.tapstate.spi.store.WorkloadClaimType.VALIDATION.name())).limit(1).first() != null) throw refused();
-                if (schemas.updateOne(session, row, new Document("$set", new Document("installedVersion", 2)
+                int version = MongoCacheClusterRecoveryPreparation.published(row) ? MongoCacheClusterRecoveryPreparation.VERSION : 2;
+                if (schemas.updateOne(session, row, new Document("$set", new Document("installedVersion", version)
                         .append("validation", MongoValidationSchema.marker(operation, PREPARING, 0, business)))).getMatchedCount() != 1) throw refused();
             } else requireValidationOperation(row, business, operation);
             active.run(); return null;
@@ -134,9 +137,7 @@ final class MongoCacheIdentity {
     }
 
     private static Document requireValidationOperation(Document row, io.tapstate.spi.store.CacheBusinessScope scope, String operation) {
-        if (row == null || !Integer.valueOf(2).equals(row.get("installedVersion")) || !(row.get("validation") instanceof Document value))
-            throw MongoValidationSchema.unreadable("version");
-        var marker = MongoValidationSchema.validateMarker(value);
+        var marker = MongoValidationSchema.cacheMarker(row);
         if (!operation.equals(marker.get("operationId")) || !scope.equals(MongoValidationSchema.scope(marker)) || marker.getLong("initializedPipelines") != 0)
             throw refused();
         return marker;

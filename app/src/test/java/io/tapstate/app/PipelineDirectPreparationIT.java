@@ -875,6 +875,8 @@ class PipelineDirectPreparationIT {
                 var artifacts=ReadOnlyArtifactSnapshot.capture(f.configuration.artifacts());var models=SourceModelSnapshot.capture("flow",List.of(f.source()),f.cache.schemas(f.business(),ACTIVE));
                 var first=coordinator.forRun(f.scope,original,new ExecutionFence(f.scope,original));first.startCapture("flow",artifacts,models);awaitLoadedCounts(first);awaitStarted(ports.getFirst().direct);
                 var one=first.captureBindings().direct().get("input");assertThat(one.snapshotEpoch()).isOne();assertThat(one.epoch()).isOne();
+                assertThat(first.recoveryStreams("flow")).containsExactlyInAnyOrder("orders", "quiet");
+                assertThat(first.recoverySourcesAccepted("flow")).isFalse();
                 assertThat(buffer.drain(first.captureBindings().bufferKey("input"),SrsRingbuffer.ringName(one.context().channelId(),"orders")))
                         .singleElement().satisfies(row -> assertThat(row.position().order()).isEqualTo(SourceOrder.snapshotRow(1)));
                 var firstFactory=copied(new ScopedSrsSinkAckFactory(Map.of(),Map.of("orders",new ScopedDirectSinkAckFactory.Source(one,"orders"),"quiet",new ScopedDirectSinkAckFactory.Source(one,"quiet")),"first-snapshot"));
@@ -896,11 +898,13 @@ class PipelineDirectPreparationIT {
                 assertThat(mixed.tables().get("quiet").stage()).isEqualTo(io.tapstate.core.lifecycle.InitialLoad.Stage.LANDING);
                 assertThat(mixed.phase(io.tapstate.core.lifecycle.PipelineState.RUNNING)).isEqualTo(io.tapstate.core.lifecycle.InitialLoad.Phase.MIXED);
                 ports.getFirst().direct.listener.get().onBatch(List.of(Envelope.insert(1,"orders",Map.of("id",2),null)),Optional.of(new SourcePosition("settled")));
+                assertThat(first.recoverySourcesAccepted("flow")).isTrue();
                 var changes=buffer.drain(first.captureBindings().bufferKey("input"),SrsRingbuffer.ringName(one.context().channelId(),"orders"));
                 firstAck.advance("orders",changes.getFirst().position(),original);awaitTold(ports.getFirst().direct,"settled");first.stopCapture("flow",false);
                 var next=WorkloadClaimFence.from(claims.advanceExecution(running,1,Set.of(OWNER.nodeId())).orElseThrow());
                 var second=coordinator.forRun(f.scope,next,new ExecutionFence(f.scope,next));second.startCapture("flow",artifacts,models);awaitLoadedCounts(second);awaitStarted(ports.getLast().direct);
                 var two=second.captureBindings().direct().get("input");assertThat(two.epoch()).isEqualTo(2);assertThat(two.snapshotEpoch()).isOne();assertThat(two.loadEpoch()).isOne();
+                assertThat(second.recoverySourcesAccepted("flow")).isFalse();
                 assertThat(ports.getLast().reads).containsExactly("quiet");assertThat(ports.getLast().request.get().replayAnchor()).isEqualTo(new SourcePosition("sampled-original"));
                 assertThat(ports.getLast().direct.start.get()).isEqualTo(CaptureStart.resume(new SourcePosition("settled")));
                 assertThat(second.snapshotProgress("flow").byTable().get("orders").rowsDone()).isOne();assertThat(second.snapshotProgress("flow").byTable().get("quiet").rowsDone()).isZero();

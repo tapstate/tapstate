@@ -44,10 +44,16 @@ final class UnwindPort implements TransformPort {
 
     private final UnwindSpec spec;
     private final UnwindAlert alert;
+    private final int maximumElements;
 
     UnwindPort(UnwindSpec spec, UnwindAlert alert) {
+        this(spec, alert, Integer.MAX_VALUE);
+    }
+
+    UnwindPort(UnwindSpec spec, UnwindAlert alert, int maximumElements) {
         this.spec = spec;
         this.alert = alert;
+        this.maximumElements = maximumElements;
     }
 
     @Override
@@ -150,6 +156,7 @@ final class UnwindPort implements TransformPort {
             return spec.preserveNullAndEmptyArrays() ? List.of(rowWith(row, null, null)) : List.of();
         }
         List<?> elements = value instanceof List<?> list ? list : List.of(original);
+        if (elements.size() > maximumElements) throw TransformErrors.rowExpansionLimit(maximumElements);
         List<Map<String, Object>> out = new ArrayList<>(elements.size());
         for (int i = 0; i < elements.size(); i++) {
             out.add(rowWith(row, elements.get(i), (long) i));

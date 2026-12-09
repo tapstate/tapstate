@@ -15,6 +15,7 @@ import io.tapstate.control.core.LivePipelineRuns;
 import io.tapstate.control.core.LivePipelineVertex;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.runtime.engine.FrontierMetricNames;
+import io.tapstate.runtime.engine.Engine;
 import io.tapstate.runtime.engine.PinnedStandIns;
 import io.tapstate.runtime.engine.SinkWaitingMetricNames;
 
@@ -134,7 +135,16 @@ final class HazelcastLivePipelineRuns implements LivePipelineRuns {
                 if (job.getName() == null || job.getStatus().isTerminal()) {
                     continue;
                 }
-                live.add(runOf(job.getName(), job.getMetrics()));
+                try {
+                    var run = runOf(job.getName(), job.getMetrics());
+                    var identity = job.getConfig().getArgument(Engine.RUN_IDENTITY_ARGUMENT);
+                    live.add(identity instanceof ExecutionFence original && job.getName().equals(original.pipelineId())
+                            ? new LivePipelineRun(run.pipelineId(), run.executionId(), run.measuredAt(), run.measuredFrom(),
+                                    run.vertices(), original.scope(), original.claimGeneration(), original.executionGeneration())
+                            : run);
+                } catch (com.hazelcast.jet.core.JobNotFoundException vanished) {
+                    // The listing raced the retirement of this specific Job.
+                }
             }
         } catch (RuntimeException failed) {
             if (!theClusterIsChanging(failed)) {
@@ -206,7 +216,7 @@ final class HazelcastLivePipelineRuns implements LivePipelineRuns {
                 byVertex.computeIfAbsent(vertex, ignored -> new LinkedHashMap<>())
                         .computeIfAbsent(Integer.parseInt(index), processor -> new Reading(processor, memberUuid,
                                 !PinnedStandIns.isStandIn(measurement.tag(MetricTags.PROCESSOR_TYPE))))
-                        .take(metric, measurement.value());
+                        .take(metric, measurement.value(), taken);
             }
         }
         List<LivePipelineVertex> vertices = new ArrayList<>();
@@ -225,6 +235,7 @@ final class HazelcastLivePipelineRuns implements LivePipelineRuns {
         private final String memberUuid;
         private final boolean working;
         private Long backlog;
+        private Instant measuredAt;
         private final Map<String, Long> frontierGaps = new TreeMap<>();
         private final Map<String, Long> frontierStalledMillis = new TreeMap<>();
         private final Map<String, Long> queuedByStream = new TreeMap<>();
@@ -236,7 +247,8 @@ final class HazelcastLivePipelineRuns implements LivePipelineRuns {
             this.working = working;
         }
 
-        Reading take(String metric, long value) {
+        void take(String metric, long value, Instant taken) {
+            if (measuredAt == null || taken.isAfter(measuredAt)) measuredAt = taken;
             if (MetricNames.QUEUES_SIZE.equals(metric)) {
                 backlog = value;
             }
@@ -257,12 +269,11 @@ final class HazelcastLivePipelineRuns implements LivePipelineRuns {
             if (inFlightTable != null && value > 0) {
                 inFlightByTable.put(inFlightTable, value);
             }
-            return this;
         }
 
         LivePipelineProcessor processor() {
             return new LivePipelineProcessor(index, memberUuid, working, backlog, frontierGaps,
-                    frontierStalledMillis, queuedByStream, inFlightByTable);
+                    frontierStalledMillis, queuedByStream, inFlightByTable, measuredAt);
         }
     }
 }

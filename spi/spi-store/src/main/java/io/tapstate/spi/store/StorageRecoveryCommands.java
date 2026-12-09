@@ -11,14 +11,14 @@ import java.util.UUID;
 
 /** One bounded Cluster recovery confirmation, independent from cache leases and business actuation. */
 public interface StorageRecoveryCommands {
-    enum Extent { PIPELINE, CLUSTER, SHARED_SRS }
+    enum Extent { PIPELINE, CLUSTER, SHARED_SRS, CLUSTER_HISTORY_RESET }
     enum Phase { PLANNED, CONFIRMED, RUNNING, COMPLETE }
     record Selection(Extent extent, Set<String> pipelineIds, String canonicalChain, String physicalChain) {
         public Selection(Extent extent, Set<String> pipelineIds) { this(extent, pipelineIds, null, null); }
         public Selection {
             Objects.requireNonNull(extent, "extent"); pipelineIds = Collections.unmodifiableSet(new TreeSet<>(pipelineIds));
             if (pipelineIds.stream().anyMatch(id -> id == null || id.isBlank())
-                    || (extent == Extent.PIPELINE && pipelineIds.isEmpty()) || (extent == Extent.CLUSTER && !pipelineIds.isEmpty())
+                    || (extent == Extent.PIPELINE ? pipelineIds.isEmpty() : !pipelineIds.isEmpty())
                     || (extent == Extent.SHARED_SRS
                         ? !pipelineIds.isEmpty() || canonicalChain == null || canonicalChain.isBlank()
                             || physicalChain == null || physicalChain.isBlank()
@@ -28,10 +28,15 @@ public interface StorageRecoveryCommands {
     }
     /** The trusted storage inspector supplies the actual closure, never the browser's claimed influence or safety. */
     record Manifest(Selection selection, Set<String> affectedPipelineIds, Map<String,String> definitionHashes,
-            String dependencyHash, long configurationRevision, SharedSrsRecoverySnapshot sharedSrs) {
+            String dependencyHash, long configurationRevision, SharedSrsRecoverySnapshot sharedSrs,
+            ClusterHistoryResetInventory historyReset) {
         public Manifest(Selection selection, Set<String> affectedPipelineIds, Map<String,String> definitionHashes,
                 String dependencyHash, long configurationRevision) {
-            this(selection, affectedPipelineIds, definitionHashes, dependencyHash, configurationRevision, null);
+            this(selection, affectedPipelineIds, definitionHashes, dependencyHash, configurationRevision, null, null);
+        }
+        public Manifest(Selection selection, Set<String> affectedPipelineIds, Map<String,String> definitionHashes,
+                String dependencyHash, long configurationRevision, SharedSrsRecoverySnapshot sharedSrs) {
+            this(selection, affectedPipelineIds, definitionHashes, dependencyHash, configurationRevision, sharedSrs, null);
         }
         public Manifest {
             Objects.requireNonNull(selection, "selection");
@@ -41,6 +46,7 @@ public interface StorageRecoveryCommands {
                     || !definitionHashes.keySet().containsAll(affectedPipelineIds)
                     || definitionHashes.entrySet().stream().anyMatch(entry -> entry.getKey().isBlank() || !hash(entry.getValue()))
                     || !hash(dependencyHash) || configurationRevision < 0 || configurationRevision >= Long.MAX_VALUE-4
+                    || (selection.extent() == Extent.CLUSTER_HISTORY_RESET) != (historyReset != null)
                     || (selection.extent() == Extent.SHARED_SRS
                         ? sharedSrs == null || !selection.canonicalChain().equals(sharedSrs.previous().canonicalChainId())
                             || !selection.physicalChain().equals(sharedSrs.previous().chainId())
