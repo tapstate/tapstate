@@ -510,17 +510,15 @@ final class MongoCacheClusterRecoveryStore implements ClusterRecoveryStore {
     }
 
     private boolean priorOfflineRun(ClientSession session, Document occupancy, WorkloadClaimFence pipeline) {
-        if (!MongoCacheClusterHistory.pristineCapacity(occupancy)
+        var original = MongoCacheClusterHistory.originalPausedExecution(occupancy);
+        if (original == null || original.executionGeneration() != pipeline.executionGeneration()
+                || original.claimGeneration() >= pipeline.claimGeneration()
                 || !MongoCacheClusterRecoveryPreparation.hasPublishedLegacyOrigin(session, database, business)) return false;
         var claims = CACHE_WORKLOAD_CLAIMS.on(database);
         var displaced = WorkloadClaimDocuments.livePipeline(session, database, pipeline)
-                .append("contextExecutionGeneration", pipeline.executionGeneration())
-                .append("executionClaimGeneration", new Document("$gte", 1L).append("$lt", pipeline.claimGeneration()));
-        var stored = claims.find(session, displaced).first();
-        if (stored == null) return false;
-        var members = MongoWorkloadClaimStore.decodeStrict(stored).executionNodeIds();
-        // SINGLE runs without a capacity receipt and uses the cluster id as its sole node.
-        if (members.isEmpty() || members.equals(Set.of(business.clusterId()))) return false;
+                .append("contextExecutionGeneration", original.executionGeneration())
+                .append("executionClaimGeneration", original.claimGeneration());
+        if (claims.find(session, displaced).projection(new Document("_id", 1)).first() == null) return false;
         // A process-owned session has no clock-based retirement and cannot establish legacy quiescence.
         var processOwned = new Document("_id.clusterId", business.clusterId())
                 .append("_id.resourceType", WorkloadClaimType.NODE_SESSION.name())

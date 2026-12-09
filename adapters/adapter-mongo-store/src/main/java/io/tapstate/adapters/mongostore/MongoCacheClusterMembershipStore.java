@@ -114,7 +114,7 @@ final class MongoCacheClusterMembershipStore implements ClusterMembershipStore {
         });
     }
 
-    private ClusterMembership read(ClientSession session) {
+    ClusterMembership read(ClientSession session) {
         Document row = access.collection.find(session, new Document("_id", scope.clusterId())).first();
         if (row == null) throw unreadable(scope);
         return decode(row);

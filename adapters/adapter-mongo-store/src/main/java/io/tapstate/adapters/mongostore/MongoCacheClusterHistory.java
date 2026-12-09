@@ -24,6 +24,7 @@ final class MongoCacheClusterHistory {
     static final List<SystemCollections> TABLES = List.of(CACHE_CLUSTER_EXECUTION_PROFILES, CACHE_CLUSTER_NODE_REGISTRY,
             CACHE_CLUSTER_CAPACITY_OCCUPANCY, CACHE_CLUSTER_RECOVERY_QUEUE);
     private static final int FORMAT_VERSION = 2;
+    private static final String LEGACY_PAUSED_EXECUTION = "legacyPausedExecution";
     static final String PROFILE_REJECTION = "lastProfileRejection";
     private static final String BOOTSTRAP_READY_GENERATION = "bootstrapReadyGeneration";
     private final MongoDatabase database;
@@ -47,15 +48,38 @@ final class MongoCacheClusterHistory {
     }
 
     void seedPipeline(ClientSession session, PipelineIntentScope scope, String preparationId) {
+        seedPipeline(session, scope, preparationId, null);
+    }
+
+    void seedPipeline(ClientSession session, PipelineIntentScope scope, String preparationId, LegacyPausedExecution legacyPaused) {
         var scopeKey = MongoPipelinePreparationFacts.scope(scope);
-        CACHE_CLUSTER_CAPACITY_OCCUPANCY.on(database).insertOne(session,
-                initialCapacity(scopeKey, preparationId));
+        var capacity = initialCapacity(scopeKey, preparationId);
+        if (legacyPaused != null) capacity.append(LEGACY_PAUSED_EXECUTION, legacyPaused.document());
+        CACHE_CLUSTER_CAPACITY_OCCUPANCY.on(database).insertOne(session, capacity);
         CACHE_CLUSTER_RECOVERY_QUEUE.on(database).insertOne(session,
                 root(scopeKey, scopeKey, preparationId).append("state", "IDLE"));
     }
 
-    static boolean pristineCapacity(Document capacity) {
-        return initialCapacity(capacity.get("scope", Document.class), capacity.getString("preparationId")).equals(capacity);
+    record LegacyPausedExecution(long executionGeneration, long claimGeneration, long membershipRevision) {
+        private Document document() {
+            return new Document("executionGeneration", executionGeneration)
+                    .append("claimGeneration", claimGeneration).append("membershipRevision", membershipRevision);
+        }
+    }
+
+    static LegacyPausedExecution originalPausedExecution(Document capacity) {
+        if (!Long.valueOf(0L).equals(capacity.get("revision")) || !capacity.containsKey(LEGACY_PAUSED_EXECUTION)) return null;
+        if (!(capacity.get(LEGACY_PAUSED_EXECUTION) instanceof Document stored)
+                || !(stored.get("executionGeneration") instanceof Long execution) || execution < 1
+                || !(stored.get("claimGeneration") instanceof Long claim) || claim < 1
+                || !(stored.get("membershipRevision") instanceof Long membership) || membership < 1) {
+            throw unreadable(LEGACY_PAUSED_EXECUTION);
+        }
+        var original = new LegacyPausedExecution(execution, claim, membership);
+        if (!original.document().equals(stored)) throw unreadable(LEGACY_PAUSED_EXECUTION);
+        var initial = initialCapacity(capacity.get("scope", Document.class), capacity.getString("preparationId"))
+                .append(LEGACY_PAUSED_EXECUTION, stored);
+        return initial.equals(capacity) ? original : null;
     }
 
     private static Document initialCapacity(Document scope, String preparationId) {

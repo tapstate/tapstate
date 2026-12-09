@@ -3261,14 +3261,14 @@
     {
       "id": "mongo.cache.cluster_capacity_occupancy",
       "resourceVersion": 2,
-      "proposalVersion": 9,
+      "proposalVersion": 10,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "cluster_capacity_occupancy"
       ],
-      "responsibility": "Pipeline capacity reservation and submitted occupancy. Preparing a Pipeline scope seeds a root with revision zero and zero receipts in the same CACHE transaction, including the replacement scope of a clearing stop. One reserved execution stores its frozen member set and six countable dimensions under the exact Pipeline claim and Cluster profile. A recovery permit and its successor reservation commit in one CACHE transaction. The same reservation carries occupancy into the live execution. A matching native RUNNING Job is recorded for cold recovery eligibility and the last released execution retains its provenance.",
+      "responsibility": "Pipeline capacity reservation and submitted occupancy. Preparing a Pipeline scope seeds a root with revision zero and zero receipts in the same CACHE transaction, including the replacement scope of a clearing stop. Offline business 1 or 2 migration can also record the exact original paused execution, issuing claim generation and committed multi-member topology revision in that root after proving old writers stopped. A manual resume uses this evidence only from the original untouched root under a later claim. One reserved execution stores its frozen member set and six countable dimensions under the exact Pipeline claim and Cluster profile. A recovery permit and its successor reservation commit in one CACHE transaction. The same reservation carries occupancy into the live execution. A matching native RUNNING Job is recorded for cold recovery eligibility and the last released execution retains its provenance.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoCacheClusterHistory",
         "io.tapstate.adapters.mongostore.MongoRetiredPipelinePayloads",
@@ -3282,11 +3282,12 @@
       ],
       "recovery": "cluster-recovery-preparation",
       "consistency": "cluster-recovery-preparation",
-      "growth": "One reservation and bounded native-execution provenance per prepared Pipeline scope. A pending, allocated or live execution retains occupancy until exact retirement is proved.",
+      "growth": "One reservation, bounded native-execution provenance and at most one fixed legacy pause record per prepared Pipeline scope. A pending, allocated or live execution retains occupancy until exact retirement is proved.",
       "evidence": [
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoCacheClusterHistoryIT.java",
         "e2e/src/test/java/io/tapstate/e2e/AMemberLosingActuationLetsGoOfItsCaptureIT.java",
-        "e2e/src/test/java/io/tapstate/e2e/ColdClusterRecoveryIT.java"
+        "e2e/src/test/java/io/tapstate/e2e/ColdClusterRecoveryIT.java",
+        "e2e/src/test/java/io/tapstate/e2e/ColdClusterUpgradeIT.java"
       ]
     },
     {

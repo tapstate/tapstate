@@ -8,11 +8,14 @@ import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoCollection;
 import com.mongodb.client.MongoDatabase;
 import io.tapstate.core.common.TapstateException;
+import io.tapstate.core.lifecycle.PipelineState;
 import io.tapstate.core.lifecycle.StateJson;
 import io.tapstate.spi.store.CacheBusinessScope;
 import io.tapstate.spi.store.CachePreparation;
+import io.tapstate.spi.store.ClusterMembership;
 import io.tapstate.spi.store.IoError;
 import io.tapstate.spi.store.PipelinePreparation;
+import io.tapstate.spi.store.WorkloadClaim;
 import io.tapstate.spi.store.WorkloadClaimKey;
 import io.tapstate.spi.store.WorkloadClaimType;
 import org.bson.Document;
@@ -116,10 +119,12 @@ final class MongoCacheClusterRecoveryPreparation {
             if (!expected.equals(schema(session))) return null;
             verifyOriginal(session, expected, true);
             identity.requireStoppedClaims(session, scope);
+            var membership = new MongoCacheClusterMembershipStore(client, database, scope, null, active).read(session);
             long count = marker.getLong("preparedCount");
             for (var pipeline : page.pipelines()) {
-                if (prepared(session, database, scope, pipeline)) {
-                    roots.seedPipeline(session, pipeline.scope(), pipeline.preparationId());
+                var original = readPrepared(session, database, scope, pipeline);
+                if (original != null) {
+                    roots.seedPipeline(session, pipeline.scope(), pipeline.preparationId(), original.legacyPausedExecution(membership));
                     count = Math.incrementExact(count);
                 }
             }
@@ -181,8 +186,24 @@ final class MongoCacheClusterRecoveryPreparation {
         }
     }
 
+    private record PreparedPipeline(WorkloadClaim claim, PipelineState actual) {
+        private MongoCacheClusterHistory.LegacyPausedExecution legacyPausedExecution(ClusterMembership membership) {
+            if (actual != PipelineState.PAUSED || membership == null || membership.activeNodeIds().size() < 2
+                    || claim.executionGeneration() < 1 || claim.contextExecutionGeneration() != claim.executionGeneration()
+                    || claim.executionClaimGeneration() < 1 || claim.executionClaimGeneration() > claim.claimGeneration()
+                    || claim.executionNodeIds().isEmpty() || !membership.activeNodeIds().containsAll(claim.executionNodeIds())) return null;
+            return new MongoCacheClusterHistory.LegacyPausedExecution(
+                    claim.executionGeneration(), claim.executionClaimGeneration(), membership.revision());
+        }
+    }
+
     static boolean prepared(ClientSession session, MongoDatabase database, CacheBusinessScope scope, PipelinePreparation pipeline) {
-        if (pipeline.phase() == PipelinePreparation.Phase.UNASSIGNED) return false;
+        return readPrepared(session, database, scope, pipeline) != null;
+    }
+
+    private static PreparedPipeline readPrepared(ClientSession session, MongoDatabase database, CacheBusinessScope scope,
+            PipelinePreparation pipeline) {
+        if (pipeline.phase() == PipelinePreparation.Phase.UNASSIGNED) return null;
         if (!scope.clusterId().equals(pipeline.scope().clusterId())
                 || scope.bindingVersion() != pipeline.scope().bindingVersion()
                 || !scope.cacheIncarnation().equals(pipeline.scope().cacheIncarnation())) {
@@ -197,7 +218,7 @@ final class MongoCacheClusterRecoveryPreparation {
         if (pipeline.phase() == PipelinePreparation.Phase.ISSUED && checkpoint == null
                 && (stored == null || MongoCachePipelinePreparations.marker(pipeline.preparationId(),
                     io.tapstate.spi.store.PipelineCachePreparations.Phase.RESERVED).equals(stored.get("pipelinePreparation"))
-                    && coordinates.equals(stored.get("pipelineScope")))) return false;
+                    && coordinates.equals(stored.get("pipelineScope")))) return null;
         if (stored == null || checkpoint == null || !coordinates.equals(stored.get("pipelineScope"))
                 || !coordinates.equals(checkpoint.get("scope"))
                 || !MongoCachePipelinePreparations.marker(pipeline.preparationId(),
@@ -205,13 +226,12 @@ final class MongoCacheClusterRecoveryPreparation {
                 || !(checkpoint.get("epoch") instanceof Long epoch) || epoch < 0
                 || !(checkpoint.get("touchMillis") instanceof Long)
                 || !(checkpoint.get("stateJson") instanceof String actual)) throw unreadable("pipelinePreparation");
-        MongoWorkloadClaimStore.decodeStrict(stored);
+        var claim = MongoWorkloadClaimStore.decodeStrict(stored);
         try {
-            StateJson.parse(actual);
+            return new PreparedPipeline(claim, StateJson.parse(actual));
         } catch (IllegalArgumentException invalid) {
             throw unreadable("stateJson");
         }
-        return true;
     }
 
     private String verifyOriginal(ClientSession session, Document schema, boolean preparing) {

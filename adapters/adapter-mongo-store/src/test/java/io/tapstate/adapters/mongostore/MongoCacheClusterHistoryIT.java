@@ -189,7 +189,12 @@ class MongoCacheClusterHistoryIT {
                     if (version == 2) cache.prepareValidationSchema(original, UUID.randomUUID().toString());
 
                     var pipeline = preparedPipeline(original);
-                    var originalClaim = insertLegacyPipeline(db, pipeline);
+                    commitLegacyMembership(cache, original.businessScope(), active);
+                    var originalClaim = insertLegacyPipeline(db, pipeline)
+                            .append("executionNodeIds", List.of(original.businessScope().clusterId()))
+                            .append("ownerNodeId", original.businessScope().clusterId());
+                    SystemCollections.CACHE_WORKLOAD_CLAIMS.on(db).replaceOne(
+                            new Document("_id", originalClaim.get("_id")), originalClaim);
                     var states = SystemCollections.CACHE_PIPELINE_STATE.on(db);
                     states.updateOne(new Document("_id", pipeline.pipelineId()), new Document("$set", new Document("stateJson", "PAUSED")));
                     var originalState = states.find().first();
@@ -253,6 +258,16 @@ class MongoCacheClusterHistoryIT {
         }
     }
 
+    private static void commitLegacyMembership(MongoCacheDomain cache, CacheBusinessScope business, Runnable active) {
+        var claims = cache.workloadClaims(business);
+        var owner = new WorkloadOwner(business.clusterId(), "boot");
+        var node = claims.acquire(nodeKey(owner.nodeId()), owner, 0, Duration.ofMinutes(1)).claim();
+        var membership = cache.clusterMembership(business, WorkloadClaimFence.from(node), active);
+        assertThat(membership.createIfAbsent(business.clusterId(), Set.of(business.clusterId(), "replacement")).activeNodeIds())
+                .containsExactlyInAnyOrder(business.clusterId(), "replacement");
+        assertThat(claims.release(node)).isTrue();
+    }
+
     private static void verifyExplicitLegacyResume(MongoCacheDomain cache, com.mongodb.client.MongoDatabase database,
             CacheBusinessScope business, PipelinePreparation pipeline, Runnable active) {
         var scope = pipeline.scope();
@@ -262,11 +277,12 @@ class MongoCacheClusterHistoryIT {
         var profile = new ClusterExecutionProfile(Map.of("deployment", "PROCESS_FAILURE_ONLY"));
         var node = claims.acquireClusterNode(nodeKey(owner.nodeId()), owner, profile, ttl).orElseThrow();
         var membership = cache.clusterMembership(business, WorkloadClaimFence.from(node.attempt().claim()), active);
-        var committed = membership.createIfAbsent(business.clusterId(), Set.of(owner.nodeId()));
-        var command = WorkloadClaimFence.from(claims.acquirePipeline(scope, owner, committed.revision(), ttl).claim());
         var queue = cache.clusterRecovery(business, active);
         var cold = ClusterRecoveryStore.Cause.FULL_CLUSTER_RESTART;
         var resume = running(pipeline);
+        var committed = membership.read(business.clusterId()).orElseThrow();
+        assertThat(committed.activeNodeIds()).containsExactlyInAnyOrder(business.clusterId(), owner.nodeId());
+        var command = WorkloadClaimFence.from(claims.acquirePipeline(scope, owner, committed.revision(), ttl).claim());
         var paused = new PipelineIntentSnapshot(scope, resume.intentRevision() - 1,
                 new DesiredState(pipeline.pipelineId(), PipelineState.PAUSED, resume.desired().revision()));
         assertThat(queue.discover(paused, command, cold)).isEmpty();
@@ -274,6 +290,16 @@ class MongoCacheClusterHistoryIT {
         var capacity = SystemCollections.CACHE_CLUSTER_CAPACITY_OCCUPANCY.on(database);
         var key = new Document("_id", MongoPipelinePreparationFacts.scope(scope));
         var initial = capacity.find(key).first();
+        var original = new Document("executionGeneration", 9L).append("claimGeneration", 2L)
+                .append("membershipRevision", committed.revision());
+        assertThat(initial).containsEntry("legacyPausedExecution", original);
+        var withoutProof = new Document(initial);
+        withoutProof.remove("legacyPausedExecution");
+        capacity.replaceOne(key, withoutProof);
+        assertThat(queue.discover(resume, command, cold)).isEmpty();
+        capacity.replaceOne(key, new Document(initial).append("legacyPausedExecution",
+                new Document(original).append("claimGeneration", 1L)));
+        assertThat(queue.discover(resume, command, cold)).isEmpty();
         capacity.replaceOne(key, new Document(initial).append("revision", 1L));
         assertThat(queue.discover(resume, command, cold)).isEmpty();
         capacity.replaceOne(key, initial);

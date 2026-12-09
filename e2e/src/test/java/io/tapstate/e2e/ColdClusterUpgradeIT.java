@@ -37,21 +37,30 @@ class ColdClusterUpgradeIT {
         var reads = Files.createDirectory(directory.resolve("reads"));
         var pipeline = ColdClusterRecoveryIT.InitialRead.create(directory, reads, "paused_at_upgrade", "cdc_only");
         var wait = Duration.ofMinutes(1);
-        try (var files = new FileEndpoints(); var storage = PreparedNativeStore.createFromRelease(release, directory);
+        try (var files = new FileEndpoints();
+                var storage = PreparedNativeStore.createFromRelease(release, directory, TwoMemberCluster.NODE_A);
                 var client = MongoClients.create(storage.cacheUri())) {
             var cache = client.getDatabase(storage.cacheDatabase());
             var cursorKey = new Document("_id.scope.pipelineId", pipeline.id());
             var cursor = SystemCollections.DIRECT_CHANNEL_OFFSETS.on(cache);
             var queue = SystemCollections.CACHE_CLUSTER_RECOVERY_QUEUE.on(cache);
             var capacity = SystemCollections.CACHE_CLUSTER_CAPACITY_OCCUPANCY.on(cache);
+            var claims = SystemCollections.CACHE_WORKLOAD_CLAIMS.on(cache);
+            var claimKey = new Document("_id.resourceType", "PIPELINE_ACTUATION").append("_id.resourceId", pipeline.id());
             var pipelineScope = new Document("scope.pipelineId", pipeline.id());
             var originals = TwoMemberCluster.startReleased(storage, Duration.ofSeconds(12), release);
             long oldExecution;
+            long issuingClaim;
+            long oldMembershipRevision;
             Document savedPosition;
             try (originals) {
                 originals.awaitBothMembers();
                 var control = originals.first();
                 control.registerConnector(E2eConnectorJar.CONNECTOR_ID, connector);
+                originals.processCarrying(TwoMemberCluster.NODE_B).kill();
+                Await.until("the released cluster's sole survivor to be visible", wait,
+                        () -> control.clusterMemberNodeIdsIfAnswered().filter(List.of(storage.clusterId())::equals).isPresent(),
+                        () -> control.clusterMemberNodeIdsIfAnswered().toString());
                 pipeline.start(control, files, Map.of());
                 Await.until("the released pipeline to accept its starting position", wait,
                         () -> cursor.countDocuments(new Document(cursorKey).append("current.anchor", new Document("$type", "string"))) == 1,
@@ -67,11 +76,18 @@ class ColdClusterUpgradeIT {
                         () -> control.state(pipeline.id()).filter(PipelineState.PAUSED::equals).isPresent(),
                         () -> control.state(pipeline.id()).toString());
                 oldExecution = control.executionGenerationOf(pipeline.id()).orElseThrow();
+                var oldClaim = claims.find(claimKey).first();
+                assertThat(oldClaim)
+                        .containsEntry("executionNodeIds", List.of(storage.clusterId()))
+                        .containsEntry("executionGeneration", oldExecution);
+                issuingClaim = oldClaim.getLong("executionClaimGeneration");
+                var oldMembership = SystemCollections.CACHE_CLUSTER_MEMBERSHIP.on(cache).find().first();
+                assertThat(oldMembership)
+                        .containsEntry("activeNodeIds", List.of(TwoMemberCluster.NODE_A, TwoMemberCluster.NODE_B));
+                oldMembershipRevision = oldMembership.getLong("revision");
                 savedPosition = cursor.find(cursorKey).first().get("cursor", Document.class).get("sinkAcked", Document.class);
                 originals.processCarrying(TwoMemberCluster.NODE_A).kill();
-                originals.processCarrying(TwoMemberCluster.NODE_B).kill();
             }
-            var claims = SystemCollections.CACHE_WORKLOAD_CLAIMS.on(cache);
             var live = new Document("$expr", new Document("$gt", List.of("$leaseUntil", "$$NOW")));
             Await.until("all released execution authorizations to expire", wait,
                     () -> claims.countDocuments(live) == 0, () -> "live leases = " + claims.countDocuments(live));
@@ -79,10 +95,14 @@ class ColdClusterUpgradeIT {
             try (var replacements = originals.restarted()) {
                 replacements.awaitBothMembers();
                 var control = replacements.first();
-                assertThat(control.state(pipeline.id())).contains(PipelineState.PAUSED);
+                Await.until("the upgraded PAUSED checkpoint to be published", wait,
+                        () -> control.state(pipeline.id()).filter(PipelineState.PAUSED::equals).isPresent(),
+                        () -> control.state(pipeline.id()) + " " + control.failure(pipeline.id()));
                 assertThat(control.executionGenerationOf(pipeline.id())).contains(oldExecution);
                 assertThat(queue.find(pipelineScope).first()).containsEntry("state", "IDLE");
                 assertThat(capacity.find(pipelineScope).first()).containsEntry("receiptCount", 0L)
+                        .containsEntry("legacyPausedExecution", new Document("executionGeneration", oldExecution)
+                                .append("claimGeneration", issuingClaim).append("membershipRevision", oldMembershipRevision))
                         .doesNotContainKeys("reservation", "nativeRunning", "lastProfileGeneration");
                 assertThat(cursor.find(cursorKey).first().get("cursor", Document.class).get("sinkAcked", Document.class))
                         .isEqualTo(savedPosition);

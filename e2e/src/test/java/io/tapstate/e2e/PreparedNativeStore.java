@@ -83,7 +83,11 @@ final class PreparedNativeStore implements AutoCloseable {
     }
 
     static PreparedNativeStore createFromRelease(Path jar, Path directory) throws Exception {
-        var result = new PreparedNativeStore("e2e-" + UUID.randomUUID(), "e2e", "e2e-password", null,
+        return createFromRelease(jar, directory, "e2e-" + UUID.randomUUID());
+    }
+
+    static PreparedNativeStore createFromRelease(Path jar, Path directory, String clusterId) throws Exception {
+        var result = new PreparedNativeStore(clusterId, "e2e", "e2e-password", null,
                 SharedMongo::replicaSetUrl, false);
         try {
             var fixtureClasses = Path.of(NativeMongoStorageFixture.class.getProtectionDomain().getCodeSource().getLocation().toURI());
