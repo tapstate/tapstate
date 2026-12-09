@@ -33,12 +33,20 @@ public final class RowKeyV1 {
     private static final byte[] PREFIX = "srs-row-key-v1\0".getBytes(StandardCharsets.US_ASCII);
     private final List<Field> fields;
 
-    private record Field(String name, byte[] utf8) { }
+    private static final class Field {
+        private final String name;
+        private final byte[] utf8;
+
+        private Field(String name) {
+            this.name = name;
+            this.utf8 = name.getBytes(StandardCharsets.UTF_8);
+        }
+    }
 
     private RowKeyV1(Collection<String> fieldNames) {
-        fields = fieldNames.stream().map(name -> new Field(name, name.getBytes(StandardCharsets.UTF_8)))
-                .sorted((left, right) -> Arrays.compareUnsigned(left.utf8(), right.utf8())).toList();
-        if (fields.stream().map(Field::name).distinct().count() != fields.size()) {
+        fields = fieldNames.stream().map(Field::new)
+                .sorted((left, right) -> Arrays.compareUnsigned(left.utf8, right.utf8)).toList();
+        if (fields.stream().map(field -> field.name).distinct().count() != fields.size()) {
             throw new IllegalArgumentException("duplicate row field");
         }
     }
@@ -77,6 +85,14 @@ public final class RowKeyV1 {
         }
 
         @Override public byte[] bytes() { return bytes.clone(); }
+
+        @Override public boolean equals(Object other) {
+            return other instanceof ObjectId id && Arrays.equals(bytes, id.bytes);
+        }
+
+        @Override public int hashCode() { return Arrays.hashCode(bytes); }
+
+        @Override public String toString() { return "ObjectId[length=" + bytes.length + "]"; }
     }
 
     /** The boundary translates this typed failure to its table diagnostic. */
@@ -190,19 +206,19 @@ public final class RowKeyV1 {
     private static void writeObject(DataOutputStream out, Map<?, ?> value, String path, List<Field> prepared)
             throws IOException {
         List<Field> ordered = prepared;
-        if (ordered == null || ordered.size() != value.size() || ordered.stream().anyMatch(field -> !value.containsKey(field.name()))) {
+        if (ordered == null || ordered.size() != value.size() || ordered.stream().anyMatch(field -> !value.containsKey(field.name))) {
             ordered = new ArrayList<>(value.size());
             for (Object key : value.keySet()) {
                 String name = RowMapKeys.requireString(key, path);
-                ordered.add(new Field(name, name.getBytes(StandardCharsets.UTF_8)));
+                ordered.add(new Field(name));
             }
-            ordered.sort((left, right) -> Arrays.compareUnsigned(left.utf8(), right.utf8()));
+            ordered.sort((left, right) -> Arrays.compareUnsigned(left.utf8, right.utf8));
         }
         out.writeByte(0x0e);
         out.writeInt(ordered.size());
         for (Field field : ordered) {
-            writeBytes(out, field.utf8());
-            writeValue(out, value.get(field.name()), RowMapKeys.childPath(path, field.name()));
+            writeBytes(out, field.utf8);
+            writeValue(out, value.get(field.name), RowMapKeys.childPath(path, field.name));
         }
     }
 

@@ -13,6 +13,7 @@ import java.util.function.Consumer;
 import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
 import java.util.function.Supplier;
+import java.util.concurrent.atomic.AtomicReference;
 
 /** A fixed admitted cache owner; ordinary queries never acquire permission for unscoped runtime writes. */
 final class ThreeLayerStorePort implements StorePort {
@@ -440,30 +441,30 @@ final class ThreeLayerStorePort implements StorePort {
     @Override public ClusterMembershipStore clusterMembership() { active(); return bound.cache().clusterMembership(business()); }
     @Override public SrsLogStore srsLog() { active(); return bound.cache().srs(business(), this::active).log(); }
 
-    private volatile NativeSrsReplicaCoordinator srsReplicas;
-    private volatile ScopedPipelineCaptureCoordinator srsCapture;
+    private final AtomicReference<NativeSrsReplicaCoordinator> srsReplicas = new AtomicReference<>();
+    private final AtomicReference<ScopedPipelineCaptureCoordinator> srsCapture = new AtomicReference<>();
 
-    void attachSrsReplicas(NativeSrsReplicaCoordinator replicas) { srsReplicas = replicas; }
-    void attachSrsCapture(ScopedPipelineCaptureCoordinator capture) { srsCapture = capture; }
+    void attachSrsReplicas(NativeSrsReplicaCoordinator replicas) { srsReplicas.set(replicas); }
+    void attachSrsCapture(ScopedPipelineCaptureCoordinator capture) { srsCapture.set(capture); }
 
     ScopedPipelineCaptureCoordinator.SourceLogFailure srsLogFailure(String source, String capture) {
-        var coordinator = srsCapture;
+        var coordinator = srsCapture.get();
         return coordinator == null ? null : coordinator.logFailure(source, capture);
     }
 
     boolean isSourceLogAttached(String source, String capture) {
-        var coordinator = srsCapture;
+        var coordinator = srsCapture.get();
         return coordinator != null && coordinator.isSourceLogAttached(source, capture);
     }
 
     @Override public SrsManagementViews srsManagement() {
         active();
-        return new NativeSrsManagement(configuration, bound, this, this::active, this::metadataStores, srsReplicas);
+        return new NativeSrsManagement(configuration, bound, this, this::active, this::metadataStores, srsReplicas.get());
     }
 
     @Override public Optional<SrsLogDetails> srsLogDetails(String sourceId, String captureId, String table, int days) {
         active();
-        var management = new NativeSrsManagement(configuration, bound, this, this::active, this::metadataStores, srsReplicas);
+        var management = new NativeSrsManagement(configuration, bound, this, this::active, this::metadataStores, srsReplicas.get());
         return configuration.capturePreparations().readForSource(business(), sourceId, captureId)
                 .or(() -> management.tableLogPreparation(sourceId, captureId, table)).flatMap(preparation -> {
             var stores = metadataStores();

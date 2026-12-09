@@ -66,7 +66,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
     private final NativeSrsCaptureRunUnit runtime;
     private com.hazelcast.core.HazelcastInstance logJobMember;
     private NativeSrsReplicaCoordinator replicas;
-    private volatile SavedSources savedSources;
+    private final AtomicReference<SavedSources> savedSources = new AtomicReference<>();
     private long nextSourceReconcile;
     private long nextStoppedPrune;
     private String stoppedPruneCursor;
@@ -88,7 +88,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         return this;
     }
     ScopedPipelineCaptureCoordinator withSavedSources(ArtifactStore artifacts, SchemaStore schemas) {
-        this.savedSources = new SavedSources(artifacts, schemas);
+        this.savedSources.set(new SavedSources(artifacts, schemas));
         return this;
     }
 
@@ -2634,7 +2634,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
     }
 
     private void reconcileSavedSources() {
-        var configured = savedSources;
+        var configured = savedSources.get();
         long now = System.nanoTime();
         if (configured == null || closed.get() || nextSourceReconcile != 0 && now - nextSourceReconcile < 0) return;
         nextSourceReconcile = now + Duration.ofSeconds(10).toNanos();
@@ -3047,12 +3047,13 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
             owner.require();
             LOG.warn("Retention for capture {} was deferred [{}]",owner.prepared.captureId(),unavailable.code().code());
         }
-        if (replicas != null && owner.physical != null && savedSources != null) {
+        var configuredSources = savedSources.get();
+        if (replicas != null && owner.physical != null && configuredSources != null) {
             for (String id : replicaSources(owner)) {
                 try {
-                    var saved = savedSources.artifacts().get(id).filter(SourceResource.class::isInstance).map(SourceResource.class::cast).orElse(null);
+                    var saved = configuredSources.artifacts().get(id).filter(SourceResource.class::isInstance).map(SourceResource.class::cast).orElse(null);
                     if (saved == null || !saved.srsEnabled()) continue;
-                    var model = SourceDiscovery.matched(savedSources.schemas().get(id), saved);
+                    var model = SourceDiscovery.matched(configuredSources.schemas().get(id), saved);
                     if (model != null && owner.configured != null) {
                         var port = owner.configured.port(owner.config, stores.notes(), connectors, owner::require);
                         replicas.reconcile(saved, owner.prepared, owner.config, model, port, owner::require);

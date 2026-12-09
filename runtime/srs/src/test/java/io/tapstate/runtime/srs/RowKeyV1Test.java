@@ -110,6 +110,18 @@ class RowKeyV1Test {
     }
 
     @Test
+    void independentlyReadObjectIdsCompareByTheirOriginalBytes() {
+        byte[] bytes = HEX.parseHex("00112233445566778899aabb");
+        var first = new RowKeyV1.ObjectId(bytes);
+        var second = new RowKeyV1.ObjectId(bytes.clone());
+        bytes[0] = 1;
+        assertThat(first).isEqualTo(second).hasSameHashCodeAs(second);
+        assertThat(first).isNotEqualTo(new RowKeyV1.ObjectId(bytes));
+        assertThat(first.bytes()).containsExactly(second.bytes());
+        assertThat(first.toString()).doesNotContain("00112233445566778899aabb");
+    }
+
+    @Test
     void sortsNestedObjectNamesByUnsignedUtf8AndKeepsArrayOrder() {
         Map<String, Object> nested = new LinkedHashMap<>();
         nested.put("\ud800\udc00", true);
