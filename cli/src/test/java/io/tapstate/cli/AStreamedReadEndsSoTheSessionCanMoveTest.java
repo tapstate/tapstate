@@ -370,22 +370,21 @@ class AStreamedReadEndsSoTheSessionCanMoveTest {
         String secondLine = status ? "pl1  paused" : "second member frame";
         try (var other = new MemberFace("west", null, false);
                 var second = new MemberFace("east", secondFrame, true);
-                var first = new MemberFace("east", firstFrame, false);
-                var transport = quickLivenessClient();
+                var first = new MemberFace("east", firstFrame, true);
+                var transport = new HttpControlPlaneClient();
                 var caller = Executors.newVirtualThreadPerTaskExecutor()) {
             first.members = List.of(other, second);
             var repl = new SocketRepl(transport, first);
             Future<Boolean> stream = caller.submit(() -> repl.repl.dispatch(List.of(verb, "pl1", command)));
             try {
+                // A socket flush does not prove the client received the frame before the drop.
+                repl.awaitOutput(firstLine);
+                first.dropStream();
                 assertThat(second.sent.await(10, TimeUnit.SECONDS))
                         .as("stdout: %s; stderr: %s; upgrades: %s -> %s", repl.out, repl.err,
                                 first.upgrades, second.upgrades)
                         .isTrue();
-                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
-                while (!repl.out.toString().contains(secondLine) && System.nanoTime() < deadline) {
-                    Thread.sleep(20);
-                }
-                assertThat(repl.out.toString()).contains(firstLine, secondLine);
+                repl.awaitOutput(secondLine);
                 assertThat(repl.err.toString()).contains(CliError.AUTH_ISSUER_MISMATCH.code());
                 assertThat(first.upgrades).hasValue(1);
                 assertThat(second.upgrades).hasValue(1);
@@ -496,6 +495,14 @@ class AStreamedReadEndsSoTheSessionCanMoveTest {
             assertThat(repl.connectForLaunch(seed.url().toString(), true)).isZero();
         }
 
+        void awaitOutput(String line) throws InterruptedException {
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while (!out.toString().contains(line) && System.nanoTime() < deadline) {
+                Thread.sleep(20);
+            }
+            assertThat(out.toString()).as("stderr: %s", err).contains(line);
+        }
+
         Map<?, ?> json(String... args) {
             out.getBuffer().setLength(0);
             repl.dispatch(List.of(args), true);
@@ -510,6 +517,7 @@ class AStreamedReadEndsSoTheSessionCanMoveTest {
         private final String cluster;
         private final String frame;
         private final boolean holdStream;
+        private volatile Socket streamConnection;
         volatile List<MemberFace> members = List.of();
         final AtomicInteger protectedRequests = new AtomicInteger();
         final AtomicInteger discovery = new AtomicInteger();
@@ -586,11 +594,16 @@ class AStreamedReadEndsSoTheSessionCanMoveTest {
 
         private void stream(Socket connection, String head) throws IOException {
             ClosingWebsocketServer.replyToUpgrade(connection, ClosingWebsocketServer.handshakeKey(head));
+            streamConnection = connection;
             ClosingWebsocketServer.sendFrame(connection, frame);
             sent.countDown();
             if (holdStream) {
                 while (connection.getInputStream().read() >= 0) { }
             }
+        }
+
+        void dropStream() throws IOException {
+            streamConnection.close();
         }
 
         private static void reply(Socket connection, String status, Map<String, ?> json) throws IOException {
