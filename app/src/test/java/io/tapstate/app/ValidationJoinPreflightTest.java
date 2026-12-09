@@ -1,6 +1,5 @@
 package io.tapstate.app;
 
-import io.tapstate.adapters.pdk.PdkValidationReads;
 import io.tapstate.core.common.TapstateType;
 import io.tapstate.core.model.FromClause;
 import io.tapstate.core.model.FromRef;
@@ -93,7 +92,7 @@ class ValidationJoinPreflightTest {
                 "SELECT " + projection + " FROM orders o " + kind + " JOIN customers c ON " + condition), null);
     }
 
-    private static Map<String, NativeValidationMetadata.Side> observed(TapstateType customerKey) {
+    private static Map<String, ValidationJoinPreflight.Model> observed(TapstateType customerKey) {
         var orders = new SourceTable("orders", List.of(new SourceField("id", "int", TapstateType.INT64),
                 new SourceField("customer_id", "int", TapstateType.INT64)), List.of("id"), List.of());
         var customers = new SourceTable("customers", List.of(new SourceField("id", "numeric", customerKey),
@@ -101,9 +100,8 @@ class ValidationJoinPreflightTest {
         return Map.of("o", side(orders), "c", side(customers));
     }
 
-    private static NativeValidationMetadata.Side side(SourceTable model) {
-        return new NativeValidationMetadata.Side(new PdkValidationReads.Metadata(model,
-                new PdkValidationReads.Binding("model", "codec")), null, "a".repeat(64));
+    private static ValidationJoinPreflight.Model side(SourceTable model) {
+        return new ValidationJoinPreflight.Model(model, "model", "codec", "a".repeat(64), true);
     }
 
     private static ValidationTaskSpec.Table table(String node, String source, String table) {

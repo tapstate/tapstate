@@ -6,6 +6,7 @@ import com.mongodb.client.MongoCollection;
 import com.mongodb.client.model.FindOneAndReplaceOptions;
 import com.mongodb.client.model.ReturnDocument;
 import io.tapstate.core.common.TapstateException;
+import io.tapstate.core.model.canonical.CanonicalHash;
 import io.tapstate.spi.store.DiscoveredSourceModel;
 import io.tapstate.spi.store.IoError;
 import io.tapstate.spi.store.SchemaStore;
@@ -29,6 +30,7 @@ final class MongoCacheSchemaStore implements SchemaStore {
     private static final String GENERATION = MongoSchemaStore.GENERATION;
     private static final long WRITE_LEASE_MILLIS = 300_000L;
     private static final int ATTEMPTS = 8;
+    private static final int MAX_LOOKUP_TABLES = 8192;
     private static final int INSERT_BATCH = 64;
     private static final Set<String> PENDING = Set.of("_id", "cacheScope", WRITERS, REVISION);
     private static final Set<String> PUBLISHED = Set.of("_id", "cacheScope", WRITERS, REVISION, "modelVersion", "connectorId", "discoveredAt", GENERATION, "tableCount");
@@ -58,6 +60,10 @@ final class MongoCacheSchemaStore implements SchemaStore {
     }
 
     @Override public void save(DiscoveredSourceModel discovered) {
+        save(discovered, null);
+    }
+
+    @Override public void save(DiscoveredSourceModel discovered, Provenance provenance) {
         Objects.requireNonNull(discovered, "discovered");
         String id = discovered.connectionId(); ownedKeys(id);
         String generation = UUID.randomUUID().toString();
@@ -82,7 +88,7 @@ final class MongoCacheSchemaStore implements SchemaStore {
                 List<Document> batch = List.copyOf(tables.subList(at, Math.min(at + INSERT_BATCH, tables.size())));
                 access.writeBatch(id, () -> rows.insertMany(batch));
             }
-            publish(discovered, generation);
+            publish(discovered, generation, provenance);
         } catch (RuntimeException failure) {
             try { release(id, generation); }
             catch (RuntimeException releaseFailure) { failure.addSuppressed(releaseFailure); }
@@ -108,8 +114,16 @@ final class MongoCacheSchemaStore implements SchemaStore {
         });
     }
 
-    private void publish(DiscoveredSourceModel discovered, String generation) {
+    private void publish(DiscoveredSourceModel discovered, String generation, Provenance provenance) {
         String id = discovered.connectionId();
+        var tables = discovered.model().tables();
+        var directory = new Document();
+        boolean publishDirectory = provenance != null && tables.size() <= MAX_LOOKUP_TABLES;
+        if (publishDirectory) {
+            for (int order = 0; order < tables.size(); order++) {
+                directory.merge(CanonicalHash.ofText(tables.get(order).name()), order, (first, duplicate) -> -1);
+            }
+        }
         access.write(session -> {
             Document current = current(session, id); if (current == null) throw contention(id);
             Document writers = new Document(current.get(WRITERS, Document.class));
@@ -120,7 +134,52 @@ final class MongoCacheSchemaStore implements SchemaStore {
             Document displaced = rows.findOneAndReplace(session, fence(current), replacement,
                     new FindOneAndReplaceOptions().returnDocument(ReturnDocument.BEFORE));
             if (displaced == null) throw contention(id);
+            if (publishDirectory) {
+                var key = provenanceKey(id);
+                var witness = access.stamp(new Document("_id", key).append(GENERATION, generation)
+                        .append("configurationHash", provenance.configurationHash()).append("artifactHash", provenance.artifactHash())
+                        .append("ordinals", directory));
+                rows.replaceOne(session, new Document("_id", key), witness, new com.mongodb.client.model.ReplaceOptions().upsert(true));
+            }
             return null;
+        });
+    }
+
+    // An object key is outside every legacy string range and publication feed.
+    private static Document provenanceKey(String id) {
+        return new Document("discoverySource", id);
+    }
+
+    @Override public Optional<TableObservation> observedTable(String id, String name, Provenance expected,
+                                                              java.time.Duration timeout) {
+        ownedKeys(id);
+        return access.read(timeout, session -> {
+            var envelope = current(session, id);
+            if (envelope == null || !envelope.containsKey(GENERATION)) return Optional.empty();
+            var generation = envelope.getString(GENERATION);
+            var witness = scoped(new Document("_id", provenanceKey(id)).append(GENERATION, generation)
+                    .append("configurationHash", expected.configurationHash()).append("artifactHash", expected.artifactHash()));
+            var hash = CanonicalHash.ofText(name);
+            var projected = rows.find(session, witness).projection(new Document("_id", 0).append("ordinals." + hash, 1)).first();
+            if (projected == null || !(projected.get("ordinals") instanceof Document ordinals)
+                    || !ordinals.containsKey(hash)) return Optional.empty();
+            var order = ordinals.getInteger(hash);
+            if (order == -1) return Optional.empty();
+            if (order < 0 || order >= envelope.getInteger("tableCount")) throw unreadable(id);
+            var filter = scoped(new Document("_id", tableKey(id, generation, order)).append(GENERATION, generation)
+                    .append("order", order).append("name", name));
+            var captured = rows.aggregate(session, List.of(new Document("$match", filter),
+                    new Document("$project", capturedRow()))).first();
+            if (captured == null) throw unreadable(id);
+            if (captured.getBoolean("large")) return Optional.empty();
+            var row = captured.get("value", Document.class);
+            var table = access.payload(row);
+            table.remove("_id"); table.remove(GENERATION); table.remove("order");
+            if (table.containsKey(REQUIRED_KEYS)) throw unreadable(id);
+            // A cached observation supplies structure. A current unique index needs independent verification.
+            var decoded = MongoSchemaStore.toTable(table, id);
+            if (!MongoSchemaStore.tableDocument(decoded).equals(table)) throw unreadable(id);
+            return Optional.of(new TableObservation(decoded, generation, expected));
         });
     }
 

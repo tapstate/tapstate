@@ -31,4 +31,23 @@ public interface SchemaStore {
 
     /** Returns the stored discovery envelope for the connection id, or empty if none has been discovered. */
     Optional<DiscoveredSourceModel> get(String connectionId);
+
+    record Provenance(String configurationHash, String artifactHash) {
+        public Provenance {
+            if (!configurationHash.matches("[0-9a-f]{64}") || !artifactHash.matches("[0-9a-f]{64}"))
+                throw new IllegalArgumentException("Invalid discovery digest");
+        }
+    }
+
+    record TableObservation(SourceTable table, String generation, Provenance provenance) {}
+
+    default void save(DiscoveredSourceModel discovered, Provenance provenance) {
+        save(discovered);
+    }
+
+    /** Reads one previously discovered table in its published generation. */
+    default Optional<TableObservation> observedTable(String connectionId, String table, Provenance expected,
+                                                     java.time.Duration timeout) {
+        return Optional.empty();
+    }
 }

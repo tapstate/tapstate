@@ -21,6 +21,7 @@ import java.util.Map;
 
 /** Derives Join relationship evidence only from the selected declaration and independently read models. */
 final class ValidationJoinPreflight {
+    record Model(SourceTable table, String version, String codec, String artifactHash, boolean current) {}
     private ValidationJoinPreflight() {}
 
     static ValidationRelationEvidence declarations(Step.Inline step,Map<String,ValidationTaskSpec.Table> inputs){
@@ -34,7 +35,7 @@ final class ValidationJoinPreflight {
     }
 
     static ValidationRelationEvidence inspect(Step.Inline step, ValidationTaskSpec.Mapping mapping,
-            Map<String, ValidationTaskSpec.Table> inputs, Map<String, NativeValidationMetadata.Side> observed) {
+            Map<String, ValidationTaskSpec.Table> inputs, Map<String, Model> observed) {
         var findings = new ArrayList<ValidationEvaluation.Finding>();
         var relations = new ArrayList<ValidationEvaluation.Relation>();
         if (!(step.body() instanceof TransformBody.Join join) || !observed.keySet().equals(inputs.keySet())) {
@@ -43,10 +44,10 @@ final class ValidationJoinPreflight {
         var schema = new LinkedHashMap<String, io.tapstate.core.sql.SourceTable>();
         for (var entry : inputs.entrySet()) {
             var actual = observed.get(entry.getKey());
-            if (actual.model() == null || !actual.model().model().name().equals(entry.getValue().table())) {
+            if (!actual.table().name().equals(entry.getValue().table())) {
                 return unknown(step.id(), entry.getKey() + "/model");
             }
-            var columns = actual.model().model().fields().stream()
+            var columns = actual.table().fields().stream()
                     .map(field -> new SourceColumn(field.name(), field.type(), true)).toList();
             schema.put(entry.getKey(), new io.tapstate.core.sql.SourceTable(entry.getKey(), columns));
         }
@@ -76,9 +77,9 @@ final class ValidationJoinPreflight {
         if (!physical.sourceId().equals(mapping.source().sourceId()) || !physical.table().equals(mapping.source().table())) {
             return unknown(step.id(), "join.fact");
         }
-        var factModel = observed.get(fact.declared()).model().model();
+        var factModel = observed.get(fact.declared()).table();
         var factKey = identity(factModel);
-        if (factKey.isEmpty() || !ValidationKeyMetadata.describe(factModel).fields().keySet().containsAll(factKey)
+        if (!observed.get(fact.declared()).current() || factKey.isEmpty() || !ValidationKeyMetadata.describe(factModel).fields().keySet().containsAll(factKey)
                 || factKey.stream().anyMatch(field -> plan.publishedAs(fact.name(), field) == null)) {
             findings.add(unverified(step.id(), "join.factKey"));
         }
@@ -87,7 +88,7 @@ final class ValidationJoinPreflight {
     }
 
     private static void visit(String node, JoinTree tree, Map<String, ValidationTaskSpec.Table> inputs,
-            Map<String, NativeValidationMetadata.Side> observed, List<ValidationEvaluation.Relation> relations,
+            Map<String, Model> observed, List<ValidationEvaluation.Relation> relations,
             List<ValidationEvaluation.Finding> findings) {
         if (!(tree instanceof JoinTree.Join join)) return;
         visit(node, join.left(), inputs, observed, relations, findings);
@@ -118,8 +119,8 @@ final class ValidationJoinPreflight {
             var parentSource = join.left().sources().stream().filter(source -> source.name().equals(parentName))
                     .findFirst().orElseThrow();
             parentDeclared=parentSource.declared();
-            var parent = ValidationKeyMetadata.describe(observed.get(parentSource.declared()).model().model()).fields().get(left.column());
-            var member = ValidationKeyMetadata.describe(observed.get(child.declared()).model().model()).fields().get(right.column());
+            var parent = ValidationKeyMetadata.describe(observed.get(parentSource.declared()).table()).fields().get(left.column());
+            var member = ValidationKeyMetadata.describe(observed.get(child.declared()).table()).fields().get(right.column());
             if (!compatible(parent, member)) {
                 findings.add(unverified(node, child.declared() + "/on/" + right.column()));
                 return;
@@ -127,15 +128,15 @@ final class ValidationJoinPreflight {
             pairs.add(new ValidationEvaluation.RelationKey(left.column(), right.column(), member.domain().name()));
         }
         var actual = observed.get(child.declared());
-        var model = actual.model().model();
+        var model = actual.table();
         var key = identity(model);
-        if (key.isEmpty() || !ValidationKeyMetadata.describe(model).fields().keySet().containsAll(key)) {
+        if (!actual.current() || key.isEmpty() || !ValidationKeyMetadata.describe(model).fields().keySet().containsAll(key)) {
             findings.add(unverified(node, child.declared() + "/key"));
             key = List.of();
         }
         var input = inputs.get(child.declared());
         var source = new ValidationEvaluation.RelationInput(input.sourceId(), input.database(), input.schema(), input.table(),
-                actual.model().binding().modelVersion(), actual.model().binding().codecBinding(), actual.artifactHash());
+                actual.version(), actual.codec(), actual.artifactHash());
         relations.add(new ValidationEvaluation.Relation(node, child.declared(), parentDeclared, List.of(child.declared()),
                 "JOIN", join.kind().name(), source, pairs, key, List.of()));
     }

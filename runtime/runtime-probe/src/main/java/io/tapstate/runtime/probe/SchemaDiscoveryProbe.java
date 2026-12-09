@@ -24,4 +24,9 @@ public interface SchemaDiscoveryProbe {
 
     /** Discovers the target connection's source model synchronously and reports it normalized. */
     SourceModel discover(ConnectionConfig config);
+
+    /** Attribution comes from the artifact actually opened by this discovery. */
+    default io.tapstate.spi.store.SchemaDiscoverer.Observation discoverWithArtifact(ConnectionConfig config) {
+        return new io.tapstate.spi.store.SchemaDiscoverer.Observation(discover(config), null);
+    }
 }

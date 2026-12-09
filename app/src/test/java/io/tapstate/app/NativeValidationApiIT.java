@@ -98,6 +98,10 @@ class NativeValidationApiIT {
                 new ServeBlock.Inline("serve",FromRef.literal("assembled"),
                         List.of(new SyncElement("out","validation_target",null,new RenameSpec(null,null,"checked_",null),null)),null,null),null,null);
         artifacts.create(flow);
+        var discovery=http.post().uri("/api/connections:discover-schema").header("Authorization","Bearer "+write)
+                .contentType(MediaType.APPLICATION_JSON).body(Map.of("id","validation_nest_input","connectorId",connector,
+                        "settings",Map.of("uri",MONGO.getReplicaSetUrl(sourceDb),"isUri",true))).retrieve().body(Map.class);
+        assertThat(discovery.get("tables")).isInstanceOf(List.class);
         var sink=data.getDatabase(targetDb);
         source.runCommand(new Document("profile",2));
         sink.runCommand(new Document("profile",2));
@@ -138,14 +142,17 @@ class NativeValidationApiIT {
                 var line=relations.get(List.of("lines"));
                 assertThat(line.get("physicalIdentity")).isEqualTo(List.of());
                 assertThat(line.get("memberIdentity")).isEqualTo(List.of());
-                assertThat(((Map<?,?>)line.get("source")).get("modelVersion")).isNull();
+                var observedSource=(Map<?,?>)line.get("source");
+                assertThat((String)observedSource.get("modelVersion")).startsWith("discovery:");
+                assertThat((String)observedSource.get("artifactHash")).matches("[0-9a-f]{64}");
+                assertThat(observedSource.get("codecBinding")).isNull();
                 var nested=relations.get(List.of("lines","allocations"));
                 assertThat(((Map<?,?>)nested.get("source")).get("table")).isEqualTo("nest_allocations");
                 assertThat((List<?>)nested.get("lookup")).singleElement().satisfies(item->{
                     var pair=(Map<?,?>)item;
                     assertThat(pair.get("parentField")).isEqualTo("_id");
                     assertThat(pair.get("sourceField")).isEqualTo("line_id");
-                    assertThat(pair.get("domain")).isNull();
+                    assertThat(pair.get("domain")).isEqualTo("EXACT_NUMBER");
                 });
             }
             var duplicate=Map.of("pipelineId",flow.id(),"taskId","inspect_nest","expectedRevision","0","method","COUNT",
@@ -194,10 +201,12 @@ class NativeValidationApiIT {
             var mapping=(Map<?,?>)((List<?>)result.get("mappings")).getFirst();
             assertThat(mapping.get("readiness")).isEqualTo("WRITE_DISABLED");
             if(rule.body() instanceof TransformBody.Join){
-                assertThat((List<?>)mapping.get("relations")).hasSize(2).anySatisfy(item->{
+                assertThat((List<?>)mapping.get("relations")).singleElement().satisfies(item->{
                     var relation=(Map<?,?>)item;
                     assertThat(relation.get("alias")).isEqualTo("r");
-                    assertThat(relation.get("direction")).isNull();
+                    assertThat(relation.get("direction")).isEqualTo("LEFT");
+                    assertThat(relation.get("physicalIdentity")).isEqualTo(List.of());
+                    assertThat(relation.get("lookup").toString()).contains("order_id","_id","EXACT_NUMBER");
                     assertThat(((Map<?,?>)relation.get("source")).get("table")).isEqualTo("nest_returns");
                 });
             }else{

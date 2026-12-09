@@ -3655,15 +3655,15 @@
     },
     {
       "id": "mongo.cache.source_schemas",
-      "resourceVersion": 1,
-      "proposalVersion": 3,
+      "resourceVersion": 2,
+      "proposalVersion": 4,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "source_schemas"
       ],
-      "responsibility": "Discovered source schemas for authoring. Draft model workers observe newly published discovery envelopes and refresh the saved Pipelines that depend on that Source. Fresh discovery may record requiredUniqueKeys for complete unique indexes on named non-null columns whose connector establishes whole-table coverage. Missing evidence in older models requires rediscovery to qualify these indexes. The envelope publishes the table and its optional evidence together. A leading dot puts evidence outside the old Native table range. Readers require the same scope, generation, order and name.",
+      "responsibility": "Discovered source schemas for authoring. Draft model workers observe newly published discovery envelopes and refresh the saved Pipelines that depend on that Source. Fresh discovery may record requiredUniqueKeys for complete unique indexes on named non-null columns whose connector establishes whole-table coverage. Missing evidence in older models requires rediscovery to qualify these indexes. The envelope publishes the table and its optional evidence together. A leading dot puts evidence outside the old Native table range. Readers require the same scope, generation, order and name. The published generation can also carry a lookup record identifying the original CONFIG Source revision by digest and the actual connector artifact by digest. It carries no connection settings. A named-table read matches both digests and the published generation in a single CACHE snapshot. Discovered keys are historical observations.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoCacheSchemaStore"
       ],
@@ -3673,7 +3673,7 @@
       ],
       "recovery": "derived-cache",
       "consistency": "cache",
-      "growth": "Scales with the resource population; retain necessary history/references, reject unsupported loss instead of discarding required facts for budget. At most one extra row per indexed table per generation. The next discovery reclaims obsolete generations, including evidence left by an older writer.",
+      "growth": "Scales with the resource population; retain necessary history/references, reject unsupported loss instead of discarding required facts for budget. At most one provenance row per source and one extra row per indexed table per generation. A bounded name-digest to ordinal directory in the provenance row covers up to 8192 discovered tables. Larger generations have no validation lookup. The exact-table reader projects one ordinal and reads the table through its original primary key, with a 64 KiB transfer limit. Duplicate names remain unverified. The next discovery reclaims obsolete generations, including evidence left by an older writer.",
       "evidence": [
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSchemaStoreIT.java",
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoCacheSchemaStoreIT.java"

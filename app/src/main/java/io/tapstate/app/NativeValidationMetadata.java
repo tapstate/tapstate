@@ -7,6 +7,7 @@ import io.tapstate.core.model.SourceResource;
 import io.tapstate.core.model.canonical.CanonicalHash;
 import io.tapstate.core.validation.*;
 import io.tapstate.spi.store.*;
+import io.tapstate.runtime.probe.ValidationEvaluation;
 import java.time.*;
 import java.util.*;
 import java.util.concurrent.*;
@@ -38,7 +39,13 @@ final class NativeValidationMetadata {
     private final ValidationMemberResources.Member member;
     private final ConnectorProvisioner provisioner;
     private final Clock clock;
+    private final java.util.function.Supplier<SchemaStore> schemas;
     NativeValidationMetadata(MongoConfigurationDomain configuration,ValidationMemberResources.Member member,ConnectorProvisioner provisioner,Clock clock){
+        this(configuration,member,provisioner,clock,null);
+    }
+    NativeValidationMetadata(MongoConfigurationDomain configuration,ValidationMemberResources.Member member,
+                             ConnectorProvisioner provisioner, Clock clock, java.util.function.Supplier<SchemaStore> schemas){
+        this.schemas=schemas;
         this.configuration=Objects.requireNonNull(configuration);this.member=Objects.requireNonNull(member);
         this.provisioner=Objects.requireNonNull(provisioner);this.clock=Objects.requireNonNull(clock);
     }
@@ -121,6 +128,7 @@ final class NativeValidationMetadata {
         private Map<String,Projection> projections=Map.of();
         private final Map<String,ConnectorRef> artifacts=new HashMap<>();private final List<Mapping> results=new ArrayList<>();
         private final Map<String,ValidationRelationEvidence> relations=new HashMap<>();
+        private final Map<ValidationTaskSpec.Table,Optional<SchemaStore.TableObservation>> cachedModels = new HashMap<>();
         private long artifactBytes,modelBytes,relationshipBytes;private boolean closed,returned;
         private Scope(ValidationMemberResources.Metadata frame,Instant deadline,ValidationMethod method){this.frame=frame;this.deadline=deadline;this.method=method;}
         void require(){
@@ -148,7 +156,7 @@ final class NativeValidationMetadata {
                     var declared=nest.orElseThrow();
                     var inputs=observations(declared.inputs(),shared);
                     var evidence=inputs.size()==declared.inputs().size()
-                            ?ValidationNestPreflight.inspect(declared,inputs):ValidationNestPreflight.declarations(declared);
+                            ?ValidationNestPreflight.inspect(declared,inputs):withDiscovery(ValidationNestPreflight.declarations(declared), declared.inputs());
                     retainRelations(mapping.mappingId(),evidence);
                     continue;
                 }
@@ -157,11 +165,74 @@ final class NativeValidationMetadata {
                 var aliases=ValidationSelectedDeclarations.physicalAliases(output,step,artifactStore);
                 if(aliases.isEmpty())continue;
                 var tables=aliases.orElseThrow();
-                var inputs=observations(tables,shared);
-                var evidence=inputs.size()==tables.size()?ValidationJoinPreflight.inspect(step,mapping,tables,inputs)
-                        :ValidationJoinPreflight.declarations(step,tables);
+                var inputs = new LinkedHashMap<String,ValidationJoinPreflight.Model>();
+                for (var entry : tables.entrySet()) {
+                    var live = shared.get(physical(entry.getValue()));
+                    if (live != null) {
+                        var metadata = live.model();
+                        inputs.put(entry.getKey(), new ValidationJoinPreflight.Model(metadata.model(), metadata.binding().modelVersion(),
+                                metadata.binding().codecBinding(), live.artifactHash(), true));
+                    } else if (schemas != null) {
+                        cachedModel(entry.getValue()).ifPresent(found -> inputs.put(entry.getKey(),
+                                new ValidationJoinPreflight.Model(found.table(), "discovery:" + found.generation(), null,
+                                        found.provenance().artifactHash(), false)));
+                    }
+                }
+                var evidence = inputs.size() == tables.size() ? ValidationJoinPreflight.inspect(step, mapping, tables, inputs)
+                        : withDiscovery(ValidationJoinPreflight.declarations(step, tables), tables);
                 retainRelations(mapping.mappingId(),evidence);
             }
+        }
+        private ValidationRelationEvidence withDiscovery(ValidationRelationEvidence declaration, Map<String,ValidationTaskSpec.Table> tables) {
+            if (schemas == null) return declaration;
+            var result = new ArrayList<ValidationEvaluation.Relation>();
+            for (var relation : declaration.relations()) {
+                var child = cachedModel(tables.get(relation.alias()));
+                if (child.isEmpty()) {
+                    result.add(relation);
+                    continue;
+                }
+                var observation = child.get();
+                var table = relation.source();
+                var source = new ValidationEvaluation.RelationInput(table.sourceId(), table.database(),
+                        table.schema(), table.table(), "discovery:" + observation.generation(), null, observation.provenance().artifactHash());
+                var lookup = relation.lookup();
+                if (!lookup.isEmpty() && relation.parentAlias() != null) {
+                    var parent = cachedModel(tables.get(relation.parentAlias()));
+                    if (parent.isPresent()) {
+                        var parentFields = ValidationKeyMetadata.describe(parent.get().table()).fields();
+                        var childFields = ValidationKeyMetadata.describe(observation.table()).fields();
+                        lookup = lookup.stream().map(pair -> {
+                            var left = parentFields.get(pair.parentField());
+                            var right = childFields.get(pair.sourceField());
+                            String domain = left != null && right != null && left.domain() == right.domain()
+                                    && left.numericPolicy() == right.numericPolicy() && left.logicalTypes().equals(right.logicalTypes())
+                                    ? left.domain().name() : null;
+                            return new ValidationEvaluation.RelationKey(pair.parentField(),pair.sourceField(),domain);
+                        }).toList();
+                    }
+                }
+                result.add(new ValidationEvaluation.Relation(relation.node(), relation.alias(),
+                        relation.parentAlias(), relation.path(), relation.shape(), relation.direction(), source, lookup,
+                        relation.physicalIdentity(), relation.memberIdentity()));
+            }
+            return new ValidationRelationEvidence(result, declaration.findings());
+        }
+
+        private Optional<SchemaStore.TableObservation> cachedModel(ValidationTaskSpec.Table table) {
+            require();
+            return cachedModels.computeIfAbsent(physical(table), key -> {
+                var source = StoredArtifacts.requireSource(artifactStore, key.sourceId());
+                var selectedArtifact = artifact(source);
+                var expected = new SchemaStore.Provenance(CanonicalHash.of(source), selectedArtifact.contentHash());
+                require();
+                var remaining = Duration.between(clock.instant(), deadline);
+                if (remaining.isNegative() || remaining.isZero()) throw new TapstateException(ValidationError.READ_CANCELLED,Map.of("table","metadata"),null);
+                var found = schemas.get().observedTable(key.sourceId(), key.table(), expected, remaining);
+                require();
+                found.ifPresent(value -> charge(value.table()));
+                return found;
+            });
         }
         private Map<String,Side> observations(Map<String,ValidationTaskSpec.Table> inputs,Map<ValidationTaskSpec.Table,Side> shared){
             var observed=new LinkedHashMap<String,Side>();
@@ -252,7 +323,7 @@ final class NativeValidationMetadata {
             retiring.forEach(ValidationMemberResources.Probe::close);releaseIfDone();
         }
         private void releaseIfDone(){
-            boolean release;synchronized(this){release=closed&&!returned&&active.isEmpty();if(release){returned=true;selected=null;artifactStore=null;projections=Map.of();artifacts.clear();results.clear();relations.clear();}}
+            boolean release;synchronized(this){release=closed&&!returned&&active.isEmpty();if(release){returned=true;selected=null;artifactStore=null;projections=Map.of();artifacts.clear();results.clear();relations.clear();cachedModels.clear();}}
             if(release){frame.close();var failed=failure.get();if(failed==null)released.complete(null);else released.completeExceptionally(failed);}
         }
     }

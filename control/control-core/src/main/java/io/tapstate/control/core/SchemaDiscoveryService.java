@@ -58,7 +58,7 @@ public final class SchemaDiscoveryService {
     public SchemaReport discover(
             String connectionId, String connectorId, Map<String, Object> settings, String principal) {
         SourceConnectionResolver.ResolvedConnection resolved =
-                sourceConnections.resolveWithSecrets(connectionId, connectorId, settings);
+                sourceConnections.resolveWithSecrets(connectionId, connectorId, settings, true);
         ConnectionConfig config = resolved.config();
         try {
             if (configValidator != null) {
@@ -68,10 +68,15 @@ public final class SchemaDiscoveryService {
                     ControlOperations.CONNECTION_DISCOVER_SCHEMA,
                     new AuditContext(principal, config.id()),
                     () -> {
-                        SourceModel model = probe.discover(config);
+                        var observation = probe.discoverWithArtifact(config);
+                        SourceModel model = observation.model();
                         DiscoveredSourceModel discovered =
                                 new DiscoveredSourceModel(config.id(), config.connectorId(), clock.millis(), model);
-                        schemaStore.save(discovered);
+                        if (resolved.configurationHash() != null && observation.artifactHash() != null) {
+                            schemaStore.save(discovered, new SchemaStore.Provenance(resolved.configurationHash(), observation.artifactHash()));
+                        } else {
+                            schemaStore.save(discovered);
+                        }
                         return SchemaReport.from(discovered);
                     });
         } catch (TapstateException failure) {

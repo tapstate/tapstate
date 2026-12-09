@@ -78,6 +78,56 @@ class MongoCacheSchemaStoreIT {
         });
     }
 
+    @Test void exactTableReadsRequireThePublishedConfigurationAndArtifact() {
+        withFixture(f -> {
+            var store = f.store();
+            var original = discovery("source-a", "first", 1L);
+            var expected = new SchemaStore.Provenance("a".repeat(64), "b".repeat(64));
+            var limit = Duration.ofSeconds(3);
+            store.save(original);
+            assertThat(store.observedTable("source-a", "first.orders", expected, limit)).isEmpty();
+            store.save(original, expected);
+            assertThat(store.get("source-a")).contains(original);
+            assertThat(store.observedTable("source-a", "first.orders", expected, limit)).get()
+                    .satisfies(found -> assertThat(found.table()).isEqualTo(original.model().tables().getFirst()));
+            assertThat(store.observedTable("source-a", "missing", expected, limit)).isEmpty();
+            for (var wrong : List.of(new SchemaStore.Provenance("b".repeat(64), expected.artifactHash()),
+                    new SchemaStore.Provenance(expected.configurationHash(), "a".repeat(64)))) {
+                assertThat(store.observedTable("source-a", "first.orders", wrong, limit)).isEmpty();
+            }
+            var witness = f.rows().find(new Document("_id",new Document("discoverySource","source-a"))).first();
+            assertThat(witness.keySet()).containsExactlyInAnyOrder("_id","generation","configurationHash","artifactHash","ordinals","cacheScope");
+            store.save(original);
+            assertThat(store.observedTable("source-a", "first.orders", expected, limit)).isEmpty();
+        });
+    }
+
+    @Test void namedDiscoveryReadsExamineOnlyTheEnvelopeDirectoryAndRequestedTable() {
+        withFixture(f -> {
+            var expected = new SchemaStore.Provenance("a".repeat(64), "b".repeat(64));
+            var store = f.store();
+            for (int size : List.of(1, 1000)) {
+                var tables = java.util.stream.IntStream.range(0, size)
+                        .mapToObj(i -> new SourceTable("table" + i,List.of(),List.of(),List.of())).toList();
+                String source = "catalog" + size;
+                store.save(new DiscoveredSourceModel(source,"connector",1L,new SourceModel(tables)), expected);
+                f.database.runCommand(new Document("profile",2));
+                try {
+                    assertThat(store.observedTable(source,"table" + (size-1),expected,Duration.ofSeconds(3))).isPresent();
+                    assertThat(store.observedTable(source,"absent",expected,Duration.ofSeconds(3))).isEmpty();
+                } finally {
+                    f.database.runCommand(new Document("profile",0));
+                }
+                var records = f.database.getCollection("system.profile").find(new Document("ns",
+                        f.database.getName() + ".source_schemas")).into(new ArrayList<>());
+                var reads = records.stream().filter(row -> row.containsKey("docsExamined")
+                        && row.get("command",Document.class).toJson().contains(source)).toList();
+                assertThat(reads).hasSize(5).allSatisfy(row ->
+                        assertThat(((Number)row.get("docsExamined")).longValue()).isEqualTo(1));
+            }
+        });
+    }
+
     @Test void oldNativeReadersSeeCanonicalTablesAndNewReadersJoinOnlyTheirPublishedEvidence() {
         withFixture(f -> {
             var key = List.of("tenant", "number");

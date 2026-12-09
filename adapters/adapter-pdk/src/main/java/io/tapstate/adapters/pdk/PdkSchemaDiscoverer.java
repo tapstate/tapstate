@@ -81,6 +81,12 @@ public final class PdkSchemaDiscoverer implements SchemaDiscoverer {
         return discover(config,true);
     }
 
+    @Override public Observation discoverWithArtifact(ConnectionConfig config) {
+        var artifact = provisioner.resolve(config.connectorId());
+        var model = discover(PdkConnector.open(config.connectorId(), artifact, config.settings()), true);
+        return new Observation(model, artifact.contentHash());
+    }
+
     /** Explicit recovery preflight reads structure without starting potentially expensive row counts. */
     public SourceModel discoverStructure(ConnectionConfig config) { return discover(config,false); }
 
