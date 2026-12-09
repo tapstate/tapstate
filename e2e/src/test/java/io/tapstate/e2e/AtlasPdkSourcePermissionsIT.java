@@ -14,9 +14,9 @@ import io.tapstate.spi.store.ContentHash;
 import io.tapstate.testsupport.RequiresDocker;
 import org.bson.Document;
 import org.junit.jupiter.api.BeforeAll;
-import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.wait.strategy.Wait;
 import org.testcontainers.containers.wait.strategy.WaitAllStrategy;
@@ -48,6 +48,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class AtlasPdkSourcePermissionsIT {
 
     private static final String CONNECTOR = "mongodb-atlas";
+    private static final String PREIMAGE_REFUSAL_ARTIFACT =
+            "515c1e4babfe252a26d3b8034072ac9eec6efaf22c258cc44afb35147a59c879";
     private static final String TABLE = "probe";
     private static final String REPLICA_SET = "pdk-permissions-rs";
     private static final String PASSWORD = "controlled-pdk-permissions-password";
@@ -294,8 +296,9 @@ class AtlasPdkSourcePermissionsIT {
         }
     }
 
-    @Test
-    void missingPreImagePreparationPrivilegeKeepsTheOriginalRefusal() throws Exception {
+    @ParameterizedTest(name = "shared capture: {0}")
+    @ValueSource(booleans = {false, true})
+    void missingPreImagePreparationPrivilegeKeepsTheOriginalRefusal(boolean shared) throws Exception {
         String artifactHash;
         try (var artifact = Files.newInputStream(ConnectorJars.pathFor(CONNECTOR))) {
             artifactHash = ContentHash.of(artifact);
@@ -329,18 +332,17 @@ class AtlasPdkSourcePermissionsIT {
                     "maxDurationMillis", 10000L);
             assertThat(control.replaceRetrySettings(0, policy).statusCode()).isEqualTo(200);
             var sourceSettings = Map.<String, Object>of("isUri", true, "uri", fixture.sourceUri(), "preImage", true);
-            control.apply(workspace(source, "permission_preimage_target", pipeline, sourceSettings, targetUri,
-                    "snapshot_and_cdc"));
+            var definitions = workspace(source, "permission_preimage_target", pipeline, sourceSettings, targetUri,
+                    "snapshot_and_cdc");
+            definitions.computeIfPresent(pipeline + ".tap.yml", (filename, yaml) ->
+                    yaml.replace("source: " + source + "\n", "source: [ { id: " + source + ", srs: " + shared + " } ]\n"));
+            control.apply(definitions);
             control.discoverSchema(source, CONNECTOR, sourceSettings);
             control.lifecycle(pipeline, LifecycleVerb.START);
             try {
                 Await.until("the permanent PreImage preparation refusal to become terminal", Duration.ofSeconds(35),
                         () -> control.state(pipeline).filter(PipelineState.FAILED::equals).isPresent(),
                         () -> "state=" + control.state(pipeline) + ", logs=" + control.logs(pipeline));
-                long attempts = collModDenials(fixture.database) - before;
-                System.out.println("PREIMAGE_DENIED_COMMANDS " + attempts);
-                assertThat(attempts).as("the source rejected a real preparation command").isPositive();
-
                 String published = awaitPublishedFailure(control, pipeline);
                 assertPreImageRefusal(published, artifactHash, fixture.sourceUri());
 
@@ -355,6 +357,14 @@ class AtlasPdkSourcePermissionsIT {
                         null, null, 200).body();
                 assertThat(((Map<?, ?>) JsonReader.parse(fromCheckpoint)).containsKey("observedAt")).isFalse();
                 assertPreImageRefusal(fromCheckpoint, artifactHash, fixture.sourceUri());
+
+                long attempts = collModDenials(fixture.database) - before;
+                System.out.println("PREIMAGE_DENIED_COMMANDS shared=" + shared + " count=" + attempts);
+                if (PREIMAGE_REFUSAL_ARTIFACT.equals(artifactHash)) {
+                    assertThat(attempts).as("the known read refusal must not repeat collMod").isOne();
+                } else {
+                    assertThat(attempts).as("the source rejected a real preparation command").isPositive();
+                }
             } finally {
                 control.stop(pipeline, false);
             }
@@ -379,7 +389,7 @@ class AtlasPdkSourcePermissionsIT {
         assertThat(diagnostic).as("the terminal status carries the connector diagnostic").isNotNull();
         var upstream = (Map<?, ?>) diagnostic.get("cause");
         assertThat(upstream).as("the operation failure has a connector cause").isNotNull();
-        if ("515c1e4babfe252a26d3b8034072ac9eec6efaf22c258cc44afb35147a59c879".equals(artifactHash)) {
+        if (PREIMAGE_REFUSAL_ARTIFACT.equals(artifactHash)) {
             assertThat(upstream.get("code")).isEqualTo("MONGODB370011");
             assertThat(upstream.get("originalCode")).isEqualTo("370011");
             assertThat(upstream.get("artifactSha256")).isEqualTo(artifactHash);
