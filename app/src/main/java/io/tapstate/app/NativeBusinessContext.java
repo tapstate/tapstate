@@ -1369,6 +1369,9 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
                                         }
                                     }), observationSampling, observationWrites, stopped), periodicObservations, pipelineConvergences)
                     .withRunProgress(runProgress).withFailureRedactor(redactor)
+                    .withStartAdmissionCheck(intent -> owner.context
+                            .getBean(io.tapstate.control.core.PipelineStartService.class)
+                            .acceptedCdcRefusal(StoredArtifacts.requirePipeline(owner.port.artifacts(), intent.scope().pipelineId()), intent))
                     .withDurableStopCompletion(owner.configuration.durableStopCompletionEnabled());
         }
         @Bean(destroyMethod = "close") PipelineStatusDiagnostics nativePipelineStatusDiagnostics(NativeBusinessContext owner, Engine engine,

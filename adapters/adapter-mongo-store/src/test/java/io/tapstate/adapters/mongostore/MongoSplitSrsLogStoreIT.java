@@ -342,6 +342,8 @@ class MongoSplitSrsLogStoreIT {
     void declaredCoverageSurvivesRestartAndIntersectsTheDurableTrimBoundary() {
         withCapabilityCache(f -> {
             f.log().declareCdcCapabilities(RING, 7, f.fence(), fullEvidence());
+            assertThat(f.log().activeCdcCapabilities(RING, 7)).isEqualTo(fullEvidence());
+            assertThat(f.log().activeCdcCapabilities(RING, 8)).isEmpty();
             var first = capabilityRecord(1, f.fence());
             var second = capabilityRecord(2, f.fence());
             f.log().storeAll(RING, 0, List.of(first, second));
@@ -352,6 +354,9 @@ class MongoSplitSrsLogStoreIT {
                 assertThat(log.cdcCapabilityRanges(RING, 0, 9))
                         .containsExactly(coverage(0, 1, f.fence(), fullEvidence()));
                 assertThat(log.load(RING, 1)).contains(second);
+                assertThat(log.activeCdcCapabilities(RING, 7)).isEqualTo(fullEvidence());
+                log.declareCdcCapabilities(RING, 7, f.fence(), Map.of());
+                assertThat(log.activeCdcCapabilities(RING, 7)).isEmpty();
                 log.trim(RING, 0, f.fence());
                 assertThat(log.cdcCapabilityRanges(RING, 0, 9))
                         .containsExactly(coverage(1, 1, f.fence(), fullEvidence()));

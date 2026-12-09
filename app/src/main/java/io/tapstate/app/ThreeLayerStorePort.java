@@ -162,6 +162,48 @@ final class ThreeLayerStorePort implements StorePort {
                 this::metadataStores, true);
     }
 
+    boolean cdcStartAdmissionEnabled() {
+        active();
+        return configuration.startAdmissionEnabled();
+    }
+
+    io.tapstate.spi.store.RequiredNoteStore startPlanningNotes() {
+        active();
+        return configuration.requiredNotes().guardedBy(this::active);
+    }
+
+    Optional<DirectChannelProgress> startPlanningDirect(DirectChannelPreparation original) {
+        active();
+        return startHasNoPreparedReader(original.context().scope()) ? Optional.empty()
+                : Optional.of(bound.cache().directChannels(business(), this::active).load(original.context()));
+    }
+
+    Optional<io.tapstate.adapters.pdk.ConnectorNoteScopes> startPlanningDirectNotes(
+            PipelineIntentScope scope, SourceCaptureResolution selection, String artifactHash) {
+        var binding = captureBinding(scope, selection);
+        if (binding == null || binding.chainId() != null || !binding.sha256().equals(artifactHash)
+                || !selection.config().connectorId().equals(binding.connectorId())) return Optional.empty();
+        var notes = startPlanningNotes();
+        var global = notes.open(startGlobalNotes(scope));
+        return Optional.of(io.tapstate.adapters.pdk.ConnectorNoteScopes.forBoundRun(notes,
+                io.tapstate.adapters.pdk.ConnectorStateNamespace.of(
+                        new io.tapstate.core.model.PipelineNode(scope.pipelineId(), selection.sourceId()),
+                        io.tapstate.core.model.PipelineNode.Purpose.CAPTURE),
+                binding.notes(), global, this::active));
+    }
+
+    static io.tapstate.spi.store.RequiredNoteOwner startGlobalNotes(PipelineIntentScope scope) {
+        return new io.tapstate.spi.store.RequiredNoteOwner(scope.bindingVersion(), "pdk.global-state",
+                io.tapstate.spi.store.RequiredNoteOwner.Kind.GLOBAL, scope.clusterId(), 0);
+    }
+
+    boolean startHasNoPreparedReader(PipelineIntentScope scope) {
+        active();
+        var facts = configuration.preparations().read(scope.pipelineId()).orElseThrow(ThreeLayerStorePort::refused);
+        return facts.scope() == null && facts.stateGeneration() == scope.stateGeneration()
+                && facts.phase() == PipelinePreparation.Phase.UNASSIGNED;
+    }
+
     SrsStores startPlanningSrs() {
         active();
         return bound.cache().startPlanningSrs(business(), this::active);
@@ -205,6 +247,14 @@ final class ThreeLayerStorePort implements StorePort {
         return sharedDescriptor(scope(pipeline.id()), source, canonical,
                 id -> configuration.capturePreparations().read(business(), id), this::metadataStores)
                 .map(CapturePreparation::captureId);
+    }
+
+    boolean startReadsSameCapture(PipelineIntentScope scope, SourceCaptureResolution selected, String artifactHash) {
+        active();
+        var binding = captureBinding(scope, selected);
+        return binding != null && artifactHash.equals(binding.sha256())
+                && selected.config().connectorId().equals(binding.connectorId())
+                && selected.chainId().value().equals(binding.chainId());
     }
 
     private ConnectorRunBindings.Binding captureBinding(PipelineIntentScope scope, SourceCaptureResolution canonical) {
@@ -731,7 +781,7 @@ final class ThreeLayerStorePort implements StorePort {
                 var observed = entry.getValue();
                 result.put(id, new PipelineCatalogState(observed.observation(), current.desired(), current.intentFailure(),
                         observed.runningObservationUnavailable(), observed.checkpoint(),
-                        current.preparation().scope(), current.completedStopClear()));
+                        current.preparation().scope(), current.completedStopClear(), null, current.startAdmissionFailure()));
             }
         }
     }
@@ -760,7 +810,7 @@ final class ThreeLayerStorePort implements StorePort {
                         header.intentFailure(), false, io.tapstate.core.lifecycle.PipelineState.NEW, null,
                         header.completedStopClear(), header.unprovenStopClear()
                                 ? new io.tapstate.core.lifecycle.ObservationFailure(IoError.PIPELINE_CLEAR_UNPROVEN.code(),
-                                        Map.of(PIPELINE_PARAM, id)) : null));
+                                        Map.of(PIPELINE_PARAM, id)) : null, header.startAdmissionFailure()));
             }
         });
     }
@@ -812,6 +862,11 @@ final class ThreeLayerStorePort implements StorePort {
         };
     }
     private static Optional<Observation> startFailure(String pipeline, MongoConfigurationDomain.PipelineDisplayHeader header) {
+        var refusal = header.startAdmissionFailure();
+        if (refusal != null) {
+            return Optional.of(new Observation(pipeline, PipelineState.FAILED, Map.of(), Map.of(), Map.of(),
+                    refusal, null, List.of()));
+        }
         return header.startFailure().map(code -> new Observation(pipeline, PipelineState.FAILED, Map.of(), Map.of(), Map.of(),
                 new io.tapstate.core.lifecycle.ObservationFailure(code.code(),
                         code == io.tapstate.spi.store.IoError.PIPELINE_STATE_REBUILD_REQUIRED ? Map.of(PIPELINE_PARAM, pipeline) : header.startFailureParams()),

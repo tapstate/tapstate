@@ -1,5 +1,6 @@
 package io.tapstate.adapters.mongostore;
 
+import com.mongodb.MongoException;
 import com.mongodb.ReadConcern;
 import com.mongodb.TransactionOptions;
 import com.mongodb.WriteConcern;
@@ -335,6 +336,40 @@ public final class MongoSrsLogStore implements SrsLogStore {
         var bounds = bounds(ring);
         if (last <= bounds.trimmedThrough() || first > bounds.largestSequence()) return List.of();
         return capabilities.ranges(ring, Math.max(first, bounds.trimmedThrough() + 1), Math.min(last, bounds.largestSequence()));
+    }
+
+    @Override
+    public Map<Op, io.tapstate.core.event.CdcEventCapability> activeCdcCapabilities(String ring, long epoch) {
+        if (capabilities == null || epoch < 1) return Map.of();
+        try {
+            if (MongoReadBudget.supportsSnapshotReads(client)) {
+                try (var session = client.startSession(com.mongodb.ClientSessionOptions.builder().snapshot(true).build())) {
+                    return activeCdcCapabilities(session, ring, epoch);
+                }
+            }
+            try (var session = client.startSession()) {
+                return session.withTransaction(() -> activeCdcCapabilities(session, ring, epoch), DURABLE_APPEND);
+            }
+        } catch (TapstateException | MongoException unavailable) {
+            // Tail evidence is optional. The existing replay readiness checks own the control failure.
+            return Map.of();
+        }
+    }
+
+    private Map<Op, io.tapstate.core.event.CdcEventCapability> activeCdcCapabilities(ClientSession session,
+            String ring, long epoch) {
+        long tail = splitBounds(session, ring).largestSequence();
+        var available = capabilities.active(session, ring, epoch, tail);
+        if (available.size() != 1) return Map.of();
+        var proof = available.getFirst();
+        var fence = proof.fence();
+        models.requireCapabilityWriter(session, ring, fence, epoch);
+        var live = workloadClaims.find(session, WorkloadClaimDocuments.live(fence)).first();
+        if (live == null && MongoWorkloadClaimStore.canUseNodeLease(fence)) {
+            live = new MongoWorkloadClaimStore(workloadClaims).inStrictSession(session).nodeBackedFilter(fence)
+                    .map(filter -> workloadClaims.find(session, filter).first()).orElse(null);
+        }
+        return live == null ? Map.of() : proof.evidence();
     }
 
     @Override

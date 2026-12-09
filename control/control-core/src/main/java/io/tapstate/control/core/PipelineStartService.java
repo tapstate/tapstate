@@ -31,6 +31,9 @@ import java.util.Set;
  */
 public final class PipelineStartService {
 
+    private static final System.Logger LOG = System.getLogger(PipelineStartService.class.getName());
+    private static final int MAX_CDC_WARNING_LOGS = 128;
+
     private final PipelineLifecycleService lifecycle;
     private final StartCheckEvaluator evaluator;
     private final StartDefinitionWriter definitions;
@@ -126,7 +129,31 @@ public final class PipelineStartService {
             }
             throw refused;
         }
+        logAcceptedCdcWarnings(pipelineId, started.findings());
         return new StartOutcome(desired, report, applied, taken.stale());
+    }
+
+    private static void logAcceptedCdcWarnings(String pipeline, List<StartFinding> findings) {
+        findings.stream().filter(finding -> CdcStartCheck.ID.equals(finding.check())
+                        && finding.behavior() == StartFinding.Behavior.WARN)
+                .limit(MAX_CDC_WARNING_LOGS)
+                .forEach(finding -> LOG.log(System.Logger.Level.WARNING,
+                        "Pipeline {0} accepted with CDC startup warning {1}: {2}",
+                        pipeline, finding.code().code(), finding.params()));
+    }
+
+    /** Revalidates only CDC before an already accepted explicit start can have effects. */
+    public java.util.Optional<io.tapstate.core.lifecycle.ObservationFailure> acceptedCdcRefusal(
+            PipelineResource definition, io.tapstate.spi.store.PipelineIntentSnapshot accepted) {
+        if (!CanonicalHash.of(definition).equals(accepted.desired().revision())) return java.util.Optional.empty();
+        return evaluator.evaluateAcceptedCdc(definition, accepted).stream()
+                .filter(finding -> finding.behavior() == StartFinding.Behavior.BLOCK)
+                .findFirst()
+                .map(finding -> {
+                    var params = new LinkedHashMap<String, String>();
+                    finding.params().forEach((key, value) -> params.put(key, String.valueOf(value)));
+                    return new io.tapstate.core.lifecycle.ObservationFailure(finding.code().code(), params);
+                });
     }
 
     private StartEvaluation evaluate(String pipelineId, PipelineLifecycleService.Startable startable,

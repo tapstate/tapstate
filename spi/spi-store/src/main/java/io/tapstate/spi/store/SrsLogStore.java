@@ -46,6 +46,11 @@ public interface SrsLogStore {
         return List.of();
     }
 
+    /** Reads the current writer's proof for the tail of an already verified physical ring. */
+    default Map<Op, CdcEventCapability> activeCdcCapabilities(String ring, long epoch) {
+        return Map.of();
+    }
+
     /** The change at {@code seq} of {@code ring}, or empty when the log holds none there. */
     Optional<SrsLogRecord> load(String ring, long seq);
 

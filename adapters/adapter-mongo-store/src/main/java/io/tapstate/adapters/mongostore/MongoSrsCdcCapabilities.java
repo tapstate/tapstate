@@ -198,6 +198,33 @@ final class MongoSrsCdcCapabilities {
             return;
         }
         if (!scope.clusterId().equals(fence.key().clusterId())) return;
+        var evidence = decodeEvidence(encoded);
+        if (evidence.isEmpty()) return;
+        for (Object span : spans) {
+            if (span instanceof Document range && range.get("first") instanceof Long lo
+                    && range.get("last") instanceof Long hi && lo >= 0 && lo <= hi && hi <= provenThrough && lo <= last && hi >= first) {
+                result.add(new SrsCdcCapabilityRange(Math.max(first, lo), Math.min(last, hi), epoch, fence, evidence));
+            }
+        }
+    }
+
+    record Active(WorkloadClaimFence fence, Map<Op, CdcEventCapability> evidence) {}
+
+    List<Active> active(ClientSession session, String ring, long epoch, long through) {
+        var filter = ringKey(ring).append("_id.epoch", epoch).append(THROUGH, through)
+                .append(FORMAT_VERSION, FORMAT).append(ENABLED, true);
+        var result = new ArrayList<Active>();
+        for (var row : collection.find(session, filter).collation(EXACT).hintString("srs_capability_range").limit(2)) {
+            if (!(row.get("_id") instanceof Document key) || !ring.equals(key.get("ring"))
+                    || !scope.cacheIncarnation().equals(key.get("cacheIncarnation"))
+                    || !(key.get("fence") instanceof Document stored)
+                    || !(row.get(CAPABILITIES) instanceof Document encoded)) continue;
+            result.add(new Active(WorkloadClaimDocuments.readCapture(stored), decodeEvidence(encoded)));
+        }
+        return result;
+    }
+
+    private static Map<Op, CdcEventCapability> decodeEvidence(Document encoded) {
         var evidence = new EnumMap<Op, CdcEventCapability>(Op.class);
         for (Op op : List.of(Op.UPDATE, Op.DELETE)) {
             if (encoded.get(op.symbol()) instanceof Document capability
@@ -212,13 +239,7 @@ final class MongoSrsCdcCapabilities {
                 }
             }
         }
-        if (evidence.isEmpty()) return;
-        for (Object span : spans) {
-            if (span instanceof Document range && range.get("first") instanceof Long lo
-                    && range.get("last") instanceof Long hi && lo >= 0 && lo <= hi && hi <= provenThrough && lo <= last && hi >= first) {
-                result.add(new SrsCdcCapabilityRange(Math.max(first, lo), Math.min(last, hi), epoch, fence, evidence));
-            }
-        }
+        return Map.copyOf(evidence);
     }
 
     private Document key(String ring, long epoch, WorkloadClaimFence fence) {

@@ -69,7 +69,7 @@ public final class MongoConfigurationDomain implements AutoCloseable {
     private static final List<SystemCollections> DISPLAY_FOREIGN_KINDS = List.of(
             SystemCollections.TRANSFORM_DEFINITIONS, SystemCollections.VIEW_DEFINITIONS, SystemCollections.SERVE_DEFINITIONS);
     static final String LAYOUT = "three-layer-v1";
-    static final int SCHEMA_VERSION = MongoStopReservation.CONFIG_VERSION;
+    static final int SCHEMA_VERSION = MongoStartAdmissionSchema.VERSION;
     private final MongoConnection connection;
     private final MongoConfigurationArtifactStore artifacts;
     private final MongoConfigurationCatalogStore catalog;
@@ -84,6 +84,7 @@ public final class MongoConfigurationDomain implements AutoCloseable {
     private final String clusterId;
     private final int installedSchemaVersion;
     private final boolean firstClearingStopEnabled;
+    private final boolean durableStopCompletion;
     private final boolean openedWithAiOnlySchema;
     private MongoValidationPreparations validationPreparations;
     private final java.util.concurrent.atomic.AtomicBoolean closed = new java.util.concurrent.atomic.AtomicBoolean();
@@ -114,6 +115,7 @@ public final class MongoConfigurationDomain implements AutoCloseable {
         }
         this.installedSchemaVersion = installed;
         this.firstClearingStopEnabled = MongoFirstClearingStopSchema.enabled(schema, clusterId);
+        this.durableStopCompletion = MongoStartAdmissionSchema.baseVersion(schema) == MongoStopReservation.CONFIG_VERSION;
         this.openedWithAiOnlySchema = MongoValidationSchema.isAiOnlyVersion(schema);
         if (openedWithAiOnlySchema) MongoValidationSchema.requireAiOnlyIdentity(schema);
         if (MongoValidationSchema.configurationDeclaresValidation(schema))
@@ -177,16 +179,22 @@ public final class MongoConfigurationDomain implements AutoCloseable {
     public static boolean enableFirstClearingStop(MongoConnectionSettings settings, String expectedClusterId) {
         return activateOffline(settings, expectedClusterId, (schema, cluster) -> {
             if (MongoFirstClearingStopSchema.enabled(schema, cluster)) return null;
-            return MongoFirstClearingStopSchema.enablement(cluster, MongoFirstClearingStopSchema.componentVersion(schema),
-                    Math.max(MongoFirstClearingStopSchema.VERSION, schema.getInteger("installedVersion")));
+            return MongoStartAdmissionSchema.updateBase(schema, MongoFirstClearingStopSchema.enablement(
+                    cluster, MongoFirstClearingStopSchema.componentVersion(schema),
+                    Math.max(MongoFirstClearingStopSchema.VERSION, MongoStartAdmissionSchema.baseVersion(schema))));
         });
     }
 
     /** Raise the CONFIG gate only after fencing old processes and taking a paired pre-upgrade backup. */
     public static boolean enableStopCompletion(MongoConnectionSettings settings, String expectedClusterId) {
         return activateOffline(settings, expectedClusterId, (schema, cluster) ->
-                schema.getInteger("installedVersion") == MongoStopReservation.CONFIG_VERSION
+                MongoStartAdmissionSchema.baseVersion(schema) == MongoStopReservation.CONFIG_VERSION
                         ? null : MongoFirstClearingStopSchema.stopCompletionUpgrade(schema));
+    }
+
+    /** Activates new admission records on an isolated installation. */
+    public static boolean enableStartAdmission(MongoConnectionSettings settings, String expectedClusterId) {
+        return activateOffline(settings, expectedClusterId, (schema, cluster) -> MongoStartAdmissionSchema.enablement(schema));
     }
 
     private static boolean activateOffline(MongoConnectionSettings settings, String expectedClusterId,
@@ -283,7 +291,8 @@ public final class MongoConfigurationDomain implements AutoCloseable {
     public String clusterId() { requireOpen(); return clusterId; }
     /** The CONFIG schema fact verified when this domain was opened, not a CACHE readiness signal. */
     public int schemaVersion() { requireOpen(); return installedSchemaVersion; }
-    public boolean durableStopCompletionEnabled() { return schemaVersion() == MongoStopReservation.CONFIG_VERSION; }
+    public boolean startAdmissionEnabled() { return schemaVersion() == MongoStartAdmissionSchema.VERSION; }
+    public boolean durableStopCompletionEnabled() { requireOpen(); return durableStopCompletion; }
 
     /** Catalog-only inspection. On-demand collections are inspected when present, not treated as missing. */
     public java.util.List<MongoStructureInspection.Difference> inspectStructure(MongoReadBudget budget) {
@@ -943,7 +952,8 @@ public final class MongoConfigurationDomain implements AutoCloseable {
     public record PipelineDisplayHeader(PipelineStateMapping mapping, PipelinePreparation preparation,
             Optional<io.tapstate.core.lifecycle.DesiredState> desired,
             Optional<TapstateException> intentFailure, boolean recovering, Optional<IoError> startFailure,
-            long intentRevision, Map<String, String> startFailureParams, boolean completedStopClear, boolean unprovenStopClear) {
+            long intentRevision, Map<String, String> startFailureParams, boolean completedStopClear, boolean unprovenStopClear,
+            io.tapstate.core.lifecycle.ObservationFailure startAdmissionFailure) {
         public PipelineDisplayHeader {
             startFailureParams = Map.copyOf(startFailureParams);
         }
@@ -951,9 +961,17 @@ public final class MongoConfigurationDomain implements AutoCloseable {
         public PipelineDisplayHeader(PipelineStateMapping mapping, PipelinePreparation preparation,
                 Optional<io.tapstate.core.lifecycle.DesiredState> desired, Optional<TapstateException> intentFailure,
                 boolean recovering, Optional<IoError> startFailure, long intentRevision,
+                Map<String, String> startFailureParams, boolean completedStopClear, boolean unprovenStopClear) {
+            this(mapping, preparation, desired, intentFailure, recovering, startFailure, intentRevision,
+                    startFailureParams, completedStopClear, unprovenStopClear, null);
+        }
+
+        public PipelineDisplayHeader(PipelineStateMapping mapping, PipelinePreparation preparation,
+                Optional<io.tapstate.core.lifecycle.DesiredState> desired, Optional<TapstateException> intentFailure,
+                boolean recovering, Optional<IoError> startFailure, long intentRevision,
                 Map<String, String> startFailureParams, boolean completedStopClear) {
             this(mapping, preparation, desired, intentFailure, recovering, startFailure, intentRevision,
-                    startFailureParams, completedStopClear, false);
+                    startFailureParams, completedStopClear, false, null);
         }
 
         public PipelineDisplayHeader(PipelineStateMapping mapping, PipelinePreparation preparation,
@@ -1257,7 +1275,8 @@ public final class MongoConfigurationDomain implements AutoCloseable {
                     code, snapshot.intentRevision(), params,
                     firstClear == io.tapstate.spi.store.PipelineIntentStore.FirstClearResult.CLEARED
                             || row != null && MongoPipelinePreparationFacts.completedStopClear(row, preparation, snapshot),
-                    firstClear == io.tapstate.spi.store.PipelineIntentStore.FirstClearResult.UNPROVEN);
+                    firstClear == io.tapstate.spi.store.PipelineIntentStore.FirstClearResult.UNPROVEN,
+                    sameGeneration && snapshot.startAdmission() != null ? snapshot.startAdmission().refusal() : null);
         } catch (TapstateException malformed) {
             if (malformed.code() != IoError.DOCUMENT_UNREADABLE) throw malformed;
             return new PipelineDisplayHeader(mapping, preparation, Optional.empty(), Optional.of(malformed), recovering);

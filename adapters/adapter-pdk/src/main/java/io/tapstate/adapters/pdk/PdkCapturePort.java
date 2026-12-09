@@ -564,6 +564,18 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
 
     @Override
     public Map<String, Map<Op, CdcEventCapability>> cdcCapabilities(CaptureConfig config, CaptureStart start) {
+        return cdcCapabilities(config, start, null);
+    }
+
+    /** Probes an unopened reader with its empty private map and the original deployment's global notes. */
+    public Map<String, Map<Op, CdcEventCapability>> cdcCapabilitiesWithGlobalNotes(CaptureConfig config, CaptureStart start,
+            io.tapstate.spi.store.RequiredNoteStore notes, io.tapstate.spi.store.RequiredNoteScope global, Runnable active) {
+        var read = new ScopedDurableStateMap(notes.guardedBy(active), global, List.of(), false, active);
+        return cdcCapabilities(config, start, read);
+    }
+
+    private Map<String, Map<Op, CdcEventCapability>> cdcCapabilities(CaptureConfig config, CaptureStart start,
+            io.tapdata.entity.utils.cache.KVMap<Object> globalNotes) {
         if (config.streams().isEmpty()) return Map.of();
         try (var connector = openConfigured(config, config.node(), config.sharedNotes())) {
             var callback = connector.functions().getCdcEventCapabilitiesFunction();
@@ -573,7 +585,8 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
             }
             var context = connector.context();
             context.setStateMap(new PdkCdcCapabilityProbe.ReadOnlyNotes(context.getStateMap()));
-            context.setGlobalStateMap(new PdkCdcCapabilityProbe.ReadOnlyNotes(context.getGlobalStateMap()));
+            context.setGlobalStateMap(new PdkCdcCapabilityProbe.ReadOnlyNotes(
+                    globalNotes == null ? context.getGlobalStateMap() : globalNotes));
             return connector.underLoader(() -> {
                 boolean resumed = start instanceof CaptureStart.Resume;
                 var resume = resumed ? ((CaptureStart.Resume) start).position() : null;

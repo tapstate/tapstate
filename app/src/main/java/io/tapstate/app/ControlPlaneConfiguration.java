@@ -943,8 +943,8 @@ class ControlPlaneConfiguration {
     }
 
     @Bean
-    PipelineWriteTargets pipelineWriteTargets(StorePort storePort, CloudRuntimeSettings cloud) {
-        return new StoreBackedPipelineWriteTargets(storePort, cloud.cloud());
+    PipelineWriteTargets pipelineWriteTargets(StorePort storePort, CloudRuntimeSettings cloud, ConnectorProvisioner connectors) {
+        return new StoreBackedPipelineWriteTargets(storePort, cloud.cloud(), connectors);
     }
 
     /**
@@ -964,8 +964,12 @@ class ControlPlaneConfiguration {
                 && pipelineWriteTargets instanceof StoreBackedPipelineWriteTargets targets
                 ? new StartPlanner((pipeline, scope) -> targets.capture(nativeStore, chains, pipeline, scope))
                 : new StartPlanner(pipelineChains, meta, pipelineWriteTargets);
-        StartCheckEvaluator evaluator = new StartCheckEvaluator(StartChecks.registered(
-                new StoreBackedTargetIdentities(storePort, connectorProvisioner)),
+        var checks = new java.util.ArrayList<>(StartChecks.registered(
+                new StoreBackedTargetIdentities(storePort, connectorProvisioner)));
+        if (storePort instanceof ThreeLayerStorePort nativeStore && nativeStore.cdcStartAdmissionEnabled()) {
+            checks.add(new io.tapstate.control.core.CdcStartCheck());
+        }
+        StartCheckEvaluator evaluator = new StartCheckEvaluator(checks,
                 planner,
                 new DataBrowserTargetProbe(dataBrowserService),
                 (code, params) -> catalog.render(code, params).message(),
