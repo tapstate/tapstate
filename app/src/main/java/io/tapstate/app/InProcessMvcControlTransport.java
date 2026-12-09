@@ -365,7 +365,12 @@ final class InProcessMvcControlTransport implements ControlTransport {
                 case "getAttribute" -> args[0] == null ? null : attributes.get((String) args[0]);
                 case "getAttributeNames" -> Collections.enumeration(attributes.keySet());
                 case "setAttribute" -> { setAttribute((String) args[0], args[1]); yield null; }
-                case "removeAttribute" -> { if (args[0] != null) attributes.remove((String) args[0]); yield null; }
+                case "removeAttribute" -> {
+                    if (args[0] != null) {
+                        attributes.remove((String) args[0]);
+                    }
+                    yield null;
+                }
                 case "getCharacterEncoding" -> characterEncoding.get();
                 case "setCharacterEncoding" -> { characterEncoding.set((String) args[0]); yield null; }
                 case "getContentType" -> contentType;
@@ -512,7 +517,12 @@ final class InProcessMvcControlTransport implements ControlTransport {
                 case "dispatch" -> { dispatched.set(true); done.countDown(); yield null; }
                 case "complete" -> { complete(); yield null; }
                 case "start" -> { Thread.ofVirtual().name("in-process-mcp-async").start((Runnable) args[0]); yield null; }
-                case "addListener" -> { if (args[0] != null) listeners.add((AsyncListener) args[0]); yield null; }
+                case "addListener" -> {
+                    if (args[0] != null) {
+                        listeners.add((AsyncListener) args[0]);
+                    }
+                    yield null;
+                }
                 case "setTimeout" -> { timeoutMillis = (Long) args[0]; yield null; }
                 case "getTimeout" -> timeoutMillis;
                 default -> handleObjectOrDefault(proxy, m, args);

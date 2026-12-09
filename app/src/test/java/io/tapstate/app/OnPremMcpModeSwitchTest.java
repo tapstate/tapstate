@@ -192,7 +192,7 @@ class OnPremMcpModeSwitchTest {
             req.setCharacterEncoding("UTF-8");
             assertThat(req.getDispatcherType()).isEqualTo(jakarta.servlet.DispatcherType.REQUEST);
             assertThat(req.getReader().readLine()).contains("\"ping\"");
-            assertThat(req).isNotEqualTo(res);
+            assertThat(req).isNotEqualTo(Mockito.mock(jakarta.servlet.http.HttpServletRequest.class));
             assertThat(req.hashCode()).isNotZero();
             assertThat(req.toString()).contains("HttpServletRequest");
             assertThat(req.isSecure()).isFalse();
