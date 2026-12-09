@@ -90,12 +90,54 @@ final class MongoSrsRouteHandoffs {
                 .append(MongoPipelineSourcePreparations.ROUTE_HISTORY, MongoPipelineSourcePreparations.encode(
                         new PipelinePreparationInputs(requested.pipelineHash(), requested.sourceHashes(), requested.selectedTables(),
                                 java.util.List.copyOf(archive.values()))));
+        writeRoutes(session, pipeline, execution, claim, update);
+    }
+
+    private void writeRoutes(ClientSession session, PipelineIntentScope pipeline, WorkloadClaimFence execution,
+            Document claim, Document update) {
         var filter = new Document("_id", claim.get("_id")).append("pipelineScope", MongoPipelinePreparationFacts.scope(pipeline))
                 .append("pipelineSources", claim.get("pipelineSources"))
                 .append("executionGeneration", execution.executionGeneration());
         if (SystemCollections.CACHE_WORKLOAD_CLAIMS.on(database).updateOne(session, filter,
                 new Document("$set", update)).getMatchedCount() != 1)
             throw MongoCachePipelineAccess.claimFenced();
+    }
+
+    boolean installClearedSharedRoutes(ClientSession session, PipelineIntentScope pipeline,
+            PipelinePreparationInputs before, PipelinePreparationInputs requested, WorkloadClaimFence execution,
+            Map<String, CaptureCacheState> captures, Document claim, Document state, Set<String> changed) {
+        var originalDirect = MongoPipelineSourcePreparations.directBySource(before);
+        if (!originalDirect.keySet().containsAll(changed) || claim.containsKey(MongoPipelineSourcePreparations.ROUTE_HISTORY))
+            return false;
+        var preparationId = claim.get("pipelinePreparation", Document.class).getString("preparationId");
+        if (!MongoCachePipelineRebuilds.firstExecutionOfClearedGeneration(claim, pipeline, preparationId, state, execution))
+            return false;
+        for (String source : changed) {
+            var capture = captures.get(source);
+            if (capture == null || capture.preparation().mode() != CapturePreparation.Mode.SHARED_SRS
+                    || !business.equals(capture.preparation().scope())
+                    || !originalDirect.get(source).sourceIdentity().equals(capture.preparation().sourceIdentityHash()))
+                return false;
+        }
+
+        // A clearing receipt establishes the generation. These initial records prove that opening
+        // its old route never granted write authority or consumed an event.
+        MongoSinkPreparationStore.requireResetInitial(claim, preparationId, pipeline);
+        MongoSinkPreparationStore.requireEmpty(session, database, pipeline);
+        MongoPipelineSourcePreparations.verifyInitial(session, database, pipeline, before);
+        MongoSnapshotStateStore.verifyInitial(session, database, pipeline);
+        // Declaring an external operator database can precede source opening.
+        var inventory = MongoOperatorInventory.require(session, database, pipeline);
+        if (!inventory.getList("shapes", Document.class).isEmpty() || !inventory.getList("placements", Document.class).isEmpty())
+            return false;
+        for (String source : changed) {
+            var id = MongoDirectChannelRecords.id(originalDirect.get(source).context());
+            if (SystemCollections.DIRECT_CHANNEL_OFFSETS.on(database).deleteOne(session, new Document("_id", id))
+                    .getDeletedCount() != 1) throw MongoCachePipelineAccess.claimFenced();
+        }
+        writeRoutes(session, pipeline, execution, claim,
+                new Document("pipelineSources", MongoPipelineSourcePreparations.encode(requested)));
+        return true;
     }
 
     private void toShared(ClientSession session, PipelineIntentScope pipeline, String source,

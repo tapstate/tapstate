@@ -363,6 +363,13 @@ final class MongoCachePipelineRebuilds implements PipelineCacheRebuilds {
                         .equals(MongoPipelineStateRebuilds.originalFullInputs(full))) throw fenced();
     }
 
+    static boolean firstExecutionOfClearedGeneration(Document row, PipelineIntentScope scope,
+            String preparationId, Document state, WorkloadClaimFence execution) {
+        if (!requirePriorMarker(row, scope, preparationId, state)) return false;
+        var birth = WorkloadClaimDocuments.readPipeline(row.get(PIPELINE_REBUILD, Document.class).get(CLAIM, Document.class));
+        return birth.executionGeneration() == execution.executionGeneration() - 1;
+    }
+
     /** Validates a stored rebuild marker and returns true only when it belongs to the current scope. */
     static boolean requirePriorMarker(Document row, PipelineIntentScope scope, String preparationId, Document state) {
         if (!row.containsKey(PIPELINE_REBUILD)) return false;

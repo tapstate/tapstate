@@ -98,6 +98,70 @@ class SrsSourceShutdownRecoveryIT {
     }
 
     @Test
+    void clearThenCorrectARefusedDirectSourceStartsInTheClearedGeneration() {
+        DockerGate.require();
+        RealConnectorGate.require("mongodb");
+        String flow = "correct_cleared_source_mode";
+        try (var fixture = new SrsLogJobRecoveryIT.Fixture();
+                var process = Tiers.REAL_PROCESS.launch(fixture.storage)) {
+            var control = fixture.configure(process);
+            fixture.warm(control);
+            String authored = """
+                    version: tapstate/v1
+                    kind: pipeline
+                    id: %s
+                    source: [{ id: %s, srs: false }]
+                    settings: { read_mode: snapshot_and_cdc }
+                    transforms:
+                      - id: corrected_totals
+                        from: [orders]
+                        type: aggregate
+                        key: [oid]
+                        groupBy: { name: $name }
+                        fields:
+                          row_count: { count: true }
+                    serve:
+                      from: corrected_totals
+                      sync: [{ source: log_recovery_output, write_mode: upsert, on_full_load: clear }]
+                    """.formatted(flow, SOURCE);
+            fixture.workspace.put("corrected.tap.yml", authored);
+            control.apply(fixture.workspace);
+            control.lifecycle(flow, LifecycleVerb.START);
+            Await.until("the direct Aggregate request to be refused", WAIT,
+                    () -> control.failureCode(flow).filter("TS0350018"::equals).isPresent(),
+                    () -> control.failure(flow).toString());
+            var claims = fixture.cache.getCollection("workload_claims");
+            var pipelineClaim = new Document("resourceId", flow).append("resourceType", "PIPELINE_ACTUATION");
+            long previousGeneration = claims.find(pipelineClaim).first()
+                    .get("pipelineScope", Document.class).getLong("stateGeneration");
+            control.stop(flow, true);
+            Await.until("the clearing Stop to publish a fresh generation", WAIT, () -> {
+                var current = claims.find(pipelineClaim).first();
+                return control.state(flow).filter(PipelineState.STOPPED::equals).isPresent()
+                        && current != null && current.get("pipelineScope", Document.class)
+                                .getLong("stateGeneration") == previousGeneration + 1;
+            }, () -> control.state(flow) + " " + control.failure(flow));
+            fixture.workspace.put("corrected.tap.yml", authored.replace("srs: false", "srs: true"));
+            control.apply(fixture.workspace);
+            control.lifecycle(flow, LifecycleVerb.START);
+            var totals = fixture.target.getCollection("corrected_totals");
+            Await.until("corrected shared Aggregate to start and load the original rows", WAIT,
+                    () -> control.state(flow).filter(PipelineState.RUNNING::equals).isPresent()
+                            && totals.countDocuments() == fixture.source.getCollection(A).countDocuments(),
+                    () -> control.state(flow) + " " + control.failure(flow));
+            assertThat(claims.find(pipelineClaim).first().get("pipelineScope", Document.class).getLong("stateGeneration"))
+                    .isEqualTo(previousGeneration + 1);
+            fixture.source.getCollection(A).insertOne(new Document("_id", 813).append("oid", 813).append("name", "corrected-cdc"));
+            Await.until("target contains the first post-start change alongside its snapshot", WAIT,
+                    () -> totals.countDocuments(new Document("name", "corrected-cdc")) == 1,
+                    () -> control.state(flow) + " " + control.failure(flow));
+            assertThat(totals.find().map(row -> row.getString("name")).into(new java.util.ArrayList<>()))
+                    .containsExactlyInAnyOrderElementsOf(fixture.source.getCollection(A).find()
+                            .map(row -> row.getString("name")).into(new java.util.ArrayList<>()));
+        }
+    }
+
+    @Test
     void closingOneSavedSourceKeepsThePeerReaderAndItsPhysicalLogRunning() {
         DockerGate.require();
         RealConnectorGate.require("mongodb");

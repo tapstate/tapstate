@@ -305,8 +305,11 @@ final class MongoCaptureCachePreparations implements CaptureCachePreparations,Sh
                 throw MongoPipelineSourcePreparations.identityUnproven(pipeline);
             access.proveClaim(session, true);
             access.updateState(session, state, new Document(), false);
-            new MongoSrsRouteHandoffs(client, database, scope, active)
-                    .commit(session, pipeline, requested, execution, captures, snapshot, claim, before, changed, provenDirectStarts);
+            var handoffs = new MongoSrsRouteHandoffs(client, database, scope, active);
+            if (snapshot && provenDirectStarts.isEmpty()
+                    && handoffs.installClearedSharedRoutes(session, pipeline, before, requested, execution, captures, claim, state, changed))
+                return Set.of();
+            handoffs.commit(session, pipeline, requested, execution, captures, snapshot, claim, before, changed, provenDirectStarts);
             return changed;
         });
     }
