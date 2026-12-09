@@ -119,7 +119,8 @@ class CdcStartAdmissionIT {
                         "source.tap.yml", endpoint("source_full", "FULL", recording, false),
                         "target.tap.yml", endpoint("target", "UNKNOWN", recording, true)));
                 assertThat(server.stopPublishingObservationsAndAwaitWorkers()).isOne();
-                assertThat(control.start("flow_deferred", List.of(), null).status()).isEqualTo(200);
+                var accepted = control.start("flow_deferred", List.of(), null);
+                assertThat(accepted.status()).as("START report: %s", accepted.body()).isEqualTo(200);
                 assertThat(System.getProperty(recording + ".probe")).isEqualTo("FULL");
                 System.setProperty(recording + ".override", "NONE");
                 Await.until("the deferred START to retain its CDC refusal", Duration.ofSeconds(20), () -> {

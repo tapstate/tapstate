@@ -213,7 +213,7 @@ final class NativeCdcStartAssessment {
                 tail.getOrDefault(requirement.event(), CdcEventCapability.UNKNOWN));
         if (active == CdcStartEvidence.Decision.BLOCK) return Optional.of(finding(input, true, null));
         if (active == CdcStartEvidence.Decision.WARN || history.decision() == CdcStartEvidence.Decision.WARN) {
-            return Optional.of(finding(input, false, null));
+            return Optional.of(finding(input, false, history.decision() == CdcStartEvidence.Decision.WARN ? history : null));
         }
         return Optional.empty();
     }
@@ -225,12 +225,14 @@ final class NativeCdcStartAssessment {
             return task.get(remaining, TimeUnit.MILLISECONDS);
         } catch (TimeoutException timeout) {
             task.cancel(true);
-            return unknown(inputs);
+            return unknown(inputs, "deadline-exceeded", null);
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
-            return unknown(inputs);
+            return unknown(inputs, "interrupted", null);
         } catch (ExecutionException failure) {
-            if (failure.getCause() instanceof TapstateException) return unknown(inputs);
+            if (failure.getCause() instanceof TapstateException unavailable) {
+                return unknown(inputs, "read-unavailable", unavailable.code().code());
+            }
             if (failure.getCause() instanceof Error error) throw error;
             if (failure.getCause() instanceof RuntimeException defect) throw defect;
             throw new IllegalStateException("unexpected CDC assessment error", failure.getCause());
@@ -241,7 +243,16 @@ final class NativeCdcStartAssessment {
         return inputs.stream().map(input -> finding(input, false, null)).toList();
     }
 
-    private static StartFinding finding(StoreBackedDagSource.CdcStartInput input, boolean blocks, CdcStartEvidence.Replay conflict) {
+    private static List<StartFinding> unknown(List<StoreBackedDagSource.CdcStartInput> inputs, String reason, String reasonCode) {
+        return inputs.stream().map(input -> finding(input, false, null, reason, reasonCode)).toList();
+    }
+
+    private static StartFinding finding(StoreBackedDagSource.CdcStartInput input, boolean blocks, CdcStartEvidence.Replay window) {
+        return finding(input, blocks, window, blocks ? null : "evidence-unverified", null);
+    }
+
+    private static StartFinding finding(StoreBackedDagSource.CdcStartInput input, boolean blocks,
+            CdcStartEvidence.Replay window, String reason, String reasonCode) {
         var requirement = input.requirement();
         String source = input.selection().sourceId();
         String table = input.table();
@@ -250,10 +261,12 @@ final class NativeCdcStartAssessment {
         params.put("table", table);
         params.put("operation", requirement.event().name());
         params.put("step", requirement.step());
-        if (conflict != null) {
-            params.put("first", conflict.first());
-            params.put("last", conflict.last());
-            params.put("epoch", conflict.epoch());
+        if (reason != null) params.put("reason", reason);
+        if (reasonCode != null) params.put("reasonCode", reasonCode);
+        if (window != null) {
+            params.put("first", window.first());
+            params.put("last", window.last());
+            if (window.epoch() > 0) params.put("epoch", window.epoch());
         }
         var subject = new StartFinding.Subject("SOURCE",
                 source + "/" + table + "/" + requirement.step() + "/" + requirement.event(),

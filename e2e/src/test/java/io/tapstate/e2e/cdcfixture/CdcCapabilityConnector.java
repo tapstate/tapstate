@@ -45,6 +45,7 @@ public final class CdcCapabilityConnector implements TapConnector {
             throw new AssertionError("a refused admission wrote target rows");
         });
         functions.supportCountByPartitionFilterFunction((context, table, filter) -> 0L);
+        functions.supportQueryIndexes((context, table, consumer) -> consumer.accept(List.of()));
         functions.supportGetTableNamesFunction((context, size, consumer) -> consumer.accept(List.of("orders")));
     }
 
