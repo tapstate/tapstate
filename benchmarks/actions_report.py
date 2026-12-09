@@ -19,10 +19,6 @@ import verdict
 
 
 CACHE_SETUP_STEPS = {"Restore the selected Maven cache", "Verify the selected Maven cache"}
-DOCUMENT_CONTENT_FIELDS = (
-    "nest_live_initial_roots", "nest_live_verified_final_roots",
-    "join_live_initial_facts", "join_live_verified_final_facts",
-)
 
 
 def missing_batch_reason(folder, job):
@@ -73,6 +69,7 @@ def collect(inputs, artifacts, attempt, job_results, *, jobs=(), artifact_index=
     measurements = []
     accepted_artifacts = {}
     batch_folders = {}
+    batch_raw_paths = {}
     batch_evidence = {}
     blocked_cache_batches = set()
     jobs_by_name = {job["name"]: job for job in jobs}
@@ -96,7 +93,8 @@ def collect(inputs, artifacts, attempt, job_results, *, jobs=(), artifact_index=
             artifact_name = raw_name if raw_name in (artifact_index or {}) else folder.name
             batch_folders[index] = folder
             batch_evidence[str(index)] = batch_details(folder, artifact_name, artifact_index or {})
-            payload = object_or_empty(folder / "run" / "summary.json")
+            report_input = folder / "run" / "report-summary.json"
+            payload = object_or_empty(report_input if report_input.is_file() else folder / "run" / "summary.json")
             if not payload:
                 job = jobs_by_name.get(f"measure ({index})", {})
                 failed_steps = job.get("failed_steps", [])
@@ -116,6 +114,8 @@ def collect(inputs, artifacts, attempt, job_results, *, jobs=(), artifact_index=
                 errors.append({"batch": index, "reason": "batch summary binding mismatch"})
                 continue
             measurements.append(payload)
+            raw_paths = payload.get("raw_result_paths")
+            batch_raw_paths[index] = raw_paths if isinstance(raw_paths, list) else []
             accepted_artifacts[str(index)] = artifact_name
     reference, baseline_status = read_baseline(inputs, run, manifest)
     if run.get("cdc_pacing_trace"):
@@ -171,17 +171,17 @@ def collect(inputs, artifacts, attempt, job_results, *, jobs=(), artifact_index=
         artifact = batch_evidence.get(str(batch))
         if artifact and str(batch) in accepted_artifacts and row.get("run_id"):
             raw_path = f"run/{row['case_id']}/{row['repeat']}/result.json"
+            folder = batch_folders[batch]
+            points_to_raw = artifact["name"] != folder.name
+            if (folder / raw_path).is_file() or (points_to_raw and raw_path in batch_raw_paths[batch]):
+                path = raw_path
+            elif not points_to_raw and (folder / "run" / "report-summary.json").is_file():
+                path = "run/report-summary.json"
+            else:
+                path = "run/summary.json"
             row["evidence"] = {"artifact": artifact["name"], "artifact_id": artifact.get("id"),
-                               "result_path": raw_path if (batch_folders[batch] / raw_path).is_file()
-                               else "run/summary.json"}
-        for arm in report.arms_for(row).values():
-            # Full documents remain in the linked batch result.
-            documents = {field: arm.pop(field) for field in DOCUMENT_CONTENT_FIELDS if field in arm}
-            if documents:
-                arm["document_evidence"] = {
-                    field: {"count": len(value), "sha256": catalog.digest(value)}
-                    for field, value in documents.items()
-                }
+                               "result_path": path}
+        report.summarize_document_evidence(row)
     if blocked_cache_batches:
         result["case_verdicts"] = verdict.case_verdicts(result["results"], reference)
     result["repeat_counts"] = dict(Counter(row["status"] for row in result["results"]))

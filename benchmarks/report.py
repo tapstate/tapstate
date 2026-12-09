@@ -14,6 +14,10 @@ STANDARD_HOSTED_MEMORY_MIB = {"15701", "15983"}
 ARM_CONDITIONS = ("effective_input_rows", "mongo_topology", "target_delay_millis", "database_conditions",
                   "source_window_protocol")
 OOM_ATTRIBUTIONS = {"observed-java-out-of-memory", "observed-op-oom-kill"}
+DOCUMENT_CONTENT_FIELDS = (
+    "nest_live_initial_roots", "nest_live_verified_final_roots",
+    "join_live_initial_facts", "join_live_verified_final_facts",
+)
 
 
 def reconcile(manifest, summaries, baseline=None, *, baseline_status=None, batch_conditions=None):
@@ -327,6 +331,16 @@ def nondecreasing_rss(windows):
 
 def arms_for(row):
     return row.get("paired_arms", {"single": row})
+
+
+def summarize_document_evidence(row):
+    for arm in arms_for(row).values():
+        documents = {field: arm.pop(field) for field in DOCUMENT_CONTENT_FIELDS if field in arm}
+        if documents:
+            arm["document_evidence"] = {
+                field: {"count": len(value), "sha256": catalog.digest(value)}
+                for field, value in documents.items()
+            }
 
 
 def compatible_case(row, baseline, environment):

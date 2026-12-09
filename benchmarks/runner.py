@@ -314,6 +314,7 @@ def run_entries(entries, binding, args, manifest=None):
                 done.set()
                 sampler.join(timeout=8)
     results = []
+    raw_result_paths = []
     pressure_limits = definitions.read_json(pressure.LIMITS)["limits"]
     for entry in entries:
         case = entry["case"]
@@ -326,6 +327,7 @@ def run_entries(entries, binding, args, manifest=None):
                     pressure.evaluate(row, entry, pressure_limits,
                                       manifest["environment"] if manifest else row.get("environment_profile"))
                     results.append(row)
+                    raw_result_paths.append(f"run/{relative.as_posix()}")
                     continue
                 except (OSError, ValueError):
                     status, reason = "measurement-incomplete", "Could not read the raw result file"
@@ -345,6 +347,10 @@ def run_entries(entries, binding, args, manifest=None):
         if "github_attempt" in manifest and os.environ.get("GITHUB_ACTIONS") == "true":
             summary["github_attempt"] = github_attempt()
     write_json(output / "summary.json", summary)
+    if manifest:
+        for row in results:
+            report.summarize_document_evidence(row)
+        write_json(output / "report-summary.json", {**summary, "raw_result_paths": raw_result_paths})
     print(json.dumps({"run_id": run_id, "results": str(output / "summary.json"),
                       "statuses": [result["status"] for result in results]}))
     return 1 if code or any(result["status"] != "completed" for result in results) else 0

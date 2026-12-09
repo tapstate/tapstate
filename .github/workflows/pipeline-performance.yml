@@ -460,8 +460,7 @@ jobs:
             ${{ runner.temp }}/performance-batch/mongo-image.json
             ${{ runner.temp }}/performance-batch/maven-cache.json
             ${{ runner.temp }}/performance-batch/expired.txt
-            ${{ runner.temp }}/performance-batch/run/summary.json
-            ${{ runner.temp }}/performance-batch/run/**/result.json
+            ${{ runner.temp }}/performance-batch/run/report-summary.json
           if-no-files-found: error
           retention-days: 30
       - name: Upload batch evidence

@@ -226,12 +226,11 @@ class ActionsRunTest(unittest.TestCase):
             runner.write_json(root / "manifest.json", manifest)
             folder = root / "performance-report-batch-1-0"
             raw_path = f"run/{case_id}/1/result.json"
-            raw = folder / raw_path
-            raw.parent.mkdir(parents=True)
+            (folder / "run").mkdir(parents=True)
             row = {"run_id": "fixture", "case_id": case_id, "case_version": 2,
                    "repeat": 1, "status": "failed", "reason": "retained per-repeat evidence"}
-            runner.write_json(raw, row)
-            runner.write_json(folder / "run" / "summary.json", {
+            runner.write_json(folder / "run" / "report-summary.json", {
+                "raw_result_paths": [raw_path],
                 "identity": identity, "manifest_sha256": manifest["manifest_sha256"],
                 "batch": 0, "github_attempt": attempt, "process_exit": 0,
                 "run_id": "fixture", "results": [row],
