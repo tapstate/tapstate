@@ -36,9 +36,9 @@ class CloudInitialAlertRulesIT {
         try (var initializer = new CloudConfigurationInitialization(settings, cloud, bridge, BootId.fresh());
                 var configuration = initializer.open(); var observer = MongoClients.create(settings.uri())) {
             var rows = observer.getDatabase(database).getCollection("alert_rules").find().into(new ArrayList<>());
-            assertThat(rows).hasSize(7);
+            assertThat(rows).hasSize(9);
             assertThat(rows).extracting(row -> row.get("body", Document.class).getString("typeId"))
-                    .containsExactlyInAnyOrderElementsOf(BuiltinAlarmTypes.catalog().types().stream().map(type -> type.id()).toList());
+                    .containsExactlyInAnyOrderElementsOf(BuiltinAlarmTypes.catalog().types().stream().filter(type -> type.kind()==io.tapstate.core.alerting.AlarmTypeCatalog.Kind.STATEFUL).map(type -> type.id()).toList());
             for (var row : rows) {
                 assertThat(row.get("_id", Document.class)).containsEntry("authorityId", scope.authorityId()).containsEntry("clusterId", scope.clusterId());
                 assertThat(row.getString("deployment")).isEqualTo("CLOUD_MANAGED");
