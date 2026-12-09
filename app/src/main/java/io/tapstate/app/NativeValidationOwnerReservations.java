@@ -54,6 +54,7 @@ final class NativeValidationOwnerReservations implements ValidationOwnerRouter.L
     private final int maxPipelines, maxOperations;
     private final LongSupplier handoffClock;
     private final Startup startup;
+    private final NativeValidationAlertFacts alertFacts;
     private final Map<String, Pipeline> pipelines = new ConcurrentHashMap<>();
     private final ScheduledFuture<?> expiry;
     private volatile boolean closed;
@@ -73,8 +74,8 @@ final class NativeValidationOwnerReservations implements ValidationOwnerRouter.L
     NativeValidationOwnerReservations(HazelcastInstance member, MongoConfigurationDomain configuration, MongoCacheDomain cache,
             CacheBusinessScope scope, Supplier<WorkloadClaimFence> node, ClusterMembershipGate membership,
             ValidationMemberResources.Member resources, ValidationMemberResources process, ValidationOwnerTimers timers,
-            Runnable active, Duration ttl, Duration renewal,Startup startup){
-        this(member,configuration,cache,scope,node,membership,resources,process,timers,active,ttl,renewal,MAX_PIPELINES,MAX_OPERATIONS,System::nanoTime,startup);
+            Runnable active, Duration ttl, Duration renewal,Startup startup,NativeValidationAlertFacts alertFacts){
+        this(member,configuration,cache,scope,node,membership,resources,process,timers,active,ttl,renewal,MAX_PIPELINES,MAX_OPERATIONS,System::nanoTime,startup,alertFacts);
     }
     NativeValidationOwnerReservations(HazelcastInstance member, MongoConfigurationDomain configuration, MongoCacheDomain cache,
             CacheBusinessScope scope, Supplier<WorkloadClaimFence> node, ClusterMembershipGate membership,
@@ -86,6 +87,14 @@ final class NativeValidationOwnerReservations implements ValidationOwnerRouter.L
             CacheBusinessScope scope, Supplier<WorkloadClaimFence> node, ClusterMembershipGate membership,
             ValidationMemberResources.Member resources, ValidationMemberResources process, ValidationOwnerTimers timers,
             Runnable active, Duration ttl, Duration renewal, int maxPipelines, int maxOperations, LongSupplier handoffClock,Startup startup) {
+        this(member,configuration,cache,scope,node,membership,resources,process,timers,active,ttl,renewal,maxPipelines,maxOperations,handoffClock,startup,null);
+    }
+    NativeValidationOwnerReservations(HazelcastInstance member, MongoConfigurationDomain configuration, MongoCacheDomain cache,
+            CacheBusinessScope scope, Supplier<WorkloadClaimFence> node, ClusterMembershipGate membership,
+            ValidationMemberResources.Member resources, ValidationMemberResources process, ValidationOwnerTimers timers,
+            Runnable active, Duration ttl, Duration renewal, int maxPipelines, int maxOperations, LongSupplier handoffClock,Startup startup,
+            NativeValidationAlertFacts alertFacts) {
+        this.alertFacts=alertFacts;
         this.member = Objects.requireNonNull(member); this.configuration = Objects.requireNonNull(configuration); this.cache = Objects.requireNonNull(cache);
         this.scope = Objects.requireNonNull(scope); this.node = Objects.requireNonNull(node); this.membership = Objects.requireNonNull(membership);
         this.resources = Objects.requireNonNull(resources); this.process = Objects.requireNonNull(process); this.timers = Objects.requireNonNull(timers);
@@ -98,6 +107,8 @@ final class NativeValidationOwnerReservations implements ValidationOwnerRouter.L
         if (member.getUserContext().putIfAbsent(CONTEXT, this) != null) throw invalid("owner.alreadyBound");
         expiry = timers.deadlines.scheduleWithFixedDelay(this::expire, 1, 1, TimeUnit.SECONDS);
     }
+
+    NativeValidationAlertFacts alertFacts() { return alertFacts; }
 
     Optional<WorkloadClaimReading> readOwner(String pipeline) {
         requireActive();
@@ -446,14 +457,32 @@ final class NativeValidationOwnerReservations implements ValidationOwnerRouter.L
             var recovery = manualCount && owner.countAccess != null ? access(local).control() : control;
             for (var old : snapshot.active()) {
                 if (old.run().identity().owner().claimGeneration() >= owner.lease.owner().claimGeneration()) throw invalid("owner.unexpectedActiveRun");
-                var outcome = recovery.terminateLostOwner(new ValidationControlStore.LostOwner(owner.lease.owner(), old.run(), old.run().report()));
+                var command = new ValidationControlStore.LostOwner(owner.lease.owner(), old.run(), old.run().report());
+                final ValidationControlStore.Mutation outcome;
+                try {
+                    outcome = recovery.terminateLostOwner(command);
+                } catch (TapstateException uncertain) {
+                    // CACHE may have committed and removed the old active slot before the reply was lost.
+                    observeTakeover(local,old);
+                    throw uncertain;
+                }
                 if (outcome == ValidationControlStore.Mutation.STALE) throw invalid("owner.obsoleteRun");
+                observeTakeover(local,old);
             }
             snapshot = control.snapshot(owner.lease.owner());
         }
         if (!snapshot.active().isEmpty() || !snapshot.closed() || snapshot.countingGeneration() == Long.MAX_VALUE) throw invalid("owner.countingGeneration");
         owner.countingGeneration = snapshot.countingGeneration() + 1;
         return new SelectedOwner(owner, reusable);
+    }
+
+    private void observeTakeover(Pipeline local, ValidationControlStore.Status old) {
+        var original = old.run().admission();
+        if (alertFacts == null || original == null || old.state().terminal() && old.state() != ValidationRunState.FAILED) return;
+        alertFacts.takeover(original.task(), () -> {
+            var retained = configuration.loadValidationAccess(local.pipeline,scope,cache,this::requireActive);
+            return retained.history().terminal(node.get(),old.run());
+        });
     }
 
     private static Optional<MongoConfigurationDomain.ValidationAccess.ClosedCountLedger> closedCountLedger(Owner owner, boolean manualCount) {

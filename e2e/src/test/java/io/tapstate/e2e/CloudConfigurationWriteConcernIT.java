@@ -124,6 +124,7 @@ class CloudConfigurationWriteConcernIT {
                     .containsExactlyInAnyOrder("builtin-cluster.storage-unavailable",
                             "builtin-pipeline.failed", "builtin-pipeline.observation-stale", "builtin-source.connection-failed",
                             "builtin-cluster.config-structure-drift", "builtin-cluster.cache-structure-drift",
+                            "builtin-cluster.engine-unavailable", "builtin-validation.failed",
                             "builtin-cluster.cache-rtt-high");
             assertThat(rules).allSatisfy(row -> assertThat(row.get("_id", Document.class))
                     .containsEntry("authorityId", ORGANIZATION).containsEntry("clusterId", CLUSTER));
