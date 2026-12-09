@@ -509,8 +509,10 @@ class BenchmarkRunIT {
             int defaultHeapLimit = memory ? number(memoryProfile, "op_heap_limit_mib") : 768;
             int heapLimit = entry.containsKey("op_heap_limit_mib") ? number(entry, "op_heap_limit_mib") : defaultHeapLimit;
             evidence.result.put("op_heap_limit_mib", heapLimit);
+            boolean nodeCalibration = Boolean.getBoolean(NODE_CALIBRATION_PROPERTY)
+                    && NODE_CALIBRATION_CASES.contains(text(definition, "id"));
             var jvmOptions = new ArrayList<>(List.of("-Xmx" + heapLimit + "m", "-XX:ActiveProcessorCount=2"));
-            if (memory) {
+            if (memory || nodeCalibration) {
                 jvmOptions.add("-Xlog:gc:file=" + folder.resolve("gc.log") + ":timemillis,uptime,level,tags");
             }
             try (var storage = PreparedNativeStore.create();
@@ -558,8 +560,6 @@ class BenchmarkRunIT {
                         workspace.put("pipeline.tap.yml", yaml);
                         control.apply(workspace);
                         evidence.phase("startup", startup);
-                        boolean nodeCalibration = Boolean.getBoolean(NODE_CALIBRATION_PROPERTY)
-                                && NODE_CALIBRATION_CASES.contains(text(definition, "id"));
                         ProcessCpu nodeCalibrationCpuBefore = nodeCalibration ? processCpu(server.pid()) : null;
                         try {
                             if (operators != null) {
