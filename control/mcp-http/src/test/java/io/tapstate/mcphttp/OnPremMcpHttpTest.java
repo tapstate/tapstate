@@ -246,6 +246,23 @@ class OnPremMcpHttpTest {
         assertThat(PUT_COUNT.get()).isEqualTo(1);
         assertThat(((Map<?, ?>) LAST_BODY.get()).get("connector")).isEqualTo("mysql");
         assertThat(((Map<?, ?>) ((Map<?, ?>) LAST_BODY.get()).get("config")).get("host")).isEqualTo("db.example");
+        Map<?, ?> sameConnectorMeta = (Map<?, ?>) ((Map<?, ?>) LAST_BODY.get()).get("metadata");
+        assertThat(sameConnectorMeta.get("description")).isEqualTo("Same connector");
+        assertThat((Map<?, ?>) sameConnectorMeta.get("labels")).isEqualTo(Map.of("team", "sales"));
+
+        // Explicit labels: {} clears labels while preserving current description over HTTP /mcp.
+        HttpResponse<String> clearLabelsUpdate = post(
+                """
+                {"jsonrpc":"2.0","id":20,"method":"tools/call","params":{
+                  "name":"source_update",
+                  "arguments":{"id":"orders","expectedContentHash":"hash-1","metadata":{"labels":{}}}}}
+                """,
+                WRITE_TOKEN, "2025-11-25", "application/json");
+        assertThat(clearLabelsUpdate.statusCode()).isEqualTo(200);
+        assertThat(json.readTree(clearLabelsUpdate.body()).path("result").path("isError").asBoolean()).isFalse();
+        Map<?, ?> clearedLabelsMeta = (Map<?, ?>) ((Map<?, ?>) LAST_BODY.get()).get("metadata");
+        assertThat((Map<?, ?>) clearedLabelsMeta.get("labels")).isEmpty();
+        assertThat(clearedLabelsMeta.get("description")).isEqualTo("old");
 
         // Read token calling pipeline_preview aggregates NDJSON preview output and never expands server env vars.
         HttpResponse<String> previewResp = post(
@@ -519,6 +536,7 @@ class OnPremMcpHttpTest {
                         return new ControlResponse.Success(200, Map.of(
                                 "id", "orders",
                                 "connector", "mysql",
+                                "metadata", Map.of("labels", Map.of("team", "sales"), "description", "old"),
                                 "config", Map.of("host", "db.example", "port", 3306),
                                 "contentHash", "hash-1"));
                     }

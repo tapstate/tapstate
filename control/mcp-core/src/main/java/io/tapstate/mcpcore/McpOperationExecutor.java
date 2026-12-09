@@ -38,8 +38,12 @@ public final class McpOperationExecutor {
     private static final Set<String> SOURCE_UPDATE_FIELDS = Set.of(
             "id", "expectedContentHash", "metadata", "connector", "config", "mode", "tables",
             "options", "srs", "execution", "experimental", "clearSecrets");
+    private static final String FIELD_METADATA = "metadata";
+    private static final String FIELD_LABELS = "labels";
+    private static final String FIELD_DESCRIPTION = "description";
+    private static final Set<String> SOURCE_METADATA_FIELDS = Set.of(FIELD_LABELS, FIELD_DESCRIPTION);
     private static final List<String> SOURCE_PRESERVED_FIELDS = List.of(
-            "metadata", "mode", "tables", "srs", "execution", "experimental");
+            "mode", "tables", "srs", "execution", "experimental");
 
     private final ControlTransport transport;
     private final VariableExpander expander;
@@ -532,6 +536,9 @@ public final class McpOperationExecutor {
         if (hasConfig && !(arguments.get("config") instanceof Map<?, ?>)) {
             throw malformedListArgument("`config` must be an object");
         }
+        if (arguments.containsKey(FIELD_METADATA)) {
+            validateMetadataArgument(arguments.get(FIELD_METADATA));
+        }
         Map<?, ?> current = Map.of();
         if (needsSourceSnapshot(arguments)) {
             ControlResponse fetched = transport.get("/api/sources/" + segment(id));
@@ -581,6 +588,11 @@ public final class McpOperationExecutor {
         payload.put("config", hasConfig
                 ? expander.expand(arguments.get("config"))
                 : current.get("config"));
+        if (arguments.containsKey(FIELD_METADATA)) {
+            payload.put(FIELD_METADATA, mergeMetadata(arguments.get(FIELD_METADATA), current.get(FIELD_METADATA)));
+        } else if (current.containsKey(FIELD_METADATA)) {
+            payload.put(FIELD_METADATA, current.get(FIELD_METADATA));
+        }
         for (String field : SOURCE_PRESERVED_FIELDS) {
             if (arguments.containsKey(field)) {
                 payload.put(field, arguments.get(field));
@@ -597,8 +609,39 @@ public final class McpOperationExecutor {
         return payload;
     }
 
+    private static void validateMetadataArgument(Object raw) {
+        if (raw == null) {
+            return;
+        }
+        if (!(raw instanceof Map<?, ?> rawMap)) {
+            throw malformedListArgument("`metadata` must be an object or null");
+        }
+        rejectUnknownKeys(rawMap, SOURCE_METADATA_FIELDS, "source metadata");
+    }
+
+    private static Object mergeMetadata(Object requested, Object currentMetadata) {
+        if (requested == null) {
+            return null;
+        }
+        Map<?, ?> requestedMap = (Map<?, ?>) requested;
+        Map<String, Object> merged = new LinkedHashMap<>();
+        if (currentMetadata instanceof Map<?, ?> currentMap) {
+            currentMap.forEach((key, value) -> merged.put(String.valueOf(key), value));
+        }
+        if (requestedMap.containsKey(FIELD_LABELS)) {
+            merged.put(FIELD_LABELS, requestedMap.get(FIELD_LABELS));
+        }
+        if (requestedMap.containsKey(FIELD_DESCRIPTION)) {
+            Object description = requestedMap.get(FIELD_DESCRIPTION);
+            merged.put(FIELD_DESCRIPTION,
+                    description instanceof String text && text.isBlank() ? null : description);
+        }
+        return merged;
+    }
+
     private static boolean needsSourceSnapshot(Map<String, Object> arguments) {
-        if (!arguments.containsKey("connector") || !arguments.containsKey("config")) {
+        if (!arguments.containsKey("connector") || !arguments.containsKey("config")
+                || needsMetadataSnapshot(arguments)) {
             return true;
         }
         for (String field : SOURCE_PRESERVED_FIELDS) {
@@ -607,6 +650,14 @@ public final class McpOperationExecutor {
             }
         }
         return false;
+    }
+
+    private static boolean needsMetadataSnapshot(Map<String, Object> arguments) {
+        if (!arguments.containsKey(FIELD_METADATA)) {
+            return true;
+        }
+        return arguments.get(FIELD_METADATA) instanceof Map<?, ?> map
+                && (!map.containsKey(FIELD_LABELS) || !map.containsKey(FIELD_DESCRIPTION));
     }
 
     private McpResult sourceDraft(Map<String, Object> arguments) {

@@ -355,7 +355,7 @@ class OnPremMcpModeSwitchTest {
                             "id", "mvc_mysql",
                             "connector", "mysql",
                             "mode", "cdc",
-                            "metadata", Map.of("description", "Direct Web-form source"),
+                            "metadata", Map.of("labels", Map.of("team", "sales"), "description", "Direct Web-form source"),
                             "config", Map.of("host", "db.example", "port", 3306, "database", "orders",
                                     "username", "app", "password", "${PATH}"))));
             assertThat(createdSource.error()).as(String.valueOf(createdSource.body())).isFalse();
@@ -410,6 +410,7 @@ class OnPremMcpModeSwitchTest {
             SourceResource storedV3 = (SourceResource) store.get("mvc_mysql").orElseThrow();
             assertThat(storedV3.connector()).isEqualTo("mysql");
             assertThat(storedV3.metadata().description()).isEqualTo("Same connector via MVC");
+            assertThat(storedV3.metadata().labels()).containsExactlyEntriesOf(Map.of("team", "sales"));
             assertThat(storedV3.config()).containsEntry("password", "${PATH}");
         }
     }

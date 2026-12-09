@@ -868,6 +868,118 @@ class HostedMcpAuthoringTest {
     }
 
     @Test
+    void mergesPartialNestedMetadataFieldsAndAllowsExplicitClearing() throws Exception {
+        var scopes = List.of("workload:read", "workload:write");
+        var createdResp = callTool("source_create", Map.of(
+                "id", "metadata_merge_orders",
+                "connector", "mysql",
+                "mode", "snapshot",
+                "metadata", Map.of("labels", Map.of("team", "sales"), "description", "old"),
+                "config", mysqlConfig(SECRET_PASSWORD)),
+                scopes, CLUSTER_A);
+        assertThat(isToolError(createdResp)).as(createdResp.body()).isFalse();
+        String hashV1 = structured(createdResp).path("contentHash").asString();
+
+        // Updating only description preserves existing labels.
+        var descOnlyResp = callTool("source_update", Map.of(
+                "id", "metadata_merge_orders",
+                "expectedContentHash", hashV1,
+                "metadata", Map.of("description", "new")),
+                scopes, CLUSTER_A);
+        assertThat(isToolError(descOnlyResp)).as(descOnlyResp.body()).isFalse();
+        JsonNode descOnlyBody = structured(descOnlyResp);
+        assertThat(descOnlyBody.path("metadata").path("description").asString()).isEqualTo("new");
+        assertThat(descOnlyBody.path("metadata").path("labels").path("team").asString()).isEqualTo("sales");
+        SourceResource afterDescOnly = (SourceResource) artifacts.get("metadata_merge_orders").orElseThrow();
+        assertThat(afterDescOnly.metadata().description()).isEqualTo("new");
+        assertThat(afterDescOnly.metadata().labels()).containsExactlyEntriesOf(Map.of("team", "sales"));
+        String hashV2 = descOnlyBody.path("contentHash").asString();
+
+        // Updating only labels preserves existing description.
+        var labelsOnlyResp = callTool("source_update", Map.of(
+                "id", "metadata_merge_orders",
+                "expectedContentHash", hashV2,
+                "metadata", Map.of("labels", Map.of("env", "prod"))),
+                scopes, CLUSTER_A);
+        assertThat(isToolError(labelsOnlyResp)).as(labelsOnlyResp.body()).isFalse();
+        JsonNode labelsOnlyBody = structured(labelsOnlyResp);
+        assertThat(labelsOnlyBody.path("metadata").path("description").asString()).isEqualTo("new");
+        assertThat(labelsOnlyBody.path("metadata").path("labels").path("env").asString()).isEqualTo("prod");
+        assertThat(labelsOnlyBody.path("metadata").path("labels").has("team")).isFalse();
+        SourceResource afterLabelsOnly = (SourceResource) artifacts.get("metadata_merge_orders").orElseThrow();
+        assertThat(afterLabelsOnly.metadata().description()).isEqualTo("new");
+        assertThat(afterLabelsOnly.metadata().labels()).containsExactlyEntriesOf(Map.of("env", "prod"));
+        String hashV3 = labelsOnlyBody.path("contentHash").asString();
+
+        // Explicit empty labels map clears labels while preserving description.
+        var clearLabelsResp = callTool("source_update", Map.of(
+                "id", "metadata_merge_orders",
+                "expectedContentHash", hashV3,
+                "metadata", Map.of("labels", Map.of())),
+                scopes, CLUSTER_A);
+        assertThat(isToolError(clearLabelsResp)).as(clearLabelsResp.body()).isFalse();
+        JsonNode clearLabelsBody = structured(clearLabelsResp);
+        assertThat(clearLabelsBody.path("metadata").has("labels")).isFalse();
+        assertThat(clearLabelsBody.path("metadata").path("description").asString()).isEqualTo("new");
+        SourceResource afterClearLabels = (SourceResource) artifacts.get("metadata_merge_orders").orElseThrow();
+        assertThat(afterClearLabels.metadata().labels()).isEmpty();
+        assertThat(afterClearLabels.metadata().description()).isEqualTo("new");
+        String hashV4 = clearLabelsBody.path("contentHash").asString();
+
+        // Re-seed labels, then clear description via empty string while preserving labels.
+        var restoreLabelsResp = callTool("source_update", Map.of(
+                "id", "metadata_merge_orders",
+                "expectedContentHash", hashV4,
+                "metadata", Map.of("labels", Map.of("tier", "gold"))),
+                scopes, CLUSTER_A);
+        assertThat(isToolError(restoreLabelsResp)).as(restoreLabelsResp.body()).isFalse();
+        String hashV5 = structured(restoreLabelsResp).path("contentHash").asString();
+
+        var clearDescResp = callTool("source_update", Map.of(
+                "id", "metadata_merge_orders",
+                "expectedContentHash", hashV5,
+                "metadata", Map.of("description", "")),
+                scopes, CLUSTER_A);
+        assertThat(isToolError(clearDescResp)).as(clearDescResp.body()).isFalse();
+        JsonNode clearDescBody = structured(clearDescResp);
+        assertThat(clearDescBody.path("metadata").has("description")).isFalse();
+        assertThat(clearDescBody.path("metadata").path("labels").path("tier").asString()).isEqualTo("gold");
+        SourceResource afterClearDesc = (SourceResource) artifacts.get("metadata_merge_orders").orElseThrow();
+        assertThat(afterClearDesc.metadata().description()).isNull();
+        assertThat(afterClearDesc.metadata().labels()).containsExactlyEntriesOf(Map.of("tier", "gold"));
+
+        // Explicit description: null also clears description while preserving labels.
+        var setDescResp = callTool("source_update", Map.of(
+                "id", "metadata_merge_orders",
+                "expectedContentHash", clearDescBody.path("contentHash").asString(),
+                "metadata", Map.of("description", "temporary")),
+                scopes, CLUSTER_A);
+        assertThat(isToolError(setDescResp)).as(setDescResp.body()).isFalse();
+        Map<String, Object> nullDescMap = new LinkedHashMap<>();
+        nullDescMap.put("description", null);
+        var clearNullDescResp = callTool("source_update", Map.of(
+                "id", "metadata_merge_orders",
+                "expectedContentHash", structured(setDescResp).path("contentHash").asString(),
+                "metadata", nullDescMap),
+                scopes, CLUSTER_A);
+        assertThat(isToolError(clearNullDescResp)).as(clearNullDescResp.body()).isFalse();
+        JsonNode clearNullDescBody = structured(clearNullDescResp);
+        assertThat(clearNullDescBody.path("metadata").has("description")).isFalse();
+        assertThat(clearNullDescBody.path("metadata").path("labels").path("tier").asString()).isEqualTo("gold");
+
+        // Non-string metadata description is still rejected.
+        var directAccess = application.getBean(HostedMcpAccess.class);
+        var writeReq = new HostedMcpCredentialVerifier.VerifiedRequest(
+                "user-a", "org-a", CLUSTER_A, "call-meta-bad-desc",
+                java.util.Set.of("workload:read", "workload:write"), clock.instant().plusSeconds(20));
+        assertRefused(directAccess, writeReq, io.tapstate.control.core.ControlOperations.SOURCE_UPDATE,
+                Map.of("id", "metadata_merge_orders", "expectedContentHash",
+                        clearNullDescBody.path("contentHash").asString(),
+                        "metadata", Map.of("description", 123)),
+                ControlError.MALFORMED_REQUEST);
+    }
+
+    @Test
     void refusesInvalidHostedSourceReadAndUpdateInputs() {
         var directAccess = application.getBean(HostedMcpAccess.class);
         var writeReq = new HostedMcpCredentialVerifier.VerifiedRequest(

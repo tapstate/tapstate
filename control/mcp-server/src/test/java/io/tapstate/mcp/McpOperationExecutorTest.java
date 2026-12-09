@@ -1197,7 +1197,7 @@ class McpOperationExecutorTest {
             fullUpdate.put("expectedContentHash", "hash-v2");
             fullUpdate.put("connector", "mysql");
             fullUpdate.put("config", Map.of("host", "db2.example"));
-            fullUpdate.put("metadata", Map.of("description", "Full update"));
+            fullUpdate.put("metadata", Map.of("labels", Map.of(), "description", "Full update"));
             fullUpdate.put("mode", "snapshot");
             fullUpdate.put("tables", List.of());
             fullUpdate.put("srs", Map.of());
@@ -1298,6 +1298,117 @@ class McpOperationExecutorTest {
                 assertThat(requests).containsExactly("GET /api/sources/orders");
                 assertThat(updatedBody.get()).isNull();
             }
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void sourceUpdateMergesPartialNestedMetadataFieldsAndAllowsExplicitClearing() throws Exception {
+        List<String> requests = Collections.synchronizedList(new ArrayList<>());
+        AtomicReference<Map<?, ?>> updatedBody = new AtomicReference<>();
+        HttpServer server = server(exchange -> {
+            String key = exchange.getRequestMethod() + " " + exchange.getRequestURI().getPath();
+            requests.add(key);
+            if ("GET /api/sources/orders".equals(key)) {
+                answer(exchange, 200, """
+                        {"id":"orders","connector":"mysql","config":{"host":"db.example","port":3306,"database":"orders","username":"app"},
+                         "configuredSecrets":["password"],"mode":"cdc",
+                         "metadata":{"labels":{"team":"sales"},"description":"old"},
+                         "tables":[{"type":"literal","name":"orders"}],"contentHash":"hash-v1"}
+                        """);
+            } else if ("PUT /api/sources/orders".equals(key)) {
+                updatedBody.set((Map<?, ?>) JsonReader.parse(
+                        new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8)));
+                answer(exchange, 200, """
+                        {"id":"orders","connector":"mysql","config":{"host":"db.example","port":3306,"database":"orders","username":"app"},
+                         "configuredSecrets":["password"],"mode":"cdc","contentHash":"hash-v2"}
+                        """);
+            } else {
+                answer(exchange, 404, "{\"code\":\"TS0220001\",\"message\":\"not found\"}");
+            }
+        });
+        try (HttpControlClient client = new HttpControlClient(Duration.ofSeconds(10), Duration.ofSeconds(30))) {
+            McpOperationExecutor executor = new McpOperationExecutor(
+                    baseOf(server), "token", Map.of(), client);
+
+            // Updating only metadata.description preserves current metadata.labels even when all top-level fields are supplied.
+            Map<String, Object> descOnlyFullTopLevel = new LinkedHashMap<>();
+            descOnlyFullTopLevel.put("id", "orders");
+            descOnlyFullTopLevel.put("expectedContentHash", "hash-v1");
+            descOnlyFullTopLevel.put("connector", "mysql");
+            descOnlyFullTopLevel.put("config", Map.of("host", "db.example"));
+            descOnlyFullTopLevel.put("metadata", Map.of("description", "new"));
+            descOnlyFullTopLevel.put("mode", "cdc");
+            descOnlyFullTopLevel.put("tables", List.of());
+            descOnlyFullTopLevel.put("srs", Map.of());
+            descOnlyFullTopLevel.put("execution", Map.of());
+            descOnlyFullTopLevel.put("experimental", Map.of());
+            McpResult descOnlyResult = executor.execute(ControlOperations.SOURCE_UPDATE, descOnlyFullTopLevel);
+            assertThat(descOnlyResult.error()).isFalse();
+            assertThat(requests).containsExactly("GET /api/sources/orders", "PUT /api/sources/orders");
+            Map<?, ?> descMerged = (Map<?, ?>) updatedBody.get().get("metadata");
+            assertThat(descMerged.get("description")).isEqualTo("new");
+            assertThat((Map<?, ?>) descMerged.get("labels")).isEqualTo(Map.of("team", "sales"));
+
+            // Updating only metadata.labels preserves current metadata.description.
+            requests.clear();
+            updatedBody.set(null);
+            McpResult labelsOnlyResult = executor.execute(ControlOperations.SOURCE_UPDATE, Map.of(
+                    "id", "orders",
+                    "expectedContentHash", "hash-v1",
+                    "metadata", Map.of("labels", Map.of("env", "prod"))));
+            assertThat(labelsOnlyResult.error()).isFalse();
+            assertThat(requests).containsExactly("GET /api/sources/orders", "PUT /api/sources/orders");
+            Map<?, ?> labelsMerged = (Map<?, ?>) updatedBody.get().get("metadata");
+            assertThat(labelsMerged.get("description")).isEqualTo("old");
+            assertThat((Map<?, ?>) labelsMerged.get("labels")).isEqualTo(Map.of("env", "prod"));
+
+            // Explicit labels: {} clears labels while preserving current metadata.description.
+            requests.clear();
+            updatedBody.set(null);
+            McpResult clearLabelsResult = executor.execute(ControlOperations.SOURCE_UPDATE, Map.of(
+                    "id", "orders",
+                    "expectedContentHash", "hash-v1",
+                    "metadata", Map.of("labels", Map.of())));
+            assertThat(clearLabelsResult.error()).isFalse();
+            Map<?, ?> clearLabelsMerged = (Map<?, ?>) updatedBody.get().get("metadata");
+            assertThat((Map<?, ?>) clearLabelsMerged.get("labels")).isEmpty();
+            assertThat(clearLabelsMerged.get("description")).isEqualTo("old");
+
+            // Explicit description: "" clears description to null while preserving current metadata.labels.
+            requests.clear();
+            updatedBody.set(null);
+            McpResult clearDescResult = executor.execute(ControlOperations.SOURCE_UPDATE, Map.of(
+                    "id", "orders",
+                    "expectedContentHash", "hash-v1",
+                    "metadata", Map.of("description", "")));
+            assertThat(clearDescResult.error()).isFalse();
+            Map<?, ?> clearDescMerged = (Map<?, ?>) updatedBody.get().get("metadata");
+            assertThat(clearDescMerged.containsKey("description")).isTrue();
+            assertThat(clearDescMerged.get("description")).isNull();
+            assertThat((Map<?, ?>) clearDescMerged.get("labels")).isEqualTo(Map.of("team", "sales"));
+
+            // Explicit metadata: null clears all metadata and skips GET when all other fields are present.
+            requests.clear();
+            updatedBody.set(null);
+            Map<String, Object> clearAllMetadata = new LinkedHashMap<>(descOnlyFullTopLevel);
+            clearAllMetadata.put("metadata", null);
+            McpResult clearAllResult = executor.execute(ControlOperations.SOURCE_UPDATE, clearAllMetadata);
+            assertThat(clearAllResult.error()).isFalse();
+            assertThat(requests).containsExactly("PUT /api/sources/orders");
+            assertThat(updatedBody.get().containsKey("metadata")).isTrue();
+            assertThat(updatedBody.get().get("metadata")).isNull();
+
+            // Malformed metadata argument fails closed before any GET or PUT.
+            requests.clear();
+            assertThat(executor.execute(ControlOperations.SOURCE_UPDATE, Map.of(
+                    "id", "orders", "expectedContentHash", "hash-v1", "metadata", "not-an-object")).body())
+                    .containsEntry("code", "TS0210001");
+            assertThat(executor.execute(ControlOperations.SOURCE_UPDATE, Map.of(
+                    "id", "orders", "expectedContentHash", "hash-v1", "metadata", Map.of("unknown", "x"))).body())
+                    .containsEntry("code", "TS0210001");
+            assertThat(requests).isEmpty();
         } finally {
             server.stop(0);
         }

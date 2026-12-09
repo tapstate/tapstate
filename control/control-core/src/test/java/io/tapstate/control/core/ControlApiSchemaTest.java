@@ -276,6 +276,8 @@ class ControlApiSchemaTest {
                 .contains("Changing connector requires supplying config");
         assertThat(String.valueOf(config.get("description")))
                 .contains("changing connector");
+        assertThat(String.valueOf(properties.get("metadata")))
+                .contains("omitted nested fields keep their current values");
     }
 
     @Test

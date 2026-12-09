@@ -181,7 +181,12 @@ public final class ControlApiSchema {
         sourceUpdateProperties.put("id", id);
         sourceUpdateProperties.put("expectedContentHash",
                 string("Current Source contentHash from source_get, source_create, or artifact_get"));
-        sourceUpdateProperties.put("metadata", nullable(sourceMetadata));
+        Map<String, Object> sourceUpdateMetadata = withDescription(object(List.of(), Map.of(
+                "labels", nullable(Map.of("type", "object", "additionalProperties", Map.of("type", "string"))),
+                "description", nullable(Map.of("type", "string",
+                        "description", "Free-text Source description; pass null or empty string to clear"))), false),
+                "Updated Source metadata; omitted nested fields keep their current values. Pass null to clear metadata.");
+        sourceUpdateProperties.put("metadata", nullable(sourceUpdateMetadata));
         sourceUpdateProperties.put("connector",
                 string("Registered connector id; omit to keep the current connector. Changing connector requires supplying config."));
         sourceUpdateProperties.put("config", withDescription(object(List.of(), Map.of(), true),

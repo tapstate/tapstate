@@ -488,12 +488,34 @@ public final class HostedMcpOperations implements HostedMcpAccess {
         }
         Map<String, Object> entry = stringKeyMap(rawMap, METADATA);
         rejectUnknownKeys(entry, METADATA_KEYS);
-        Map<String, String> labels = parseLabels(entry.get("labels"));
-        String description = optionalText(entry, DESCRIPTION);
+        Map<String, String> labels = entry.containsKey("labels")
+                ? parseLabels(entry.get("labels"))
+                : currentLabels(current);
+        String description = entry.containsKey(DESCRIPTION)
+                ? parseDescription(entry.get(DESCRIPTION))
+                : currentDescription(current);
         if (current != null && (current.cloud() != null || current.userId() != null)) {
             return new Metadata(labels, description, current.cloud(), current.userId());
         }
         return new Metadata(labels, description);
+    }
+
+    private static Map<String, String> currentLabels(Metadata current) {
+        return current == null ? Map.of() : current.labels();
+    }
+
+    private static String currentDescription(Metadata current) {
+        return current == null ? null : current.description();
+    }
+
+    private static String parseDescription(Object raw) {
+        if (raw == null) {
+            return null;
+        }
+        if (!(raw instanceof String text)) {
+            throw malformed("metadata.description must be a string or null");
+        }
+        return text.isBlank() ? null : text;
     }
 
     private static Map<String, String> parseLabels(Object raw) {
