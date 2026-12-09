@@ -169,11 +169,20 @@ public final class MongoCacheNodeMetricsStore {
                     .append(ID_NODE, new Document("$in", nodes))
                     .append(ID_MINUTE, new Document("$gte", Date.from(firstMinute)).append("$lt", Date.from(to)));
             var rows = SystemCollections.CACHE_PIPELINE_NODE_MINUTES.on(access.database);
-            var facts = page(rows.find(session, filter).sort(new Document(ID_NODE, 1).append(ID_MINUTE, 1).append(ID_COLLECTOR, 1))
-                    .limit(MAX_MINUTE_PAGE + 1).map(this::decodeMinute).into(new ArrayList<>()), MAX_MINUTE_PAGE);
+            var facts = rows.find(session, filter).sort(new Document(ID_NODE, 1).append(ID_MINUTE, 1).append(ID_COLLECTOR, 1))
+                    .limit(MAX_MINUTE_PAGE + 1).map(this::decodeMinute).into(new ArrayList<>());
+            boolean omittedFacts = facts.size() > MAX_MINUTE_PAGE;
+            if (omittedFacts) {
+                // A page boundary may bisect one node minute. Do not project its incomplete collector totals.
+                var omitted = facts.removeLast();
+                while (!facts.isEmpty() && omitted.node().equals(facts.getLast().node())
+                        && omitted.start().equals(facts.getLast().start())) {
+                    facts.removeLast();
+                }
+            }
             boolean omittedNodes = requestedNodes.isEmpty() && graphNodes.size() > nodes.size();
-            return new Selection(candidates.entries(), selected, facts.entries(),
-                    candidates.hasMore() || facts.hasMore() || omittedNodes);
+            return new Selection(candidates.entries(), selected, List.copyOf(facts),
+                    candidates.hasMore() || omittedFacts || omittedNodes);
         });
     }
 

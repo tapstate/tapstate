@@ -106,6 +106,19 @@ class MongoCacheRateHistoryStoreIT {
             assertThat(next.entries()).containsExactly(second);
             assertThat(next.hasMore()).isFalse();
             assertThat(reader.minutes(nextExecution, node.id(), start, end, null, 5, allowance).entries()).isEmpty();
+            var selected = reader.select(start.plusSeconds(5), end.plusSeconds(2), execution,
+                    List.of(node.id(), "unrelated"), 8, allowance);
+            assertThat(selected.selected().graph()).isEqualTo(graph);
+            assertThat(selected.executions()).extracting(MongoCacheNodeMetricsStore.GraphEntry::graph)
+                    .containsExactly(nextGraph, graph);
+            assertThat(selected.minutes()).containsExactly(first, second);
+            assertThat(selected.truncated()).isFalse();
+            var latest = reader.select(start, end.plusSeconds(2), null, List.of(), 8, allowance);
+            assertThat(latest.selected().graph()).isEqualTo(nextGraph);
+            assertThat(latest.minutes()).isEmpty();
+            var earlier = reader.select(start, end, null, List.of(), 8, allowance);
+            assertThat(earlier.selected().graph()).isEqualTo(graph);
+            assertThat(earlier.minutes()).containsExactly(first, second);
             assertThat(f.domain().pipelineRateHistory(SCOPE).readPage("orders", T0, T0.plusSeconds(1), null, 2).entries())
                     .extracting(RateHistoryStore.Entry::sample).containsExactly(original);
         });
