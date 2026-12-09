@@ -8,6 +8,7 @@ import io.tapstate.adapters.mongostore.SystemCollections;
 import io.tapstate.adapters.transform.TransformError;
 import io.tapstate.control.core.CdcStartCheck;
 import io.tapstate.control.core.StartCheckCode;
+import io.tapstate.control.core.UnwindTargetIdentityCheck;
 import io.tapstate.e2e.cdcfixture.CdcCapabilityConnector;
 import io.tapstate.testsupport.RequiresDocker;
 import org.bson.Document;
@@ -26,6 +27,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.jar.Attributes;
 import java.util.jar.JarEntry;
@@ -404,7 +406,7 @@ class CdcStartAdmissionIT {
                     assertThat(nest).noneMatch(row -> CdcStartCheck.ID.equals(row.get("check"))
                             && root.equals(((Map<?, ?>) row.get("params")).get("source")));
                     assertThat(server.stopPublishingObservations()).isOne();
-                    var allowed = control.start("flow_history", List.of(), null);
+                    var allowed = startWithVerifiedUnwindTarget(storage, control, "flow_history");
                     assertThat(allowed.status()).as("SRS FULL START: %s", allowed.body()).isEqualTo(200);
                     return;
                 }
@@ -506,7 +508,7 @@ class CdcStartAdmissionIT {
                 awaitTargetCheck(control, flow);
                 System.setProperty(recording + ".allowReader", "true");
                 System.setProperty(recording + ".seedOne", "true");
-                var admitted = control.start(flow, List.of(), null);
+                var admitted = startWithVerifiedUnwindTarget(storage, control, flow);
                 assertThat(admitted.status()).as("admitted Unwind START: %s", admitted.body()).isEqualTo(200);
                 var rows = target.getDatabase(storage.masterDatabase()).getCollection(TABLE);
                 Await.until("the complete INSERT to reach the sink", Duration.ofSeconds(40),
@@ -515,13 +517,14 @@ class CdcStartAdmissionIT {
                 Await.answered("the complete INSERT to be acknowledged", Duration.ofSeconds(20),
                         () -> control.durablePosition(flow, TABLE));
                 var database = cache.getDatabase(storage.cacheDatabase());
-                var initial = storedConfirmation(database, shared);
+                var initial = Await.answered("the safe INSERT to advance the stored acknowledgement", Duration.ofSeconds(30),
+                        () -> storedConfirmation(database, shared));
                 System.setProperty(recording + ".identityOnly", "true");
                 Await.until("the existing Unwind image guard to refuse the UPDATE", Duration.ofSeconds(30),
                         () -> control.failureCode(flow).filter(TransformError.UNWIND_NEEDS_A_COMPLETE_BEFORE_IMAGE.code()::equals)
                                 .isPresent(),
                         () -> control.pipelineStatus(flow).toString());
-                assertThat(storedConfirmation(database, shared)).isEqualTo(initial);
+                assertThat(storedConfirmation(database, shared)).contains(initial);
                 assertThat(rows.find(new Document("id", "seed-order")).into(new ArrayList<>()))
                         .singleElement().satisfies(row -> assertThat(row.get("items")).isEqualTo("one"));
                 if (shared) {
@@ -536,7 +539,7 @@ class CdcStartAdmissionIT {
         }
     }
 
-    private static List<Object> storedConfirmation(MongoDatabase database, boolean shared) {
+    private static Optional<List<Object>> storedConfirmation(MongoDatabase database, boolean shared) {
         var collection = shared ? SystemCollections.CACHE_SRS_CONSUMER_OFFSETS : SystemCollections.DIRECT_CHANNEL_OFFSETS;
         var cursors = collection.on(database).find().into(new ArrayList<>());
         assertThat(cursors).hasSize(1);
@@ -544,15 +547,12 @@ class CdcStartAdmissionIT {
         var cursor = row.get(shared ? "progress" : "cursor", Document.class);
         if (!shared) {
             var acknowledged = cursor.get("sinkAcked", Document.class);
-            assertThat(acknowledged).isNotNull();
-            assertThat(acknowledged.getLong("sequence")).isNotNegative();
-            return List.of(acknowledged);
+            return Optional.ofNullable(acknowledged).filter(value -> value.getLong("sequence") >= 0)
+                    .map(value -> List.of(value));
         }
         var confirmed = cursor.getList("sinkAckedByTable", Document.class);
-        assertThat(confirmed).isNotEmpty();
         var floor = row.getList("ringDoneThrough", Document.class);
-        assertThat(floor).isNotEmpty();
-        return List.of(floor, confirmed);
+        return confirmed.isEmpty() || floor.isEmpty() ? Optional.empty() : Optional.of(List.of(floor, confirmed));
     }
 
     @Test
@@ -682,6 +682,21 @@ class CdcStartAdmissionIT {
                     .find(new Document("_id", pipeline)).first();
             return java.util.Objects.requireNonNull(intent).get("startAdmission", Document.class).getString("phase");
         }
+    }
+
+    private static ControlPlane.StartAnswer startWithVerifiedUnwindTarget(
+            PreparedNativeStore storage, ControlPlane control, String flow) {
+        return Await.answered("the existing target verification to complete on START", Duration.ofSeconds(30), () -> {
+            var result = control.start(flow, List.of(), null);
+            var blocks = result.findings().stream().filter(row -> "BLOCK".equals(row.get("behavior"))).toList();
+            if (result.status() == 409 && blocks.size() == 1
+                    && UnwindTargetIdentityCheck.CHECK_ID.equals(blocks.getFirst().get("check"))
+                    && "UNAVAILABLE".equals(blocks.getFirst().get("evaluation"))) {
+                assertNoDesired(storage, flow);
+                return Optional.empty();
+            }
+            return Optional.of(result);
+        });
     }
 
     private static void awaitTargetCheck(ControlPlane control, String flow) {
