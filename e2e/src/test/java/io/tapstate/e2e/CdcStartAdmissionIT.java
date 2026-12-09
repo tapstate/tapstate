@@ -51,7 +51,7 @@ class CdcStartAdmissionIT {
                 storage.loginAndAwaitBusiness(control);
                 control.registerConnector(CONNECTOR, Files.readAllBytes(connectorJar(directory)));
                 control.registerConnector("mongodb", ConnectorJars.bytesFor("mongodb"));
-                var cases = List.of("NONE", "PARTIAL", "UNKNOWN", "TIMEOUT");
+                var cases = List.of("NONE", "PARTIAL", "FULL", "UNKNOWN", "TIMEOUT");
                 var slowConfig = new LinkedHashMap<String, Object>(sourceConfig("TIMEOUT", recording));
                 slowConfig.put("table", "slow_orders");
                 var resources = new LinkedHashMap<String, String>();
@@ -75,7 +75,7 @@ class CdcStartAdmissionIT {
                     pipelines.put("flow_" + suffix + ".tap.yml", pipeline("flow_" + suffix, "source_" + suffix));
                 }
                 resources.putAll(pipelines);
-                resources.put("flow_mixed.tap.yml", """
+                var mixedPipeline = """
                         version: tapstate/v1
                         kind: pipeline
                         id: flow_mixed
@@ -91,7 +91,10 @@ class CdcStartAdmissionIT {
                         serve:
                           from: expanded
                           sync: [{ source: target, write_mode: upsert }]
-                        """);
+                        """;
+                resources.put("flow_mixed.tap.yml", mixedPipeline);
+                resources.put("flow_mixed_full.tap.yml", mixedPipeline.replace("flow_mixed", "flow_mixed_full")
+                        .replace("source_none", "source_full"));
                 control.apply(resources);
                 for (String before : List.of("NONE", "PARTIAL")) {
                     String suffix = before.toLowerCase(java.util.Locale.ROOT);
@@ -134,19 +137,20 @@ class CdcStartAdmissionIT {
                     assertThat(((Map<?, ?>) row.get("params")).get("reason")).isEqualTo("deadline-exceeded");
                 });
                 assertThat(timeout.toString()).doesNotContain(probeSecret(recording), "fixture-offset");
-                var mixed = findings(control.startChecks("flow_mixed"));
-                assertCdcBlock(mixed, "source_none");
-                assertThat(mixed).anySatisfy(row -> {
-                    assertThat(row.get("check")).isEqualTo(CdcStartCheck.ID);
-                    assertThat(row.get("behavior")).isEqualTo("WARN");
-                    var params = (Map<?, ?>) row.get("params");
-                    assertThat(params.get("source")).isEqualTo("source_slow");
-                    assertThat(params.get("reason")).isEqualTo("deadline-exceeded");
-                });
+                var mixed = control.start("flow_mixed", List.of(), null);
+                assertThat(mixed.status()).as("START with a conflict and a slow source: %s", mixed.body()).isEqualTo(409);
+                assertCdcBlock(mixed.findings(), "source_none");
+                assertThat(mixed.findings()).anySatisfy(CdcStartAdmissionIT::assertSlowSourceWarning);
                 assertNoDesired(storage, "flow_mixed");
                 assertThat(System.getProperty(recording + ".reader")).isNull();
                 assertNoTargetWrites(storage);
                 assertThat(server.stopPublishingObservations()).isOne();
+                var mixedAllowed = control.start("flow_mixed_full", List.of(), null);
+                assertThat(mixedAllowed.status()).as("START with complete images and a slow source: %s", mixedAllowed.body())
+                        .isEqualTo(200);
+                var mixedWarnings = mixedAllowed.findings().stream()
+                        .filter(row -> CdcStartCheck.ID.equals(row.get("check"))).toList();
+                assertThat(mixedWarnings).isNotEmpty().allSatisfy(CdcStartAdmissionIT::assertSlowSourceWarning);
                 var allowed = control.start("flow_unknown", List.of(), null);
                 assertThat(allowed.status()).as("START with UNKNOWN: %s", allowed.body()).isEqualTo(200);
                 assertThat(allowed.findings()).anySatisfy(row -> {
@@ -181,13 +185,16 @@ class CdcStartAdmissionIT {
                 resources.put("target.tap.yml", target(storage));
                 resources.put("root_none.tap.yml", nestEndpoint("root_none", "parents", "NONE", recording));
                 resources.put("root_partial.tap.yml", nestEndpoint("root_partial", "parents", "PARTIAL", recording));
+                resources.put("root_full.tap.yml", nestEndpoint("root_full", "parents", "FULL", recording));
                 resources.put("child_full.tap.yml", nestEndpoint("child_full", "children", "FULL", recording));
                 control.apply(resources);
                 control.discoverSchema("root_none", CONNECTOR, nestConfig("parents", "NONE", recording));
                 control.discoverSchema("root_partial", CONNECTOR, nestConfig("parents", "PARTIAL", recording));
+                control.discoverSchema("root_full", CONNECTOR, nestConfig("parents", "FULL", recording));
                 control.discoverSchema("child_full", CONNECTOR, nestConfig("children", "FULL", recording));
                 resources.put("nest_none.tap.yml", nestPipeline("nest_none", "root_none"));
                 resources.put("nest_partial.tap.yml", nestPipeline("nest_partial", "root_partial"));
+                resources.put("nest_full.tap.yml", nestPipeline("nest_full", "root_full"));
                 control.apply(resources);
                 var none = findings(control.startChecks("nest_none"));
                 assertThat(none).anySatisfy(row -> assertNestFinding(row, "root_none", "BLOCK",
@@ -196,6 +203,12 @@ class CdcStartAdmissionIT {
                 assertThat(refused.status()).as("tracked Nest NONE START: %s", refused.body()).isEqualTo(409);
                 assertThat(refused.findings()).anySatisfy(row -> assertNestFinding(row, "root_none", "BLOCK",
                         StartCheckCode.CDC_BEFORE_IMAGE_REFUSED));
+                awaitTargetCheck(control, "nest_full");
+                var complete = control.startChecks("nest_full");
+                assertThat(complete.get("outcome")).isEqualTo("READY");
+                assertThat(findings(complete)).noneMatch(row -> CdcStartCheck.ID.equals(row.get("check"))
+                        && ("BLOCK".equals(row.get("behavior"))
+                                || "root_full".equals(((Map<?, ?>) row.get("params")).get("source"))));
                 assertNoDesired(storage, "nest_none");
                 awaitTargetCheck(control, "nest_partial");
                 var partial = findings(control.startChecks("nest_partial"));
@@ -347,7 +360,11 @@ class CdcStartAdmissionIT {
                 control.registerConnector("mongodb", ConnectorJars.bytesFor("mongodb"));
                 var source = endpoint("source_none", "NONE", recording, false);
                 var sink = target(storage);
-                control.apply(Map.of("source.tap.yml", source, "target.tap.yml", sink));
+                var childConfig = new LinkedHashMap<String, Object>(sourceConfig("FULL", recording + ".child"));
+                childConfig.put("table", "children");
+                var child = fileSource("child_full", childConfig, true).replace("tables: [orders]", "tables: [children]");
+                control.apply(Map.of("source.tap.yml", source, "target.tap.yml", sink, "child.tap.yml", child));
+                control.discoverSchema("child_full", CONNECTOR, childConfig);
                 control.discoverSchema("source_none", CONNECTOR,
                         sourceConfig("NONE", recording));
                 var seed = """
@@ -363,8 +380,12 @@ class CdcStartAdmissionIT {
                 var consumer = pipeline("flow_history", "source_none")
                         .replace("srs: false", "srs: true")
                         .replace("read_mode: cdc_only", "read_mode: cdc_only, start_from: earliest");
-                control.apply(Map.of("source.tap.yml", source, "target.tap.yml", sink,
-                        "seed.tap.yml", seed, "history.tap.yml", consumer));
+                var nested = nestPipeline("nest_history", "source_none")
+                        .replace("id: source_none, srs: false", "id: source_none, srs: true")
+                        .replace("source_none.parents", "source_none.orders")
+                        .replace("read_mode: cdc_only", "read_mode: cdc_only, start_from: earliest");
+                control.apply(Map.of("source.tap.yml", source, "target.tap.yml", sink, "child.tap.yml", child,
+                        "seed.tap.yml", seed, "history.tap.yml", consumer, "nest_history.tap.yml", nested));
                 System.setProperty(recording + ".allowReader", "true");
                 System.setProperty(recording + ".seedOne", "true");
                 var started = control.start("seed", List.of(), null);
@@ -384,6 +405,15 @@ class CdcStartAdmissionIT {
                 assertCdcBlock(refused.findings(), "source_none");
                 assertNoDesired(storage, "flow_history");
                 assertNoTargetWrites(storage);
+                assertThat(findings(control.startChecks("nest_history"))).anySatisfy(row -> {
+                    assertThat(row.get("check")).isEqualTo(CdcStartCheck.ID);
+                    assertThat(row.get("behavior")).isEqualTo("BLOCK");
+                    var params = (Map<?, ?>) row.get("params");
+                    assertThat(params.get("source")).isEqualTo("source_none");
+                    assertThat(params.get("step")).isEqualTo("assembled");
+                    assertThat(params.get("first")).isNotNull();
+                });
+                assertNoDesired(storage, "nest_history");
 
                 Await.answered("the original consumer to confirm its retained ring position", Duration.ofSeconds(20),
                         () -> control.durablePosition("seed", TABLE));
@@ -597,6 +627,14 @@ class CdcStartAdmissionIT {
                   from: assembled
                   sync: [{ source: target, write_mode: upsert }]
                 """.formatted(id, rootSource, rootSource);
+    }
+
+    private static void assertSlowSourceWarning(Map<String, Object> row) {
+        assertThat(row.get("check")).isEqualTo(CdcStartCheck.ID);
+        assertThat(row.get("behavior")).isEqualTo("WARN");
+        var params = (Map<?, ?>) row.get("params");
+        assertThat(params.get("source")).isEqualTo("source_slow");
+        assertThat(params.get("reason")).isEqualTo("deadline-exceeded");
     }
 
     private static void assertCdcBlock(List<Map<String, Object>> findings, String source) {
