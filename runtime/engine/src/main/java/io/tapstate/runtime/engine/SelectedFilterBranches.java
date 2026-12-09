@@ -5,6 +5,7 @@ import com.hazelcast.function.SupplierEx;
 import com.hazelcast.internal.metrics.DynamicMetricsProvider;
 import com.hazelcast.internal.metrics.MetricDescriptor;
 import com.hazelcast.internal.metrics.MetricsCollectionContext;
+import com.hazelcast.jet.core.Processor;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.dsl.RowExpressions;
 import io.tapstate.core.event.Envelope;
@@ -37,14 +38,27 @@ final class SelectedFilterBranches {
 
         SupplierEx<TransformPort> factory(String sink, Function<Step, SupplierEx<? extends TransformPort>> bind,
                 Map<String, SinkTarget> targets) {
-            return factory(sink, bind, targets, steps);
+            return factory(sink, bind, targets, steps, nodes, Set.copyOf(nodes));
+        }
+
+        SupplierEx<TransformPort> measuredFactory(String sink, Function<Step, SupplierEx<? extends TransformPort>> bind,
+                Map<String, SinkTarget> targets, Set<String> measuredNodes) {
+            return factory(sink, bind, targets, steps, nodes, measuredNodes);
         }
 
         private SupplierEx<TransformPort> factory(String sink, Function<Step, SupplierEx<? extends TransformPort>> bind,
-                Map<String, SinkTarget> targets, List<Step.Inline> program) {
-            var factories = program.stream().map(step -> new Stage(bind.apply(step),
-                    step.body() instanceof TransformBody.Filter,
-                    step.body() instanceof TransformBody.MapProjection map && map.softDelete() != null)).toList();
+                Map<String, SinkTarget> targets, List<Step.Inline> program, List<String> orderedNodes,
+                Set<String> measuredNodes) {
+            Map<String, Step.Inline> byNode = new LinkedHashMap<>();
+            program.forEach(step -> byNode.put(step.id(), step));
+            var factories = orderedNodes.stream().map(node -> {
+                var step = byNode.get(node);
+                return step == null
+                        ? new Stage(node, () -> event -> List.of(event), false, false, true, measuredNodes.contains(node))
+                        : new Stage(node, bind.apply(step), step.body() instanceof TransformBody.Filter,
+                                step.body() instanceof TransformBody.MapProjection map && map.softDelete() != null,
+                                false, measuredNodes.contains(node));
+            }).toList();
             return () -> new Projection(sink, factories, targets);
         }
 
@@ -52,7 +66,8 @@ final class SelectedFilterBranches {
                 Map<String, SinkTarget> targets, SupplierEx<TransformPort> full) {
             // A mixed sink may also use a legacy stream's physical claims. Preserve its authored input.
             return admission == null || targets.values().stream().anyMatch(target -> !target.explicitMatchFields())
-                    ? full : factory(sink, bind, targets, admission.steps());
+                    ? full : factory(sink, bind, targets, admission.steps(),
+                            admission.steps().stream().map(Step::id).toList(), Set.of());
         }
 
         SourceTarget preflight(String sink, Map<String, SinkTarget> targets, SupplierEx<TransformPort> port,
@@ -156,14 +171,36 @@ final class SelectedFilterBranches {
         };
     }
 
-    private record Stage(SupplierEx<? extends TransformPort> factory, boolean filter, boolean softDelete)
-            implements Serializable {}
+    static void initializeMetrics(TransformPort port, Processor.Context context) {
+        if (port instanceof Projection projection) projection.initializeMetrics(context);
+    }
 
-    private static final class Projection implements TransformPort {
+    static void collectMetrics(TransformPort port, MetricDescriptor descriptor, MetricsCollectionContext context) {
+        if (port instanceof Projection projection) projection.provideDynamicMetrics(descriptor, context);
+    }
+
+    private record Stage(String node, SupplierEx<? extends TransformPort> factory, boolean filter, boolean softDelete,
+            boolean merge, boolean measured) implements Serializable {}
+
+    private static final class Projection implements TransformPort, DynamicMetricsProvider {
         private final String sink;
         private final Map<String, SinkTarget> targets;
         private final List<Stage> stages;
         private final List<TransformPort> ports = new ArrayList<>();
+        private volatile NodeFlowObservation[] observations;
+
+        private void initializeMetrics(Processor.Context context) {
+            var measured = new NodeFlowObservation[stages.size()];
+            for (int index = 0; index < stages.size(); index++) {
+                var stage = stages.get(index);
+                if (stage.measured()) {
+                    measured[index] = stage.merge()
+                            ? NodeFlowObservation.forMerge(context, stage.node())
+                            : NodeFlowObservation.forTransform(context, stage.node());
+                }
+            }
+            observations = measured;
+        }
 
         Projection(String sink, List<Stage> stages, Map<String, SinkTarget> targets) {
             this.sink = sink;
@@ -195,18 +232,35 @@ final class SelectedFilterBranches {
             }
             for (int i = 0; i < ports.size(); i++) {
                 var port = ports.get(i);
-                if (port instanceof RowFilter filter) {
-                    earlier = earlier && filter.visible(row, true);
-                    later = later && filter.visible(row, false);
-                    if (!earlier && !later) return List.of();
-                } else {
-                    if (earlier && !later && row.op() == Op.UPDATE && stages.get(i).softDelete()) {
-                        row = retraction(row);
-                    }
-                    Op inputOp = row.op();
-                    row = port.transform(row).getFirst();
-                    if (inputOp == Op.DELETE && row.op() == Op.UPDATE) later = earlier;
+                var observation = observation(i);
+                if (stages.get(i).merge()) {
+                    if (observation != null) observation.offered(row, true);
+                    continue;
                 }
+                long started = observation == null ? 0 : System.nanoTime();
+                boolean succeeded = false;
+                int outputs = 0;
+                try {
+                    if (port instanceof RowFilter filter) {
+                        earlier = earlier && filter.visible(row, true);
+                        later = later && filter.visible(row, false);
+                        outputs = earlier || later ? 1 : 0;
+                    } else {
+                        if (earlier && !later && row.op() == Op.UPDATE && stages.get(i).softDelete()) {
+                            row = retraction(row);
+                        }
+                        Op inputOp = row.op();
+                        row = port.transform(row).getFirst();
+                        if (inputOp == Op.DELETE && row.op() == Op.UPDATE) later = earlier;
+                        outputs = 1;
+                    }
+                    succeeded = true;
+                } finally {
+                    if (observation != null) {
+                        observation.recordTransform(started, System.nanoTime(), succeeded, outputs);
+                    }
+                }
+                if (port instanceof RowFilter && !earlier && !later) return List.of();
             }
             if (earlier && !later && row.op() != Op.DELETE) {
                 return List.of(retraction(row));
@@ -223,16 +277,52 @@ final class SelectedFilterBranches {
                     row.schema(), row.positions(), row.removed());
         }
 
+        private NodeFlowObservation observation(int index) {
+            var measured = observations;
+            return measured == null ? null : measured[index];
+        }
+
         private List<Envelope> legacy(Envelope row) {
-            for (var port : ports) {
-                var output = port.transform(row);
+            for (int index = 0; index < ports.size(); index++) {
+                var observation = observation(index);
+                if (stages.get(index).merge()) {
+                    if (observation != null) observation.offered(row, true);
+                    continue;
+                }
+                long started = observation == null ? 0 : System.nanoTime();
+                List<Envelope> output = null;
+                try {
+                    output = ports.get(index).transform(row);
+                } finally {
+                    if (observation != null) {
+                        observation.recordTransform(started, System.nanoTime(), output != null,
+                                output == null ? 0 : output.size());
+                    }
+                }
                 if (output.isEmpty()) return output;
                 row = output.getFirst();
             }
             return List.of(row);
         }
 
-        @Override public void close() { closePorts(ports, null); }
+        @Override
+        public void provideDynamicMetrics(MetricDescriptor descriptor, MetricsCollectionContext context) {
+            var measured = observations;
+            if (measured == null) return;
+            for (var observation : measured) {
+                if (observation != null) observation.collect(descriptor, context);
+            }
+        }
+
+        @Override public void close() {
+            var measured = observations;
+            if (measured != null) {
+                for (var observation : measured) {
+                    if (observation != null) observation.stop();
+                }
+            }
+            closePorts(ports, null);
+        }
     }
 
     record SourceTarget(String sink, Map<String, SinkTarget> targets, SupplierEx<TransformPort> factory,

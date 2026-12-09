@@ -101,7 +101,11 @@ public final class NestDag {
             Vertex vertex = width.sized(dag.newVertex(spec.name(), width.metaSupplier(spec.name(),
                     processorsFor(spec, topology, binding, nodeId, outputStream, frontier, chains),
                     frontier == null ? null : frontier.axes(), chains)));
-            if (spec.isAssembler()) width.measured();
+            if (spec.isAssembler()) {
+                width.measured();
+                binding.compiledPlan().map(plan -> plan.steps().get(outputStream))
+                        .ifPresent(plan -> plan.stages().forEach(stage -> width.measured(stage.node())));
+            }
             width.buffer(vertex, stagingBound(spec, topology, binding.settings()));
             built.put(spec.pathId(), vertex);
             for (NestInbound edge : spec.inbound()) {

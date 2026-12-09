@@ -111,6 +111,7 @@ public final class TransformProcessor extends AbstractProcessor implements Stage
     @Override
     protected void init(Processor.Context context) {
         this.timer = StageTimer.of(stage(), context);
+        SelectedFilterBranches.initializeMetrics(port, context);
         if (logicalNode != null && context.hazelcastInstance() != null) {
             minuteTiming = new NodeMinuteTimer(System::currentTimeMillis, System::nanoTime);
         }
@@ -121,8 +122,8 @@ public final class TransformProcessor extends AbstractProcessor implements Stage
     @Override
     public void provideDynamicMetrics(MetricDescriptor descriptor, MetricsCollectionContext context) {
         NodeMinuteTimer measured = minuteTiming;
-        if (measured == null) return;
-        measured.collect(logicalNode, descriptor, context);
+        if (measured != null) measured.collect(logicalNode, descriptor, context);
+        SelectedFilterBranches.collectMetrics(port, descriptor, context);
     }
 
     @Override

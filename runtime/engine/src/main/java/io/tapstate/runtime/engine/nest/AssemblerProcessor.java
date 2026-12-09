@@ -654,20 +654,65 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
         this.timer = StageTimer.of(stage(), context);
         this.logger = context.logger();
         this.observation = NodeFlowObservation.forNest(context, logicalNode);
+        for (var stage : outputStages) stage.init(context);
     }
 
     @Override
     public void provideDynamicMetrics(MetricDescriptor descriptor, MetricsCollectionContext context) {
         NodeFlowObservation measured = observation;
         if (measured != null) measured.collect(descriptor, context);
+        for (var stage : outputStages) stage.collect(descriptor, context);
     }
 
     private NestOutputHistory initialOutputs;
-    private final List<TransformPort> outputStages = new ArrayList<>();
+    private final List<MeasuredOutputStage> outputStages = new ArrayList<>();
+    private long outputStageNanos;
 
     AssemblerProcessor withOutputStages(List<NestBinding.OutputStage> stages) {
-        for (var stage : stages) outputStages.add(stage.factory().get());
+        for (var stage : stages) outputStages.add(new MeasuredOutputStage(stage.node(), stage.factory().get()));
         return this;
+    }
+
+    private final class MeasuredOutputStage implements TransformPort {
+        private final String node;
+        private final TransformPort port;
+        private volatile NodeFlowObservation observation;
+
+        MeasuredOutputStage(String node, TransformPort port) {
+            this.node = node;
+            this.port = port;
+        }
+
+        void init(Processor.Context context) {
+            observation = NodeFlowObservation.forTransform(context, node);
+        }
+
+        @Override
+        public List<Envelope> transform(Envelope row) {
+            var measured = observation;
+            if (measured == null || row.op() == Op.DDL) return port.transform(row);
+            long started = System.nanoTime();
+            List<Envelope> result = null;
+            try {
+                result = port.transform(row);
+                return result;
+            } finally {
+                long finished = System.nanoTime();
+                outputStageNanos += finished - started;
+                measured.recordTransform(started, finished, result != null, result == null ? 0 : result.size());
+            }
+        }
+
+        void collect(MetricDescriptor descriptor, MetricsCollectionContext context) {
+            var measured = observation;
+            if (measured != null) measured.collect(descriptor, context);
+        }
+
+        @Override
+        public void close() {
+            if (observation != null) observation.stop();
+            port.close();
+        }
     }
 
     @Override public void close() {
@@ -1970,13 +2015,19 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
             return;
         }
         long started = System.nanoTime();
+        long priorOutputStages = outputStageNanos;
         boolean settled = false;
         try {
             settleRoots(touched, allowMissingReferences, allowMissingObjects, snapshots, batchLeaf, writes);
             settled = true;
         } finally {
-            observation.recordWork(System.nanoTime() - started, settled, 0);
+            recordAssembly(started, priorOutputStages, settled);
         }
+    }
+
+    private void recordAssembly(long started, long priorOutputStages, boolean succeeded) {
+        // Fused transforms publish their own durations, so exclude their work from the assembly time.
+        observation.recordWork(System.nanoTime() - started - (outputStageNanos - priorOutputStages), succeeded, 0);
     }
 
     private void settleRoots(Map<Object, Touched> touched, boolean allowMissingReferences, boolean allowMissingObjects,
@@ -2346,20 +2397,33 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
         boolean letGo = false;
         RootWrites writes = new RootWrites(false, onlyWhatHasRunOut);
         Iterator<Map.Entry<Object, Window>> open = windows.entrySet().iterator();
-        while (open.hasNext()) {
-            Map.Entry<Object, Window> entry = open.next();
-            Window window = entry.getValue();
-            if (!onlyWhatHasRunOut || now - window.openedAt >= sending.windowMillis()) {
-                if (window.unsent == null) {
-                    open.remove();
-                } else if (!isOwedAHandOver(entry.getKey()) && !waiting.contains(entry.getKey())) {
-                    // Neither an owed subtree nor a known missing reference is released on a clock.
-                    // Skipping known waits before reading also prevents repeated cold misses on idle turns.
-                    letGo = sendWindow(entry, open, now, allowMissingObjects, writes) || letGo;
+        boolean measured = false;
+        long started = 0;
+        long priorOutputStages = outputStageNanos;
+        boolean succeeded = false;
+        try {
+            while (open.hasNext()) {
+                Map.Entry<Object, Window> entry = open.next();
+                Window window = entry.getValue();
+                if (!onlyWhatHasRunOut || now - window.openedAt >= sending.windowMillis()) {
+                    if (window.unsent == null) {
+                        open.remove();
+                    } else if (!isOwedAHandOver(entry.getKey()) && !waiting.contains(entry.getKey())) {
+                        // Neither an owed subtree nor a known missing reference is released on a clock.
+                        // Skipping known waits before reading also prevents repeated cold misses on idle turns.
+                        if (!measured && observation != null) {
+                            started = System.nanoTime();
+                            measured = true;
+                        }
+                        letGo = sendWindow(entry, open, now, allowMissingObjects, writes) || letGo;
+                    }
                 }
             }
+            writes.flush();
+            succeeded = true;
+        } finally {
+            if (measured) recordAssembly(started, priorOutputStages, succeeded);
         }
-        writes.flush();
         if (!flush()) return false;
         // A bound follows the actual output; queued documents must never be overtaken.
         return !letGo || bounds == null || bounds.release(this::tryEmit);

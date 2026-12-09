@@ -6,6 +6,12 @@ import static io.tapstate.runtime.engine.nest.NestTreeFixtures.nest;
 import static io.tapstate.runtime.engine.nest.NestTreeFixtures.tables;
 import static org.assertj.core.api.Assertions.assertThat;
 
+import com.hazelcast.internal.metrics.MetricDescriptor;
+import com.hazelcast.internal.metrics.MetricsCollectionContext;
+import com.hazelcast.internal.metrics.ProbeLevel;
+import com.hazelcast.internal.metrics.ProbeUnit;
+import com.hazelcast.internal.metrics.impl.MetricDescriptorImpl;
+import com.hazelcast.jet.config.JobConfig;
 import com.hazelcast.jet.core.test.TestInbox;
 import com.hazelcast.jet.core.test.TestOutbox;
 import com.hazelcast.jet.core.test.TestProcessorContext;
@@ -13,11 +19,13 @@ import io.tapstate.core.event.ChainPosition;
 import io.tapstate.core.event.Envelope;
 import io.tapstate.core.event.Op;
 import io.tapstate.core.event.SourceOrder;
+import io.tapstate.core.lifecycle.PipelineNodeMetrics;
 import io.tapstate.core.model.EmbedAs;
 import io.tapstate.core.model.NestRoot;
 import io.tapstate.core.model.TransformBody;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
@@ -190,6 +198,82 @@ class ADocumentGoesOutAtOnceAndThenOnceAWindowTest {
             var replay = NestOutputReplay.inspect(store.load(key), TOPOLOGY, "doc", List.of(rename, visible));
             assertThat(replay.image()).isEmpty();
             assertThat(replay.positions()).isEqualTo(hidden.positions());
+        }
+    }
+
+    @Test
+    void foldedOutputReportsItsNestWorkAndEachFusedTransform() throws Exception {
+        var target = new NestBinding.OutputTarget("names", "people", "origin", List.of("number"), List.of());
+        var map = new NestBinding.OutputStage("rename", () -> row -> List.of(Envelope.insert(row.ts(), row.src(),
+                Map.of("number", row.after().get("name")), null)));
+        var filter = new NestBinding.OutputStage("visible", () -> row ->
+                "hidden".equals(row.after().get("number")) ? List.of() : List.of(row));
+        var definition = new PipelineNodeMetrics.Definition("controlled-nest-projection", List.of(
+                new PipelineNodeMetrics.Node("doc", PipelineNodeMetrics.NodeKind.NEST),
+                new PipelineNodeMetrics.Node("rename", PipelineNodeMetrics.NodeKind.TRANSFORM),
+                new PipelineNodeMetrics.Node("visible", PipelineNodeMetrics.NodeKind.TRANSFORM)),
+                List.of(), 1, Map.of());
+        var context = new TestProcessorContext().setJobConfig(new JobConfig()
+                .setArgument("tapstate.node-metrics-definition", definition));
+        var processor = new AssemblerProcessor(TOPOLOGY.assembler(), TOPOLOGY.slots(), store, "doc", null, null,
+                io.tapstate.runtime.engine.ReplayFloor.NONE, NestSettings.defaults(), clock,
+                NestSendPolicy.within(WINDOW)).withOutputTargets(List.of(target)).withOutputStages(List.of(map, filter))
+                .withLogicalNode("doc");
+        processor.init(outbox, context);
+        assertThat(feed(processor, ROOT_ROWS, customer(1, "C1", "100"))).singleElement()
+                .satisfies(row -> assertThat(row.after()).containsEntry("number", "100"));
+        assertThat(feed(processor, ROOT_ROWS, customer(2, "C1", "hidden"))).isEmpty();
+        clock.advance(WINDOW + 1);
+        assertThat(idle(processor)).singleElement().satisfies(row -> assertThat(row.op()).isEqualTo(Op.DELETE));
+
+        Thread.sleep(2);
+        processor.close();
+        var readings = new NodeReadings();
+        processor.provideDynamicMetrics(metricDescriptor(), readings);
+        assertThat(readings.value("doc", "node.processing.success.count")).isEqualTo(3L);
+        assertThat(readings.value("rename", "node.processing.success.input.count")).isEqualTo(2L);
+        assertThat(readings.value("rename", "node.processing.output.count")).isEqualTo(2L);
+        assertThat(readings.value("visible", "node.processing.success.input.count")).isEqualTo(2L);
+        assertThat(readings.value("visible", "node.processing.output.count")).isEqualTo(1L);
+        assertThat(readings.value("visible", "node.processing.success.duration")).isPositive();
+    }
+
+    private static MetricDescriptorImpl metricDescriptor() {
+        return new MetricDescriptorImpl(ADocumentGoesOutAtOnceAndThenOnceAWindowTest::metricDescriptor);
+    }
+
+    private static final class NodeReadings implements MetricsCollectionContext {
+        private final Map<String, Long> values = new HashMap<>();
+
+        long value(String node, String metric) {
+            return values.getOrDefault(node + "/" + metric, 0L);
+        }
+
+        @Override
+        public void collect(MetricDescriptor descriptor, String metric, ProbeLevel level, ProbeUnit unit, long value) {
+            var tags = new HashMap<String, String>();
+            descriptor.readTags(tags::put);
+            values.merge(tags.get("logicalNode") + "/" + metric, value, Long::sum);
+        }
+
+        @Override
+        public void collect(MetricDescriptor descriptor, Object source) {
+            throw new AssertionError("Unexpected reflective metric collection");
+        }
+
+        @Override
+        public void collect(MetricDescriptor descriptor, String metric, ProbeLevel level, ProbeUnit unit, double value) {
+            throw new AssertionError("Unexpected nonintegral observation");
+        }
+
+        @Override
+        public void collect(MetricDescriptor descriptor, long value) {
+            throw new AssertionError("Unexpected unnamed observation");
+        }
+
+        @Override
+        public void collect(MetricDescriptor descriptor, double value) {
+            throw new AssertionError("Unexpected unnamed observation");
         }
     }
 

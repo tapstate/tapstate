@@ -37,6 +37,7 @@ import io.tapstate.runtime.engine.nest.NestTopology;
 import io.tapstate.spi.sink.SinkWriter;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -700,6 +701,8 @@ public final class PipelineDagBuilder {
         if (shape.sinkTargets().isEmpty()) return sinks;
         var wired = new ArrayList<SinkNode>();
         var mapPaths = new LinkedHashMap<String, List<SelectedFilterBranches.Path>>();
+        // A shared source path may be replayed for several selected sinks. One branch owns its node facts.
+        var measuredBranches = new HashSet<Map.Entry<String, String>>();
         for (var sink : sinks) {
             var targets = shape.sinkTargets().getOrDefault(sink.name(), Map.of());
             var paths = selected.bySink().getOrDefault(sink.name(), List.of());
@@ -720,7 +723,14 @@ public final class PipelineDagBuilder {
             for (var path : paths) {
                 String branch = "selected-filter." + sink.name() + "." + projected.size();
                 var input = List.of(path.source());
-                var port = path.factory(sink.name(), bindings.transformPorts(), targets);
+                var measuredNodes = new LinkedHashSet<String>();
+                for (String node : path.nodes()) {
+                    if (selected.replaced().contains(node) && measuredBranches.add(Map.entry(path.source(), node))) {
+                        measuredNodes.add(node);
+                        drawn.measured(node, 1);
+                    }
+                }
+                var port = path.measuredFactory(sink.name(), bindings.transformPorts(), targets, Set.copyOf(measuredNodes));
                 var vertex = dag.newVertex(branch, TransformProcessor.metaSupplier(branch, port, axes,
                         chains == null ? null : chains.perOrdinal(input), null));
                 byKey.put(branch, vertex);

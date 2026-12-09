@@ -174,7 +174,7 @@ public record NestOutputReplay(Optional<Map<String, Object>> image, Map<String, 
     }
 
     // A root deletion and a filtered image both retract the last visible output.
-    static Envelope project(Envelope document, List<TransformPort> stages, NestVertex vertex) {
+    static Envelope project(Envelope document, List<? extends TransformPort> stages, NestVertex vertex) {
         if (document.after() == null) return null;
         for (var port : stages) {
             var rows = port.transform(document);

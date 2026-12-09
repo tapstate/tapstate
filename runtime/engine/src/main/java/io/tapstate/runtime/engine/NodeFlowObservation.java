@@ -51,6 +51,18 @@ public final class NodeFlowObservation {
                 ? new NodeFlowObservation(node, mode) : null;
     }
 
+    public static NodeFlowObservation forTransform(Processor.Context context, String logicalNode) {
+        return forWorkNode(context, logicalNode, PipelineNodeMetrics.NodeKind.TRANSFORM, NodeMetricReads.Mode.EVENT);
+    }
+
+    public static NodeFlowObservation forMerge(Processor.Context context, String logicalNode) {
+        return forWorkNode(context, logicalNode, PipelineNodeMetrics.NodeKind.MERGE, NodeMetricReads.Mode.MERGE);
+    }
+
+    public void recordTransform(long startedNanos, long finishedNanos, boolean succeeded, int outputs) {
+        timer.finishAt(startedNanos, finishedNanos, System.currentTimeMillis(), succeeded, 1, outputs);
+    }
+
     public void recordWork(long elapsedNanos, boolean succeeded, int businessRows) {
         timer.finishAt(0, elapsedNanos, System.currentTimeMillis(), succeeded, businessRows, 0);
     }
