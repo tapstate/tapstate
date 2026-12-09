@@ -285,19 +285,19 @@ final class PdkTargetPreparation {
 
     private void warnSkippedMatchIndex(String reason, TargetTable target, List<String> writeKey) {
         String connector = connectorId == null ? "(unknown)" : connectorId;
-        if (!missingCreateIndexWarned.add(reason + ":" + connector + ":" + target.name())) {
+        String tableName = target.name();
+        if (!missingCreateIndexWarned.add(reason + ":" + connector + ":" + tableName)) {
             return;
         }
         var log = org.slf4j.LoggerFactory.getLogger(getClass());
-        if (!log.isWarnEnabled()) {
-            return;
-        }
-        if (writeKey.isEmpty()) {
-            log.warn("Target table {} has no write key; skipping create_match_index on connector {}",
-                    target.name(), connector);
-        } else {
-            log.warn("Connector {} does not provide CreateIndexFunction; skipping create_match_index on target table {} for {}",
-                    connector, target.name(), writeKey);
+        if (log.isWarnEnabled()) {
+            if (writeKey.isEmpty()) {
+                log.warn("Target table {} has no write key; skipping create_match_index on connector {}",
+                        tableName, connector);
+            } else {
+                log.warn("Connector {} does not provide CreateIndexFunction; skipping create_match_index on target table {} for {}",
+                        connector, tableName, writeKey);
+            }
         }
     }
 

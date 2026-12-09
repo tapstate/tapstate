@@ -411,8 +411,10 @@ final class PdkSinkWriter implements SinkWriter {
 
     private boolean appendNonUniqueMatchRow(Envelope row, TargetIdentityPlan identity, TargetTable target,
             List<TapRecordEvent> targetRows) {
+        Objects.requireNonNull(target, "target");
+        List<String> matchFields = Objects.requireNonNull(target.matchFields(), "matchFields");
         if (row.op() == Op.DELETE) {
-            String missing = firstMissingMatchField(target, row.before());
+            String missing = firstMissingMatchField(matchFields, row.before());
             if (missing != null) {
                 warnSkippedNonUniqueRow(target, "delete", missing);
                 return false;
@@ -422,14 +424,14 @@ final class PdkSinkWriter implements SinkWriter {
             targetRows.add(encoded);
             return true;
         }
-        if (row.op() == Op.UPDATE && selectedDocumentKey(target)) {
+        if (row.op() == Op.UPDATE && PdkTargetIdentityPlanner.hasFlexibleColumns(connector.connectorId())) {
             requireImmutableDocumentId(target, row);
         }
         if (row.after() == null) {
-            warnSkippedNonUniqueRow(target, row.op().name(), target.matchFields().getFirst());
+            warnSkippedNonUniqueRow(target, row.op().name(), matchFields.getFirst());
             return false;
         }
-        Map<String, Object> after = withExplicitNullMatchFields(target, row.after());
+        Map<String, Object> after = withExplicitNullMatchFields(matchFields, row.after());
         Envelope normalized = normalizeNonUniqueWriteRow(row, after);
         TapRecordEvent encoded = encode(normalized, target);
         verifyDocumentKeys(identity, normalized, encoded);
@@ -450,11 +452,11 @@ final class PdkSinkWriter implements SinkWriter {
                 .withRemoved(removedAbsentFromAfter(row, after));
     }
 
-    private static String firstMissingMatchField(TargetTable target, Map<String, Object> image) {
+    private static String firstMissingMatchField(List<String> matchFields, Map<String, Object> image) {
         if (image == null) {
-            return target.matchFields().getFirst();
+            return matchFields.getFirst();
         }
-        for (String field : target.matchFields()) {
+        for (String field : matchFields) {
             if (!image.containsKey(field)) {
                 return field;
             }
@@ -462,9 +464,9 @@ final class PdkSinkWriter implements SinkWriter {
         return null;
     }
 
-    private static Map<String, Object> withExplicitNullMatchFields(TargetTable target, Map<String, Object> after) {
+    private static Map<String, Object> withExplicitNullMatchFields(List<String> matchFields, Map<String, Object> after) {
         Map<String, Object> copy = null;
-        for (String field : target.matchFields()) {
+        for (String field : matchFields) {
             if (!after.containsKey(field)) {
                 if (copy == null) {
                     copy = new LinkedHashMap<>(after);
@@ -476,13 +478,14 @@ final class PdkSinkWriter implements SinkWriter {
     }
 
     private void warnSkippedNonUniqueRow(TargetTable target, String op, String missingField) {
-        if (!missingNonUniqueKeyWarned.add(op + ":" + target.name() + ":" + missingField)) {
+        String tableName = target.name();
+        if (!missingNonUniqueKeyWarned.add(op + ":" + tableName + ":" + missingField)) {
             return;
         }
         var log = org.slf4j.LoggerFactory.getLogger(getClass());
         if (log.isWarnEnabled()) {
             log.warn("Skipping {} on target table {} because row image is missing non-unique match field {}",
-                    op, target.name(), missingField);
+                    op, tableName, missingField);
         }
     }
 
