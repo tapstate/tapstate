@@ -104,6 +104,7 @@ public final class JsOutputAnalysis {
     private static final String M_FOR_EACH = "forEach";
     private static final String M_SPLICE = "splice";
     private static final String M_UNSHIFT = "unshift";
+    private static final String M_CONCAT = "concat";
     private static final String JS_STRING = "String";
     private static final String JS_NUMBER = "Number";
     private static final String JS_BOOLEAN = "Boolean";
@@ -135,8 +136,8 @@ public final class JsOutputAnalysis {
             "map", "filter", M_FOR_EACH, "find", M_FIND_LAST, "findIndex", "findLastIndex",
             "some", "every", M_FLAT_MAP, M_REDUCE, M_REDUCE_RIGHT, "sort", M_TO_SORTED
     );
-    private static final String BEFORE = "before";
-    private static final String AFTER = "after";
+    private static final String IMAGE_BEFORE = "before";
+    private static final String IMAGE_AFTER = "after";
     private static final String LENGTH = "length";
     private static final String UNDEFINED = "undefined";
     private static final String ERR_TOO_MANY_PATHS = "too many JavaScript model paths";
@@ -174,7 +175,7 @@ public final class JsOutputAnalysis {
     );
     private static final Set<String> NUMBER_PARSE_METHODS = Set.of("parseInt", "parseFloat");
     private static final Set<String> DATE_PARSE_METHODS = Set.of("parse", "UTC");
-    private static final Set<String> SPREAD_RECEIVER_METHODS = Set.of("push", M_UNSHIFT, "concat");
+    private static final Set<String> SPREAD_RECEIVER_METHODS = Set.of("push", M_UNSHIFT, M_CONCAT);
     private static final Set<String> MUTATING_INSERT_METHODS = Set.of("push", M_UNSHIFT, "fill", M_SPLICE);
     private static final Set<TapstateType> CONTAINER_TYPES = Set.of(
             TapstateType.MAP, TapstateType.ARRAY, TapstateType.JSON
@@ -520,16 +521,16 @@ public final class JsOutputAnalysis {
 
         Shape image(String name) {
             return switch (name) {
-                case BEFORE -> before;
-                case AFTER -> after;
+                case IMAGE_BEFORE -> before;
+                case IMAGE_AFTER -> after;
                 default -> throw unsupported("unsupported event member");
             };
         }
 
         void setImage(String name, Shape value) {
             switch (name) {
-                case BEFORE -> before = value;
-                case AFTER -> after = value;
+                case IMAGE_BEFORE -> before = value;
+                case IMAGE_AFTER -> after = value;
                 default -> throw unsupported("unsupported event member");
             }
         }
@@ -2018,7 +2019,7 @@ public final class JsOutputAnalysis {
             var owner = eval(base.getBase(), path, fn);
             if (owner instanceof RecordRef) {
                 String prop = staticPropertyName(base, path, fn);
-                if (BEFORE.equals(prop) || AFTER.equals(prop)) {
+                if (IMAGE_BEFORE.equals(prop) || IMAGE_AFTER.equals(prop)) {
                     path.setImage(prop, toImageShape(value, path));
                     return;
                 }
@@ -2027,9 +2028,9 @@ public final class JsOutputAnalysis {
             if (owner instanceof RecordCopyRef copyRef) {
                 if (copyRef.frozen) throw unsupported("mutation of top-level constant object");
                 String prop = staticPropertyName(base, path, fn);
-                if (BEFORE.equals(prop)) {
+                if (IMAGE_BEFORE.equals(prop)) {
                     copyRef.before = value;
-                } else if (AFTER.equals(prop)) {
+                } else if (IMAGE_AFTER.equals(prop)) {
                     copyRef.after = value;
                 } else if (prop != null && RECORD_META_KEYS.contains(prop)) {
                     copyRef.validMetadata = false;
@@ -2205,7 +2206,7 @@ public final class JsOutputAnalysis {
     private Binding readProperty(Binding owner, String prop, boolean optional, Path path) {
         if (owner instanceof RecordRef) {
             return switch (prop) {
-                case BEFORE, AFTER -> new ImageRef(prop);
+                case IMAGE_BEFORE, IMAGE_AFTER -> new ImageRef(prop);
                 case "op" -> new ValueRef(definite(TapstateType.STRING), event.op(), null, null, NullKind.NONE);
                 case "ts" -> new ValueRef(new Field(TapstateType.INT64, Presence.REQUIRED, Nulls.MAY_BE_NULL, null), null, null, null, NullKind.NONE);
                 case "src" -> new ValueRef(new Field(TapstateType.STRING, Presence.REQUIRED, Nulls.MAY_BE_NULL, null), null, null, null, NullKind.NONE);
@@ -2215,8 +2216,8 @@ public final class JsOutputAnalysis {
         }
         if (owner instanceof RecordCopyRef copyRef) {
             return switch (prop) {
-                case BEFORE -> copyRef.before == null ? NULL_VAL : copyRef.before;
-                case AFTER -> copyRef.after == null ? NULL_VAL : copyRef.after;
+                case IMAGE_BEFORE -> copyRef.before == null ? NULL_VAL : copyRef.before;
+                case IMAGE_AFTER -> copyRef.after == null ? NULL_VAL : copyRef.after;
                 case "op" -> copyRef.validMetadata
                         ? new ValueRef(definite(TapstateType.STRING), event.op(), null, null, NullKind.NONE)
                         : UNKNOWN_VAL;
@@ -2742,7 +2743,7 @@ public final class JsOutputAnalysis {
         if (MUTATING_ARRAY_METHODS.contains(method)) {
             return evalMutatingArrayMethod(receiver, method, argVals, path);
         }
-        if ("slice".equals(method) || "at".equals(method) || "concat".equals(method)) {
+        if ("slice".equals(method) || "at".equals(method) || M_CONCAT.equals(method)) {
             return evalReceiverSpecializedMethod(receiver, method, argVals, path);
         }
         if (PURE_STRING_METHODS.contains(method)) {
@@ -2809,7 +2810,7 @@ public final class JsOutputAnalysis {
 
     private Binding evalReceiverSpecializedMethod(Binding receiver, String method, List<Binding> argVals, Path path) {
         var type = receiverType(receiver, path);
-        if ("concat".equals(method)) {
+        if (M_CONCAT.equals(method)) {
             if (type == TapstateType.STRING) {
                 return new ValueRef(definite(TapstateType.STRING), null, null, null, NullKind.NONE);
             }
@@ -3191,8 +3192,8 @@ public final class JsOutputAnalysis {
             if (isSpreadProperty(property)) {
                 var spreadVal = eval(spreadTarget(property), path, fn);
                 if (spreadVal instanceof RecordRef) {
-                    oldImage = new ImageRef(BEFORE);
-                    newImage = new ImageRef(AFTER);
+                    oldImage = new ImageRef(IMAGE_BEFORE);
+                    newImage = new ImageRef(IMAGE_AFTER);
                 } else if (spreadVal instanceof RecordCopyRef copyRef && (!strict || copyRef.validMetadata)) {
                     oldImage = copyRef.before == null ? NULL_VAL : copyRef.before;
                     newImage = copyRef.after == null ? NULL_VAL : copyRef.after;
@@ -3211,9 +3212,9 @@ public final class JsOutputAnalysis {
                 validMeta = false;
             } else {
                 String key = propertyName(property);
-                if (BEFORE.equals(key)) {
+                if (IMAGE_BEFORE.equals(key)) {
                     oldImage = eval(property.getValue(), path, fn);
-                } else if (AFTER.equals(key)) {
+                } else if (IMAGE_AFTER.equals(key)) {
                     newImage = eval(property.getValue(), path, fn);
                 } else if (RECORD_META_KEYS.contains(key)) {
                     var value = unwrap(property.getValue());

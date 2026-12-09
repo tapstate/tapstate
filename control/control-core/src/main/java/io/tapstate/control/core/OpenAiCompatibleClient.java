@@ -117,7 +117,7 @@ public final class OpenAiCompatibleClient implements AiProviderClient {
         Map<String, Object> probe = new java.util.LinkedHashMap<>(body);
         probe.put("messages", List.of(Map.of("role", "user", "content", "Call connection_check with ok set to true.")));
         probe.put("tools", List.of(Map.of("type", "function", "function", Map.of("name", "connection_check",
-                "parameters", Map.of("type", "object", "properties", Map.of("ok", Map.of("type", JSON_BOOLEAN)), "required", List.of("ok"))))));
+                "parameters", Map.of("type", JSON_OBJECT, "properties", Map.of("ok", Map.of("type", JSON_BOOLEAN)), "required", List.of("ok"))))));
         probe.put("tool_choice", Map.of("type", "function", "function", Map.of("name", "connection_check")));
         Map<String, Object> checked = checkProbe(settings, probe);
         List<?> calls;

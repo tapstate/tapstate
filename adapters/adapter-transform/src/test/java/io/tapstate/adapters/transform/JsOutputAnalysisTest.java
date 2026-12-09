@@ -331,7 +331,7 @@ class JsOutputAnalysisTest {
         );
         for (String script : cases) {
             var derived = io.tapstate.core.dsl.JsNodeModel.derive(script, ROW, OLD, JsOutputAnalysis::analyze);
-            assertThat(derived.retainedRowFields()).as("script must not retain id: %s", script).doesNotContain("id");
+            assertThat(derived.retainedRowFields()).as("script must not retain id: %s", script).isSubsetOf("vip");
         }
     }
 
@@ -428,7 +428,7 @@ class JsOutputAnalysisTest {
                 """;
         var derived = io.tapstate.core.dsl.JsNodeModel.derive(script, orderAfter, orderBefore, JsOutputAnalysis::analyze);
         assertThat(derived.complete()).isTrue();
-        assertThat(derived.operations().values()).allSatisfy(a -> assertThat(a.diagnostic()).isNull());
+        assertThat(derived.operations().values()).isNotEmpty().allSatisfy(a -> assertThat(a.diagnostic()).isNull());
         assertThat(derived.retainedRowFields()).containsExactlyInAnyOrder("o_w_id", "o_d_id", "o_id");
         assertThat(derived.rows().fields()).containsKeys(
                 "o_w_id", "o_d_id", "o_id", "customer",
@@ -516,9 +516,8 @@ class JsOutputAnalysisTest {
                 """;
         var derived = io.tapstate.core.dsl.JsNodeModel.derive(script, rowWithNested, oldWithNested, JsOutputAnalysis::analyze);
         assertThat(derived.complete()).isTrue();
-        assertThat(derived.operations().values()).allSatisfy(a -> assertThat(a.diagnostic()).isNull());
-        assertThat(derived.retainedRowFields()).containsExactlyInAnyOrder("id", "vip", "items");
-        assertThat(derived.retainedRowFields()).doesNotContain("customer");
+        assertThat(derived.operations().values()).isNotEmpty().allSatisfy(a -> assertThat(a.diagnostic()).isNull());
+        assertThat(derived.retainedRowFields()).containsExactlyInAnyOrder("id", "vip", "items").doesNotContain("customer");
         var fields = derived.rows().fields();
         assertThat(fields)
                 .containsEntry("tier", new Field(TapstateType.STRING, Presence.REQUIRED, Nulls.NON_NULL, null))
@@ -559,8 +558,7 @@ class JsOutputAnalysisTest {
         var cbMutatesId = io.tapstate.core.dsl.JsNodeModel.derive(
                 "function process(r){ if(r.after){ [1, 2].forEach(x => { r.after.id = x; }); } return r; }",
                 ROW, OLD, JsOutputAnalysis::analyze);
-        assertThat(cbMutatesId.retainedRowFields()).doesNotContain("id");
-        assertThat(cbMutatesId.retainedRowFields()).contains("vip");
+        assertThat(cbMutatesId.retainedRowFields()).contains("vip").doesNotContain("id");
     }
 
     @Test void adversarialAliasEscapesCallbacksFinallyAndLoopsNeverRetainSourceIdentity() {
@@ -621,7 +619,7 @@ class JsOutputAnalysisTest {
         );
         for (String script : cases) {
             var derived = io.tapstate.core.dsl.JsNodeModel.derive(script, ROW, OLD, JsOutputAnalysis::analyze);
-            assertThat(derived.retainedRowFields()).as("script must not retain id: %s", script).doesNotContain("id");
+            assertThat(derived.retainedRowFields()).as("script must not retain id: %s", script).isSubsetOf("vip");
         }
 
         // Cross-field nested alias copy mutated via copied key must strip source nested field retention.
@@ -719,7 +717,7 @@ class JsOutputAnalysisTest {
                 """;
         var derived = io.tapstate.core.dsl.JsNodeModel.derive(script, rowWithOptName, oldWithOptName, JsOutputAnalysis::analyze);
         assertThat(derived.complete()).isTrue();
-        assertThat(derived.operations().values()).allSatisfy(a -> assertThat(a.diagnostic()).isNull());
+        assertThat(derived.operations().values()).isNotEmpty().allSatisfy(a -> assertThat(a.diagnostic()).isNull());
         assertThat(derived.retainedRowFields()).containsExactlyInAnyOrder("id", "items");
         var fields = derived.rows().fields();
         assertThat(fields)
@@ -897,8 +895,7 @@ class JsOutputAnalysisTest {
                 """;
         var derived = io.tapstate.core.dsl.JsNodeModel.derive(script, row, old, JsOutputAnalysis::analyze);
         assertThat(derived.complete()).as("%s", derived.operations()).isTrue();
-        assertThat(derived.retainedRowFields()).containsExactlyInAnyOrder("id", "vip", "name", "customer");
-        assertThat(derived.retainedRowFields()).doesNotContain("items");
+        assertThat(derived.retainedRowFields()).containsExactlyInAnyOrder("id", "vip", "name", "customer").doesNotContain("items");
         var fields = derived.rows().fields();
         assertThat(fields)
                 .containsEntry("sw", new Field(TapstateType.BOOLEAN, Presence.REQUIRED, Nulls.NON_NULL, null))
