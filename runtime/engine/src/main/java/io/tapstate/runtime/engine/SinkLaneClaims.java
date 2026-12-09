@@ -76,10 +76,17 @@ final class SinkLaneClaims implements java.io.Serializable {
 
     static Map<String, SinkLaneClaims> prepare(String node, Map<String, SinkTarget> targets,
             Map<String, TargetKeyConstraints> evidence, Set<String> assembledStreams) {
+        var nonUniqueTables = new HashSet<String>();
+        targets.values().forEach(target -> {
+            if (target.nonUniqueMatchFields()) nonUniqueTables.add(target.table());
+        });
         var byStream = new LinkedHashMap<String, SinkLaneClaims>();
         var byTable = new HashMap<String, SinkLaneClaims>();
         targets.forEach((stream, target) -> {
-            if (!target.keyed()) return;
+            if (!target.keyed() || target.nonUniqueMatchFields()) return;
+            if (nonUniqueTables.contains(target.table())) {
+                throw RoutingKeys.unknownTargetOrder(node, stream);
+            }
             var claims = new SinkLaneClaims(node, stream, target,
                     evidence.getOrDefault(stream, TargetKeyConstraints.unknown()),
                     assembledStreams.contains(stream));

@@ -849,13 +849,15 @@ class JsOutputAnalysisTest {
                 "vip", VIP,
                 "name", new Field(TapstateType.STRING, Presence.REQUIRED, Nulls.NON_NULL, new Slot(Role.AFTER, "name")),
                 "items", new Field(TapstateType.ARRAY, Presence.REQUIRED, Nulls.NON_NULL, new Slot(Role.AFTER, "items")),
-                "customer", new Field(TapstateType.MAP, Presence.REQUIRED, Nulls.NON_NULL, new Slot(Role.AFTER, "customer")));
+                "customer", new Field(TapstateType.MAP, Presence.REQUIRED, Nulls.NON_NULL, new Slot(Role.AFTER, "customer")),
+                "payload", new Field(TapstateType.UNKNOWN, Presence.REQUIRED, Nulls.NON_NULL, new Slot(Role.AFTER, "payload")));
         var old = Map.of(
                 "id", OLD.get("id"),
                 "vip", OLD.get("vip"),
                 "name", new Field(TapstateType.STRING, Presence.REQUIRED, Nulls.NON_NULL, new Slot(Role.BEFORE, "name")),
                 "items", new Field(TapstateType.ARRAY, Presence.REQUIRED, Nulls.NON_NULL, new Slot(Role.BEFORE, "items")),
-                "customer", new Field(TapstateType.MAP, Presence.REQUIRED, Nulls.NON_NULL, new Slot(Role.BEFORE, "customer")));
+                "customer", new Field(TapstateType.MAP, Presence.REQUIRED, Nulls.NON_NULL, new Slot(Role.BEFORE, "customer")),
+                "payload", new Field(TapstateType.UNKNOWN, Presence.REQUIRED, Nulls.NON_NULL, new Slot(Role.BEFORE, "payload")));
         String script = """
                 function process(r) {
                   if (!r.after) return r;
@@ -887,9 +889,9 @@ class JsOutputAnalysisTest {
                   local.sort();
                   local.reverse();
                   a.items.push('extra');
-                  a.unkSlice = a.id.slice(0, 1);
-                  a.unkAt = a.id.at(0);
-                  a.unkConcat = a.id.concat(1);
+                  a.unkSlice = a.payload.slice(0, 1);
+                  a.unkAt = a.payload.at(0);
+                  a.unkConcat = a.payload.concat(1);
                   a.nestedAt = a.customer.tags.at(0);
                   const nestedConcat = a.customer.tags.concat(1);
                   return r;
@@ -897,7 +899,8 @@ class JsOutputAnalysisTest {
                 """;
         var derived = io.tapstate.core.dsl.JsNodeModel.derive(script, row, old, JsOutputAnalysis::analyze);
         assertThat(derived.complete()).as("%s", derived.operations()).isTrue();
-        assertThat(derived.retainedRowFields()).containsExactlyInAnyOrder("id", "vip", "name", "customer").doesNotContain("items");
+        assertThat(derived.retainedRowFields())
+                .containsExactlyInAnyOrder("id", "vip", "name", "customer", "payload");
         var fields = derived.rows().fields();
         assertThat(fields)
                 .containsEntry("sw", new Field(TapstateType.BOOLEAN, Presence.REQUIRED, Nulls.NON_NULL, null))
@@ -905,6 +908,22 @@ class JsOutputAnalysisTest {
                 .containsEntry("parts", new Field(TapstateType.ARRAY, Presence.REQUIRED, Nulls.NON_NULL, null))
                 .containsEntry("pLen", new Field(TapstateType.INT64, Presence.REQUIRED, Nulls.NON_NULL, null))
                 .containsEntry("val", new Field(TapstateType.STRING, Presence.REQUIRED, Nulls.NON_NULL, null));
+
+        // Cross-check runtime execution with an UNKNOWN-typed payload value that supports slice/at/concat.
+        var runtimeInput = io.tapstate.core.event.Envelope.insert(1L, "t", Map.of(
+                "id", 1L, "vip", true, "name", "a,b",
+                "items", new java.util.ArrayList<>(List.of("i1")),
+                "customer", Map.of("tags", List.of("t1")),
+                "payload", "abc"), null);
+        try (var js = StatelessTransforms.js(script)) {
+            var outAfter = js.transform(runtimeInput).getFirst().after();
+            assertThat(outAfter)
+                    .containsEntry("unkSlice", "a")
+                    .containsEntry("unkAt", "a")
+                    .containsEntry("unkConcat", "abc1")
+                    .containsEntry("sw", true)
+                    .containsEntry("val", "a,b");
+        }
 
         // Callback emitting records scales maxEmissions to fanout.
         var cbEmit = io.tapstate.core.dsl.JsNodeModel.derive(
@@ -1681,6 +1700,154 @@ class JsOutputAnalysisTest {
                     .as("script must not retain id: %s", script)
                     .isSubsetOf("vip");
         }
+    }
+
+    @Test void tryCatchPartialEffectsArrayAliasIdentityDynamicDeleteAndLiveFinallyReturnBehaveSoundly() {
+        var row = Map.of(
+                "id", ID,
+                "vip", VIP,
+                "customer", new Field(TapstateType.MAP, Presence.REQUIRED, Nulls.NON_NULL, new Slot(Role.AFTER, "customer")));
+        var old = Map.of(
+                "id", OLD.get("id"),
+                "vip", OLD.get("vip"),
+                "customer", new Field(TapstateType.MAP, Presence.REQUIRED, Nulls.NON_NULL, new Slot(Role.BEFORE, "customer")));
+
+        // Every adversarial script below mutates r.after.id on a real runtime execution path.
+        var mustNotRetainId = List.of(
+                // R3-3: intermediate state before throwable call/expression/helper inside try reaches catch.
+                "function process(r){ if(r.after){ let row={}; try { row=r.after; decodeURIComponent('%'); row={}; } catch(e){ row.id=0; } } return r; }",
+                "function process(r){ if(r.after){ let row={}; try { row=((row=r.after), decodeURIComponent('%'), {}); } catch(e){ row.id=0; } } return r; }",
+                "function process(r){ if(r.after){ let row={}; try { decodeURIComponent((row=r.after, '%')); row={}; } catch(e){ row.id=0; } } return r; }",
+                "function process(r){ if(r.after){ let row={}; function f(){ row=r.after; decodeURIComponent('%'); row={}; } try { f(); } catch(e){ row.id=0; } } return r; }",
+                "function process(r){ if(r.after){ let row={}; try { switch(1){ case 1: let tmp=1; row=r.after; JSON.parse('{'); row={}; break; } } catch(e){ row.id=0; } } return r; }",
+                "function process(r){ if(r.after){ let row={}; try { for(const x of [1]){ row=r.after; Object.keys(null); row={}; } } catch(e){ row.id=0; } } return r; }",
+                "function process(r){ if(r.after){ let row={}; try { try { throw new Error('a'); } catch(inner){ row=r.after; decodeURIComponent('%'); row={}; } } catch(outer){ row.id=0; } } return r; }",
+                // R3-4: distinct mutable elements in an array preserve alias soundness across literals and mutations.
+                "function process(r){ if(r.after){ const a={}, b={}; const xs=[a, b]; a.row=r.after; if(xs[0].row) xs[0].row.id=0; } return r; }",
+                "function process(r){ if(r.after){ const a={}, b={}; const xs=[a]; xs.push(b); a.row=r.after; if(xs[0].row) xs[0].row.id=0; } return r; }",
+                "function process(r){ if(r.after){ const a={}, b={}; const xs=[a]; xs[1]=b; a.row=r.after; if(xs[0].row) xs[0].row.id=0; } return r; }",
+                "function process(r){ if(r.after){ const a={}, b={}; const xs=Array.of(a, b); a.row=r.after; if(xs[0].row) xs[0].row.id=0; } return r; }",
+                "function process(r){ if(r.after){ const a={}, b={}; const xs=[a].concat([b]); a.row=r.after; if(xs[0].row) xs[0].row.id=0; } return r; }",
+                "function process(r){ if(r.after){ const a={}, b={}; const xs=[a].toSpliced(1, 0, b); a.row=r.after; if(xs[0].row) xs[0].row.id=0; } return r; }",
+                "function process(r){ if(r.after){ const a={}; const xs=[a, 1]; a.row=r.after; if(xs[0].row) xs[0].row.id=0; } return r; }",
+                // R3-5: dynamic delete and dynamic object write widen tracked references while preserving live aliases.
+                "function process(r){ if(r.after){ const box={flag:{}}; const k=String('flag'); delete box[k]; if(!box.flag) r.after.id=0; } return r; }",
+                "function process(r){ if(r.after){ const box={ref:r.after}; const k=String('other'); delete box[k]; if(box.ref) box.ref.id=0; } return r; }",
+                "function process(r){ if(r.after){ const box={flag:{ref:r.after}}; const k=String('other'); delete box[k]; if(box.flag && box.flag.ref) box.flag.ref.id=0; } return r; }",
+                "function process(r){ if(r.after){ const box={flag:{}}; const k=String('flag'); box[k]=false; if(!box.flag) r.after.id=0; } return r; }",
+                // R3-6: returned RecordCopyRef stays live until finally completes.
+                "function process(r){ const out={...r}; try { return out; } finally { if(r.after) out.after={...r.after, id:0}; } }",
+                "function process(r, c){ const out={...r}; try { try { return out; } finally { c.log('inner'); } } finally { if(r.after) out.after={...r.after, id:0}; } }",
+                "function process(r){ if(!r.after) return r; const img={...r.after}; const out={...r, after:img}; try { return out; } finally { img.id=0; } }",
+                "function process(r){ const out={...r}; try { return out; } finally { if(r.after && r.after.vip) out.after={...r.after, id:0}; } }"
+        );
+        for (String script : mustNotRetainId) {
+            var derived = io.tapstate.core.dsl.JsNodeModel.derive(script, row, old, JsOutputAnalysis::analyze);
+            assertThat(derived.retainedRowFields())
+                    .as("script must not retain id: %s", script)
+                    .isSubsetOf("vip", "customer");
+        }
+
+        // R3-3 positive: normal flow reaches statements after throwable call and inner block scopes unwind before catch.
+        var tryNormalAndUnwound = io.tapstate.core.dsl.JsNodeModel.derive("""
+                function process(r) {
+                  if (r.after) {
+                    const s = 'a';
+                    let row = {};
+                    try {
+                      {
+                        let s = 'b';
+                        row = r.after;
+                        decodeURIComponent(r.op);
+                        row = {};
+                        r.after.normal_done = true;
+                      }
+                    } catch (e) {
+                      if (s === 'b') r.after.ghost = 1;
+                      r.after.caught = true;
+                    }
+                  }
+                  return r;
+                }
+                """, ROW, OLD, JsOutputAnalysis::analyze);
+        assertThat(tryNormalAndUnwound.complete()).isTrue();
+        assertThat(tryNormalAndUnwound.rows().fields())
+                .containsEntry("normal_done", new Field(TapstateType.BOOLEAN, Presence.CONDITIONAL, Nulls.NON_NULL, null))
+                .containsEntry("caught", new Field(TapstateType.BOOLEAN, Presence.CONDITIONAL, Nulls.NON_NULL, null))
+                .doesNotContainKey("ghost");
+
+        // R3-4 positive: single-element [a] and duplicate [a, a] preserve exact alias identity.
+        var singleElemAlias = io.tapstate.core.dsl.JsNodeModel.derive("""
+                function process(r) {
+                  if (r.after) {
+                    const a = {};
+                    const xs = [a];
+                    a.row = r.after;
+                    if (xs[0].row) xs[0].row.id = 0;
+                  }
+                  return r;
+                }
+                """, ROW, OLD, JsOutputAnalysis::analyze);
+        assertThat(singleElemAlias.complete()).isTrue();
+        assertThat(singleElemAlias.retainedRowFields()).containsExactlyInAnyOrder("vip");
+
+        var sameRefAlias = io.tapstate.core.dsl.JsNodeModel.derive("""
+                function process(r) {
+                  if (r.after) {
+                    const a = {};
+                    const xs = [a, a];
+                    a.tag = 'ok';
+                    r.after.tag = xs[0].tag;
+                  }
+                  return r;
+                }
+                """, ROW, OLD, JsOutputAnalysis::analyze);
+        assertThat(sameRefAlias.complete()).isTrue();
+        assertThat(sameRefAlias.retainedRowFields()).containsExactlyInAnyOrder("id", "vip");
+        assertThat(sameRefAlias.rows().fields())
+                .containsEntry("tag", new Field(TapstateType.STRING, Presence.REQUIRED, Nulls.NON_NULL, null));
+
+        // R3-5 positive: known-key delete removes only named property; dynamic delete on image widens aliases safely.
+        var knownKeyDelete = output("""
+                const box = { flag: {}, other: { v: 'ok' } };
+                delete box.flag;
+                if (!box.flag) r.after.v = box.other.v;
+                return r;
+                """);
+        assertThat(knownKeyDelete.after().fields())
+                .containsEntry("v", new Field(TapstateType.STRING, Presence.REQUIRED, Nulls.NON_NULL, null));
+
+        var dynamicImageDelete = io.tapstate.core.dsl.JsNodeModel.derive("""
+                function process(r) {
+                  if (r.after) {
+                    r.after.copy = r.after.customer;
+                    delete r.after[String('copy')];
+                    r.after.v = r.after.copy?.x ?? 'fallback';
+                  }
+                  return r;
+                }
+                """, row, old, JsOutputAnalysis::analyze);
+        assertThat(dynamicImageDelete.complete()).isTrue();
+        assertThat(dynamicImageDelete.rows().fields())
+                .containsEntry("v", new Field(TapstateType.UNKNOWN, Presence.REQUIRED, Nulls.NON_NULL, null));
+
+        // R3-6 positive & negative: finally metadata mutation is refused; explicit return in finally still overrides.
+        assertRefused("function process(r){ const out = { ...r }; try { return out; } finally { out.op = 'i'; } }",
+                Diagnostic.UNSUPPORTED);
+        assertRefused("function process(r){ const out = { ...r }; r.after = { tag: 'ok' }; return out; }",
+                Diagnostic.UNSUPPORTED);
+        assertRefused("function process(r){ if (r.after) { r.after.x = r.after.customer.concat(r.after); } return r; }",
+                new Event("u", old, row), Diagnostic.UNSUPPORTED);
+
+        var finOverrideNull = output("const out = { ...r }; const emptySpliced = [].toSpliced(0, 0); try { return out; } finally { return null; }");
+        assertThat(finOverrideNull.maxEmissions()).isZero();
+
+        var finOverrideRecord = output(
+                "const out = { ...r }; try { return out; } finally { return { ...r, after: { tag: 'override' } }; }");
+        assertThat(finOverrideRecord.minEmissions()).isOne();
+        assertThat(finOverrideRecord.after().fields())
+                .containsOnlyKeys("tag")
+                .containsEntry("tag", new Field(TapstateType.STRING, Presence.REQUIRED, Nulls.NON_NULL, null));
     }
 
     private static void assertRefused(String script, Diagnostic expected) {

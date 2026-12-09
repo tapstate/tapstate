@@ -215,9 +215,112 @@ class ANativeSinkKeepsAKeyOnOneWriterAndEveryWriterReportsTest {
                 .hasSizeGreaterThan(1);
     }
 
+    @Test
+    void nonUniqueRawCopyNativeSinkSkipsLaneAdmissionAndWritesUpdateMissingOldMatchField()
+            throws InterruptedException {
+        FrontierBinding frontier = new FrontierBinding(Map.of("orders_src", "orders"));
+        PipelineResource pipeline = new PipelineResource("p_non_unique_raw", null,
+                List.of(SourceRef.bare("orders_src")), null, null,
+                new ServeBlock.Inline(null,
+                        new FromClause.Flow(List.of(FromRef.literal("orders_src"))),
+                        List.of(new SyncElement("s", "mongo_dest", null, null, null)), null, null),
+                null, null);
+        ExecutionShape shape = new ExecutionShape(1,
+                Map.of("serve.s", new NodeParallelism("serve.s", WRITERS, NodeParallelism.Origin.EXPLICIT,
+                        NodeParallelism.Scope.NATIVE, 1, WRITERS, WRITERS, List.of())),
+                Map.of(),
+                Map.of("serve.s", Map.of(
+                        "orders", new SinkTarget("orders", List.of("tag"), SinkTarget.MatchMode.NON_UNIQUE))));
+        ChainAxes axes = frontier.axes();
+        DagBindings bindings = new DagBindings(
+                sourceId -> preflightingSource("orders", axes.axisOf("orders"),
+                        ANativeSinkKeepsAKeyOnOneWriterAndEveryWriterReportsTest::nonUniqueMissingBeforeRows),
+                step -> (SupplierEx<TransformPort>) () -> event -> List.of(event),
+                element -> new UncoordinatedPreparingWriterFactory(),
+                ref -> List.of("orders_src"));
+
+        DAG dag = PipelineDagBuilder.build(pipeline, bindings, new RecordingAcks(), frontier, shape);
+        Job job = member.getJet().newJob(dag);
+        try {
+            awaitAllWritersReported(job, List.of("orders"));
+        } finally {
+            job.cancel();
+        }
+
+        List<Envelope> writtenOrders = WRITTEN.values().stream()
+                .flatMap(List::stream)
+                .filter(e -> e.src().equals("orders"))
+                .toList();
+        assertThat(writtenOrders).singleElement().satisfies(row -> {
+            assertThat(row.before()).containsEntry("id", 7).doesNotContainKey("tag");
+            assertThat(row.after()).containsEntry("id", 7).containsEntry("tag", "new");
+        });
+    }
+
+    @Test
+    void mixedModeRawCopyNativeSinkCoordinatesUniqueStreamWhileWritingNonUniqueWithoutOldMatchField()
+            throws InterruptedException {
+        FrontierBinding frontier = new FrontierBinding(Map.of("orders_src", "orders", "events_src", "events"));
+        PipelineResource pipeline = new PipelineResource("p_mixed_mode_raw", null,
+                List.of(SourceRef.bare("orders_src"), SourceRef.bare("events_src")), null, null,
+                new ServeBlock.Inline(null,
+                        new FromClause.Flow(List.of(FromRef.literal("orders_src"), FromRef.literal("events_src"))),
+                        List.of(new SyncElement("s", "mongo_dest", null, null, null)), null, null),
+                null, null);
+        ExecutionShape shape = new ExecutionShape(1,
+                Map.of("serve.s", new NodeParallelism("serve.s", WRITERS, NodeParallelism.Origin.EXPLICIT,
+                        NodeParallelism.Scope.NATIVE, 1, WRITERS, WRITERS, List.of())),
+                Map.of(),
+                Map.of("serve.s", Map.of(
+                        "orders", new SinkTarget("orders", List.of("order_no"),
+                                SinkTarget.MatchMode.COORDINATED_UNIQUE),
+                        "events", new SinkTarget("events", List.of("tag"),
+                                SinkTarget.MatchMode.NON_UNIQUE))));
+        ChainAxes axes = frontier.axes();
+        Map<FromRef, List<String>> upstreams = Map.of(
+                FromRef.literal("orders_src"), List.of("orders_src"),
+                FromRef.literal("events_src"), List.of("events_src"));
+        DagBindings bindings = new DagBindings(
+                sourceId -> sourceId.equals("orders_src")
+                        ? preflightingSource("orders", axes.axisOf("orders"),
+                                ANativeSinkKeepsAKeyOnOneWriterAndEveryWriterReportsTest::mixedOrderRows)
+                        : preflightingSource("events", axes.axisOf("events"),
+                                ANativeSinkKeepsAKeyOnOneWriterAndEveryWriterReportsTest::mixedEventRows),
+                step -> (SupplierEx<TransformPort>) () -> event -> List.of(event),
+                element -> new MixedModePreparingWriterFactory(),
+                ref -> upstreams.getOrDefault(ref, List.of()));
+
+        DAG dag = PipelineDagBuilder.build(pipeline, bindings, new RecordingAcks(), frontier, shape);
+        Job job = member.getJet().newJob(dag);
+        try {
+            awaitAllWritersReported(job, List.of("orders", "events"));
+        } finally {
+            job.cancel();
+        }
+
+        List<Envelope> writtenEvents = WRITTEN.values().stream()
+                .flatMap(List::stream)
+                .filter(e -> e.src().equals("events"))
+                .toList();
+        assertThat(writtenEvents).singleElement().satisfies(row ->
+                assertThat(row.after()).containsEntry("id", 7).containsEntry("tag", "new"));
+        List<Envelope> writtenOrders = WRITTEN.values().stream()
+                .flatMap(List::stream)
+                .filter(e -> e.src().equals("orders"))
+                .toList();
+        assertThat(writtenOrders).hasSize(2);
+    }
+
     private static void awaitAllWritersReported(List<String> expectedTables) throws InterruptedException {
+        awaitAllWritersReported(null, expectedTables);
+    }
+
+    private static void awaitAllWritersReported(Job job, List<String> expectedTables) throws InterruptedException {
         long deadline = System.nanoTime() + Duration.ofSeconds(20).toNanos();
         while (!everyWriterReported(expectedTables) && System.nanoTime() < deadline) {
+            if (job != null && job.getStatus() == com.hazelcast.jet.core.JobStatus.FAILED) {
+                job.join();
+            }
             Thread.sleep(25);
         }
     }
@@ -372,6 +475,111 @@ class ANativeSinkKeepsAKeyOnOneWriterAndEveryWriterReportsTest {
         public Map<String, io.tapstate.spi.sink.TargetKeyConstraints> prepareTargetConstraints(
                 HazelcastInstance coordinator) {
             throw new AssertionError("uncoordinated unique sink must not invoke lane-router constraint coordination");
+        }
+    }
+
+    private static final class MixedModePreparingWriterFactory implements SupplierEx<SinkWriter>, PreparesTargets {
+
+        private static final long serialVersionUID = 1L;
+
+        @Override
+        public SinkWriter getEx() {
+            return new RecordingWriter();
+        }
+
+        @Override
+        public void prepareTargets(HazelcastInstance coordinator) {
+            // No external tables to prepare in this in-memory test.
+        }
+
+        @Override
+        public boolean supportsParallelKeyMoves() {
+            return true;
+        }
+
+        @Override
+        public Map<String, io.tapstate.spi.sink.TargetKeyConstraints> prepareTargetConstraints(
+                HazelcastInstance coordinator,
+                Map<String, java.util.function.Consumer<io.tapstate.spi.sink.TargetKeyConstraints>> selectedKeys) {
+            var constraints = prepareTargetConstraints(coordinator);
+            selectedKeys.forEach((stream, check) -> check.accept(
+                    constraints.getOrDefault(stream, io.tapstate.spi.sink.TargetKeyConstraints.unknown())));
+            return constraints;
+        }
+
+        @Override
+        public Map<String, io.tapstate.spi.sink.TargetKeyConstraints> prepareTargetConstraints(
+                HazelcastInstance coordinator) {
+            return Map.of(
+                    "orders", new io.tapstate.spi.sink.TargetKeyConstraints(
+                            List.of(List.of("order_no")), true, false,
+                            Map.of("order_no", io.tapstate.core.common.TapstateType.INT64), true),
+                    "events", io.tapstate.spi.sink.TargetKeyConstraints.unknown());
+        }
+    }
+
+    private static List<Envelope> nonUniqueMissingBeforeRows() {
+        return List.of(
+                Envelope.update(1, "orders", Map.of("id", 7), Map.of("id", 7, "tag", "new"), null)
+                        .withPosition(new ChainPosition(new SourceOrder(1, 0), "u0")));
+    }
+
+    private static List<Envelope> mixedOrderRows() {
+        return List.of(
+                Envelope.insert(1, "orders", Map.of("order_no", 10L, "v", 1), null)
+                        .withPosition(new ChainPosition(new SourceOrder(1, 0), "o0")),
+                Envelope.update(2, "orders", Map.of("order_no", 10L, "v", 1), Map.of("order_no", 11L, "v", 2), null)
+                        .withPosition(new ChainPosition(new SourceOrder(1, 1), "o1")));
+    }
+
+    private static List<Envelope> mixedEventRows() {
+        return List.of(
+                Envelope.update(1, "events", Map.of("id", 7), Map.of("id", 7, "tag", "new"), null)
+                        .withPosition(new ChainPosition(new SourceOrder(1, 0), "e0")));
+    }
+
+    private static ProcessorMetaSupplier preflightingSource(
+            String table, byte axis, SupplierEx<List<Envelope>> rows) {
+        return ProcessorMetaSupplier.forceTotalParallelismOne(ProcessorSupplier.of(
+                (SupplierEx<Processor>) () -> new PreflightingEndlessSource(table, axis, rows.get())));
+    }
+
+    private static final class PreflightingEndlessSource extends AbstractProcessor
+            implements io.tapstate.core.event.SourceKeyMovePreflight {
+
+        private final List<Envelope> rows;
+        private final Watermark bound;
+        private io.tapstate.core.event.SourceKeyMovePreflight.Check preflight;
+        private int next;
+        private boolean announced;
+
+        PreflightingEndlessSource(String table, byte axis, List<Envelope> rows) {
+            this.rows = rows;
+            SourceOrder last = rows.get(rows.size() - 1).position().order();
+            this.bound = new Watermark(FrontierOrders.pack(table, last), axis);
+        }
+
+        @Override
+        public void withKeyMovePreflight(io.tapstate.core.event.SourceKeyMovePreflight.Check preflight) {
+            this.preflight = preflight;
+        }
+
+        @Override
+        public boolean complete() {
+            while (next < rows.size()) {
+                Envelope row = rows.get(next);
+                if (preflight != null) {
+                    preflight.validate(row);
+                }
+                if (!tryEmit(row)) {
+                    return false;
+                }
+                next++;
+            }
+            if (!announced && tryEmit(bound)) {
+                announced = true;
+            }
+            return false;
         }
     }
 

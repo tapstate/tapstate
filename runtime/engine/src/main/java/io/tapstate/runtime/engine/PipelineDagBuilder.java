@@ -725,7 +725,8 @@ public final class PipelineDagBuilder {
             PipelineChains chains, ExecutionShape shape, Map<String, SinkTarget> targets) {
         if (!shape.isNative(sink.name()) || !(sink.writers() instanceof PreparesTargets preparation)
                 || !preparation.supportsParallelKeyMoves()
-                || targets.values().stream().anyMatch(SinkTarget::uncoordinatedUniqueMatchFields)) return null;
+                || targets.values().stream().anyMatch(SinkTarget::uncoordinatedUniqueMatchFields)
+                || targets.values().stream().noneMatch(PipelineDagBuilder::coordinatesUniqueKey)) return null;
         if (!rawSources.containsAll(sink.upstream())) {
             // An assembled document carries its own old image. Coordinate it at the physical
             // table dispatcher after assembly, never by applying the sink key to a child row.
@@ -743,17 +744,29 @@ public final class PipelineDagBuilder {
             List<String> sources, PipelineChains chains, ExecutionShape shape,
             Map<String, SinkTarget> targets) {
         if (chains == null || !shape.isNative(sink.name()) || sources.size() != targets.size()
-                || !(sink.writers() instanceof PreparesTargets preparation) || !preparation.supportsParallelKeyMoves()) return null;
+                || !(sink.writers() instanceof PreparesTargets preparation) || !preparation.supportsParallelKeyMoves()
+                || targets.values().stream().anyMatch(SinkTarget::uncoordinatedUniqueMatchFields)
+                || targets.values().stream().noneMatch(PipelineDagBuilder::coordinatesUniqueKey)) return null;
         // Each serial path preserves one raw source's order. Shared tables need the same ordered match key.
         var streams = new LinkedHashSet<String>();
         sources.forEach(source -> streams.addAll(chains.of(source)));
         if (!streams.equals(targets.keySet())) return null;
+        var nonUniqueTables = new LinkedHashSet<String>();
+        for (var target : targets.values()) {
+            if (target.nonUniqueMatchFields()) nonUniqueTables.add(target.table());
+        }
         var byTable = new HashMap<String, SinkTarget>();
         for (var target : targets.values()) {
+            if (!coordinatesUniqueKey(target)) continue;
+            if (nonUniqueTables.contains(target.table())) return null;
             var previous = byTable.putIfAbsent(target.table(), target);
             if (previous != null && !SinkLaneClaims.sharesSelectedKey(previous, target)) return null;
         }
         return new SourcePreflightStart.Target(sink.name(), targets, preparation, sink.group());
+    }
+
+    private static boolean coordinatesUniqueKey(SinkTarget target) {
+        return target.keyed() && !target.nonUniqueMatchFields();
     }
 
     private static void bindSourcePreflights(DAG dag, PipelineResource pipeline, Set<String> rawSources, List<SinkNode> sinks,

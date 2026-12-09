@@ -534,6 +534,203 @@ class StoreBackedDagSourceTargetModelTest {
     }
 
     @Test
+    void nestWithNonUniqueExplicitAndInferredPeerSurvivesRestartRecovery() {
+        var store = new InMemoryStorePort();
+        store.artifacts().save(new SourceResource("src", null, "mysql", Map.of("host", "h"),
+                SourceMode.CDC, List.of(TableRef.literal("orders"), TableRef.literal("customer")), null, null));
+        store.artifacts().save(new SourceResource("dest_a", null, "mongodb-atlas", Map.of("uri", "u1"),
+                null, null, null, null));
+        store.artifacts().save(new SourceResource("dest_b", null, "mongodb-atlas", Map.of("uri", "u2"),
+                null, null, null, null));
+        store.schemas().save(new DiscoveredSourceModel("src", "mysql", 1, new SourceModel(List.of(
+                new SourceTable("orders", List.of(
+                        new SourceField("o_id", "bigint", TapstateType.INT64),
+                        new SourceField("o_c_id", "bigint", TapstateType.INT64)),
+                        List.of("o_id"), List.of()),
+                new SourceTable("customer", List.of(
+                        new SourceField("c_id", "bigint", TapstateType.INT64),
+                        new SourceField("c_name", "varchar", TapstateType.STRING)),
+                        List.of("c_id"), List.of())))));
+        var pipeline = (PipelineResource) new DslParser().parse("""
+                version: tapstate/v1
+                kind: pipeline
+                id: nest_non_unique_peer
+                source: [{id: src, srs: true}]
+                transforms:
+                  - id: nest_orders
+                    from: {o: src.orders, c: src.customer}
+                    type: nest
+                    root:
+                      from: o
+                      key: [o_id]
+                      embed:
+                        - from: c
+                          as: object
+                          path: customer
+                          on: {c_id: o_c_id}
+                          key: [c_id]
+                serve:
+                  from: nest_orders
+                  sync:
+                    - id: sync_non_unique
+                      source: dest_a
+                      rename: {map: {orders: orders_by_customer}}
+                      match_fields: [o_c_id]
+                    - id: sync_inferred
+                      source: dest_b
+                      rename: {map: {orders: orders_by_id}}
+                """);
+        store.artifacts().save(pipeline);
+        OpenRingGenerations.forSources(store, "src");
+
+        // First start succeeds and retains only the explicit non-unique selection.
+        var bound = new ArrayList<Map<String, TargetTable>>();
+        new StoreBackedDagSource(store, mapCapturingBinder(bound)).plannedDagFor("nest_non_unique_peer", null);
+        var nonUniqueTarget = bound.stream()
+                .flatMap(map -> map.values().stream())
+                .filter(t -> t.name().equals("orders_by_customer"))
+                .findFirst().orElseThrow();
+        assertThat(nonUniqueTarget.uniqueMatchKey()).isFalse();
+        assertThat(nonUniqueTarget.matchFields()).containsExactly("o_c_id");
+        assertThat(nonUniqueTarget.matchOriginHash()).isNotBlank();
+        var inferredTarget = bound.stream()
+                .flatMap(map -> map.values().stream())
+                .filter(t -> t.name().equals("orders_by_id"))
+                .findFirst().orElseThrow();
+        assertThat(inferredTarget.matchFields()).isNull();
+
+        // Ordinary restart with retained roster (with or without an empty receipt for the inferred peer) succeeds.
+        var scope = new io.tapstate.spi.store.PipelineIntentScope("cluster-a", 1, "cache-a", "nest_non_unique_peer", 1L);
+        var retained = new ArrayList<io.tapstate.spi.store.SinkPreparationStore.Input>();
+        retained.add(new io.tapstate.spi.store.SinkPreparationStore.Input(
+                new io.tapstate.spi.store.SinkPreparationStore.Key(
+                        scope, PipelineNode.Purpose.SYNC, "sync_non_unique", "orders_by_customer"),
+                "0".repeat(64), io.tapstate.core.model.OnFullLoad.APPEND, true,
+                List.of("o_c_id"), nonUniqueTarget.matchOriginHash()));
+        var root = StoreBackedDagSource.scopedRoot(store, NestSettings.defaults(), StoreReachability.assumingReachable(),
+                SourcePlacement.anyMember(), false, () -> List.of("local"), ParallelismBudget.DEFAULTS,
+                mock(RequiredNoteStore.class), mock(ConnectorProvisioner.class),
+                store.artifacts(), ignored -> false, (fence, epochs) -> SinkAckFactory.NONE,
+                (p, defs, snap) -> new StoreBackedDagSource.CapturedStartGuard.Inspection(Map.of(), snap, retained));
+        var pass = mock(PipelineConvergencePass.class, RETURNS_DEEP_STUBS);
+        when(pass.scope()).thenReturn(scope);
+        when(pass.intent().desired().revision()).thenReturn(CanonicalHash.of(pipeline));
+        when(pass.derivedSchemas()).thenReturn(store.derivedSchemas());
+        assertThatCode(() -> root.prepareStart(pass, "default")).doesNotThrowAnyException();
+
+        retained.add(new io.tapstate.spi.store.SinkPreparationStore.Input(
+                new io.tapstate.spi.store.SinkPreparationStore.Key(
+                        scope, PipelineNode.Purpose.SYNC, "sync_inferred", "orders_by_id"),
+                "0".repeat(64), io.tapstate.core.model.OnFullLoad.APPEND, true, List.of(), null));
+        assertThatCode(() -> root.prepareStart(pass, "default")).doesNotThrowAnyException();
+
+        // Changing the non-unique selection still fails recovery.
+        retained.set(0, new io.tapstate.spi.store.SinkPreparationStore.Input(
+                new io.tapstate.spi.store.SinkPreparationStore.Key(
+                        scope, PipelineNode.Purpose.SYNC, "sync_non_unique", "orders_by_customer"),
+                "0".repeat(64), io.tapstate.core.model.OnFullLoad.APPEND, true,
+                List.of("o_id"), "1".repeat(64)));
+        assertThatThrownBy(() -> root.prepareStart(pass, "default"))
+                .isInstanceOfSatisfying(TapstateException.class, failure ->
+                        assertThat(failure.code()).isEqualTo(io.tapstate.spi.store.IoError.SYNC_MATCH_CHANGE_UNVERIFIED));
+
+        // A unique Nest still rejects an unretained inferred peer on restart.
+        var uniqueNest = (PipelineResource) new DslParser().parse("""
+                version: tapstate/v1
+                kind: pipeline
+                id: nest_unique_peer
+                source: [{id: src, srs: true}]
+                transforms:
+                  - id: nest_orders
+                    from: {o: src.orders, c: src.customer}
+                    type: nest
+                    root:
+                      from: o
+                      key: [o_id]
+                      embed:
+                        - from: c
+                          as: object
+                          path: customer
+                          on: {c_id: o_c_id}
+                          key: [c_id]
+                serve:
+                  from: nest_orders
+                  sync:
+                    - id: sync_unique
+                      source: dest_a
+                      rename: {map: {orders: orders_unique}}
+                      match_fields: [o_id]
+                    - id: sync_inferred
+                      source: dest_b
+                      rename: {map: {orders: orders_by_id}}
+                """);
+        store.artifacts().save(uniqueNest);
+        var uniqueBound = new ArrayList<Map<String, TargetTable>>();
+        var uniqueScope = new io.tapstate.spi.store.PipelineIntentScope("cluster-a", 1, "cache-a", "nest_unique_peer", 1L);
+        var uniqueClaim = new io.tapstate.spi.store.WorkloadClaimFence(
+                new io.tapstate.spi.store.WorkloadClaimKey("cluster-a", io.tapstate.spi.store.WorkloadClaimType.PIPELINE_ACTUATION, "nest_unique_peer"),
+                new io.tapstate.spi.store.WorkloadOwner("node", "boot"), 1L, 1L, 1L);
+        var uniquePass = mock(PipelineConvergencePass.class, RETURNS_DEEP_STUBS);
+        when(uniquePass.claim()).thenReturn(uniqueClaim);
+        when(uniquePass.scope()).thenReturn(uniqueScope);
+        when(uniquePass.intent()).thenReturn(new io.tapstate.spi.store.PipelineIntentSnapshot(uniqueScope, 1,
+                new io.tapstate.core.lifecycle.DesiredState("nest_unique_peer",
+                        io.tapstate.core.lifecycle.PipelineState.RUNNING, CanonicalHash.of(uniqueNest))));
+        when(uniquePass.derivedSchemas()).thenReturn(store.derivedSchemas());
+        when(uniquePass.sinkPreparations(org.mockito.ArgumentMatchers.any()))
+                .thenReturn(mock(io.tapstate.spi.store.SinkPreparationStore.class));
+        when(uniquePass.nestShapes(org.mockito.ArgumentMatchers.anyString())).thenReturn(new io.tapstate.spi.store.NestShapeStore() {
+            @Override public java.util.Optional<java.util.Set<String>> read(String step) { return java.util.Optional.empty(); }
+            @Override public java.util.Optional<java.util.Set<String>> recordIfAbsent(String step, java.util.Set<String> paths) { return java.util.Optional.empty(); }
+        });
+        when(uniquePass.guardOriginal(uniqueClaim)).thenReturn(() -> {});
+        var uniqueDagSource = new StoreBackedDagSource(store, mapCapturingBinder(uniqueBound));
+        var uniquePrepared = uniqueDagSource.prepareStart(uniquePass, "default");
+        stubCapturedBindings(uniquePrepared, uniquePass, uniqueScope, uniqueClaim);
+        uniquePrepared.plan().dagBuilder().apply(new ExecutionFence(uniqueScope, uniqueClaim));
+        var uniqueTarget = uniqueBound.stream()
+                .flatMap(map -> map.values().stream())
+                .filter(t -> t.name().equals("orders_unique"))
+                .findFirst().orElseThrow();
+        var retainedInferredTarget = uniqueBound.stream()
+                .flatMap(map -> map.values().stream())
+                .filter(t -> t.name().equals("orders_by_id"))
+                .findFirst().orElseThrow();
+        assertThat(retainedInferredTarget.matchFields()).containsExactly("o_id");
+        assertThat(retainedInferredTarget.matchOriginHash()).isNotBlank();
+
+        // A non-unique Nest also rejects a previously retained inferred-peer entry (downgrade from unique Nest).
+        retained.set(0, new io.tapstate.spi.store.SinkPreparationStore.Input(
+                new io.tapstate.spi.store.SinkPreparationStore.Key(
+                        scope, PipelineNode.Purpose.SYNC, "sync_non_unique", "orders_by_customer"),
+                "0".repeat(64), io.tapstate.core.model.OnFullLoad.APPEND, true,
+                List.of("o_c_id"), nonUniqueTarget.matchOriginHash()));
+        retained.set(1, new io.tapstate.spi.store.SinkPreparationStore.Input(
+                new io.tapstate.spi.store.SinkPreparationStore.Key(
+                        scope, PipelineNode.Purpose.SYNC, "sync_inferred", "orders_by_id"),
+                "0".repeat(64), io.tapstate.core.model.OnFullLoad.APPEND, true,
+                List.of("o_id"), retainedInferredTarget.matchOriginHash()));
+        assertThatThrownBy(() -> root.prepareStart(pass, "default"))
+                .isInstanceOfSatisfying(TapstateException.class, failure ->
+                        assertThat(failure.code()).isEqualTo(io.tapstate.spi.store.IoError.SYNC_MATCH_CHANGE_UNVERIFIED));
+
+        // A unique Nest still rejects an unretained inferred peer on restart.
+        var uniqueRetained = List.of(new io.tapstate.spi.store.SinkPreparationStore.Input(
+                new io.tapstate.spi.store.SinkPreparationStore.Key(
+                        uniqueScope, PipelineNode.Purpose.SYNC, "sync_unique", "orders_unique"),
+                "0".repeat(64), io.tapstate.core.model.OnFullLoad.APPEND, true,
+                List.of("o_id"), uniqueTarget.matchOriginHash()));
+        var uniqueRoot = StoreBackedDagSource.scopedRoot(store, NestSettings.defaults(), StoreReachability.assumingReachable(),
+                SourcePlacement.anyMember(), false, () -> List.of("local"), ParallelismBudget.DEFAULTS,
+                mock(RequiredNoteStore.class), mock(ConnectorProvisioner.class),
+                store.artifacts(), ignored -> false, (fence, epochs) -> SinkAckFactory.NONE,
+                (p, defs, snap) -> new StoreBackedDagSource.CapturedStartGuard.Inspection(Map.of(), snap, uniqueRetained));
+        assertThatThrownBy(() -> uniqueRoot.prepareStart(uniquePass, "default"))
+                .isInstanceOfSatisfying(TapstateException.class, failure ->
+                        assertThat(failure.code()).isEqualTo(io.tapstate.spi.store.IoError.SYNC_MATCH_CHANGE_UNVERIFIED));
+    }
+
+    @Test
     void nestWithUniqueAndNullableNonUniqueDestinationsExcludesNonUniqueFromOutputHistory() {
         var store = new InMemoryStorePort();
         store.artifacts().save(new SourceResource("src", null, "mysql", Map.of("host", "h"),
@@ -1089,6 +1286,114 @@ class StoreBackedDagSourceTargetModelTest {
                         bound.stream().map(target -> target.fields().stream().filter(TargetField::primaryKey)
                                 .map(TargetField::name).toList()).toList())
                 .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class,
+                        failure -> assertThat(failure.code()).isEqualTo(ActuationError.SYNC_OUTPUT_IDENTITY_UNRESOLVED));
+    }
+
+    @Test
+    void upsertSyncAllowsDroppedSourcePrimaryKeyWhenExplicitMatchFieldsSupplyWriteKey() {
+        var store = new InMemoryStorePort();
+        store.artifacts().save(new SourceResource("orders_src", null, "mysql", Map.of("host", "h"),
+                SourceMode.CDC, List.of(TableRef.literal("orders")), null, null));
+        store.artifacts().save(new SourceResource("orders_dest", null, "mongodb-atlas", Map.of("uri", "u1"),
+                null, null, null, null));
+        store.artifacts().save(new SourceResource("archive_dest", null, "mongodb-atlas", Map.of("uri", "u2"),
+                null, null, null, null));
+        store.schemas().save(discovered("orders_src", "mysql", new SourceTable("orders", List.of(
+                new SourceField("id", "bigint", TapstateType.INT64),
+                new SourceField("tag", "varchar", TapstateType.STRING)),
+                List.of("id"), List.of())));
+        OpenRingGenerations.forSources(store, "orders_src");
+
+        // Explicit match_fields on a renamed target supplies an effective write key even when map drops source PK.
+        var explicitWithAppend = (PipelineResource) new DslParser().parse("""
+                version: tapstate/v1
+                kind: pipeline
+                id: drop_pk_explicit
+                source: [{id: orders_src, srs: true}]
+                transforms:
+                  - id: drop_pk
+                    from: orders_src
+                    type: map
+                    fields:
+                      id: false
+                      tag: $tag
+                serve:
+                  from: drop_pk
+                  sync:
+                    - id: sync_upsert
+                      source: orders_dest
+                      write_mode: upsert
+                      rename: {prefix: dst_}
+                      match_fields_by_table:
+                        dst_orders: [tag]
+                    - id: sync_append
+                      source: archive_dest
+                      write_mode: append
+                """);
+        store.artifacts().save(explicitWithAppend);
+        var bound = new ArrayList<Map<String, TargetTable>>();
+        var dagSource = new StoreBackedDagSource(store, mapCapturingBinder(bound));
+        assertThat(dagSource.writeTargets(explicitWithAppend)).isNotEmpty();
+        var planned = dagSource.plannedDagFor("drop_pk_explicit", null);
+        assertThat(planned.shape().sinkTargetsOf("serve.sync_upsert").values()).singleElement().satisfies(target -> {
+            assertThat(target.table()).isEqualTo("dst_orders");
+            assertThat(target.keyColumns()).containsExactly("tag");
+            assertThat(target.nonUniqueMatchFields()).isTrue();
+        });
+        assertThat(bound.getFirst().get("orders").writeKey()).containsExactly("tag");
+
+        // Inferred upsert without match_fields still fails with SYNC_OUTPUT_IDENTITY_UNRESOLVED.
+        var inferredUpsert = (PipelineResource) new DslParser().parse("""
+                version: tapstate/v1
+                kind: pipeline
+                id: drop_pk_inferred
+                source: [{id: orders_src, srs: true}]
+                transforms:
+                  - id: drop_pk
+                    from: orders_src
+                    type: map
+                    fields:
+                      id: false
+                      tag: $tag
+                serve:
+                  from: drop_pk
+                  sync:
+                    - id: sync_inferred
+                      source: orders_dest
+                      write_mode: upsert
+                """);
+        store.artifacts().save(inferredUpsert);
+        assertThatThrownBy(() -> dagSource.plannedDagFor("drop_pk_inferred", null))
+                .isInstanceOfSatisfying(TapstateException.class,
+                        failure -> assertThat(failure.code()).isEqualTo(ActuationError.SYNC_OUTPUT_IDENTITY_UNRESOLVED));
+
+        // Mixed serve block with one explicit upsert and one inferred upsert still fails for the inferred writer.
+        var mixedUpsert = (PipelineResource) new DslParser().parse("""
+                version: tapstate/v1
+                kind: pipeline
+                id: drop_pk_mixed
+                source: [{id: orders_src, srs: true}]
+                transforms:
+                  - id: drop_pk
+                    from: orders_src
+                    type: map
+                    fields:
+                      id: false
+                      tag: $tag
+                serve:
+                  from: drop_pk
+                  sync:
+                    - id: sync_explicit
+                      source: orders_dest
+                      write_mode: upsert
+                      match_fields: [tag]
+                    - id: sync_inferred
+                      source: archive_dest
+                      write_mode: upsert
+                """);
+        store.artifacts().save(mixedUpsert);
+        assertThatThrownBy(() -> dagSource.plannedDagFor("drop_pk_mixed", null))
+                .isInstanceOfSatisfying(TapstateException.class,
                         failure -> assertThat(failure.code()).isEqualTo(ActuationError.SYNC_OUTPUT_IDENTITY_UNRESOLVED));
     }
 

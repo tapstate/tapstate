@@ -252,6 +252,45 @@ class TargetIdentityResolverTest {
                 .noneMatch(TargetIdentityPlan::blocked);
     }
 
+    @Test
+    void nonUniqueMatchFieldsReconcileAutomaticUnwindValidationWithoutUniqueIndex() {
+        var baseDoc = expanded("_id", PRESERVED);
+        var docNonUnique = new TargetTable(baseDoc.name(), baseDoc.fields(), baseDoc.indexes(),
+                baseDoc.unwindIdentity(), List.of("value"), null, false, true);
+        var prePrepDoc = TargetIdentityResolver.resolve(docNonUnique, document());
+        assertThat(prePrepDoc.isAutomatic()).isTrue();
+        assertThat(prePrepDoc.requireDocumentKeys()).isFalse();
+        assertThat(prePrepDoc.requireSignedInt64Keys()).isFalse();
+
+        // Post-preparation: target exists with only _id and no unique (_unwind_source_id, position) index.
+        var postPrepDoc = new TargetIdentityFacts(true, true, List.of("_id"), Set.of("_id"), Set.of(),
+                List.of(List.of("_id")), Set.of(), true, true, false, false, Set.of());
+        assertThat(TargetIdentityResolver.resolve(docNonUnique, postPrepDoc).isAutomatic()).isTrue();
+
+        // Existing target that already carries (_unwind_source_id, position) unique index still succeeds.
+        var existingWithProjected = new TargetIdentityFacts(true, true, List.of("_id"), Set.of("_id"), Set.of(),
+                List.of(List.of("_id"), List.of(PRESERVED, "position")), Set.of(), true, true, false, false, Set.of());
+        assertThat(TargetIdentityResolver.resolve(docNonUnique, existingWithProjected).isAutomatic()).isTrue();
+
+        // Unrelated secondary unique constraint still blocks automatic separation.
+        var unrelatedUnique = new TargetIdentityFacts(true, true, List.of("_id"), Set.of("_id"), Set.of(),
+                List.of(List.of("_id"), List.of("email")), Set.of(), true, true, false, false, Set.of());
+        assertThat(TargetIdentityResolver.resolve(docNonUnique, unrelatedUnique).reason())
+                .isEqualTo("other-unique-constraint");
+
+        // Relational target with non-unique match_fields still checks target columns but skips unique index/nullable checks.
+        var baseRel = expanded("id", PRESERVED);
+        var relNonUnique = new TargetTable(baseRel.name(), baseRel.fields(), baseRel.indexes(),
+                baseRel.unwindIdentity(), List.of("value"), null, false, false);
+        assertThat(TargetIdentityResolver.resolve(relNonUnique,
+                relational(true, Set.of("id", "position"), List.of(), Set.of())).reason())
+                .isEqualTo("target-columns-missing");
+        var relPlan = TargetIdentityResolver.resolve(relNonUnique,
+                relational(true, Set.of("id", PRESERVED, "position", "value"), List.of(List.of("id")), Set.of("position")));
+        assertThat(relPlan.isAutomatic()).isTrue();
+        assertThat(relPlan.requireSignedInt64Keys()).isFalse();
+    }
+
     private static TargetTable expanded(String id, String preserved) {
         return new TargetTable("rows", List.of(new TargetField(id, "string", true, id.equals("id") ? io.tapstate.core.common.TapstateType.INT64 : io.tapstate.core.common.TapstateType.STRING),
                 new TargetField("position", "long", true, io.tapstate.core.common.TapstateType.INT64), new TargetField("value", "string", false)),

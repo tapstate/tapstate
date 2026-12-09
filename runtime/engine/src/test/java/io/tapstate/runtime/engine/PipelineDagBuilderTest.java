@@ -647,6 +647,57 @@ class PipelineDagBuilderTest {
         assertThat(traced.getVertex(trace.inputVertexName("shaped", "input-0"))).isNotNull();
     }
 
+    @Test
+    void orderedMoveTargetCoordinatesUniqueStreamsAlongsideSharedNonUniqueTablesAndRejectsSharedConflict() {
+        var frontier = new FrontierBinding(Map.of(
+                "orders_src", "orders", "events_a_src", "events_a", "events_b_src", "events_b"));
+        var pipeline = new PipelineResource("p_ordered_mixed", null,
+                List.of(SourceRef.bare("orders_src"), SourceRef.bare("events_a_src"), SourceRef.bare("events_b_src")),
+                null, null,
+                new ServeBlock.Inline(null, new FromClause.Flow(List.of(
+                        FromRef.literal("orders_src"), FromRef.literal("events_a_src"), FromRef.literal("events_b_src"))),
+                        List.of(sync("s", "dest")), null, null),
+                null, null);
+        var upstreams = Map.of(
+                FromRef.literal("orders_src"), List.of("orders_src"),
+                FromRef.literal("events_a_src"), List.of("events_a_src"),
+                FromRef.literal("events_b_src"), List.of("events_b_src"));
+        var preparingWriter = new PreparingMoveWriter();
+        var bindings = new DagBindings(
+                srcId -> stubMeta(),
+                step -> (SupplierEx<TransformPort>) () -> ev -> List.of(ev),
+                syncElement -> preparingWriter,
+                ref -> upstreams.getOrDefault(ref, List.of()));
+        var nativeParallelism = Map.of("serve.s", new io.tapstate.core.lifecycle.NodeParallelism(
+                "serve.s", 2, io.tapstate.core.lifecycle.NodeParallelism.Origin.EXPLICIT,
+                io.tapstate.core.lifecycle.NodeParallelism.Scope.NATIVE, 1, 2, 2, List.of()));
+
+        // Shared non-unique target table alongside a coordinated unique table still uses move coordination.
+        var sharedNonUniqueShape = new ExecutionShape(1, nativeParallelism, Map.of(), Map.of("serve.s", Map.of(
+                "orders", new SinkTarget("orders", List.of("order_no"), SinkTarget.MatchMode.COORDINATED_UNIQUE),
+                "events_a", new SinkTarget("all_events", List.of("tag"), SinkTarget.MatchMode.NON_UNIQUE),
+                "events_b", new SinkTarget("all_events", List.of("tag"), SinkTarget.MatchMode.NON_UNIQUE))));
+        DAG coordinatedDag = PipelineDagBuilder.build(pipeline, bindings, null, frontier, sharedNonUniqueShape);
+        assertThat(coordinatedDag.getVertex("route.serve.s").getMetaSupplier().initIsCooperative()).isFalse();
+        assertThat(coordinatedDag.getVertex("orders_src").getMetaSupplier()).isInstanceOf(PlannedMembersGuard.class);
+
+        // Sharing the exact same physical table between a unique stream and a non-unique stream disables coordination.
+        var conflictingShape = new ExecutionShape(1, nativeParallelism, Map.of(), Map.of("serve.s", Map.of(
+                "orders", new SinkTarget("shared", List.of("order_no"), SinkTarget.MatchMode.COORDINATED_UNIQUE),
+                "events_a", new SinkTarget("shared", List.of("tag"), SinkTarget.MatchMode.NON_UNIQUE),
+                "events_b", new SinkTarget("other_events", List.of("tag"), SinkTarget.MatchMode.NON_UNIQUE))));
+        DAG uncoordinatedDag = PipelineDagBuilder.build(pipeline, bindings, null, frontier, conflictingShape);
+        assertThat(uncoordinatedDag.getVertex("route.serve.s").getMetaSupplier().initIsCooperative()).isTrue();
+        assertThat(uncoordinatedDag.getVertex("orders_src").getMetaSupplier()).isInstanceOf(SourcePreflightStart.class);
+    }
+
+    private static final class PreparingMoveWriter implements SupplierEx<SinkWriter>, PreparesTargets {
+        private static final long serialVersionUID = 1L;
+        @Override public SinkWriter getEx() { return stubWriter().get(); }
+        @Override public void prepareTargets(com.hazelcast.core.HazelcastInstance coordinator) {}
+        @Override public boolean supportsParallelKeyMoves() { return true; }
+    }
+
     // ---- fixtures ----------------------------------------------------------------------
 
     /** A binder whose leaves are structural stubs; {@code upstreams} is a canned lookup. */

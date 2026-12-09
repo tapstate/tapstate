@@ -147,6 +147,7 @@ public final class JsOutputAnalysis {
     private static final String ERR_EVENT_ALIAS_IN_IMAGE = "storing event or image reference inside a row image";
     private static final String ERR_COERCION_HOOK = "custom coercion method on object: ";
     private static final String ERR_UNRESOLVED_CALL = "unresolved call or expression effects";
+    private static final String ERR_TRY_CATCH_PATHS = "too many JavaScript model paths in try/catch";
     private static final Set<String> RECORD_META_KEYS = Set.of("op", "src", "ts", "schema");
     private static final Set<TokenType> UNARY_NUMERIC_OPS = Set.of(TokenType.ADD, TokenType.SUB, TokenType.BIT_NOT);
     private static final Set<TokenType> INC_DEC_OPS = Set.of(
@@ -266,11 +267,28 @@ public final class JsOutputAnalysis {
 
     private record LexicalScope(int id, int activationId, Set<String> declaredNames, boolean isolated) {}
 
+    private static final class CatchScope {
+        final int startScopeId;
+        final List<Path> entries = new ArrayList<>();
+        final List<Integer> floors = new ArrayList<>();
+
+        CatchScope(int startScopeId, Path initial) {
+            this.startScopeId = startScopeId;
+            this.entries.add(initial);
+            this.floors.add(0);
+        }
+
+        int currentFloor() {
+            return floors.getLast();
+        }
+    }
+
     private final Event event;
     private final Map<String, FunctionRef> helpers;
     private Map<String, Binding> topLevelBindings = Map.of();
     private Set<String> topLevelImmutableNames = Set.of();
     private final List<LexicalScope> scopeStack = new ArrayList<>();
+    private final List<CatchScope> catchScopes = new ArrayList<>();
     private int remaining = MAX_WORK;
     private int callDepth;
     private int finallyDepth;
@@ -521,8 +539,6 @@ public final class JsOutputAnalysis {
         }
     }
 
-    private record DeferredReturn(boolean recordRef, Binding before, Binding after) {}
-
     private static final RecordRef RECORD_REF = new RecordRef();
     private static final ContextRef CONTEXT_REF = new ContextRef();
     private static final AmbiguousRef AMBIGUOUS_REF = new AmbiguousRef();
@@ -537,7 +553,7 @@ public final class JsOutputAnalysis {
         boolean thrown;
         Truth filterVerdict = Truth.UNKNOWN;
         Binding returnValue;
-        DeferredReturn deferredReturn;
+        Binding deferredReturn;
         int minEmissions;
         int maxEmissions;
 
@@ -647,10 +663,7 @@ public final class JsOutputAnalysis {
         next.thrown = path.thrown;
         next.filterVerdict = path.filterVerdict;
         next.returnValue = copyBinding(path.returnValue, memo);
-        next.deferredReturn = path.deferredReturn == null ? null
-                : new DeferredReturn(path.deferredReturn.recordRef(),
-                        copyBinding(path.deferredReturn.before(), memo),
-                        copyBinding(path.deferredReturn.after(), memo));
+        next.deferredReturn = copyBinding(path.deferredReturn, memo);
         next.minEmissions = path.minEmissions;
         next.maxEmissions = path.maxEmissions;
         return next;
@@ -679,10 +692,11 @@ public final class JsOutputAnalysis {
         }
         if (a.filterVerdict != b.filterVerdict) return false;
         if ((a.before == null) != (b.before == null) || (a.after == null) != (b.after == null)) return false;
+        if ((a.deferredReturn == null) != (b.deferredReturn == null)) return false;
         var seen = new HashSet<IdentityPair>();
         var leftToRight = new IdentityHashMap<Binding, Binding>();
         var rightToLeft = new IdentityHashMap<Binding, Binding>();
-        if (!deferredReturnCompatible(a.deferredReturn, b.deferredReturn, seen, leftToRight, rightToLeft)) {
+        if (!bindingsMergeCompatible(a.deferredReturn, b.deferredReturn, seen, leftToRight, rightToLeft)) {
             return false;
         }
         if (!shapeAliasesCompatible(a.before, b.before, seen, leftToRight, rightToLeft)
@@ -702,15 +716,6 @@ public final class JsOutputAnalysis {
             }
         }
         return true;
-    }
-
-    private static boolean deferredReturnCompatible(DeferredReturn a, DeferredReturn b, Set<IdentityPair> seen,
-            IdentityHashMap<Binding, Binding> leftToRight, IdentityHashMap<Binding, Binding> rightToLeft) {
-        if (a == b) return true;
-        if (a == null || b == null) return false;
-        if (a.recordRef() != b.recordRef()) return false;
-        return bindingsMergeCompatible(a.before(), b.before(), seen, leftToRight, rightToLeft)
-                && bindingsMergeCompatible(a.after(), b.after(), seen, leftToRight, rightToLeft);
     }
 
     private static boolean shapeAliasesCompatible(Shape a, Shape b, Set<IdentityPair> seen,
@@ -769,6 +774,9 @@ public final class JsOutputAnalysis {
                 if (anyReachable(v, match, seen)) return true;
             }
             return false;
+        }
+        if (binding instanceof RecordCopyRef copy) {
+            return anyReachable(copy.before, match, seen) || anyReachable(copy.after, match, seen);
         }
         return binding instanceof FreshArrayRef arr && anyReachable(arr.elementAlias, match, seen);
     }
@@ -838,11 +846,7 @@ public final class JsOutputAnalysis {
         target.minEmissions = Math.min(target.minEmissions, other.minEmissions);
         target.maxEmissions = Math.max(target.maxEmissions, other.maxEmissions);
         target.returnValue = joinBinding(target.returnValue, other.returnValue, memo, leftPaired, rightPaired);
-        if (target.deferredReturn != null && other.deferredReturn != null && !target.deferredReturn.recordRef()) {
-            target.deferredReturn = new DeferredReturn(false,
-                    joinBinding(target.deferredReturn.before(), other.deferredReturn.before(), memo, leftPaired, rightPaired),
-                    joinBinding(target.deferredReturn.after(), other.deferredReturn.after(), memo, leftPaired, rightPaired));
-        }
+        target.deferredReturn = joinBinding(target.deferredReturn, other.deferredReturn, memo, leftPaired, rightPaired);
         var keys = new LinkedHashSet<>(target.bindings.keySet());
         keys.addAll(other.bindings.keySet());
         // Merge regular bindings before expression-result keys (:v:) so alias collisions mark the expression result.
@@ -888,6 +892,15 @@ public final class JsOutputAnalysis {
         } else {
             target.bindings.put(key, joinBinding(left, right, memo, leftPaired, rightPaired));
         }
+    }
+
+    private Binding joinArrayElement(Binding prev, Binding next) {
+        if (prev == null) return next;
+        if (prev == next) return prev;
+        if (isMutableContainer(prev) || isMutableContainer(next)) {
+            return AMBIGUOUS_REF;
+        }
+        return joinBinding(prev, next);
     }
 
     private Binding joinBinding(Binding left, Binding right) {
@@ -1054,17 +1067,9 @@ public final class JsOutputAnalysis {
         return a.ended == b.ended && a.broken == b.broken && a.continued == b.continued && a.thrown == b.thrown
                 && a.filterVerdict == b.filterVerdict
                 && a.minEmissions == b.minEmissions && a.maxEmissions == b.maxEmissions
-                && deferredReturnEquals(a.deferredReturn, b.deferredReturn, seen)
+                && bindingEquals(a.deferredReturn, b.deferredReturn, seen)
                 && shapeEquals(a.before, b.before, seen) && shapeEquals(a.after, b.after, seen)
                 && bindingMapEquals(a.bindings, b.bindings, seen);
-    }
-
-    private boolean deferredReturnEquals(DeferredReturn a, DeferredReturn b, Set<IdentityPair> seen) {
-        if (a == b) return true;
-        if (a == null || b == null) return false;
-        return a.recordRef() == b.recordRef()
-                && bindingEquals(a.before(), b.before(), seen)
-                && bindingEquals(a.after(), b.after(), seen);
     }
 
     private boolean pathListEquals(List<Path> a, List<Path> b) {
@@ -1406,12 +1411,14 @@ public final class JsOutputAnalysis {
                 }
             }
             pushBlockLexicalScope(scopeId, blockScopedNames);
+            pushCatchFloor();
             List<Path> out;
             try {
                 out = walkStatementList(statements, paths, fn);
             } finally {
                 popLexicalScope(scopeId);
             }
+            unwindCatchShadow(scopeId, blockScopedNames);
             for (var path : out) {
                 popShadowScope(path, scopeId, blockScopedNames);
             }
@@ -1439,21 +1446,24 @@ public final class JsOutputAnalysis {
                 charge(1);
                 if (path.halted()) {
                     next.add(path);
-                } else if (statement instanceof IfNode branch) {
-                    next.addAll(walkIf(branch, path, fn));
-                } else if (statement instanceof SwitchNode sw) {
-                    next.addAll(walkSwitch(sw, path, fn));
-                } else if (statement instanceof ForNode loop) {
-                    next.addAll(walkFor(loop, path, fn));
-                } else if (statement instanceof WhileNode loop) {
-                    next.addAll(walkWhile(loop, path, fn));
-                } else if (statement instanceof TryNode tryNode) {
-                    next.addAll(walkTry(tryNode, path, fn));
-                } else if (statement instanceof BlockStatement nested) {
-                    next.addAll(walk(nested.getBlock(), List.of(path), fn));
                 } else {
-                    apply(statement, path, fn);
-                    next.add(path);
+                    recordThrowSite(path);
+                    if (statement instanceof IfNode branch) {
+                        next.addAll(walkIf(branch, path, fn));
+                    } else if (statement instanceof SwitchNode sw) {
+                        next.addAll(walkSwitch(sw, path, fn));
+                    } else if (statement instanceof ForNode loop) {
+                        next.addAll(walkFor(loop, path, fn));
+                    } else if (statement instanceof WhileNode loop) {
+                        next.addAll(walkWhile(loop, path, fn));
+                    } else if (statement instanceof TryNode tryNode) {
+                        next.addAll(walkTry(tryNode, path, fn));
+                    } else if (statement instanceof BlockStatement nested) {
+                        next.addAll(walk(nested.getBlock(), List.of(path), fn));
+                    } else {
+                        apply(statement, path, fn);
+                        next.add(path);
+                    }
                 }
                 if (next.size() > MAX_PATHS) {
                     next = new ArrayList<>(mergePaths(next));
@@ -1487,7 +1497,10 @@ public final class JsOutputAnalysis {
             switchScopedNames.addAll(collectBlockScopedNames(c.getStatements()));
         }
         int scopeId = switchScopedNames.isEmpty() ? -1 : pushShadowScope(path, switchScopedNames);
-        if (scopeId >= 0) pushBlockLexicalScope(scopeId, switchScopedNames);
+        if (scopeId >= 0) {
+            pushBlockLexicalScope(scopeId, switchScopedNames);
+            pushCatchFloor();
+        }
         int swId = nextScopeId++;
         String selKey = ":sw:" + swId;
         path.bindings.put(selKey, selector);
@@ -1529,6 +1542,7 @@ public final class JsOutputAnalysis {
                     results.add(u);
                 }
             }
+            if (scopeId >= 0) unwindCatchShadow(scopeId, switchScopedNames);
             for (var out : results) {
                 out.bindings.remove(selKey);
                 out.broken = false;
@@ -1567,7 +1581,10 @@ public final class JsOutputAnalysis {
                 Function.collectPatternNames(loop.getInit(), scopedNames);
             }
             int scopeId = scopedNames.isEmpty() ? -1 : pushShadowScope(path, scopedNames);
-            if (scopeId >= 0) pushBlockLexicalScope(scopeId, scopedNames);
+            if (scopeId >= 0) {
+                pushBlockLexicalScope(scopeId, scopedNames);
+                pushCatchFloor();
+            }
             int elemKeyId = nextScopeId++;
             String elemKey = ":iter:" + elemKeyId;
             path.bindings.put(elemKey, elemBinding);
@@ -1577,6 +1594,7 @@ public final class JsOutputAnalysis {
                         bindPattern(unwrap(loop.getInit()), iterPath.bindings.get(elemKey), iterPath, fn, scopedInit);
                     }
                 }, loop.getBody());
+                if (scopeId >= 0) unwindCatchShadow(scopeId, scopedNames);
                 for (var p : out) {
                     p.bindings.remove(elemKey);
                     if (scopeId >= 0) popShadowScope(p, scopeId, scopedNames);
@@ -1680,22 +1698,98 @@ public final class JsOutputAnalysis {
         return mergePaths(exits);
     }
 
+    private void recordThrowSite(Path path) {
+        if (catchScopes.isEmpty() || path.halted()) return;
+        var scope = catchScopes.getLast();
+        var snap = fork(path);
+        snap.ended = false;
+        snap.broken = false;
+        snap.continued = false;
+        snap.thrown = false;
+        snap.deferredReturn = null;
+        stripTransientKeys(snap.bindings, scope.startScopeId);
+        addCatchEntry(scope, snap);
+    }
+
+    private void addCatchEntry(CatchScope scope, Path candidate) {
+        int floor = scope.currentFloor();
+        for (int i = floor; i < scope.entries.size(); i++) {
+            var existing = scope.entries.get(i);
+            if (canMerge(existing, candidate)) {
+                mergeInto(existing, candidate);
+                return;
+            }
+        }
+        scope.entries.add(candidate);
+        if (scope.entries.size() - floor > MAX_PATHS) {
+            throw limit(ERR_TRY_CATCH_PATHS);
+        }
+    }
+
+    private void pushCatchFloor() {
+        if (!catchScopes.isEmpty()) {
+            var scope = catchScopes.getLast();
+            scope.floors.add(scope.entries.size());
+        }
+    }
+
+    private void unwindCatchShadow(int scopeId, Set<String> names) {
+        if (catchScopes.isEmpty()) return;
+        var scope = catchScopes.getLast();
+        int floor = scope.floors.removeLast();
+        if (floor >= scope.entries.size()) return;
+        var unwound = new ArrayList<>(scope.entries.subList(floor, scope.entries.size()));
+        scope.entries.subList(floor, scope.entries.size()).clear();
+        for (var entry : unwound) {
+            popShadowScope(entry, scopeId, names);
+            addCatchEntry(scope, entry);
+        }
+    }
+
+    private void unwindCatchCall(String prefix, boolean topLevelScope, Function meta) {
+        if (catchScopes.isEmpty()) return;
+        var scope = catchScopes.getLast();
+        int floor = scope.floors.removeLast();
+        if (floor >= scope.entries.size()) return;
+        var unwound = new ArrayList<>(scope.entries.subList(floor, scope.entries.size()));
+        scope.entries.subList(floor, scope.entries.size()).clear();
+        for (var entry : unwound) {
+            restoreCallerBindings(entry.bindings, entry.bindings, prefix, topLevelScope, meta);
+            addCatchEntry(scope, entry);
+        }
+    }
+
+    private static void stripTransientKeys(Map<String, Binding> bindings, int minScopeId) {
+        bindings.keySet().removeIf(k -> k.startsWith(":")
+                && !k.startsWith(":s:") && !k.startsWith(":c:")
+                && syntheticKeyId(k) >= minScopeId);
+    }
+
+    private static int syntheticKeyId(String key) {
+        int secondColon = key.indexOf(':', 1);
+        if (secondColon < 0) return -1;
+        int end = key.indexOf(':', secondColon + 1);
+        String digits = end < 0 ? key.substring(secondColon + 1) : key.substring(secondColon + 1, end);
+        return isArrayIndexName(digits) ? Integer.parseInt(digits) : -1;
+    }
+
     private List<Path> walkTry(TryNode tryNode, Path path, Function fn) {
         boolean hasFinally = tryNode.getFinallyBody() != null;
-        var preTry = fork(path);
+        var catches = tryNode.getCatches();
+        boolean hasCatch = catches != null && !catches.isEmpty();
+        CatchScope catchScope = hasCatch ? new CatchScope(nextScopeId, fork(path)) : null;
         List<Path> afterTry;
         if (hasFinally) finallyDepth++;
+        if (catchScope != null) catchScopes.add(catchScope);
         try {
             afterTry = walk(tryNode.getBody(), List.of(path), fn);
         } finally {
+            if (catchScope != null) catchScopes.removeLast();
             if (hasFinally) finallyDepth--;
         }
-        var catches = tryNode.getCatches();
         var afterCatch = new ArrayList<Path>();
-        if (catches != null && !catches.isEmpty()) {
-            // An exception can occur before or after any write inside the try block, including prior to an early return.
-            var catchEntries = new ArrayList<Path>();
-            catchEntries.add(fork(preTry));
+        if (catchScope != null) {
+            // An exception can occur before or after any intermediate operation inside the try block.
             for (var p : afterTry) {
                 var recovered = fork(p);
                 recovered.ended = false;
@@ -1703,14 +1797,15 @@ public final class JsOutputAnalysis {
                 recovered.continued = false;
                 recovered.thrown = false;
                 recovered.deferredReturn = null;
-                catchEntries.add(recovered);
+                stripTransientKeys(recovered.bindings, catchScope.startScopeId);
+                addCatchEntry(catchScope, recovered);
                 if (!p.thrown) {
                     afterCatch.add(p);
                 }
             }
-            var mergedCatchEntries = mergePaths(catchEntries);
+            var mergedCatchEntries = mergePaths(catchScope.entries);
             if (mergedCatchEntries.size() > MAX_PATHS) {
-                throw limit("too many JavaScript model paths in try/catch");
+                throw limit(ERR_TRY_CATCH_PATHS);
             }
             if (hasFinally) finallyDepth++;
             try {
@@ -1724,7 +1819,10 @@ public final class JsOutputAnalysis {
                     for (var entry : mergedCatchEntries) {
                         var cPath = fork(entry);
                         int scopeId = excNames.isEmpty() ? -1 : pushShadowScope(cPath, excNames);
-                        if (scopeId >= 0) pushBlockLexicalScope(scopeId, excNames);
+                        if (scopeId >= 0) {
+                            pushBlockLexicalScope(scopeId, excNames);
+                            pushCatchFloor();
+                        }
                         List<Path> walked;
                         try {
                             if (catchTarget != null) {
@@ -1735,6 +1833,7 @@ public final class JsOutputAnalysis {
                             if (scopeId >= 0) popLexicalScope(scopeId);
                         }
                         if (scopeId >= 0) {
+                            unwindCatchShadow(scopeId, excNames);
                             for (var wp : walked) {
                                 popShadowScope(wp, scopeId, excNames);
                             }
@@ -1760,13 +1859,10 @@ public final class JsOutputAnalysis {
                 var savedDeferred = p.deferredReturn;
                 var savedVerdict = p.filterVerdict;
                 int finId = nextScopeId++;
-                String finBeforeKey = FIN_PREFIX + finId + ":b";
-                String finAfterKey = FIN_PREFIX + finId + ":a";
+                String finDefKey = FIN_PREFIX + finId + ":d";
                 String finRetKey = FIN_PREFIX + finId + ":r";
-                boolean pinnedDeferred = savedDeferred != null && !savedDeferred.recordRef();
-                if (pinnedDeferred) {
-                    if (savedDeferred.before() != null) p.bindings.put(finBeforeKey, savedDeferred.before());
-                    if (savedDeferred.after() != null) p.bindings.put(finAfterKey, savedDeferred.after());
+                if (savedDeferred != null) {
+                    p.bindings.put(finDefKey, savedDeferred);
                 }
                 if (savedReturn != null) {
                     p.bindings.put(finRetKey, savedReturn);
@@ -1777,8 +1873,7 @@ public final class JsOutputAnalysis {
                 p.thrown = false;
                 p.deferredReturn = null;
                 for (var fp : walk(tryNode.getFinallyBody(), List.of(p), fn)) {
-                    Binding updatedBefore = fp.bindings.remove(finBeforeKey);
-                    Binding updatedAfter = fp.bindings.remove(finAfterKey);
+                    Binding updatedDeferred = fp.bindings.remove(finDefKey);
                     Binding updatedRet = fp.bindings.remove(finRetKey);
                     if (!fp.halted()) {
                         fp.ended = wasEnded;
@@ -1786,8 +1881,7 @@ public final class JsOutputAnalysis {
                         fp.continued = wasContinued;
                         fp.thrown = wasThrown;
                         fp.returnValue = updatedRet;
-                        fp.deferredReturn = pinnedDeferred
-                                ? new DeferredReturn(false, updatedBefore, updatedAfter) : savedDeferred;
+                        fp.deferredReturn = updatedDeferred;
                         fp.filterVerdict = savedVerdict;
                     }
                     if (finallyDepth == 0 && fp.ended && fp.deferredReturn != null) {
@@ -1806,8 +1900,7 @@ public final class JsOutputAnalysis {
         if ((a.before == null) != (b.before == null) || (a.after == null) != (b.after == null)) {
             throw unsupported("ambiguous image presence across paths");
         }
-        if ((a.deferredReturn == null) != (b.deferredReturn == null)
-                || (a.deferredReturn != null && a.deferredReturn.recordRef() != b.deferredReturn.recordRef())) {
+        if ((a.deferredReturn == null) != (b.deferredReturn == null)) {
             throw unsupported("ambiguous deferred return across paths");
         }
         mergeInto(a, b);
@@ -2048,7 +2141,7 @@ public final class JsOutputAnalysis {
                         definitelyEmpty = false;
                         val = eval(elem, path, fn);
                     }
-                    elemAlias = elemAlias == null ? val : joinBinding(elemAlias, val);
+                    elemAlias = joinArrayElement(elemAlias, val);
                 }
                 return new FreshArrayRef(elemAlias == null && !definitelyEmpty ? UNKNOWN_VAL : elemAlias,
                         false, definitelyEmpty);
@@ -2390,10 +2483,7 @@ public final class JsOutputAnalysis {
                 if (anyReachable(v, match)) return true;
             }
         }
-        if (path.deferredReturn != null && !path.deferredReturn.recordRef()) {
-            return anyReachable(path.deferredReturn.before(), match)
-                    || anyReachable(path.deferredReturn.after(), match);
-        }
+        if (anyReachable(path.deferredReturn, match)) return true;
         return false;
     }
 
@@ -2408,6 +2498,7 @@ public final class JsOutputAnalysis {
             path.bindings.put(name, value);
             return;
         }
+        recordThrowSite(path);
         var owner = path.bindings.remove(target.ownerKey());
         String prop = target.prop();
         if (owner instanceof RecordRef) {
@@ -2467,7 +2558,7 @@ public final class JsOutputAnalysis {
                 throw unsupported("named property write on array: " + prop);
             }
             arrRef.definitelyEmpty = false;
-            arrRef.elementAlias = arrRef.elementAlias == null ? value : joinBinding(arrRef.elementAlias, value);
+            arrRef.elementAlias = joinArrayElement(arrRef.elementAlias, value);
             return;
         }
         throw unsupported("property write on null, undefined, or untracked receiver");
@@ -2501,8 +2592,13 @@ public final class JsOutputAnalysis {
             if (owner instanceof ImageRef img) {
                 var shape = requireImage(img.image(), path);
                 String prop = staticPropertyName(base, path, fn);
-                if (prop == null) shape.invalidate();
-                else shape.remove(prop);
+                recordThrowSite(path);
+                if (prop == null) {
+                    shape.invalidate();
+                    widenOpenRefMap(shape.aliases, true);
+                } else {
+                    shape.remove(prop);
+                }
                 return;
             }
             if (owner instanceof NestedFieldRef nested) {
@@ -2512,14 +2608,17 @@ public final class JsOutputAnalysis {
                     throw unsupported("delete on absent nested field: " + nested.rootField());
                 }
                 staticPropertyName(base, path, fn);
+                recordThrowSite(path);
                 mutateNestedRoot(shape, nested.rootField(), existing);
                 return;
             }
             if (owner instanceof ObjectShapeRef objRef) {
                 if (objRef.frozen) throw unsupported("delete on top-level constant object");
                 String prop = staticPropertyName(base, path, fn);
+                recordThrowSite(path);
                 if (prop == null) {
                     objRef.shape.invalidate();
+                    widenOpenRefs(objRef.shape.aliases, objRef.refProps, false);
                 } else {
                     objRef.shape.remove(prop);
                     objRef.refProps.remove(prop);
@@ -2568,10 +2667,12 @@ public final class JsOutputAnalysis {
 
     private Binding evalMemberReadResolved(BaseNode base, Binding owner, boolean optional, Path path, Function fn) {
         if (base instanceof AccessNode access) {
+            recordThrowSite(path);
             return readProperty(owner, access.getProperty(), optional, path);
         }
         if (base instanceof IndexNode index) {
             var keyVal = eval(index.getIndex(), path, fn);
+            recordThrowSite(path);
             if (keyVal instanceof ValueRef kv && kv.stringValue() != null) {
                 return readProperty(owner, kv.stringValue(), optional, path);
             }
@@ -2739,6 +2840,7 @@ public final class JsOutputAnalysis {
         if (call.isNew()) {
             if (callee instanceof IdentNode id && !isShadowed(id.getName(), path, fn)) {
                 evalArgs(args, path, fn, true);
+                recordThrowSite(path);
                 if (ALLOWED_NEW_CONSTRUCTORS.contains(id.getName())) {
                     return new ValueRef(definite(TapstateType.UNKNOWN), null, null, null, NullKind.NONE);
                 }
@@ -2867,6 +2969,7 @@ public final class JsOutputAnalysis {
 
     private Binding evalGlobalCall(String name, List<Expression> args, Path path, Function fn) {
         var argVals = evalArgs(args, path, fn, false);
+        recordThrowSite(path);
         if (argVals.size() == 1) {
             if (JS_STRING.equals(name)) return new ValueRef(definite(TapstateType.STRING), null, null, null, NullKind.NONE);
             if (JS_BOOLEAN.equals(name)) return new ValueRef(definite(TapstateType.BOOLEAN), null, null, null, NullKind.NONE);
@@ -2887,10 +2990,12 @@ public final class JsOutputAnalysis {
             case "Math" -> {
                 if (!MATH_METHODS.contains(method)) throw unsupported("unsupported Math method: " + method);
                 evalArgs(args, path, fn, true);
+                recordThrowSite(path);
                 yield new ValueRef(definite(TapstateType.UNKNOWN), null, null, null, NullKind.NONE);
             }
             case "JSON" -> {
                 var argVals = evalArgs(args, path, fn, false);
+                recordThrowSite(path);
                 yield switch (method) {
                     case "stringify" -> {
                         invokeCallbackArg(null, method, argVals, 1, path, false);
@@ -2906,6 +3011,7 @@ public final class JsOutputAnalysis {
             }
             case "Array" -> {
                 var argVals = evalArgs(args, path, fn, "of".equals(method));
+                recordThrowSite(path);
                 yield switch (method) {
                     case "isArray" -> new ValueRef(definite(TapstateType.BOOLEAN), null, null, null, NullKind.NONE);
                     case "from" -> {
@@ -2920,7 +3026,7 @@ public final class JsOutputAnalysis {
                     }
                     case "of" -> {
                         Binding alias = null;
-                        for (var v : argVals) alias = alias == null ? v : joinBinding(alias, v);
+                        for (var v : argVals) alias = joinArrayElement(alias, v);
                         yield new FreshArrayRef(alias, false, argVals.isEmpty());
                     }
                     default -> throw unsupported("unsupported Array method: " + method);
@@ -2956,6 +3062,7 @@ public final class JsOutputAnalysis {
             for (int i = 1; i < args.size(); i++) {
                 sources.add(eval(args.get(i), path, fn));
             }
+            recordThrowSite(path);
             if (target instanceof ImageRef img) {
                 var shape = requireImage(img.image(), path);
                 applyAssignSources(shape, null, sources, path, img.image());
@@ -2977,6 +3084,7 @@ public final class JsOutputAnalysis {
             throw unsupported("Object.assign target is not an object");
         }
         evalArgs(args, path, fn, false);
+        recordThrowSite(path);
         return switch (method) {
             case "keys" -> new FreshArrayRef(new ValueRef(definite(TapstateType.STRING), null, null, null, NullKind.NONE), false);
             case "values", "entries" -> new ValueRef(definite(TapstateType.ARRAY), null, null, null, NullKind.NONE);
@@ -3234,6 +3342,7 @@ public final class JsOutputAnalysis {
 
     private Binding evalValueMethodCall(Binding receiver, String method, List<Expression> args, Path path, Function fn) {
         var argVals = evalArgs(args, path, fn, SPREAD_RECEIVER_METHODS.contains(method));
+        recordThrowSite(path);
         Binding cbRet = null;
         if (CALLBACK_METHODS.contains(method)) {
             cbRet = invokeCallbackArg(receiver, method, argVals, 0, path, !OPTIONAL_CALLBACK_ARG_METHODS.contains(method));
@@ -3264,9 +3373,9 @@ public final class JsOutputAnalysis {
                 case "split" -> new FreshArrayRef(new ValueRef(definite(TapstateType.STRING), null, null, null, NullKind.NONE), false);
                 case "map", M_FLAT_MAP -> new FreshArrayRef(cbRet == null ? UNKNOWN_VAL : cbRet, false);
                 case "toSpliced" -> {
-                    Binding alias = elementOf(receiver);
-                    for (int i = 2; i < argVals.size(); i++) alias = joinBinding(alias, argVals.get(i));
-                    yield new FreshArrayRef(alias, false);
+                    Binding alias = receiver instanceof FreshArrayRef fa && fa.definitelyEmpty ? null : elementOf(receiver);
+                    for (int i = 2; i < argVals.size(); i++) alias = joinArrayElement(alias, argVals.get(i));
+                    yield new FreshArrayRef(alias, false, alias == null);
                 }
                 default -> new FreshArrayRef(elementOf(receiver), false);
             };
@@ -3296,7 +3405,7 @@ public final class JsOutputAnalysis {
                 if (start < end) arr.definitelyEmpty = false;
                 for (int i = start; i < end; i++) {
                     var v = argVals.get(i);
-                    arr.elementAlias = arr.elementAlias == null ? v : joinBinding(arr.elementAlias, v);
+                    arr.elementAlias = joinArrayElement(arr.elementAlias, v);
                 }
             }
         } else {
@@ -3320,9 +3429,12 @@ public final class JsOutputAnalysis {
                 Binding alias = receiver instanceof FreshArrayRef fa && fa.definitelyEmpty ? null : elementOf(receiver);
                 for (var arg : argVals) {
                     Binding next = arg instanceof FreshArrayRef ? elementOf(arg) : arg;
-                    alias = alias == null ? next : joinBinding(alias, next);
+                    alias = joinArrayElement(alias, next);
                 }
                 return new FreshArrayRef(alias, false, alias == null);
+            }
+            if (receiver instanceof NestedFieldRef nested && argVals.stream().noneMatch(JsOutputAnalysis::hasLiveAlias)) {
+                return new NestedFieldRef(nested.image(), nested.rootField(), false, false, TapstateType.UNKNOWN);
             }
             return hasLiveAlias(receiver) || argVals.stream().anyMatch(JsOutputAnalysis::hasLiveAlias)
                     ? AMBIGUOUS_REF : UNKNOWN_VAL;
@@ -3408,7 +3520,9 @@ public final class JsOutputAnalysis {
             path.returnValue = null;
             path.deferredReturn = null;
 
+            pushCatchFloor();
             var results = walk(ref.node().getBody(), List.of(path), meta);
+            unwindCatchCall(prefix, topLevelScope, meta);
             Path joinedPath = null;
             for (var out : results) {
                 if (out.thrown) throw unsupported("uncaught throw in helper function");
@@ -3430,25 +3544,7 @@ public final class JsOutputAnalysis {
                 path.maxEmissions = joinedPath.maxEmissions;
             }
             var calleeFinalBindings = joinedPath != null ? joinedPath.bindings : path.bindings;
-            var restored = new HashMap<String, Binding>();
-            // Preserve enclosing synthetic keys untouched (with all in-place updates from fork/merge).
-            calleeFinalBindings.forEach((k, v) -> {
-                if (k.startsWith(":") && !k.startsWith(prefix)) {
-                    restored.put(k, v);
-                }
-            });
-            // Restore caller JS bindings; keep reassignments to captured outer variables made by closures.
-            calleeFinalBindings.forEach((k, stashed) -> {
-                if (!k.startsWith(prefix)) return;
-                String name = k.substring(prefix.length());
-                if (!topLevelScope && !meta.bindings().contains(name) && calleeFinalBindings.containsKey(name)) {
-                    restored.put(name, calleeFinalBindings.get(name));
-                } else {
-                    restored.put(name, stashed);
-                }
-            });
-            path.bindings.clear();
-            path.bindings.putAll(restored);
+            restoreCallerBindings(calleeFinalBindings, path.bindings, prefix, topLevelScope, meta);
             path.ended = savedEnded;
             path.broken = savedBroken;
             path.continued = savedContinued;
@@ -3460,6 +3556,29 @@ public final class JsOutputAnalysis {
             popLexicalScope(calleeScope);
             callDepth--;
         }
+    }
+
+    private static void restoreCallerBindings(Map<String, Binding> source, Map<String, Binding> target,
+            String prefix, boolean topLevelScope, Function meta) {
+        var restored = new HashMap<String, Binding>();
+        // Preserve enclosing synthetic keys untouched (with all in-place updates from fork/merge).
+        source.forEach((k, v) -> {
+            if (k.startsWith(":") && !k.startsWith(prefix)) {
+                restored.put(k, v);
+            }
+        });
+        // Restore caller JS bindings; keep reassignments to captured outer variables made by closures.
+        source.forEach((k, stashed) -> {
+            if (!k.startsWith(prefix)) return;
+            String name = k.substring(prefix.length());
+            if (!topLevelScope && !meta.bindings().contains(name) && source.containsKey(name)) {
+                restored.put(name, source.get(name));
+            } else {
+                restored.put(name, stashed);
+            }
+        });
+        target.clear();
+        target.putAll(restored);
     }
 
     private boolean isShadowed(String name, Path path, Function fn) {
@@ -3639,34 +3758,33 @@ public final class JsOutputAnalysis {
         return Truth.UNKNOWN;
     }
 
-    private DeferredReturn captureEmit(Expression expr, Path path, Function fn) {
+    private Binding captureEmit(Expression expr, Path path, Function fn) {
         expr = unwrap(expr);
         if (expr instanceof IdentNode id && path.bindings.get(id.getName()) instanceof RecordRef) {
-            return new DeferredReturn(true, null, null);
+            return RECORD_REF;
         }
         if (expr instanceof ObjectNode recordNode) {
-            var parsed = parseRecordLiteral(recordNode, path, fn, true);
-            return new DeferredReturn(false, parsed.before, parsed.after);
+            return parseRecordLiteral(recordNode, path, fn, true);
         }
         var evaluated = eval(expr, path, fn);
         if (evaluated instanceof RecordRef) {
-            return new DeferredReturn(true, null, null);
+            return RECORD_REF;
         }
         if (evaluated instanceof RecordCopyRef copyRef && copyRef.validMetadata) {
-            return new DeferredReturn(false,
-                    copyRef.before == null ? NULL_VAL : copyRef.before,
-                    copyRef.after == null ? NULL_VAL : copyRef.after);
+            return copyRef;
         }
         throw unsupported("unsupported returned or emitted record");
     }
 
-    private void emitDeferred(DeferredReturn deferred, Path path) {
-        if (deferred.recordRef()) {
+    private void emitDeferred(Binding deferred, Path path) {
+        if (deferred instanceof RecordRef) {
             before.add(path.before);
             after.add(path.after);
+        } else if (deferred instanceof RecordCopyRef copyRef && copyRef.validMetadata) {
+            before.add(toImageShape(copyRef.before == null ? NULL_VAL : copyRef.before, path));
+            after.add(toImageShape(copyRef.after == null ? NULL_VAL : copyRef.after, path));
         } else {
-            before.add(toImageShape(deferred.before(), path));
-            after.add(toImageShape(deferred.after(), path));
+            throw unsupported("unsupported returned or emitted record");
         }
         path.minEmissions++;
         path.maxEmissions++;
@@ -3769,6 +3887,7 @@ public final class JsOutputAnalysis {
             if (isCoercionRisk(valBinding)) throw unsupported("dynamic function or ambiguous property on object");
             if (invalidateOnDynamic) shape.invalidate();
             else shape.dropRetainedAndOpen();
+            widenOpenRefs(shape.aliases, refProps, false);
             if (isTrackedPropValue(valBinding)) refProps.put("*", AMBIGUOUS_REF);
             return;
         }

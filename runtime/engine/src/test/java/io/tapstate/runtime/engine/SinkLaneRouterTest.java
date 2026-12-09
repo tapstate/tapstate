@@ -90,6 +90,43 @@ class SinkLaneRouterTest {
         }
     }
 
+    @Test
+    void nonUniqueMatchFieldStreamsBypassLaneClaimsWhileUniquePeersStayCoordinated() throws Exception {
+        var uniqueTarget = new SinkTarget("orders", List.of("order_no"), SinkTarget.MatchMode.COORDINATED_UNIQUE);
+        var nonUniqueTarget = new SinkTarget("events", List.of("tag"), SinkTarget.MatchMode.NON_UNIQUE);
+        var uniqueConstraints = new TargetKeyConstraints(List.of(List.of("order_no")), true, false,
+                Map.of("order_no", TapstateType.INT64), true);
+        var mixedTargets = Map.of("orders", uniqueTarget, "events", nonUniqueTarget);
+        var evidence = Map.of("orders", uniqueConstraints, "events", TargetKeyConstraints.unknown());
+        var claims = SinkLaneClaims.prepare("copy", mixedTargets, evidence);
+        assertThat(claims).containsOnlyKeys("orders");
+
+        // Sharing the exact same physical table between a unique stream and a non-unique stream is rejected.
+        var conflicting = Map.of(
+                "orders", new SinkTarget("shared_tbl", List.of("order_no"), SinkTarget.MatchMode.COORDINATED_UNIQUE),
+                "events", new SinkTarget("shared_tbl", List.of("tag"), SinkTarget.MatchMode.NON_UNIQUE));
+        assertThatThrownBy(() -> SinkLaneClaims.prepare("copy", conflicting, evidence))
+                .isInstanceOfSatisfying(TapstateException.class,
+                        error -> assertThat(error.code()).isEqualTo(EngineError.TARGET_KEY_ORDER_UNKNOWN));
+
+        try (var f = fixture(mixedTargets, evidence, 16)) {
+            var nonUniqueMissingOldTag = Envelope.update(1, "events",
+                    Map.of("id", 7), Map.of("id", 7, "tag", "new"), null);
+            var uniqueMove = Envelope.update(2, "orders",
+                    Map.of("order_no", 1L), Map.of("order_no", 2L), null);
+            f.router.process(0, new TestInbox(List.of(nonUniqueMissingOldTag, uniqueMove)));
+            var emitted = f.drain(SinkRouter.BY_KEY);
+            assertThat(emitted).hasSize(3);
+            assertThat(emitted.get(0)).isSameAs(nonUniqueMissingOldTag);
+            f.ack((SinkLaneCommand.Fence) emitted.get(1));
+            f.ack((SinkLaneCommand.Fence) emitted.get(2));
+            var applied = f.onlyMove();
+            assertThat(applied.row()).isSameAs(uniqueMove);
+            f.ack(applied);
+            assertThat(f.router.complete()).isTrue();
+        }
+    }
+
     @ParameterizedTest
     @ValueSource(booleans = {true, false})
     void aCompositeKeyMoveWaitsForBothSecondaryOwnersWhileTheOtherTenantContinues(boolean emailFirst) throws Exception {

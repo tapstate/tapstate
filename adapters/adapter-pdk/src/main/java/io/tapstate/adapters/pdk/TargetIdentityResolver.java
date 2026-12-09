@@ -44,10 +44,13 @@ public final class TargetIdentityResolver {
                 index.fields().stream().map(rename).toList(), index.unique(), index.constrainsEveryRow())).toList();
         List<String> matchFields = input.matchFields() == null ? null
                 : input.matchFields().stream().map(rename).toList();
+        boolean nonUniqueMatch = input.matchFields() != null && !input.uniqueMatchKey();
         return new TargetIdentityPlan(TargetIdentityPlan.AUTOMATIC, "generated-target-identity",
                 new TargetTable(input.name(), fields, indexes, null, matchFields, input.matchOriginHash(),
                         input.uniqueMatchKey(), input.createMatchIndex()),
-                field, preserved, projectedKey, !facts.flexibleColumns(), facts.flexibleColumns());
+                field, preserved, projectedKey,
+                !nonUniqueMatch && !facts.flexibleColumns(),
+                !nonUniqueMatch && facts.flexibleColumns());
     }
 
     /** Reconciles actual destination contracts while leaving unused expansion settings alone. */
@@ -99,24 +102,27 @@ public final class TargetIdentityResolver {
 
     private static String matchingProblem(TargetTable input, TargetIdentityFacts facts,
             String field, String preserved, List<String> projectedKey) {
+        boolean nonUniqueMatch = input.matchFields() != null && !input.uniqueMatchKey();
         if (facts.exists() && !facts.flexibleColumns()
                 && !facts.columns().containsAll(projectedKey)) {
             return "target-columns-missing";
         }
-        if (!facts.nullsCompareEqual()
+        if (!nonUniqueMatch && !facts.nullsCompareEqual()
                 && projectedKey.stream().anyMatch(facts.nullableColumns()::contains)) {
             return "nullable-key-not-unique";
         }
         if (facts.opaqueUniqueConstraints()) {
             return OTHER_UNIQUE_CONSTRAINT;
         }
-        Set<String> keySet = Set.copyOf(projectedKey);
-        boolean indexed = facts.uniqueKeys().stream().anyMatch(key -> Set.copyOf(key).equals(keySet));
-        if (!indexed && !facts.mayPrepareLogicalIndex()) {
-            return "logical-key-index-missing";
-        }
-        if (facts.exists() && !facts.flexibleColumns() && !losslessKey(input, facts, field, preserved)) {
-            return "key-representation-unsupported";
+        if (!nonUniqueMatch) {
+            Set<String> keySet = Set.copyOf(projectedKey);
+            boolean indexed = facts.uniqueKeys().stream().anyMatch(key -> Set.copyOf(key).equals(keySet));
+            if (!indexed && !facts.mayPrepareLogicalIndex()) {
+                return "logical-key-index-missing";
+            }
+            if (facts.exists() && !facts.flexibleColumns() && !losslessKey(input, facts, field, preserved)) {
+                return "key-representation-unsupported";
+            }
         }
         for (List<String> unique : facts.uniqueKeys()) {
             if (!unique.contains(field) && !unique.containsAll(projectedKey)) {

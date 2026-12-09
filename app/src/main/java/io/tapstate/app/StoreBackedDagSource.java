@@ -1148,6 +1148,8 @@ final class StoreBackedDagSource implements DagSource {
             }
         }
         var inferredNestPeers = new HashSet<MatchTarget>();
+        var missingInferredPrior = new ArrayList<MatchTarget>();
+        var retainedInferredPrior = new ArrayList<MatchTarget>();
         boolean anyUniqueExplicit = false;
         // One Nest emission carries the old image for all writers, including peers using the
         // inferred root identity. Bind them to the same conditional move and recovery protocol
@@ -1176,16 +1178,25 @@ final class StoreBackedDagSource implements DagSource {
                     if (keyless != null) throw io.tapstate.core.dsl.WriteKeyRules.noKey(keyless.table(), keyless.artifactId());
                     continue;
                 }
+                boolean inferredNestPeer = fields.isEmpty();
                 // Row identity on one stream cannot prove uniqueness over another writer or stream.
                 // When uniqueness across the physical table is unproven, treat the target as non-unique.
                 boolean tableShared = shared.getOrDefault(node, Set.of()).contains(table);
                 boolean multiStreamTable = tableStreamCounts.getOrDefault(table, 0) > 1;
                 var prior = retainedForNode.get(table);
+                var matchTarget = new MatchTarget(node, table);
                 if (!retainedTargets.isEmpty() && prior == null) {
-                    throw unverifiedSelection(pipeline.id(), node, table);
+                    if (inferredNestPeer && !inspectInferredNest) {
+                        missingInferredPrior.add(matchTarget);
+                    } else {
+                        throw unverifiedSelection(pipeline.id(), node, table);
+                    }
                 }
                 if (prior != null) {
                     matchedRetained.add(table);
+                    if (inferredNestPeer) {
+                        retainedInferredPrior.add(matchTarget);
+                    }
                 }
                 if (plan.diagnostic() != null) throw MatchFieldsRules.unavailableOutput(node, table, plan.diagnostic());
                 var producer = plan.derive().get();
@@ -1193,10 +1204,9 @@ final class StoreBackedDagSource implements DagSource {
                 var evidence = producer.output().evidence();
                 boolean provenUnique = MatchFieldsRules.validateOutput(node, table, ordered, evidence);
                 boolean keyUnique = provenUnique && !tableShared && !multiStreamTable;
-                var matchTarget = new MatchTarget(node, table);
                 String hash = matchOriginHash(node, table, ordered, evidence, streams.owners().get(stream), resources, keyUnique);
                 // A later explicit selection of the same columns still needs a verified cutoff.
-                if (fields.isEmpty()) {
+                if (inferredNestPeer) {
                     hash = CanonicalHash.ofText("nest-inferred-v1/" + hash);
                     inferredNestPeers.add(matchTarget);
                 } else if (keyUnique) {
@@ -1218,8 +1228,15 @@ final class StoreBackedDagSource implements DagSource {
             }
         }
         if (nested && !inspectInferredNest && !anyUniqueExplicit) {
+            if (!retainedInferredPrior.isEmpty()) {
+                var first = retainedInferredPrior.getFirst();
+                throw unverifiedSelection(pipeline.id(), first.node(), first.table());
+            }
             keys.keySet().removeAll(inferredNestPeers);
             sourceColumns.clear();
+        } else if (!missingInferredPrior.isEmpty()) {
+            var first = missingInferredPrior.getFirst();
+            throw unverifiedSelection(pipeline.id(), first.node(), first.table());
         }
         boolean coordinated = keys.values().stream().anyMatch(VerifiedKey::unique);
         return new VerifiedMatchPlan(Map.copyOf(verified), Map.copyOf(keys), Set.copyOf(sourceColumns), coordinated);
@@ -1612,9 +1629,10 @@ final class StoreBackedDagSource implements DagSource {
         TerminalTargets viewing = terminalTargets(pipelineId, pipeline,
                 pipeline.view() instanceof ViewBlock.Inline view ? FromClause.list(view.from()) : null,
                 bySourceTable, assembled, sourceVertices, sourceColumns, Map.of());
+        Map<String, String> sourceIds = sourceIdByTable(pipeline, sourceVertices);
         requireFactKeyPublishedWhereAWriteMatchesOnIt(pipeline, compiledJoins, serving.streams());
         requirePublishedIdentityWhereAWriteMatchesOnIt(
-                pipeline, bySourceTable, assembled, serving.targets(), serving.streams());
+                pipeline, bySourceTable, assembled, serving.targets(), serving.landing(), sourceIds);
         Map<String, TargetTable> targets = serving.targets();
         Map<String, TargetTable> viewTargets = viewing.targets();
         Set<String> serveLanding = serving.landing();
@@ -3103,20 +3121,29 @@ final class StoreBackedDagSource implements DagSource {
      */
     private static void requirePublishedIdentityWhereAWriteMatchesOnIt(
             PipelineResource pipeline, Map<String, TargetTable> bySourceTable,
-            Map<String, TargetTable> assembled, Map<String, TargetTable> published, Set<String> streams) {
-        if (!matchesOnAKey(pipeline)) {
+            Map<String, TargetTable> assembled, Map<String, TargetTable> published,
+            Set<String> landing, Map<String, String> sourceIdByTable) {
+        if (!(pipeline.serve() instanceof ServeBlock.Inline serve) || serve.sync() == null) {
             return;
         }
-        for (String stream : streams) {
-            TargetTable base = assembled.getOrDefault(stream, bySourceTable.get(stream));
-            TargetTable target = published.get(stream);
-            if (base == null || target == null) {
+        for (SyncElement sync : serve.sync()) {
+            if (sync.writeMode() != null
+                    && sync.writeMode() != io.tapstate.core.model.WriteMode.UPSERT) {
                 continue;
             }
-            if (base.fields().stream().anyMatch(TargetField::primaryKey)
-                    && target.fields().stream().noneMatch(TargetField::primaryKey)) {
-                throw new TapstateException(ActuationError.SYNC_OUTPUT_IDENTITY_UNRESOLVED,
-                        Map.of("pipeline", pipeline.id(), "stream", stream), null);
+            Map<String, TargetTable> effective =
+                    TargetModelResolver.syncTargets(published, landing, sync, sourceIdByTable);
+            for (String stream : landing) {
+                TargetTable base = assembled.getOrDefault(stream, bySourceTable.get(stream));
+                TargetTable target = effective.get(stream);
+                if (base == null || target == null) {
+                    continue;
+                }
+                if (base.fields().stream().anyMatch(TargetField::primaryKey)
+                        && target.writeKey().isEmpty()) {
+                    throw new TapstateException(ActuationError.SYNC_OUTPUT_IDENTITY_UNRESOLVED,
+                            Map.of("pipeline", pipeline.id(), "stream", stream), null);
+                }
             }
         }
     }
