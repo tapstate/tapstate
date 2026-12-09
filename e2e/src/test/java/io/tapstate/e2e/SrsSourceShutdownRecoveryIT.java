@@ -21,6 +21,8 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import org.bson.Document;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class SrsSourceShutdownRecoveryIT {
     private static final Duration WAIT = Duration.ofSeconds(75);
@@ -97,8 +99,9 @@ class SrsSourceShutdownRecoveryIT {
         }
     }
 
-    @Test
-    void clearThenCorrectARefusedDirectSourceStartsInTheClearedGeneration() {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void clearThenCorrectARefusedDirectSourceStartsInTheClearedGeneration(boolean refuseAnotherStart) {
         DockerGate.require();
         RealConnectorGate.require("mongodb");
         String flow = "correct_cleared_source_mode";
@@ -141,6 +144,19 @@ class SrsSourceShutdownRecoveryIT {
                         && current != null && current.get("pipelineScope", Document.class)
                                 .getLong("stateGeneration") == previousGeneration + 1;
             }, () -> control.state(flow) + " " + control.failure(flow));
+            if (refuseAnotherStart) {
+                control.lifecycle(flow, LifecycleVerb.START);
+                Await.until("an extra direct attempt to fail before opening a writer", WAIT,
+                        () -> control.state(flow).filter(PipelineState.FAILED::equals).isPresent()
+                                && control.failureCode(flow).filter("TS0350018"::equals).isPresent(),
+                        () -> control.failure(flow).toString());
+                control.stop(flow, false);
+                Await.until("the keeping stop to settle in the fresh generation", WAIT,
+                        () -> control.state(flow).filter(PipelineState.STOPPED::equals).isPresent(),
+                        () -> control.failure(flow).toString());
+                assertThat(claims.find(pipelineClaim).first().get("pipelineScope", Document.class).getLong("stateGeneration"))
+                        .isEqualTo(previousGeneration + 1);
+            }
             fixture.workspace.put("corrected.tap.yml", authored.replace("srs: false", "srs: true"));
             control.apply(fixture.workspace);
             control.lifecycle(flow, LifecycleVerb.START);

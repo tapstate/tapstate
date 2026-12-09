@@ -110,8 +110,7 @@ final class MongoSrsRouteHandoffs {
         if (!originalDirect.keySet().containsAll(changed) || claim.containsKey(MongoPipelineSourcePreparations.ROUTE_HISTORY))
             return false;
         var preparationId = claim.get("pipelinePreparation", Document.class).getString("preparationId");
-        if (!MongoCachePipelineRebuilds.firstExecutionOfClearedGeneration(claim, pipeline, preparationId, state, execution))
-            return false;
+        if (!MongoCachePipelineRebuilds.requirePriorMarker(claim, pipeline, preparationId, state)) return false;
         for (String source : changed) {
             var capture = captures.get(source);
             if (capture == null || capture.preparation().mode() != CapturePreparation.Mode.SHARED_SRS
