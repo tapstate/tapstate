@@ -480,7 +480,7 @@ class BenchmarkRunIT {
             evidence.result.put("effective_input_rows", rowCounts);
             var generator = new MongoWorkloadGenerator(sourceDb, recipe, text(evidence.request, "run_id"), 32);
             if (Boolean.getBoolean("tapstate.benchmarks.cdc-pacing-trace")
-                    && text(definition, "id").equals("nest.backlog.basic.standard")
+                    && text(definition, "id").equals("js.backlog.basic.standard")
                     && generator.enablePacedBulkWrites()) {
                 evidence.result.put("source_pacing_protocol", MongoWorkloadGenerator.PACED_BULK_PROTOCOL);
             }
