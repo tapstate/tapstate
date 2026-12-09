@@ -19,10 +19,18 @@ final class AlertManagement implements AlertControlDispatcher {
     private final java.util.function.Supplier<PipelineAlertRuntime.Services> services;
     private final java.util.function.Function<CredentialAuthentication,AlertStore.Access> access;
     private final java.util.function.Supplier<PipelineAlertRuntime.Health> health;
+    private final java.util.function.Supplier<Map<String, Object>> cacheRtt;
     private final AlarmKey.Scope scope;private final AlertChannelPolicy.Deployment deployment;private final Clock clock;private final AuditGate audit;
     AlertManagement(java.util.function.Supplier<PipelineAlertRuntime.Services> services,java.util.function.Function<CredentialAuthentication,AlertStore.Access> access,
             java.util.function.Supplier<PipelineAlertRuntime.Health> health,AlarmKey.Scope scope,AlertChannelPolicy.Deployment deployment,Clock clock,AuditGate audit){
+        this(services, access, health, scope, deployment, clock, audit, Map::of);
+    }
+
+    AlertManagement(java.util.function.Supplier<PipelineAlertRuntime.Services> services,java.util.function.Function<CredentialAuthentication,AlertStore.Access> access,
+            java.util.function.Supplier<PipelineAlertRuntime.Health> health,AlarmKey.Scope scope,AlertChannelPolicy.Deployment deployment,Clock clock,AuditGate audit,
+            java.util.function.Supplier<Map<String, Object>> cacheRtt){
         this.services=services;this.access=access;this.health=health;this.scope=scope;this.deployment=deployment;this.clock=clock;this.audit=audit;
+        this.cacheRtt=cacheRtt;
     }
     @Override public Map<String,Object> dispatch(String operation,CredentialAuthentication caller,Map<String,Object> input){
         return dispatch(operation,caller,input,Locale.ENGLISH);
@@ -72,6 +80,7 @@ final class AlertManagement implements AlertControlDispatcher {
                 var descriptor=resolved.catalog().types().stream().filter(t->t.id().equals(key.typeId())).findFirst();
                 descriptor.ifPresent(t->{var description=resolved.descriptions().describe(t,locale);m.put("condition",description.condition());m.put("recovery",description.recovery());m.put("guidance",description.guidance());});
                 m.put("thresholds",store.originalRule(rule,reads).map(AlertConfiguration.Rule::parameters).orElse(null));
+                if (CacheRtt.TYPE.equals(key.typeId())) m.put("cacheRtt", CacheRttEvidence.read(e));
                 m.put("durationSeconds",Duration.between(e.value().firedAt(),e.value().endedAt()==null?clock.instant():e.value().endedAt()).toSeconds());
                 m.put("basis",map("typeId",key.typeId(),"quality",current?h.value().snapshot().quality().name():"HISTORICAL", "observedAt",instant(observed),"triggerForSeconds",rule.triggerFor().toSeconds(),"recoverForSeconds",rule.resolveFor().toSeconds()));return m;
             }
@@ -83,7 +92,10 @@ final class AlertManagement implements AlertControlDispatcher {
                 return map("rows",rows,"isolated",p.isolatedRecords(),"nextCursor",p.nextId()==null?null:cursorToken("deliveries:"+filter,map("after",p.nextId())));
             }
             case "alert.health": {
-                fields(input);var h=health.get();return map("deployment",deployment.name(),"degraded",h.degraded(),"closed",h.closed(),"rejected",h.rejected(),"code",h.code(),"parameters",h.parameters(),"queuedInputs",h.queuedInputs(),"coverage",resolved.catalog().types().stream().filter(t->resolved.providers().contains(t.providerId())).map(AlarmTypeCatalog.Type::id).toList(),"queuedBytes",h.queuedBytes(),"evaluationLagMillis",h.evaluationLagMillis(),"lastEvaluatedAt",instant(h.lastEvaluatedAt()),"maintenance",h.maintenance(),"cleanupAvailable",Boolean.TRUE.equals(h.maintenance().get("available")),"refreshedAt",instant(clock.instant()));
+                fields(input);var h=health.get();var result=map("deployment",deployment.name(),"degraded",h.degraded(),"closed",h.closed(),"rejected",h.rejected(),"code",h.code(),"parameters",h.parameters(),"queuedInputs",h.queuedInputs(),"coverage",resolved.catalog().types().stream().filter(t->resolved.providers().contains(t.providerId())).map(AlarmTypeCatalog.Type::id).toList(),"queuedBytes",h.queuedBytes(),"evaluationLagMillis",h.evaluationLagMillis(),"lastEvaluatedAt",instant(h.lastEvaluatedAt()),"maintenance",h.maintenance(),"cleanupAvailable",Boolean.TRUE.equals(h.maintenance().get("available")),"refreshedAt",instant(clock.instant()));
+                var latest = cacheRtt.get();
+                if (!latest.isEmpty()) result.put("cacheRtt", latest);
+                return result;
             }
             case "alert.configuration.list":return listConfiguration(input, limit, store, access, author);
             case "alert.configuration.save", "alert.configuration.retire":return AlertAuthoring.project(author.save(input,access,op.endsWith("retire")));
