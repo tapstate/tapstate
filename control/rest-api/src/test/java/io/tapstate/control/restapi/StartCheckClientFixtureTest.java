@@ -61,6 +61,21 @@ class StartCheckClientFixtureTest {
                 cdcReport(StartCheckReport.Outcome.READY, List.of(warning))));
         assertThat(fixture.get("cdcBlockedWithUnknown")).isEqualTo(JSON.valueToTree(
                 cdcReport(StartCheckReport.Outcome.BLOCKED, List.of(conflict, warning))));
+        var confirmation = StartCheckCode.TARGET_NOT_EMPTY;
+        var targetParams = Map.<String, Object>of("target", "lead", "connection", "views", "holding", "5 rows");
+        var answer = StartCheckCode.KEEP_EXISTING_ROWS;
+        var question = new StartCheckReport.Finding("target-not-empty/views/lead", "target-not-empty",
+                new StartCheckReport.Subject("TARGET", "views/lead", "lead", "view lead (views)"),
+                StartFinding.Behavior.CONFIRM, StartFinding.Evaluation.COMPLETE, confirmation.code(),
+                targetParams, TEXT.renderText(confirmation, targetParams),
+                List.of(new StartCheckReport.Action("keep", StartAction.ACKNOWLEDGE, false, answer.code(),
+                        TEXT.renderText(answer, Map.of("target", "lead")), List.of())));
+        var mixed = new StartCheckReport("orders_flow", StartIntent.START, "0".repeat(64), "2026-12-09T00:00:00Z",
+                StartCheckReport.Outcome.NEEDS_CONFIRMATION,
+                List.of(new StartCheckReport.PlanEntry("lead", new StartCheckReport.Target("views", "lead"),
+                        StartLoad.FULL_LOAD, "append")),
+                List.of(question, warning));
+        assertThat(fixture.get("cdcWarningWithConfirmation")).isEqualTo(JSON.valueToTree(mixed));
     }
 
     @Test

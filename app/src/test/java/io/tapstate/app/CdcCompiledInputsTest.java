@@ -52,6 +52,24 @@ class CdcCompiledInputsTest {
     }
 
     @Test
+    void anUnprovenPredicateCannotTurnMissingImagesIntoAHardRefusal() {
+        var subjects = compile("""
+                transforms:
+                  - { id: guarded, type: filter, from: orders, expr: "after.category == after.category" }
+                serve:
+                  from: guarded
+                  sync: [{ source: sink }]
+                """);
+        assertThat(subjects).singleElement().satisfies(input -> {
+            assertThat(input.requirement().pathEvidence()).isEqualTo(CdcStartEvidence.PathEvidence.UNKNOWN);
+            assertThat(CdcStartEvidence.evaluate(input.requirement().requirement(), input.requirement().pathEvidence(),
+                    false, CdcEventCapability.Emission.UNKNOWN,
+                    new CdcEventCapability(CdcEventCapability.Emission.SUPPORTED, CdcEventCapability.BeforeImage.NONE)))
+                    .isEqualTo(CdcStartEvidence.Decision.WARN);
+        });
+    }
+
+    @Test
     void softDeleteNeedsTheSourceRowIdentityAndDefaultSyncDoesNotAddAnUpdateRequirement() {
         var subjects = compile("""
                 transforms:
@@ -65,6 +83,27 @@ class CdcCompiledInputsTest {
             assertThat(input.requirement().path()).isEqualTo("id");
             assertThat(input.requirement().requirement()).isEqualTo(CdcStartEvidence.Requirement.OLD_COLUMNS);
         });
+    }
+
+    @Test
+    void defaultKeyedSyncNeedsOldIdentityOnlyForDelete() {
+        assertThat(compile("""
+                serve:
+                  from: orders
+                  sync: [{ source: sink, write_mode: upsert }]
+                """)).singleElement().satisfies(input -> {
+            assertThat(input.requirement().event()).isEqualTo(Op.DELETE);
+            assertThat(input.requirement().path()).isEqualTo("id");
+        });
+    }
+
+    @Test
+    void appendSyncDoesNotRequireOldIdentity() {
+        assertThat(compile("""
+                serve:
+                  from: orders
+                  sync: [{ source: sink, write_mode: append }]
+                """)).isEmpty();
     }
 
     private List<StoreBackedDagSource.CdcStartInput> compile(String body) {
@@ -89,7 +128,7 @@ class CdcCompiledInputsTest {
                 """ + body);
         var scope = new PipelineIntentScope("cluster", 1, "cache", pipeline.id(), 1);
         var table = new SourceTable("orders",
-                List.of(new SourceField("id", "integer"), new SourceField("category", "string")),
+                List.of(new SourceField("id", "integer"), new SourceField("category", "string", io.tapstate.core.common.TapstateType.STRING)),
                 List.of("id"), List.of());
         var reader = new StoreBackedDagSource(stores, NestSettings.defaults(), stores.artifacts());
         return reader.cdcStartInputs(pipeline, stores.artifacts(), ignored -> new SourceModel(List.of(table)), scope);

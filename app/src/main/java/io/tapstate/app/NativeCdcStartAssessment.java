@@ -154,7 +154,7 @@ final class NativeCdcStartAssessment {
                             ? Map.of() : srs.log().activeCdcCapabilities(ring, epoch);
                     var assessed = new ArrayList<StartFinding>();
                     for (int index = 0; index < selectedInputs.size(); index++) {
-                        assessReplay(selectedInputs.get(index), history.get(index), tail).ifPresent(assessed::add);
+                        assessReplay(selectedInputs.get(index), history.get(index), tail, window).ifPresent(assessed::add);
                     }
                     return List.copyOf(assessed);
                 }));
@@ -223,7 +223,8 @@ final class NativeCdcStartAssessment {
     }
 
     private static Optional<StartFinding> assessReplay(StoreBackedDagSource.CdcStartInput input,
-            CdcStartEvidence.Replay history, Map<io.tapstate.core.event.Op, CdcEventCapability> tail) {
+            CdcStartEvidence.Replay history, Map<io.tapstate.core.event.Op, CdcEventCapability> tail,
+            CdcStartReplay.Window window) {
         if (history.decision() == CdcStartEvidence.Decision.BLOCK) return Optional.of(finding(input, true, history));
         var requirement = input.requirement();
         var active = CdcStartEvidence.evaluate(requirement.requirement(), requirement.pathEvidence(),
@@ -231,7 +232,12 @@ final class NativeCdcStartAssessment {
                 tail.getOrDefault(requirement.event(), CdcEventCapability.UNKNOWN));
         if (active == CdcStartEvidence.Decision.BLOCK) return Optional.of(finding(input, true, null));
         if (active == CdcStartEvidence.Decision.WARN || history.decision() == CdcStartEvidence.Decision.WARN) {
-            return Optional.of(finding(input, false, history.decision() == CdcStartEvidence.Decision.WARN ? history : null));
+            var original = finding(input, false, history.decision() == CdcStartEvidence.Decision.WARN ? history : null);
+            var params = new LinkedHashMap<>(original.params());
+            params.put("doneThrough", window.doneThrough());
+            params.put("latestSequence", window.largestSequence());
+            return Optional.of(new StartFinding(original.check(), original.subject(), original.behavior(), original.evaluation(),
+                    original.code(), params, original.actions()));
         }
         return Optional.empty();
     }

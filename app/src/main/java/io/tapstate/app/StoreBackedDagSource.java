@@ -5328,7 +5328,9 @@ final class StoreBackedDagSource implements DagSource {
         var transforms = expanded.transforms() == null ? List.<Step>of() : expanded.transforms();
         var serve = expanded.serve() instanceof ServeBlock.Inline inlineServe ? inlineServe : null;
         boolean explicitMatch = serve != null && serve.sync() != null && serve.sync().stream().anyMatch(SyncElement::hasMatchFields);
-        if (expanded.view() == null && !explicitMatch && transforms.stream().noneMatch(step ->
+        boolean keyedSync = serve != null && serve.sync() != null
+                && serve.sync().stream().anyMatch(sink -> writeMode(sink.writeMode()) == WriteMode.UPSERT);
+        if (expanded.view() == null && !keyedSync && transforms.stream().noneMatch(step ->
                 step instanceof Step.Inline inline && (inline.body() instanceof TransformBody.Unwind
                         || inline.body() instanceof TransformBody.Nest
                         || inline.body() instanceof TransformBody.Aggregate
@@ -5354,16 +5356,18 @@ final class StoreBackedDagSource implements DagSource {
                     return table != null && !table.primaryKey().isEmpty()
                             && table.requiredUniqueKeys().stream().anyMatch(key -> !table.primaryKey().containsAll(key));
                 }));
-        if (expanded.view() instanceof ViewBlock.Inline view) {
+        if (expanded.view() instanceof ViewBlock.Inline view && writeMode(view.writeMode()) == WriteMode.UPSERT) {
             var feed = producers.apply(view.from());
-            if (!feed.isEmpty() && feed.stream().allMatch(vertices::containsKey)
-                    && requireKeyIsTheFeedIdentity(expanded, view, read.sourceTargets(vertices), sourceStreamsById(vertices))) {
+            if (!feed.isEmpty() && feed.stream().allMatch(vertices::containsKey)) {
+                boolean alternate = requireKeyIsTheFeedIdentity(expanded, view, read.sourceTargets(vertices), sourceStreamsById(vertices));
                 for (String stream : feed) {
-                    for (Op event : List.of(Op.UPDATE, Op.DELETE)) {
-                        requirements.add(new CdcUnwindRequirements.Subject(stream, view.id(), event, view.primaryKey(),
-                                io.tapstate.control.core.CdcStartEvidence.Requirement.OLD_COLUMNS,
-                                io.tapstate.control.core.CdcStartEvidence.PathEvidence.AVAILABLE));
+                    var table = read.tableForVertex(vertices.get(stream));
+                    if (table == null || view.primaryKey() == null) continue;
+                    var key = List.of(view.primaryKey());
+                    if (alternate || table.primaryKey().equals(key)) {
+                        requirements.add(oldColumns(stream, view.id(), Op.DELETE, key, true));
                     }
+                    if (alternate) requirements.add(oldColumns(stream, view.id(), Op.UPDATE, key, true));
                 }
             }
         }
@@ -5379,8 +5383,8 @@ final class StoreBackedDagSource implements DagSource {
         var match = explicitMatch && supportsSelectedKeys(expanded, serve)
                 && (scope.stateGeneration() == 1 || replacesPreviousTargets(expanded, serve))
                 ? read.startVerifiedMatchFields(expanded, captured) : VerifiedMatchPlan.EMPTY;
-        if (!match.keys().isEmpty()) {
-            read.addDirectMatchRequirements(expanded, serve, producers, vertices, match, requirements);
+        if (keyedSync) {
+            read.addDirectSinkRequirements(expanded, serve, producers, vertices, match, requirements);
         }
         boolean rootHistory = startsWithNest(expanded) && !match.keys().isEmpty();
         var retractingRoots = new LinkedHashSet<String>();
@@ -5412,7 +5416,7 @@ final class StoreBackedDagSource implements DagSource {
                 read.addJoinRequirements(step, join, producers, vertices, steps, requirements);
             }
             if (retractingRoots.contains(id)) {
-                read.addDirectRetractionRequirements(step, producers, vertices, requirements);
+                read.addDirectRetractionRequirements(step, producers, vertices, requirements, match.streams().keySet());
             }
             if (!(step.body() instanceof TransformBody.Nest nest)) continue;
             if (nestTables == null) nestTables = read.nestTablesByAlias(expanded, vertices);
@@ -5441,7 +5445,7 @@ final class StoreBackedDagSource implements DagSource {
         }
     }
 
-    private void addDirectMatchRequirements(PipelineResource pipeline, ServeBlock.Inline serve,
+    private void addDirectSinkRequirements(PipelineResource pipeline, ServeBlock.Inline serve,
             Function<FromRef, List<String>> producers, Map<String, SourceVertex> vertices, VerifiedMatchPlan match,
             List<CdcUnwindRequirements.Subject> requirements) {
         var owners = sourceIdByTable(pipeline, vertices);
@@ -5450,11 +5454,17 @@ final class StoreBackedDagSource implements DagSource {
                 var vertex = vertices.get(input);
                 if (vertex == null) continue;
                 var model = match.streams().get(vertex.stream());
-                if (model == null) continue;
                 var discovery = tableForVertex(vertex);
                 for (var sync : serve.sync()) {
-                    if (!sync.hasMatchFields()) continue;
+                    if (writeMode(sync.writeMode()) != WriteMode.UPSERT) continue;
                     String node = syncNodeId(sync);
+                    if (!sync.hasMatchFields()) {
+                        if (discovery != null && !discovery.primaryKey().isEmpty()) {
+                            requirements.add(oldColumns(input, node, Op.DELETE, discovery.primaryKey(), true));
+                        }
+                        continue;
+                    }
+                    if (model == null) continue;
                     var table = TargetModelResolver.renameForStream(vertex.stream(), model, sync.rename(), owners).name();
                     var key = match.keys().get(new MatchTarget(node, table));
                     if (key == null) continue;
@@ -5469,11 +5479,13 @@ final class StoreBackedDagSource implements DagSource {
     }
 
     private void addDirectRetractionRequirements(Step.Inline step, Function<FromRef, List<String>> producers,
-            Map<String, SourceVertex> vertices, List<CdcUnwindRequirements.Subject> requirements) {
+            Map<String, SourceVertex> vertices, List<CdcUnwindRequirements.Subject> requirements,
+            Set<String> verifiedMatching) {
         var filter = step.body() instanceof TransformBody.Filter value ? value : null;
         var projection = step.body() instanceof TransformBody.MapProjection value ? value : null;
         if (filter == null && projection == null) return;
         var predicate = filter == null ? null : RowExpressions.rowInputs(filter.expr());
+        String compared = filter == null ? null : RowExpressions.directStringComparisonColumn(filter.expr());
         for (var reference : refsOf(step.from())) {
             for (String stream : producers.apply(reference)) {
                 var vertex = vertices.get(stream);
@@ -5483,7 +5495,9 @@ final class StoreBackedDagSource implements DagSource {
                 if (predicate != null && !predicate.columns().isEmpty()) {
                     var fields = new LinkedHashSet<>(model.primaryKey());
                     fields.addAll(predicate.columns());
-                    if (predicate.supportsFilterReplay()) {
+                    boolean changingPredicate = compared != null && model.fields().stream().anyMatch(field ->
+                            compared.equals(field.name()) && field.type() == io.tapstate.core.common.TapstateType.STRING);
+                    if (predicate.supportsFilterReplay() && (changingPredicate || verifiedMatching.contains(vertex.stream()))) {
                         requirements.add(oldColumns(stream, step.id(), Op.UPDATE, List.copyOf(fields),
                                 model.primaryKey().containsAll(fields)));
                         if (predicate.requiresOriginalEvent()) {
