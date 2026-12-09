@@ -109,6 +109,7 @@ class MongoInitialCloudRecoveryTest {
         when(binding.bindingVersion()).thenReturn(1L);
         when(binding.defaultSourceId()).thenReturn("default-source");
         var scope = mock(CacheAuthScope.class);
+        when(scope.mode()).thenReturn(StorageBinding.Mode.CLOUD);
         when(scope.clusterId()).thenReturn("cluster-id");
 
         when(artifacts.getInTransaction(session, "default-source")).thenReturn(Optional.of(source));
