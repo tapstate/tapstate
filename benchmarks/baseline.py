@@ -45,7 +45,7 @@ def get_bytes(url):
                 token = None
             elif error.code in {403, 429}:
                 delay = rate_limit_wait(error, delay)
-                if delay > 3600:
+                if delay > 3601:
                     raise
             elif error.code not in {408, 500, 502, 503, 504}:
                 raise

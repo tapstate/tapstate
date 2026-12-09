@@ -72,6 +72,7 @@ jobs:
   eligibility:
     if: github.run_attempt == '1' && (github.event_name != 'workflow_dispatch' || inputs.review_pr == '')
     runs-on: ubuntu-24.04
+    timeout-minutes: 75
     permissions:
       contents: write
       actions: read
@@ -85,6 +86,8 @@ jobs:
       - id: check
         env:
           GH_TOKEN: ${{ github.token }}
+          PYTHONPATH: benchmarks
+          PERFORMANCE_GITHUB_READ_RETRY: 'true'
         run: |
           python3 - <<'PYTHON'
           from datetime import datetime
@@ -162,6 +165,7 @@ jobs:
         id: prepare
         env:
           GH_TOKEN: ${{ github.token }}
+          PERFORMANCE_GITHUB_READ_RETRY: 'true'
         run: |
           python3 -B benchmarks/actions_run.py \
             --workloads benchmarks/cases/formal-workloads.json \

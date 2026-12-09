@@ -58,6 +58,21 @@ class ActionsRunTest(unittest.TestCase):
         basic['event']='workflow_dispatch'
         self.assertEqual(actions_health.observations(now,[root],[],{},[basic])[0]['status'],'missing-basic')
 
+    def test_performance_lineage_uses_the_retry_enabled_read_and_keeps_404_semantics(self):
+        chain = actions_run.nightly_chain
+        repo = "example/repo"
+        suffix = "actions/runs/111/attempts/1"
+        url = f"https://api.github.com/repos/{repo}/{suffix}"
+        missing = HTTPError(url, 404, "Not found", None, None)
+        with patch.dict(os.environ, {"PERFORMANCE_GITHUB_READ_RETRY": "true"}), \
+                patch.object(baseline, "get_bytes", side_effect=[b'{"id":111}', missing]) as fetch, \
+                patch.object(chain.subprocess, "check_output", side_effect=AssertionError("One-shot read")):
+            self.assertEqual({"id": 111}, chain.api(repo, suffix))
+            with self.assertRaises(subprocess.CalledProcessError) as raised:
+                chain.api(repo, suffix)
+        self.assertTrue(chain.has_http_status(raised.exception, 404))
+        self.assertEqual([url, url], [call.args[0] for call in fetch.call_args_list])
+
     def test_run_inventory_reads_all_pages(self):
         page=[{'id':n} for n in range(100)]
         with patch.object(actions_watch,'api',side_effect=[{'workflow_runs':page},{'workflow_runs':[{'id':100}]}]) as query:
