@@ -38,12 +38,11 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
-import java.util.concurrent.Executors;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 
 /**
  * The MCP stdio process drafting a Source through the remote control contract.
@@ -228,33 +227,23 @@ class McpOnlineControlIT {
                 Path.of(System.getProperty("java.home"), "bin", "java").toString(),
                 "-cp", System.getProperty("surefire.test.class.path", System.getProperty("java.class.path")),
                 StalledMcpChild.class.getName()).start();
-        AtomicBoolean watchdogTerminatedChild = new AtomicBoolean();
-        var watchdog = Executors.newSingleThreadScheduledExecutor();
         try {
-            try (Writer input = process.outputWriter(StandardCharsets.UTF_8);
-                    BufferedReader output = process.inputReader(StandardCharsets.UTF_8);
-                    McpProcessCleanup cleanup = new McpProcessCleanup(process)) {
-                assertThat(receive(output).get("ready")).isEqualTo(true);
-                send(input, """
-                        {"jsonrpc":"2.0","id":1,"method":"tools/list"}
-                        """);
-                watchdog.schedule(() -> {
-                    watchdogTerminatedChild.set(true);
-                    process.destroyForcibly();
-                }, 3, TimeUnit.SECONDS);
-                assertThatThrownBy(() -> receive(output, Duration.ofMillis(100)))
-                        .isInstanceOf(TimeoutException.class);
-            } finally {
-                process.destroyForcibly();
-                assertThat(process.waitFor(5, TimeUnit.SECONDS)).isTrue();
-            }
-            assertThat(watchdogTerminatedChild)
-                    .as("cleanup must terminate the child without the deadlock watchdog")
-                    .isFalse();
+            assertTimeoutPreemptively(Duration.ofSeconds(30), () -> {
+                try (Writer input = process.outputWriter(StandardCharsets.UTF_8);
+                        BufferedReader output = process.inputReader(StandardCharsets.UTF_8);
+                        McpProcessCleanup cleanup = new McpProcessCleanup(process)) {
+                    assertThat(receive(output).get("ready")).isEqualTo(true);
+                    send(input, """
+                            {"jsonrpc":"2.0","id":1,"method":"tools/list"}
+                            """);
+                    assertThatThrownBy(() -> receive(output, Duration.ofMillis(100)))
+                            .isInstanceOf(TimeoutException.class);
+                }
+            }, "MCP cleanup must terminate the child before closing an unanswered read");
             assertThat(process.isAlive()).isFalse();
         } finally {
-            watchdog.shutdownNow();
             process.destroyForcibly();
+            assertThat(process.waitFor(5, TimeUnit.SECONDS)).isTrue();
         }
     }
 

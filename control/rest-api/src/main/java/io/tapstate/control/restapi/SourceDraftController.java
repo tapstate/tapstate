@@ -30,5 +30,10 @@ class SourceDraftController {
         return new Response(yaml, hint);
     }
 
-    record Response(String yaml, @JsonInclude(JsonInclude.Include.NON_EMPTY) String pipelineInputHint) {}
+    record Response(String yaml, @JsonInclude(JsonInclude.Include.NON_EMPTY) String pipelineInputHint) {
+        @Override
+        public String toString() {
+            return "Response[yaml=<redacted>]";
+        }
+    }
 }
