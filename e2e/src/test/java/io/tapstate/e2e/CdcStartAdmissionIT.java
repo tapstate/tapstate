@@ -537,9 +537,14 @@ class CdcStartAdmissionIT {
         assertThat(cursors).hasSize(1);
         var row = cursors.getFirst();
         var cursor = row.get(shared ? "progress" : "cursor", Document.class);
+        if (!shared) {
+            var acknowledged = cursor.get("sinkAcked", Document.class);
+            assertThat(acknowledged).isNotNull();
+            assertThat(acknowledged.getLong("sequence")).isNotNegative();
+            return List.of(acknowledged);
+        }
         var confirmed = cursor.getList("sinkAckedByTable", Document.class);
         assertThat(confirmed).isNotEmpty();
-        if (!shared) return List.of(cursor.get("sinkAcked", Document.class), confirmed);
         var floor = row.getList("ringDoneThrough", Document.class);
         assertThat(floor).isNotEmpty();
         return List.of(floor, confirmed);

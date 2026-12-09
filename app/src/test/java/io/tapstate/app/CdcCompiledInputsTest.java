@@ -1,6 +1,7 @@
 package io.tapstate.app;
 
 import io.tapstate.control.core.CdcStartEvidence;
+import io.tapstate.core.common.TapstateType;
 import io.tapstate.core.dsl.DslParser;
 import io.tapstate.core.event.CdcEventCapability;
 import io.tapstate.core.event.Op;
@@ -108,6 +109,42 @@ class CdcCompiledInputsTest {
     }
 
     @Test
+    void explicitMatchRequiresTheOldKeyForSingleAndParallelWriters() {
+        for (int parallelism : List.of(1, 4)) {
+            var subjects = compile("""
+                    serve:
+                      from: orders
+                      sync:
+                        - { source: sink, write_mode: upsert, match_fields: [id], execution: { parallelism: %d } }
+                    """.formatted(parallelism));
+            assertThat(subjects).hasSize(2).allSatisfy(input -> {
+                assertThat(input.requirement().path()).isEqualTo("id");
+                assertThat(input.requirement().pathEvidence()).isEqualTo(CdcStartEvidence.PathEvidence.AVAILABLE);
+            });
+            assertThat(subjects).extracting(input -> input.requirement().event())
+                    .containsExactlyInAnyOrder(Op.UPDATE, Op.DELETE);
+        }
+    }
+
+    @Test
+    void onlyTheSelectedFilterGuardMakesItsUnprovenOldPredicateAStartRefusal() {
+        String pipeline = """
+                transforms:
+                  - { id: admitted, type: filter, from: orders, expr: "after.id >= 0" }
+                serve:
+                  from: admitted
+                  sync: [{ source: sink, write_mode: upsert%s }]
+                """;
+        assertThat(compile(pipeline.formatted(""))).singleElement().satisfies(input ->
+                assertThat(input.requirement().pathEvidence()).isEqualTo(CdcStartEvidence.PathEvidence.UNKNOWN));
+        assertThat(compile(pipeline.formatted(", match_fields: [id]"))).singleElement().satisfies(input -> {
+            assertThat(input.requirement().event()).isEqualTo(Op.UPDATE);
+            assertThat(input.requirement().path()).isEqualTo("id");
+            assertThat(input.requirement().pathEvidence()).isEqualTo(CdcStartEvidence.PathEvidence.AVAILABLE);
+        });
+    }
+
+    @Test
     void theAlternateViewIdentityUsesTheSelectedColumnForUpdateAndDelete() {
         var subjects = compile("""
                 view:
@@ -183,7 +220,7 @@ class CdcCompiledInputsTest {
     }
 
     private List<StoreBackedDagSource.CdcStartInput> compile(String body) {
-        return compile("src", body);
+        return compile("[{ id: src, srs: false }]", body);
     }
 
     private List<StoreBackedDagSource.CdcStartInput> compile(String sources, String body) {
@@ -198,7 +235,7 @@ class CdcCompiledInputsTest {
                 version: tapstate/v1
                 kind: source
                 id: sink
-                connector: fixture
+                connector: mongodb
                 """));
         var pipeline = (PipelineResource) parser.parse("""
                 version: tapstate/v1
@@ -208,14 +245,14 @@ class CdcCompiledInputsTest {
                 """.formatted(sources) + body);
         var scope = new PipelineIntentScope("cluster", 1, "cache", pipeline.id(), 1);
         var table = new SourceTable("orders",
-                List.of(new SourceField("id", "integer"), new SourceField("category", "string", io.tapstate.core.common.TapstateType.STRING)),
+                List.of(new SourceField("id", "integer", TapstateType.INT64), new SourceField("category", "string", TapstateType.STRING)),
                 List.of("id"), List.of(new SourceIndex(
                         """
                         __t__{"v":2,"key":{"category":1},"name":"category_key","unique":true}""",
                         List.of("category"), true)));
         var reader = new StoreBackedDagSource(stores, NestSettings.defaults(), stores.artifacts());
         var category = new SourceTable("categories",
-                List.of(new SourceField("category", "string", io.tapstate.core.common.TapstateType.STRING)),
+                List.of(new SourceField("category", "string", TapstateType.STRING)),
                 List.of("category"), List.of());
         return reader.cdcStartInputs(pipeline, stores.artifacts(),
                 source -> new SourceModel(List.of("dimension".equals(source.id()) ? category : table)), scope);
