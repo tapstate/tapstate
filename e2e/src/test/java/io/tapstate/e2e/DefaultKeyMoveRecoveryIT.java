@@ -210,7 +210,9 @@ class DefaultKeyMoveRecoveryIT {
                             () -> rows.countDocuments(new Document("ID", 2).append("VAL", 21)) == 1
                                     && rows.countDocuments(new Document("ID", 1)) == 0,
                             () -> rows.find().into(new ArrayList<>()).toString());
-                    var moved = rows.find(new Document("_id", originalId)).first();
+                    var moved = explicit
+                            ? rows.find(new Document("ID", 2)).first()
+                            : rows.find(new Document("_id", originalId)).first();
                     assertThat(moved).containsEntry("ID", 2L);
                     if (explicit) assertThat(moved).containsEntry("ROW_ID", handover ? 303L : 101L);
                     if (crash.nested()) assertThat(moved.getList("items", Document.class)).singleElement()

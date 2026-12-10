@@ -724,8 +724,9 @@ public final class PipelineDagBuilder {
     private static SourcePreflightStart.Target directMoveTarget(SinkNode sink, Set<String> rawSources,
             PipelineChains chains, ExecutionShape shape, Map<String, SinkTarget> targets) {
         if (!shape.isNative(sink.name()) || !(sink.writers() instanceof PreparesTargets preparation)
-                || !preparation.supportsParallelKeyMoves()) return null;
-        if (!rawSources.containsAll(sink.upstream())) {
+                || !preparation.supportsParallelKeyMoves()
+                || targets.values().stream().noneMatch(PipelineDagBuilder::coordinatesUniqueKey)) return null;
+        if (!allCoordinatedUpstreamsAreRaw(sink.upstream(), rawSources, chains, targets)) {
             // An assembled document carries its own old image. Coordinate it at the physical
             // table dispatcher after assembly, never by applying the sink key to a child row.
             if (chains == null || sink.upstream().size() != 1 || targets.size() != 1
@@ -738,21 +739,48 @@ public final class PipelineDagBuilder {
         return orderedMoveTarget(sink, sink.upstream(), chains, shape, targets);
     }
 
+    private static boolean allCoordinatedUpstreamsAreRaw(List<String> upstreams, Set<String> rawSources,
+            PipelineChains chains, Map<String, SinkTarget> targets) {
+        if (rawSources.containsAll(upstreams)) return true;
+        if (chains == null) return false;
+        for (String upstream : upstreams) {
+            if (rawSources.contains(upstream)) continue;
+            for (String stream : chains.of(upstream)) {
+                var target = targets.get(stream);
+                if (target != null && coordinatesUniqueKey(target)) return false;
+            }
+        }
+        return true;
+    }
+
     private static SourcePreflightStart.Target orderedMoveTarget(SinkNode sink,
             List<String> sources, PipelineChains chains, ExecutionShape shape,
             Map<String, SinkTarget> targets) {
         if (chains == null || !shape.isNative(sink.name()) || sources.size() != targets.size()
-                || !(sink.writers() instanceof PreparesTargets preparation) || !preparation.supportsParallelKeyMoves()) return null;
+                || !(sink.writers() instanceof PreparesTargets preparation) || !preparation.supportsParallelKeyMoves()
+                || targets.values().stream().noneMatch(PipelineDagBuilder::coordinatesUniqueKey)) return null;
         // Each serial path preserves one raw source's order. Shared tables need the same ordered match key.
         var streams = new LinkedHashSet<String>();
         sources.forEach(source -> streams.addAll(chains.of(source)));
         if (!streams.equals(targets.keySet())) return null;
+        var uncoordinatedTables = new LinkedHashSet<String>();
+        for (var target : targets.values()) {
+            if (target.nonUniqueMatchFields() || target.uncoordinatedUniqueMatchFields()) {
+                uncoordinatedTables.add(target.table());
+            }
+        }
         var byTable = new HashMap<String, SinkTarget>();
         for (var target : targets.values()) {
+            if (!coordinatesUniqueKey(target)) continue;
+            if (uncoordinatedTables.contains(target.table())) return null;
             var previous = byTable.putIfAbsent(target.table(), target);
             if (previous != null && !SinkLaneClaims.sharesSelectedKey(previous, target)) return null;
         }
         return new SourcePreflightStart.Target(sink.name(), targets, preparation, sink.group());
+    }
+
+    private static boolean coordinatesUniqueKey(SinkTarget target) {
+        return target.keyed() && !target.nonUniqueMatchFields() && !target.uncoordinatedUniqueMatchFields();
     }
 
     private static void bindSourcePreflights(DAG dag, PipelineResource pipeline, Set<String> rawSources, List<SinkNode> sinks,
@@ -881,7 +909,7 @@ public final class PipelineDagBuilder {
         for (var sink : sinks) {
             var streams = new LinkedHashMap<String,SinkTarget>();
             shape.sinkTargets().getOrDefault(sink.name(), Map.of()).forEach((stream, target) -> {
-                if (target.explicitMatchFields()) streams.put(stream, target);
+                if (target.uniqueMatchFields()) streams.put(stream, target);
             });
             if (!streams.isEmpty()) {
                 var preparation = sink.writers() instanceof PreparesTargets factory ? factory : null;

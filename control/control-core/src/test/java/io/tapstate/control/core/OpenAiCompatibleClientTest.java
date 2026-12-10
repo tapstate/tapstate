@@ -818,7 +818,8 @@ class OpenAiCompatibleClientTest {
                     ((Map<String, Object>) parameters.get("properties")).get("candidateWizard");
             Map<String, Object> properties = (Map<String, Object>) candidateWizard.get("properties");
             assertThat((List<String>) candidateWizard.get("required"))
-                    .doesNotContain("destinationMatchFields", "destinationMatchFieldsByTable");
+                    .doesNotContain("destinationMatchFields", "destinationMatchFieldsByTable",
+                            "destinationCreateMatchIndex");
             Map<String, Object> matchFields = (Map<String, Object>) properties.get("destinationMatchFields");
             assertThat(matchFields).containsEntry("type", "array")
                     .containsEntry("items", Map.of("type", "string"));
@@ -830,6 +831,10 @@ class OpenAiCompatibleClientTest {
                     .containsEntry("additionalProperties", Map.of("type", "array", "items", Map.of("type", "string")));
             assertThat(String.valueOf(matchFieldsByTable.get("description")))
                     .contains("Omit to preserve", "empty object");
+            Map<String, Object> createMatchIndex = (Map<String, Object>) properties.get("destinationCreateMatchIndex");
+            assertThat(createMatchIndex).containsEntry("type", "boolean");
+            assertThat(String.valueOf(createMatchIndex.get("description")))
+                    .contains("default false", "Omit to preserve");
 
             Map<String, Object> relation = (Map<String, Object>)
                     ((Map<String, Object>) properties.get("relations")).get("items");

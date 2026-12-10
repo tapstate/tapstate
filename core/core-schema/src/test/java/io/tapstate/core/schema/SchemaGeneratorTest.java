@@ -201,6 +201,8 @@ class SchemaGeneratorTest {
 
         Json.Obj sync = (Json.Obj) ((Json.Obj) defs.get("SyncElement")).get("properties");
         assertThat(((Json.Obj) sync.get("write_mode")).get("default")).isEqualTo(new Json.Str("upsert"));
+        assertThat(((Json.Obj) sync.get("create_match_index")).get("type")).isEqualTo(new Json.Str("boolean"));
+        assertThat(((Json.Obj) sync.get("create_match_index")).get("default")).isEqualTo(new Json.Bool(false));
     }
 
     @Test
@@ -226,8 +228,13 @@ class SchemaGeneratorTest {
         Json.Arr conditions = (Json.Arr) ((Json.Obj) defs.get("SyncElement")).get("allOf");
         Json.Obj condition = (Json.Obj) conditions.items().getFirst();
         Json.Obj conditionSchema = (Json.Obj) condition.get("if");
+        Json.Obj createsIndex = new Json.Obj(List.of(
+                new Json.Entry("properties", new Json.Obj(List.of(
+                        new Json.Entry("create_match_index", new Json.Obj(List.of(
+                                new Json.Entry("const", new Json.Bool(true)))))))),
+                new Json.Entry("required", new Json.Arr(List.of(new Json.Str("create_match_index"))))));
         assertThat(conditionSchema.get("anyOf")).isEqualTo(new Json.Arr(List.of(
-                required("match_fields"), required("match_fields_by_table"))));
+                required("match_fields"), required("match_fields_by_table"), createsIndex)));
         Json.Obj writeMode = (Json.Obj) ((Json.Obj) condition.get("then")).get("properties");
         assertThat(((Json.Obj) writeMode.get("write_mode")).get("const")).isEqualTo(new Json.Str("upsert"));
     }
