@@ -82,9 +82,15 @@ with patch.object(resolver.subprocess, 'run', return_value=exact) as probe, patc
 def api_pom(version):
     return io.BytesIO(f'<project xmlns="http://maven.apache.org/POM/4.0.0"><version>{version}</version></project>'.encode())
 
-with patch.object(resolver.subprocess, 'run', side_effect=[missing, main]), patch.object(resolver, 'urlopen', return_value=api_pom(f'{entity_version}-SNAPSHOT')) as pom:
+def main_poms(contract, entity):
+    return [api_pom(f'{contract}-SNAPSHOT'), api_pom(f'{entity}-SNAPSHOT')]
+
+with patch.object(resolver.subprocess, 'run', side_effect=[missing, main]), patch.object(resolver, 'urlopen', side_effect=main_poms(version, entity_version)) as pom:
     assert resolver.select_branch(version, entity_version) == 'main'
-    assert f'/{revision}/plugin-kit/tapdata-api/pom.xml' in pom.call_args.args[0]
+    assert [call.args[0] for call in pom.call_args_list] == [
+        f'https://raw.githubusercontent.com/tapdata/tapdata-common-lib/{revision}/plugin-kit/{artifact}/pom.xml'
+        for artifact in ('tapdata-pdk-api', 'tapdata-api')
+    ]
 
 # Older engines used PDK 2.0.8 with an entity artifact from 2.0.9.
 from tempfile import TemporaryDirectory
@@ -103,16 +109,20 @@ old_release = subprocess.CompletedProcess([], 0, f'{revision}\trefs/heads/releas
 with patch.object(resolver.subprocess, 'run', return_value=old_release) as probe:
     assert resolver.select_branch(*historical) == 'release-v2.0.8'
     assert probe.call_args.args[0][-1] == 'refs/heads/release-v2.0.8'
-with patch.object(resolver.subprocess, 'run', side_effect=[missing, main]), patch.object(resolver, 'urlopen', return_value=api_pom('2.0.9-SNAPSHOT')):
+with patch.object(resolver.subprocess, 'run', side_effect=[missing, main]), patch.object(resolver, 'urlopen', side_effect=main_poms(*historical)):
     assert resolver.select_branch(*historical) == 'main'
 
-with patch.object(resolver.subprocess, 'run', side_effect=[missing, main]), patch.object(resolver, 'urlopen', return_value=api_pom('99.0.0-SNAPSHOT')):
-    try:
-        resolver.select_branch(version, entity_version)
-    except ValueError as error:
-        assert 'declares tapdata-api 99.0.0-SNAPSHOT' in str(error)
-    else:
-        raise AssertionError('Mismatched common-lib main was accepted')
+for artifact, versions in (
+        ('tapdata-pdk-api', ('99.0.0', entity_version)),
+        ('tapdata-api', (version, '99.0.0')),
+):
+    with patch.object(resolver.subprocess, 'run', side_effect=[missing, main]), patch.object(resolver, 'urlopen', side_effect=main_poms(*versions)):
+        try:
+            resolver.select_branch(version, entity_version)
+        except ValueError as error:
+            assert f'declares {artifact} 99.0.0-SNAPSHOT' in str(error)
+        else:
+            raise AssertionError(f'Common-lib main with a mismatched {artifact} was accepted')
 
 with patch.object(resolver.subprocess, 'run', return_value=transport_error) as probe, patch.object(resolver, 'urlopen') as pom:
     try:

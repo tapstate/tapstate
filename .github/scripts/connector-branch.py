@@ -9,7 +9,7 @@ from urllib.request import urlopen
 from xml.etree import ElementTree
 
 COMMON_LIB = "https://github.com/tapdata/tapdata-common-lib.git"
-API_POM = "https://raw.githubusercontent.com/tapdata/tapdata-common-lib/{}/plugin-kit/tapdata-api/pom.xml"
+API_POM = "https://raw.githubusercontent.com/tapdata/tapdata-common-lib/{}/plugin-kit/{}/pom.xml"
 HOST_ARTIFACTS = ("tapdata-pdk-api", "tapdata-api")
 NS = {"m": "http://maven.apache.org/POM/4.0.0"}
 
@@ -69,12 +69,18 @@ def select_branch(contract, entity):
     revision = branch_head("main")
     if not revision:
         raise ValueError(f"Common-lib has neither {branch} nor main")
-    with urlopen(API_POM.format(revision), timeout=30) as response:
-        root = ElementTree.parse(response).getroot()
-    actual = root.findtext("m:version", "", NS).strip()
-    if version_line(actual) != entity:
-        raise ValueError(f"Common-lib {branch} is absent and main at {revision} declares tapdata-api {actual}, expected engine tapdata-api {entity}")
-    print(f"{branch} absent; verified common-lib main at {revision} declares tapdata-api {actual}", file=sys.stderr)
+    verified_versions = []
+    for artifact, expected in zip(HOST_ARTIFACTS, (contract, entity)):
+        with urlopen(API_POM.format(revision, artifact), timeout=30) as response:
+            root = ElementTree.parse(response).getroot()
+        actual = root.findtext("m:version", "", NS).strip()
+        if version_line(actual) != expected:
+            raise ValueError(
+                f"Common-lib {branch} is absent and main at {revision} declares {artifact} {actual}, "
+                f"expected engine {artifact} {expected}"
+            )
+        verified_versions.append(f"{artifact} {actual}")
+    print(f"{branch} absent; verified common-lib main at {revision}: {', '.join(verified_versions)}", file=sys.stderr)
     return "main"
 
 
