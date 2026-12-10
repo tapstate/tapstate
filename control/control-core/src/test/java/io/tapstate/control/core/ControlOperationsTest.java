@@ -35,6 +35,7 @@ class ControlOperationsTest {
                         "source.get",
                         "source.reveal-config",
                         "source.schema",
+                        "source.discover-schema",
                         "source.update",
                         "source.delete",
                         "sample-source.list",
@@ -119,6 +120,7 @@ class ControlOperationsTest {
         assertThat(registry.resolve("source.get").scope()).isEqualTo(Scope.READ);
         assertThat(registry.resolve("source.reveal-config").scope()).isEqualTo(Scope.ADMIN);
         assertThat(registry.resolve("source.schema").scope()).isEqualTo(Scope.READ);
+        assertThat(registry.resolve("source.discover-schema").scope()).isEqualTo(Scope.WRITE);
         assertThat(registry.resolve("source.update").scope()).isEqualTo(Scope.WRITE);
         assertThat(registry.resolve("source.delete").scope()).isEqualTo(Scope.WRITE);
         // connection.test persists its result for later query, so it is a state-mutating write.
@@ -194,6 +196,7 @@ class ControlOperationsTest {
                         "artifact.apply",
                         "artifact.delete",
                         "source.create",
+                        "source.discover-schema",
                         "source.update",
                         "source.delete",
                         "source.reveal-config",
@@ -264,7 +267,8 @@ class ControlOperationsTest {
                 && !"cluster.context".equals(op.id()) && !"pipeline.delete".equals(op.id())
                 && !"pipeline.id-availability".equals(op.id())
                 && !"pipeline.run-progress".equals(op.id())
-                && !"ai-provider.select".equals(op.id()) && !op.id().startsWith("retry-settings.")
+                && !"ai-provider.select".equals(op.id()) && !"source.discover-schema".equals(op.id())
+                && !op.id().startsWith("retry-settings.")
                 && !op.id().startsWith("validation.") && !op.id().startsWith("alert.")
                 && !op.id().startsWith("connector-center.")).allSatisfy(op ->
 
@@ -310,11 +314,11 @@ class ControlOperationsTest {
                         "storage.status", "storage.test", "storage.setup.commit", "storage.setup.status", "storage.setup.activate", "storage.recovery.plan", "storage.recovery.confirm", "storage.recovery.status",
                         "configuration.export", "configuration.import.preflight", "configuration.import.commit", "configuration.import.status", "system.version",
                         "connector.list", "connector.get",
-                        "source.draft", "source.list",
+                        "source.create", "source.draft", "source.list", "source.get", "source.schema", "source.discover-schema", "source.update",
                         "connection.test", "connection.test-result",
                         "connection.discover-schema", "connection.schema",
                         "artifact.validate", "artifact.apply", "artifact.delete", "artifact.get",
-                        "pipeline.list", "pipeline.start", "pipeline.stop", "pipeline.pause", "pipeline.resume",
+                        "pipeline.list", "pipeline.preview", "pipeline.start", "pipeline.stop", "pipeline.pause", "pipeline.resume",
                         // read-scoped, so a caller with no write capability sees why a start would stop
                         "pipeline.start-checks",
                         "pipeline.status",
@@ -336,7 +340,7 @@ class ControlOperationsTest {
                         "ai-provider.get", "ai-provider.replace", "ai-provider.select", "ai-provider.delete", "ai-provider.check", "ai-provider.models",
                         "retry-settings.get", "retry-settings.replace",
                         "pipeline-draft.assistant", "pipeline-draft.assistant-validate",
-                        "sample-source.list", "sample-source.install", "state-store.connect", "state-store.connection-uri",
+                        "sample-source.list", "sample-source.install", "source.discover-schema", "state-store.connect", "state-store.connection-uri",
                         "storage.status", "storage.test", "storage.setup.commit", "storage.setup.status", "storage.setup.activate", "storage.recovery.plan", "storage.recovery.confirm", "storage.recovery.status",
                         "configuration.export", "configuration.import.preflight", "configuration.import.commit", "configuration.import.status",
                         "cluster.context", "view.list",

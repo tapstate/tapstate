@@ -47,6 +47,8 @@ public final class PipelinePreviewService {
     private static final String UNKNOWN = "unknown";
 
     public static final int DEFAULT_ROOT_LIMIT = 100;
+    public static final int MAX_ROOT_LIMIT = PipelinePreviewRequest.MAX_ROOT_LIMIT;
+    public static final int MAX_SAMPLE_ID_LENGTH = PipelinePreviewRequest.MAX_SAMPLE_ID_LENGTH;
     public static final Duration DEADLINE = Duration.ofSeconds(45);
     public static final int MAX_DRAFTS = 256;
     public static final long MAX_DRAFT_BYTES = 4L * 1024L * 1024L;
