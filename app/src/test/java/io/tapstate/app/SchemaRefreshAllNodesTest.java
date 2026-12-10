@@ -186,22 +186,19 @@ class SchemaRefreshAllNodesTest {
                     - { id: selected, source: views, rename: { prefix: live_ }, match_fields: [id] }
                 """;
         var pipeline = (PipelineResource) parser.parse(definition);
-        org.assertj.core.api.Assertions.assertThatThrownBy(() -> apply.planDraftPublication("alice", pipeline))
-                .isInstanceOfSatisfying(io.tapstate.core.dsl.DslException.class, failure ->
-                        assertThat(failure.path()).isEqualTo("selected.live_orders.match_fields"));
+        // Shared physical target downgrades unique proof to plain non-unique upsert rather than refusing publication.
+        assertThat(apply.planDraftPublication("alice", pipeline).artifacts()).hasSize(1);
         store.artifacts().save(pipeline);
-        org.assertj.core.api.Assertions.assertThatThrownBy(() -> new StoreBackedDagSource(store).prepareStart(pipeline.id(), "default"))
-                .isInstanceOfSatisfying(io.tapstate.core.dsl.DslException.class, failure ->
-                        assertThat(failure.path()).isEqualTo("selected.live_orders.match_fields"));
+        OpenRingGenerations.forSources(store, "orders_src");
+        var planned = new StoreBackedDagSource(store).plannedDagFor(pipeline.id(), null);
+        assertThat(planned.shape().sinkTargetsOf("serve.selected").get("orders").explicitMatchFields()).isFalse();
+        assertThat(planned.shape().sinkTargetsOf("serve.selected").get("orders").nonUniqueMatchFields()).isTrue();
         var independent = parser.parse(definition.replace("orders: live_orders", "orders: archive_orders"));
         assertThat(apply.planDraftPublication("alice", independent).artifacts()).hasSize(1);
-        // One replica set can be reached through entirely different seed lists or DNS aliases.
         for (String alias : List.of("mongodb://c/orders", "mongodb://c")) {
             store.artifacts().save(parser.parse(target.replace("id: views", "id: peer")
                     .replace("uri: u", "uri: '" + alias + "'")));
-            org.assertj.core.api.Assertions.assertThatThrownBy(() -> apply.planDraftPublication("alice", pipeline))
-                    .isInstanceOfSatisfying(io.tapstate.core.dsl.DslException.class, failure ->
-                            assertThat(failure.path()).isEqualTo("selected.live_orders.match_fields"));
+            assertThat(apply.planDraftPublication("alice", pipeline).artifacts()).hasSize(1);
             assertThat(apply.planDraftPublication("alice", independent).artifacts()).hasSize(1);
         }
         store.artifacts().save(parser.parse(target.replace("id: views", "id: peer")
@@ -246,12 +243,14 @@ class SchemaRefreshAllNodesTest {
         apply.plan(List.of(new ArtifactDraft("orders_src", upstream)));
         org.mockito.Mockito.verify(schemas, org.mockito.Mockito.never()).sameTargetDatabase(any(), any());
         var changed = peer.replace("b/archive", "b/orders");
-        org.assertj.core.api.Assertions.assertThatThrownBy(() -> {
-            if (typed) apply.replace("alice", parser.parse(changed), io.tapstate.core.model.canonical.CanonicalHash.of(original));
-            else apply.apply("alice", List.of(new ArtifactDraft("peer", changed)));
-        }).isInstanceOfSatisfying(io.tapstate.core.dsl.DslException.class, error ->
-                assertThat(error.path()).isEqualTo("selected.live_orders.match_fields"));
-        assertThat(store.artifacts().get("peer")).contains(original);
+        // Moving peer onto the same database downgrades the colliding selection to plain upsert without blocking save.
+        if (typed) apply.replace("alice", parser.parse(changed), io.tapstate.core.model.canonical.CanonicalHash.of(original));
+        else apply.apply("alice", List.of(new ArtifactDraft("peer", changed)));
+        OpenRingGenerations.forSources(store, "orders_src");
+        var sharedPlanned = new StoreBackedDagSource(store).plannedDagFor("replicated_orders", null);
+        assertThat(sharedPlanned.shape().sinkTargetsOf("serve.selected").get("orders").explicitMatchFields()).isFalse();
+        assertThat(sharedPlanned.shape().sinkTargetsOf("serve.selected").get("orders").nonUniqueMatchFields()).isTrue();
+        store.artifacts().save(original);
 
         var distinct = peer.replace("b/archive", "b/history");
         var plan = apply.plan(List.of(new ArtifactDraft("peer", distinct)));
@@ -332,7 +331,7 @@ class SchemaRefreshAllNodesTest {
                 serve: {use: shared_output, from: projected}
                 """;
         store.artifacts().save(parser.parse(consumer.formatted("first", "id")));
-        store.artifacts().save(parser.parse(consumer.formatted("second", "secret")));
+        store.artifacts().save(parser.parse(consumer.formatted("second", "id").replace("number: \"$id\"", "other: \"$secret\"")));
         String changed = serve.replace("{prefix: live_}", "{prefix: live_}, match_fields: [number]");
         Runnable publish = () -> {
             if (typed) apply.replace("alice", parser.parse(changed), io.tapstate.core.model.canonical.CanonicalHash.of(original));
@@ -398,12 +397,13 @@ class SchemaRefreshAllNodesTest {
         store.artifacts().save(consumer);
 
         String colliding = viewYaml.replace("collection: view_orders", "collection: orders");
-        org.assertj.core.api.Assertions.assertThatThrownBy(() -> {
-            if (typed) apply.replace("alice", parser.parse(colliding), io.tapstate.core.model.canonical.CanonicalHash.of(original));
-            else apply.apply("alice", List.of(new ArtifactDraft("view", colliding)));
-        }).isInstanceOfSatisfying(io.tapstate.core.dsl.DslException.class,
-                error -> assertThat(error.path()).isEqualTo("out.orders.match_fields"));
-        assertThat(store.artifacts().get("shared_view")).contains(original);
+        if (typed) apply.replace("alice", parser.parse(colliding), io.tapstate.core.model.canonical.CanonicalHash.of(original));
+        else apply.apply("alice", List.of(new ArtifactDraft("view", colliding)));
+        OpenRingGenerations.forSources(store, "orders_src");
+        var collidingPlan = new StoreBackedDagSource(store).plannedDagFor("view_and_sync", null);
+        assertThat(collidingPlan.shape().sinkTargetsOf("serve.out").get("orders").explicitMatchFields()).isFalse();
+        assertThat(collidingPlan.shape().sinkTargetsOf("serve.out").get("orders").nonUniqueMatchFields()).isTrue();
+        store.artifacts().save(original);
 
         String metadataOnly = viewYaml.replace("id: shared_view", "id: shared_view\nmetadata:\n  description: renamed");
         assertThat(apply.plan(List.of(new ArtifactDraft("view", metadataOnly))).workspacePreconditions()).isEmpty();
@@ -454,7 +454,7 @@ class SchemaRefreshAllNodesTest {
         schemas.derive("keyed");
         var recorded = store.derivedSchemas().latest("keyed", "projected").orElseThrow();
         assertThat(recorded.schema()).containsKey("number");
-        var changed = parser.parse(mapping.replace("$id", "$secret"));
+        var changed = parser.parse(mapping.replace("number: \"$id\"", "other: \"$secret\""));
         org.assertj.core.api.Assertions.assertThatThrownBy(() -> apply.replace("alice", changed,
                 io.tapstate.core.model.canonical.CanonicalHash.of(original)))
                 .isInstanceOfSatisfying(io.tapstate.core.dsl.DslException.class,
@@ -493,9 +493,16 @@ class SchemaRefreshAllNodesTest {
         assertThat(apply.planDraftPublication("alice", pipeline).artifacts()).hasSize(1);
         org.mockito.Mockito.verify(discovery).get("orders_src");
         var fields = store.schemas().get("orders_src").orElseThrow().model().tables().getFirst().fields();
+        // Swapping PK to another column keeps order_no ($id) valid as a non-unique scalar match field.
         store.schemas().save(new DiscoveredSourceModel("orders_src", "mysql", 2,
                 new SourceModel(List.of(new SourceTable("orders", fields, List.of("secret"), List.of())))));
-        // Keep the same tabular shape and the old selection. The new primary key belongs to another column.
+        assertThat(apply.planDraftPublication("alice", pipeline).artifacts()).hasSize(1);
+        // Changing the underlying column to a container type is still refused before writing.
+        var containerFields = List.of(
+                new SourceField("id", "json", TapstateType.MAP),
+                new SourceField("secret", "varchar", TapstateType.STRING));
+        store.schemas().save(new DiscoveredSourceModel("orders_src", "mysql", 3,
+                new SourceModel(List.of(new SourceTable("orders", containerFields, List.of("secret"), List.of())))));
         org.assertj.core.api.Assertions.assertThatThrownBy(() -> apply.planDraftPublication("alice", pipeline))
                 .isInstanceOfSatisfying(io.tapstate.core.dsl.DslException.class,
                         error -> assertThat(error.path()).contains("archive_orders.match_fields"));

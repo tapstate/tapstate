@@ -38,10 +38,19 @@ final class TargetTapTable {
 
     private static TapTable build(TargetTable target, List<String> matchFields) {
         TapTable table = bare(target.name());
+        boolean nonUniqueMatch = target.matchFields() != null && !target.uniqueMatchKey();
         int keyPos = 1;
         for (TargetField field : target.fields()) {
             if (field.isDeferredDecimal()) {
-                // A flexible target prepares the table without a declaration for this column.
+                int selected = matchFields == null ? -1 : matchFields.indexOf(field.name());
+                if (selected < 0) {
+                    // A flexible target prepares the table without a declaration for this column.
+                    continue;
+                }
+                // Keep the selected match-field key position on the write descriptor without declaring a fixed type.
+                TapField deferredKey = new TapField(field.name(), null);
+                deferredKey.primaryKeyPos(selected + 1);
+                table.add(deferredKey);
                 continue;
             }
             TapField column = new TapField(field.name(), field.type());
@@ -70,7 +79,7 @@ final class TargetTapTable {
             if (matchFields != null) {
                 int selected = matchFields.indexOf(field.name());
                 if (selected >= 0) column.primaryKeyPos(selected + 1);
-            } else if (field.primaryKey()) {
+            } else if (field.primaryKey() && !nonUniqueMatch) {
                 column.primaryKeyPos(keyPos++);
             }
             table.add(column);
@@ -92,23 +101,47 @@ final class TargetTapTable {
     }
 
     static TapCreateIndexEvent createIndexEvent(TargetTable target, boolean newlyCreated) {
-        List<String> primaryKey = target.fields().stream().filter(TargetField::primaryKey)
-                .map(TargetField::name).toList();
-        if (target.indexes().isEmpty()) {
-            return null;
-        }
+        boolean nonUniqueMatch = target.matchFields() != null && !target.uniqueMatchKey();
+        List<String> primaryKey = nonUniqueMatch ? List.of() : target.fields().stream()
+                .filter(TargetField::primaryKey).map(TargetField::name).toList();
         List<TapIndex> indexes = new ArrayList<>();
         for (TargetIndex index : target.indexes()) {
-            if (newlyCreated && index.unique() && index.fields().equals(primaryKey)) {
+            if (nonUniqueMatch && index.unique()) {
                 continue;
             }
-            TapIndex tapIndex = new TapIndex().unique(index.unique());
-            for (String field : index.fields()) {
-                tapIndex.indexField(new TapIndexField().name(field).fieldAsc(true));
+            if (!newlyCreated || !index.unique() || !index.fields().equals(primaryKey)) {
+                indexes.add(buildTapIndex(index.fields(), index.unique()));
             }
-            indexes.add(tapIndex);
         }
+        appendMatchIndex(target, primaryKey, newlyCreated, indexes);
         return indexes.isEmpty() ? null : new TapCreateIndexEvent().indexList(indexes);
+    }
+
+    private static void appendMatchIndex(TargetTable target, List<String> primaryKey,
+            boolean newlyCreated, List<TapIndex> indexes) {
+        if (!target.createMatchIndex()) {
+            return;
+        }
+        List<String> writeKey = target.writeKey();
+        if (writeKey.isEmpty()) {
+            return;
+        }
+        boolean unique = target.matchFields() == null || target.uniqueMatchKey();
+        boolean coveredByNewPk = newlyCreated && unique && writeKey.equals(primaryKey);
+        boolean coveredByDeclared = indexes.stream().anyMatch(index ->
+                index.getIndexFields().stream().map(TapIndexField::getName).toList().equals(writeKey)
+                        && (!unique || Boolean.TRUE.equals(index.getUnique())));
+        if (!coveredByNewPk && !coveredByDeclared) {
+            indexes.add(buildTapIndex(writeKey, unique));
+        }
+    }
+
+    private static TapIndex buildTapIndex(List<String> fields, boolean unique) {
+        TapIndex tapIndex = new TapIndex().unique(unique);
+        for (String field : fields) {
+            tapIndex.indexField(new TapIndexField().name(field).fieldAsc(true));
+        }
+        return tapIndex;
     }
 
     /**
