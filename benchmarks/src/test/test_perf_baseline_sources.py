@@ -377,6 +377,9 @@ class BaselineSourcesTest(unittest.TestCase):
         row["runner"] = report.runner_identity(row, {**observed, "memory_mib": "15982"}, snapshot=True)
         self.assertEqual(runner["snapshot_tier"], row["runner"]["snapshot_tier"])
         self.assertEqual(15982, row["runner"]["memory_mib"])
+        newer_runner = report.runner_identity(row, {**observed, "memory_mib": "15988"}, snapshot=True)
+        self.assertEqual(row["runner"]["snapshot_tier"], newer_runner["snapshot_tier"])
+        self.assertEqual(15988, newer_runner["memory_mib"])
         _, _, binding = next(report.source_metrics(row))
         conditions = {key: row.get(key) for key in (*report.CASE_CONDITIONS, "environment_profile")}
         conditions["runner"] = report.runner_identity(row, initial, snapshot=True)

@@ -10,7 +10,8 @@ import pressure
 CASE_CONDITIONS = baseline_schema.CASE_CONDITIONS
 RUNNER_IDENTITY = ("cpu", "runner_image", "mongo_images")
 # Measurements from the standard x64 hosted tier currently qualify these MemTotal values.
-STANDARD_HOSTED_MEMORY_MIB = {"15701", "15982", "15983"}
+STANDARD_HOSTED_MIN_MEMORY_MIB = 15 * 1024
+STANDARD_HOSTED_MAX_MEMORY_MIB = 16 * 1024
 ARM_CONDITIONS = ("effective_input_rows", "mongo_topology", "target_delay_millis", "database_conditions",
                   "source_window_protocol")
 OOM_ATTRIBUTIONS = {"observed-java-out-of-memory", "observed-op-oom-kill"}
@@ -495,15 +496,17 @@ def runner_identity(row, batch, *, snapshot):
     if not snapshot:
         return identity
     environment = row.get("environment", {})
+    memory = str(batch.get("memory_mib", ""))
+    memory_mib = int(memory) if memory.isdecimal() else 0
     if (row.get("environment_profile") == "ubuntu-24.04-x64-op"
             and environment.get("arch") == "amd64" and batch.get("architecture") == "x86_64"
             and environment.get("cpu_count") == 4 and batch.get("cpu_count") == "4"
-            and str(batch.get("memory_mib")) in STANDARD_HOSTED_MEMORY_MIB
+            and STANDARD_HOSTED_MIN_MEMORY_MIB <= memory_mib <= STANDARD_HOSTED_MAX_MEMORY_MIB
             and environment.get("jdk") and (batch.get("java") or "").startswith('openjdk version "'
                 + environment["jdk"].split("+", 1)[0] + '"')
             and identity.get("mongo_images") and identity.get("runner_image")):
         identity["snapshot_tier"] = {"name": "github-ubuntu24-x64-4vcpu-16gb-v1", "jdk": environment["jdk"]}
-        identity["memory_mib"] = int(batch["memory_mib"])
+        identity["memory_mib"] = memory_mib
     return identity
 
 
