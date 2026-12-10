@@ -292,6 +292,36 @@ class MongoWorkloadGeneratorIT {
         });
     }
 
+    @Test
+    void pacedLiveBulkStopsBetweenMixedRequestsAtTheWarmupCutoff() throws Exception {
+        withSource(source -> {
+            String id = "map.live.basic.standard";
+            var clock = new AtomicLong();
+            var writes = new AtomicInteger();
+            var observed = observingPhases(source, () -> {}, () -> {
+                if (writes.incrementAndGet() == 1) clock.addAndGet(TimeUnit.MILLISECONDS.toNanos(30));
+            });
+            var generator = new MongoWorkloadGenerator(observed, WorkloadRecipe.fromCatalog(definition(id),
+                    Map.of("records", 20), null), id, 32, clock::get, clock::addAndGet);
+            generator.enablePacedLiveBulkWrites();
+            var prepared = generator.prepare(generator.calibrateStringLengths());
+            var result = prepared.inject(new LiveWindow(100, Duration.ofMillis(20), Duration.ofMillis(20)),
+                    new Mix(50, 50, 0), null, () -> {});
+
+            assertTrue(result.warmup().complete(), result::toString);
+            assertTrue(result.warmup().acknowledgedAfterWindow());
+            assertTrue(result.measured().complete(), result::toString);
+            var warm = result.warmup().streams().get("records");
+            var scored = result.measured().streams().get("records");
+            assertEquals(new Operations(1, 0, 0), warm.observed());
+            assertEquals(new Operations(1, 1, 0), scored.observed());
+            var warmHistory = readHistory(source, "records", warm);
+            var scoredHistory = readHistory(source, "records", scored);
+            assertNotEquals(warmHistory.getFirst().getDocumentKey(), scoredHistory.getFirst().getDocumentKey());
+            assertEquals(scoredHistory.getFirst().getDocumentKey(), scoredHistory.getLast().getDocumentKey());
+        });
+    }
+
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void readinessFailureKeepsWarmupEvidenceAndSkipsScoring(boolean assertion) throws Exception {
