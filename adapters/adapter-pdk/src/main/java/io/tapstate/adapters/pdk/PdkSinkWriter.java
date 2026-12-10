@@ -455,9 +455,10 @@ final class PdkSinkWriter implements SinkWriter {
     private PreparedRow prepareUniqueMatchKeyUpdate(Envelope row, TargetIdentityPlan identity, TargetTable target) {
         TapRecordEvent preview = encode(row, target);
         verifyDocumentKeys(identity, row, preview);
-        if (preview instanceof TapUpdateRecordEvent update && matchFieldsChanged(target, update)) {
+        TargetTable requiredTarget = Objects.requireNonNull(target, "target");
+        if (preview instanceof TapUpdateRecordEvent update && matchFieldsChanged(requiredTarget, update)) {
             if (connector.functions().getQueryByAdvanceFilterFunction() == null) {
-                throw identityCheckFailed(target,
+                throw identityCheckFailed(requiredTarget,
                         "unique match_fields key move requires query support to verify destination key");
             }
             // Split provably unique key changes into DELETE(old_key) + UPSERT(new_key) via writeRecord
@@ -466,13 +467,13 @@ final class PdkSinkWriter implements SinkWriter {
             Set<String> removed = removedAbsentFromAfter(row, row.after());
             Envelope upsertEnv = Envelope.update(row.ts(), row.src(), null, row.after(), row.schema())
                     .withRemoved(removed);
-            TapDeleteRecordEvent delete = (TapDeleteRecordEvent) encode(deleteEnv, target);
-            TapUpdateRecordEvent upsert = (TapUpdateRecordEvent) encode(upsertEnv, target);
+            TapDeleteRecordEvent delete = (TapDeleteRecordEvent) encode(deleteEnv, requiredTarget);
+            TapUpdateRecordEvent upsert = (TapUpdateRecordEvent) encode(upsertEnv, requiredTarget);
             verifyDocumentKeys(identity, deleteEnv, delete);
             verifyDocumentKeys(identity, upsertEnv, upsert);
-            return new PreparedRow(row, identity, target, null, new UniqueMove(delete, upsert, removed));
+            return new PreparedRow(row, identity, requiredTarget, null, new UniqueMove(delete, upsert, removed));
         }
-        return new PreparedRow(row, identity, target, preview, null);
+        return new PreparedRow(row, identity, requiredTarget, preview, null);
     }
 
     /** Prepares every write table for pre-move flushes, moves, and tail writes before the first connector write. */
@@ -486,7 +487,8 @@ final class PdkSinkWriter implements SinkWriter {
             String stream = row.src();
             if (item.move() != null) {
                 WriteChunk preFlush = drainBufferedChunk(stream, bufferedTargets, rowsByTable, envelopesByTable);
-                TapTable moveTable = prepareTargetTableForWrite(stream, item.target(), List.of(row));
+                TapTable moveTable = prepareTargetTableForWrite(
+                        stream, Objects.requireNonNull(item.target(), "target"), List.of(row));
                 plan.add(new MoveOp(item, moveTable, preFlush));
                 continue;
             }
@@ -677,7 +679,6 @@ final class PdkSinkWriter implements SinkWriter {
         if (begin != null && commit != null && rollback != null) {
             connector.requireActive();
             begin.begin(connector.context());
-            boolean committed = false;
             try {
                 WriteResult partial = writeChunk(moveChunk);
                 if (partial.acknowledgedRows() != 1L) {
@@ -686,15 +687,12 @@ final class PdkSinkWriter implements SinkWriter {
                 }
                 connector.requireActive();
                 commit.commit(connector.context());
-                committed = true;
                 return partial;
             } catch (Throwable failure) {
-                if (!committed) {
-                    try {
-                        rollback.rollback(connector.context());
-                    } catch (Throwable rollbackFailure) {
-                        failure.addSuppressed(rollbackFailure);
-                    }
+                try {
+                    rollback.rollback(connector.context());
+                } catch (Throwable rollbackFailure) {
+                    failure.addSuppressed(rollbackFailure);
                 }
                 throw failure;
             }
