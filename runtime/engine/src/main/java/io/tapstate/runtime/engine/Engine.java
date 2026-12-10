@@ -389,7 +389,10 @@ public final class Engine {
             var participants = starts.stream().map(point -> point.tag(MetricTags.ADDRESS))
                     .filter(Objects::nonNull).collect(java.util.stream.Collectors.toSet());
             if (participants.size() != definition.plannedMembers()) return Optional.empty();
-            Instant startedAt = Instant.ofEpochMilli(starts.stream().mapToLong(Measurement::value).min().orElseThrow());
+            long earliestStart = starts.stream().mapToLong(Measurement::value).min().orElseThrow();
+            // A participant reports -1 until its execution starts. The retained graph's start is immutable.
+            if (earliestStart < 0) return Optional.empty();
+            Instant startedAt = Instant.ofEpochMilli(earliestStart);
             var execution = new PipelineNodeMetrics.Execution(jobId(), executionId);
             var graph = definition.forExecution(execution, startedAt);
             var minutes = NodeMetricReads.completed(collected, execution, startedAt);

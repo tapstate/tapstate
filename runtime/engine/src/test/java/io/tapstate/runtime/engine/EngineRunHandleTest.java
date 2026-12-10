@@ -9,8 +9,10 @@ import com.hazelcast.jet.core.DAG;
 import com.hazelcast.jet.core.JobStatus;
 import com.hazelcast.jet.core.metrics.JobMetrics;
 import com.hazelcast.jet.core.metrics.Measurement;
+import com.hazelcast.jet.core.metrics.MetricTags;
 import io.tapstate.core.lifecycle.CdcDeliveryTotals;
 import io.tapstate.core.lifecycle.HistogramBounds;
+import io.tapstate.core.lifecycle.PipelineNodeMetrics;
 import java.util.HashMap;
 import java.util.List;
 import org.junit.jupiter.api.Test;
@@ -205,6 +207,26 @@ class EngineRunHandleTest {
         assertThat(sample.delivered().cdcDelivery()).isEqualTo(CdcDeliveryTotals.ZERO);
         assertThat(sample.delivered().rowsByTableAndOp()).containsEntry("orders", Map.of("insert", 7L));
         assertThat(sample.delivered().deliveryDurationByTable().get("orders").bucketCounts().getFirst()).isOne();
+    }
+
+    @Test void nodeHistoryWaitsForEveryParticipantToReportItsExecutionStart() {
+        var job = new FakeJob(1, "run-a", JobStatus.RUNNING);
+        job.config.setArgument(Engine.OPERATOR_MANIFEST_ARGUMENT, new OperatorRunManifest("p", "run-a", List.of()));
+        job.config.setArgument(Engine.NODE_METRICS_DEFINITION, new PipelineNodeMetrics.Definition(
+                "definition", List.of(new PipelineNodeMetrics.Node("map", PipelineNodeMetrics.NodeKind.TRANSFORM)),
+                List.of(), 2, Map.of()));
+        var run = new Fixture(job).engine.captureRun("p").orElseThrow();
+        var metrics = new HashMap<String, List<Measurement>>();
+        job.metrics = () -> JobMetrics.of(metrics);
+        var start = com.hazelcast.jet.core.metrics.MetricNames.EXECUTION_START_TIME;
+        var execution = com.hazelcast.jet.Util.idToString(10L);
+        var first = Map.of(MetricTags.EXECUTION, execution, MetricTags.ADDRESS, "member-a");
+        var second = Map.of(MetricTags.EXECUTION, execution, MetricTags.ADDRESS, "member-b");
+        metrics.put(start, List.of(Measurement.of(start, 1000L, 0L, first), Measurement.of(start, -1L, 0L, second)));
+        assertThat(run.nodeMetrics()).isEmpty();
+
+        metrics.put(start, List.of(Measurement.of(start, 1000L, 0L, first), Measurement.of(start, 1200L, 0L, second)));
+        assertThat(run.nodeMetrics().orElseThrow().graph().startedAt()).isEqualTo(java.time.Instant.ofEpochMilli(1000L));
     }
 
     @Test void aMixedExecutionScrapeCannotIdentifyAnOrdinaryResumeSample() {
