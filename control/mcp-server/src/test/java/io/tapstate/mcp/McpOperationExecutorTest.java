@@ -8,6 +8,7 @@ import io.tapstate.control.core.Operation;
 import io.tapstate.control.core.Scope;
 import io.tapstate.core.common.JsonReader;
 import io.tapstate.core.common.JsonWriter;
+import io.tapstate.mcpcore.McpResult;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
@@ -29,6 +30,143 @@ import java.util.concurrent.Executors;
 import static org.assertj.core.api.Assertions.assertThat;
 
 class McpOperationExecutorTest {
+
+    @Test
+    void pipelinePreviewAggregatesNdjsonStreamResolvesAppliedPipelinesAndNeverExpandsDraftEnvVars() throws Exception {
+        List<String> paths = Collections.synchronizedList(new ArrayList<>());
+        AtomicReference<Map<?, ?>> lastPosted = new AtomicReference<>();
+        AtomicReference<String> mode = new AtomicReference<>("success");
+        HttpServer server = server(exchange -> {
+            String path = exchange.getRequestURI().getPath();
+            paths.add(exchange.getRequestMethod() + " " + path);
+            if ("GET".equals(exchange.getRequestMethod()) && "/api/artifacts/applied_orders".equals(path)) {
+                answer(exchange, 200, """
+                        {"id":"applied_orders","kind":"pipeline","canonicalForm":"version: tapstate/v1\\nkind: pipeline\\nid: applied_orders\\n","contentHash":"abc"}
+                        """);
+                return;
+            }
+            if ("GET".equals(exchange.getRequestMethod()) && "/api/artifacts/not_a_pipeline".equals(path)) {
+                answer(exchange, 200, """
+                        {"id":"not_a_pipeline","kind":"source","canonicalForm":"version: tapstate/v1\\nkind: source\\nid: not_a_pipeline\\n","contentHash":"abc"}
+                        """);
+                return;
+            }
+            if ("GET".equals(exchange.getRequestMethod()) && "/api/artifacts/missing_pipeline".equals(path)) {
+                answer(exchange, 404, "");
+                return;
+            }
+            if ("POST".equals(exchange.getRequestMethod()) && "/api/artifacts:preview".equals(path)) {
+                assertThat(exchange.getRequestHeaders().getFirst("Accept"))
+                        .contains("application/x-ndjson");
+                lastPosted.set((Map<?, ?>) JsonReader.parse(
+                        new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8)));
+                String ndjson = switch (mode.get()) {
+                    case "failed" -> """
+                            {"runId":"run-2","candidateHash":"hash-2","seq":0,"kind":"run.accepted","payload":{"pipelineId":"orders","rootLimit":5,"consistency":"best-effort"}}
+                            {"runId":"run-2","candidateHash":"hash-2","seq":1,"kind":"run.failed","payload":{"code":"TS0140099","reason":"Preview refused safely","params":{"pipeline":"orders"}}}
+                            """;
+                    case "truncated" -> """
+                            {"runId":"run-3","candidateHash":"hash-3","seq":0,"kind":"run.accepted","payload":{"pipelineId":"orders","rootLimit":5,"consistency":"best-effort"}}
+                            """;
+                    default -> """
+                            {"runId":"run-1","candidateHash":"hash-1","seq":0,"kind":"run.accepted","payload":{"pipelineId":"orders","rootLimit":5,"consistency":"best-effort"}}
+                            {"runId":"run-1","candidateHash":"hash-1","seq":1,"kind":"compile.completed","payload":{"candidateHash":"hash-1","executionSpec":{"outputId":"orders_view","outputKind":"view","rootLimit":5,"consistency":"best-effort","pipeline":{"huge":"omitted"}}}}
+                            {"runId":"run-1","candidateHash":"hash-1","seq":2,"kind":"identity.completed","payload":{"targets":[{"table":"orders_view"}]}}
+                            {"runId":"run-1","candidateHash":"hash-1","seq":3,"kind":"sample.completed","payload":{"sampleId":"s-1","complete":true,"cacheHit":false,"rootRows":1,"inputRows":1}}
+                            {"runId":"run-1","candidateHash":"hash-1","seq":4,"kind":"step.completed","payload":{"nodeId":"filter_paid","inputRows":1,"outputRows":1,"samples":[{"id":1}]}}
+                            {"runId":"run-1","candidateHash":"hash-1","seq":5,"kind":"result.completed","payload":{"format":"logical-json","documents":[{"id":1,"total":42}],"logicalDocuments":[{"id":1,"total":42}],"complete":true,"rowCount":1,"rootRows":1,"truncated":false}}
+                            {"runId":"run-1","candidateHash":"hash-1","seq":6,"kind":"run.completed","payload":{"rowCount":1}}
+                            """;
+                };
+                byte[] bytes = ndjson.getBytes(StandardCharsets.UTF_8);
+                exchange.getResponseHeaders().set("Content-Type", "application/x-ndjson");
+                exchange.sendResponseHeaders(200, bytes.length);
+                exchange.getResponseBody().write(bytes);
+                exchange.close();
+                return;
+            }
+            answer(exchange, 404, "{}");
+        });
+        try (HttpControlClient client = new HttpControlClient(Duration.ofSeconds(10), Duration.ofSeconds(30))) {
+            McpOperationExecutor executor = new McpOperationExecutor(
+                    baseOf(server), "token", Map.of("SECRET_TOKEN", "do-not-expand"), client);
+
+            // Explicit drafts: aggregates NDJSON events and leaves ${SECRET_TOKEN} unexpanded.
+            McpResult explicit = executor.execute(ControlOperations.PIPELINE_PREVIEW, Map.of(
+                    "pipelineId", "orders",
+                    "outputId", "orders_view",
+                    "rootLimit", 5,
+                    "sampleId", "s-1",
+                    "drafts", List.of(Map.of("source", "p.tap.yml", "content", "expr: \"${SECRET_TOKEN}\""))));
+            assertThat(explicit.error()).isFalse();
+            assertThat(explicit.body())
+                    .containsEntry("status", "completed")
+                    .containsEntry("runId", "run-1")
+                    .containsEntry("pipelineId", "orders")
+                    .containsEntry("candidateHash", "hash-1")
+                    .containsEntry("outputId", "orders_view")
+                    .containsEntry("outputKind", "view")
+                    .containsEntry("rootLimit", 5)
+                    .containsEntry("consistency", "best-effort")
+                    .containsEntry("rowCount", 1L);
+            assertThat((List<?>) explicit.body().get("steps")).hasSize(1);
+            assertThat((List<?>) explicit.body().get("identities")).hasSize(1);
+            assertThat(((Map<?, ?>) explicit.body().get("result")).get("documents"))
+                    .isEqualTo(List.of(Map.of("id", 1L, "total", 42L)));
+            assertThat(JsonWriter.write(explicit.body())).doesNotContain("do-not-expand", "omitted");
+            List<?> sentDrafts = (List<?>) lastPosted.get().get("drafts");
+            assertThat(((Map<?, ?>) sentDrafts.getFirst()).get("content")).isEqualTo("expr: \"${SECRET_TOKEN}\"");
+
+            // Omitted drafts: resolves applied Pipeline via GET /api/artifacts/{pipelineId}.
+            McpResult applied = executor.execute(ControlOperations.PIPELINE_PREVIEW,
+                    Map.of("pipelineId", "applied_orders", "rootLimit", 5));
+            assertThat(applied.error()).isFalse();
+            assertThat(paths).contains("GET /api/artifacts/applied_orders", "POST /api/artifacts:preview");
+
+            // Missing applied Pipeline or non-pipeline resource returns clean coded MALFORMED_REQUEST.
+            McpResult missing = executor.execute(ControlOperations.PIPELINE_PREVIEW,
+                    Map.of("pipelineId", "missing_pipeline"));
+            assertThat(missing.error()).isTrue();
+            assertThat(missing.body()).containsEntry("code", "TS0210001");
+
+            McpResult wrongKind = executor.execute(ControlOperations.PIPELINE_PREVIEW,
+                    Map.of("pipelineId", "not_a_pipeline"));
+            assertThat(wrongKind.error()).isTrue();
+            assertThat(wrongKind.body()).containsEntry("code", "TS0210001");
+
+            // run.failed terminal event becomes isError=true with coded payload.
+            mode.set("failed");
+            McpResult failed = executor.execute(ControlOperations.PIPELINE_PREVIEW, Map.of(
+                    "pipelineId", "orders",
+                    "drafts", List.of(Map.of("content", "kind: pipeline"))));
+            assertThat(failed.error()).isTrue();
+            assertThat(failed.body())
+                    .containsEntry("code", "TS0140099")
+                    .containsEntry("message", "Preview refused safely")
+                    .containsEntry("runId", "run-2");
+
+            // Missing terminal event fails closed with INVALID_SERVER_RESPONSE.
+            mode.set("truncated");
+            McpResult truncated = executor.execute(ControlOperations.PIPELINE_PREVIEW, Map.of(
+                    "pipelineId", "orders",
+                    "drafts", List.of(Map.of("content", "kind: pipeline"))));
+            assertThat(truncated.error()).isTrue();
+            assertThat(truncated.body()).containsEntry("code", "TS0260003");
+
+            // Invalid arguments are refused locally with MALFORMED_REQUEST.
+            assertThat(executor.execute(ControlOperations.PIPELINE_PREVIEW,
+                    Map.of("pipelineId", "orders", "unknown", true)).body()).containsEntry("code", "TS0210001");
+            assertThat(executor.execute(ControlOperations.PIPELINE_PREVIEW,
+                    Map.of("pipelineId", "orders", "rootLimit", 0)).body()).containsEntry("code", "TS0210001");
+            assertThat(executor.execute(ControlOperations.PIPELINE_PREVIEW,
+                    Map.of("pipelineId", "orders", "rootLimit", 101)).body()).containsEntry("code", "TS0210001");
+            assertThat(executor.execute(ControlOperations.PIPELINE_PREVIEW,
+                    Map.of("pipelineId", "orders", "sampleId", "x".repeat(129))).body())
+                    .containsEntry("code", "TS0210001");
+        } finally {
+            server.stop(0);
+        }
+    }
 
     @Test
     void artifactWarningsAreReadableWithoutTurningSuccessfulOperationsIntoErrors() throws Exception {
@@ -114,6 +252,13 @@ class McpOperationExecutorTest {
             } else if (exchange.getRequestURI().toString().equals("/api/sources?limit=50&offset=0")
                     || exchange.getRequestURI().toString().equals("/api/pipelines:artifacts?limit=50&offset=0")) {
                 answer(exchange, 200, "{\"items\":[]}");
+            } else if (exchange.getRequestURI().getPath().equals("/api/artifacts:preview")) {
+                byte[] bytes = "{\"runId\":\"r1\",\"candidateHash\":\"h1\",\"seq\":0,\"kind\":\"run.completed\",\"payload\":{\"rowCount\":0}}\n"
+                        .getBytes(StandardCharsets.UTF_8);
+                exchange.getResponseHeaders().set("Content-Type", "application/x-ndjson");
+                exchange.sendResponseHeaders(200, bytes.length);
+                exchange.getResponseBody().write(bytes);
+                exchange.close();
             } else {
                 answer(exchange, 200, "{}");
             }
@@ -143,8 +288,18 @@ class McpOperationExecutorTest {
                     Map.entry(ControlOperations.CONNECTOR_LIST, Map.of()),
                     Map.entry(ControlOperations.CONNECTOR_GET, Map.of("id", "mysql")),
                     Map.entry(ControlOperations.SOURCE_LIST, Map.of()),
+                    Map.entry(ControlOperations.SOURCE_GET, Map.of("id", "orders")),
+                    Map.entry(ControlOperations.SOURCE_CREATE, Map.of(
+                            "id", "orders", "connector", "mysql", "config", Map.of("host", "db"))),
+                    Map.entry(ControlOperations.SOURCE_UPDATE, Map.of(
+                            "id", "orders",
+                            "expectedContentHash", "a".repeat(64),
+                            "connector", "mysql",
+                            "config", Map.of("host", "db"))),
                     Map.entry(ControlOperations.SOURCE_DRAFT, Map.of(
                             "id", "orders", "connector", "mysql", "config", Map.of("host", "db"))),
+                    Map.entry(ControlOperations.SOURCE_SCHEMA, Map.of("id", "orders")),
+                    Map.entry(ControlOperations.SOURCE_DISCOVER_SCHEMA, Map.of("id", "orders")),
                     Map.entry(ControlOperations.CONNECTION_TEST, connection),
                     Map.entry(ControlOperations.CONNECTION_TEST_RESULT, Map.of("id", "orders")),
                     Map.entry(ControlOperations.CONNECTION_DISCOVER_SCHEMA, connection),
@@ -155,6 +310,9 @@ class McpOperationExecutorTest {
                     Map.entry(ControlOperations.ARTIFACT_DELETE,
                             Map.of("id", "orders", "expectedContentHash", "a".repeat(64))),
                     Map.entry(ControlOperations.PIPELINE_LIST, Map.of()),
+                    Map.entry(ControlOperations.PIPELINE_PREVIEW, Map.of(
+                            "pipelineId", "orders",
+                            "drafts", List.of(Map.of("content", "version: tapstate/v1\nkind: pipeline\nid: orders\n")))),
                     Map.entry(ControlOperations.PIPELINE_START, pipeline),
                     Map.entry(ControlOperations.PIPELINE_START_CHECKS, Map.of("id", "orders", "intent", "rerun")),
                     Map.entry(ControlOperations.PIPELINE_STOP, stop),
@@ -194,11 +352,15 @@ class McpOperationExecutorTest {
                     // CLI also reads while connecting, and a second one would be a second truth.
                     "/version",
                     "/api/connectors", "/api/connectors/mysql", "/api/sources?limit=50&offset=0",
+                    "/api/sources", "/api/sources/orders",
                     "/api/connections:test",
                     "/api/sources:draft",
+                    "/api/sources/orders/schema",
+                    "/api/sources/orders:discover-schema",
                     "/api/connections/orders/test-result", "/api/connections:discover-schema",
                     "/api/connections/orders/schema", "/api/artifacts:validate", "/api/artifacts:apply",
                     "/api/artifacts/orders", "/api/pipelines:artifacts?limit=50&offset=0",
+                    "/api/artifacts:preview",
                     "/api/pipelines/orders:start", "/api/pipelines/orders/start-checks?intent=rerun",
                     "/api/pipelines/orders:stop",
                     "/api/pipelines/orders:pause", "/api/pipelines/orders:resume",
@@ -937,6 +1099,447 @@ class McpOperationExecutorTest {
         return executeSourceDraft(Map.of(),
                 Map.of("id", "orders", "connector", "mysql", "config", Map.of()),
                 connectorStatus, connectorBody, draftBody).result();
+    }
+
+    @Test
+    void sourceCreateAndUpdateForwardWebFormParametersWithIfMatchAndMergeOmittedFields() throws Exception {
+        List<String> requests = Collections.synchronizedList(new ArrayList<>());
+        AtomicReference<Map<?, ?>> createdBody = new AtomicReference<>();
+        AtomicReference<Map<?, ?>> updatedBody = new AtomicReference<>();
+        AtomicReference<String> updateIfMatch = new AtomicReference<>();
+        HttpServer server = server(exchange -> {
+            String key = exchange.getRequestMethod() + " " + exchange.getRequestURI().getPath();
+            requests.add(key);
+            if ("POST /api/sources".equals(key)) {
+                createdBody.set((Map<?, ?>) JsonReader.parse(
+                        new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8)));
+                answer(exchange, 201, """
+                        {"id":"orders","connector":"mysql","config":{"host":"db.example","port":3306,"database":"orders","username":"app"},
+                         "configuredSecrets":["password"],"mode":"cdc","contentHash":"hash-v1"}
+                        """);
+            } else if ("GET /api/sources/orders".equals(key)) {
+                answer(exchange, 200, """
+                        {"id":"orders","connector":"mysql","config":{"host":"db.example","port":3306,"database":"orders","username":"app"},
+                         "configuredSecrets":["password"],"mode":"cdc","metadata":{"description":"Orders DB"},
+                         "tables":[{"type":"literal","name":"orders"}],"contentHash":"hash-v1"}
+                        """);
+            } else if ("PUT /api/sources/orders".equals(key)) {
+                updateIfMatch.set(exchange.getRequestHeaders().getFirst("If-Match"));
+                updatedBody.set((Map<?, ?>) JsonReader.parse(
+                        new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8)));
+                answer(exchange, 200, """
+                        {"id":"orders","connector":"mysql","config":{"host":"db.example","port":3306,"database":"orders","username":"app"},
+                         "configuredSecrets":["password"],"mode":"cdc","metadata":{"description":"Orders DB"},
+                         "tables":[{"type":"literal","name":"orders"},{"type":"literal","name":"customers"}],"contentHash":"hash-v2"}
+                        """);
+            } else {
+                answer(exchange, 404, "{\"code\":\"TS0220001\",\"message\":\"not found\"}");
+            }
+        });
+        try (HttpControlClient client = new HttpControlClient(Duration.ofSeconds(10), Duration.ofSeconds(30))) {
+            McpOperationExecutor executor = new McpOperationExecutor(
+                    baseOf(server), "token", Map.of("DB_PASS", "resolved-secret"), client);
+
+            McpResult created = executor.execute(ControlOperations.SOURCE_CREATE, Map.of(
+                    "id", "orders",
+                    "connector", "mysql",
+                    "mode", "cdc",
+                    "config", Map.of("host", "db.example", "port", 3306, "database", "orders",
+                            "username", "app", "password", "${DB_PASS}")));
+            assertThat(created.error()).isFalse();
+            assertThat(created.body()).containsEntry("contentHash", "hash-v1");
+            assertThat(((Map<?, ?>) createdBody.get().get("config")).get("password")).isEqualTo("resolved-secret");
+
+            McpResult updated = executor.execute(ControlOperations.SOURCE_UPDATE, Map.of(
+                    "id", "orders",
+                    "expectedContentHash", "hash-v1",
+                    "tables", List.of(
+                            Map.of("type", "literal", "name", "orders"),
+                            Map.of("type", "literal", "name", "customers"))));
+            assertThat(updated.error()).isFalse();
+            assertThat(updated.body()).containsEntry("contentHash", "hash-v2");
+            assertThat(updateIfMatch.get()).isEqualTo("\"hash-v1\"");
+            assertThat(updatedBody.get().get("connector")).isEqualTo("mysql");
+            assertThat(updatedBody.get().get("mode")).isEqualTo("cdc");
+            assertThat(updatedBody.get().containsKey("configuredSecrets")).isFalse();
+            assertThat(updatedBody.get().containsKey("contentHash")).isFalse();
+            assertThat(((Map<?, ?>) updatedBody.get().get("config")).get("host")).isEqualTo("db.example");
+
+            McpResult rejectedProfile = executor.execute(ControlOperations.SOURCE_CREATE, Map.of(
+                    "id", "orders", "profileId", "legacy-profile"));
+            assertThat(rejectedProfile.error()).isTrue();
+            assertThat(rejectedProfile.body()).containsEntry("code", "TS0210001");
+
+            // Validation failures on source_create and source_update.
+            assertThat(executor.execute(ControlOperations.SOURCE_CREATE, Map.of(
+                    "id", "orders", "connector", "mysql", "config", "not-an-object")).body())
+                    .containsEntry("code", "TS0210001");
+            assertThat(executor.execute(ControlOperations.SOURCE_UPDATE, Map.of(
+                    "id", "orders", "expectedContentHash", "hash-v1", "config", "not-an-object")).body())
+                    .containsEntry("code", "TS0210001");
+            assertThat(executor.execute(ControlOperations.SOURCE_UPDATE, Map.of(
+                    "id", "orders", "expectedContentHash", "hash-v1", "connector", " ")).body())
+                    .containsEntry("code", "TS0210001");
+            assertThat(executor.execute(ControlOperations.SOURCE_UPDATE, Map.of(
+                    "id", "orders", "expectedContentHash", "hash-v1", "unknownField", true)).body())
+                    .containsEntry("code", "TS0210001");
+
+            // Missing source on snapshot fetch propagates server rejection without issuing PUT.
+            McpResult missingSource = executor.execute(ControlOperations.SOURCE_UPDATE, Map.of(
+                    "id", "missing", "expectedContentHash", "hash-v1", "mode", "snapshot"));
+            assertThat(missingSource.error()).isTrue();
+            assertThat(missingSource.body()).containsEntry("code", "TS0220001");
+
+            // Full update containing every preserved field skips the GET snapshot round-trip.
+            requests.clear();
+            Map<String, Object> fullUpdate = new LinkedHashMap<>();
+            fullUpdate.put("id", "orders");
+            fullUpdate.put("expectedContentHash", "hash-v2");
+            fullUpdate.put("connector", "mysql");
+            fullUpdate.put("config", Map.of("host", "db2.example"));
+            fullUpdate.put("metadata", Map.of("labels", Map.of(), "description", "Full update"));
+            fullUpdate.put("mode", "snapshot");
+            fullUpdate.put("tables", List.of());
+            fullUpdate.put("srs", Map.of());
+            fullUpdate.put("execution", Map.of());
+            fullUpdate.put("experimental", Map.of());
+            fullUpdate.put("options", Map.of("batchSize", 100));
+            fullUpdate.put("clearSecrets", List.of("password"));
+            McpResult fullResult = executor.execute(ControlOperations.SOURCE_UPDATE, fullUpdate);
+            assertThat(fullResult.error()).isFalse();
+            assertThat(requests).containsExactly("PUT /api/sources/orders");
+            assertThat(updatedBody.get().keySet().stream().map(String::valueOf).toList())
+                    .contains("options", "clearSecrets", "srs", "execution", "experimental");
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void sourceUpdateRejectsConnectorChangeWithoutConfigAndAllowsSameConnector() throws Exception {
+        List<String> requests = Collections.synchronizedList(new ArrayList<>());
+        AtomicReference<Map<?, ?>> updatedBody = new AtomicReference<>();
+        AtomicReference<String> snapshotMode = new AtomicReference<>("normal");
+        HttpServer server = server(exchange -> {
+            String key = exchange.getRequestMethod() + " " + exchange.getRequestURI().getPath();
+            requests.add(key);
+            if ("GET /api/sources/orders".equals(key)) {
+                String body = switch (snapshotMode.get()) {
+                    case "missing-connector" -> "{\"id\":\"orders\",\"config\":{\"host\":\"db.example\"},\"contentHash\":\"hash-v1\"}";
+                    case "blank-connector" -> "{\"id\":\"orders\",\"connector\":\"  \",\"config\":{\"host\":\"db.example\"},\"contentHash\":\"hash-v1\"}";
+                    default -> """
+                            {"id":"orders","connector":"mysql","config":{"host":"db.example","port":3306,"database":"orders","username":"app"},
+                             "configuredSecrets":["password"],"mode":"cdc","metadata":{"description":"Orders DB"},
+                             "contentHash":"hash-v1"}
+                            """;
+                };
+                answer(exchange, 200, body);
+            } else if ("PUT /api/sources/orders".equals(key)) {
+                updatedBody.set((Map<?, ?>) JsonReader.parse(
+                        new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8)));
+                answer(exchange, 200, """
+                        {"id":"orders","connector":"mysql","config":{"host":"db.example","port":3306,"database":"orders","username":"app"},
+                         "configuredSecrets":["password"],"mode":"cdc","contentHash":"hash-v2"}
+                        """);
+            } else {
+                answer(exchange, 404, "{\"code\":\"TS0220001\",\"message\":\"not found\"}");
+            }
+        });
+        try (HttpControlClient client = new HttpControlClient(Duration.ofSeconds(10), Duration.ofSeconds(30))) {
+            McpOperationExecutor executor = new McpOperationExecutor(
+                    baseOf(server), "token", Map.of("RDS_PASS", "resolved-rds-secret"), client);
+
+            // Changing connector without supplying config fails with MALFORMED_REQUEST and sends zero PUT.
+            McpResult rejected = executor.execute(ControlOperations.SOURCE_UPDATE, Map.of(
+                    "id", "orders",
+                    "expectedContentHash", "hash-v1",
+                    "connector", "aws-rds-mysql"));
+            assertThat(rejected.error()).isTrue();
+            assertThat(rejected.body()).containsEntry("code", "TS0210001");
+            assertThat(requests).containsExactly("GET /api/sources/orders");
+            assertThat(updatedBody.get()).isNull();
+
+            // Passing the same connector without config still merges current config and sends PUT cleanly.
+            requests.clear();
+            McpResult sameConnector = executor.execute(ControlOperations.SOURCE_UPDATE, Map.of(
+                    "id", "orders",
+                    "expectedContentHash", "hash-v1",
+                    "connector", "mysql",
+                    "metadata", Map.of("description", "Same connector")));
+            assertThat(sameConnector.error()).isFalse();
+            assertThat(requests).containsExactly("GET /api/sources/orders", "PUT /api/sources/orders");
+            assertThat(updatedBody.get().get("connector")).isEqualTo("mysql");
+            assertThat(((Map<?, ?>) updatedBody.get().get("config")).get("host")).isEqualTo("db.example");
+
+            // Changing connector WITH config supplied succeeds and expands config cleanly.
+            requests.clear();
+            updatedBody.set(null);
+            McpResult changedWithConfig = executor.execute(ControlOperations.SOURCE_UPDATE, Map.of(
+                    "id", "orders",
+                    "expectedContentHash", "hash-v2",
+                    "connector", "aws-rds-mysql",
+                    "config", Map.of("host", "rds.example", "password", "${RDS_PASS}")));
+            assertThat(changedWithConfig.error()).isFalse();
+            assertThat(requests).containsExactly("GET /api/sources/orders", "PUT /api/sources/orders");
+            assertThat(updatedBody.get().get("connector")).isEqualTo("aws-rds-mysql");
+            assertThat(((Map<?, ?>) updatedBody.get().get("config")).get("password")).isEqualTo("resolved-rds-secret");
+
+            // Snapshot missing or blank connector fails closed with INVALID_SERVER_RESPONSE and zero PUT.
+            for (String mode : List.of("missing-connector", "blank-connector")) {
+                snapshotMode.set(mode);
+                requests.clear();
+                updatedBody.set(null);
+                McpResult badSnapshot = executor.execute(ControlOperations.SOURCE_UPDATE, Map.of(
+                        "id", "orders",
+                        "expectedContentHash", "hash-v1",
+                        "connector", "mysql"));
+                assertThat(badSnapshot.error()).isTrue();
+                assertThat(badSnapshot.body()).containsEntry("code", "TS0260003");
+                assertThat(requests).containsExactly("GET /api/sources/orders");
+                assertThat(updatedBody.get()).isNull();
+            }
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void sourceUpdateMergesPartialNestedMetadataFieldsAndAllowsExplicitClearing() throws Exception {
+        List<String> requests = Collections.synchronizedList(new ArrayList<>());
+        AtomicReference<Map<?, ?>> updatedBody = new AtomicReference<>();
+        HttpServer server = server(exchange -> {
+            String key = exchange.getRequestMethod() + " " + exchange.getRequestURI().getPath();
+            requests.add(key);
+            if ("GET /api/sources/orders".equals(key)) {
+                answer(exchange, 200, """
+                        {"id":"orders","connector":"mysql","config":{"host":"db.example","port":3306,"database":"orders","username":"app"},
+                         "configuredSecrets":["password"],"mode":"cdc",
+                         "metadata":{"labels":{"team":"sales"},"description":"old"},
+                         "tables":[{"type":"literal","name":"orders"}],"contentHash":"hash-v1"}
+                        """);
+            } else if ("PUT /api/sources/orders".equals(key)) {
+                updatedBody.set((Map<?, ?>) JsonReader.parse(
+                        new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8)));
+                answer(exchange, 200, """
+                        {"id":"orders","connector":"mysql","config":{"host":"db.example","port":3306,"database":"orders","username":"app"},
+                         "configuredSecrets":["password"],"mode":"cdc","contentHash":"hash-v2"}
+                        """);
+            } else {
+                answer(exchange, 404, "{\"code\":\"TS0220001\",\"message\":\"not found\"}");
+            }
+        });
+        try (HttpControlClient client = new HttpControlClient(Duration.ofSeconds(10), Duration.ofSeconds(30))) {
+            McpOperationExecutor executor = new McpOperationExecutor(
+                    baseOf(server), "token", Map.of(), client);
+
+            // Updating only metadata.description preserves current metadata.labels even when all top-level fields are supplied.
+            Map<String, Object> descOnlyFullTopLevel = new LinkedHashMap<>();
+            descOnlyFullTopLevel.put("id", "orders");
+            descOnlyFullTopLevel.put("expectedContentHash", "hash-v1");
+            descOnlyFullTopLevel.put("connector", "mysql");
+            descOnlyFullTopLevel.put("config", Map.of("host", "db.example"));
+            descOnlyFullTopLevel.put("metadata", Map.of("description", "new"));
+            descOnlyFullTopLevel.put("mode", "cdc");
+            descOnlyFullTopLevel.put("tables", List.of());
+            descOnlyFullTopLevel.put("srs", Map.of());
+            descOnlyFullTopLevel.put("execution", Map.of());
+            descOnlyFullTopLevel.put("experimental", Map.of());
+            McpResult descOnlyResult = executor.execute(ControlOperations.SOURCE_UPDATE, descOnlyFullTopLevel);
+            assertThat(descOnlyResult.error()).isFalse();
+            assertThat(requests).containsExactly("GET /api/sources/orders", "PUT /api/sources/orders");
+            Map<?, ?> descMerged = (Map<?, ?>) updatedBody.get().get("metadata");
+            assertThat(descMerged.get("description")).isEqualTo("new");
+            assertThat((Map<?, ?>) descMerged.get("labels")).isEqualTo(Map.of("team", "sales"));
+
+            // Updating only metadata.labels preserves current metadata.description.
+            requests.clear();
+            updatedBody.set(null);
+            McpResult labelsOnlyResult = executor.execute(ControlOperations.SOURCE_UPDATE, Map.of(
+                    "id", "orders",
+                    "expectedContentHash", "hash-v1",
+                    "metadata", Map.of("labels", Map.of("env", "prod"))));
+            assertThat(labelsOnlyResult.error()).isFalse();
+            assertThat(requests).containsExactly("GET /api/sources/orders", "PUT /api/sources/orders");
+            Map<?, ?> labelsMerged = (Map<?, ?>) updatedBody.get().get("metadata");
+            assertThat(labelsMerged.get("description")).isEqualTo("old");
+            assertThat((Map<?, ?>) labelsMerged.get("labels")).isEqualTo(Map.of("env", "prod"));
+
+            // Explicit labels: {} clears labels while preserving current metadata.description.
+            requests.clear();
+            updatedBody.set(null);
+            McpResult clearLabelsResult = executor.execute(ControlOperations.SOURCE_UPDATE, Map.of(
+                    "id", "orders",
+                    "expectedContentHash", "hash-v1",
+                    "metadata", Map.of("labels", Map.of())));
+            assertThat(clearLabelsResult.error()).isFalse();
+            Map<?, ?> clearLabelsMerged = (Map<?, ?>) updatedBody.get().get("metadata");
+            assertThat((Map<?, ?>) clearLabelsMerged.get("labels")).isEmpty();
+            assertThat(clearLabelsMerged.get("description")).isEqualTo("old");
+
+            // Explicit description: "" clears description to null while preserving current metadata.labels.
+            requests.clear();
+            updatedBody.set(null);
+            McpResult clearDescResult = executor.execute(ControlOperations.SOURCE_UPDATE, Map.of(
+                    "id", "orders",
+                    "expectedContentHash", "hash-v1",
+                    "metadata", Map.of("description", "")));
+            assertThat(clearDescResult.error()).isFalse();
+            Map<?, ?> clearDescMerged = (Map<?, ?>) updatedBody.get().get("metadata");
+            assertThat(clearDescMerged.containsKey("description")).isTrue();
+            assertThat(clearDescMerged.get("description")).isNull();
+            assertThat((Map<?, ?>) clearDescMerged.get("labels")).isEqualTo(Map.of("team", "sales"));
+
+            // Explicit metadata: null clears all metadata and skips GET when all other fields are present.
+            requests.clear();
+            updatedBody.set(null);
+            Map<String, Object> clearAllMetadata = new LinkedHashMap<>(descOnlyFullTopLevel);
+            clearAllMetadata.put("metadata", null);
+            McpResult clearAllResult = executor.execute(ControlOperations.SOURCE_UPDATE, clearAllMetadata);
+            assertThat(clearAllResult.error()).isFalse();
+            assertThat(requests).containsExactly("PUT /api/sources/orders");
+            assertThat(updatedBody.get().containsKey("metadata")).isTrue();
+            assertThat(updatedBody.get().get("metadata")).isNull();
+
+            // Malformed metadata argument fails closed before any GET or PUT.
+            requests.clear();
+            assertThat(executor.execute(ControlOperations.SOURCE_UPDATE, Map.of(
+                    "id", "orders", "expectedContentHash", "hash-v1", "metadata", "not-an-object")).body())
+                    .containsEntry("code", "TS0210001");
+            assertThat(executor.execute(ControlOperations.SOURCE_UPDATE, Map.of(
+                    "id", "orders", "expectedContentHash", "hash-v1", "metadata", Map.of("unknown", "x"))).body())
+                    .containsEntry("code", "TS0210001");
+            assertThat(requests).isEmpty();
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void pipelinePreviewHandlesDraftValidationArtifactFetchFailuresAndEventEdgeCases() throws Exception {
+        AtomicReference<String> previewMode = new AtomicReference<>("sync-fallback");
+        HttpServer server = server(exchange -> {
+            String path = exchange.getRequestURI().getPath();
+            if ("GET".equals(exchange.getRequestMethod())) {
+                switch (path) {
+                    case "/api/artifacts/applied_ok" -> answer(exchange, 200, """
+                            {"id":"applied_ok","kind":"pipeline","canonicalForm":"kind: pipeline\\nid: applied_ok\\n"}
+                            """);
+                    case "/api/artifacts/server_error" -> answer(exchange, 500,
+                            "{\"code\":\"TS0210005\",\"message\":\"boom\"}");
+                    case "/api/artifacts/bad_body" -> answer(exchange, 200, "[]");
+                    case "/api/artifacts/blank_yaml" -> answer(exchange, 200,
+                            "{\"id\":\"blank_yaml\",\"kind\":\"pipeline\",\"canonicalForm\":\"   \"}");
+                    default -> answer(exchange, 404, "");
+                }
+                return;
+            }
+            if ("POST".equals(exchange.getRequestMethod()) && "/api/artifacts:preview".equals(path)) {
+                if ("rejected".equals(previewMode.get())) {
+                    answer(exchange, 400, "{\"code\":\"TS0210001\",\"message\":\"bad preview\"}");
+                    return;
+                }
+                String ndjson = switch (previewMode.get()) {
+                    case "malformed-event" -> "{\"runId\":\"r1\",\"seq\":0}\n";
+                    case "failed-defaults" -> """
+                            {"runId":"r-fail","candidateHash":"h-fail","seq":0,"kind":"run.failed","payload":{}}
+                            """;
+                    case "zero-rows" -> """
+                            {"runId":"r-zero","seq":0,"kind":"progress.heartbeat","payload":{}}
+                            {"runId":"r-zero","seq":1,"kind":"compile.completed","payload":{}}
+                            {"runId":"r-zero","seq":2,"kind":"run.completed","payload":{}}
+                            """;
+                    default -> """
+                            {"runId":"r-sync","candidateHash":"h-sync","seq":0,"kind":"compile.completed","payload":{"executionSpec":{"outputId":"out","outputKind":"sync","rootLimit":3,"consistency":"strict"}}}
+                            {"runId":"r-sync","seq":1,"kind":"result.completed","payload":{"documents":[{"id":1},{"id":2}]}}
+                            {"runId":"r-sync","seq":2,"kind":"run.completed","payload":{}}
+                            """;
+                };
+                byte[] bytes = ndjson.getBytes(StandardCharsets.UTF_8);
+                exchange.getResponseHeaders().set("Content-Type", "application/x-ndjson");
+                exchange.sendResponseHeaders(200, bytes.length);
+                exchange.getResponseBody().write(bytes);
+                exchange.close();
+                return;
+            }
+            answer(exchange, 404, "{}");
+        });
+        try (HttpControlClient client = new HttpControlClient(Duration.ofSeconds(10), Duration.ofSeconds(30))) {
+            McpOperationExecutor executor = new McpOperationExecutor(baseOf(server), "token", Map.of(), client);
+
+            // Empty drafts array falls back to applied pipeline; draftModel object is forwarded; outputKind=sync + doc count fallback.
+            McpResult emptyDrafts = executor.execute(ControlOperations.PIPELINE_PREVIEW, Map.of(
+                    "pipelineId", "applied_ok",
+                    "draftModel", Map.of("nodes", List.of()),
+                    "drafts", List.of()));
+            assertThat(emptyDrafts.error()).isFalse();
+            assertThat(emptyDrafts.body())
+                    .containsEntry("outputKind", "sync")
+                    .containsEntry("rowCount", 2L);
+
+            // Zero rows + unknown progress event + compile.completed without executionSpec.
+            previewMode.set("zero-rows");
+            McpResult zeroRows = executor.execute(ControlOperations.PIPELINE_PREVIEW, Map.of(
+                    "pipelineId", "applied_ok",
+                    "drafts", List.of(Map.of("content", "kind: pipeline", "expectedContentHash", "h1"))));
+            assertThat(zeroRows.error()).isFalse();
+            assertThat(zeroRows.body()).containsEntry("rowCount", 0L);
+
+            // run.failed without explicit code/reason/params uses safe fallback defaults.
+            previewMode.set("failed-defaults");
+            McpResult failedDefaults = executor.execute(ControlOperations.PIPELINE_PREVIEW, Map.of(
+                    "pipelineId", "applied_ok",
+                    "drafts", List.of(Map.of("content", "kind: pipeline"))));
+            assertThat(failedDefaults.error()).isTrue();
+            assertThat(failedDefaults.body())
+                    .containsEntry("code", "TS0260003")
+                    .containsEntry("message", "The pipeline preview failed.")
+                    .containsEntry("params", Map.of());
+
+            // Event missing kind fails closed with TS0260003.
+            previewMode.set("malformed-event");
+            McpResult malformedEvent = executor.execute(ControlOperations.PIPELINE_PREVIEW, Map.of(
+                    "pipelineId", "applied_ok",
+                    "drafts", List.of(Map.of("content", "kind: pipeline"))));
+            assertThat(malformedEvent.error()).isTrue();
+            assertThat(malformedEvent.body()).containsEntry("code", "TS0260003");
+
+            // Server 400 rejection on POST /api/artifacts:preview is preserved.
+            previewMode.set("rejected");
+            McpResult rejectedPreview = executor.execute(ControlOperations.PIPELINE_PREVIEW, Map.of(
+                    "pipelineId", "applied_ok",
+                    "drafts", List.of(Map.of("content", "kind: pipeline"))));
+            assertThat(rejectedPreview.error()).isTrue();
+            assertThat(rejectedPreview.body()).containsEntry("code", "TS0210001");
+
+            // Applied artifact fetch failures (500, non-object JSON, blank canonicalForm).
+            assertThat(executor.execute(ControlOperations.PIPELINE_PREVIEW, Map.of("pipelineId", "server_error"))
+                    .body()).containsEntry("code", "TS0210005");
+            assertThat(executor.execute(ControlOperations.PIPELINE_PREVIEW, Map.of("pipelineId", "bad_body"))
+                    .body()).containsEntry("code", "TS0260003");
+            assertThat(executor.execute(ControlOperations.PIPELINE_PREVIEW, Map.of("pipelineId", "blank_yaml"))
+                    .body()).containsEntry("code", "TS0260003");
+
+            // Local argument validation errors.
+            List<Map<String, Object>> tooManyDrafts = new ArrayList<>();
+            for (int i = 0; i <= io.tapstate.control.core.PipelinePreviewService.MAX_DRAFTS; i++) {
+                tooManyDrafts.add(Map.of("content", "kind: pipeline"));
+            }
+            for (Map<String, Object> badArgs : List.of(
+                    Map.<String, Object>of("pipelineId", "orders", "draftModel", "not-a-map"),
+                    Map.<String, Object>of("pipelineId", "orders", "drafts", "not-a-list"),
+                    Map.<String, Object>of("pipelineId", "orders", "drafts", tooManyDrafts),
+                    Map.<String, Object>of("pipelineId", "orders", "drafts", List.of("not-a-map")),
+                    Map.<String, Object>of("pipelineId", "orders", "drafts", List.of(Map.of("content", "   "))),
+                    Map.<String, Object>of("pipelineId", "orders", "drafts", List.of(Map.of("content", "x", "extra", 1))),
+                    Map.<String, Object>of("pipelineId", "orders", "drafts", List.of(Map.of("content", "x", "source", " "))),
+                    Map.<String, Object>of("pipelineId", "orders", "outputId", "   "))) {
+                McpResult bad = executor.execute(ControlOperations.PIPELINE_PREVIEW, badArgs);
+                assertThat(bad.error()).as("%s", badArgs).isTrue();
+                assertThat(bad.body()).as("%s", badArgs).containsEntry("code", "TS0210001");
+            }
+        } finally {
+            server.stop(0);
+        }
     }
 
     private static SourceDraftExchange executeSourceDraft(
