@@ -804,10 +804,11 @@
         "connector_sha256": "7fbdbf1ef2965053c9c5e6d28c0c21c3aa2818938ab758b965cc278d61e0c7b4",
         "connectors": {},
         "database_conditions": {
-          "batch_size": 32,
+          "batch_size": 96,
           "mongo_version": "7.0.50",
           "pre_images": true,
           "replica_set": "docker-rs",
+          "source_pacing_protocol": "mongo-source-paced-bulk-v1",
           "string_base_lengths": {
             "children": 81,
             "roots": 83
@@ -821,15 +822,15 @@
         },
         "environment": "ubuntu-24.04-x64-op"
       },
-      "lag_events_per_input": 3404,
-      "recovery_ms": 16101,
+      "lag_events_per_input": 3672,
+      "recovery_ms": 15388,
       "reference": {
-        "code_sha": "072f1c60b47e7270192cd569c1c15da2b12eb339",
+        "code_sha": "51a7ddffe5da8a6df82a8bb5dc35a5f1cbcdfee3",
         "github_attempt": {
           "attempt": 1,
-          "run_id": 48285487957
+          "run_id": 48553494252
         },
-        "manifest_sha256": "1d96d2203deab3eb460fd66f378b2afd4915c660f099a1d7561b6d91020e02e1"
+        "manifest_sha256": "b3154d9a30188b8361dd0c4260dac2d0120ac9b8dd375f06ea02bcdabec558d9"
       }
     },
     "nest.live.basic.standard@2/single/4d89704efa9661875bb8d103a8bcde9f312ccd905ea989b0a496bdf0105edc13": {
@@ -838,10 +839,11 @@
         "connector_sha256": "7fbdbf1ef2965053c9c5e6d28c0c21c3aa2818938ab758b965cc278d61e0c7b4",
         "connectors": {},
         "database_conditions": {
-          "batch_size": 32,
+          "batch_size": 96,
           "mongo_version": "7.0.50",
           "pre_images": true,
           "replica_set": "docker-rs",
+          "source_pacing_protocol": "mongo-source-paced-bulk-v1",
           "string_base_lengths": {
             "children": 81,
             "roots": 83
@@ -855,15 +857,15 @@
         },
         "environment": "ubuntu-24.04-x64-op"
       },
-      "lag_events_per_input": 974,
-      "recovery_ms": 2021,
+      "lag_events_per_input": 960,
+      "recovery_ms": 3848,
       "reference": {
-        "code_sha": "797bff758c5bdb35c609fe90cf854c55fddb84d9",
+        "code_sha": "fc16cf9277f1f9ea9f969baf2bf67982f55e9587",
         "github_attempt": {
           "attempt": 1,
-          "run_id": 48275381411
+          "run_id": 48556427277
         },
-        "manifest_sha256": "5294dd99d64a37d92d2d3374dd782aff1cc863441b566a68446caca15539fb9b"
+        "manifest_sha256": "9ba680a9fa708e21969f925255f2caac6429cf632e9f67bec88ae3b27111a18d"
       }
     },
     "nest.live.child-update.standard@2/hot/c7d853e3409e4e2b9a980707194477f4f7f2af5a5eca6f63371e7bae9be77b26": {
