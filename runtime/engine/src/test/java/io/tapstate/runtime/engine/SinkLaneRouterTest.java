@@ -127,6 +127,44 @@ class SinkLaneRouterTest {
         }
     }
 
+    @Test
+    void uncoordinatedUniqueStreamsBypassLaneClaimsWhileInferredPeersStayCoordinated() throws Exception {
+        var uncoordinatedTarget = new SinkTarget("orders", List.of("order_no"),
+                SinkTarget.MatchMode.UNCOORDINATED_UNIQUE);
+        var inferredTarget = new SinkTarget("customers", List.of("id"), SinkTarget.MatchMode.INFERRED);
+        var inferredConstraints = new TargetKeyConstraints(List.of(List.of("id")), true, false,
+                Map.of("id", TapstateType.INT64), true);
+        var mixedTargets = Map.of("orders", uncoordinatedTarget, "customers", inferredTarget);
+        var evidence = Map.of("orders", TargetKeyConstraints.unknown(), "customers", inferredConstraints);
+        var claims = SinkLaneClaims.prepare("copy", mixedTargets, evidence);
+        assertThat(claims).containsOnlyKeys("customers");
+
+        // Sharing a physical table between an uncoordinated unique stream and an inferred stream is rejected.
+        var conflicting = Map.of(
+                "orders", new SinkTarget("shared_tbl", List.of("order_no"), SinkTarget.MatchMode.UNCOORDINATED_UNIQUE),
+                "customers", new SinkTarget("shared_tbl", List.of("id"), SinkTarget.MatchMode.INFERRED));
+        assertThatThrownBy(() -> SinkLaneClaims.prepare("copy", conflicting, evidence))
+                .isInstanceOfSatisfying(TapstateException.class,
+                        error -> assertThat(error.code()).isEqualTo(EngineError.TARGET_KEY_ORDER_UNKNOWN));
+
+        try (var f = fixture(mixedTargets, evidence, 16)) {
+            var uncoordinatedMove = Envelope.update(1, "orders",
+                    Map.of("order_no", "A"), Map.of("order_no", "B"), null);
+            var inferredMove = Envelope.update(2, "customers",
+                    Map.of("id", 1L), Map.of("id", 2L), null);
+            f.router.process(0, new TestInbox(List.of(uncoordinatedMove, inferredMove)));
+            var emitted = f.drain(SinkRouter.BY_KEY);
+            assertThat(emitted).hasSize(3);
+            assertThat(emitted.get(0)).isSameAs(uncoordinatedMove);
+            f.ack((SinkLaneCommand.Fence) emitted.get(1));
+            f.ack((SinkLaneCommand.Fence) emitted.get(2));
+            var applied = f.onlyMove();
+            assertThat(applied.row()).isSameAs(inferredMove);
+            f.ack(applied);
+            assertThat(f.router.complete()).isTrue();
+        }
+    }
+
     @ParameterizedTest
     @ValueSource(booleans = {true, false})
     void aCompositeKeyMoveWaitsForBothSecondaryOwnersWhileTheOtherTenantContinues(boolean emailFirst) throws Exception {

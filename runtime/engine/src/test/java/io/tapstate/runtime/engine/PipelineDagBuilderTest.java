@@ -691,6 +691,121 @@ class PipelineDagBuilderTest {
         assertThat(uncoordinatedDag.getVertex("orders_src").getMetaSupplier()).isInstanceOf(SourcePreflightStart.class);
     }
 
+    @Test
+    void mixedSinkWithUncoordinatedUniqueAndInferredPeersCoordinatesInferredStreamsPerStream() {
+        var frontier = new FrontierBinding(Map.of(
+                "orders_src", "orders", "orders_extra_src", "orders_extra", "customers_src", "customers"));
+        var preparingWriter = new PreparingMoveWriter();
+        var nativeParallelism = Map.of("serve.s", new io.tapstate.core.lifecycle.NodeParallelism(
+                "serve.s", 2, io.tapstate.core.lifecycle.NodeParallelism.Origin.EXPLICIT,
+                io.tapstate.core.lifecycle.NodeParallelism.Scope.NATIVE, 1, 2, 2, List.of()));
+
+        // 1. Direct raw sources: UNCOORDINATED_UNIQUE peer keeps INFERRED peer coordinated.
+        var directPipeline = new PipelineResource("p_mixed_raw", null,
+                List.of(SourceRef.bare("orders_src"), SourceRef.bare("customers_src")),
+                null, null,
+                new ServeBlock.Inline(null, new FromClause.Flow(List.of(
+                        FromRef.literal("orders_src"), FromRef.literal("customers_src"))),
+                        List.of(sync("s", "dest")), null, null),
+                null, null);
+        var directUpstreams = Map.of(
+                FromRef.literal("orders_src"), List.of("orders_src"),
+                FromRef.literal("customers_src"), List.of("customers_src"));
+        var directBindings = new DagBindings(
+                srcId -> stubMeta(),
+                step -> (SupplierEx<TransformPort>) () -> ev -> List.of(ev),
+                syncElement -> preparingWriter,
+                ref -> directUpstreams.getOrDefault(ref, List.of()));
+        var mixedShape = new ExecutionShape(1, nativeParallelism, Map.of(), Map.of("serve.s", Map.of(
+                "orders", new SinkTarget("orders", List.of("order_no"), SinkTarget.MatchMode.UNCOORDINATED_UNIQUE),
+                "customers", new SinkTarget("customers", List.of("id"), SinkTarget.MatchMode.INFERRED))));
+        DAG directDag = PipelineDagBuilder.build(directPipeline, directBindings, null,
+                new FrontierBinding(Map.of("orders_src", "orders", "customers_src", "customers")), mixedShape);
+        assertThat(directDag.getVertex("route.serve.s").getMetaSupplier().initIsCooperative()).isFalse();
+        assertThat(directDag.getVertex("customers_src").getMetaSupplier()).isInstanceOf(PlannedMembersGuard.class);
+
+        // 2. JS transform on UNCOORDINATED_UNIQUE stream alongside raw INFERRED stream still coordinates INFERRED.
+        var jsOrders = Step.inline("js_orders", FromClause.list(FromRef.literal("orders_src")),
+                new TransformBody.Js("function process(r){ return r; }"), null);
+        var jsMixedPipeline = new PipelineResource("p_mixed_js", null,
+                List.of(SourceRef.bare("orders_src"), SourceRef.bare("customers_src")),
+                List.of(jsOrders), null,
+                new ServeBlock.Inline(null, new FromClause.Flow(List.of(
+                        FromRef.literal("js_orders"), FromRef.literal("customers_src"))),
+                        List.of(sync("s", "dest")), null, null),
+                null, null);
+        var jsUpstreams = Map.of(
+                FromRef.literal("orders_src"), List.of("orders_src"),
+                FromRef.literal("js_orders"), List.of("js_orders"),
+                FromRef.literal("customers_src"), List.of("customers_src"));
+        var jsBindings = new DagBindings(
+                srcId -> stubMeta(),
+                step -> (SupplierEx<TransformPort>) () -> ev -> List.of(ev),
+                syncElement -> preparingWriter,
+                ref -> jsUpstreams.getOrDefault(ref, List.of()));
+        DAG jsMixedDag = PipelineDagBuilder.build(jsMixedPipeline, jsBindings, null,
+                new FrontierBinding(Map.of("orders_src", "orders", "customers_src", "customers")), mixedShape);
+        assertThat(jsMixedDag.getVertex("route.serve.s").getMetaSupplier().initIsCooperative()).isFalse();
+        assertThat(jsMixedDag.getVertex("customers_src").getMetaSupplier()).isInstanceOf(PlannedMembersGuard.class);
+
+        // 3. When the INFERRED stream itself comes from a JS transform, coordination is not enabled.
+        var jsCustomers = Step.inline("js_customers", FromClause.list(FromRef.literal("customers_src")),
+                new TransformBody.Js("function process(r){ return r; }"), null);
+        var bothJsPipeline = new PipelineResource("p_both_js", null,
+                List.of(SourceRef.bare("orders_src"), SourceRef.bare("customers_src")),
+                List.of(jsOrders, jsCustomers), null,
+                new ServeBlock.Inline(null, new FromClause.Flow(List.of(
+                        FromRef.literal("js_orders"), FromRef.literal("js_customers"))),
+                        List.of(sync("s", "dest")), null, null),
+                null, null);
+        var bothJsUpstreams = Map.of(
+                FromRef.literal("orders_src"), List.of("orders_src"),
+                FromRef.literal("customers_src"), List.of("customers_src"),
+                FromRef.literal("js_orders"), List.of("js_orders"),
+                FromRef.literal("js_customers"), List.of("js_customers"));
+        var bothJsBindings = new DagBindings(
+                srcId -> stubMeta(),
+                step -> (SupplierEx<TransformPort>) () -> ev -> List.of(ev),
+                syncElement -> preparingWriter,
+                ref -> bothJsUpstreams.getOrDefault(ref, List.of()));
+        DAG bothJsDag = PipelineDagBuilder.build(bothJsPipeline, bothJsBindings, null,
+                new FrontierBinding(Map.of("orders_src", "orders", "customers_src", "customers")), mixedShape);
+        assertThat(bothJsDag.getVertex("route.serve.s").getMetaSupplier().initIsCooperative()).isTrue();
+
+        // 4. Shared physical table among UNCOORDINATED_UNIQUE streams keeps distinct INFERRED peer coordinated,
+        // while sharing a physical table between UNCOORDINATED_UNIQUE and INFERRED disables coordination.
+        var threePipeline = new PipelineResource("p_three_mixed", null,
+                List.of(SourceRef.bare("orders_src"), SourceRef.bare("orders_extra_src"), SourceRef.bare("customers_src")),
+                null, null,
+                new ServeBlock.Inline(null, new FromClause.Flow(List.of(
+                        FromRef.literal("orders_src"), FromRef.literal("orders_extra_src"),
+                        FromRef.literal("customers_src"))),
+                        List.of(sync("s", "dest")), null, null),
+                null, null);
+        var threeUpstreams = Map.of(
+                FromRef.literal("orders_src"), List.of("orders_src"),
+                FromRef.literal("orders_extra_src"), List.of("orders_extra_src"),
+                FromRef.literal("customers_src"), List.of("customers_src"));
+        var threeBindings = new DagBindings(
+                srcId -> stubMeta(),
+                step -> (SupplierEx<TransformPort>) () -> ev -> List.of(ev),
+                syncElement -> preparingWriter,
+                ref -> threeUpstreams.getOrDefault(ref, List.of()));
+        var sharedUncoordinatedShape = new ExecutionShape(1, nativeParallelism, Map.of(), Map.of("serve.s", Map.of(
+                "orders", new SinkTarget("all_orders", List.of("order_no"), SinkTarget.MatchMode.UNCOORDINATED_UNIQUE),
+                "orders_extra", new SinkTarget("all_orders", List.of("order_no"), SinkTarget.MatchMode.UNCOORDINATED_UNIQUE),
+                "customers", new SinkTarget("customers", List.of("id"), SinkTarget.MatchMode.INFERRED))));
+        DAG sharedUncoordinatedDag = PipelineDagBuilder.build(threePipeline, threeBindings, null, frontier, sharedUncoordinatedShape);
+        assertThat(sharedUncoordinatedDag.getVertex("route.serve.s").getMetaSupplier().initIsCooperative()).isFalse();
+
+        var conflictingUncoordinatedShape = new ExecutionShape(1, nativeParallelism, Map.of(), Map.of("serve.s", Map.of(
+                "orders", new SinkTarget("shared", List.of("order_no"), SinkTarget.MatchMode.UNCOORDINATED_UNIQUE),
+                "orders_extra", new SinkTarget("other_orders", List.of("order_no"), SinkTarget.MatchMode.UNCOORDINATED_UNIQUE),
+                "customers", new SinkTarget("shared", List.of("id"), SinkTarget.MatchMode.INFERRED))));
+        DAG conflictingDag = PipelineDagBuilder.build(threePipeline, threeBindings, null, frontier, conflictingUncoordinatedShape);
+        assertThat(conflictingDag.getVertex("route.serve.s").getMetaSupplier().initIsCooperative()).isTrue();
+    }
+
     private static final class PreparingMoveWriter implements SupplierEx<SinkWriter>, PreparesTargets {
         private static final long serialVersionUID = 1L;
         @Override public SinkWriter getEx() { return stubWriter().get(); }

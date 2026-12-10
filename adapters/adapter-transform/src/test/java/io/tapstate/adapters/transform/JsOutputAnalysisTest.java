@@ -2627,6 +2627,101 @@ class JsOutputAnalysisTest {
         }
     }
 
+    @Test void topLevelConstIncrementalPublicationAndHelperReturnedClosuresBehaveSoundly() {
+        // R8-1: helper-returned closures over activation bindings must not be re-tagged as top-level functions.
+        String capturedStringScript = """
+                const captured = 100;
+                function make(captured) { return () => captured; }
+                const label = make('vip');
+                function process(r) {
+                  if (r.after) r.after.label = label();
+                  return r;
+                }
+                """;
+        String capturedFlagScript = """
+                const flag = 0;
+                function make(flag) { return () => flag; }
+                const enabled = make(1);
+                function process(r) {
+                  if (r.after && enabled()) r.after.marker = true;
+                  return r;
+                }
+                """;
+        for (String badClosure : List.of(
+                capturedStringScript,
+                capturedFlagScript,
+                "function make(){ let n = 0; return () => { n = n + 1; return n > 1; }; } const check = make(); function process(r){ if(r.after && check()) r.after.id = 0; return r; }",
+                "const flag = 0; const enabled = ((flag) => () => flag)(1); function process(r){ if(r.after && enabled()) r.after.marker = true; return r; }",
+                "const captured = 100; function make(captured){ return [() => captured]; } const fns = make('vip'); function process(r){ if(r.after) r.after.label = fns[0](); return r; }"
+        )) {
+            assertRefused(badClosure, Diagnostic.UNSUPPORTED);
+            var derived = io.tapstate.core.dsl.JsNodeModel.derive(badClosure, ROW, OLD, JsOutputAnalysis::analyze);
+            assertThat(derived.complete()).isFalse();
+        }
+
+        // R8-4: helper calls during top-level const initialization see earlier top-level consts while preserving TDZ and immutability.
+        String helperReadsEarlierConstScript = """
+                const BASE = 2;
+                function twice(v) { return v * BASE; }
+                const LIMIT = twice(5);
+                const PREFIX = 'tier_';
+                function labelOf(s) { return PREFIX + s; }
+                const TAG = labelOf('vip');
+                const directArrow = () => LATER;
+                const LATER = 'ok';
+                function makePureTopLevel() { return () => PREFIX; }
+                const pureClosure = makePureTopLevel();
+                function process(r) {
+                  if (r.after) {
+                    r.after.limit = LIMIT;
+                    r.after.tag = TAG;
+                    r.after.later = directArrow();
+                    r.after.prefix = pureClosure();
+                  }
+                  return r;
+                }
+                """;
+        var helperReadsEarlier = io.tapstate.core.dsl.JsNodeModel.derive(
+                helperReadsEarlierConstScript, ROW, OLD, JsOutputAnalysis::analyze);
+        assertThat(helperReadsEarlier.complete()).isTrue();
+        assertThat(helperReadsEarlier.retainedRowFields()).containsExactlyInAnyOrder("id", "vip");
+        assertThat(helperReadsEarlier.rows().fields())
+                .containsEntry("limit", new Field(TapstateType.UNKNOWN, Presence.REQUIRED, Nulls.NON_NULL, null))
+                .containsEntry("tag", new Field(TapstateType.STRING, Presence.REQUIRED, Nulls.NON_NULL, null))
+                .containsEntry("later", new Field(TapstateType.STRING, Presence.REQUIRED, Nulls.NON_NULL, null))
+                .containsEntry("prefix", new Field(TapstateType.STRING, Presence.REQUIRED, Nulls.NON_NULL, null));
+
+        // Forward reference before declaration (TDZ) and mutating an earlier top-level const container during init stay refused.
+        assertRefused("""
+                function readLater() { return LATER; }
+                const FIRST = readLater();
+                const LATER = 2;
+                function process(r) { if (r.after) r.after.x = FIRST; return r; }
+                """, Diagnostic.UNSUPPORTED);
+        assertRefused("""
+                const CFG = { tag: 'a' };
+                function mutate() { CFG.tag = 'b'; return 1; }
+                const X = mutate();
+                function process(r) { if (r.after) r.after.tag = CFG.tag; return r; }
+                """, Diagnostic.UNSUPPORTED);
+
+        // Cross-check runtime agreement via StatelessTransforms.js.
+        var runtimeInput = io.tapstate.core.event.Envelope.insert(1L, "t", Map.of("id", 7L, "vip", true), null);
+        try (var js = StatelessTransforms.js(capturedStringScript)) {
+            assertThat(js.transform(runtimeInput).getFirst().after()).containsEntry("label", "vip");
+        }
+        try (var js = StatelessTransforms.js(capturedFlagScript)) {
+            assertThat(js.transform(runtimeInput).getFirst().after()).containsEntry("marker", true);
+        }
+        try (var js = StatelessTransforms.js(helperReadsEarlierConstScript)) {
+            assertThat(js.transform(runtimeInput).getFirst().after())
+                    .containsEntry("limit", 10L)
+                    .containsEntry("tag", "tier_vip")
+                    .containsEntry("later", "ok")
+                    .containsEntry("prefix", "tier_");
+        }
+    }
+
     private static void assertRefused(String script, Diagnostic expected) {
         assertRefused(script, UPDATE, expected);
     }

@@ -226,6 +226,20 @@ class EveryChangeOfARowIsRoutedByTheRowItChangesTest {
                         Map.of("order_no", "A"), Map.of("amount", 50), null)));
         assertThat(missingAfter.code()).isEqualTo(EngineError.ROUTING_KEY_MISSING);
         assertThat(RoutingKeys.selectedKeyChanges("sink", ordersTarget, moveAToB)).isFalse();
+
+        // Mixed sink: coordinated ingress orders INFERRED peer by table, while writer edge routes
+        // UNCOORDINATED_UNIQUE by table and keeps INFERRED row-partitioned.
+        var inferredTarget = new SinkTarget("inferred_tbl", List.of("id"), SinkTarget.MatchMode.INFERRED);
+        var mixedTargets = Map.of("orders", ordersTarget, "inferred_tbl", inferredTarget);
+        var coordinatedIngress = RoutingKeys.forSink("sink", mixedTargets, true);
+        var writerEdge = RoutingKeys.forSink("sink", mixedTargets, false);
+        var inferredMove = Envelope.update(11L, "inferred_tbl",
+                Map.of("id", 1L), Map.of("id", 2L), null);
+        assertThat(coordinatedIngress.apply(inferredMove))
+                .isEqualTo(coordinatedIngress.apply(Envelope.insert(12L, "inferred_tbl", Map.of("id", 1L), null)));
+        assertThat(writerEdge.apply(moveAToB)).isEqualTo(ordersLane);
+        assertThat(writerEdge.apply(Envelope.insert(13L, "inferred_tbl", Map.of("id", 1L), null)))
+                .isNotEqualTo(writerEdge.apply(Envelope.insert(14L, "inferred_tbl", Map.of("id", 2L), null)));
     }
 
     private static Map<String, Object> row(String region, int id, String status) {

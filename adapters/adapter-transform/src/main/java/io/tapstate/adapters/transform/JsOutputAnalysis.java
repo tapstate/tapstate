@@ -1486,23 +1486,22 @@ public final class JsOutputAnalysis {
         var dummyFn = new Function(null, null, false, true, List.of(), Set.of(), Map.of(), Set.of(), Set.of());
         var dummyPath = new Path(null, null);
         dummyPath.bindings.putAll(helpers);
+        var published = new HashMap<String, Binding>();
+        var immutable = new HashSet<String>(helpers.keySet());
+        this.topLevelBindings = published;
+        this.topLevelImmutableNames = immutable;
+        var seen = new IdentityHashMap<Binding, Boolean>();
         for (var varNode : topLevelVars) {
             applyVar(varNode, dummyPath, dummyFn);
+            String name = varNode.getName().getName();
+            Binding value = dummyPath.bindings.get(name);
+            // Freeze top-level const containers immediately so later initializers, filter, helpers, and events
+            // cannot mutate shared state; publish incrementally so helper calls see earlier consts without breaking TDZ.
+            freezeBinding(value, seen);
+            published.put(name, value);
+            immutable.add(name);
         }
-        var result = new HashMap<String, Binding>();
-        var seen = new IdentityHashMap<Binding, Boolean>();
-        dummyPath.bindings.forEach((k, v) -> {
-            if (!helpers.containsKey(k)) {
-                if (v instanceof FunctionRef fr) {
-                    result.put(k, new FunctionRef(fr.node(), fr.meta(), true, -1, -1, true));
-                } else {
-                    // Freeze top-level const containers so filter/helpers/events cannot share mutable state.
-                    freezeBinding(v, seen);
-                    result.put(k, v);
-                }
-            }
-        });
-        return Map.copyOf(result);
+        return Map.copyOf(published);
     }
 
     private int pushActivationScope(Function fn, boolean isolated) {
@@ -1523,8 +1522,12 @@ public final class JsOutputAnalysis {
     }
 
     private FunctionRef bindNestedFunction(FunctionNode node, Function meta) {
-        int declScopeId = scopeStack.isEmpty() ? -1 : scopeStack.getLast().id();
-        int declActId = scopeStack.isEmpty() ? -1 : scopeStack.getLast().activationId();
+        if (scopeStack.isEmpty()) {
+            // Function expressions evaluated directly at top level have no enclosing activation to capture.
+            return new FunctionRef(node, meta, true, -1, -1, true);
+        }
+        int declScopeId = scopeStack.getLast().id();
+        int declActId = scopeStack.getLast().activationId();
         boolean pureTopLevel = true;
         for (var freeVar : meta.freeVars()) {
             if (isShadowedInActiveScope(freeVar)

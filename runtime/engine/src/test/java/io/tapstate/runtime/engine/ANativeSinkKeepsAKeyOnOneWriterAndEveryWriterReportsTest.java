@@ -23,7 +23,9 @@ import io.tapstate.core.model.FromRef;
 import io.tapstate.core.model.PipelineResource;
 import io.tapstate.core.model.ServeBlock;
 import io.tapstate.core.model.SourceRef;
+import io.tapstate.core.model.Step;
 import io.tapstate.core.model.SyncElement;
+import io.tapstate.core.model.TransformBody;
 import io.tapstate.spi.sink.SinkWriter;
 import io.tapstate.spi.sink.WriteResult;
 import io.tapstate.spi.transform.TransformPort;
@@ -311,6 +313,67 @@ class ANativeSinkKeepsAKeyOnOneWriterAndEveryWriterReportsTest {
         assertThat(writtenOrders).hasSize(2);
     }
 
+    @Test
+    void mixedUncoordinatedUniqueJsTransformAndInferredRawStreamKeepBothKeyMovesSafeOnParallelSink()
+            throws InterruptedException {
+        FrontierBinding frontier = new FrontierBinding(Map.of("orders_src", "orders", "customers_src", "customers"));
+        Step jsOrders = Step.inline("js_orders", FromClause.list(FromRef.literal("orders_src")),
+                new TransformBody.Js("function process(r){ return r; }"), null);
+        PipelineResource pipeline = new PipelineResource("p_mixed_uncoordinated_inferred", null,
+                List.of(SourceRef.bare("orders_src"), SourceRef.bare("customers_src")),
+                List.of(jsOrders), null,
+                new ServeBlock.Inline(null,
+                        new FromClause.Flow(List.of(FromRef.literal("js_orders"), FromRef.literal("customers_src"))),
+                        List.of(new SyncElement("s", "mongo_dest", null, null, null)), null, null),
+                null, null);
+        ExecutionShape shape = new ExecutionShape(1,
+                Map.of("serve.s", new NodeParallelism("serve.s", WRITERS, NodeParallelism.Origin.EXPLICIT,
+                        NodeParallelism.Scope.NATIVE, 1, WRITERS, WRITERS, List.of())),
+                Map.of(),
+                Map.of("serve.s", Map.of(
+                        "orders", new SinkTarget("orders", List.of("order_no"),
+                                SinkTarget.MatchMode.UNCOORDINATED_UNIQUE),
+                        "customers", new SinkTarget("customers", List.of("id"),
+                                SinkTarget.MatchMode.INFERRED))));
+        ChainAxes axes = frontier.axes();
+        Map<FromRef, List<String>> upstreams = Map.of(
+                FromRef.literal("orders_src"), List.of("orders_src"),
+                FromRef.literal("js_orders"), List.of("js_orders"),
+                FromRef.literal("customers_src"), List.of("customers_src"));
+        DagBindings bindings = new DagBindings(
+                sourceId -> sourceId.equals("orders_src")
+                        ? endlessMoveRows("orders", axes.axisOf("orders"))
+                        : preflightingSource("customers", axes.axisOf("customers"),
+                                ANativeSinkKeepsAKeyOnOneWriterAndEveryWriterReportsTest::inferredCustomerMoveRows),
+                step -> (SupplierEx<TransformPort>) () -> event -> List.of(event),
+                element -> new MixedUncoordinatedInferredWriterFactory(),
+                ref -> upstreams.getOrDefault(ref, List.of()));
+
+        DAG dag = PipelineDagBuilder.build(pipeline, bindings, new RecordingAcks(), frontier, shape);
+        assertThat(dag.getVertex("route.serve.s").getMetaSupplier().initIsCooperative()).isFalse();
+        Job job = member.getJet().newJob(dag);
+        try {
+            awaitAllWritersReported(job, List.of("orders", "customers"));
+        } finally {
+            job.cancel();
+        }
+
+        // Uncoordinated unique orders keep all CDC key moves strictly ordered on a single writer lane.
+        Map<Integer, List<String>> orderCdcByWriter = cdcSequenceByWriter("orders", "order_no");
+        assertThat(orderCdcByWriter).hasSize(1);
+        assertThat(orderCdcByWriter.values().iterator().next())
+                .containsExactly("I:A", "U:A->B", "I:A", "U:B->C", "D:C");
+
+        // Inferred customers coordinate key moves through SinkLaneRouter without KEY_CHANGE_ON_PARALLEL_NODE.
+        List<Envelope> writtenCustomers = WRITTEN.values().stream()
+                .flatMap(List::stream)
+                .filter(e -> e.src().equals("customers"))
+                .toList();
+        assertThat(writtenCustomers).hasSize(3);
+        assertThat(writtenCustomers)
+                .anySatisfy(row -> assertThat(row.op()).isEqualTo(io.tapstate.core.event.Op.UPDATE));
+    }
+
     private static void awaitAllWritersReported(List<String> expectedTables) throws InterruptedException {
         awaitAllWritersReported(null, expectedTables);
     }
@@ -516,6 +579,47 @@ class ANativeSinkKeepsAKeyOnOneWriterAndEveryWriterReportsTest {
                             Map.of("order_no", io.tapstate.core.common.TapstateType.INT64), true),
                     "events", io.tapstate.spi.sink.TargetKeyConstraints.unknown());
         }
+    }
+
+    private static final class MixedUncoordinatedInferredWriterFactory implements SupplierEx<SinkWriter>, PreparesTargets {
+
+        private static final long serialVersionUID = 1L;
+
+        @Override
+        public SinkWriter getEx() {
+            return new RecordingWriter();
+        }
+
+        @Override
+        public void prepareTargets(HazelcastInstance coordinator) {
+            // No external tables to prepare in this in-memory test.
+        }
+
+        @Override
+        public boolean supportsParallelKeyMoves() {
+            return true;
+        }
+
+        @Override
+        public Map<String, io.tapstate.spi.sink.TargetKeyConstraints> prepareTargetConstraints(
+                HazelcastInstance coordinator) {
+            return Map.of(
+                    "orders", io.tapstate.spi.sink.TargetKeyConstraints.unknown(),
+                    "customers", new io.tapstate.spi.sink.TargetKeyConstraints(
+                            List.of(List.of("id")), true, false,
+                            Map.of("id", io.tapstate.core.common.TapstateType.INT64), true));
+        }
+    }
+
+    private static List<Envelope> inferredCustomerMoveRows() {
+        return List.of(
+                Envelope.insert(1, "customers", Map.of("id", 1L, "name", "alice"), null)
+                        .withPosition(new ChainPosition(new SourceOrder(1, 0), "c0")),
+                Envelope.update(2, "customers", Map.of("id", 1L, "name", "alice"),
+                                Map.of("id", 2L, "name", "alice-moved"), null)
+                        .withPosition(new ChainPosition(new SourceOrder(1, 1), "c1")),
+                Envelope.insert(3, "customers", Map.of("id", 1L, "name", "alice-reused"), null)
+                        .withPosition(new ChainPosition(new SourceOrder(1, 2), "c2")));
     }
 
     private static List<Envelope> nonUniqueMissingBeforeRows() {
