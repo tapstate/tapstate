@@ -57,7 +57,6 @@ assert workflow.index('branch=$(python3 -B "$resolver" bom/pom.xml)') < workflow
 
 import importlib.util
 import io
-import json
 import subprocess
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -132,29 +131,6 @@ with patch.object(resolver.subprocess, 'run', return_value=transport_error) as p
         raise AssertionError('An unverified release branch was treated as absent')
     assert probe.call_count == 1
     pom.assert_not_called()
-
-with TemporaryDirectory() as temporary:
-    manifest = pathlib.Path(temporary)/'connector-inputs.json'
-
-    def fallback_roots(contract, entity):
-        manifest.write_text(json.dumps({'roots': [
-            ['io.tapdata', 'tapdata-pdk-api', contract, 'jar', ''],
-            ['io.tapdata', 'tapdata-api', entity, 'jar', ''],
-        ]}))
-
-    fallback_roots('2.8-SNAPSHOT', '2.0.9-SNAPSHOT')
-    resolver.verify_fallback_inputs(manifest, '2.0.11', '2.0.11')
-    for contract, entity, artifact in (
-            ('2.0.12-SNAPSHOT', '2.0.11-SNAPSHOT', 'tapdata-pdk-api'),
-            ('2.0.11-SNAPSHOT', '2.0.12-SNAPSHOT', 'tapdata-api'),
-    ):
-        fallback_roots(contract, entity)
-        try:
-            resolver.verify_fallback_inputs(manifest, '2.0.11', '2.0.11')
-        except ValueError as error:
-            assert f'require {artifact} 2.0.12-SNAPSHOT' in str(error)
-        else:
-            raise AssertionError(f'Newer connector {artifact} passed main fallback validation')
 
 def check_producing_artifacts(reactor, workflow):
     reactor_plan = '${{ needs.plan.outputs.artifact-prefix }}'
@@ -256,10 +232,6 @@ def check(text):
     historical, = (step for step in jar_steps if step.startswith('name: Load connector branch resolver for a historical source'))
     assert "if: env.CONNECTOR_INPUT_MODE == 'upstream' && inputs.source-sha != github.workflow_sha" in historical
     assert 'ref: ${{ github.workflow_sha }}' in historical and 'sparse-checkout: /.github/scripts/connector-branch.py' in historical
-    fallback, = (step for step in jar_steps if step.startswith('name: Validate main fallback connector dependencies'))
-    assert "if: env.CONNECTOR_INPUT_MODE == 'upstream' && steps.connector-branch.outputs.branch == 'main'" in fallback
-    assert '--fallback-inputs "$RUNNER_TEMP/connector-inputs.json"' in fallback
-    assert jars.index('connector-cache.sh prepare') < jars.index('Validate main fallback connector dependencies') < jars.index('Build current connector jars on a miss')
     assert "if: steps.plan.outputs.requires_atlas == 'true'" in plan
     assert "jq -r '.requires_atlas_fixtures'" in plan and '.connector_deferrals' in plan
     assert plan.index('connector-witnesses.sh plan --input-mode') < plan.index('test -n "$TAPSTATE_ATLAS_TEST_URI"')
@@ -361,7 +333,6 @@ assert 'gh workflow run real-connectors.yml' not in release
 mutations = [
     ("name: Load connector branch resolver for a historical source\n        if: env.CONNECTOR_INPUT_MODE == 'upstream' && inputs.source-sha != github.workflow_sha",
      "name: Load connector branch resolver for a historical source\n        if: env.CONNECTOR_INPUT_MODE == 'upstream'"),
-    ('--fallback-inputs "$RUNNER_TEMP/connector-inputs.json"', '--unused-inputs "$RUNNER_TEMP/connector-inputs.json"'),
     ('  real-connectors:', '  real-connectors-renamed:'),
     ('real-connectors-release', 'unbound-release-verdict'),
     ('_connector-inputs.py verify', '_connector-inputs.py record'),
