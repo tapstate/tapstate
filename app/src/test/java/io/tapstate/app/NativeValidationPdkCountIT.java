@@ -177,7 +177,28 @@ class NativeValidationPdkCountIT {
         verifyOperators(method, true, null, NestFault.WRONG_PARENT);
     }
 
-    private enum NestFault { NONE, MISSING_MEMBER_KEY, WRONG_PARENT }
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    @Timeout(180)
+    void isolatedNestRollupsUseEachParentsCompleteChildren(boolean renderArray) throws Exception {
+        verifyOperators(ValidationMethod.FULL_COLUMN, true, null, renderArray ? NestFault.ARRAY_ROLLUP : NestFault.ROLLUP);
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.EnumSource(value = ValidationMethod.class, names = {"UNIQUE_KEY", "FULL_COLUMN"})
+    @Timeout(180)
+    void isolatedFlatProblemsDoNotStopLaterRoots(ValidationMethod method) throws Exception {
+        verifyOperators(method, true, null, NestFault.FLAT);
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.EnumSource(value = ValidationMethod.class, names = {"UNIQUE_KEY", "FULL_COLUMN"})
+    @Timeout(180)
+    void isolatedRollupOverflowAppliesOnlyToFullColumnCheck(ValidationMethod method) throws Exception {
+        verifyOperators(method, true, null, NestFault.ROLLUP_OVERFLOW);
+    }
+
+    private enum NestFault { NONE, MISSING_MEMBER_KEY, WRONG_PARENT, ROLLUP, ARRAY_ROLLUP, FLAT, ROLLUP_OVERFLOW }
 
     private static void verifyOperators(ValidationMethod method, boolean nested, String join) throws Exception {
         verifyOperators(method, nested, join, NestFault.NONE);
@@ -186,6 +207,14 @@ class NativeValidationPdkCountIT {
     private static void verifyOperators(ValidationMethod method, boolean nested, String join, NestFault nestFault) throws Exception {
         boolean missingKey = nestFault == NestFault.MISSING_MEMBER_KEY;
         boolean wrongParent = nestFault == NestFault.WRONG_PARENT;
+        boolean flat = nestFault == NestFault.FLAT;
+        boolean arrayRollup = nestFault == NestFault.ARRAY_ROLLUP;
+        boolean overflow = nestFault == NestFault.ROLLUP_OVERFLOW;
+        boolean rollup = arrayRollup || nestFault == NestFault.ROLLUP || overflow;
+        var firstItems = List.of(new Document("_id", 11L).append("order_id", 101L)
+                        .append("amount", overflow ? Long.MAX_VALUE : 2L),
+                new Document("_id", 12L).append("order_id", 101L).append("amount", 3L));
+        var secondItems = List.of(new Document("_id", 13L).append("order_id", 102L).append("amount", 7L));
         boolean expand="EXPAND".equals(join);
         boolean left="LEFT".equals(join);
         boolean union="UNION".equals(join);
@@ -214,6 +243,18 @@ class NativeValidationPdkCountIT {
             } else if (join!=null) {
                 sourceRows.insertMany(List.of(new Document("_id",1L).append("item_id",11L),new Document("_id",2L).append("item_id",12L)));
                 f.raw.getDatabase(sourceDb).getCollection("items").insertOne(new Document("_id",11L).append("amount",349L));
+            } else if (flat) {
+                sourceRows.insertMany(List.of(new Document("_id", 101L), new Document("_id", 102L),
+                        new Document("_id", 103L), new Document("_id", 104L)));
+                f.raw.getDatabase(sourceDb).getCollection("items").insertMany(List.of(
+                        new Document("_id", 11L).append("order_id", 102L).append("amount", 349L),
+                        new Document("_id", 12L).append("order_id", 103L).append("amount", 2L),
+                        new Document("_id", 13L).append("order_id", 103L).append("amount", 3L)));
+            } else if (rollup) {
+                sourceRows.insertMany(List.of(new Document("_id", 101L), new Document("_id", 102L), new Document("_id", 103L)));
+                var items = f.raw.getDatabase(sourceDb).getCollection("items");
+                items.insertMany(firstItems);
+                items.insertMany(secondItems);
             } else if (nested) {
                 var db=f.raw.getDatabase(sourceDb);
                 sourceRows.insertOne(new Document("_id",102L));
@@ -235,6 +276,21 @@ class NativeValidationPdkCountIT {
             } else if(join!=null) {
                 f.raw.getDatabase(database).getCollection("orders").insertMany(List.of(
                         new Document("_id",1L).append("price",999L),new Document("_id",2L).append("price",null)));
+            } else if (flat) {
+                f.raw.getDatabase(database).getCollection("orders").insertMany(List.of(
+                        new Document("_id", 101L),
+                        new Document("_id", 102L).append("order_id", 102L).append("amount", 999L),
+                        new Document("_id", 103L).append("order_id", 103L).append("amount", 99L)));
+            } else if (rollup) {
+                var first = new Document("_id", 101L).append("n", 2L).append("total", 5L);
+                var second = new Document("_id", 102L).append("n", 1L).append("total", 8L);
+                var empty = new Document("_id", 103L).append("n", 0L).append("total", null);
+                if (arrayRollup) {
+                    first.append("items", firstItems.reversed());
+                    second.append("items", secondItems);
+                    empty.append("items", List.of());
+                }
+                f.raw.getDatabase(database).getCollection("orders").insertMany(List.of(first, second, empty));
             } else if (nested) {
                 var items=List.of(new Document("_id",12L).append("order_id",102L).append("parts",List.of(
                                 new Document("_id",502L).append("item_id",12L).append("amount",22L))),
@@ -302,7 +358,40 @@ class NativeValidationPdkCountIT {
                         from: { o: input.orders, i: input.items }
                         sql: 'SELECT o._id, i.amount AS price FROM o %s JOIN i ON o.item_id = i._id'
                     serve: { from: assembled, sync: [{ id: out, source: dest }] }
-                    """.formatted(join) : nested ? """
+                    """.formatted(join) : flat ? """
+                    version: tapstate/v1
+                    kind: pipeline
+                    id: flow
+                    source: input
+                    transforms:
+                      - id: assembled
+                        type: nest
+                        from: { o: input.orders, i: input.items }
+                        root:
+                          from: o
+                          key: [_id]
+                          embed: [{ from: i, key: [_id], on: { order_id: _id }, as: flat }]
+                    serve: { from: assembled, sync: [{ id: out, source: dest }] }
+                    """ : rollup ? """
+                    version: tapstate/v1
+                    kind: pipeline
+                    id: flow
+                    source: input
+                    transforms:
+                      - id: assembled
+                        type: nest
+                        from: { o: input.orders, i: input.items }
+                        root:
+                          from: o
+                          key: [_id]
+                          embed:
+                            - from: i
+                              key: [_id]
+                              on: { order_id: _id }
+                              %s
+                              rollup: { n: { count: true }, total: { sum: $amount, type: int64 } }
+                    serve: { from: assembled, sync: [{ id: out, source: dest }] }
+                    """.formatted(arrayRollup ? "as: array\n          path: items\n          arrayKey: [_id]" : "as: rollup") : nested ? """
                     version: tapstate/v1
                     kind: pipeline
                     id: flow
@@ -392,6 +481,12 @@ class NativeValidationPdkCountIT {
                 assertThat(service.save("operator",command).outcome()).isEqualTo("DUPLICATE");
                 comparison=f.tasks.read("flow","task").orElseThrow().comparison();
                 assertThat(comparison.hasOperatorBindings()).isTrue();
+                if (flat || rollup) {
+                    var expected = flat ? ValidationOperatorBinding.Shape.FLAT
+                            : arrayRollup ? ValidationOperatorBinding.Shape.ARRAY : ValidationOperatorBinding.Shape.GROUP;
+                    assertThat(comparison.mappings().getFirst().operator().relations()).singleElement()
+                            .extracting(ValidationOperatorBinding.Relation::shape).isEqualTo(expected);
+                }
                 var request=new ValidationOwnerRouter.Request("flow","task",f.task.generation(),2,1,"FULL",UUID.randomUUID(),UUID.randomUUID().toString());
                 var accepted=f.owners.reserve(request);
                 assertThat(accepted.outcome()).isEqualTo(ValidationOwnerRouter.Outcome.ACCEPTED);
@@ -406,6 +501,13 @@ class NativeValidationPdkCountIT {
                 org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(60)).until(() ->
                         access.reports().find(reference).filter(row -> row.closed() && row.terminal()!=null).isPresent());
                 var report=access.reports().find(reference).orElseThrow();
+                if (overflow && method == ValidationMethod.FULL_COLUMN) {
+                    assertThat(report.terminal()).isEqualTo(ValidationRunState.FAILED);
+                    assertThat(report.failure().code()).isEqualTo(
+                            io.tapstate.core.dsl.aggregate.RollupError.OVERFLOW.code());
+                    assertThat(report.rootCount()).isZero();
+                    return;
+                }
                 assertThat(report.terminal()).as("run failure: %s",report.failure()).isEqualTo(ValidationRunState.COMPLETED);
                 assertThat(report.specification()).isEqualTo(spec);
                 if (count) {
@@ -415,7 +517,7 @@ class NativeValidationPdkCountIT {
                     assertThat(check.targetCount()).isEqualTo(nested || replay?1:2);
                 });
                 } else {
-                    assertThat(report.rootCount()).isEqualTo(wrongParent || left ? 1 : join!=null && !replay ? (method==ValidationMethod.UNIQUE_KEY ? 1 : 2) : nested || replay ? (method==ValidationMethod.UNIQUE_KEY ? 0 : 1) : method==ValidationMethod.UNIQUE_KEY ? 3 : 4);
+                    assertThat(report.rootCount()).isEqualTo(flat ? 3 : wrongParent || left ? 1 : join!=null && !replay ? (method==ValidationMethod.UNIQUE_KEY ? 1 : 2) : nested || replay ? (method==ValidationMethod.UNIQUE_KEY ? 0 : 1) : method==ValidationMethod.UNIQUE_KEY ? 3 : 4);
                     var roots=access.reports().roots(reference,new ValidationReports.Paging(0,100));
                     assertThat(roots.items()).hasSize((int)report.rootCount());
                     for (var summary:roots.items())assertThat(access.reports().root(reference,summary.id()).orElseThrow().root()).isEqualTo(summary.root());
@@ -432,6 +534,24 @@ class NativeValidationPdkCountIT {
                             assertThat(unbound.get("identity",Document.class).toJson()).contains("102","orders");
                             assertThat(unbound.get("finding",Document.class).toJson()).contains("items","parts","11").doesNotContain("501");
                         }
+                        if (flat) {
+                            var counts = payload.get("counts", Document.class);
+                            if (root(differences, "orders", 102).equals(difference)) {
+                                assertThat(counts).containsKey("SOURCE_FIELD_CONFLICT");
+                                assertThat(counts.containsKey("TARGET_VALUE")).isEqualTo(method == ValidationMethod.FULL_COLUMN);
+                            } else if (root(differences, "orders", 103).equals(difference)) {
+                                assertThat(counts).containsOnlyKeys("SOURCE_CARDINALITY");
+                                var finding = payload.getList("findings", Document.class).getFirst();
+                                assertThat(finding.get("multiplicity", Document.class))
+                                        .containsEntry("occurrences", 2L).containsEntry("exact", true);
+                                assertThat(payload.getList("samples", Document.class)).singleElement().satisfies(sample ->
+                                        assertThat(sample.getEmbedded(List.of("source", "identity", "table"), String.class))
+                                                .isEqualTo("orders"));
+                            } else {
+                                assertThat(difference).isEqualTo(root(differences, "orders", 104));
+                                assertThat(counts).containsOnlyKeys("TARGET_MISSING");
+                            }
+                        }
                         if (wrongParent) {
                             assertThat(payload.get("counts", Document.class)).containsOnlyKeys("TARGET_MISSING", "TARGET_EXTRA");
                             assertThat(payload.getList("findings", Document.class)).satisfiesExactlyInAnyOrder(
@@ -441,9 +561,17 @@ class NativeValidationPdkCountIT {
                         if (payload.get("counts",Document.class).containsKey("TARGET_VALUE")) {
                             sawValue=true;
                             var comparisonValue = payload.getList("operands",Document.class).getFirst();
-                            if(nested)assertThat(comparisonValue.get("finding",Document.class).toJson()).contains("items","parts","501","amount");
-                            assertThat(comparisonValue.get("source",Document.class).toJson()).contains("349");
-                            assertThat(comparisonValue.get("target",Document.class).toJson()).contains("999");
+                            if (rollup) {
+                                assertThat(comparisonValue.get("finding", Document.class).getEmbedded(List.of("location", "fieldPath"), List.class))
+                                        .containsExactly("total");
+                                assertThat(difference.get("root", Document.class).toJson()).contains("102");
+                                assertThat(comparisonValue.get("source", Document.class).toJson()).contains("7");
+                                assertThat(comparisonValue.get("target", Document.class).toJson()).contains("8");
+                            } else {
+                                if(nested && !flat)assertThat(comparisonValue.get("finding",Document.class).toJson()).contains("items","parts","501","amount");
+                                assertThat(comparisonValue.get("source",Document.class).toJson()).contains("349");
+                                assertThat(comparisonValue.get("target",Document.class).toJson()).contains("999");
+                            }
                         }
                     }
                     assertThat(sawValue).isEqualTo(method==ValidationMethod.FULL_COLUMN && !missingKey && !wrongParent);

@@ -126,6 +126,7 @@ final class NativeValidationMetadata {
                         Map.of("node",comparison.pipelineId(),"field","startup"),null);
             saved.bindJoins(scope.joins);
             saved.aggregates.putAll(scope.aggregates);
+            saved.nestContributions.putAll(scope.nestContributions);
         }
     }
 
@@ -177,6 +178,8 @@ final class NativeValidationMetadata {
         private final Map<String,ValidationRelationEvidence> relations=new HashMap<>();
         final Map<String,io.tapstate.core.dsl.aggregate.AggregateStepSpec> aggregates=new HashMap<>();
         private final Map<String,io.tapstate.core.sql.JoinPlan> joins=new HashMap<>();
+        private final Map<String, Map<List<String>, io.tapstate.runtime.engine.validation.ValidationNestTree.Contribution>>
+                nestContributions = new HashMap<>();
         io.tapstate.core.sql.JoinPlan join(String id) { return joins.get(id); }
         private final Map<ValidationTaskSpec.Table,Optional<SchemaStore.TableObservation>> cachedModels = new HashMap<>();
         private final Map<String,List<ValidationEvaluation.Input>> operatorInputs = new HashMap<>();
@@ -208,9 +211,13 @@ final class NativeValidationMetadata {
                 if(nest.isPresent()){
                     var declared=nest.orElseThrow();
                     var inputs=observations(declared.inputs(),shared);
-                    var evidence=inputs.size()==declared.inputs().size()
-                            ?ValidationNestPreflight.inspect(declared,inputs):withDiscovery(ValidationNestPreflight.declarations(declared), declared.inputs());
-                    retainRelations(mapping.mappingId(),evidence);
+                    if (inputs.size() == declared.inputs().size()) {
+                        var inspected = ValidationNestPreflight.inspect(declared, inputs, method);
+                        retainRelations(mapping.mappingId(), inspected.evidence());
+                        nestContributions.put(mapping.mappingId(), inspected.contributions());
+                    } else {
+                        retainRelations(mapping.mappingId(), withDiscovery(ValidationNestPreflight.declarations(declared), declared.inputs()));
+                    }
                     continue;
                 }
                 var step=ValidationSelectedDeclarations.singleOperator(output).orElse(null);

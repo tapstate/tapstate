@@ -144,7 +144,7 @@ final class ValidationOperatorCompiler {
                 if (evidence==null || !evidence.findings().isEmpty()) return null;
                 var paths=new HashMap<List<String>,String>();
                 for (var relation : evidence.relations()) {
-                    if (!relation.shape().equals("ARRAY") && !relation.shape().equals("OBJECT") && !relation.shape().equals("JOIN")) return null;
+                    var shape = ValidationOperatorBinding.Shape.valueOf(relation.shape());
                     var table=tables.get(relation.alias());
                     var facts=inputs.stream().filter(item->item.sourceId().equals(table.sourceId()) && item.table().equals(table.table())
                             && !item.role().equals("TARGET")).findFirst().orElse(null);
@@ -154,7 +154,21 @@ final class ValidationOperatorCompiler {
                     var parent=scope.operatorModel(tables.get(relation.parentAlias()));
                     var parentFields=ValidationKeyMetadata.describe(parent.model().model()).fields();
                     var childFields=ValidationKeyMetadata.describe(scope.operatorModel(table).model().model()).fields();
-                    var member=relation.memberIdentity().stream().map(childFields::get).toList();
+                    var member = relation.memberIdentity().stream().map(childFields::get).toList();
+                    var targetMember = member;
+                    if (shape == ValidationOperatorBinding.Shape.FLAT) {
+                        var observed = scope.operatorModel(draft.target());
+                        var targetFields = ValidationKeyMetadata.describe(observed.model().model()).fields();
+                        var flatKey = relation.physicalIdentity().stream().map(targetFields::get).toList();
+                        var sourceKey = relation.physicalIdentity().stream().map(childFields::get).toList();
+                        if (flatKey.stream().noneMatch(Objects::isNull) &&
+                                java.util.stream.IntStream.range(0, flatKey.size()).allMatch(part ->
+                                        flatKey.get(part).domain() == sourceKey.get(part).domain()
+                                        && flatKey.get(part).numericPolicy() == sourceKey.get(part).numericPolicy())) {
+                            member = sourceKey;
+                            targetMember = flatKey;
+                        }
+                    }
                     var path=relation.path();
                     String id="relation-"+relations.size();
                     String parentId=path.size()==1?null:paths.get(path.subList(0,path.size()-1));
@@ -163,9 +177,9 @@ final class ValidationOperatorCompiler {
                     var sourceKey=relation.lookup().stream().map(pair->childFields.get(pair.sourceField())).toList();
                     if (sourceKey.stream().anyMatch(field->field.domain()!=ValidationKey.Kind.EXACT_NUMBER)) return null;
                     relations.add(new ValidationOperatorBinding.Relation(id,parentId,List.of(path.getLast()),
-                            ValidationOperatorBinding.Shape.valueOf(relation.shape()),child.table,
+                            shape,child.table,
                             relation.lookup().stream().map(pair->parentFields.get(pair.parentField())).toList(),
-                            sourceKey,member,member,child.binding.artifactHash(),child.binding.capabilityHash(),child.binding.physicalKey()));
+                            sourceKey,member,targetMember,child.binding.artifactHash(),child.binding.capabilityHash(),child.binding.physicalKey()));
                 }
             }
             var binding = new ValidationOperatorBinding(source.binding,target.binding,keys,relations,rules,branches);

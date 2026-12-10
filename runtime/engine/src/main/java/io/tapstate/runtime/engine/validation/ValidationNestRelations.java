@@ -53,9 +53,11 @@ public final class ValidationNestRelations {
     private final Set<String> aliases;
     private final Map<String, Metadata> metadata;
     private final Limits limits;
+    private final boolean full;
     private int nodes;
     private long bytes;
-    private ValidationNestRelations(String node, Set<String> aliases, Map<String, Metadata> metadata, Limits limits) {
+    private ValidationNestRelations(String node, Set<String> aliases, Map<String, Metadata> metadata, Limits limits, boolean full) {
+        this.full = full;
         this.node = name(node, "nestRelations.node");
         this.aliases = aliases;
         this.metadata = metadata;
@@ -64,6 +66,15 @@ public final class ValidationNestRelations {
 
     /** Metadata must be pinned to the original definition/model version, not inferred from sample rows. */
     public static Plan compile(String node, NestRoot root, Set<String> aliases, Map<String, Metadata> metadata, Limits limits) {
+        return compile(node, root, aliases, metadata, limits, false);
+    }
+
+    public static Plan compileFull(String node, NestRoot root, Set<String> aliases, Map<String, Metadata> metadata, Limits limits) {
+        return compile(node, root, aliases, metadata, limits, true);
+    }
+
+    private static Plan compile(String node, NestRoot root, Set<String> aliases, Map<String, Metadata> metadata,
+            Limits limits, boolean full) {
         Objects.requireNonNull(root, "root");
         Objects.requireNonNull(aliases, "aliases");
         Objects.requireNonNull(metadata, "metadata");
@@ -72,7 +83,7 @@ public final class ValidationNestRelations {
             throw invalid("nestRelations.aliases");
         }
         for (String alias : aliases) name(alias, "nestRelations.alias");
-        var compiler = new ValidationNestRelations(node, Set.copyOf(aliases), Map.copyOf(metadata), limits);
+        var compiler = new ValidationNestRelations(node, Set.copyOf(aliases), Map.copyOf(metadata), limits, full);
         compiler.alias(root.from());
         compiler.charge(256L + 2L * node.length() + 2L * root.from().length());
         var key = compiler.key(root.from(), root.key());
@@ -93,12 +104,16 @@ public final class ValidationNestRelations {
             // Validation compares a document's rows with the source rows they came from; a rollup field is a value
             // computed over many of them, which that comparison has no rule for. Refused rather than compared as if
             // it were a column, which would report every rollup field as a difference or, worse, as none.
-            if (embed.as() == EmbedAs.ROLLUP || !embed.rollupFields().isEmpty()) {
+            if (!full && (embed.as() == EmbedAs.ROLLUP || !embed.rollupFields().isEmpty())) {
                 throw unsupported(embed.treeSegment(), "nest.rollupFields");
             }
-            String segment = embed.as() == EmbedAs.FLAT ? "$flat[" + embed.from() + "]" : name(embed.path(), "nestRelations.path");
+            String segment = name(embed.treeSegment(), "nestRelations.path");
+            if (full && (embed.as() == EmbedAs.FLAT || embed.as() == EmbedAs.ROLLUP)
+                    && embed.embed() != null && !embed.embed().isEmpty()) {
+                throw unsupported(segment, "nest.contributionDescendants");
+            }
             if (!identities.add(segment)) throw unsupported(segment, "nest.duplicatePath");
-            if (embed.as() != EmbedAs.FLAT) {
+            if (embed.path() != null) {
                 for (String existing : paths) if (overlap(existing, segment)) throw unsupported(segment, "nest.overlappingPaths");
                 paths.add(segment);
             }
@@ -112,6 +127,9 @@ public final class ValidationNestRelations {
             }
             var rowKey = key(embed.from(), embed.key());
             Direction direction = direction(parentKey, rowKey, on, segment);
+            if (direction == Direction.REFERENCE && !embed.rollupFields().isEmpty()) {
+                throw unsupported(segment, "nest.rollupReference");
+            }
             var ordered = new ArrayList<Pair>();
             if (direction == Direction.REFERENCE) {
                 for (String field : rowKey.orElseThrow()) ordered.add(new Pair(field, on.get(field)));

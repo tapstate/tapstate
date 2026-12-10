@@ -2,6 +2,12 @@ package io.tapstate.app;
 
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.dsl.ValidationDeclarations;
+import io.tapstate.core.dsl.RollupCompiler;
+import io.tapstate.core.dsl.RollupExpressions;
+import io.tapstate.core.dsl.aggregate.RollupScope;
+import io.tapstate.core.dsl.aggregate.RollupSpec;
+import io.tapstate.core.dsl.aggregate.ValueType;
+import io.tapstate.runtime.engine.validation.ValidationNestTree;
 import io.tapstate.core.model.Embed;
 import io.tapstate.core.model.EmbedAs;
 import io.tapstate.core.model.Step;
@@ -9,6 +15,7 @@ import io.tapstate.core.model.TransformBody;
 import io.tapstate.core.validation.ValidationError;
 import io.tapstate.core.validation.ValidationKeyBinding;
 import io.tapstate.core.validation.ValidationKey;
+import io.tapstate.core.validation.ValidationMethod;
 import io.tapstate.core.validation.ValidationOperatorBinding;
 import io.tapstate.core.validation.ValidationTaskSpec;
 import io.tapstate.runtime.engine.validation.ValidationNestRelations;
@@ -26,7 +33,13 @@ import java.util.Optional;
 final class ValidationNestPreflight {
     record Declaration(Step.Inline step, TransformBody.Nest nest, Map<String, ValidationTaskSpec.Table> inputs) {}
 
+    record Inspection(ValidationRelationEvidence evidence, Map<List<String>, ValidationNestTree.Contribution> contributions) {}
+
     private ValidationNestPreflight() {}
+
+    static String shape(EmbedAs shape) {
+        return shape == EmbedAs.ROLLUP ? ValidationOperatorBinding.Shape.GROUP.name() : shape.name();
+    }
 
     static Optional<Declaration> declare(ValidationDeclarations.Inspection output,
                                          ValidationTaskSpec.Mapping mapping, ArtifactStore artifacts) {
@@ -65,12 +78,12 @@ final class ValidationNestPreflight {
             var source=new ValidationEvaluation.RelationInput(table.sourceId(),table.database(),table.schema(),table.table(),null,null,null);
             var lookup=child.on().entrySet().stream().map(pair->new ValidationEvaluation.RelationKey(pair.getValue(),pair.getKey(),null)).toList();
             result.add(new ValidationEvaluation.Relation(declaration.step().id(),child.from(),parent,member,
-                    child.as().name(),null,source,lookup,List.of(),List.of()));
+                    shape(child.as()),null,source,lookup,List.of(),List.of()));
             declaredChildren(declaration,child.from(),member,child.embed(),result);
         }
     }
 
-    static ValidationRelationEvidence inspect(Declaration declaration, Map<String, NativeValidationMetadata.Side> observed) {
+    static Inspection inspect(Declaration declaration, Map<String, NativeValidationMetadata.Side> observed, ValidationMethod method) {
         var node = declaration.step().id();
         var models = new LinkedHashMap<String, SourceTable>();
         var constraints = new LinkedHashMap<String, ValidationNestRelations.Metadata>();
@@ -83,18 +96,82 @@ final class ValidationNestPreflight {
         }
         final ValidationNestRelations.Plan plan;
         try {
-            plan = ValidationNestRelations.compile(node, declaration.nest().root(), declaration.inputs().keySet(),
+            plan = ValidationNestRelations.compileFull(node, declaration.nest().root(), declaration.inputs().keySet(),
                     constraints, new ValidationNestRelations.Limits(ValidationOperatorBinding.MAX_RELATIONS, 32, 512 * 1024));
         } catch (TapstateException unsupported) {
             if (unsupported.code() != ValidationError.RULE_UNSUPPORTED) throw unsupported;
-            return new ValidationRelationEvidence(List.of(), List.of(unverified(node, (String) unsupported.args().get("field"))));
+            return new Inspection(new ValidationRelationEvidence(List.of(), List.of(unverified(node, (String) unsupported.args().get("field")))), Map.of());
         }
         var findings = new ArrayList<ValidationEvaluation.Finding>();
         var relations = new ArrayList<ValidationEvaluation.Relation>();
         var root = models.get(plan.rootAlias());
         if (plan.rootKey().isEmpty() || !hasIdentity(root, plan.rootKey().orElseThrow())) findings.add(unverified(node, "root.key"));
         for (var relation : plan.children()) inspectRelation(node, relation, declaration.inputs(), observed, models, keys, relations, findings);
-        return new ValidationRelationEvidence(relations, findings);
+        var contributions = new LinkedHashMap<List<String>, ValidationNestTree.Contribution>();
+        try {
+            contributions(declaration.nest().root().embed(), List.of(), models, method, contributions);
+        } catch (TapstateException unsupported) {
+            if (unsupported.code() != ValidationError.RULE_UNSUPPORTED) throw unsupported;
+            findings.add(unverified(node, (String) unsupported.args().get("field")));
+        }
+        return new Inspection(new ValidationRelationEvidence(relations, findings), Map.copyOf(contributions));
+    }
+
+    private static void contributions(List<Embed> children, List<String> parent, Map<String, SourceTable> models,
+            ValidationMethod method, Map<List<String>, ValidationNestTree.Contribution> result) {
+        if (children == null) return;
+        for (var child : children) {
+            var steps = new ArrayList<>(parent);
+            steps.add(child.treeSegment());
+            var path = List.copyOf(steps);
+            var model = models.get(child.from());
+            if (child.as() == EmbedAs.FLAT) {
+                var fields = model.fields().stream().map(field -> field.name()).toList();
+                if (fields.size() > 256) throw unsupported(child, "nest.flatFields");
+                result.put(path, new ValidationNestTree.Contribution(fields, List.of()));
+            } else if (!child.rollupFields().isEmpty()) {
+                if (child.rollupFields().size() > 32) throw unsupported(child, "nest.rollupFields");
+                var names = List.copyOf(child.rollupFields().keySet());
+                if (method != ValidationMethod.FULL_COLUMN) {
+                    result.put(path, new ValidationNestTree.Contribution(names, List.of()));
+                    contributions(child.embed(), path, models, method, result);
+                    continue;
+                }
+                var types = new LinkedHashMap<String, ValueType>();
+                model.fields().forEach(field -> types.put(field.name(), field.numericType() != null
+                        && field.type() == io.tapstate.core.common.TapstateType.DECIMAL
+                        ? ValueType.decimal(field.numericType().scale()) : ValueType.of(field.type())));
+                var scope = RollupScope.ofColumns(types, true);
+                var specs = new ArrayList<RollupSpec>();
+                for (var item : child.rollupFields().entrySet()) {
+                    final RollupSpec spec;
+                    try {
+                        spec = RollupCompiler.compile(item.getKey(), item.getValue(), scope);
+                    } catch (TapstateException invalid) {
+                        throw unsupported(child, "nest.rollupExpression");
+                    }
+                    if (!bare(spec.argument(), types) || !bare(spec.filter(), types)
+                            || spec.by().stream().anyMatch(expression -> !bare(expression, types))) {
+                        throw unsupported(child, "nest.rollupExpression");
+                    }
+                    specs.add(spec);
+                }
+                result.put(path, new ValidationNestTree.Contribution(names, specs));
+            }
+            contributions(child.embed(), path, models, method, result);
+        }
+    }
+
+    private static boolean bare(String expression, Map<String, ValueType> columns) {
+        if (expression == null) return true;
+        if (!expression.startsWith("after.")) return false;
+        var column = expression.substring("after.".length());
+        return RollupExpressions.isColumnName(column) && columns.containsKey(column);
+    }
+
+    private static TapstateException unsupported(Embed child, String rule) {
+        return new TapstateException(ValidationError.RULE_UNSUPPORTED,
+                Map.of("node", child.from(), "field", child.treeSegment(), "rule", rule), null);
     }
 
     private static void inspectRelation(String node, ValidationNestRelations.Relation relation,
@@ -131,7 +208,7 @@ final class ValidationNestPreflight {
         var input = new ValidationEvaluation.RelationInput(table.sourceId(), table.database(), table.schema(), table.table(),
                 observed.model().binding().modelVersion(), observed.model().binding().codecBinding(), observed.artifactHash());
         relations.add(new ValidationEvaluation.Relation(node, relation.alias(), relation.parentAlias(), relation.treePath(),
-                relation.shape().name(), relation.direction().name(), input, pairs, identity, memberKey));
+                shape(relation.shape()), relation.direction().name(), input, pairs, identity, memberKey));
         for (var nested : relation.children()) inspectRelation(node, nested, tables, metadata, models, keys, relations, findings);
     }
 

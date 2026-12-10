@@ -166,12 +166,43 @@ class ValidationNestTreeTest {
         assertThat(fixture.opened).hasSize(6).doesNotContain("target");
     }
 
+    @Test void fullFlatContributesOneRowAndKeepsConflictsLocal() {
+        var fixture = new Fixture();
+        fixture.flat = true;
+        var child = Map.<String, Object>of("ship_key", 77, "order_id", 102, "zip", "02101");
+        fixture.data.put("shipping", List.of(child));
+        var flattened = new HashMap<>(order());
+        flattened.putAll(child);
+        assertThat(fixture.read(List.of(flattened)).observedAgreement()).isTrue();
+
+        var collision = new HashMap<>(child);
+        collision.put("label", "child label");
+        fixture.data.put("shipping", List.of(collision));
+        flattened.put("zip", "wrong");
+        var result = fixture.read(List.of(flattened));
+        assertThat(result.counts()).containsEntry(Kind.SOURCE_FIELD_CONFLICT, 1L).containsEntry(Kind.TARGET_VALUE, 1L);
+        assertThat(result.findings().keySet()).anySatisfy(finding -> {
+            assertThat(finding.kind()).isEqualTo(Kind.SOURCE_FIELD_CONFLICT);
+            assertThat(finding.location().fieldPath()).containsExactly("label");
+        });
+        assertThat(result.notCompared()).anySatisfy(skipped -> assertThat(skipped.location().fieldPath()).containsExactly("label"));
+
+        fixture.data.put("shipping", List.of(child, Map.of("ship_key", 78, "order_id", 102, "zip", "02102")));
+        result = fixture.read(List.of(flattened));
+        assertThat(result.counts()).containsOnlyKeys(Kind.SOURCE_CARDINALITY);
+        assertThat(result.findings().keySet()).singleElement().satisfies(finding ->
+                assertThat(finding.multiplicity()).contains(new Multiplicity(2, true)));
+
+        fixture.data.put("shipping", List.of());
+        assertThat(fixture.read(List.of(order())).observedAgreement()).isTrue();
+    }
+
     private static final class Fixture {
         final Map<String, List<Map<String, Object>>> data = new HashMap<>();
         final List<String> opened = new ArrayList<>(); final List<Cursor> cursors = new ArrayList<>();
         final AtomicInteger queryIds = new AtomicInteger(); boolean partialProduct; boolean failProduct; int queryLimit = 20;
         boolean excludeItems; String sourceElement = "id"; boolean noChildren; long bytes = 32 * 1024 * 1024;
-        boolean wideTarget; boolean foreignEvidence; boolean partialItem; int rowLimit = 100; boolean rootArrayOnly;
+        boolean wideTarget; boolean foreignEvidence; boolean partialItem; int rowLimit = 100; boolean rootArrayOnly; boolean flat;
         Fixture() {
             data.put("root", List.of(order())); data.put("customer", List.of(Map.of("id", 9, "name", "Ada")));
             data.put("items", List.of(item(11), item(12)));
@@ -183,13 +214,19 @@ class ValidationNestTreeTest {
             var items = embed("items", Map.of("customer_id", "id"), EmbedAs.ARRAY, List.of(product));
             var customer = embed("customer", Map.of("id", "customer_id"), EmbedAs.OBJECT, List.of(items));
             var shipping = embed("shipping", Map.of("id", "shipping_id"), EmbedAs.OBJECT, List.of());
-            var plan = ValidationNestRelations.compile("tree", new NestRoot("root", List.of("id"), null, null, noChildren ? List.of() : rootArrayOnly ? List.of(items) : List.of(customer, shipping)),
+            if (flat) shipping = new Embed("shipping", Map.of("order_id", "id"), EmbedAs.FLAT,
+                    null, List.of("ship_key"), null, null, null, List.of());
+            var root = new NestRoot("root", List.of("id"), null, null, noChildren ? List.of()
+                    : rootArrayOnly ? List.of(items) : flat ? List.of(shipping) : List.of(customer, shipping));
+            var plan = ValidationNestRelations.compile("tree", root,
                     data.keySet(), Map.of(), new ValidationNestRelations.Limits(16, 8, 1024 * 1024));
             var bindings = new LinkedHashMap<List<String>, ValidationNestTree.Binding>(); bind(plan.children(), bindings);
-            var tree = new ValidationNestTree(new ValidationNestObjectProjection.Scope(ROOT.run(), "mapping", "output"), plan,
+            var tree = ValidationNestTree.forFull(new ValidationNestObjectProjection.Scope(ROOT.run(), "mapping", "output"), plan,
                     new ValidationNestObjectProjection.RootKeys(ID, ID), bindings,
                     new ValidationNestTree.Limits(ROW, bytes, 64 * 1024 * 1024, 100_000,
-                            queryLimit, rowLimit, 8, 20, new Limits(4 * 1024 * 1024, 100, 100, 256, 20)), Set.of(), String::equals);
+                            queryLimit, rowLimit, 8, 20, new Limits(4 * 1024 * 1024, 100, 100, 256, 20)), Set.of(), String::equals,
+                    Optional.empty(), flat ? Map.of(List.of("$flat[shipping]"),
+                            new ValidationNestTree.Contribution(List.of("ship_key", "order_id", "zip"), List.of())) : Map.of());
             return tree.read(ROOT, new ValidationRootReader.Query("root-source", "v1", () -> cursor("root", data.get("root"))),
                     new ValidationRootReader.Query("target", "v1", () -> cursor("target", targets)), CLOCK, () -> {}, rule("root"), raw -> {
                         var fields = new HashMap<String, Object>(raw.fields()); if (wideTarget) fields.put("payload", "x".repeat(90_000));
@@ -232,9 +269,11 @@ class ValidationNestTreeTest {
                     evidence = new ValidationRootReader.SourceEvidence(context.root(), List.of(), List.of(new ValidationRootReader.SourceIssue(cause,
                             Optional.of(new SampledSide(identity(alias, ((Number) raw.fields().get("id")).longValue()), raw, context.readId())), List.of(at))));
                 }
+                String physicalKey = flat && alias.equals("shipping") ? "ship_key" : "id";
                 return new ValidationNestTree.Row(new ValidationRootReader.Source(new ValidationRelationReader.Evaluation(
-                        ValidationRelationRows.Disposition.INCLUDED, view.row(), raw.fields().get("id") instanceof Number actualId
-                                ? Optional.of(identity(alias, actualId.longValue())) : Optional.empty()),
+                        ValidationRelationRows.Disposition.INCLUDED, view.row(), raw.fields().get(physicalKey) instanceof Number actualId
+                                ? Optional.of(new ValidationPhysicalIdentity("connection", "db", null, alias,
+                                        List.of(List.of(physicalKey)), key(actualId.longValue()))) : Optional.empty()),
                         List.of(), evidence), view);
             };
         }

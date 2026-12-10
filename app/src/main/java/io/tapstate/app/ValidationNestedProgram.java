@@ -19,10 +19,12 @@ final class ValidationNestedProgram {
     private final ValidationNestRelations.Plan plan;
     private final ValidationTaskSpec.Mapping mapping;
     private final ValidationStaticMap identity;
+    private final Map<List<String>, ValidationNestTree.Contribution> contributions;
     private final Map<List<String>,ValidationOperatorBinding.Relation> paths = new HashMap<>();
 
     ValidationNestedProgram(ValidationSavedDeclarations saved, ValidationTaskSpec.Mapping mapping) {
         this.mapping = mapping;
+        contributions = saved.nestContributions.getOrDefault(mapping.mappingId(), Map.of());
         var declaration = ValidationNestPreflight.declare(saved.mapping(mapping.mappingId()),mapping,saved.artifacts())
                 .orElseThrow(ValidationNestedProgram::invalid);
         var metadata = new HashMap<String,ValidationNestRelations.Metadata>();
@@ -42,7 +44,7 @@ final class ValidationNestedProgram {
             prefixes.put(relation.id(),List.copyOf(path));
             if (paths.put(List.copyOf(path),relation)!=null) throw invalid();
         }
-        plan = ValidationNestRelations.compile(declaration.step().id(),declaration.nest().root(),declaration.inputs().keySet(),
+        plan = ValidationNestRelations.compileFull(declaration.step().id(),declaration.nest().root(),declaration.inputs().keySet(),
                 metadata,new ValidationNestRelations.Limits(64,32,512*1024));
         identity = ValidationStaticMap.compile(plan.node(),new TransformBody.MapProjection(Map.of()),ROW);
     }
@@ -58,10 +60,10 @@ final class ValidationNestedProgram {
         if (bindings.size()!=paths.size()) throw invalid();
         var source=key(mapping.operator().source().physicalKey());
         var target=key(mapping.operator().target().physicalKey());
-        var tree=new ValidationNestTree(new ValidationNestObjectProjection.Scope(root.run(),mapping.mappingId(),mapping.outputId()),
+        var tree=ValidationNestTree.forFull(new ValidationNestObjectProjection.Scope(root.run(),mapping.mappingId(),mapping.outputId()),
                 plan,new ValidationNestObjectProjection.RootKeys(source,source),bindings,
                 new ValidationNestTree.Limits(ROW, 16L*1024*1024, 64L*1024*1024,100000,256,4096,32,4096,
-                        new ValidationRootCheck.Limits(256L*1024,256,256,256,8)),Set.of("object","json","array"),String::equals,generated);
+                        new ValidationRootCheck.Limits(256L*1024,256,256,256,8)),Set.of("object","json","array"),String::equals,generated,contributions);
         return tree.readOrdered(root,pair,method,clock,guard,(context,raw)->row(mapping.source(),source,raw),
                 raw->new ValidationRootReader.Target(raw,physical(mapping.target(),target,raw)));
     }
@@ -70,15 +72,18 @@ final class ValidationNestedProgram {
         for (var child : children) {
             var relation=paths.get(child.treePath());
             if (relation==null || !relation.source().nodeId().equals(child.alias())
-                    || !relation.shape().name().equals(child.shape().name())) throw invalid();
+                    || !relation.shape().name().equals(ValidationNestPreflight.shape(child.shape()))) throw invalid();
             var lookup=new ValidationNestLookupBinding(plan.node(),child,relation.parentKey(),key(relation.lookupKey()),ROW);
             var physical=key(relation.sourcePhysicalKey());
             var array=child.shape()==EmbedAs.ARRAY ? Optional.of(new ValidationNestTree.ArrayKeys(physical,
                     key(relation.sourceMemberKey()),key(relation.targetMemberKey()),Optional.of(physical))) :
                     Optional.<ValidationNestTree.ArrayKeys>empty();
+            var flatKey = child.shape() == EmbedAs.FLAT && !relation.targetMemberKey().isEmpty()
+                    ? Optional.of(new ValidationNestTree.FlatKeys(key(relation.sourceMemberKey()), key(relation.targetMemberKey())))
+                    : Optional.<ValidationNestTree.FlatKeys>empty();
             bindings.put(child.treePath(),new ValidationNestTree.Binding(lookup,request->
                     new ValidationRootReader.Query(UUID.randomUUID().toString(),"pdk-relation-v1",()->open.read(relation,request.key())),
-                    (context,raw)->row(relation.source(),physical,raw),array));
+                    (context,raw)->row(relation.source(),physical,raw),array,flatKey));
             bind(child.children(),bindings,open);
         }
     }
