@@ -99,8 +99,17 @@ final class NativeSrsReplicaCoordinator implements AutoCloseable {
                 home.put(id, null);
                 var previous = running.get(id);
                 boolean live = previous != null && !previous.job().getFuture().isDone();
-                boolean waitingForInitialAnchor = live && record.phase() == SrsReplicaControl.Phase.RESERVED
-                        && previous.failure(id.table()).filter(SrsReplicaControlStore.InitialBuildDeferred.class::isInstance).isPresent();
+                var failure = live ? previous.failure(id.table()).orElse(null) : null;
+                var initialization = failure instanceof InitializationFailed failed ? failed : null;
+                if (initialization != null && initialization.owned.equals(record)) {
+                    // A transient failure during factory cleanup can leave the same drained writer in CACHE.
+                    var drained = record.release(record.writer());
+                    if (!controls.replace(record, drained)) continue;
+                    record = drained;
+                }
+                boolean retryInitialization = initialization != null && !initialization.missingTarget();
+                boolean waitingForInitialAnchor = failure instanceof SrsReplicaControlStore.InitialBuildDeferred
+                        && record.phase() == SrsReplicaControl.Phase.RESERVED;
                 boolean replayPhase = record.phase() == SrsReplicaControl.Phase.CATCHING_UP
                         || record.phase() == SrsReplicaControl.Phase.READY;
                 boolean expired = replayPhase && (!live || previous.failure(id.table()).isPresent())
@@ -126,7 +135,7 @@ final class NativeSrsReplicaCoordinator implements AutoCloseable {
                     continue;
                 }
                 if (record.pendingWrite() != null
-                        || live && !replace && !record.handoffPending() && !waitingForInitialAnchor) continue;
+                        || live && !replace && !record.handoffPending() && !waitingForInitialAnchor && !retryInitialization) continue;
                 if (replace && !record.placement().rebuilding()) {
                     String rebuild = CanonicalHash.ofText(record.placement().homeJob() + "/" + id.table() + "/" + (record.generation() + 1));
                     var assigned = record.place(new SrsReplicaControl.Placement(record.placement().homeJob(), rebuild));
@@ -157,14 +166,43 @@ final class NativeSrsReplicaCoordinator implements AutoCloseable {
                         owned = original.resume(writer, setting.keyVersion());
                         if (!controls.replace(original, owned)) throw ThreeLayerStorePort.refused();
                     }
-                    return nativeTable.factory(owned, input, output, (event, sequence) -> requireSource.run(),
-                            NativeSrsReplicaCoordinator::evidence, active, 128).get();
+                    return openOwned(controls, owned, nativeTable.factory(owned, input, output,
+                            (event, sequence) -> requireSource.run(), NativeSrsReplicaCoordinator::evidence, active, 128));
                 });
             } catch (RuntimeException unavailable) {
                 LOG.debug("Replica for Source {} table {} is unavailable", source.id(), id.table(), unavailable);
             }
         }
         slots.forEach((logicalJob, tables) -> admitSlots(nativeTable, logicalJob, tables));
+    }
+
+    static SrsReplicaTableRun openOwned(SrsReplicaControlStore controls, SrsReplicaControl owned,
+            Supplier<SrsReplicaTableRun> factory) {
+        try {
+            return factory.get();
+        } catch (RuntimeException failure) {
+            // Factory construction precedes the first row write intent. Release only this exact revision.
+            try {
+                controls.replace(owned, owned.release(owned.writer()));
+            } catch (RuntimeException cleanup) {
+                if (cleanup != failure) failure.addSuppressed(cleanup);
+            }
+            throw new InitializationFailed(owned, failure);
+        }
+    }
+
+    private static final class InitializationFailed extends RuntimeException {
+        private final SrsReplicaControl owned;
+
+        private InitializationFailed(SrsReplicaControl owned, RuntimeException failure) {
+            super(failure);
+            this.owned = owned;
+        }
+
+        private boolean missingTarget() {
+            return getCause() instanceof TapstateException coded && coded.code() == IoError.DOCUMENT_UNREADABLE
+                    && "collection".equals(coded.args().get("field"));
+        }
     }
 
     private boolean placeNewTables(SrsReplicaControlStore controls, Map<SrsReplicaId, SrsReplicaControl> held,
@@ -282,8 +320,10 @@ final class NativeSrsReplicaCoordinator implements AutoCloseable {
         var job = running.get(id);
         if (job == null) return null;
         return job.failure(id.table())
-                .filter(cause -> !(cause instanceof SrsReplicaControlStore.InitialBuildDeferred)).map(cause -> {
-            if (cause instanceof TapstateException rejected && NativeSrsReplicaTable.isImageFailure(rejected.code())) {
+                .filter(cause -> !(cause instanceof SrsReplicaControlStore.InitialBuildDeferred)).map(failure -> {
+            Throwable cause = failure instanceof InitializationFailed initialization ? initialization.getCause() : failure;
+            if (cause instanceof TapstateException rejected && (NativeSrsReplicaTable.isImageFailure(rejected.code())
+                    || failure instanceof InitializationFailed initialization && initialization.missingTarget())) {
                 // Render the replica projection's named facts without exposing the original connector failure.
                 return PipelineFailures.of(id.sourceId(), rejected, Map.of("truncated", true));
             }

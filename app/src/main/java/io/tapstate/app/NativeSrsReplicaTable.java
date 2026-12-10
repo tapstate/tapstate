@@ -110,6 +110,8 @@ final class NativeSrsReplicaTable {
                 target.prepare(config(output, physical.model(), OnFullLoad.APPEND, true), targets);
             } else if (held.phase() != SrsReplicaControl.Phase.CLEARING) {
                 requireExistingTarget.run();
+                if (!controls.targetExists(held)) throw new TapstateException(IoError.DOCUMENT_UNREADABLE,
+                        Map.of("id", held.id().table(), "field", "collection"), null);
             }
             // Rebuild preparation itself performs the clear, so writer opening must follow it.
             SinkWriter sink = new DeferredWriter(() -> target.openPreparedReplica(

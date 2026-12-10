@@ -24,6 +24,11 @@ public interface SrsReplicaControlStore {
         return List.of();
     }
 
+    /** Checks the target namespace of the exact original mapping before a recovered writer can reuse its ACK. */
+    default boolean targetExists(SrsReplicaControl expected) {
+        throw new UnsupportedOperationException("replica namespace verification is unavailable");
+    }
+
     /** For a proved first build only. Recovery requires the original mapping via load. */
     SrsReplicaControl reserveFirst(SrsReplicaId id, long keyVersion);
 

@@ -141,6 +141,16 @@ final class MongoSrsReplicaControlStore implements SrsReplicaControlStore, SrsRe
     }
 
     @Override
+    public boolean targetExists(SrsReplicaControl expected) {
+        var id = expected.id();
+        return StoreIo.call(() -> transact(id, false, session -> {
+            var current = load(session, id);
+            if (!expected.equals(current)) throw unreadable(id, "replicaControl", null);
+            return MongoStructureInspection.replicaNamespaceExists(SystemCollections.replicaRowsOn(database, current));
+        }));
+    }
+
+    @Override
     public SrsReplicaControl reserveFirst(SrsReplicaId id, long keyVersion) {
         return StoreIo.call(() -> {
             for (int attempt = 0; attempt < Integer.MAX_VALUE; attempt++) {

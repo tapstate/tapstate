@@ -130,6 +130,16 @@ class SourceApiTest {
     }
 
     @Test
+    void theSrsCollectionRouteDoesNotShadowTheSourceNamedSrs() throws Exception {
+        create("srs", "before");
+        var details = request("reader").get().uri("/api/sources/srs").retrieve().toEntity(String.class);
+        assertThat(JSON.readTree(details.getBody()).path("id").asText()).isEqualTo("srs");
+        assertThat(details.getHeaders().getETag()).isNotBlank();
+        var list = request("reader").get().uri("/api/srs/sources").retrieve().toEntity(String.class);
+        assertThat(JSON.readTree(list.getBody()).isArray()).isTrue();
+    }
+
+    @Test
     void sourceHttpPreservesUnboundedAndEmptyTableSelectionScopes() throws Exception {
         for (boolean explicitlyEmpty : List.of(false, true)) {
             String id = explicitlyEmpty ? "empty_scope" : "open_scope";

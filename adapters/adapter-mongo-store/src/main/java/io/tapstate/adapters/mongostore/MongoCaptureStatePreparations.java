@@ -39,18 +39,47 @@ final class MongoCaptureStatePreparations implements CaptureStatePreparations {
             if (source == null) return Optional.empty();
             var row = SystemCollections.CAPTURE_PREPARATIONS.on(database)
                     .find(session, new Document("_id", MongoCapturePreparationFacts.id(scope, captureId))).first();
-            if (row == null) return Optional.empty();
-            var capture = MongoCapturePreparationFacts.available(row);
-            var canonical = PipelineSourceConfig.chain(SourceRef.bare(source.id()), source);
-            var artifactHash = MongoCapturePreparationFacts.artifactHash(row);
-            var versioned = artifactHash == null ? canonical : SourceCaptureIdentity.versionedSharedChain(canonical, artifactHash, null);
-            if (capture.mode() != CapturePreparation.Mode.SHARED_SRS || !capture.canonicalChainId().equals(versioned)
-                    || !capture.sourceIdentityHash().equals(SourceCaptureIdentity.physical(source.connector(), source.config()))) {
-                return Optional.empty();
-            }
-            return Optional.of(capture);
+            return Optional.ofNullable(forSource(source, row));
         });
     }
+
+    @Override public Map<String, CapturePreparation> readForSources(CacheBusinessScope scope, Map<String, String> captureBySource) {
+        if (captureBySource.isEmpty()) return Map.of();
+        return transaction(session -> {
+            requireScope(session, scope);
+            var result = new HashMap<String, CapturePreparation>();
+            var sourceIds = List.copyOf(captureBySource.keySet());
+            for (int offset = 0; offset < sourceIds.size(); offset += 128) {
+                var page = Set.copyOf(sourceIds.subList(offset, Math.min(offset + 128, sourceIds.size())));
+                var sources = artifacts.preparationInputsInTransaction(session, page);
+                var ids = page.stream().map(captureBySource::get).distinct()
+                        .map(capture -> MongoCapturePreparationFacts.id(scope, capture)).toList();
+                var rows = new HashMap<Document, Document>();
+                for (var row : SystemCollections.CAPTURE_PREPARATIONS.on(database)
+                        .find(session, new Document("_id", new Document("$in", ids)))) {
+                    rows.put(row.get("_id", Document.class), row);
+                }
+                sources.forEach((id, resource) -> {
+                    if (resource instanceof SourceResource source) {
+                        var capture = forSource(source, rows.get(MongoCapturePreparationFacts.id(scope, captureBySource.get(id))));
+                        if (capture != null) result.put(id, capture);
+                    }
+                });
+            }
+            return Map.copyOf(result);
+        });
+    }
+
+    private static CapturePreparation forSource(SourceResource source, Document row) {
+        if (row == null) return null;
+        var capture = MongoCapturePreparationFacts.available(row);
+        var canonical = PipelineSourceConfig.chain(SourceRef.bare(source.id()), source);
+        var artifactHash = MongoCapturePreparationFacts.artifactHash(row);
+        var versioned = artifactHash == null ? canonical : SourceCaptureIdentity.versionedSharedChain(canonical, artifactHash, null);
+        return capture.mode() == CapturePreparation.Mode.SHARED_SRS && capture.canonicalChainId().equals(versioned)
+                && capture.sourceIdentityHash().equals(SourceCaptureIdentity.physical(source.connector(), source.config())) ? capture : null;
+    }
+
     @Override public Optional<RequiredNoteOrigin> inspectSharedOrigin(CacheBusinessScope scope,String sourceId,String sourceHash) {
         return inspectSharedOrigin(scope,sourceId,sourceHash,null,null);
     }

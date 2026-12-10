@@ -120,6 +120,48 @@ class SrsReplicaOpRecoveryIT {
     }
 
     @Test
+    void aMissingPhysicalCollectionCannotAdvanceItsAckBeforeConfirmedRebuild() {
+        DockerGate.require();
+        RealConnectorGate.require("mongodb");
+        try (var fixture = new SrsLogJobRecoveryIT.Fixture()) {
+            Original original;
+            try (var process = Tiers.REAL_PROCESS.launch(fixture.storage)) {
+                original = ready(fixture, fixture.configure(process));
+            }
+            var replica = fixture.cache.getCollection(original.collection());
+            replica.drop();
+            try (var process = Tiers.REAL_PROCESS.launch(fixture.storage)) {
+                var control = new ControlPlane(process.baseUrl());
+                fixture.storage.loginAndAwaitBusiness(control);
+                fixture.writeMixedBatch(4);
+                fixture.awaitTargets(control, original.chain(), 4, original.businessAck());
+                Await.until("the missing replica to stop with its original ACK", WAIT, () -> {
+                    var status = control.srsDetails(SOURCE, suffix(original.capture()));
+                    return "FAILED".equals(status.get("state")) && storedControl(fixture).get("writer") == null;
+                }, () -> control.srsDetails(SOURCE, suffix(original.capture())).toString());
+                var before = control.srsDetails(SOURCE, suffix(original.capture()));
+                assertThat(before).containsEntry("collection", original.collection());
+                assertThat(((Number) before.get("appliedThrough")).longValue()).isEqualTo(original.ack());
+                assertThat(fixture.cache.listCollectionNames()).doesNotContain(original.collection());
+
+                var rebuilt = control.sourceResponse("POST", "/api/sources/" + SOURCE + "/srs/replicas/" + A
+                                + "/rebuild?capture=" + original.capture(),
+                        Map.of("expectedGeneration", before.get("generation"), "expectedKeyVersion", before.get("keyVersion"),
+                                "configurationRevision", before.get("configurationRevision")), null);
+                assertThat(rebuilt.statusCode()).as(rebuilt.body()).isEqualTo(200);
+                fixture.writeMixedBatch(5);
+                Await.until("the original collection to rebuild and catch up", WAIT, () -> {
+                    var status = control.srsDetails(SOURCE, suffix(original.capture()));
+                    return "READY".equals(status.get("state")) && original.collection().equals(status.get("collection"))
+                            && ((Number) status.get("generation")).longValue() > original.generation()
+                            && replica.countDocuments(new Document("_id", 5)) == 1;
+                }, () -> control.srsDetails(SOURCE, suffix(original.capture())).toString());
+                assertThat(values(replica)).containsExactlyElementsOf(values(fixture.source.getCollection(A)));
+            }
+        }
+    }
+
+    @Test
     void aMissingMappingRetainsTheOriginalRowsAndNamesTheRecoveryBlocker() {
         DockerGate.require();
         RealConnectorGate.require("mongodb");

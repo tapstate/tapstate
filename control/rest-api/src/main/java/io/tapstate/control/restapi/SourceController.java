@@ -98,7 +98,7 @@ class SourceController {
     }
 
     @Verb("source.list")
-    @GetMapping("/sources/srs")
+    @GetMapping("/srs/sources")
     java.util.List<SourceLogViews.Source> sharedSources(
             @RequestParam(name = "limit", required = false) Integer limit,
             @RequestParam(name = "offset", required = false) Integer offset) {

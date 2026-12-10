@@ -3038,7 +3038,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         try {
             // An epoch change replaces the physical tail. Read retention floors again for the new epoch.
             if (snapshot != null && owner.physical == original)
-                runtime.retain(stores.scope(), chainId, owner.fence, owner::require, effectiveRetention(owner, current, snapshot));
+                runtime.retain(stores.scope(), chainId, owner.fence, owner::require, effectiveRetention(owner, current, snapshot, savedSources.get()));
             else
                 runtime.retain(stores.scope(), chainId, owner.fence, owner::require);
         } catch (TapstateException unavailable) {
@@ -3077,13 +3077,19 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
     }
 
     private static SrsConsumerStore.RetentionSnapshot effectiveRetention(Owner owner, SrsStores stores,
-            SrsConsumerStore.RetentionSnapshot snapshot) {
+            SrsConsumerStore.RetentionSnapshot snapshot, SavedSources configured) {
         var sources = Map.copyOf(owner.sourceDemand);
         if (sources.isEmpty()) return snapshot;
+        var pipelineIds = snapshot.consumers().stream().map(consumer -> consumer.membership().context().key().pipelineId())
+                .collect(java.util.stream.Collectors.toUnmodifiableSet());
+        var pipelines = configured == null || pipelineIds.isEmpty() ? Map.<String, Resource>of()
+                : configured.artifacts().getAll(pipelineIds);
         var effective = new TreeMap<String, Integer>();
         boolean complete = sources.values().stream().allMatch(demand -> demand.retentionDays() != null)
                 && snapshot.consumers().stream().allMatch(consumer -> {
-                    var source = sources.get(consumer.membership().context().key().sourceId());
+                    var key = consumer.membership().context().key();
+                    String sourceId = configured == null ? key.sourceId() : retentionSourceId(key, pipelines);
+                    var source = sourceId == null ? null : sources.get(sourceId);
                     return source != null && source.tables().containsAll(consumer.membership().tables());
                 });
         if (!complete) return new SrsConsumerStore.RetentionSnapshot(snapshot.chain(), snapshot.consumers());
@@ -3098,6 +3104,14 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         }
         return new SrsConsumerStore.RetentionSnapshot(snapshot.chain(), snapshot.consumers(), policy);
     }
+    static String retentionSourceId(SrsConsumerKey key, Map<String, Resource> pipelines) {
+        if (pipelines.get(key.pipelineId()) instanceof PipelineResource pipeline) {
+            return pipeline.sources().stream().filter(ref -> ref.binding().equals(key.sourceId()))
+                    .map(SourceRef::id).findFirst().orElse(null);
+        }
+        return null;
+    }
+
     private static void throwFailure(Throwable failure){if(failure instanceof RuntimeException runtime)throw runtime;if(failure instanceof Error error)throw error;throw new IllegalStateException("capture failed",failure);}
     private static boolean duringHandoff(Owner owner, Throwable failure) {
         return owner.handingOff && failure instanceof TapstateException coded

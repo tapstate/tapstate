@@ -383,6 +383,40 @@ class SrsSourceShutdownRecoveryIT {
         }
     }
 
+    @Test
+    void anAliasedSourceKeepsTimeRetentionWhileItsCopyRunsAndPauses() {
+        DockerGate.require();
+        RealConnectorGate.require("mongodb");
+        try (var fixture = new SrsLogJobRecoveryIT.Fixture();
+                var process = Tiers.REAL_PROCESS.launch(fixture.storage)) {
+            var control = fixture.configureWithSourceAlias(process, A, "review_input");
+            String chain = fixture.warm(control);
+            var runningMarker = fixture.marks(chain, A, 2).getFirst();
+            ageEvent(fixture, runningMarker, 8);
+            Await.until("an acknowledged event of the aliased Copy to expire", WAIT,
+                    () -> fixture.marks(chain, A, 2).isEmpty(),
+                    () -> fixture.documents.chain(chain).toJson());
+
+            String copy = pipeline(A);
+            control.lifecycle(copy, LifecycleVerb.PAUSE);
+            Await.until("the aliased Copy to pause", WAIT,
+                    () -> control.state(copy).filter(PipelineState.PAUSED::equals).isPresent(),
+                    () -> control.state(copy).toString());
+            long heldAck = fixture.sequence(chain, A);
+            fixture.writeMixedBatch(3, 2);
+            var unreadMarker = Await.answered("the paused Copy's unread marker to be durable", WAIT, () ->
+                    fixture.marks(chain, A, 3).stream().findFirst());
+            ageEvent(fixture, unreadMarker, 8);
+            long expired = SrsLogJobRecoveryIT.logSequence(unreadMarker);
+            var bounds = fixture.cache.getCollection("srs_log_bounds");
+            var ringKey = new Document("_id", "srs-log-bounds:" + SrsRingbuffer.ringName(chain, A));
+            Await.until("the aliased consumer's unread event to expire", WAIT, () ->
+                    fixture.marks(chain, A, 3).isEmpty() && bounds.find(ringKey).first().getLong("trimmedThrough") >= expired,
+                    () -> String.valueOf(bounds.find(ringKey).first()));
+            assertThat(fixture.sequence(chain, A)).isEqualTo(heldAck);
+        }
+    }
+
     private static void ageEvent(SrsLogJobRecoveryIT.Fixture fixture, org.bson.Document event, int days) {
         assertThat(fixture.events.updateOne(new org.bson.Document("_id", event.get("_id")),
                 new org.bson.Document("$set", new org.bson.Document("ts",

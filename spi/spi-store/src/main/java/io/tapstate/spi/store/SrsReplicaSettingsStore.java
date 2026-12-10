@@ -54,6 +54,13 @@ public interface SrsReplicaSettingsStore {
 
     default long countEnabled(String sourceId, String binding) { return enabled(sourceId, binding).size(); }
 
+    /** Counts enabled replicas by Source for the capture binding selected for each row of a page. */
+    default Map<String, Long> countEnabled(Map<String, String> captureBySource) {
+        var result = new java.util.HashMap<String, Long>();
+        captureBySource.forEach((source, capture) -> result.put(source, countEnabled(source, capture)));
+        return Map.copyOf(result);
+    }
+
     /** The expected CONFIG revision must cover the original Source and published dependency checks. */
     Optional<Settings> compareAndSave(Identity identity, long expectedConfigurationRevision, boolean enabled, RowKey key);
 

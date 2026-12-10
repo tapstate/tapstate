@@ -4,6 +4,7 @@ import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoClients;
 import com.mongodb.client.MongoCollection;
 import com.mongodb.client.MongoDatabase;
+import io.tapstate.adapters.mongostore.CloudReadCommandProbe;
 import io.tapstate.adapters.mongostore.MongoConfigurationDomain;
 import io.tapstate.adapters.mongostore.MongoConnectionSettings;
 import io.tapstate.adapters.mongostore.SystemCollections;
@@ -13,6 +14,7 @@ import io.tapstate.runtime.srs.SrsRingbuffer;
 import io.tapstate.spi.store.ConnectorArtifactMetadata.Origin;
 import io.tapstate.spi.store.IoError;
 import io.tapstate.spi.store.SrsConsumerId;
+import io.tapstate.spi.store.SrsManagementViews;
 import io.tapstate.spi.store.SrsReplicaSettingsStore;
 import io.tapstate.testsupport.RequiresDocker;
 import org.bson.Document;
@@ -462,6 +464,41 @@ class NativeSrsManagementIT {
         withApp(label, tables, false, Set.of(), verification);
     }
 
+    @Test
+    void sourcePagesBatchCaptureAndReplicaEnrichment() throws Exception {
+        withApp("srs_source_page_budget", Set.of(TABLE), false, Set.of(), fixture -> {
+            var port = fixture.port();
+            var source = (io.tapstate.core.model.SourceResource) port.artifacts().get("input").orElseThrow();
+            var disabled = new io.tapstate.core.model.Srs(null, "3d", null, null, false);
+            var peers = java.util.stream.IntStream.range(0, 200).mapToObj(index ->
+                    (io.tapstate.core.model.Resource) new io.tapstate.core.model.SourceResource(
+                            "peer-" + index, null, source.connector(), source.config(), source.mode(),
+                            source.tables(), disabled, null)).toList();
+            port.artifacts().saveAll(peers);
+            var management = port.srsManagement();
+            await().atMost(BOUND).untilAsserted(() ->
+                    assertThat(management.source("input").orElseThrow().logState())
+                            .isEqualTo(io.tapstate.spi.store.SrsManagementViews.LogState.RUNNING));
+            management.sources(0, 200); // Warm the same validated checkpoint shared by all page rows.
+
+            var small = observeSources(management, 1);
+            var full = observeSources(management, 200);
+            assertThat(full.started()).as("a larger page avoids one enrichment per Source")
+                    .isLessThanOrEqualTo(small.started() + 12);
+        });
+    }
+
+    private static CloudReadCommandProbe.Observation observeSources(SrsManagementViews management, int limit) {
+        try (var probe = new CloudReadCommandProbe()) {
+            assertThat(management.sources(0, limit)).hasSize(limit);
+            var observed = probe.observation();
+            assertThat(observed.started()).isPositive();
+            System.out.println("srs-source-page limit=" + limit + " commands=" + observed.started()
+                    + " byCollection=" + observed.collectionCommands());
+            return observed;
+        }
+    }
+
     private void withApp(String label, Set<String> tables, boolean preImage, Set<String> initialReplicas,
             Verification verification) throws Exception {
         withApp(label, tables, preImage, initialReplicas, verification, null);
@@ -540,7 +577,8 @@ class NativeSrsManagementIT {
                 + ((WebServerApplicationContext) app).getWebServer().getPort())
                 .defaultHeader("Authorization", "Bearer " + token).build();
         return new Fixture(http, source, mongo.getDatabase(binding.masterDatabase()), mongo.getDatabase(binding.cacheDatabase()),
-                mongo.getDatabase(binding.configurationDatabase()), tables, preImage);
+                mongo.getDatabase(binding.configurationDatabase()), tables, preImage,
+                NativeAppStorage.business(app).getBean(ThreeLayerStorePort.class));
     }
 
     private static Document row(long id, String value) {
@@ -562,7 +600,7 @@ class NativeSrsManagementIT {
     private record PausedBoundary(String chain, String consumer, Document cursor) {}
 
     private record Fixture(RestClient http, MongoDatabase source, MongoDatabase target, MongoDatabase cache,
-            MongoDatabase configuration, Set<String> tables, boolean preImage) {
+            MongoDatabase configuration, Set<String> tables, boolean preImage, ThreeLayerStorePort port) {
 
         MongoCollection<Document> source(String table) { return source.getCollection(table); }
 

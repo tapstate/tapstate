@@ -84,6 +84,24 @@ class NativeSrsReplicaCoordinatorTest {
         verifyNoInteractions(fixture.member);
     }
 
+    @Test
+    void aFailedFactoryReleasesOnlyTheNewWriterWithoutMovingItsAck() {
+        var fixture = new Fixture();
+        var owned = new SrsReplicaControl(ID, ID.shortName(0), 2, 1, 1, SrsReplicaControl.Phase.READY,
+                "new", null, ANCHOR, 0L, 2, HOME);
+        var failure = new IllegalStateException("failed to open target");
+        var drained = owned.release("new");
+
+        org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                NativeSrsReplicaCoordinator.openOwned(fixture.controls, owned, () -> { throw failure; }))
+                .hasCause(failure);
+
+        verify(fixture.controls).replace(owned, drained);
+        assertThat(drained.acknowledgedThrough()).isEqualTo(owned.acknowledgedThrough());
+        assertThat(drained.collection()).isEqualTo(owned.collection());
+        assertThat(drained.writer()).isNull();
+    }
+
     private static final class Fixture {
         final SrsReplicaControlStore controls = mock(SrsReplicaControlStore.class);
         final SrsLogStore log = mock(SrsLogStore.class);

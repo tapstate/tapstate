@@ -93,6 +93,21 @@ final class MongoSrsReplicaSettingsStore implements SrsReplicaSettingsStore {
                 .countDocuments(session, sourceBinding(sourceId, binding).append("enabled", true)));
     }
 
+    @Override public Map<String, Long> countEnabled(Map<String, String> captureBySource) {
+        if (captureBySource.isEmpty()) return Map.of();
+        var selected = captureBySource.entrySet().stream()
+                .map(entry -> sourceBinding(entry.getKey(), entry.getValue())).toList();
+        var pipeline = List.of(new Document("$match", new Document("enabled", true).append("$or", selected)),
+                new Document("$group", new Document("_id", "$_id.sourceId").append("count", new Document("$sum", 1L))));
+        return transaction(session -> {
+            var counts = new java.util.HashMap<String, Long>();
+            for (var row : SystemCollections.SRS_REPLICA_SETTINGS.on(database).aggregate(session, pipeline)) {
+                counts.put(row.getString("_id"), row.get("count", Number.class).longValue());
+            }
+            return Map.copyOf(counts);
+        });
+    }
+
     private static Document sourceBinding(String sourceId, String binding) {
         var low = new Document("sourceId", sourceId).append("captureBinding", binding).append("database", new org.bson.BsonMinKey());
         var high = new Document("sourceId", sourceId).append("captureBinding", binding).append("database", new org.bson.BsonMaxKey());

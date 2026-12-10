@@ -14,6 +14,18 @@ public interface SrsChainStore {
     /** Loads the chain and its exact checkpoint models without synthesizing schema history. */
     Optional<SrsChainState> load(String miningChainId);
 
+    record Status(String captureId, boolean checkpointed, boolean trimOnly) {}
+
+    /** Status of just the named capture chains for one Source summary page. */
+    default java.util.Map<String, Status> statuses(Set<String> chains) {
+        var results = new java.util.HashMap<String, Status>();
+        for (String chain : chains) {
+            load(chain).ifPresent(state -> results.put(chain, new Status(state.captureId(), state.checkpoint() != null,
+                    retentionPolicy(chain).filter(SrsRetentionPolicy::trimOnly).isPresent())));
+        }
+        return java.util.Map.copyOf(results);
+    }
+
     default boolean serves(String chain, String captureId, String table) {
         return load(chain).filter(state -> captureId.equals(state.captureId()))
                 .map(state -> state.servingTables().contains(table)).orElse(false);

@@ -32,6 +32,15 @@ class NativeSrsRetentionTest {
         } finally {allowClose.set(true);runtime.close();}
     }
 
+    @Test void aPublishedAliasResolvesToItsSavedSourceBeforeMatchingRetention() {
+        var alias = io.tapstate.core.model.SourceRef.of("mongo-source", true, Map.of(), "input");
+        var pipeline = new io.tapstate.core.model.PipelineResource("copy", null, List.of(alias), null, null, null, null, null);
+        var key = new SrsConsumerKey("chain", "copy", "input");
+        assertThat(ScopedPipelineCaptureCoordinator.retentionSourceId(key, Map.of("copy", pipeline))).isEqualTo("mongo-source");
+        assertThat(ScopedPipelineCaptureCoordinator.retentionSourceId(
+                new SrsConsumerKey("chain", "copy", "old-alias"), Map.of("copy", pipeline))).isNull();
+    }
+
     @Test void aConsumerDetachedAfterTheTopologyReadDoesNotFailOtherReaders() {
         var scope=new CacheBusinessScope("cluster",1,"cache");var chains=mock(SrsChainStore.class);
         var models=mock(SrsModelStore.class);var log=mock(SrsLogStore.class);var consumers=mock(SrsConsumerStore.class);

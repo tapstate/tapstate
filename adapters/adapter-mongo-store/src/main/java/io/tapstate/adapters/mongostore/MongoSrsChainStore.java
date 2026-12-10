@@ -117,6 +117,31 @@ public final class MongoSrsChainStore implements SrsChainStore {
         });
     }
 
+    @Override public Map<String, Status> statuses(Set<String> chains) {
+        if (chains.isEmpty()) return Map.of();
+        chains.forEach(MongoSrsChainStore::requireName);
+        return transaction(session -> {
+            var result = new HashMap<String, Status>();
+            for (var row : SystemCollections.SRS_CHAINS.on(database)
+                    .find(session, new Document("_id", new Document("$in", chains)))) {
+                var state = readState(session, row, true);
+                result.put(state.miningChainId(), new Status(state.captureId(), state.checkpoint() != null,
+                        readRetentionPolicy(row).filter(SrsRetentionPolicy::trimOnly).isPresent()));
+            }
+            var missing = new HashSet<>(chains);
+            missing.removeAll(result.keySet());
+            if (!missing.isEmpty()) {
+                for (var table : List.of(SystemCollections.SRS_MODELS, SystemCollections.SRS_MODEL_CONTEXTS,
+                        SystemCollections.SRS_CONSUMERS, SystemCollections.CACHE_SRS_CONSUMER_OFFSETS)) {
+                    var retained = table.on(database).find(session, new Document("_id.chain", new Document("$in", missing)))
+                            .projection(new Document("_id.chain", 1)).first();
+                    if (retained != null) throw unproven(retained.get("_id", Document.class).getString("chain"));
+                }
+            }
+            return Map.copyOf(result);
+        });
+    }
+
     @Override public boolean serves(String chain, String captureId, String table) {
         requireName(chain);
         return transaction(session -> SystemCollections.SRS_CHAINS.on(database).find(session,

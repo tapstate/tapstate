@@ -288,6 +288,13 @@ class SrsLogJobRecoveryIT {
             return process;
         }
 
+        private Map<String, String> sourceAliases = Map.of();
+
+        ControlPlane configureWithSourceAlias(ServerHandle process, String table, String alias) {
+            sourceAliases = Map.of(table, alias);
+            return configure(process);
+        }
+
         ControlPlane configure(ServerHandle process) {
             return configure(process, Map.of());
         }
@@ -320,12 +327,13 @@ class SrsLogJobRecoveryIT {
                     version: tapstate/v1
                     kind: pipeline
                     id: %s
-                    source: [{ id: %s, srs: true }]
+                    source: [{ id: %s, srs: true%s }]
                     settings: { read_mode: snapshot_and_cdc }
                     serve:
                       from: %s
                       sync: [{ source: log_recovery_output }]
-                    """.formatted(pipeline(table), tableSources.getOrDefault(table, SOURCE), table));
+                    """.formatted(pipeline(table), tableSources.getOrDefault(table, SOURCE),
+                            sourceAliases.containsKey(table) ? ", as: " + sourceAliases.get(table) : "", table));
             control.apply(workspace);
             var schemaConfig = preImage
                     ? Map.<String, Object>of("uri", inputUri, "database", source.getName(), "preImage", true)
@@ -389,7 +397,7 @@ class SrsLogJobRecoveryIT {
         }
 
         long sequence(String chain, String table) {
-            var offset = documents.consumerOffset(chain, SrsConsumerId.of(pipeline(table), SOURCE).value());
+            var offset = documents.consumerOffset(chain, SrsConsumerId.of(pipeline(table), sourceAliases.getOrDefault(table, SOURCE)).value());
             return offset == null ? -1 : offset.getList("ringDoneThrough", Document.class, List.of()).stream()
                     .filter(position -> table.equals(position.getString("table")))
                     .mapToLong(position -> position.getLong("sequence")).findFirst().orElse(-1);

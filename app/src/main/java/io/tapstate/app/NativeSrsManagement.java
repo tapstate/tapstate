@@ -36,9 +36,31 @@ final class NativeSrsManagement implements SrsManagementViews {
 
     @Override public List<Source> sources(int offset, int limit) {
         var sources = savedSources();
-        var enabledCaptures = enabledCaptures(sources);
-        return sources.stream().sorted(Comparator.comparing(SourceResource::id)).skip(offset).limit(limit)
-                .map(source -> summary(source, () -> enabledCaptures)).toList();
+        var page = sources.stream().sorted(Comparator.comparing(SourceResource::id)).skip(offset).limit(limit).toList();
+        if (page.isEmpty()) return List.of();
+
+        var captures = page.stream().collect(java.util.stream.Collectors.toMap(SourceResource::id, NativeSrsManagement::canonicalCapture));
+        var scope = scope();
+        var preparations = configuration.capturePreparations().readForSources(scope, captures);
+        var claimKeys = new HashMap<String, WorkloadClaimKey>();
+        preparations.values().forEach(capture -> claimKeys.put(capture.captureId(),
+                new WorkloadClaimKey(scope.clusterId(), WorkloadClaimType.CAPTURE, capture.captureId())));
+        var claims = claimKeys.isEmpty() ? Map.<WorkloadClaimKey, WorkloadClaimReading>of()
+                : port.workloadClaims().readAll(claimKeys.values());
+        var chainIds = preparations.values().stream().map(CapturePreparation::chainId)
+                .collect(java.util.stream.Collectors.toUnmodifiableSet());
+        var chains = chainIds.isEmpty() ? Map.<String, SrsChainStore.Status>of() : srs.get().chains().statuses(chainIds);
+        var replicaCounts = configuration.srsReplicaSettings().countEnabled(captures);
+        var enabled = enabledCaptures(sources);
+        return page.stream().map(source -> {
+            var captureId = captures.get(source.id());
+            var preparation = preparations.get(source.id());
+            var chain = preparation == null ? null : chains.get(preparation.chainId());
+            var claim = preparation == null ? null : claims.get(claimKeys.get(preparation.captureId()));
+            boolean capturing = chain != null && captureId.equals(chain.captureId()) && !chain.trimOnly() && liveClaim(claim);
+            return summary(source, captureId, () -> enabled, capturing, chain != null && chain.checkpointed(),
+                    replicaCounts.getOrDefault(source.id(), 0L));
+        }).toList();
     }
 
     @Override public Optional<Source> source(String id) {
@@ -65,21 +87,31 @@ final class NativeSrsManagement implements SrsManagementViews {
         var capture = preparation(saved, captureId);
         var running = capture.flatMap(value -> port.workloadClaims().read(
                         new WorkloadClaimKey(scope().clusterId(), WorkloadClaimType.CAPTURE, value.captureId())))
-                .filter(value -> !value.leaseRemaining().isZero() && !value.leaseRemaining().isNegative());
-        boolean enabled = logsEnabled(saved);
+                .filter(NativeSrsManagement::liveClaim);
         var chain = capture.flatMap(value -> srs.get().chains().load(value.chainId()));
         boolean capturing = running.isPresent() && chain.isPresent()
                 && srs.get().chains().retentionPolicy(chain.orElseThrow().miningChainId()).filter(SrsRetentionPolicy::trimOnly).isEmpty();
+        return summary(saved, captureId, enabledCaptures, capturing, chain.filter(value -> value.checkpoint() != null).isPresent(),
+                configuration.srsReplicaSettings().countEnabled(saved.id(), captureId));
+    }
+
+    private static boolean liveClaim(WorkloadClaimReading claim) {
+        return claim != null && !claim.leaseRemaining().isZero() && !claim.leaseRemaining().isNegative();
+    }
+
+    private Source summary(SourceResource saved, String captureId, Supplier<Set<String>> enabledCaptures,
+            boolean capturing, boolean checkpointed, long replicas) {
+        boolean enabled = logsEnabled(saved);
         // A peer can keep the physical capture alive after this Source has detached.
         boolean stopping = !enabled && capturing && (port.isSourceLogAttached(saved.id(), captureId)
                 || !enabledCaptures.get().contains(captureId));
-        var state = enabled ? capturing && chain.orElseThrow().checkpoint() != null ? LogState.RUNNING : LogState.STARTING
+        var state = enabled ? capturing && checkpointed ? LogState.RUNNING : LogState.STARTING
                 : stopping ? LogState.STOPPING : LogState.STOPPED;
         var failure = port.srsLogFailure(saved.id(), captureId);
         if (enabled && failure != null && failure.stopped()) state = LogState.FAILED;
         String retention = saved.srs() == null ? null : saved.srs().retention();
         return new Source(saved.id(), captureId, enabled, state, retention == null ? "7d" : retention,
-                configuration.srsReplicaSettings().countEnabled(saved.id(), captureId), failure == null ? null : failure.failure());
+                replicas, failure == null ? null : failure.failure());
     }
 
     @Override public List<Table> tables(String source, String capture, int offset, int limit) {
