@@ -298,11 +298,16 @@ class MongoWorkloadGeneratorIT {
             "copy.live.slow-target.large, 90, 740, 32",
             "copy.live.slow-target.large, 90, 740, 96",
             "js.live.basic.standard, 100, 543, 1",
-            "js.live.basic.standard, 100, 543, 96"
+            "js.live.basic.standard, 100, 543, 96",
+            "nest.live.basic.standard, 100, 370, 1",
+            "nest.live.basic.standard, 100, 370, 96"
     })
     void mixedLiveWindowsUnderDelayedAcknowledgements(String id, int rate, int delayMillis, int batchSize)
             throws Exception {
         withSource(source -> {
+            boolean nest = id.equals("nest.live.basic.standard");
+            String input = nest ? "children" : "records";
+            var rowCounts = nest ? Map.of("children", 320, "roots", 80) : Map.of("records", 120);
             var clock = new AtomicLong();
             var measuredWrites = new AtomicInteger();
             var measuring = new AtomicBoolean();
@@ -313,17 +318,17 @@ class MongoWorkloadGeneratorIT {
                 }
             });
             var generator = new MongoWorkloadGenerator(observed, WorkloadRecipe.fromCatalog(definition(id),
-                    Map.of("records", 120), null), id, batchSize, clock::get, clock::addAndGet);
+                    rowCounts, null), id, batchSize, clock::get, clock::addAndGet);
             if (batchSize > 1) generator.enablePacedBulkWrites();
             var prepared = generator.prepare(generator.calibrateStringLengths());
             var result = prepared.inject(new LiveWindow(rate, Duration.ofMillis(100), Duration.ofSeconds(10)),
                     null, null, () -> measuring.set(true));
             var window = result.measured();
-            var records = window.streams().get("records");
+            var records = window.streams().get(input);
             assertTrue(window.complete(), result::toString);
             assertFalse(window.acknowledgedAfterWindow());
             assertEquals(records.acknowledged(), records.observed());
-            assertEquals(records.observed().total(), readHistory(source, "records", records).size());
+            assertEquals(records.observed().total(), readHistory(source, input, records).size());
             if (batchSize == 96) {
                 assertEquals(records.planned(), records.observed());
                 assertEquals(rate, window.actualAcknowledgedEventsPerSecond());

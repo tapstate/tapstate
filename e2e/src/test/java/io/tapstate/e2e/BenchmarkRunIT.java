@@ -54,9 +54,10 @@ class BenchmarkRunIT {
     private static final java.util.Set<String> PACED_BULK_CASES = java.util.Set.of(
             SLOW_TARGET, "filter.backlog.basic.standard", "join.backlog.rekey.standard", "join.live.steady-state.standard",
             "js.backlog.basic.standard", "js.live.basic.standard", "map.live.basic.standard",
-            "nest.backlog.basic.standard", "union.live.basic.standard");
+            "nest.backlog.basic.standard", "nest.live.basic.standard", "union.live.basic.standard");
     private static final java.util.Set<String> LARGE_SOURCE_BATCH_CASES = java.util.Set.of(
-            SLOW_TARGET, "filter.backlog.basic.standard", "js.live.basic.standard", "nest.backlog.basic.standard");
+            SLOW_TARGET, "filter.backlog.basic.standard", "js.live.basic.standard",
+            "nest.backlog.basic.standard", "nest.live.basic.standard");
     private static final ObjectMapper JSON = new ObjectMapper();
 
     @Test
