@@ -246,6 +246,13 @@ public final class PdkSinkPort implements SinkPort {
         prepare(config, targets, selectedKeys, java.util.Set.of(), PreparationPass.COMPLETE);
     }
 
+    /** Whether this connector can inspect target unique indexes for explicit unique match_fields. */
+    public static boolean supportsSelectedKeyVerification(String connectorId) {
+        return connectorId != null
+                && (PdkTargetIdentityPlanner.hasFlexibleColumns(connectorId)
+                        || PdkIdentityIndexes.supports(connectorId));
+    }
+
     /** Creates and verifies missing selected tables; leaves all existing data in place. */
     public java.util.Set<String> verifySelectedTables(SinkConfig config, Map<String, TargetTable> targets,
             Map<String, java.util.function.Consumer<TargetKeyConstraints>> selectedKeys) {
@@ -285,6 +292,7 @@ public final class PdkSinkPort implements SinkPort {
                         : PdkSinkKeyConstraints.checkExisting(connector, targets, selectedKeys, preparations,
                                 pass == PreparationPass.FINISH, catalogFallback);
                 if (pass != PreparationPass.FINISH && !selectedKeys.isEmpty()
+                        && PdkTargetIdentityPlanner.hasFlexibleColumns(connector.connectorId())
                         && !(config.fullLoad() && config.onFullLoad() == io.tapstate.spi.sink.OnFullLoad.CLEAR)) {
                     var existing = selectedKeys.keySet().stream().map(targets::get)
                             .filter(target -> target.matchFields() != null && !missing.contains(target.name()))
@@ -352,25 +360,22 @@ public final class PdkSinkPort implements SinkPort {
         try {
             return connector.underLoader(() -> {
                 initialize(connector);
-                var byTable = new java.util.LinkedHashMap<String, List<Map<Object, Object>>>();
+                var byTable = new java.util.LinkedHashMap<String, Object>();
                 var byStream = new java.util.LinkedHashMap<String, TargetKeyConstraints>();
                 for (var entry : targets.entrySet()) {
                     TargetTable target = entry.getValue();
-                    var catalog = byTable.get(target.name());
-                    if (catalog == null) {
-                        try {
-                            catalog = PdkSinkKeyConstraints.readCatalog(connector, target.name(), catalogFallback);
-                        } catch (InterruptedException interrupted) {
-                            Thread.currentThread().interrupt();
-                            throw interrupted;
-                        } catch (Exception unavailable) {
-                            // Unsupported server catalogs provide no proof to the ordering protocol.
-                            catalog = List.of();
-                        }
-                        connector.requireActive();
-                        byTable.put(target.name(), catalog);
+                    TargetKeyConstraints inspected;
+                    try {
+                        inspected = PdkSinkKeyConstraints.inspect(connector, target, byTable, catalogFallback);
+                    } catch (InterruptedException interrupted) {
+                        Thread.currentThread().interrupt();
+                        throw interrupted;
+                    } catch (Exception unavailable) {
+                        // Unsupported server catalogs provide no proof to the ordering protocol.
+                        inspected = TargetKeyConstraints.unknown();
                     }
-                    byStream.put(entry.getKey(), PdkSinkKeyConstraints.mongo(catalog, target));
+                    connector.requireActive();
+                    byStream.put(entry.getKey(), inspected);
                 }
                 return Map.copyOf(byStream);
             });

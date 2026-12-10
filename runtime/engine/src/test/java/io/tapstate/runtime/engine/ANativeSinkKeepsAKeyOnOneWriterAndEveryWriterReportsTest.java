@@ -185,7 +185,7 @@ class ANativeSinkKeepsAKeyOnOneWriterAndEveryWriterReportsTest {
                         ? endlessMoveRows("orders", axes.axisOf("orders"))
                         : endlessMoveRows("customers", axes.axisOf("customers")),
                 step -> (SupplierEx<TransformPort>) () -> event -> List.of(event),
-                element -> new UncoordinatedPreparingWriterFactory(),
+                element -> new VerifiedUncoordinatedWriterFactory(true, false),
                 ref -> upstreams.getOrDefault(ref, List.of()));
 
         DAG dag = PipelineDagBuilder.build(pipeline, bindings, new RecordingAcks(), frontier, shape);
@@ -354,6 +354,15 @@ class ANativeSinkKeepsAKeyOnOneWriterAndEveryWriterReportsTest {
         Job job = member.getJet().newJob(dag);
         try {
             awaitAllWritersReported(job, List.of("orders", "customers"));
+            long deadline = System.nanoTime() + Duration.ofSeconds(20).toNanos();
+            while (WRITTEN.values().stream().flatMap(List::stream)
+                    .filter(e -> e.src().equals("customers")).count() < 3
+                    && System.nanoTime() < deadline) {
+                if (job.getStatus() == com.hazelcast.jet.core.JobStatus.FAILED) {
+                    job.join();
+                }
+                Thread.sleep(25);
+            }
         } finally {
             job.cancel();
         }
@@ -372,6 +381,175 @@ class ANativeSinkKeepsAKeyOnOneWriterAndEveryWriterReportsTest {
         assertThat(writtenCustomers).hasSize(3);
         assertThat(writtenCustomers)
                 .anySatisfy(row -> assertThat(row.op()).isEqualTo(io.tapstate.core.event.Op.UPDATE));
+    }
+
+    @Test
+    void uncoordinatedUniqueMatchFieldsRejectMissingPhysicalUniqueIndexAndAllowDeferredCreation()
+            throws InterruptedException {
+        FrontierBinding frontier = new FrontierBinding(Map.of("orders_src", "orders"));
+        Step jsOrders = Step.inline("js_orders", FromClause.list(FromRef.literal("orders_src")),
+                new TransformBody.Js("function process(r){ return r; }"), null);
+        PipelineResource pipeline = new PipelineResource("p_uncoordinated_verify", null,
+                List.of(SourceRef.bare("orders_src")), List.of(jsOrders), null,
+                new ServeBlock.Inline(null, new FromClause.Flow(List.of(FromRef.literal("js_orders"))),
+                        List.of(new SyncElement("s", "mongo_dest", null, null, null)), null, null),
+                null, null);
+        ExecutionShape shape = new ExecutionShape(1,
+                Map.of("serve.s", new NodeParallelism("serve.s", WRITERS, NodeParallelism.Origin.EXPLICIT,
+                        NodeParallelism.Scope.NATIVE, 1, WRITERS, WRITERS, List.of())),
+                Map.of(),
+                Map.of("serve.s", Map.of(
+                        "orders", new SinkTarget("orders", List.of("order_no"),
+                                SinkTarget.MatchMode.UNCOORDINATED_UNIQUE))));
+        ChainAxes axes = frontier.axes();
+        Map<FromRef, List<String>> upstreams = Map.of(
+                FromRef.literal("orders_src"), List.of("orders_src"),
+                FromRef.literal("js_orders"), List.of("js_orders"));
+
+        // 1. Target lacking physical unique index on order_no fails closed at startup with TARGET_KEY_ORDER_UNKNOWN.
+        DagBindings missingIndexBindings = new DagBindings(
+                sourceId -> endlessMoveRows("orders", axes.axisOf("orders")),
+                step -> (SupplierEx<TransformPort>) () -> event -> List.of(event),
+                element -> new VerifiedUncoordinatedWriterFactory(false, false),
+                ref -> upstreams.getOrDefault(ref, List.of()));
+        DAG missingIndexDag = PipelineDagBuilder.build(pipeline, missingIndexBindings, new RecordingAcks(), frontier, shape);
+        Job missingIndexJob = member.getJet().newJob(missingIndexDag);
+        org.assertj.core.api.Assertions.assertThatThrownBy(missingIndexJob::join)
+                .hasMessageContaining(EngineError.TARGET_KEY_ORDER_UNKNOWN.code())
+                .hasStackTraceContaining("TapstateException");
+
+        // 2. Non-verifying writer factory also fails closed at startup with TARGET_KEY_ORDER_UNKNOWN.
+        DagBindings unverifiableBindings = new DagBindings(
+                sourceId -> endlessMoveRows("orders", axes.axisOf("orders")),
+                step -> (SupplierEx<TransformPort>) () -> event -> List.of(event),
+                element -> (SupplierEx<SinkWriter>) RecordingWriter::new,
+                ref -> upstreams.getOrDefault(ref, List.of()));
+        DAG unverifiableDag = PipelineDagBuilder.build(pipeline, unverifiableBindings, new RecordingAcks(), frontier, shape);
+        Job unverifiableJob = member.getJet().newJob(unverifiableDag);
+        org.assertj.core.api.Assertions.assertThatThrownBy(unverifiableJob::join)
+                .hasMessageContaining(EngineError.TARGET_KEY_ORDER_UNKNOWN.code())
+                .hasStackTraceContaining("TapstateException");
+
+        // 3. Deferred-creation uncoordinated unique target passes startup (first-write verifies its created index).
+        REPORTED.clear();
+        WRITTEN.clear();
+        DagBindings deferredBindings = new DagBindings(
+                sourceId -> endlessMoveRows("orders", axes.axisOf("orders")),
+                step -> (SupplierEx<TransformPort>) () -> event -> List.of(event),
+                element -> new VerifiedUncoordinatedWriterFactory(false, true),
+                ref -> upstreams.getOrDefault(ref, List.of()));
+        DAG deferredDag = PipelineDagBuilder.build(pipeline, deferredBindings, new RecordingAcks(), frontier, shape);
+        Job deferredJob = member.getJet().newJob(deferredDag);
+        try {
+            awaitAllWritersReported(deferredJob, List.of("orders"));
+        } finally {
+            deferredJob.cancel();
+        }
+        assertThat(cdcSequenceByWriter("orders", "order_no")).hasSize(1);
+    }
+
+    @Test
+    void peerClearingSinkVerifiesUncoordinatedUniquePeerBeforeClearing() throws Exception {
+        // PreparesTargets defaults delegate supportsSelectedKeyVerification to supportsParallelKeyMoves and do not defer.
+        PreparesTargets plainTargets = coordinator -> {};
+        assertThat(plainTargets.supportsSelectedKeyVerification()).isFalse();
+        assertThat(plainTargets.defersCreation("orders")).isFalse();
+        PreparesTargets parallelTargets = new PreparesTargets() {
+            private static final long serialVersionUID = 1L;
+            @Override public void prepareTargets(HazelcastInstance coordinator) { }
+            @Override public boolean supportsParallelKeyMoves() { return true; }
+        };
+        assertThat(parallelTargets.supportsSelectedKeyVerification()).isTrue();
+        assertThat(parallelTargets.defersCreation("orders")).isFalse();
+
+        FrontierBinding frontier = new FrontierBinding(Map.of("orders_src", "orders"));
+        Step jsOrders = Step.inline("js_orders", FromClause.list(FromRef.literal("orders_src")),
+                new TransformBody.Js("function process(r) { return r; }"), null);
+        PipelineResource pipeline = new PipelineResource(
+                "uncoordinated_peer_clear", null,
+                List.of(SourceRef.bare("orders_src")),
+                List.of(jsOrders),
+                null,
+                new ServeBlock.Inline(null, new FromClause.Flow(List.of(FromRef.literal("js_orders"))),
+                        List.of(
+                                new SyncElement("clearer", "dest_clear", null, null, null),
+                                new SyncElement("u", "dest_unique", null, null, null)), null, null),
+                null, null);
+        ExecutionShape shape = new ExecutionShape(1,
+                Map.of(
+                        "serve.clearer", new NodeParallelism("serve.clearer", 1, NodeParallelism.Origin.EXPLICIT,
+                                NodeParallelism.Scope.NATIVE, 1, 1, 1, List.of()),
+                        "serve.u", new NodeParallelism("serve.u", WRITERS, NodeParallelism.Origin.EXPLICIT,
+                                NodeParallelism.Scope.NATIVE, 1, WRITERS, WRITERS, List.of())),
+                Map.of(),
+                Map.of(
+                        "serve.clearer", Map.of("orders", new SinkTarget("orders", List.of("order_no"),
+                                SinkTarget.MatchMode.NON_UNIQUE)),
+                        "serve.u", Map.of("orders", new SinkTarget("orders", List.of("order_no"),
+                                SinkTarget.MatchMode.UNCOORDINATED_UNIQUE))));
+        ChainAxes axes = frontier.axes();
+        Map<FromRef, List<String>> upstreams = Map.of(
+                FromRef.literal("orders_src"), List.of("orders_src"),
+                FromRef.literal("js_orders"), List.of("js_orders"));
+
+        // 1. Unverifiable uncoordinated unique peer (both non-PreparesTargets and non-verifying PreparesTargets)
+        //    must fail before the clearing peer runs prepareTargets.
+        for (SupplierEx<? extends SinkWriter> peer : List.<SupplierEx<? extends SinkWriter>>of(
+                (SupplierEx<SinkWriter>) RecordingWriter::new,
+                new UnverifiablePreparingWriterFactory())) {
+            PEER_CLEAR_COUNT.set(0);
+            DagBindings failBindings = new DagBindings(
+                    sourceId -> endlessMoveRows("orders", axes.axisOf("orders")),
+                    step -> (SupplierEx<TransformPort>) () -> event -> List.of(event),
+                    element -> "clearer".equals(element.id()) ? new ClearingPeerWriterFactory() : peer,
+                    ref -> upstreams.getOrDefault(ref, List.of()));
+            DAG failDag = PipelineDagBuilder.build(pipeline, failBindings, new RecordingAcks(), frontier, shape);
+            Job failJob = member.getJet().newJob(failDag);
+            org.assertj.core.api.Assertions.assertThatThrownBy(failJob::join)
+                    .hasMessageContaining(EngineError.TARGET_KEY_ORDER_UNKNOWN.code());
+            assertThat(PEER_CLEAR_COUNT.get()).isZero();
+        }
+
+        // 2. Verifiable uncoordinated unique peer passes TargetPreparationGroup before peer clear runs.
+        PEER_CLEAR_COUNT.set(0);
+        REPORTED.clear();
+        WRITTEN.clear();
+        DagBindings okBindings = new DagBindings(
+                sourceId -> endlessMoveRows("orders", axes.axisOf("orders")),
+                step -> (SupplierEx<TransformPort>) () -> event -> List.of(event),
+                element -> "clearer".equals(element.id()) ? new ClearingPeerWriterFactory()
+                        : new VerifiedUncoordinatedWriterFactory(true, false),
+                ref -> upstreams.getOrDefault(ref, List.of()));
+        DAG okDag = PipelineDagBuilder.build(pipeline, okBindings, new RecordingAcks(), frontier, shape);
+        Job okJob = member.getJet().newJob(okDag);
+        try {
+            long deadline = System.nanoTime() + Duration.ofSeconds(20).toNanos();
+            while (PEER_CLEAR_COUNT.get() == 0 && System.nanoTime() < deadline) {
+                if (okJob.getStatus() == com.hazelcast.jet.core.JobStatus.FAILED) {
+                    okJob.join();
+                }
+                Thread.sleep(25);
+            }
+            assertThat(PEER_CLEAR_COUNT.get()).isEqualTo(1);
+        } finally {
+            okJob.cancel();
+        }
+    }
+
+    private static final java.util.concurrent.atomic.AtomicInteger PEER_CLEAR_COUNT =
+            new java.util.concurrent.atomic.AtomicInteger();
+
+    private static final class ClearingPeerWriterFactory implements SupplierEx<SinkWriter>, PreparesTargets {
+        private static final long serialVersionUID = 1L;
+        @Override public SinkWriter getEx() { return new RecordingWriter(); }
+        @Override public void prepareTargets(HazelcastInstance coordinator) { PEER_CLEAR_COUNT.incrementAndGet(); }
+        @Override public boolean mayClearTargets() { return true; }
+    }
+
+    private static final class UnverifiablePreparingWriterFactory implements SupplierEx<SinkWriter>, PreparesTargets {
+        private static final long serialVersionUID = 1L;
+        @Override public SinkWriter getEx() { return new RecordingWriter(); }
+        @Override public void prepareTargets(HazelcastInstance coordinator) { }
     }
 
     private static void awaitAllWritersReported(List<String> expectedTables) throws InterruptedException {
@@ -602,12 +780,100 @@ class ANativeSinkKeepsAKeyOnOneWriterAndEveryWriterReportsTest {
 
         @Override
         public Map<String, io.tapstate.spi.sink.TargetKeyConstraints> prepareTargetConstraints(
+                HazelcastInstance coordinator,
+                Map<String, java.util.function.Consumer<io.tapstate.spi.sink.TargetKeyConstraints>> selectedKeys) {
+            var constraints = prepareTargetConstraints(coordinator);
+            selectedKeys.forEach((stream, check) -> check.accept(
+                    constraints.getOrDefault(stream, io.tapstate.spi.sink.TargetKeyConstraints.unknown())));
+            return constraints;
+        }
+
+        @Override
+        public Map<String, io.tapstate.spi.sink.TargetKeyConstraints> prepareTargetConstraints(
                 HazelcastInstance coordinator) {
             return Map.of(
-                    "orders", io.tapstate.spi.sink.TargetKeyConstraints.unknown(),
+                    "orders", new io.tapstate.spi.sink.TargetKeyConstraints(
+                            List.of(List.of("order_no")), true, false,
+                            Map.of("order_no", io.tapstate.core.common.TapstateType.STRING), true),
                     "customers", new io.tapstate.spi.sink.TargetKeyConstraints(
                             List.of(List.of("id")), true, false,
                             Map.of("id", io.tapstate.core.common.TapstateType.INT64), true));
+        }
+    }
+
+    private static final class VerifiedUncoordinatedWriterFactory implements SupplierEx<SinkWriter>, PreparesTargets {
+
+        private static final long serialVersionUID = 1L;
+        private final boolean hasUniqueIndexes;
+        private final boolean deferredCreation;
+
+        private VerifiedUncoordinatedWriterFactory(boolean hasUniqueIndexes, boolean deferredCreation) {
+            this.hasUniqueIndexes = hasUniqueIndexes;
+            this.deferredCreation = deferredCreation;
+        }
+
+        @Override
+        public SinkWriter getEx() {
+            return new RecordingWriter();
+        }
+
+        @Override
+        public void prepareTargets(HazelcastInstance coordinator) {
+            // No external tables to prepare in this in-memory test.
+        }
+
+        @Override
+        public boolean supportsParallelKeyMoves() {
+            return false;
+        }
+
+        @Override
+        public boolean supportsSelectedKeyVerification() {
+            return true;
+        }
+
+        @Override
+        public boolean defersCreation(String stream) {
+            return deferredCreation;
+        }
+
+        @Override
+        public VerifiedPreparation verifyBeforePeerClear(
+                HazelcastInstance coordinator,
+                Map<String, java.util.function.Consumer<io.tapstate.spi.sink.TargetKeyConstraints>> selectedKeys) {
+            var constraints = prepareTargetConstraints(coordinator);
+            if (!deferredCreation) {
+                selectedKeys.forEach((stream, check) -> check.accept(
+                        constraints.getOrDefault(stream, io.tapstate.spi.sink.TargetKeyConstraints.unknown())));
+            }
+            return () -> constraints;
+        }
+
+        @Override
+        public Map<String, io.tapstate.spi.sink.TargetKeyConstraints> prepareTargetConstraints(
+                HazelcastInstance coordinator,
+                Map<String, java.util.function.Consumer<io.tapstate.spi.sink.TargetKeyConstraints>> selectedKeys) {
+            var constraints = prepareTargetConstraints(coordinator);
+            if (!deferredCreation) {
+                selectedKeys.forEach((stream, check) -> check.accept(
+                        constraints.getOrDefault(stream, io.tapstate.spi.sink.TargetKeyConstraints.unknown())));
+            }
+            return constraints;
+        }
+
+        @Override
+        public Map<String, io.tapstate.spi.sink.TargetKeyConstraints> prepareTargetConstraints(
+                HazelcastInstance coordinator) {
+            if (!hasUniqueIndexes) {
+                return Map.of();
+            }
+            return Map.of(
+                    "orders", new io.tapstate.spi.sink.TargetKeyConstraints(
+                            List.of(List.of("order_no")), true, false,
+                            Map.of("order_no", io.tapstate.core.common.TapstateType.STRING), true),
+                    "customers", new io.tapstate.spi.sink.TargetKeyConstraints(
+                            List.of(List.of("cust_no")), true, false,
+                            Map.of("cust_no", io.tapstate.core.common.TapstateType.STRING), true));
         }
     }
 

@@ -909,7 +909,7 @@ public final class PipelineDagBuilder {
         for (var sink : sinks) {
             var streams = new LinkedHashMap<String,SinkTarget>();
             shape.sinkTargets().getOrDefault(sink.name(), Map.of()).forEach((stream, target) -> {
-                if (target.explicitMatchFields()) streams.put(stream, target);
+                if (target.uniqueMatchFields()) streams.put(stream, target);
             });
             if (!streams.isEmpty()) {
                 var preparation = sink.writers() instanceof PreparesTargets factory ? factory : null;

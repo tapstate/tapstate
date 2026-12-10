@@ -147,13 +147,19 @@ class SinkLaneRouterTest {
                 .isInstanceOfSatisfying(TapstateException.class,
                         error -> assertThat(error.code()).isEqualTo(EngineError.TARGET_KEY_ORDER_UNKNOWN));
 
-        // requireSelectedKey accepts only COORDINATED_UNIQUE targets, rejecting NON_UNIQUE/UNCOORDINATED/INFERRED even with a unique index.
+        // requireSelectedKey accepts COORDINATED_UNIQUE and UNCOORDINATED_UNIQUE when unique index exists,
+        // while rejecting NON_UNIQUE/INFERRED even with a unique index and rejecting missing indexes.
         var orderConstraints = new TargetKeyConstraints(List.of(List.of("order_no")), true, false,
                 Map.of("order_no", TapstateType.STRING), true);
-        new SinkTarget("orders", List.of("order_no"), SinkTarget.MatchMode.COORDINATED_UNIQUE)
-                .requireSelectedKey("copy", "orders", orderConstraints);
-        for (var mode : List.of(SinkTarget.MatchMode.NON_UNIQUE, SinkTarget.MatchMode.UNCOORDINATED_UNIQUE,
-                SinkTarget.MatchMode.INFERRED)) {
+        for (var uniqueMode : List.of(SinkTarget.MatchMode.COORDINATED_UNIQUE,
+                SinkTarget.MatchMode.UNCOORDINATED_UNIQUE)) {
+            var unique = new SinkTarget("orders", List.of("order_no"), uniqueMode);
+            unique.requireSelectedKey("copy", "orders", orderConstraints);
+            assertThatThrownBy(() -> unique.requireSelectedKey("copy", "orders", TargetKeyConstraints.unknown()))
+                    .isInstanceOfSatisfying(TapstateException.class,
+                            error -> assertThat(error.code()).isEqualTo(EngineError.TARGET_KEY_ORDER_UNKNOWN));
+        }
+        for (var mode : List.of(SinkTarget.MatchMode.NON_UNIQUE, SinkTarget.MatchMode.INFERRED)) {
             var rejectedTarget = new SinkTarget("orders", List.of("order_no"), mode);
             assertThatThrownBy(() -> rejectedTarget.requireSelectedKey("copy", "orders", orderConstraints))
                     .isInstanceOfSatisfying(TapstateException.class,

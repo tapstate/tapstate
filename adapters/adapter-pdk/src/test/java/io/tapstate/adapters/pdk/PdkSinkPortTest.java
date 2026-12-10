@@ -1333,75 +1333,130 @@ class PdkSinkPortTest {
     }
 
     @Test
-    void nonUniqueMatchKeyRejectsDeleteMissingMatchFieldAndPreservesCompleteDeletes(@TempDir Path dir) throws Exception {
+    void nonUniqueMatchKeyCarriesBeforeOnPartialUpdateAndRejectsUnknownOrNullDeleteKeys(@TempDir Path dir) throws Exception {
         var ref = provisioner(Synthetic.countingSink(dir), "synthetic.CountingSink").resolve("demo");
         var connector = PdkConnector.open("mongodb-atlas", ref, Map.of());
         var target = new TargetTable("orders_enriched", List.of(
                 new TargetField("o_id", "int", true),
-                new TargetField("customer_id", "int", false)),
+                new TargetField("customer_id", "int", false),
+                new TargetField("note", "varchar", false)),
                 List.of(), null, List.of("customer_id"), null, false, false);
         var recorded = new java.util.ArrayList<io.tapdata.entity.event.dml.TapRecordEvent>();
         try (var writer = new PdkSinkWriter(connector, (context, events, table, result) -> {
             recorded.addAll(events);
             result.accept(new io.tapdata.pdk.apis.entity.WriteListResult<>(0L, (long) events.size(), 0L));
         }, WriteMode.UPSERT, DdlPolicy.FAIL, Map.of("orders", target))) {
-            // Insert and update omitting conditional match field materialize explicit null.
+            // INSERT omitting a non-unique match field fails closed without fabricating null or writing.
             var insertNoCustomer = Envelope.insert(1L, "orders", Map.of("o_id", 3), null);
-            var updateNoCustomer = Envelope.update(2L, "orders", Map.of("o_id", 3), Map.of("o_id", 3), null);
-            var upserts = await(writer, List.of(insertNoCustomer, updateNoCustomer));
+            assertThatThrownBy(() -> await(writer, List.of(insertNoCustomer)))
+                    .hasCauseInstanceOf(TapstateException.class)
+                    .hasStackTraceContaining("missing non-unique match field customer_id");
+            assertThat(recorded).isEmpty();
+
+            // UPDATE omitting a match field that is also absent from before, null before, or explicitly removed fails closed.
+            var updateNoBeforeKey = Envelope.update(2L, "orders", Map.of("o_id", 3), Map.of("o_id", 3, "note", "a"), null);
+            assertThatThrownBy(() -> await(writer, List.of(updateNoBeforeKey)))
+                    .hasCauseInstanceOf(TapstateException.class)
+                    .hasStackTraceContaining("missing non-unique match field customer_id");
+            var updateNullBefore = Envelope.update(2L, "orders", null, Map.of("o_id", 3, "note", "a"), null);
+            assertThatThrownBy(() -> await(writer, List.of(updateNullBefore)))
+                    .hasCauseInstanceOf(TapstateException.class)
+                    .hasStackTraceContaining("missing non-unique match field customer_id");
+            var updateRemovedKey = Envelope.update(2L, "orders",
+                    Map.of("o_id", 3, "customer_id", 101), Map.of("o_id", 3, "note", "a"), null)
+                    .withRemoved(java.util.Set.of("customer_id"));
+            assertThatThrownBy(() -> await(writer, List.of(updateRemovedKey)))
+                    .hasCauseInstanceOf(TapstateException.class)
+                    .hasStackTraceContaining("missing non-unique match field customer_id");
+            assertThat(recorded).isEmpty();
+
+            // Partial UPDATE omitting an unchanged match field carries its real value from before.
+            var partialUpdate = Envelope.update(3L, "orders",
+                    Map.of("o_id", 3, "customer_id", 101), Map.of("o_id", 3, "note", "patched"), null);
+            // Explicit null in after remains allowed on INSERT/UPDATE without fabricating missing fields.
+            var explicitNullAfter = new java.util.LinkedHashMap<String, Object>();
+            explicitNullAfter.put("o_id", 4);
+            explicitNullAfter.put("customer_id", null);
+            var insertExplicitNull = Envelope.insert(4L, "orders", explicitNullAfter, null);
+            var upserts = await(writer, List.of(partialUpdate, insertExplicitNull));
             assertThat(upserts.acknowledgedRows()).isEqualTo(2L);
             assertThat(upserts.written()).isEqualTo(2L);
             assertThat(recorded).hasSize(2);
             assertThat(recorded.get(0)).isInstanceOfSatisfying(
-                    io.tapdata.entity.event.dml.TapInsertRecordEvent.class,
-                    ins -> assertThat(ins.getAfter()).containsEntry("customer_id", null));
-            assertThat(recorded.get(1)).isInstanceOfSatisfying(
                     io.tapdata.entity.event.dml.TapUpdateRecordEvent.class,
                     upd -> {
                         assertThat(upd.getBefore()).isNull();
-                        assertThat(upd.getAfter()).containsEntry("customer_id", null);
+                        assertThat(upd.getAfter())
+                                .containsEntry("customer_id", 101)
+                                .containsEntry("note", "patched");
                     });
+            assertThat(recorded.get(1)).isInstanceOfSatisfying(
+                    io.tapdata.entity.event.dml.TapInsertRecordEvent.class,
+                    ins -> assertThat(ins.getAfter()).containsEntry("customer_id", null));
 
-            // Deleting that same row without customer_id fails closed without acknowledging or writing.
+            // Deleting without customer_id, with null before, or with explicit null customer_id all fail closed.
             int beforeFailedDeletes = recorded.size();
-            var deleteMissingField = Envelope.delete(3L, "orders", Map.of("o_id", 3), null);
+            var deleteMissingField = Envelope.delete(5L, "orders", Map.of("o_id", 3), null);
             assertThatThrownBy(() -> await(writer, List.of(deleteMissingField)))
                     .hasCauseInstanceOf(TapstateException.class)
                     .hasStackTraceContaining("delete is missing non-unique match field customer_id");
-            assertThat(recorded).hasSize(beforeFailedDeletes);
-
-            // Missing before image on delete and missing after image on insert also fail closed.
-            var deleteNullBefore = Envelope.delete(4L, "orders", null, null);
+            var deleteNullBefore = Envelope.delete(6L, "orders", null, null);
             assertThatThrownBy(() -> await(writer, List.of(deleteNullBefore)))
                     .hasCauseInstanceOf(TapstateException.class)
                     .hasStackTraceContaining("delete is missing non-unique match field customer_id");
-            var insertNullAfter = Envelope.insert(5L, "orders", null, null);
+            var explicitNullBefore = new java.util.LinkedHashMap<String, Object>();
+            explicitNullBefore.put("o_id", 4);
+            explicitNullBefore.put("customer_id", null);
+            var deleteExplicitNull = Envelope.delete(7L, "orders", explicitNullBefore, null);
+            assertThatThrownBy(() -> await(writer, List.of(deleteExplicitNull)))
+                    .hasCauseInstanceOf(TapstateException.class)
+                    .hasStackTraceContaining("delete has null non-unique match field customer_id");
+            var insertNullAfter = Envelope.insert(8L, "orders", null, null);
             assertThatThrownBy(() -> await(writer, List.of(insertNullAfter)))
                     .hasCauseInstanceOf(TapstateException.class)
                     .hasStackTraceContaining("missing after image for non-unique match field customer_id");
-
-            // A mixed batch containing an invalid delete fails closed before writing any row.
-            var validDelete = Envelope.delete(6L, "orders", Map.of("o_id", 1, "customer_id", 101), null);
-            assertThatThrownBy(() -> await(writer, List.of(insertNoCustomer, deleteMissingField, validDelete)))
-                    .hasCauseInstanceOf(TapstateException.class)
-                    .hasStackTraceContaining("delete is missing non-unique match field customer_id");
             assertThat(recorded).hasSize(beforeFailedDeletes);
 
-            // Explicit null key representation and populated key deletes both succeed.
-            var explicitNullBefore = new java.util.LinkedHashMap<String, Object>();
-            explicitNullBefore.put("o_id", 3);
-            explicitNullBefore.put("customer_id", null);
-            var deleteExplicitNull = Envelope.delete(7L, "orders", explicitNullBefore, null);
-            var deletes = await(writer, List.of(deleteExplicitNull, validDelete));
-            assertThat(deletes.acknowledgedRows()).isEqualTo(2L);
-            assertThat(deletes.written()).isEqualTo(2L);
-            assertThat(recorded).hasSize(4);
+            // A mixed batch containing an invalid null delete fails closed before writing any row.
+            var validDelete = Envelope.delete(9L, "orders", Map.of("o_id", 1, "customer_id", 101), null);
+            assertThatThrownBy(() -> await(writer, List.of(partialUpdate, deleteExplicitNull, validDelete)))
+                    .hasCauseInstanceOf(TapstateException.class)
+                    .hasStackTraceContaining("delete has null non-unique match field customer_id");
+            assertThat(recorded).hasSize(beforeFailedDeletes);
+
+            // Populated non-null key delete succeeds cleanly.
+            var deletes = await(writer, List.of(validDelete));
+            assertThat(deletes.acknowledgedRows()).isEqualTo(1L);
+            assertThat(deletes.written()).isEqualTo(1L);
+            assertThat(recorded).hasSize(3);
             assertThat(recorded.get(2)).isInstanceOfSatisfying(
                     io.tapdata.entity.event.dml.TapDeleteRecordEvent.class,
-                    del -> assertThat(del.getBefore()).containsEntry("customer_id", null));
-            assertThat(recorded.get(3)).isInstanceOfSatisfying(
-                    io.tapdata.entity.event.dml.TapDeleteRecordEvent.class,
                     del -> assertThat(del.getBefore()).containsEntry("customer_id", 101));
+        }
+
+        // Composite non-unique match_fields carry multiple omitted fields from before on partial UPDATE.
+        var compositeTarget = new TargetTable("orders_comp", List.of(
+                new TargetField("o_id", "int", true),
+                new TargetField("tenant", "varchar", false),
+                new TargetField("customer_id", "int", false),
+                new TargetField("note", "varchar", false)),
+                List.of(), null, List.of("tenant", "customer_id"), null, false, false);
+        var compositeRecorded = new java.util.ArrayList<io.tapdata.entity.event.dml.TapRecordEvent>();
+        try (var compositeWriter = new PdkSinkWriter(PdkConnector.open("mongodb-atlas", ref, Map.of()),
+                (context, events, table, result) -> {
+                    compositeRecorded.addAll(events);
+                    result.accept(new io.tapdata.pdk.apis.entity.WriteListResult<>(0L, (long) events.size(), 0L));
+                }, WriteMode.UPSERT, DdlPolicy.FAIL, Map.of("orders", compositeTarget))) {
+            var partialComposite = Envelope.update(10L, "orders",
+                    Map.of("o_id", 1, "tenant", "t1", "customer_id", 42),
+                    Map.of("o_id", 1, "note", "updated"), null);
+            assertThat(await(compositeWriter, List.of(partialComposite)).acknowledgedRows()).isEqualTo(1L);
+            assertThat(compositeRecorded).singleElement().isInstanceOfSatisfying(
+                    io.tapdata.entity.event.dml.TapUpdateRecordEvent.class,
+                    upd -> assertThat(upd.getAfter())
+                            .containsEntry("tenant", "t1")
+                            .containsEntry("customer_id", 42)
+                            .containsEntry("note", "updated"));
         }
     }
 

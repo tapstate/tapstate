@@ -438,14 +438,14 @@ final class PdkSinkWriter implements SinkWriter {
     }
 
     private PreparedRow prepareNonUniqueMatchRow(Envelope row, TargetIdentityPlan identity, TargetTable target) {
-        validateNonUniqueMatchRow(target, row);
         List<String> matchFields = Objects.requireNonNull(target.matchFields(), "matchFields");
         if (row.op() == Op.DELETE) {
+            validateNonUniqueDelete(target, matchFields, row.before());
             TapRecordEvent encoded = encode(row, target);
             verifyDocumentKeys(identity, row, encoded);
             return new PreparedRow(row, identity, target, encoded, null);
         }
-        Map<String, Object> after = withExplicitNullMatchFields(matchFields, row.after());
+        Map<String, Object> after = resolveNonUniqueAfter(target, matchFields, row);
         Envelope normalized = normalizeNonUniqueWriteRow(row, after);
         TapRecordEvent encoded = encode(normalized, target);
         verifyDocumentKeys(identity, normalized, encoded);
@@ -530,19 +530,42 @@ final class PdkSinkWriter implements SinkWriter {
         return new WriteResult(written, acknowledgedRows);
     }
 
-    private void validateNonUniqueMatchRow(TargetTable target, Envelope row) {
-        List<String> matchFields = target.matchFields();
-        if (row.op() == Op.DELETE) {
-            String missing = firstMissingMatchField(matchFields, row.before());
-            if (missing != null) {
-                throw identityCheckFailed(target, "delete is missing non-unique match field " + missing);
-            }
-            return;
+    private void validateNonUniqueDelete(TargetTable target, List<String> matchFields, Map<String, Object> before) {
+        if (before == null) {
+            throw identityCheckFailed(target, "delete is missing non-unique match field " + matchFields.getFirst());
         }
-        if (row.after() == null) {
+        for (String field : matchFields) {
+            if (!before.containsKey(field)) {
+                throw identityCheckFailed(target, "delete is missing non-unique match field " + field);
+            }
+            if (ConvertedValue.unwrap(before.get(field)) == null) {
+                throw identityCheckFailed(target, "delete has null non-unique match field " + field);
+            }
+        }
+    }
+
+    private Map<String, Object> resolveNonUniqueAfter(TargetTable target, List<String> matchFields, Envelope row) {
+        Map<String, Object> after = row.after();
+        if (after == null) {
             throw identityCheckFailed(target,
                     "missing after image for non-unique match field " + matchFields.getFirst());
         }
+        Map<String, Object> copy = null;
+        for (String field : matchFields) {
+            if (after.containsKey(field)) {
+                continue;
+            }
+            if (row.op() == Op.UPDATE && row.before() != null && row.before().containsKey(field)
+                    && !row.removed().contains(field)) {
+                if (copy == null) {
+                    copy = new LinkedHashMap<>(after);
+                }
+                copy.put(field, row.before().get(field));
+                continue;
+            }
+            throw identityCheckFailed(target, "missing non-unique match field " + field);
+        }
+        return copy == null ? after : copy;
     }
 
     private void handleDdlEvent() {
@@ -559,36 +582,7 @@ final class PdkSinkWriter implements SinkWriter {
             return Envelope.update(row.ts(), row.src(), null, after, row.schema())
                     .withRemoved(removedAbsentFromAfter(row, after));
         }
-        if (after == row.after()) {
-            return row;
-        }
-        return Envelope.insert(row.ts(), row.src(), after, row.schema())
-                .withRemoved(removedAbsentFromAfter(row, after));
-    }
-
-    private static String firstMissingMatchField(List<String> matchFields, Map<String, Object> image) {
-        if (image == null) {
-            return matchFields.getFirst();
-        }
-        for (String field : matchFields) {
-            if (!image.containsKey(field)) {
-                return field;
-            }
-        }
-        return null;
-    }
-
-    private static Map<String, Object> withExplicitNullMatchFields(List<String> matchFields, Map<String, Object> after) {
-        Map<String, Object> copy = null;
-        for (String field : matchFields) {
-            if (!after.containsKey(field)) {
-                if (copy == null) {
-                    copy = new LinkedHashMap<>(after);
-                }
-                copy.put(field, null);
-            }
-        }
-        return copy == null ? after : copy;
+        return row;
     }
 
     private enum BufferedKeyState { NONE, CREATED, UPDATED, DELETED }

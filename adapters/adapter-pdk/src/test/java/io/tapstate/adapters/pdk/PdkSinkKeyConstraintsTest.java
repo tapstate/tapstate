@@ -16,6 +16,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.function.Consumer;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -350,6 +351,125 @@ class PdkSinkKeyConstraintsTest {
             var sharded = PdkSinkKeyConstraints.readCatalog(connector, TARGET.name(), (settings, table) -> List.of(shardedRow));
             assertThat(PdkSinkKeyConstraints.mongo(sharded, TARGET).provesTableWideUniqueness()).isFalse();
         }
+    }
+
+    @Test
+    void relationalSelectedKeyVerificationInspectsPostgresUniqueIndexesAndRejectsUnsupportedConnectors(
+            @TempDir Path directory) throws Throwable {
+        assertThat(PdkSinkPort.supportsSelectedKeyVerification("mongodb-atlas")).isTrue();
+        assertThat(PdkSinkPort.supportsSelectedKeyVerification("postgres")).isTrue();
+        assertThat(PdkSinkPort.supportsSelectedKeyVerification("mysql")).isTrue();
+        assertThat(PdkSinkPort.supportsSelectedKeyVerification("oracle")).isFalse();
+        assertThat(PdkSinkPort.supportsSelectedKeyVerification(null)).isFalse();
+
+        var pgTarget = new TargetTable("orders", List.of(
+                new TargetField("id", "bigint", true, TapstateType.INT64),
+                new TargetField("order_no", "varchar", false, TapstateType.STRING)),
+                List.of(), null, List.of("order_no"), "origin-hash", true, true);
+        var pgValidRow = new LinkedHashMap<Object, Object>();
+        pgValidRow.put("index_name", "uq_order_no");
+        pgValidRow.put("is_valid", true);
+        pgValidRow.put("is_ready", true);
+        pgValidRow.put("predicate", null);
+        pgValidRow.put("expressions", null);
+        pgValidRow.put("int64_columns_json", null);
+        pgValidRow.put("deterministic", true);
+        pgValidRow.put("columns_json", "[\"order_no\"]");
+
+        // 1. Existing Postgres table with valid unique index passes checkExisting, inspect (including cache hit),
+        //    PdkSinkPort.prepare (skipping Mongo $expr verifyStoredKeys), and inspectTargetConstraints.
+        var pgIntTarget = new TargetTable("orders", List.of(
+                new TargetField("id", "bigint", true, TapstateType.INT64),
+                new TargetField("order_no", "varchar", false, TapstateType.STRING)),
+                List.of(), null, List.of("id"), "origin-hash", true, false);
+        try (var pg = PdkConnector.open("postgres", IdentityConnectorFixture.ref(directory), Map.of())) {
+            pg.functions().supportGetTableNamesFunction((ctx, size, out) -> out.accept(List.of("orders")));
+            var queries = new java.util.concurrent.atomic.AtomicInteger();
+            pg.functions().supportExecuteCommandFunction((ctx, cmd, out) -> {
+                queries.incrementAndGet();
+                out.accept(new ExecuteResult<>().result(List.of(pgValidRow)));
+            });
+            var checked = new java.util.ArrayList<TargetKeyConstraints>();
+            var missing = PdkSinkKeyConstraints.checkExisting(pg, Map.of("orders", pgTarget),
+                    Map.of("orders", checked::add), null, false);
+            assertThat(missing).isEmpty();
+            assertThat(checked).singleElement().satisfies(constraints -> {
+                assertThat(constraints.exactScalarEquality()).isTrue();
+                assertThat(constraints.provesTableWideUniqueness()).isTrue();
+                assertThat(constraints.uniqueKeys()).containsExactly(List.of("order_no"));
+                assertThat(constraints.fieldTypes()).containsEntry("order_no", TapstateType.STRING);
+            });
+            var cache = new java.util.HashMap<String, Object>();
+            int beforeCache = queries.get();
+            assertThat(PdkSinkKeyConstraints.inspect(pg, pgTarget, cache, null).exactScalarEquality()).isTrue();
+            assertThat(PdkSinkKeyConstraints.inspect(pg, pgTarget, cache, null).exactScalarEquality()).isTrue();
+            assertThat(queries.get() - beforeCache).isEqualTo(1);
+        }
+
+        // 1b. checkExisting falls back to discoverSchema on relational connectors when GetTableNamesFunction is absent,
+        //     while still failing on flexible (MongoDB) connectors without GetTableNamesFunction.
+        try (var pg = PdkConnector.open("postgres", IdentityConnectorFixture.ref(directory), Map.of())) {
+            pg.functions().supportGetTableNamesFunction(null);
+            pg.functions().supportExecuteCommandFunction((ctx, cmd, out) ->
+                    out.accept(new ExecuteResult<>().result(List.of(pgValidRow))));
+            var checked = new java.util.ArrayList<TargetKeyConstraints>();
+            assertThat(PdkSinkKeyConstraints.checkExisting(pg, Map.of("orders", pgTarget),
+                    Map.of("orders", checked::add), null, false)).isEmpty();
+            assertThat(checked).singleElement().satisfies(c -> assertThat(c.exactScalarEquality()).isTrue());
+        }
+        try (var mongo = PdkConnector.open("mongodb-atlas", IdentityConnectorFixture.ref(directory), Map.of())) {
+            mongo.functions().supportGetTableNamesFunction(null);
+            assertThatThrownBy(() -> PdkSinkKeyConstraints.checkExisting(mongo, Map.of("orders", pgTarget),
+                    Map.of("orders", ignored -> {}), null, false))
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("target collection metadata is unavailable");
+        }
+
+        // 1c. PdkSinkPort.prepare and inspectTargetConstraints verify Postgres unique indexes end to end
+        //     without invoking MongoDB $expr aggregation, and degrade to unknown on query errors.
+        var pgRef = IdentityConnectorFixture.ref(directory);
+        var pgPort = new PdkSinkPort(id -> pgRef);
+        var pgConfig = new SinkConfig("postgres", Map.of("rows", List.of(pgValidRow)), WriteMode.UPSERT, DdlPolicy.FAIL);
+        var portChecked = new java.util.ArrayList<TargetKeyConstraints>();
+        pgPort.prepare(pgConfig, Map.of("orders", pgTarget), Map.of("orders", portChecked::add));
+        assertThat(portChecked).singleElement().satisfies(c -> {
+            assertThat(c.exactScalarEquality()).isTrue();
+            assertThat(c.uniqueKeys()).containsExactly(List.of("order_no"));
+        });
+        assertThat(pgPort.inspectTargetConstraints(pgConfig, Map.of("orders", pgTarget)).get("orders")
+                .uniqueKeys()).containsExactly(List.of("order_no"));
+        var failingConfig = new SinkConfig("postgres", Map.of("rows", List.of("not-a-row")), WriteMode.UPSERT, DdlPolicy.FAIL);
+        assertThat(pgPort.inspectTargetConstraints(failingConfig, Map.of("orders", pgTarget)).get("orders")
+                .exactScalarEquality()).isFalse();
+
+        // 2. Existing Postgres table without unique index on match_fields returns unknown constraints (rejected by caller).
+        try (var pg = PdkConnector.open("postgres", IdentityConnectorFixture.ref(directory), Map.of())) {
+            pg.functions().supportExecuteCommandFunction((ctx, cmd, out) ->
+                    out.accept(new ExecuteResult<>().result(List.of())));
+            var constraints = PdkSinkKeyConstraints.inspect(pg, pgTarget, new java.util.HashMap<>(), null);
+            assertThat(constraints.exactScalarEquality()).isFalse();
+            assertThat(constraints.uniqueKeys()).isEmpty();
+        }
+
+        // 3. Unsupported connector fails closed with unknown constraints.
+        try (var oracle = PdkConnector.open("oracle", IdentityConnectorFixture.ref(directory), Map.of())) {
+            var constraints = PdkSinkKeyConstraints.inspect(oracle, pgTarget, new java.util.HashMap<>(), null);
+            assertThat(constraints.exactScalarEquality()).isFalse();
+        }
+
+        // 4. Relational edge cases: INT64 passes, while null/empty evidence, absent match_fields,
+        //    and non-scalar field type all fail closed.
+        var idEvidence = new PdkIdentityIndexes.Evidence(List.of(List.of("id")), false, Set.of("id"));
+        assertThat(PdkSinkKeyConstraints.relational(idEvidence, pgIntTarget).fieldTypes())
+                .containsEntry("id", TapstateType.INT64);
+        assertThat(PdkSinkKeyConstraints.relational(null, pgTarget).exactScalarEquality()).isFalse();
+        assertThat(PdkSinkKeyConstraints.relational(idEvidence, TARGET).exactScalarEquality()).isFalse();
+        var badFieldTarget = new TargetTable("orders", List.of(
+                new TargetField("id", "bigint", true, TapstateType.INT64),
+                new TargetField("amount", "double", false, TapstateType.DOUBLE)),
+                List.of(), null, List.of("amount"), "origin-hash", true, false);
+        var evidence = new PdkIdentityIndexes.Evidence(List.of(List.of("amount")), false, Set.of());
+        assertThat(PdkSinkKeyConstraints.relational(evidence, badFieldTarget).exactScalarEquality()).isFalse();
     }
 
     private static final class CodedServerFailure extends RuntimeException {

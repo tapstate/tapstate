@@ -68,6 +68,11 @@ public record SinkTarget(String table, List<String> keyColumns, MatchMode matchM
         return matchMode == MatchMode.UNCOORDINATED_UNIQUE;
     }
 
+    /** Whether this target uses proven-unique explicit match fields (coordinated or uncoordinated). */
+    public boolean uniqueMatchFields() {
+        return matchMode == MatchMode.COORDINATED_UNIQUE || matchMode == MatchMode.UNCOORDINATED_UNIQUE;
+    }
+
     /** Apply the same physical uniqueness and equality rules during a stopped key change as at startup. */
     public void requireSelectedKey(String node, String stream, io.tapstate.spi.sink.TargetKeyConstraints constraints) {
         SinkLaneClaims.requireSelectedKey(node, stream, this, constraints);

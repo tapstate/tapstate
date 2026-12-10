@@ -436,6 +436,81 @@ class StoreBackedDagSourceTargetModelTest {
             assertThat(targets.get("orders").matchFields()).containsExactly("order_no");
             assertThat(targets.get("orders").uniqueMatchKey()).isTrue();
         });
+
+        // Verify PdkSinkWriterFactory & FencedSinkWriterFactory selected-key verification capabilities.
+        var pgOrderTable = bound.getLast().get("orders");
+        var pgFactory = new PdkSinkWriterFactory("postgres", Map.of(), io.tapstate.spi.sink.WriteMode.UPSERT,
+                io.tapstate.spi.sink.DdlPolicy.FAIL, Map.of("orders", pgOrderTable), null,
+                io.tapstate.spi.sink.OnFullLoad.APPEND, true, PipelineNode.Purpose.SYNC);
+        assertThat(pgFactory.supportsParallelKeyMoves()).isFalse();
+        assertThat(pgFactory.supportsSelectedKeyVerification()).isTrue();
+        assertThat(pgFactory.defersCreation("orders")).isFalse();
+
+        var decimal = new io.tapstate.core.common.NumericType(64, true, true, false,
+                new java.math.BigDecimal("-99999999999999.9999"),
+                new java.math.BigDecimal("99999999999999.9999"), 18, 4);
+        var deferredTable = new TargetTable("orders_dec", List.of(
+                new TargetField("id", "bigint", true, TapstateType.INT64),
+                new TargetField("order_no", "varchar", false, TapstateType.STRING),
+                TargetField.deferredDecimal("amount", decimal)),
+                List.of(), null, List.of("order_no"), "hash", true, true);
+        var mongoFactory = new PdkSinkWriterFactory("mongodb-atlas", Map.of(), io.tapstate.spi.sink.WriteMode.UPSERT,
+                io.tapstate.spi.sink.DdlPolicy.FAIL, Map.of("orders", deferredTable), null,
+                io.tapstate.spi.sink.OnFullLoad.APPEND, true, PipelineNode.Purpose.SYNC);
+        assertThat(mongoFactory.supportsParallelKeyMoves()).isTrue();
+        assertThat(mongoFactory.supportsSelectedKeyVerification()).isTrue();
+        assertThat(mongoFactory.defersCreation("orders")).isTrue();
+        assertThat(mongoFactory.defersCreation("missing")).isFalse();
+
+        var oracleFactory = new PdkSinkWriterFactory("oracle", Map.of(), io.tapstate.spi.sink.WriteMode.UPSERT,
+                io.tapstate.spi.sink.DdlPolicy.FAIL, Map.of("orders", pgOrderTable), null,
+                io.tapstate.spi.sink.OnFullLoad.APPEND, true, PipelineNode.Purpose.SYNC);
+        assertThat(oracleFactory.supportsParallelKeyMoves()).isFalse();
+        assertThat(oracleFactory.supportsSelectedKeyVerification()).isFalse();
+        assertThatThrownBy(() -> oracleFactory.prepareTargetConstraints(null, Map.of()))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("verifiable upsert sink");
+        var seenConstraints = new java.util.ArrayList<io.tapstate.spi.sink.TargetKeyConstraints>();
+        assertThatThrownBy(() -> oracleFactory.verifyBeforePeerClear(null, Map.of("orders", seenConstraints::add)))
+                .isInstanceOf(IllegalStateException.class);
+        assertThat(seenConstraints).singleElement().satisfies(c -> assertThat(c.exactScalarEquality()).isFalse());
+
+        var viewFactory = new PdkSinkWriterFactory("postgres", Map.of(), io.tapstate.spi.sink.WriteMode.UPSERT,
+                io.tapstate.spi.sink.DdlPolicy.FAIL, Map.of("orders", pgOrderTable), null,
+                io.tapstate.spi.sink.OnFullLoad.APPEND, true, PipelineNode.Purpose.VIEW);
+        assertThat(viewFactory.supportsSelectedKeyVerification()).isFalse();
+        var appendFactory = new PdkSinkWriterFactory("postgres", Map.of(), io.tapstate.spi.sink.WriteMode.APPEND,
+                io.tapstate.spi.sink.DdlPolicy.FAIL, Map.of("orders", pgOrderTable), null,
+                io.tapstate.spi.sink.OnFullLoad.APPEND, true, PipelineNode.Purpose.SYNC);
+        assertThat(appendFactory.supportsSelectedKeyVerification()).isFalse();
+        var ddlApplyFactory = new PdkSinkWriterFactory("postgres", Map.of(), io.tapstate.spi.sink.WriteMode.UPSERT,
+                io.tapstate.spi.sink.DdlPolicy.APPLY, Map.of("orders", pgOrderTable), null,
+                io.tapstate.spi.sink.OnFullLoad.APPEND, true, PipelineNode.Purpose.SYNC);
+        assertThat(ddlApplyFactory.supportsSelectedKeyVerification()).isFalse();
+        var emptyFactory = new PdkSinkWriterFactory("postgres", Map.of(), io.tapstate.spi.sink.WriteMode.UPSERT,
+                io.tapstate.spi.sink.DdlPolicy.FAIL, Map.of(), null,
+                io.tapstate.spi.sink.OnFullLoad.APPEND, true, PipelineNode.Purpose.SYNC);
+        assertThat(emptyFactory.supportsSelectedKeyVerification()).isFalse();
+        var unwindUniqueTable = new TargetTable("orders_unwound", pgOrderTable.fields(), List.of(),
+                new io.tapstate.spi.sink.UnwindIdentity(List.of("id"), "pos"),
+                List.of("order_no"), "hash", true, false);
+        var unwindFactory = new PdkSinkWriterFactory("postgres", Map.of(), io.tapstate.spi.sink.WriteMode.UPSERT,
+                io.tapstate.spi.sink.DdlPolicy.FAIL, Map.of("orders", unwindUniqueTable), null,
+                io.tapstate.spi.sink.OnFullLoad.APPEND, true, PipelineNode.Purpose.SYNC);
+        assertThat(unwindFactory.supportsSelectedKeyVerification()).isFalse();
+        var nonUniqueUnwindTable = new TargetTable("orders_unwound", pgOrderTable.fields(), List.of(),
+                new io.tapstate.spi.sink.UnwindIdentity(List.of("id"), "pos"),
+                List.of("order_no"), "hash", false, false);
+        var mixedPgFactory = new PdkSinkWriterFactory("postgres", Map.of(), io.tapstate.spi.sink.WriteMode.UPSERT,
+                io.tapstate.spi.sink.DdlPolicy.FAIL,
+                Map.of("orders", pgOrderTable, "items", nonUniqueUnwindTable), null,
+                io.tapstate.spi.sink.OnFullLoad.APPEND, true, PipelineNode.Purpose.SYNC);
+        assertThat(mixedPgFactory.supportsSelectedKeyVerification()).isTrue();
+
+        var fenced = (io.tapstate.runtime.engine.PreparesTargets) FencedSinkWriterFactory.heldTo(
+                mongoFactory, new ExecutionFence("p", 1, 1));
+        assertThat(fenced.supportsSelectedKeyVerification()).isTrue();
+        assertThat(fenced.defersCreation("orders")).isTrue();
     }
 
     @Test

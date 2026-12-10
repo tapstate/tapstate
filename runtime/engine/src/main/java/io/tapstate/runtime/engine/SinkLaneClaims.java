@@ -141,7 +141,7 @@ final class SinkLaneClaims implements java.io.Serializable {
     }
 
     static void requireSelectedKey(String node, String stream, SinkTarget target, TargetKeyConstraints constraints) {
-        if (!target.explicitMatchFields()) {
+        if (!target.uniqueMatchFields()) {
             throw RoutingKeys.unknownTargetOrder(node, stream);
         }
         List<String> columns = target.keyColumns();

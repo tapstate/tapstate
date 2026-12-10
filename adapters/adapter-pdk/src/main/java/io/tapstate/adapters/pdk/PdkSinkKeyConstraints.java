@@ -88,9 +88,17 @@ final class PdkSinkKeyConstraints {
             missing.add(table);
         }
         var names = connector.functions().getGetTableNamesFunction();
-        if (names == null) throw new IllegalStateException("target collection metadata is unavailable");
-        connector.requireActive();
-        names.tableNames(connector.context(), 1000, missing::removeAll);
+        if (names != null) {
+            connector.requireActive();
+            names.tableNames(connector.context(), 1000, missing::removeAll);
+        } else if (PdkTargetIdentityPlanner.hasFlexibleColumns(connector.connectorId())) {
+            throw new IllegalStateException("target collection metadata is unavailable");
+        } else {
+            List<io.tapdata.entity.schema.TapTable> discovered = new ArrayList<>();
+            connector.requireActive();
+            connector.connector().discoverSchema(connector.context(), List.copyOf(missing), 1, discovered::addAll);
+            discovered.forEach(table -> missing.remove(table.getId()));
+        }
         // Creating an index can implicitly recreate a dropped collection without its historical rows.
         // Check the entire missing set before issuing any preparation writes. Deferred targets are
         // not created during VERIFY, so they are only lost on FINISH if they already hold a READY receipt.
@@ -149,19 +157,55 @@ final class PdkSinkKeyConstraints {
     static void checkCatalogs(PdkConnector connector, Map<String, TargetTable> targets,
             Map<String, java.util.function.Consumer<TargetKeyConstraints>> checks,
             java.util.function.Predicate<String> include, MongoCatalogFallback fallback) throws Throwable {
-        var catalogs = new java.util.HashMap<String, List<Map<Object, Object>>>();
+        var cache = new java.util.HashMap<String, Object>();
         for (var entry : checks.entrySet()) {
             var target = targets.get(entry.getKey());
             if (!include.test(target.name())) continue;
-            var rows = catalogs.get(target.name());
+            entry.getValue().accept(inspect(connector, target, cache, fallback));
+        }
+        connector.requireActive();
+    }
+
+    @SuppressWarnings("unchecked")
+    static TargetKeyConstraints inspect(PdkConnector connector, TargetTable target,
+            Map<String, Object> cache, MongoCatalogFallback fallback) throws Throwable {
+        String connectorId = connector.connectorId();
+        if (PdkTargetIdentityPlanner.hasFlexibleColumns(connectorId)) {
+            var rows = (List<Map<Object, Object>>) cache.get(target.name());
             if (rows == null) {
                 connector.requireActive();
                 rows = readCatalog(connector, target.name(), fallback);
-                catalogs.put(target.name(), rows);
+                cache.put(target.name(), rows);
             }
-            entry.getValue().accept(mongo(rows, target));
+            return mongo(rows, target);
         }
-        connector.requireActive();
+        if (PdkIdentityIndexes.supports(connectorId)) {
+            var evidence = (PdkIdentityIndexes.Evidence) cache.get(target.name());
+            if (evidence == null) {
+                connector.requireActive();
+                evidence = PdkIdentityIndexes.read(connector, target.name());
+                cache.put(target.name(), evidence);
+            }
+            return relational(evidence, target);
+        }
+        return TargetKeyConstraints.unknown();
+    }
+
+    static TargetKeyConstraints relational(PdkIdentityIndexes.Evidence evidence, TargetTable target) {
+        List<String> selected = target.matchFields();
+        if (evidence == null || evidence.keys().isEmpty() || selected == null) {
+            return TargetKeyConstraints.unknown();
+        }
+        var fields = new java.util.HashMap<String, TapstateType>();
+        for (var field : target.fields()) {
+            if (selected.contains(field.name())) {
+                if (field.inferredType() != TapstateType.INT64 && field.inferredType() != TapstateType.STRING) {
+                    return TargetKeyConstraints.unknown();
+                }
+                fields.put(field.name(), field.inferredType());
+            }
+        }
+        return new TargetKeyConstraints(evidence.keys(), true, false, fields, true);
     }
 
     static List<Map<Object, Object>> readCatalog(PdkConnector connector, String table) throws Throwable {
