@@ -1,6 +1,7 @@
 """Choose the shared upstream connector branch for the tested engine BOM."""
 
 import argparse
+import json
 import re
 import subprocess
 import sys
@@ -84,13 +85,36 @@ def select_branch(contract, entity):
     return "main"
 
 
+def verify_fallback_inputs(manifest, contract, entity):
+    expected = dict(zip(HOST_ARTIFACTS, (contract, entity)))
+    roots = json.loads(manifest.read_text())["roots"]
+    found_contract = False
+    for group, artifact, version, _, _ in roots:
+        if group != "io.tapdata" or artifact not in expected:
+            continue
+        found_contract |= artifact == "tapdata-pdk-api"
+        # Match the runtime's short 2.x alias while comparing the version lines.
+        normalized = version_line(re.sub(r"^2\.(\d+)(?=-|$)", r"2.0.\1", version))
+        actual_line = tuple(map(int, normalized.split(".")))
+        engine_line = tuple(map(int, expected[artifact].split(".")))
+        if actual_line > engine_line:
+            raise ValueError(f"Main connector inputs require {artifact} {version}, newer than engine {artifact} {expected[artifact]}")
+    if not found_contract:
+        raise ValueError("Main connector inputs do not identify a resolved tapdata-pdk-api dependency")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("bom", type=Path)
+    parser.add_argument("--fallback-inputs", type=Path)
     args = parser.parse_args()
     try:
-        print(select_branch(*engine_versions(args.bom)))
-    except (ValueError, OSError, ElementTree.ParseError, subprocess.SubprocessError) as error:
+        versions = engine_versions(args.bom)
+        if args.fallback_inputs:
+            verify_fallback_inputs(args.fallback_inputs, *versions)
+        else:
+            print(select_branch(*versions))
+    except (KeyError, TypeError, ValueError, OSError, ElementTree.ParseError, subprocess.SubprocessError) as error:
         parser.exit(1, f"Connector branch selection: {error}\n")
 
 

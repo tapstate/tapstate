@@ -135,6 +135,8 @@ jobs:
           fi
           branch=$(python3 -B "$resolver" bom/pom.xml)
           echo "branch=$branch" >> "$GITHUB_OUTPUT"
+          echo "resolver=$resolver" >> "$GITHUB_OUTPUT"
+      # Both repositories must have the selected branch. A missing ref should fail checkout.
       - name: Read enterprise connector source
         if: env.CONNECTOR_INPUT_MODE == 'upstream'
         uses: actions/checkout@v4
@@ -173,6 +175,11 @@ jobs:
         run: |
           .github/scripts/connector-cache.sh prepare --modules "$CONNECTOR_MODULES" --checkout "$RUNNER_TEMP/connector-source" --checkout "$RUNNER_TEMP/connector-enterprise-source" --repo-local "$RUNNER_TEMP/connector-m2" --output "$RUNNER_TEMP/connector-inputs.json"
           echo "key=$(.github/scripts/connector-cache.sh key --manifest "$RUNNER_TEMP/connector-inputs.json")" >> "$GITHUB_OUTPUT"
+      - name: Validate main fallback connector dependencies
+        if: env.CONNECTOR_INPUT_MODE == 'upstream' && steps.connector-branch.outputs.branch == 'main'
+        env:
+          BRANCH_RESOLVER: ${{ steps.connector-branch.outputs.resolver }}
+        run: python3 -B "$BRANCH_RESOLVER" bom/pom.xml --fallback-inputs "$RUNNER_TEMP/connector-inputs.json"
       # Reuse delays discovering faults outside the resolved source/snapshot inputs.
       # A miss also means possible cache eviction, not necessarily an upstream change.
       - uses: actions/cache/restore@v4
