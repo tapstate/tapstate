@@ -24,8 +24,12 @@ final class ValidationOperatorProgram {
             return List.of(new ValidationOperatorBinding.Rule(single.id(),"union","union-v1",CanonicalHash.ofText(definition+"/"+single.id())));
         if (single!=null && single.body() instanceof TransformBody.Join)
             return List.of(new ValidationOperatorBinding.Rule(single.id(),"join","join-v1",CanonicalHash.ofText(definition+"/"+single.id())));
-        if (single!=null && single.body() instanceof TransformBody.Nest)
-            return List.of(new ValidationOperatorBinding.Rule(single.id(),"nest","nest-v1",CanonicalHash.ofText(definition+"/"+single.id())));
+        var nest = ValidationSelectedDeclarations.nestRoute(output);
+        if (!nest.isEmpty()) {
+            return nest.stream().map(step -> new ValidationOperatorBinding.Rule(step.id(), step.body().type(),
+                    step == nest.getFirst() ? "nest-v1" : "nest-filter-v1",
+                    CanonicalHash.ofText(definition + "/" + step.id()))).toList();
+        }
         if (!output.pending().isEmpty() || output.routes().size() != 1) throw invalid("route");
         return output.routes().getFirst().steps().stream().map(step -> new ValidationOperatorBinding.Rule(
                 step.id(), step.body().type(), "linear-v1", CanonicalHash.ofText(definition + "/" + step.id()))).toList();
@@ -72,8 +76,9 @@ final class ValidationOperatorProgram {
                     var ref=artifacts.get(relation.source().sourceId());
                     if (ref==null || !ref.contentHash().equals(relation.artifactHash())) throw invalid("relationArtifact");
                 }
-                if (saved.join(mapping.mappingId())==null && saved.original().task().settings().full().method()==ValidationMethod.COUNT
-                        && binding.source().strategy()!=NATIVE_COUNT) throw invalid("nestCount");
+                var nest = ValidationSelectedDeclarations.nestRoute(output);
+                if (nest.size() == 1 && saved.original().task().settings().full().method() == ValidationMethod.COUNT
+                        && binding.source().strategy() != NATIVE_COUNT) throw invalid("nestCount");
                 continue;
             }
             if (!binding.relations().isEmpty()) throw invalid("unexpectedRelations");

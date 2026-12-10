@@ -85,7 +85,8 @@ final class ValidationSelectedDeclarations {
         return new ValidationSelectedDeclarations(original,artifacts,mappings,inspections,operators);
     }
     private static void requireOutputRoot(ValidationDeclarations.Inspection output, Choice choice, ArtifactStore artifacts) {
-        var step = singleOperator(output).orElse(null);
+        var route = nestRoute(output);
+        var step = route.isEmpty() ? singleOperator(output).orElse(null) : route.getFirst();
         if (step == null) return;
         String alias;
         if (step.body() instanceof TransformBody.Nest nest) {
@@ -97,9 +98,19 @@ final class ValidationSelectedDeclarations {
                 return;
             }
         } else return;
-        var root = physicalAliases(output,step,artifacts).map(tables -> tables.get(alias)).orElse(null);
+        var root = physicalAliases(output, step, route.isEmpty() ? List.of(step) : route, artifacts).map(tables -> tables.get(alias)).orElse(null);
         if (root != null && (!root.sourceId().equals(choice.sourceId()) || !root.table().equals(choice.table())))
             throw invalid("sourceTableScope");
+    }
+
+    static List<Step.Inline> nestRoute(ValidationDeclarations.Inspection output) {
+        if (output.view() != null || !output.pending().isEmpty() || output.routes().isEmpty()) return List.of();
+        var steps = output.routes().getFirst().steps();
+        if (steps.isEmpty() || !(steps.getFirst().body() instanceof TransformBody.Nest)
+                || steps.size() != output.steps().size()
+                || steps.stream().skip(1).anyMatch(step -> !(step.body() instanceof TransformBody.Filter))
+                || output.routes().stream().anyMatch(route -> !steps.equals(route.steps()))) return List.of();
+        return steps;
     }
 
     static Optional<Step.Inline> singleOperator(ValidationDeclarations.Inspection output) {
@@ -108,12 +119,17 @@ final class ValidationSelectedDeclarations {
     }
 
     static Optional<Map<String,ValidationTaskSpec.Table>> physicalAliases(ValidationDeclarations.Inspection output,Step.Inline step,ArtifactStore artifacts) {
+        return physicalAliases(output, step, List.of(step), artifacts);
+    }
+
+    static Optional<Map<String,ValidationTaskSpec.Table>> physicalAliases(ValidationDeclarations.Inspection output,
+            Step.Inline step, List<Step.Inline> steps, ArtifactStore artifacts) {
         if(!(step.from() instanceof FromClause.Aliases aliases))return Optional.empty();
         if(aliases.aliases().size()>io.tapstate.core.validation.ValidationOperatorBinding.MAX_RELATIONS+1)throw limit();
         var inputs=new LinkedHashMap<String,ValidationTaskSpec.Table>();
         for(var entry:aliases.aliases().entrySet()){
             var routes=output.routes().stream()
-                    .filter(route->route.selector().equals(entry.getValue())&&route.steps().equals(List.of(step))).distinct().toList();
+                    .filter(route->route.selector().equals(entry.getValue())&&route.steps().equals(steps)).distinct().toList();
             if(routes.size()!=1||routes.getFirst().table()==null)return Optional.empty();
             var route=routes.getFirst();
             var source=StoredArtifacts.requireSource(artifacts,route.source());

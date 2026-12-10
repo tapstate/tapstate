@@ -132,6 +132,7 @@ public final class ValidationPredicate {
     }
 
     public String node() { return node; }
+    public Expr expression() { return root; }
     public long retainedBytes() { return retainedBytes; }
 
     /** Resource/protocol/authorization errors are thrown, never represented as absorbable data problems. */

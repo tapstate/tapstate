@@ -97,6 +97,7 @@ public final class ValidationNestTree {
     private final ValidationStaticMap identity;
     private final Optional<ValidationFieldCheck.GeneratedId> generatedId;
     private final Map<List<String>, Contribution> contributions;
+    private final Optional<ValidationNestFilter> filter;
 
     public ValidationNestTree(ValidationNestObjectProjection.Scope scope, ValidationNestRelations.Plan plan,
             ValidationNestObjectProjection.RootKeys rootKeys, Map<List<String>, Binding> bindings, Limits limits,
@@ -107,21 +108,29 @@ public final class ValidationNestTree {
     public ValidationNestTree(ValidationNestObjectProjection.Scope scope, ValidationNestRelations.Plan plan,
             ValidationNestObjectProjection.RootKeys rootKeys, Map<List<String>, Binding> bindings, Limits limits,
             Set<String> containers, BiPredicate<String, String> compatible, Optional<ValidationFieldCheck.GeneratedId> generatedId) {
-        this(scope, plan, rootKeys, bindings, limits, containers, compatible, generatedId, Map.of());
+        this(scope, plan, rootKeys, bindings, limits, containers, compatible, generatedId, Map.of(), Optional.empty());
     }
 
     public static ValidationNestTree forFull(ValidationNestObjectProjection.Scope scope, ValidationNestRelations.Plan plan,
             ValidationNestObjectProjection.RootKeys rootKeys, Map<List<String>, Binding> bindings, Limits limits,
             Set<String> containers, BiPredicate<String, String> compatible, Optional<ValidationFieldCheck.GeneratedId> generatedId,
             Map<List<String>, Contribution> contributions) {
+        return forFull(scope, plan, rootKeys, bindings, limits, containers, compatible, generatedId, contributions, Optional.empty());
+    }
+
+    public static ValidationNestTree forFull(ValidationNestObjectProjection.Scope scope, ValidationNestRelations.Plan plan,
+            ValidationNestObjectProjection.RootKeys rootKeys, Map<List<String>, Binding> bindings, Limits limits,
+            Set<String> containers, BiPredicate<String, String> compatible, Optional<ValidationFieldCheck.GeneratedId> generatedId,
+            Map<List<String>, Contribution> contributions, Optional<ValidationNestFilter> filter) {
         return new ValidationNestTree(scope, plan, rootKeys, bindings, limits, containers, compatible, generatedId,
-                Map.copyOf(contributions));
+                Map.copyOf(contributions), filter);
     }
 
     private ValidationNestTree(ValidationNestObjectProjection.Scope scope, ValidationNestRelations.Plan plan,
             ValidationNestObjectProjection.RootKeys rootKeys, Map<List<String>, Binding> bindings, Limits limits,
             Set<String> containers, BiPredicate<String, String> compatible, Optional<ValidationFieldCheck.GeneratedId> generatedId,
-            Map<List<String>, Contribution> contributions) {
+            Map<List<String>, Contribution> contributions, Optional<ValidationNestFilter> filter) {
+        this.filter = Objects.requireNonNull(filter);
         this.contributions = contributions;
         this.generatedId = Objects.requireNonNull(generatedId, "generatedId");
         this.scope = Objects.requireNonNull(scope, "scope"); this.plan = Objects.requireNonNull(plan, "plan");
@@ -182,8 +191,7 @@ public final class ValidationNestTree {
                         var node = session.node(new ValidationNestScope(root), new SampledSide(physical, raw, sourceQuery.readId()),
                                 classified.projection(), plan.children(), 1);
                         session.budget.reserve(128); nodes.put(raw, node);
-                        return new ValidationRootReader.Source(new ValidationRelationReader.Evaluation(ValidationRelationRows.Disposition.INCLUDED,
-                                node.view.row(), Optional.of(physical)), List.of(), session.evidence());
+                        return session.source(node, filter);
                     }, raw -> {
                         session.budget.row(root); session.budget.reserve(raw.accountedBytes());
                         var target = Objects.requireNonNull(targetRule.apply(raw), "target classification");
@@ -202,6 +210,29 @@ public final class ValidationNestTree {
         } catch (RuntimeException | Error error) { session.budget.abort(error); throw error; }
     }
 
+    /** The ordered count cursor already owns the actual parent row; only child lookups happen here. */
+    public boolean countParticipation(ValidationObservation root, String sourceReadId, ValidationValues.Row raw,
+            Clock clock, Runnable guard, Rule source) {
+        var session = new Session(root, sourceReadId, clock, guard, ValidationMethod.COUNT);
+        try {
+            session.budget.row(root);
+            session.budget.reserve(raw.accountedBytes());
+            var scope = new ValidationNestScope(root);
+            var classified = session.classify(source, scope, sourceReadId, raw);
+            var physical = classified.source().row().physical().orElseThrow(() -> invalid("rootPhysicalIdentity"));
+            var node = session.node(scope, new SampledSide(physical, raw, sourceReadId), classified.projection(), plan.children(), 1);
+            return switch (session.source(node, filter).row().disposition()) {
+                case INCLUDED -> true;
+                case EXCLUDED -> false;
+                case INDETERMINATE -> throw new TapstateException(ValidationError.READ_FAILED,
+                        Map.of("table", physical.table()), null);
+            };
+        } catch (RuntimeException | Error error) {
+            session.budget.abort(error);
+            throw error;
+        }
+    }
+
     private final class Session {
         private final ValidationObservation root;
         private final Clock clock;
@@ -215,6 +246,113 @@ public final class ValidationNestTree {
             budget = new ValidationNestBudget(root, read, new ValidationNestBudget.Limits(limits.bytes(), limits.operations(), limits.queries(), limits.rows(), limits.depth()), "nestTree");
             budget.reserve(plan.retainedBytes() + identity.retainedBytes());
         }
+        ValidationRootReader.Source source(Node node, Optional<ValidationNestFilter> filter) {
+            var disposition = ValidationRelationRows.Disposition.INCLUDED;
+            List<Finding> uncertainty = List.of();
+            if (filter.isPresent()) {
+                var result = filter(node, filter.orElseThrow());
+                if (result.problem() != null) {
+                    disposition = ValidationRelationRows.Disposition.INDETERMINATE;
+                    var sourceIssue = filterIssue(node, result.problem());
+                    if (result.problem().kind() == ValidationPredicate.ProblemKind.UNAVAILABLE_FIELD) {
+                        var dependency = sourceIssue.finding().location();
+                        uncertainty = issues.values().stream().filter(existing -> existing.affected().stream()
+                                        .anyMatch(affected -> affects(dependency, affected)))
+                                .map(ValidationRootReader.SourceIssue::finding).toList();
+                        if (uncertainty.isEmpty()) throw invalid("filterUnavailableWithoutSourceIssue");
+                    } else {
+                        issue(sourceIssue);
+                        uncertainty = List.of(sourceIssue.finding());
+                    }
+                } else if (!result.matches()) {
+                    disposition = ValidationRelationRows.Disposition.EXCLUDED;
+                }
+            }
+            return new ValidationRootReader.Source(new ValidationRelationReader.Evaluation(
+                    disposition, node.view.row(), Optional.of(node.original.identity())), uncertainty, evidence());
+        }
+
+        ValidationRootReader.SourceIssue filterIssue(Node node, ValidationPredicate.Problem problem) {
+            var scope = node.scope.observation().root();
+            var path = problem.path();
+            var sample = node.original;
+            if (path.size() >= 2 && path.getFirst() instanceof String array && path.get(1) instanceof Integer member) {
+                // The predicate ordinal follows the same complete groups used to build its source view.
+                var branch = node.children.stream().filter(candidate -> path(candidate.relation).equals(List.of(array)))
+                        .findFirst().orElseThrow(() -> invalid("filterMemberPath"));
+                var group = branch.array.groups().get(member);
+                var child = branch.members.get(group.samples().getFirst());
+                scope = child.scope.observation().root();
+                path = path.subList(2, path.size());
+                sample = child.original;
+            }
+            var location = new Location(scope, path);
+            var finding = new Finding(problem.kind() == ValidationPredicate.ProblemKind.MISSING_FIELD
+                    ? Kind.SOURCE_FIELD_MISSING : Kind.SOURCE_FIELD_INVALID, location);
+            return new ValidationRootReader.SourceIssue(finding, Optional.of(sample), List.of(location));
+        }
+
+        boolean affects(Location dependency, Location affected) {
+            if (dependency.scope().equals(affected.scope())) {
+                return starts(dependency.fieldPath(), affected.fieldPath()) || starts(affected.fieldPath(), dependency.fieldPath());
+            }
+            if (dependency.scope().ancestors().isEmpty() && !affected.scope().ancestors().isEmpty()) {
+                return starts(affected.scope().ancestors().getFirst().fieldPath(), dependency.fieldPath());
+            }
+            return false;
+        }
+
+        ValidationPredicate.Result filter(Node node, ValidationNestFilter filter) {
+            budget.reserve(4L * limits.row().bytes());
+            var fields = new LinkedHashMap<String, Object>();
+            var unavailable = new ArrayList<List<Object>>();
+            long projectionBytes = 192 + 96L * filter.parentFields().size();
+            for (String name : filter.parentFields()) {
+                if (filter.childFields().containsKey(name)) continue;
+                if (!known(node.view, name)) unavailable.add(List.of(name));
+                else if (node.view.row().fields().containsKey(name)) fields.put(name, node.view.row().fields().get(name));
+            }
+            for (var expected : filter.childFields().entrySet()) {
+                String name = expected.getKey();
+                var branch = node.children.stream().filter(candidate -> path(candidate.relation).equals(List.of(name)))
+                        .findFirst().orElse(null);
+                if (!known(node.view, name)) {
+                    unavailable.add(List.of(name));
+                } else if (branch == null) {
+                    if (node.view.row().fields().get(name) instanceof List<?> knownEmpty && knownEmpty.isEmpty()) fields.put(name, List.of());
+                    else unavailable.add(List.of(name));
+                } else if (filter.sizedArrays().contains(name)
+                        && branch.array.groups().stream().anyMatch(ValidationNestArrayMembers.SourceGroup::conflict)) {
+                    unavailable.add(List.of(name));
+                } else {
+                    var members = new ArrayList<Map<String, Object>>();
+                    for (var group : branch.array.groups()) {
+                        authorized.run();
+                        budget.operations(1L + expected.getValue().size());
+                        projectionBytes += 192 + 128L * expected.getValue().size();
+                        if (projectionBytes > limits.row().bytes()) throw limit("filterProjection");
+                        if (group.conflict()) {
+                            unavailable.add(List.of(name, members.size()));
+                            members.add(Map.of());
+                            continue;
+                        }
+                        var member = group.samples().getFirst();
+                        var child = branch.members.get(member);
+                        var projected = new LinkedHashMap<String, Object>();
+                        for (String field : expected.getValue()) {
+                            if (!known(child.view, field)) unavailable.add(List.of(name, members.size(), field));
+                            else if (child.view.row().fields().containsKey(field))
+                                projected.put(field, child.view.row().fields().get(field));
+                        }
+                        members.add(projected);
+                    }
+                    fields.put(name, members);
+                }
+            }
+            budget.operations(100_000L * filter.predicates().size());
+            return filter.evaluate(ValidationValues.ownRow(fields, limits.row()), unavailable, authorized);
+        }
+
         ValidationRootReader.Query query(ValidationRootReader.Query query, boolean original) {
             return new ValidationRootReader.Query(query.readId(), query.contractVersion(), () -> {
                 if (original) budget.originalQuery(query); else budget.prepare(root, () -> query);

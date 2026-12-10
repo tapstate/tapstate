@@ -198,7 +198,30 @@ class NativeValidationPdkCountIT {
         verifyOperators(method, true, null, NestFault.ROLLUP_OVERFLOW);
     }
 
-    private enum NestFault { NONE, MISSING_MEMBER_KEY, WRONG_PARENT, ROLLUP, ARRAY_ROLLUP, FLAT, ROLLUP_OVERFLOW }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.EnumSource(value = ValidationMethod.class, names = {"COUNT", "UNIQUE_KEY", "FULL_COLUMN"})
+    @Timeout(180)
+    void isolatedNestFilterReadsCompleteSourceMembersAndKeepsTheTargetRange(ValidationMethod method) throws Exception {
+        verifyOperators(method, true, null, NestFault.FILTER);
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.EnumSource(value = ValidationMethod.class, names = {"COUNT", "UNIQUE_KEY", "FULL_COLUMN"})
+    @Timeout(180)
+    void isolatedNestFilterMissingChildFieldKeepsTheActualMemberIdentity(ValidationMethod method) throws Exception {
+        verifyOperators(method, true, null, NestFault.FILTER_MISSING_MEMBER_VALUE);
+    }
+
+    @Test @Timeout(180)
+    void isolatedNestFilterUsesAKnownMatchAlongsideAnAmbiguousMember() throws Exception {
+        verifyOperators(ValidationMethod.UNIQUE_KEY, true, null, NestFault.FILTER_DUPLICATE_MEMBER);
+    }
+
+    private enum NestFault {
+        NONE, MISSING_MEMBER_KEY, WRONG_PARENT, ROLLUP, ARRAY_ROLLUP, FLAT, ROLLUP_OVERFLOW,
+        FILTER, FILTER_MISSING_MEMBER_VALUE, FILTER_DUPLICATE_MEMBER
+    }
 
     private static void verifyOperators(ValidationMethod method, boolean nested, String join) throws Exception {
         verifyOperators(method, nested, join, NestFault.NONE);
@@ -210,6 +233,9 @@ class NativeValidationPdkCountIT {
         boolean flat = nestFault == NestFault.FLAT;
         boolean arrayRollup = nestFault == NestFault.ARRAY_ROLLUP;
         boolean overflow = nestFault == NestFault.ROLLUP_OVERFLOW;
+        boolean filterMissingValue = nestFault == NestFault.FILTER_MISSING_MEMBER_VALUE;
+        boolean filterDuplicate = nestFault == NestFault.FILTER_DUPLICATE_MEMBER;
+        boolean nestFilter = nestFault == NestFault.FILTER || filterMissingValue || filterDuplicate;
         boolean rollup = arrayRollup || nestFault == NestFault.ROLLUP || overflow;
         var firstItems = List.of(new Document("_id", 11L).append("order_id", 101L)
                         .append("amount", overflow ? Long.MAX_VALUE : 2L),
@@ -243,6 +269,18 @@ class NativeValidationPdkCountIT {
             } else if (join!=null) {
                 sourceRows.insertMany(List.of(new Document("_id",1L).append("item_id",11L),new Document("_id",2L).append("item_id",12L)));
                 f.raw.getDatabase(sourceDb).getCollection("items").insertOne(new Document("_id",11L).append("amount",349L));
+            } else if (nestFilter) {
+                sourceRows.insertMany(List.of(new Document("_id", 101L), new Document("_id", 102L),
+                        new Document("_id", 103L), new Document("_id", 104L)));
+                f.raw.getDatabase(sourceDb).getCollection("items").insertMany(List.of(
+                        new Document("_id", 11L).append("order_id", 101L).append("amount", 5L).append("slot", 12L),
+                        new Document("_id", 12L).append("order_id", 101L).append("amount", 2L).append("slot", 11L),
+                        new Document("_id", 13L).append("order_id", 102L).append("amount", 1L).append("slot", 13L),
+                        new Document("_id", 14L).append("order_id", 103L).append("amount", 7L).append("slot", 14L)));
+                if (filterDuplicate) f.raw.getDatabase(sourceDb).getCollection("items")
+                        .insertOne(new Document("_id", 16L).append("order_id", 101L).append("amount", 1L).append("slot", 11L));
+                if (filterMissingValue) f.raw.getDatabase(sourceDb).getCollection("items")
+                        .insertOne(new Document("_id", 15L).append("order_id", 102L));
             } else if (flat) {
                 sourceRows.insertMany(List.of(new Document("_id", 101L), new Document("_id", 102L),
                         new Document("_id", 103L), new Document("_id", 104L)));
@@ -276,6 +314,13 @@ class NativeValidationPdkCountIT {
             } else if(join!=null) {
                 f.raw.getDatabase(database).getCollection("orders").insertMany(List.of(
                         new Document("_id",1L).append("price",999L),new Document("_id",2L).append("price",null)));
+            } else if (nestFilter) {
+                f.raw.getDatabase(database).getCollection("orders").insertMany(List.of(
+                        new Document("_id", 101L).append("items", List.of(
+                                new Document("_id", 12L).append("order_id", 101L).append("amount", 2L).append("slot", 11L),
+                                new Document("_id", 11L).append("order_id", 101L).append("amount", 1L).append("slot", 12L))),
+                        new Document("_id", 102L).append("items", List.of(
+                                new Document("_id", 13L).append("order_id", 102L).append("amount", 1L).append("slot", 13L)))));
             } else if (flat) {
                 f.raw.getDatabase(database).getCollection("orders").insertMany(List.of(
                         new Document("_id", 101L),
@@ -358,7 +403,22 @@ class NativeValidationPdkCountIT {
                         from: { o: input.orders, i: input.items }
                         sql: 'SELECT o._id, i.amount AS price FROM o %s JOIN i ON o.item_id = i._id'
                     serve: { from: assembled, sync: [{ id: out, source: dest }] }
-                    """.formatted(join) : flat ? """
+                    """.formatted(join) : nestFilter ? """
+                    version: tapstate/v1
+                    kind: pipeline
+                    id: flow
+                    source: input
+                    transforms:
+                      - id: assembled
+                        type: nest
+                        from: { o: input.orders, i: input.items }
+                        root:
+                          from: o
+                          key: [_id]
+                          embed: [{ from: i, key: [_id], on: { order_id: _id }, as: array, path: items%s }]
+                      - { id: selected, from: assembled, type: filter, expr: 'after.items.exists(item, item.amount >= 5)' }
+                    serve: { from: selected, sync: [{ id: out, source: dest }] }
+                    """.formatted(filterDuplicate ? ", arrayKey: [slot]" : "") : flat ? """
                     version: tapstate/v1
                     kind: pipeline
                     id: flow
@@ -481,19 +541,29 @@ class NativeValidationPdkCountIT {
                 assertThat(service.save("operator",command).outcome()).isEqualTo("DUPLICATE");
                 comparison=f.tasks.read("flow","task").orElseThrow().comparison();
                 assertThat(comparison.hasOperatorBindings()).isTrue();
+                if (nestFilter && count) {
+                    var binding = comparison.mappings().getFirst().operator();
+                    assertThat(binding.source().strategy()).isEqualTo(ValidationOperatorBinding.Strategy.ORDERED_SCAN);
+                    assertThat(binding.target().strategy()).isEqualTo(ValidationOperatorBinding.Strategy.NATIVE_COUNT);
+                }
                 if (flat || rollup) {
                     var expected = flat ? ValidationOperatorBinding.Shape.FLAT
                             : arrayRollup ? ValidationOperatorBinding.Shape.ARRAY : ValidationOperatorBinding.Shape.GROUP;
                     assertThat(comparison.mappings().getFirst().operator().relations()).singleElement()
                             .extracting(ValidationOperatorBinding.Relation::shape).isEqualTo(expected);
                 }
+                var spec=new ValidationRunSpec(comparison,ValidationMode.FULL,method);
+                try (var occupiedReads = nestFilter && count && !filterMissingValue ? leaveExactNestReadSlots(f, spec, sourceDb, database) : null) {
                 var request=new ValidationOwnerRouter.Request("flow","task",f.task.generation(),2,1,"FULL",UUID.randomUUID(),UUID.randomUUID().toString());
                 var accepted=f.owners.reserve(request);
                 assertThat(accepted.outcome()).isEqualTo(ValidationOwnerRouter.Outcome.ACCEPTED);
-                var spec=new ValidationRunSpec(comparison,ValidationMode.FULL,method);
                 var identity=new ValidationRunIdentity(accepted.owner(),"task",request.run(),ValidationMode.FULL,spec.fingerprint(),2,comparison.comparisonRulesVersion());
                 var start=new ValidationReportAdmission.Start(f.task,2,1,request.command().toString(),identity);
                 var reservation=f.owners.take(start);
+                if (nestFilter && count) {
+                    assertThat(reservation.dataEnvelope.connections()).isEqualTo(2);
+                    assertThat(reservation.dataEnvelope.reads()).isEqualTo(2);
+                }
                 var access=reservation.access();
                 runs.start(start,new NativeValidationFullJob(reservation,registry,f.member,f.process,runs,
                         new NativeValidationPdkPlans(id->artifact, Clock.systemUTC())));
@@ -501,6 +571,13 @@ class NativeValidationPdkCountIT {
                 org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(60)).until(() ->
                         access.reports().find(reference).filter(row -> row.closed() && row.terminal()!=null).isPresent());
                 var report=access.reports().find(reference).orElseThrow();
+                if (filterMissingValue && count) {
+                    assertThat(report.terminal()).isEqualTo(ValidationRunState.FAILED);
+                    assertThat(report.failure().code()).as("first run failure: %s", report.failure()).isEqualTo(ValidationError.READ_FAILED.code());
+                    assertThat(report.counts()).isEmpty();
+                    assertThat(report.rootCount()).isZero();
+                    return;
+                }
                 if (overflow && method == ValidationMethod.FULL_COLUMN) {
                     assertThat(report.terminal()).isEqualTo(ValidationRunState.FAILED);
                     assertThat(report.failure().code()).isEqualTo(
@@ -513,17 +590,46 @@ class NativeValidationPdkCountIT {
                 if (count) {
                 assertThat(report.rootCount()).isZero();
                 assertThat(report.counts()).singleElement().satisfies(check -> {
-                    assertThat(check.sourceCount()).isEqualTo(union || expand ? 3 : nested || join!=null?1:3);
-                    assertThat(check.targetCount()).isEqualTo(nested || replay?1:2);
+                    assertThat(check.sourceCount()).isEqualTo(nestFilter ? 2 : union || expand ? 3 : nested || join!=null?1:3);
+                    assertThat(check.targetCount()).isEqualTo(!nestFilter && (nested || replay) ? 1 : 2);
                 });
+                if (nestFilter) {
+                    assertThat(businessReads(f, sourceDb, "orders")).isPositive();
+                    assertThat(businessReads(f, sourceDb, "items")).isGreaterThanOrEqualTo(4);
+                    assertThat(businessReads(f, database, "orders")).isPositive();
+                }
                 } else {
-                    assertThat(report.rootCount()).isEqualTo(flat ? 3 : wrongParent || left ? 1 : join!=null && !replay ? (method==ValidationMethod.UNIQUE_KEY ? 1 : 2) : nested || replay ? (method==ValidationMethod.UNIQUE_KEY ? 0 : 1) : method==ValidationMethod.UNIQUE_KEY ? 3 : 4);
+                    assertThat(report.rootCount()).isEqualTo(nestFilter ? method == ValidationMethod.FULL_COLUMN || filterDuplicate ? 3 : 2 : flat ? 3 : wrongParent || left ? 1 : join!=null && !replay ? (method==ValidationMethod.UNIQUE_KEY ? 1 : 2) : nested || replay ? (method==ValidationMethod.UNIQUE_KEY ? 0 : 1) : method==ValidationMethod.UNIQUE_KEY ? 3 : 4);
                     var roots=access.reports().roots(reference,new ValidationReports.Paging(0,100));
                     assertThat(roots.items()).hasSize((int)report.rootCount());
                     for (var summary:roots.items())assertThat(access.reports().root(reference,summary.id()).orElseThrow().root()).isEqualTo(summary.root());
                     var differences=f.raw.getDatabase(f.configName).getCollection("validation_differences").find().into(new ArrayList<>());
                     assertThat(differences).hasSize((int)report.rootCount());
                     boolean sawValue=false;
+                    if (nestFilter) {
+                        if (filterDuplicate) {
+                            var ambiguous = root(differences, "orders", 101).get("payload", Document.class);
+                            assertThat(ambiguous).containsEntry("participation", "SHOULD_EXIST");
+                            assertThat(ambiguous.get("counts", Document.class)).containsOnlyKeys("SOURCE_DUPLICATE");
+                        }
+                        var residual = root(differences, "orders", 102).get("payload", Document.class);
+                        if (filterMissingValue) {
+                            assertThat(residual).containsEntry("participation", "UNKNOWN").containsEntry("targetPresence", "NOT_READ");
+                            assertThat(residual.get("counts", Document.class)).containsOnlyKeys("SOURCE_FIELD_MISSING");
+                            var location = residual.getList("findings", Document.class).getFirst().get("location", Document.class);
+                            assertThat(location.getList("fieldPath", Object.class)).containsExactly("amount");
+                            assertThat(location.get("scope", Document.class).getList("ancestors", Document.class))
+                                    .singleElement().satisfies(member -> {
+                                        assertThat(member.getList("fieldPath", String.class)).containsExactly("items");
+                                        assertThat(member.getList("key", Document.class).getFirst()
+                                                .getEmbedded(List.of("value", "unscaled"), String.class)).isEqualTo("15");
+                                    });
+                        } else {
+                            assertThat(residual.get("counts", Document.class)).containsOnlyKeys("TARGET_EXTRA");
+                        }
+                        assertThat(root(differences, "orders", 103).getEmbedded(List.of("payload", "counts"), Document.class))
+                                .containsOnlyKeys("TARGET_MISSING");
+                    }
                     for (var difference : differences) {
                         var payload = difference.get("payload",Document.class);
                         assertThat(payload.getInteger("evidenceVersion")).isEqualTo(2);
@@ -561,7 +667,17 @@ class NativeValidationPdkCountIT {
                         if (payload.get("counts",Document.class).containsKey("TARGET_VALUE")) {
                             sawValue=true;
                             var comparisonValue = payload.getList("operands",Document.class).getFirst();
-                            if (rollup) {
+                            if (nestFilter) {
+                                assertThat(difference).isEqualTo(root(differences, "orders", 101));
+                                var location = comparisonValue.get("finding", Document.class).get("location", Document.class);
+                                assertThat(location.getList("fieldPath", String.class)).containsExactly("amount");
+                                assertThat(location.get("scope", Document.class).getList("ancestors", Document.class))
+                                        .singleElement().satisfies(member -> {
+                                            assertThat(member.getList("fieldPath", String.class)).containsExactly("items");
+                                            assertThat(member.getList("key", Document.class).getFirst()
+                                                    .getEmbedded(List.of("value", "unscaled"), String.class)).isEqualTo("11");
+                                        });
+                            } else if (rollup) {
                                 assertThat(comparisonValue.get("finding", Document.class).getEmbedded(List.of("location", "fieldPath"), List.class))
                                         .containsExactly("total");
                                 assertThat(difference.get("root", Document.class).toJson()).contains("102");
@@ -576,10 +692,37 @@ class NativeValidationPdkCountIT {
                     }
                     assertThat(sawValue).isEqualTo(method==ValidationMethod.FULL_COLUMN && !missingKey && !wrongParent);
                 }
+                }
                 NativeValidationFullJobIT.await(()->f.resources.snapshot().metadataFrames()==0&&f.resources.snapshot().processReserved().isEmpty());
             }
             assertThat(f.configuration.operatorValidationWritesEnabled()).isFalse();
         }
+    }
+
+    private static ValidationMemberResources.Unbound leaveExactNestReadSlots(NativeValidationOwnerReservationsIT.Fixture f,
+            ValidationRunSpec spec, String source, String target) {
+        f.raw.getDatabase(source).runCommand(new Document("profile", 2));
+        f.raw.getDatabase(target).runCommand(new Document("profile", 2));
+        int reads = NativeValidationOwnerReservations.executionBudget(spec, 1).reads();
+        int spare = f.resources.snapshot().data().capacity().reads() - reads;
+        try (var deniedSlot = f.resources.reserve(new ValidationLocalBudget.Amount(0, 0, 0, spare + 1), 0)) {
+            var request = new ValidationOwnerRouter.Request("flow", "task", f.task.generation(), 2, 1, "FULL",
+                    UUID.randomUUID(), UUID.randomUUID().toString());
+            var refusal = f.owners.reserve(request);
+            assertThat(refusal.outcome()).isEqualTo(ValidationOwnerRouter.Outcome.CAPACITY);
+            assertThat(refusal.reasonCode()).isEqualTo(ValidationError.VALUE_LIMIT_EXCEEDED.code());
+            assertThat(f.member.getJet().getJobs()).isEmpty();
+            assertThat(businessReads(f, source, "orders")).isZero();
+            assertThat(businessReads(f, source, "items")).isZero();
+            assertThat(businessReads(f, target, "orders")).isZero();
+        }
+        return f.resources.reserve(new ValidationLocalBudget.Amount(0, 0, 0, spare), 0);
+    }
+
+    private static long businessReads(NativeValidationOwnerReservationsIT.Fixture f, String database, String table) {
+        return f.raw.getDatabase(database).getCollection("system.profile").countDocuments(new Document("$or", List.of(
+                new Document("command.find", table), new Document("command.aggregate", table), new Document("command.count", table),
+                new Document("ns", database + "." + table).append("op", "getmore"))));
     }
 
     private static void assertNestMemberFinding(Document finding, String kind, String item) {

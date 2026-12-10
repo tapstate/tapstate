@@ -13,12 +13,14 @@ import static io.tapstate.app.ValidationOperatorProgram.ROW;
 
 /** Per-output tree over frozen physical sources. Each child opens its own bounded equality lookup. */
 final class ValidationNestedProgram {
+    static final long COUNT_SCRATCH_BYTES = 16L * 1024 * 1024;
     @FunctionalInterface interface Open {
         ValidationRowCursor read(ValidationOperatorBinding.Relation relation, ValidationKey key);
     }
     private final ValidationNestRelations.Plan plan;
     private final ValidationTaskSpec.Mapping mapping;
     private final ValidationStaticMap identity;
+    private final Optional<ValidationNestFilter> filter;
     private final Map<List<String>, ValidationNestTree.Contribution> contributions;
     private final Map<List<String>,ValidationOperatorBinding.Relation> paths = new HashMap<>();
 
@@ -27,6 +29,8 @@ final class ValidationNestedProgram {
         contributions = saved.nestContributions.getOrDefault(mapping.mappingId(), Map.of());
         var declaration = ValidationNestPreflight.declare(saved.mapping(mapping.mappingId()),mapping,saved.artifacts())
                 .orElseThrow(ValidationNestedProgram::invalid);
+        filter = declaration.filters().isEmpty() ? Optional.empty()
+                : Optional.of(ValidationNestFilter.compile(declaration.filters(), ValidationOperatorProgram.LIMITS.predicate()));
         var metadata = new HashMap<String,ValidationNestRelations.Metadata>();
         metadata.put(declaration.nest().root().from(),metadata(mapping.operator().source().physicalKey()));
         var prefixes = new HashMap<String,List<String>>();
@@ -55,17 +59,36 @@ final class ValidationNestedProgram {
 
     ValidationRootCheck check(ValidationObservation root, ValidationOrderedMerge.Pair pair, ValidationMethod method,
                               Clock clock, Runnable guard, Open open, Optional<ValidationFieldCheck.GeneratedId> generated) {
+        var source = key(mapping.operator().source().physicalKey());
+        var target = key(mapping.operator().target().physicalKey());
+        var tree = tree(root.run(), source, open, generated);
+        return tree.readOrdered(root, pair, method, clock, guard, (context,raw) -> row(mapping.source(), source, raw),
+                raw -> new ValidationRootReader.Target(raw, physical(mapping.target(), target, raw)));
+    }
+
+    java.util.function.ToLongFunction<ValidationValues.Row> count(ValidationRunIdentity run, String sourceReadId,
+            Clock clock, Runnable guard, Open open) {
+        var source = key(mapping.operator().source().physicalKey());
+        var tree = tree(run, source, open, Optional.empty());
+        return raw -> {
+            var physical = physical(mapping.source(), source, raw);
+            var observation = new ValidationObservation(run,
+                    new ValidationRoot(mapping.mappingId(), mapping.outputId(), physical.actualKey(), List.of()), 1);
+            return tree.countParticipation(observation, sourceReadId, raw, clock, guard,
+                    (context,parent) -> row(mapping.source(), source, parent)) ? 1 : 0;
+        };
+    }
+
+    private ValidationNestTree tree(ValidationRunIdentity run, ValidationKeyBinding source, Open open,
+            Optional<ValidationFieldCheck.GeneratedId> generated) {
         var bindings = new LinkedHashMap<List<String>, ValidationNestTree.Binding>();
         bind(plan.children(),bindings,open);
         if (bindings.size()!=paths.size()) throw invalid();
-        var source=key(mapping.operator().source().physicalKey());
-        var target=key(mapping.operator().target().physicalKey());
-        var tree=ValidationNestTree.forFull(new ValidationNestObjectProjection.Scope(root.run(),mapping.mappingId(),mapping.outputId()),
+        return ValidationNestTree.forFull(new ValidationNestObjectProjection.Scope(run,mapping.mappingId(),mapping.outputId()),
                 plan,new ValidationNestObjectProjection.RootKeys(source,source),bindings,
-                new ValidationNestTree.Limits(ROW, 16L*1024*1024, 64L*1024*1024,100000,256,4096,32,4096,
-                        new ValidationRootCheck.Limits(256L*1024,256,256,256,8)),Set.of("object","json","array"),String::equals,generated,contributions);
-        return tree.readOrdered(root,pair,method,clock,guard,(context,raw)->row(mapping.source(),source,raw),
-                raw->new ValidationRootReader.Target(raw,physical(mapping.target(),target,raw)));
+                new ValidationNestTree.Limits(ROW, COUNT_SCRATCH_BYTES, 64L*1024*1024,100000,256,4096,32,4096,
+                        new ValidationRootCheck.Limits(256L*1024,256,256,256,8)), Set.of("object","json","array"),
+                String::equals, generated, contributions, filter);
     }
 
     private void bind(List<ValidationNestRelations.Relation> children, Map<List<String>,ValidationNestTree.Binding> bindings, Open open) {

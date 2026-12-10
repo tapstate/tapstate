@@ -72,6 +72,7 @@ final class NativeValidationPdkPlans implements NativeValidationFullJob.Factory 
         private final java.util.concurrent.atomic.AtomicReference<ValidationReadHandle> scan = new java.util.concurrent.atomic.AtomicReference<>();
         private final java.util.concurrent.atomic.AtomicReference<ValidationReadHandle> child=new java.util.concurrent.atomic.AtomicReference<>();
         private final Map<String,ValidationReplay> replays=new HashMap<>();
+        private final Map<String,ValidationNestedProgram> nests = new HashMap<>();
         private final Set<ValidationReadHandle> unionReaders=java.util.concurrent.ConcurrentHashMap.newKeySet();
         private final AtomicBoolean reading=new AtomicBoolean();
         private volatile boolean closed;
@@ -85,6 +86,7 @@ final class NativeValidationPdkPlans implements NativeValidationFullJob.Factory 
                 int selected=index;var id=declarations.get(index).mapping().mappingId();
                 var mapping=declarations.get(index).mapping();
                 var output=saved.mapping(id);
+                if (ValidationSelectedDeclarations.nestRoute(output).size() > 1) nests.put(id, new ValidationNestedProgram(saved, mapping));
                 if(ValidationReplay.needed(output))replays.put(id,new ValidationReplay(output,
                         mapping.operator().source().physicalKey().stream().map(field->field.path().getFirst()).toList(),mapping.source().table(),this::require));
                 compiled.add(new ValidationCountScan.Mapping(id,guard->read(selected,true,guard),guard->read(selected,false,guard)));
@@ -166,7 +168,8 @@ final class NativeValidationPdkPlans implements NativeValidationFullJob.Factory 
                     if (side.strategy()==ValidationOperatorBinding.Strategy.ORDERED_SCAN)
                         return scan(resource,artifact,table,side,source?declared.mapping():null,source?replays.get(declared.mapping().mappingId()):null,source?programs.get(declared.mapping().mappingId()):null,
                                 source && saved.join(declared.mapping().mappingId())!=null ?
-                                        new ValidationJoinProgram(saved.join(declared.mapping().mappingId()),op):null,guard);
+                                        new ValidationJoinProgram(saved.join(declared.mapping().mappingId()),op):null,
+                                source ? nests.get(declared.mapping().mappingId()) : null, guard);
                 }
                 var connection = new ConnectionConfig(resource.id(), resource.connector(), resource.config());
                 // Charge the independent context and its work before any native initialization.
@@ -195,7 +198,8 @@ final class NativeValidationPdkPlans implements NativeValidationFullJob.Factory 
             }
         }
         private ValidationCountScan.Scalar scan(SourceResource resource, ConnectorRef artifact, ValidationTaskSpec.Table table,
-                ValidationOperatorBinding.Side side, ValidationTaskSpec.Mapping sourceMapping, ValidationReplay replay, ValidationLinearRules program, ValidationJoinProgram join, Runnable guard) {
+                ValidationOperatorBinding.Side side, ValidationTaskSpec.Mapping sourceMapping, ValidationReplay replay, ValidationLinearRules program, ValidationJoinProgram join,
+                ValidationNestedProgram nest, Runnable guard) {
             Runnable active=()->{require();guard.run();};
             active.run();
             var allocation=original.resources();
@@ -204,17 +208,21 @@ final class NativeValidationPdkPlans implements NativeValidationFullJob.Factory 
             var aggregate=sourceMapping==null?null:saved.aggregates.get(sourceMapping.mappingId());
             long bytes=NativeValidationPdkRows.rowReadBytes(artifact);
             var envelope=allocation.budget().envelope();
-            long related=join==null?0:artifacts.values().stream().mapToLong(NativeValidationPdkRows::rowReadBytes).max().orElse(0);
-            long required=Math.addExact(bytes,12L*1024*1024+related);
+            long related = join == null && nest == null ? 0
+                    : artifacts.values().stream().mapToLong(NativeValidationPdkRows::rowReadBytes).max().orElse(0);
+            long rootScratch = nest == null ? 0 : ValidationNestedProgram.COUNT_SCRATCH_BYTES;
+            long required = Math.addExact(bytes, 12L * 1024 * 1024 + related + rootScratch);
             if(required>envelope.bytes())allocation.growTo(new ValidationLocalBudget.Amount(required,
                     envelope.workers(),envelope.connections(),envelope.reads()),1);
-            try(var lease=allocation.budget().reserve(new ValidationLocalBudget.Amount(bytes,2,1,1))){
+            try(var lease=allocation.budget().reserve(new ValidationLocalBudget.Amount(bytes + rootScratch,2,1,1))){
                 var begin=clock.instant();
+                var readId = UUID.randomUUID().toString();
                 var handle=PdkValidationReads.scan(NativeValidationPdkRows.rowConnection(resource,artifact),artifact,
                         CanonicalHash.of(resource),table.table(),new PdkValidationReads.Binding(table.modelVersion(),table.codecBinding()),
-                        side.physicalKey(),aggregate!=null || replay!=null || program!=null || join!=null,active,allocation.queryExecutor(),allocation.decodeExecutor(),2,limits);
+                        side.physicalKey(),aggregate!=null || replay!=null || program!=null || join!=null || nest!=null,active,allocation.queryExecutor(),allocation.decodeExecutor(),2,limits);
                 scan.set(handle);
-                long total;
+                long total = 0;
+                var failure = new ValidationFailureLatch();
                 try(handle){
                     if(aggregate!=null){
                         var groups=new ValidationAggregateRows(handle,sourceMapping,aggregate,false,active);
@@ -225,6 +233,8 @@ final class NativeValidationPdkPlans implements NativeValidationFullJob.Factory 
                             try(var row=next.orElseThrow()){total=ValidationOperatorScan.add(total,1);}
                         }
                     }else if(replay!=null)total=ValidationOperatorScan.fold(handle,key,table.table(),active,row->replay.apply(row).size());
+                    else if (nest != null) total = ValidationOperatorScan.fold(handle, key, table.table(), active,
+                            nest.count(allocation.budget().identity(), readId, clock, active, (relation,parent) -> lookup(relation,parent,active)));
                     else if(join==null) total=ValidationOperatorScan.count(handle,key,program,table.table(),active);
                     else total=ValidationOperatorScan.fold(handle,key,table.table(),active,row->{
                         var result=join.evaluate(row,(relation,parent)->lookup(relation,parent,active),clock,active,false);
@@ -234,14 +244,25 @@ final class NativeValidationPdkPlans implements NativeValidationFullJob.Factory 
                             case INDETERMINATE -> throw invalid("countParticipation");
                         };
                     });
-                }finally{
-                    java.util.concurrent.CompletableFuture.allOf(handle.workersExited().toCompletableFuture(),
-                            handle.rowsReleased().toCompletableFuture(),PdkValidationReads.cleanupCompleted(handle).toCompletableFuture()).join();
-                    scan.compareAndSet(handle,null);
+                } catch (RuntimeException | Error failed) {
+                    failure.record(failed);
+                } finally {
+                    try {
+                        java.util.concurrent.CompletableFuture.allOf(handle.workersExited().toCompletableFuture(),
+                                handle.rowsReleased().toCompletableFuture(), PdkValidationReads.cleanupCompleted(handle).toCompletableFuture()).join();
+                    } catch (java.util.concurrent.CompletionException cleanup) {
+                        var cause = cleanup.getCause() == null ? cleanup : cleanup.getCause();
+                        if (!failure.record(cause)) ValidationFailureLatch.addContext(failure.get(), cause);
+                    } finally {
+                        scan.compareAndSet(handle, null);
+                    }
                 }
+                if (failure.get() instanceof Error fatal) throw fatal;
+                if (failure.get() instanceof RuntimeException failed) throw failed;
+                if (failure.get() != null) throw new java.util.concurrent.CompletionException(failure.get());
                 active.run();
                 return new ValidationCountScan.Scalar(table,total,new ValidationCheckEvent.ReadBoundary(
-                        UUID.randomUUID().toString(),"pdk-ordered-count-v1",begin,clock.instant()));
+                        readId,"pdk-ordered-count-v1",begin,clock.instant()));
             }
         }
         private io.tapstate.spi.store.ValidationRowCursor lookup(ValidationOperatorBinding.Relation relation, ValidationKey key, Runnable guard) {

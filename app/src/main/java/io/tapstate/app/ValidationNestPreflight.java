@@ -8,6 +8,7 @@ import io.tapstate.core.dsl.aggregate.RollupScope;
 import io.tapstate.core.dsl.aggregate.RollupSpec;
 import io.tapstate.core.dsl.aggregate.ValueType;
 import io.tapstate.runtime.engine.validation.ValidationNestTree;
+import io.tapstate.runtime.engine.validation.ValidationNestFilter;
 import io.tapstate.core.model.Embed;
 import io.tapstate.core.model.EmbedAs;
 import io.tapstate.core.model.Step;
@@ -31,7 +32,7 @@ import java.util.Optional;
 
 /** Resolves plain physical Nest inputs and checks each source-side relationship independently. */
 final class ValidationNestPreflight {
-    record Declaration(Step.Inline step, TransformBody.Nest nest, Map<String, ValidationTaskSpec.Table> inputs) {}
+    record Declaration(Step.Inline step, TransformBody.Nest nest, Map<String, ValidationTaskSpec.Table> inputs, List<Step.Inline> filters) {}
 
     record Inspection(ValidationRelationEvidence evidence, Map<List<String>, ValidationNestTree.Contribution> contributions) {}
 
@@ -43,16 +44,17 @@ final class ValidationNestPreflight {
 
     static Optional<Declaration> declare(ValidationDeclarations.Inspection output,
                                          ValidationTaskSpec.Mapping mapping, ArtifactStore artifacts) {
-        var selected=ValidationSelectedDeclarations.singleOperator(output);
-        if(selected.isEmpty()||!(selected.orElseThrow().body() instanceof TransformBody.Nest nest))return Optional.empty();
-        var step=selected.orElseThrow();
-        var resolved=ValidationSelectedDeclarations.physicalAliases(output,step,artifacts);
+        var route = ValidationSelectedDeclarations.nestRoute(output);
+        if (route.isEmpty()) return Optional.empty();
+        var step = route.getFirst();
+        var nest = (TransformBody.Nest) step.body();
+        var resolved = ValidationSelectedDeclarations.physicalAliases(output, step, route, artifacts);
         if(resolved.isEmpty())return Optional.empty();
         var inputs=resolved.orElseThrow();
         var root = inputs.get(nest.root().from());
         if (root == null || !root.sourceId().equals(mapping.source().sourceId())
                 || !root.table().equals(mapping.source().table())) return Optional.empty();
-        return Optional.of(new Declaration(step, nest, java.util.Collections.unmodifiableMap(inputs)));
+        return Optional.of(new Declaration(step, nest, java.util.Collections.unmodifiableMap(inputs), route.subList(1, route.size())));
     }
 
     static ValidationRelationEvidence declarations(Declaration declaration) {
@@ -107,6 +109,22 @@ final class ValidationNestPreflight {
         var root = models.get(plan.rootAlias());
         if (plan.rootKey().isEmpty() || !hasIdentity(root, plan.rootKey().orElseThrow())) findings.add(unverified(node, "root.key"));
         for (var relation : plan.children()) inspectRelation(node, relation, declaration.inputs(), observed, models, keys, relations, findings);
+        if (!declaration.filters().isEmpty()) {
+            try {
+                var program = ValidationNestFilter.compile(declaration.filters(), ValidationOperatorProgram.LIMITS.predicate());
+                var children = plan.children();
+                if (children.size() != 1 || children.getFirst().shape() != EmbedAs.ARRAY
+                        || !children.getFirst().children().isEmpty()
+                        || !program.childFields().keySet().equals(java.util.Set.of(children.getFirst().outputPath().orElseThrow()))
+                        || !program.accepts(root.fields().stream().map(field -> field.name()).toList(),
+                                models.get(children.getFirst().alias()).fields().stream().map(field -> field.name()).toList())) {
+                    findings.add(unverified(node, "nest.filterFields"));
+                }
+            } catch (TapstateException unsupported) {
+                if (unsupported.code() != ValidationError.RULE_UNSUPPORTED) throw unsupported;
+                findings.add(unverified(node, "nest.filterExpression"));
+            }
+        }
         var contributions = new LinkedHashMap<List<String>, ValidationNestTree.Contribution>();
         try {
             contributions(declaration.nest().root().embed(), List.of(), models, method, contributions);
