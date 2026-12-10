@@ -52,6 +52,14 @@ public final class DiagnosticProjection {
                 result.put(key, value);
             }
         }
+        if (source.containsKey("originalCode")) {
+            if (!(source.get("originalCode") instanceof String originalCode) || originalCode.isBlank()) return false;
+            result.put("originalCode", originalCode);
+        }
+        if (source.containsKey("artifactSha256")) {
+            if (!(source.get("artifactSha256") instanceof String sha) || !sha.matches("[0-9a-f]{64}")) return false;
+            result.put("artifactSha256", sha);
+        }
         Object codeSource = source.get(DiagnosticCodeSource.FIELD);
         if (result.containsKey("code") && DiagnosticCodeSource.isKnown(codeSource)) {
             result.put(DiagnosticCodeSource.FIELD, codeSource);
