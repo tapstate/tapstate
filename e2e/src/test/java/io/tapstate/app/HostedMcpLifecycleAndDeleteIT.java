@@ -14,6 +14,7 @@ import io.tapstate.core.common.JsonReader;
 import io.tapstate.core.common.JsonWriter;
 import io.tapstate.core.lifecycle.LifecycleError;
 import io.tapstate.core.model.SourceResource;
+import io.tapstate.e2e.Await;
 import io.tapstate.hostedmcp.HostedMcpCredentialVerifier;
 import io.tapstate.hostedmcp.HostedMcpTrust;
 import io.tapstate.spi.store.StorageBinding;
@@ -46,6 +47,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.jar.Attributes;
 import java.util.jar.JarEntry;
 import java.util.jar.JarOutputStream;
@@ -426,24 +428,25 @@ class HostedMcpLifecycleAndDeleteIT {
 
     private static void awaitState(
             HttpClient http, URI mcpUri, KeyPair keys, String clusterId, String pipelineId,
-            List<String> scopes, String expectedState)
-            throws Exception {
-        long deadline = System.nanoTime() + Duration.ofSeconds(30).toNanos();
-        String lastBody = "";
-        while (System.nanoTime() < deadline) {
-            HttpResponse<String> status = callTool(http, mcpUri, keys, clusterId,
-                    "pipeline_status", Map.of("id", pipelineId), scopes);
-            lastBody = status.body();
-            if (status.statusCode() == 200 && !isToolError(lastBody)) {
-                Map<String, Object> body = structuredContent(lastBody);
-                Object state = body.get("state");
-                if (expectedState.equals(state)) {
-                    return;
-                }
+            List<String> scopes, String expectedState) {
+        AtomicReference<String> lastBody = new AtomicReference<>("");
+        Await.until("pipeline " + pipelineId + " to reach " + expectedState, Duration.ofSeconds(30), () -> {
+            try {
+                HttpResponse<String> status = callTool(http, mcpUri, keys, clusterId,
+                        "pipeline_status", Map.of("id", pipelineId), scopes);
+                String body = status.body();
+                lastBody.set(body);
+                return status.statusCode() == 200
+                        && !isToolError(body)
+                        && expectedState.equals(structuredContent(body).get("state"));
+            } catch (IOException error) {
+                lastBody.set("IOException: " + error.getMessage());
+                return false;
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new AssertionError("Interrupted while awaiting " + expectedState, interrupted);
             }
-            Thread.sleep(200);
-        }
-        throw new AssertionError("Pipeline " + pipelineId + " did not reach " + expectedState + "; last=" + lastBody);
+        }, lastBody::get);
     }
 
     private static Path buildCloudSeedRelease(Path releaseRoot) throws Exception {
