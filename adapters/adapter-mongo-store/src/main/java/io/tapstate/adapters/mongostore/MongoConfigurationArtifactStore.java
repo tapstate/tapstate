@@ -1047,7 +1047,14 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
         // A reused Serve may introduce more Source ids after the first lookup.
         if (candidate.serve() instanceof io.tapstate.core.model.ServeBlock.Use) return Optional.empty();
         var ids = new java.util.LinkedHashSet<String>();
-        if (includePipeline) ids.add(candidate.id());
+        if (includePipeline) {
+            ids.add(candidate.id());
+            if (candidate.view() != null) {
+                // A managed View Store may have no author label and is not a declared dependency.
+                ids.add(io.tapstate.spi.store.StorageBinding.defaultSourceId(io.tapstate.spi.store.StorageBinding.Mode.OP));
+                ids.add(io.tapstate.spi.store.StorageBinding.defaultSourceId(io.tapstate.spi.store.StorageBinding.Mode.CLOUD));
+            }
+        }
         io.tapstate.core.dsl.ReferenceGraph.declaredReferences(candidate).forEach(edge -> ids.add(edge.id()));
         if (ids.size() > 128) return Optional.empty();
         return readSnapshot(session -> {

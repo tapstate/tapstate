@@ -1150,6 +1150,12 @@
     },
     {
       "module": "app",
+      "class": "io.tapstate.app.ResolveStoredViewStoreIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: L2 artifact publication and MongoDB store coordination. A Pipeline-only draft can reuse the bound Cloud View Store and prove that a same-name sync table in a different database is distinct."
+    },
+    {
+      "module": "app",
       "class": "io.tapstate.app.DraftModelSaveRefreshIT",
       "nightly": "feature",
       "reason": "R-FEATURE: L3 editable-model behavior spans a native save, background refresh, cache recovery, authenticated query and Jet preview. It asserts refreshed outputs and stable independent branches."
@@ -1591,6 +1597,12 @@
       "class": "io.tapstate.app.AnOnPremSrvViewsConnectionKeepsItsAuthenticationDatabaseIT",
       "nightly": "feature",
       "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. the_original_and_derived_connections_both_authenticate_against_admin"
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.app.OnPremMcpMongoBudgetIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: Extended integration contract for On-Prem HTTP MCP single-auth MongoDB command budget, audit writes, revocation, admin clamping, BrowserGrant mcpHttpEnabled, and kill switch. onPremHttpMcpReusesSingleAuthBudgetAuditsMutationsRevokesImmediatelyAndHonorsKillSwitch"
     },
     {
       "module": "e2e",
