@@ -30,6 +30,7 @@ import java.util.Set;
 import java.util.TreeSet;
 import java.util.function.BiFunction;
 import java.util.function.Function;
+import java.util.function.Supplier;
 
 /**
  * The control plane's three data-browser verbs: list a declared source's collections, report one
@@ -103,7 +104,7 @@ public final class DataBrowserService {
      */
     public List<DataBrowserCollection> collections(String sourceId) {
         ConnectionConfig config = connection(sourceId);
-        List<String> names = collectionsProbe.collections(config);
+        List<String> names = callProbe(config, () -> collectionsProbe.collections(config));
         Map<String, List<String>> discovered = discoveredFields(config.id());
         Map<String, ViewResource> declared = declaringViews();
         List<DataBrowserCollection> listed = new ArrayList<>(names.size());
@@ -171,19 +172,20 @@ public final class DataBrowserService {
     DataBrowserPreviewReport firstRow(SourceResource source, String collection) {
         var config = requireBrowsable(connection(source.id(), Optional.of(source)));
         requireHolds(config, source.id(), collection);
-        return DataBrowserPreviewReport.from(findProbe.find(config, new DataBrowserQuery(collection, null, null, 1)));
+        return DataBrowserPreviewReport.from(
+                callProbe(config, () -> findProbe.find(config, new DataBrowserQuery(collection, null, null, 1))));
     }
 
     DataBrowserStatsReport stats(SourceResource source, String collection) {
         var config = connection(source.id(), Optional.of(source));
         requireHolds(config, source.id(), collection);
-        return DataBrowserStatsReport.from(statsProbe.stats(config, collection));
+        return DataBrowserStatsReport.from(callProbe(config, () -> statsProbe.stats(config, collection)));
     }
 
     /** Reports what the connector knows about one of the source's collections. */
     public DataBrowserStatsReport stats(String sourceId, String collection) {
         ConnectionConfig config = requireCollection(sourceId, collection);
-        return DataBrowserStatsReport.from(statsProbe.stats(config, collection));
+        return DataBrowserStatsReport.from(callProbe(config, () -> statsProbe.stats(config, collection)));
     }
 
     /** The catalog shares target reads within one request, using the resolved connection as the key. */
@@ -253,7 +255,7 @@ public final class DataBrowserService {
                 filter == null ? null : filter.toPortRequest(),
                 sort == null ? null : sort.toPortRequest(),
                 bound);
-        return DataBrowserPreviewReport.from(findProbe.find(config, query));
+        return DataBrowserPreviewReport.from(callProbe(config, () -> findProbe.find(config, query)));
     }
 
     /**
@@ -344,11 +346,19 @@ public final class DataBrowserService {
     }
 
     private void requireHolds(ConnectionConfig config, String sourceId, String collection) {
-        if (!collectionsProbe.collections(config).contains(collection)) {
+        if (!callProbe(config, () -> collectionsProbe.collections(config)).contains(collection)) {
             throw new TapstateException(
                     DataBrowserError.UNKNOWN_COLLECTION,
                     Map.of("source", sourceId, "collection", collection),
                     null);
+        }
+    }
+
+    private static <T> T callProbe(ConnectionConfig config, Supplier<T> action) {
+        try {
+            return action.get();
+        } catch (TapstateException failure) {
+            throw ConnectionTestResultRedactor.redact(failure, SourceConnectionResolver.secretValuesFor(config));
         }
     }
 

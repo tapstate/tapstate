@@ -841,8 +841,9 @@ public final class McpOperationExecutor {
         }
         if (value instanceof Float || value instanceof Double) {
             double number = ((Number) value).doubleValue();
+            // Long.MAX_VALUE widens to 0x1.0p63d in IEEE 754; use exclusive upper bound so 2^63 never clamps.
             if (Double.isFinite(number) && number == Math.rint(number)
-                    && number >= Long.MIN_VALUE && number <= Long.MAX_VALUE) {
+                    && number >= -0x1.0p63d && number < 0x1.0p63d) {
                 return (long) number;
             }
         }

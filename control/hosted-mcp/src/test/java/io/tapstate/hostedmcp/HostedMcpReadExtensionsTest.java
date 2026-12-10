@@ -190,8 +190,11 @@ class HostedMcpReadExtensionsTest {
                 .isEqualTo("lifecycle.start-needs-confirmation");
         assertThat(startRefusal.path("structuredContent").path("startChecks").path("outcome").asString())
                 .isEqualTo("NEEDS_CONFIRMATION");
+        assertThat(startRefusal.path("structuredContent").path("startChecks").path("findings")).hasSize(1);
         assertThat(startRefusal.path("structuredContent").path("decisionsApplied")).hasSize(1);
-        assertThat(startRefusalResp.body()).doesNotContain("secret-extra-field");
+        assertThat(startRefusalResp.body())
+                .doesNotContain("secret-extra-field", "uri-leak-secret", "bearer-leak-secret",
+                        "leaked-extra-in-start-checks", "leaked-extra-in-decision");
 
         // Error from other write extensions is scrubbed to safe coded fields only (including stripping startChecks).
         byte[] writeErrBody = json.writeValueAsBytes(Map.of(
@@ -324,8 +327,21 @@ class HostedMcpReadExtensionsTest {
                             "code", "lifecycle.start-needs-confirmation",
                             "message", "Confirmation required before start",
                             "status", 409,
-                            "startChecks", Map.of("outcome", "NEEDS_CONFIRMATION", "contentHash", "a".repeat(64)),
-                            "decisionsApplied", List.of(Map.of("finding", "f1", "action", "keep")),
+                            "startChecks", Map.of(
+                                    "outcome", "NEEDS_CONFIRMATION",
+                                    "contentHash", "a".repeat(64),
+                                    "findings", List.of(Map.of(
+                                            "key", "target-not-empty/tgt/orders",
+                                            "check", "target-not-empty",
+                                            "params", Map.of(
+                                                    "rows", 42,
+                                                    "reason", "auth failed for mongodb://admin:uri-leak-secret@db.internal:27017/shop Authorization: Bearer bearer-leak-secret"),
+                                            "message", "Target probe failed: mongodb://admin:uri-leak-secret@db.internal:27017/shop")),
+                                    "rawSecret", "leaked-extra-in-start-checks"),
+                            "decisionsApplied", List.of(Map.of(
+                                    "finding", "f1",
+                                    "action", "keep",
+                                    "rawSecret", "leaked-extra-in-decision")),
                             "rawDetail", "secret-extra-field"));
                 }
                 if ("trigger-error".equals(arguments.get("id"))) {

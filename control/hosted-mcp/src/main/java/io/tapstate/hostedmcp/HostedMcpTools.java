@@ -2,6 +2,7 @@ package io.tapstate.hostedmcp;
 
 import io.modelcontextprotocol.server.McpStatelessServerFeatures.SyncToolSpecification;
 import io.modelcontextprotocol.spec.McpSchema;
+import io.tapstate.control.core.ConnectionTestResultRedactor;
 import io.tapstate.control.core.ControlApiSchema;
 import io.tapstate.control.core.ControlError;
 import io.tapstate.control.core.ControlOperations;
@@ -23,6 +24,10 @@ import java.util.stream.Collectors;
 /** Hosted MCP tool catalog projecting read, authoring, lifecycle, and deletion operations. */
 final class HostedMcpTools {
     static final String VERIFIED_REQUEST = HostedMcpTools.class.getName() + ".verified";
+    private static final Set<String> START_CHECK_FIELDS = Set.of(
+            "pipelineId", "intent", "contentHash", "evaluatedAt", "outcome", "plan", "findings");
+    private static final Set<String> DECISION_APPLIED_FIELDS = Set.of(
+            "finding", "action", "kind", "changes", "contentHash");
 
     private static final List<Operation> FULL_OPERATIONS = List.of(
             ControlOperations.SOURCE_LIST,
@@ -228,23 +233,64 @@ final class HostedMcpTools {
         Object code = errorBody.get("code");
         safe.put("code", code instanceof String text && !text.isBlank() ? text : McpSchema.ErrorCodes.INTERNAL_ERROR);
         if (errorBody.get("message") instanceof String message && !message.isBlank()) {
-            safe.put("message", message);
+            safe.put("message", ConnectionTestResultRedactor.redactDiagnosticText(message));
         }
         if (errorBody.get("solution") instanceof String solution && !solution.isBlank()) {
-            safe.put("solution", solution);
+            safe.put("solution", ConnectionTestResultRedactor.redactDiagnosticText(solution));
         }
         if (errorBody.get("status") instanceof Number status) {
             safe.put("status", status);
         }
         if (operation == ControlOperations.PIPELINE_START) {
             if (errorBody.get("startChecks") instanceof Map<?, ?> startChecks) {
-                safe.put("startChecks", startChecks);
+                safe.put("startChecks", sanitizeAllowedMap(startChecks, START_CHECK_FIELDS));
             }
             if (errorBody.get("decisionsApplied") instanceof List<?> decisionsApplied) {
-                safe.put("decisionsApplied", decisionsApplied);
+                safe.put("decisionsApplied", sanitizeDecisionsApplied(decisionsApplied));
             }
         }
         return safe;
+    }
+
+    private static Map<String, Object> sanitizeAllowedMap(Map<?, ?> source, Set<String> allowedFields) {
+        Map<String, Object> clean = new LinkedHashMap<>();
+        source.forEach((key, value) -> {
+            if (key instanceof String name && allowedFields.contains(name)) {
+                clean.put(name, redactStructure(value));
+            }
+        });
+        return clean;
+    }
+
+    private static List<Object> sanitizeDecisionsApplied(List<?> decisions) {
+        List<Object> clean = new ArrayList<>(decisions.size());
+        for (Object item : decisions) {
+            if (item instanceof Map<?, ?> map) {
+                clean.add(sanitizeAllowedMap(map, DECISION_APPLIED_FIELDS));
+            }
+        }
+        return clean;
+    }
+
+    private static Object redactStructure(Object value) {
+        if (value instanceof String text) {
+            return ConnectionTestResultRedactor.redactDiagnosticText(text);
+        }
+        if (value instanceof Map<?, ?> map) {
+            Map<String, Object> clean = new LinkedHashMap<>();
+            map.forEach((key, child) -> clean.put(
+                    ConnectionTestResultRedactor.redactDiagnosticText(String.valueOf(key)),
+                    redactStructure(child)));
+            return clean;
+        }
+        if (value instanceof List<?> list) {
+            List<Object> clean = new ArrayList<>(list.size());
+            for (Object item : list) {
+                clean.add(redactStructure(item));
+            }
+            return clean;
+        }
+        return value;
     }
 
     private static McpSchema.CallToolResult result(Object body, boolean error) {

@@ -1625,11 +1625,21 @@ class McpOperationExecutorTest {
                     .containsEntry("kind", "pipeline-draft")
                     .containsEntry("expectedRevision", 4L);
 
-            // Integral double revisions are also accepted cleanly.
+            // Integral double revisions (including largest representable double < 2^63) and Long.MAX_VALUE are accepted.
             McpResult draftDouble = executor.execute(ControlOperations.PIPELINE_DRAFT_DELETE,
                     Map.of("pipelineId", "orders_pipe", "expectedRevision", 5.0d));
             assertThat(draftDouble.error()).isFalse();
             assertThat(draftDouble.body()).containsEntry("expectedRevision", 5L);
+
+            McpResult draftMaxExactDouble = executor.execute(ControlOperations.PIPELINE_DRAFT_DELETE,
+                    Map.of("pipelineId", "orders_pipe", "expectedRevision", 0x1.fffffffffffffp62d));
+            assertThat(draftMaxExactDouble.error()).isFalse();
+            assertThat(draftMaxExactDouble.body()).containsEntry("expectedRevision", (long) 0x1.fffffffffffffp62d);
+
+            McpResult draftMaxLong = executor.execute(ControlOperations.PIPELINE_DRAFT_DELETE,
+                    Map.of("pipelineId", "orders_pipe", "expectedRevision", Long.MAX_VALUE));
+            assertThat(draftMaxLong.error()).isFalse();
+            assertThat(draftMaxLong.body()).containsEntry("expectedRevision", Long.MAX_VALUE);
 
             assertThat(requests).containsExactly(
                     "DELETE /api/sources/orders_src If-Match=\"" + hash + "\" If-Draft-Match=null",
@@ -1637,7 +1647,9 @@ class McpOperationExecutorTest {
                     "DELETE /api/pipelines/orders_pipe If-Match=\"" + hash + "\" If-Draft-Match=\"none\"",
                     "DELETE /api/pipelines/orders_pipe If-Match=\"" + hash + "\" If-Draft-Match=\"none\"",
                     "DELETE /api/pipelines/orders_pipe/draft If-Match=\"4\" If-Draft-Match=null",
-                    "DELETE /api/pipelines/orders_pipe/draft If-Match=\"5\" If-Draft-Match=null");
+                    "DELETE /api/pipelines/orders_pipe/draft If-Match=\"5\" If-Draft-Match=null",
+                    "DELETE /api/pipelines/orders_pipe/draft If-Match=\"" + ((long) 0x1.fffffffffffffp62d) + "\" If-Draft-Match=null",
+                    "DELETE /api/pipelines/orders_pipe/draft If-Match=\"" + Long.MAX_VALUE + "\" If-Draft-Match=null");
 
             // 5. Coded conflict / in-use / not-found errors from server propagate cleanly as isError=true.
             nextStatus.set(412);
@@ -1676,6 +1688,8 @@ class McpOperationExecutorTest {
                     Map.entry(ControlOperations.PIPELINE_DELETE, Map.of("id", "orders_pipe", "expectedContentHash", hash, "expectedDraftRevision", 0)),
                     Map.entry(ControlOperations.PIPELINE_DELETE, Map.of("id", "orders_pipe", "expectedContentHash", hash, "expectedDraftRevision", "2")),
                     Map.entry(ControlOperations.PIPELINE_DELETE, Map.of("id", "orders_pipe", "expectedContentHash", hash, "expectedDraftRevision", 1.5d)),
+                    Map.entry(ControlOperations.PIPELINE_DELETE, Map.of("id", "orders_pipe", "expectedContentHash", hash, "expectedDraftRevision", 0x1.0p63d)),
+                    Map.entry(ControlOperations.PIPELINE_DELETE, Map.of("id", "orders_pipe", "expectedContentHash", hash, "expectedDraftRevision", 0x1.0p63f)),
                     Map.entry(ControlOperations.PIPELINE_DELETE, Map.of("id", "orders_pipe", "expectedContentHash", hash,
                             "expectedDraftRevision", java.math.BigInteger.TEN.pow(30))),
                     Map.entry(ControlOperations.PIPELINE_DELETE, Map.of("id", "orders_pipe", "expectedContentHash", hash,
@@ -1684,6 +1698,7 @@ class McpOperationExecutorTest {
                     Map.entry(ControlOperations.PIPELINE_DRAFT_DELETE, Map.of("pipelineId", "orders_pipe", "expectedRevision", 0)),
                     Map.entry(ControlOperations.PIPELINE_DRAFT_DELETE, Map.of("pipelineId", "orders_pipe", "expectedRevision", -2)),
                     Map.entry(ControlOperations.PIPELINE_DRAFT_DELETE, Map.of("pipelineId", "orders_pipe", "expectedRevision", "2")),
+                    Map.entry(ControlOperations.PIPELINE_DRAFT_DELETE, Map.of("pipelineId", "orders_pipe", "expectedRevision", 0x1.0p63d)),
                     Map.entry(ControlOperations.PIPELINE_DRAFT_DELETE, Map.of("pipelineId", "orders_pipe", "expectedRevision", 1, "extra", true)))) {
                 McpResult refused = executor.execute(bad.getKey(), bad.getValue());
                 assertThat(refused.error()).as("%s %s", bad.getKey().id(), bad.getValue()).isTrue();

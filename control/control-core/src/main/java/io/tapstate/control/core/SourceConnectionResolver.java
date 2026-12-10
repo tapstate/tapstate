@@ -119,6 +119,11 @@ public final class SourceConnectionResolver {
         return resolveWithSecrets(connectionId, connectorId, settings).config();
     }
 
+    static List<String> secretValuesFor(ConnectionConfig config) {
+        Objects.requireNonNull(config, "config");
+        return secretValues(secretPaths(TapstateCatalog.load(), config.connectorId()), config.settings());
+    }
+
     private static List<Path> secretPaths(TapstateCatalog catalog, String connectorId) {
         try {
             ConnectorCatalogEntry connector = catalog.byId(connectorId);
