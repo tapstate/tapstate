@@ -136,10 +136,12 @@ class HostedMcpDraftAuthoringIT {
                 List<Map<String, Object>> listedWriteTools = (List<Map<String, Object>>)
                         ((Map<?, ?>) ((Map<?, ?>) JsonReader.parse(writeToolsList.body())).get("result")).get("tools");
                 assertThat(listedWriteTools).extracting(tool -> (String) tool.get("name"))
-                        .contains("source_create", "source_update", "source_discover_schema", "connection_test",
-                                "pipeline_draft_create", "pipeline_draft_replace", "pipeline_draft_publish")
-                        .doesNotContain("source_profile_list",
-                                "pipeline_start", "pipeline_stop", "pipeline_pause", "pipeline_resume", "artifact_apply");
+                        .contains("source_create", "source_update", "source_delete", "source_discover_schema",
+                                "connection_test",
+                                "pipeline_draft_create", "pipeline_draft_replace", "pipeline_draft_publish",
+                                "pipeline_draft_delete", "pipeline_delete",
+                                "pipeline_start", "pipeline_stop", "pipeline_pause", "pipeline_resume")
+                        .doesNotContain("source_profile_list", "artifact_apply", "artifact_delete");
 
                 Map<String, Object> directConfig = Map.of(
                         "host", SECRET_HOST,

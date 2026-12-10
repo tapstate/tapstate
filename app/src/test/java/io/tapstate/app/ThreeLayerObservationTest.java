@@ -172,6 +172,93 @@ class ThreeLayerObservationTest {
     }
 
     @ParameterizedTest @ValueSource(booleans = {false, true})
+    void retiringPipelineProjectsStoppedStatusForResumeWithoutOpeningCache(boolean previouslyPrepared) {
+        var f = new Fixture();
+        var retiringMapping = new PipelineStateMapping("pipeline", 1, PipelineStateMapping.Phase.RETIRING, "delete-op");
+        f.mapping.set(retiringMapping);
+        var node = new WorkloadClaimFence(
+                new WorkloadClaimKey("cluster", WorkloadClaimType.NODE_SESSION, "node-1"),
+                new WorkloadOwner("node-1", "boot-1"), 1, 0, 1);
+        var preparation = previouslyPrepared
+                ? new PipelinePreparation("pipeline", 1, PipelinePreparation.Phase.COMPLETE, f.scope, UUID.randomUUID().toString(), node)
+                : new PipelinePreparation("pipeline", 1, PipelinePreparation.Phase.UNASSIGNED, null, null, null);
+        var desired = new DesiredState("pipeline", PipelineState.STOPPED, "hash", false);
+        var retiringHeader = new MongoConfigurationDomain.PipelineDisplayHeader(retiringMapping, preparation,
+                Optional.of(desired), Optional.empty(), false);
+        var ids = List.of("pipeline");
+        when(f.configuration.pipelineDisplayHeadersBeforeCache(eq(ids), any(CacheBusinessScope.class)))
+                .thenReturn(Map.of("pipeline", retiringHeader));
+        when(f.configuration.pipelineDisplayHeaders(ids, false))
+                .thenReturn(Map.of("pipeline", retiringHeader));
+        var memory = new InMemoryStorePort();
+        memory.artifacts().save(new PipelineResource("pipeline", null, List.of(), null, null, null, null, null));
+        var artifacts = new ArtifactQueryService(memory.artifacts());
+        var observations = new PipelineObservationQueryService(artifacts, f.port.observations());
+        var catalog = new PipelineCatalogService(artifacts, new PipelineDraftService(mock(PipelineDraftStore.class)),
+                observations, f.port);
+
+        var detail = catalog.find("pipeline").orElseThrow();
+        assertThat(detail.status().state()).isEqualTo(PipelineCatalogItem.DisplayState.STOPPED);
+        assertThat(detail.status().displayState()).isEqualTo(PipelineCatalogItem.UiState.STOPPED);
+        assertThat(detail.status().desiredState()).isEqualTo(PipelineState.STOPPED);
+        assertThat(detail.status().observedState()).isNull();
+        assertThat(detail.status().stopState()).isNull();
+        assertThat(detail.status().failure()).isNull();
+        assertThat(catalog.list()).containsExactly(detail);
+        assertThat(observations.findStatusWithPlan(detail)).isEmpty();
+        assertThat(f.port.observations().readAll(ids)).isEmpty();
+        verifyNoInteractions(f.cache);
+    }
+
+    @Test void mixedCatalogPageProjectsRetiringAsStoppedWithoutReadingItsCacheScope() {
+        var f = new Fixture();
+        var node = new WorkloadClaimFence(
+                new WorkloadClaimKey("cluster", WorkloadClaimType.NODE_SESSION, "node-1"),
+                new WorkloadOwner("node-1", "boot-1"), 1, 0, 1);
+        var activeScope = new PipelineIntentScope("cluster", 1, "cache", "active", 1);
+        var retiringScope = new PipelineIntentScope("cluster", 1, "cache", "retiring", 1);
+        var activeMapping = new PipelineStateMapping("active", 1, PipelineStateMapping.Phase.ACTIVE, null);
+        var retiringMapping = new PipelineStateMapping("retiring", 1, PipelineStateMapping.Phase.RETIRING, "delete-op");
+        var activePrep = new PipelinePreparation("active", 1, PipelinePreparation.Phase.COMPLETE,
+                activeScope, UUID.randomUUID().toString(), node);
+        var retiringPrep = new PipelinePreparation("retiring", 1, PipelinePreparation.Phase.COMPLETE,
+                retiringScope, UUID.randomUUID().toString(), node);
+        var page = List.of("active", "retiring");
+        var before = Map.of(
+                "active", new MongoConfigurationDomain.PipelineDisplayHeader(activeMapping, activePrep,
+                        Optional.empty(), Optional.empty(), false),
+                "retiring", new MongoConfigurationDomain.PipelineDisplayHeader(retiringMapping, retiringPrep,
+                        Optional.empty(), Optional.empty(), false));
+        var after = Map.of(
+                "active", new MongoConfigurationDomain.PipelineDisplayHeader(activeMapping, activePrep,
+                        Optional.of(new DesiredState("active", PipelineState.RUNNING, "hash")), Optional.empty(), false),
+                "retiring", new MongoConfigurationDomain.PipelineDisplayHeader(retiringMapping, retiringPrep,
+                        Optional.of(new DesiredState("retiring", PipelineState.STOPPED, "hash")), Optional.empty(), false));
+        when(f.configuration.pipelineDisplayHeadersBeforeCache(eq(page), any(CacheBusinessScope.class))).thenReturn(before);
+        when(f.configuration.pipelineDisplayHeadersAfterCache(page, List.of("active"), before)).thenReturn(after);
+        var activeObserved = new Observation("active", PipelineState.RUNNING, Map.of(), Map.of(), Map.of(), null, Instant.EPOCH);
+        when(f.cache.pipelineObservationBatch(eq(List.of(activeScope)), any(), eq(true))).thenReturn(Map.of(
+                "active", new MongoCacheDomain.PipelineObservationReading(Optional.of(activeObserved), false, PipelineState.RUNNING)));
+
+        var memory = new InMemoryStorePort();
+        memory.artifacts().save(new PipelineResource("active", null, List.of(), null, null, null, null, null));
+        memory.artifacts().save(new PipelineResource("retiring", null, List.of(), null, null, null, null, null));
+        var artifacts = new ArtifactQueryService(memory.artifacts());
+        var catalog = new PipelineCatalogService(artifacts, new PipelineDraftService(mock(PipelineDraftStore.class)),
+                new PipelineObservationQueryService(artifacts, f.port.observations()), f.port);
+
+        var items = catalog.list();
+        var byId = items.stream().collect(java.util.stream.Collectors.toMap(PipelineCatalogItem::id, item -> item));
+        assertThat(byId.get("active").status().displayState()).isEqualTo(PipelineCatalogItem.UiState.RUNNING);
+        assertThat(byId.get("retiring").status().state()).isEqualTo(PipelineCatalogItem.DisplayState.STOPPED);
+        assertThat(byId.get("retiring").status().displayState()).isEqualTo(PipelineCatalogItem.UiState.STOPPED);
+        assertThat(byId.get("retiring").status().stopState()).isNull();
+        assertThat(byId.get("retiring").status().observedState()).isNull();
+        verify(f.cache).pipelineObservationBatch(eq(List.of(activeScope)), any(), eq(true));
+        verifyNoMoreInteractions(f.cache);
+    }
+
+    @ParameterizedTest @ValueSource(booleans = {false, true})
     void anAbsentPipelineReportsUnknownWithoutOpeningRetainedCacheState(boolean retired) {
         var f = new Fixture();
         f.mapping.set(retired ? new PipelineStateMapping("pipeline", 1, PipelineStateMapping.Phase.RETIRED, "delete") : null);
