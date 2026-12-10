@@ -673,6 +673,7 @@
           "mongo_version": "7.0.50",
           "pre_images": true,
           "replica_set": "docker-rs",
+          "source_pacing_protocol": "mongo-source-paced-bulk-v1",
           "string_base_lengths": {
             "records": 82
           },
@@ -684,15 +685,15 @@
         },
         "environment": "ubuntu-24.04-x64-op"
       },
-      "lag_events_per_input": 3061,
-      "recovery_ms": 13092,
+      "lag_events_per_input": 3139,
+      "recovery_ms": 15440,
       "reference": {
-        "code_sha": "774f54d497e729fcb7c4fe47f6c35752cbf8cdaf",
+        "code_sha": "3db00d1e7e600b71796f83db8780eb6396cce5bd",
         "github_attempt": {
           "attempt": 1,
-          "run_id": 48313067638
+          "run_id": 48508544419
         },
-        "manifest_sha256": "c4c387d9fca86fd4b31e529ef32e53fdcd244110f22d0911b3d6768db7ab392d"
+        "manifest_sha256": "33c985d8834bd9db1cff574e13ab3105b1a1e0a6522907bc28f1e3e891138dab"
       }
     },
     "js.live.basic.standard@2/single/dcf1f65bb601ca1ba15f503447162e952ca65c1356ef3bc4d2bb48ed69b3620d": {

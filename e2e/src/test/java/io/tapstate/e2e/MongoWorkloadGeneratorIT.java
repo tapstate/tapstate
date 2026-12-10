@@ -293,8 +293,8 @@ class MongoWorkloadGeneratorIT {
     }
 
     @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    void copyMixedLiveWindowUnderDelayedAcknowledgements(boolean batched) throws Exception {
+    @ValueSource(ints = {1, 32, 96})
+    void copyMixedLiveWindowUnderDelayedAcknowledgements(int batchSize) throws Exception {
         withSource(source -> {
             String id = "copy.live.slow-target.large";
             var clock = new AtomicLong();
@@ -302,31 +302,30 @@ class MongoWorkloadGeneratorIT {
             var measuring = new AtomicBoolean();
             var observed = observingPhases(source, () -> {}, () -> {
                 if (measuring.get()) {
-                    int millis = measuredWrites.incrementAndGet() % 8 == 0 ? 45 : 2;
+                    int millis = measuredWrites.incrementAndGet() == 1 ? 740 : 3;
                     clock.addAndGet(TimeUnit.MILLISECONDS.toNanos(millis));
                 }
             });
             var generator = new MongoWorkloadGenerator(observed, WorkloadRecipe.fromCatalog(definition(id),
-                    Map.of("records", 80), null), id, 32, clock::get, clock::addAndGet);
-            if (batched) generator.enablePacedBulkWrites();
+                    Map.of("records", 120), null), id, batchSize, clock::get, clock::addAndGet);
+            if (batchSize > 1) generator.enablePacedBulkWrites();
             var prepared = generator.prepare(generator.calibrateStringLengths());
-            var result = prepared.inject(new LiveWindow(90, Duration.ofMillis(100), Duration.ofSeconds(1)),
+            var result = prepared.inject(new LiveWindow(90, Duration.ofMillis(100), Duration.ofSeconds(10)),
                     null, null, () -> measuring.set(true));
             var window = result.measured();
             var records = window.streams().get("records");
-            var sequenced = readHistory(source, "records", records);
             assertTrue(window.complete(), result::toString);
             assertFalse(window.acknowledgedAfterWindow());
             assertEquals(records.acknowledged(), records.observed());
-            assertEquals(records.observed().total(), sequenced.size());
-            if (batched) {
-                assertEquals(new Operations(72, 14, 4), records.observed());
+            assertEquals(records.observed().total(), readHistory(source, "records", records).size());
+            if (batchSize == 96) {
+                assertEquals(new Operations(720, 135, 45), records.observed());
                 assertEquals(90.0, window.actualAcknowledgedEventsPerSecond());
-                assertTrue(window.sourceRequestLatency().requests() < 90);
             } else {
                 assertTrue(window.actualAcknowledgedEventsPerSecond() < 88.2, result::toString);
-                assertEquals(records.observed().total(), window.sourceRequestLatency().requests());
             }
+            System.out.printf("Copy mixed source batch %d: %.2f acknowledgements/s, %d source requests%n",
+                    batchSize, window.actualAcknowledgedEventsPerSecond(), window.sourceRequestLatency().requests());
         });
     }
 

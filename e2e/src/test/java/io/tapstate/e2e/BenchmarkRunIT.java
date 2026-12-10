@@ -48,10 +48,11 @@ class BenchmarkRunIT {
     private static final String PIPELINE = "perf_copy";
     private static final String RECORDS = "records";
     private static final String HANDOFF = "copy.live.handoff.standard";
+    private static final String SLOW_TARGET = "copy.live.slow-target.large";
     private static final int HANDOFF_WRITE_HOLD_MILLIS = 30_000;
     private static final String DUMMY = "dummy_orders";
     private static final java.util.Set<String> PACED_BULK_CASES = java.util.Set.of(
-            "copy.live.slow-target.large", "join.live.steady-state.standard", "js.backlog.basic.standard",
+            SLOW_TARGET, "join.live.steady-state.standard", "js.backlog.basic.standard",
             "map.live.basic.standard", "union.live.basic.standard");
     private static final ObjectMapper JSON = new ObjectMapper();
 
@@ -481,9 +482,10 @@ class BenchmarkRunIT {
             var rowCounts = operators == null ? Map.of(RECORDS, number(entry, "rows")) : operators.rows;
             var recipe = WorkloadRecipe.fromCatalog(definition, rowCounts, operators == null ? null : operators.fanout);
             evidence.result.put("effective_input_rows", rowCounts);
-            var generator = new MongoWorkloadGenerator(sourceDb, recipe, text(evidence.request, "run_id"), 32);
-            boolean pacedBulk = text(entry, "scale").equals("formal")
-                    && PACED_BULK_CASES.contains(text(definition, "id"));
+            String caseId = text(definition, "id");
+            boolean pacedBulk = text(entry, "scale").equals("formal") && PACED_BULK_CASES.contains(caseId);
+            int batchSize = pacedBulk && caseId.equals(SLOW_TARGET) ? 96 : 32;
+            var generator = new MongoWorkloadGenerator(sourceDb, recipe, text(evidence.request, "run_id"), batchSize);
             if (pacedBulk) generator.enablePacedBulkWrites();
             if (Boolean.getBoolean("tapstate.benchmarks.cdc-pacing-trace")) {
                 evidence.result.put("source_pacing_trace", generator.pacingTrace());

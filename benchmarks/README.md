@@ -158,10 +158,10 @@ has 352,704 source rows including 11,328 customer roots. Both wide NEST fanout
 arms have 7,500 roots, with four or sixteen children per root.
 
 Each formal CDC recipe specifies one source rate and one scoring duration.
-Copy slow-target, Join steady-state, Map live, and Union live use ordered source
-batches of up to 32 changes per input at that rate. Both Copy arms use the same
-pacing protocol. Union alternates input batches under one rate limit and keeps
-its configured share per input.
+Both Copy slow-target arms use ordered source batches of up to 96 changes at
+that rate. Join steady-state, Map live, and Union live use ordered batches of up
+to 32 changes per input. Union alternates input batches under one rate limiter
+and keeps its configured share per input.
 Formal backlog cases use the warm-up duration to inject while the pipeline is
 stopped, then resume and continue at the configured rate. The JavaScript backlog
 case uses the same ordered source batching after the pipeline resumes. The
