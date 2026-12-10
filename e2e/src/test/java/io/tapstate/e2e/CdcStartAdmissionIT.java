@@ -701,6 +701,69 @@ class CdcStartAdmissionIT {
         }
     }
 
+    @Test
+    void aSingleWriterReportsTheMissingOldMatchKeyAfterAdmittingCdc(@TempDir Path directory) throws Exception {
+        String recording = "tapstate.test.cdc-admission." + UUID.randomUUID();
+        String flow = "single_writer";
+        var args = List.of("--" + ServerHandle.ALSO_ACCEPT_IDS_SETTING + "=" + CONNECTOR);
+        try (var storage = PreparedNativeStore.create()) {
+            MongoConfigurationDomain.enableStartAdmission(new MongoConnectionSettings(storage.configurationUri(), null,
+                    Duration.ofSeconds(5)), storage.clusterId());
+            try (var server = InProcessServer.startPrepared(storage, args);
+                    var target = MongoClients.create(storage.masterUri());
+                    var cache = MongoClients.create(storage.cacheUri())) {
+                var control = new ControlPlane(server.baseUrl());
+                storage.loginAndAwaitBusiness(control);
+                control.registerConnector(CONNECTOR, Files.readAllBytes(connectorJar(directory)));
+                control.registerConnector("mongodb", ConnectorJars.bytesFor("mongodb"));
+                var resources = new LinkedHashMap<String, String>();
+                resources.put("source.tap.yml", endpoint("source_unknown", "UNKNOWN", recording, false));
+                resources.put("target.tap.yml", target(storage));
+                control.apply(resources);
+                control.discoverSchema("source_unknown", CONNECTOR, sourceConfig("UNKNOWN", recording));
+                var rows = target.getDatabase(storage.masterDatabase()).getCollection(TABLE);
+                rows.createIndex(new Document("id", 1), new com.mongodb.client.model.IndexOptions().unique(true));
+                resources.put("pipeline.tap.yml", """
+                        version: tapstate/v1
+                        kind: pipeline
+                        id: single_writer
+                        source: [{ id: source_unknown, srs: false }]
+                        settings: { read_mode: cdc_only }
+                        serve:
+                          from: orders
+                          sync:
+                            - { id: output, source: target, write_mode: upsert, match_fields: [id], execution: { parallelism: 1 } }
+                        """);
+                control.apply(resources);
+                System.setProperty(recording + ".allowReader", "true");
+                System.setProperty(recording + ".seedOne", "true");
+                var start = control.start(flow, List.of(), null);
+                assertThat(start.status()).as("START report: %s", start.body()).isEqualTo(200);
+                assertThat(start.findings()).anySatisfy(row -> assertThat(row)
+                        .containsEntry("behavior", "WARN").containsEntry("code", StartCheckCode.CDC_BEFORE_IMAGE_UNVERIFIED.code()));
+                var database = cache.getDatabase(storage.cacheDatabase());
+                Await.until("safe INSERT to reach the target", Duration.ofSeconds(40),
+                        () -> rows.countDocuments(new Document("id", "seed-order")) == 1, () -> control.logs(flow));
+                var confirmed = Await.answered("the safe INSERT to be acknowledged", Duration.ofSeconds(30),
+                        () -> storedConfirmation(database, false));
+                System.setProperty(recording + ".missingOldKey", "true");
+                var failure = Await.answered("the writer to report the missing previous key", Duration.ofSeconds(30),
+                        () -> control.failure(flow));
+                assertThat(failure.code()).isEqualTo(io.tapstate.runtime.engine.EngineError.ROUTING_KEY_MISSING.code());
+                assertThat(failure.params()).containsEntry("node", "serve.output")
+                        .containsEntry("stream", TABLE).containsEntry("columns", "id");
+                var report = (Map<?, ?>) control.pipelineStatus(flow).get("failure");
+                assertThat(report.get("solution")).asString().contains("key in both images, even with one writer");
+                assertThat(storedConfirmation(database, false)).contains(confirmed);
+                assertThat(rows.find(new Document("id", "seed-order")).first()).containsEntry("items", List.of("one"));
+            }
+        } finally {
+            for (String suffix : List.of(".probe", ".reader", ".allowReader", ".seedOne", ".missingOldKey", ".teardown")) {
+                System.clearProperty(recording + suffix);
+            }
+        }
+    }
+
     private static Optional<List<Object>> storedConfirmation(MongoDatabase database, boolean shared) {
         var collection = shared ? SystemCollections.CACHE_SRS_CONSUMER_OFFSETS : SystemCollections.DIRECT_CHANNEL_OFFSETS;
         var cursors = collection.on(database).find().into(new ArrayList<>());
