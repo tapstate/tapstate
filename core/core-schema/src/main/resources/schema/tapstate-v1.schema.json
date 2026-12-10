@@ -1291,6 +1291,11 @@
             }
           }
         },
+        "create_match_index": {
+          "description": "When true, create a matching index on the target write key during target preparation (unique when the key is proven unique, non-unique otherwise).",
+          "type": "boolean",
+          "default": false
+        },
         "internal_fields": {
           "description": "Whether this target receives the product-added row field that marks, for example, a stale aggregate row.",
           "$ref": "#/$defs/InternalFields",
@@ -1312,6 +1317,16 @@
               {
                 "required": [
                   "match_fields_by_table"
+                ]
+              },
+              {
+                "properties": {
+                  "create_match_index": {
+                    "const": true
+                  }
+                },
+                "required": [
+                  "create_match_index"
                 ]
               }
             ]

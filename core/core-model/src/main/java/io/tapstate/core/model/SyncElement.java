@@ -41,33 +41,43 @@ public record SyncElement(
         @Doc(value = "Ordered target match fields by final physical table name; overrides match_fields for that table.",
                 key = "match_fields_by_table")
         Map<String, List<String>> matchFieldsByTable,
+        @Doc(value = "When true, create a matching index on the target write key during target preparation (unique when the key is proven unique, non-unique otherwise).",
+                key = "create_match_index", def = "false")
+        Boolean createMatchIndex,
         @Doc(value = "Whether this target receives the product-added row field that marks, for example, a stale aggregate row.",
                 def = "deliver")
         InternalFields internalFields) {
 
     public SyncElement(String id, String source, WriteMode writeMode, RenameSpec rename, DdlPolicy ddl) {
-        this(id, source, writeMode, rename, ddl, null, null, null, null, null);
+        this(id, source, writeMode, rename, ddl, null, null, null, null, null, null);
     }
 
     public SyncElement(String id, String source, WriteMode writeMode, RenameSpec rename, DdlPolicy ddl,
             OnFullLoad onFullLoad) {
-        this(id, source, writeMode, rename, ddl, onFullLoad, null, null, null, null);
+        this(id, source, writeMode, rename, ddl, onFullLoad, null, null, null, null, null);
     }
 
     public SyncElement(String id, String source, WriteMode writeMode, RenameSpec rename, DdlPolicy ddl,
             OnFullLoad onFullLoad, ExecutionSpec execution) {
-        this(id, source, writeMode, rename, ddl, onFullLoad, execution, null, null, null);
+        this(id, source, writeMode, rename, ddl, onFullLoad, execution, null, null, null, null);
     }
 
     public SyncElement(String id, String source, WriteMode writeMode, RenameSpec rename, DdlPolicy ddl,
             OnFullLoad onFullLoad, ExecutionSpec execution, List<String> matchFields,
             Map<String, List<String>> matchFieldsByTable) {
-        this(id, source, writeMode, rename, ddl, onFullLoad, execution, matchFields, matchFieldsByTable, null);
+        this(id, source, writeMode, rename, ddl, onFullLoad, execution, matchFields, matchFieldsByTable, null, null);
+    }
+
+    public SyncElement(String id, String source, WriteMode writeMode, RenameSpec rename, DdlPolicy ddl,
+            OnFullLoad onFullLoad, ExecutionSpec execution, List<String> matchFields,
+            Map<String, List<String>> matchFieldsByTable, Boolean createMatchIndex) {
+        this(id, source, writeMode, rename, ddl, onFullLoad, execution, matchFields, matchFieldsByTable,
+                createMatchIndex, null);
     }
 
     public SyncElement(String id, String source, WriteMode writeMode, RenameSpec rename, DdlPolicy ddl,
             OnFullLoad onFullLoad, ExecutionSpec execution, InternalFields internalFields) {
-        this(id, source, writeMode, rename, ddl, onFullLoad, execution, null, null, internalFields);
+        this(id, source, writeMode, rename, ddl, onFullLoad, execution, null, null, null, internalFields);
     }
 
     public SyncElement {
@@ -82,6 +92,10 @@ public record SyncElement(
 
     public boolean hasMatchFields() {
         return matchFields != null || matchFieldsByTable != null;
+    }
+
+    public boolean createsMatchIndex() {
+        return Boolean.TRUE.equals(createMatchIndex);
     }
 
     /** Returns the explicit ordered selection for a final physical table, if one applies. */

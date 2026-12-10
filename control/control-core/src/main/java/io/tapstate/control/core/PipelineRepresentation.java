@@ -638,6 +638,9 @@ public final class PipelineRepresentation {
             if (element.matchFieldsByTable() != null) {
                 value.put("matchFieldsByTable", element.matchFieldsByTable());
             }
+            if (element.createsMatchIndex()) {
+                value.put("createMatchIndex", true);
+            }
             value.put("internalFields", element.internalFields() == null ? null : element.internalFields().name());
             return Collections.unmodifiableMap(value);
         }).toList();
@@ -905,6 +908,8 @@ public final class PipelineRepresentation {
                     stringsOrNull(targetOption(value, "matchFields", "match_fields"), path + ".matchFields"),
                     stringListsOrNull(targetOption(value, "matchFieldsByTable", "match_fields_by_table"),
                             path + ".matchFieldsByTable"),
+                    booleanTargetOption(value, "createMatchIndex", "create_match_index",
+                            path + ".createMatchIndex") ? Boolean.TRUE : null,
                     enumValue(value(value, "internal_fields", "internalFields"), InternalFields.values(),
                             InternalFields::yaml, path + ".internalFields")));
         }
@@ -1069,6 +1074,18 @@ public final class PipelineRepresentation {
             throw new IllegalArgumentException("target " + name + " cannot be null");
         }
         return value;
+    }
+
+    /** Reads an optional boolean target option, preferring camelCase over snake_case when both appear. */
+    static boolean booleanTargetOption(Map<String, Object> config, String name, String alias, String path) {
+        Object value = config.containsKey(name) ? config.get(name) : config.get(alias);
+        if (value == null) {
+            return false;
+        }
+        if (!(value instanceof Boolean flag)) {
+            throw new IllegalArgumentException(path + " must be a boolean");
+        }
+        return flag;
     }
 
     private static Map<String, List<String>> stringListsOrNull(Object raw, String path) {

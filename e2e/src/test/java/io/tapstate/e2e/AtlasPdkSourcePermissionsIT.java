@@ -4,17 +4,19 @@ import com.mongodb.MongoCommandException;
 import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoClients;
 import com.mongodb.client.MongoCollection;
+import io.tapstate.adapters.mongostore.SystemCollections;
 import io.tapstate.adapters.pdk.ConnectorError;
 import io.tapstate.core.common.JsonReader;
 import io.tapstate.core.common.JsonWriter;
 import io.tapstate.core.lifecycle.LifecycleVerb;
 import io.tapstate.core.lifecycle.PipelineState;
+import io.tapstate.spi.store.ContentHash;
 import io.tapstate.testsupport.RequiresDocker;
 import org.bson.Document;
 import org.junit.jupiter.api.BeforeAll;
-import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.wait.strategy.Wait;
 import org.testcontainers.containers.wait.strategy.WaitAllStrategy;
@@ -22,6 +24,7 @@ import org.testcontainers.images.builder.Transferable;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.utility.DockerImageName;
 
+import java.nio.file.Files;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Base64;
@@ -45,6 +48,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class AtlasPdkSourcePermissionsIT {
 
     private static final String CONNECTOR = "mongodb-atlas";
+    private static final String PREIMAGE_REFUSAL_ARTIFACT =
+            "515c1e4babfe252a26d3b8034072ac9eec6efaf22c258cc44afb35147a59c879";
     private static final String TABLE = "probe";
     private static final String REPLICA_SET = "pdk-permissions-rs";
     private static final String PASSWORD = "controlled-pdk-permissions-password";
@@ -289,6 +294,120 @@ class AtlasPdkSourcePermissionsIT {
             control.stop(cdc, false);
             awaitState(control, cdc, PipelineState.STOPPED);
         }
+    }
+
+    @ParameterizedTest(name = "shared capture: {0}")
+    @ValueSource(booleans = {false, true})
+    void missingPreImagePreparationPrivilegeKeepsTheOriginalRefusal(boolean shared) throws Exception {
+        String artifactHash;
+        try (var artifact = Files.newInputStream(ConnectorJars.pathFor(CONNECTOR))) {
+            artifactHash = ContentHash.of(artifact);
+        }
+        String suffix = suffix(AtlasRuntime.Mode.ON_PREM);
+        String targetDatabase = "ts_plan_preimage_target_" + suffix;
+        String targetUri = SharedMongo.replicaSetUrl(targetDatabase);
+        String pipeline = "permission_preimage_pipeline";
+        String source = "permission_preimage_source";
+        try (SourceUser fixture = new SourceUser("ts_plan_preimage_source_" + suffix);
+             MongoClient targetClient = MongoClients.create(targetUri);
+             AutoCloseable targetCleanup = () -> targetClient.getDatabase(targetDatabase).drop();
+             PreparedNativeStore prepared = PreparedNativeStore.create();
+             AtlasRuntime runtime = new AtlasRuntime(AtlasRuntime.Mode.ON_PREM, prepared);
+             ServerHandle server = runtime.launch(Tiers.IN_PROCESS)) {
+            fixture.permissions(true, true);
+            fixture.admin.getDatabase("admin").runCommand(new Document("setParameter", 1)
+                    .append("logComponentVerbosity", new Document("command", new Document("verbosity", 1))
+                            .append("accessControl", new Document("verbosity", 2))));
+            try (MongoClient reader = MongoClients.create(fixture.sourceUri())) {
+                assertDenied(() -> reader.getDatabase(fixture.database).runCommand(new Document("collMod", TABLE)
+                        .append("changeStreamPreAndPostImages", new Document("enabled", true))));
+            }
+            Await.until("the direct collMod refusal in the database command log", Duration.ofSeconds(5),
+                    () -> collModDenials(fixture.database) == 1,
+                    () -> "denied collMod commands=" + collModDenials(fixture.database));
+            long before = collModDenials(fixture.database);
+            var control = runtime.control(server, true);
+            runtime.register(control, CONNECTOR);
+            var policy = Map.<String, Object>of("enabled", true, "intervalMillis", 1000L,
+                    "maxDurationMillis", 10000L);
+            assertThat(control.replaceRetrySettings(0, policy).statusCode()).isEqualTo(200);
+            var sourceSettings = Map.<String, Object>of("isUri", true, "uri", fixture.sourceUri(), "preImage", true);
+            var definitions = workspace(source, "permission_preimage_target", pipeline, sourceSettings, targetUri,
+                    "snapshot_and_cdc");
+            definitions.computeIfPresent(pipeline + ".tap.yml", (filename, yaml) ->
+                    yaml.replace("source: " + source + "\n", "source: [ { id: " + source + ", srs: " + shared + " } ]\n"));
+            control.apply(definitions);
+            control.discoverSchema(source, CONNECTOR, sourceSettings);
+            control.lifecycle(pipeline, LifecycleVerb.START);
+            try {
+                Await.until("the permanent PreImage preparation refusal to become terminal", Duration.ofSeconds(35),
+                        () -> control.state(pipeline).filter(PipelineState.FAILED::equals).isPresent(),
+                        () -> "state=" + control.state(pipeline) + ", logs=" + control.logs(pipeline));
+                String published = awaitPublishedFailure(control, pipeline);
+                assertPreImageRefusal(published, artifactHash, fixture.sourceUri());
+
+                assertThat(runtime.stopPublishingObservationsAndAwaitWorkers(server)).isPositive();
+                try (var mongo = MongoClients.create(prepared.cacheUri())) {
+                    var observations = SystemCollections.CACHE_PIPELINE_OBSERVATION
+                            .on(mongo.getDatabase(prepared.cacheDatabase()));
+                    assertThat(observations.deleteMany(new Document("pipelineId", pipeline)).getDeletedCount())
+                            .isPositive();
+                }
+                String fromCheckpoint = control.sourceRequest("GET", "/api/pipelines/" + pipeline + "/status",
+                        null, null, 200).body();
+                assertThat(((Map<?, ?>) JsonReader.parse(fromCheckpoint)).containsKey("observedAt")).isFalse();
+                assertPreImageRefusal(fromCheckpoint, artifactHash, fixture.sourceUri());
+
+                long attempts = collModDenials(fixture.database) - before;
+                System.out.println("PREIMAGE_DENIED_COMMANDS shared=" + shared + " count=" + attempts);
+                if (PREIMAGE_REFUSAL_ARTIFACT.equals(artifactHash)) {
+                    assertThat(attempts).as("the known read refusal must not repeat collMod").isOne();
+                } else {
+                    assertThat(attempts).as("the source rejected a real preparation command").isPositive();
+                }
+            } finally {
+                control.stop(pipeline, false);
+            }
+        }
+    }
+
+    private static String awaitPublishedFailure(ControlPlane control, String pipeline) {
+        return Await.answered("a measured FAILED observation", TIMEOUT, () -> {
+            var body = control.sourceRequest("GET", "/api/pipelines/" + pipeline + "/status", null, null, 200).body();
+            var status = (Map<?, ?>) JsonReader.parse(body);
+            return status.containsKey("observedAt") && "FAILED".equals(status.get("observedState"))
+                    ? java.util.Optional.of(body) : java.util.Optional.empty();
+        });
+    }
+
+    private static void assertPreImageRefusal(String status, String artifactHash, String sourceUri) {
+        assertThat(status).doesNotContain(PASSWORD, sourceUri);
+        var failure = (Map<?, ?>) ((Map<?, ?>) JsonReader.parse(status)).get("failure");
+        assertThat(failure).as("the terminal status carries the operation failure").isNotNull();
+        assertThat(failure.get("code")).isEqualTo(ConnectorError.CAPTURE_FAILED.code());
+        var diagnostic = (Map<?, ?>) failure.get("diagnostic");
+        assertThat(diagnostic).as("the terminal status carries the connector diagnostic").isNotNull();
+        var upstream = (Map<?, ?>) diagnostic.get("cause");
+        assertThat(upstream).as("the operation failure has a connector cause").isNotNull();
+        if (PREIMAGE_REFUSAL_ARTIFACT.equals(artifactHash)) {
+            assertThat(upstream.get("code")).isEqualTo("MONGODB370011");
+            assertThat(upstream.get("originalCode")).isEqualTo("370011");
+            assertThat(upstream.get("artifactSha256")).isEqualTo(artifactHash);
+            assertThat(upstream.get("codeSource")).isEqualTo("connector");
+        } else {
+            assertThat(String.valueOf(upstream.get("code"))).isIn("370011", "MONGODB370011");
+        }
+        assertThat(upstream.get("arguments")).isEqualTo(List.of(TABLE));
+    }
+
+    private static long collModDenials(String database) {
+        return MONGO.getLogs().lines()
+                .filter(line -> line.contains("\"id\":51803") && line.contains("\"errCode\":13"))
+                .map(JsonReader::parse)
+                .map(value -> (Map<?, ?>) ((Map<?, ?>) value).get("attr"))
+                .filter(event -> event.get("command") instanceof Map<?, ?> command
+                        && TABLE.equals(command.get("collMod")) && database.equals(command.get("$db")))
+                .count();
     }
 
     private static void assertSafeCaptureFailure(ControlPlane control, String pipeline, String sourceUri,
