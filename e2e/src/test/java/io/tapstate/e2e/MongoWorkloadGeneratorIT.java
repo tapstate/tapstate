@@ -273,7 +273,7 @@ class MongoWorkloadGeneratorIT {
             });
             var generator = new MongoWorkloadGenerator(observed, WorkloadRecipe.fromCatalog(definition(id),
                     rowCounts, null), id, 4, clock::get, clock::addAndGet);
-            generator.enablePacedLiveBulkWrites();
+            generator.enablePacedBulkWrites();
             var prepared = generator.prepare(generator.calibrateStringLengths());
             var measured = prepared.inject(new LiveWindow(100, Duration.ofMillis(30), Duration.ofMillis(140)),
                     new Mix(100, 0, 0), null, () -> scoredStart.set(clock.get())).measured();
@@ -292,6 +292,92 @@ class MongoWorkloadGeneratorIT {
         });
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void copyMixedLiveWindowUnderDelayedAcknowledgements(boolean batched) throws Exception {
+        withSource(source -> {
+            String id = "copy.live.slow-target.large";
+            var clock = new AtomicLong();
+            var measuredWrites = new AtomicInteger();
+            var measuring = new AtomicBoolean();
+            var observed = observingPhases(source, () -> {}, () -> {
+                if (measuring.get()) {
+                    int millis = measuredWrites.incrementAndGet() % 8 == 0 ? 45 : 2;
+                    clock.addAndGet(TimeUnit.MILLISECONDS.toNanos(millis));
+                }
+            });
+            var generator = new MongoWorkloadGenerator(observed, WorkloadRecipe.fromCatalog(definition(id),
+                    Map.of("records", 80), null), id, 32, clock::get, clock::addAndGet);
+            if (batched) generator.enablePacedBulkWrites();
+            var prepared = generator.prepare(generator.calibrateStringLengths());
+            var result = prepared.inject(new LiveWindow(90, Duration.ofMillis(100), Duration.ofSeconds(1)),
+                    null, null, () -> measuring.set(true));
+            var window = result.measured();
+            var records = window.streams().get("records");
+            var sequenced = readHistory(source, "records", records);
+            assertTrue(window.complete(), result::toString);
+            assertFalse(window.acknowledgedAfterWindow());
+            assertEquals(records.acknowledged(), records.observed());
+            assertEquals(records.observed().total(), sequenced.size());
+            if (batched) {
+                assertEquals(new Operations(72, 14, 4), records.observed());
+                assertEquals(90.0, window.actualAcknowledgedEventsPerSecond());
+                assertTrue(window.sourceRequestLatency().requests() < 90);
+            } else {
+                assertTrue(window.actualAcknowledgedEventsPerSecond() < 88.2, result::toString);
+                assertEquals(records.observed().total(), window.sourceRequestLatency().requests());
+            }
+        });
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void jsBacklogBatchesOnlyAfterResume(boolean batched) throws Exception {
+        withSource(source -> {
+            String id = "js.backlog.basic.standard";
+            var clock = new AtomicLong();
+            var measuring = new AtomicBoolean();
+            var initialWrites = new AtomicInteger();
+            var scoringWrites = new AtomicInteger();
+            var lastDispatch = new AtomicLong();
+            var observed = observingPhases(source, () -> {}, () -> {
+                if (measuring.get()) {
+                    lastDispatch.set(clock.get());
+                    int millis = scoringWrites.incrementAndGet() % 8 == 0 ? 45 : 2;
+                    clock.addAndGet(TimeUnit.MILLISECONDS.toNanos(millis));
+                } else {
+                    initialWrites.incrementAndGet();
+                }
+            });
+            var generator = new MongoWorkloadGenerator(observed, WorkloadRecipe.fromCatalog(definition(id),
+                    Map.of("records", 80), null), id, 32, clock::get, clock::addAndGet);
+            if (batched) generator.enablePacedBulkWrites();
+            var prepared = generator.prepare(generator.calibrateStringLengths());
+            initialWrites.set(0);
+            var resumedAt = new AtomicLong();
+            var result = prepared.pacedBacklog(new LiveWindow(100, Duration.ofMillis(200), Duration.ofSeconds(1)),
+                    null, () -> {
+                        resumedAt.set(clock.get());
+                        measuring.set(true);
+                    });
+            var batch = result.batch();
+            var records = batch.streams().get("records");
+            assertTrue(batch.complete(), result::toString);
+            assertEquals(TimeUnit.MILLISECONDS.toNanos(200), resumedAt.get());
+            assertEquals(20, initialWrites.get());
+            assertTrue(lastDispatch.get() < resumedAt.get() + TimeUnit.SECONDS.toNanos(1));
+            assertEquals(records.acknowledged(), records.observed());
+            assertEquals(records.observed().total(), readHistory(source, "records", records).size());
+            if (batched) {
+                assertEquals(new Operations(96, 18, 6), records.observed());
+                assertTrue(scoringWrites.get() < 100);
+            } else {
+                assertTrue(records.observed().total() - initialWrites.get() < 98, result::toString);
+                assertEquals(records.observed().total() - initialWrites.get(), scoringWrites.get());
+            }
+        });
+    }
+
     @Test
     void pacedLiveBulkStopsBetweenMixedRequestsAtTheWarmupCutoff() throws Exception {
         withSource(source -> {
@@ -303,7 +389,7 @@ class MongoWorkloadGeneratorIT {
             });
             var generator = new MongoWorkloadGenerator(observed, WorkloadRecipe.fromCatalog(definition(id),
                     Map.of("records", 20), null), id, 32, clock::get, clock::addAndGet);
-            generator.enablePacedLiveBulkWrites();
+            generator.enablePacedBulkWrites();
             var prepared = generator.prepare(generator.calibrateStringLengths());
             var result = prepared.inject(new LiveWindow(100, Duration.ofMillis(20), Duration.ofMillis(20)),
                     new Mix(50, 50, 0), null, () -> {});

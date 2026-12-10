@@ -51,7 +51,8 @@ class BenchmarkRunIT {
     private static final int HANDOFF_WRITE_HOLD_MILLIS = 30_000;
     private static final String DUMMY = "dummy_orders";
     private static final java.util.Set<String> PACED_BULK_CASES = java.util.Set.of(
-            "join.live.steady-state.standard", "map.live.basic.standard", "union.live.basic.standard");
+            "copy.live.slow-target.large", "join.live.steady-state.standard", "js.backlog.basic.standard",
+            "map.live.basic.standard", "union.live.basic.standard");
     private static final ObjectMapper JSON = new ObjectMapper();
 
     @Test
@@ -483,7 +484,7 @@ class BenchmarkRunIT {
             var generator = new MongoWorkloadGenerator(sourceDb, recipe, text(evidence.request, "run_id"), 32);
             boolean pacedBulk = text(entry, "scale").equals("formal")
                     && PACED_BULK_CASES.contains(text(definition, "id"));
-            if (pacedBulk) generator.enablePacedLiveBulkWrites();
+            if (pacedBulk) generator.enablePacedBulkWrites();
             if (Boolean.getBoolean("tapstate.benchmarks.cdc-pacing-trace")) {
                 evidence.result.put("source_pacing_trace", generator.pacingTrace());
             }

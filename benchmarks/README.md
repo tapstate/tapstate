@@ -110,10 +110,12 @@ estimate or case that does not fit is recorded in the allocation and blocks repl
 
 Pipeline Performance provides a separate manual dispatch. Select a branch or tag
 and choose all cases, one primary group, dimension filters, or exact case IDs.
-Scheduled runs select all cases after the first scheduled Nightly Test attempt
-on the default branch completes. Cases tagged `manual-only` require explicit
-IDs and are excluded from the scheduled selection. To run the relational NEST
-fixtures, choose `mode=ids` and supply `nest.snapshot.banking.deep` and
+Scheduled runs start from the first scheduled Nightly attempt on the default
+branch. When `cases/scheduled-pauses.json` lists pauses, the scheduled workflow
+pins the remaining catalog IDs explicitly, including the two relational NEST
+cases. The manual `all` selection skips cases tagged `manual-only`. Use
+`mode=ids` with the scheduled case IDs and versions to replay the same scope.
+To run only the relational pair, supply `nest.snapshot.banking.deep` and
 `nest.live.customer360.sustained`. Their versioned recipes preserve the table
 counts and join topology with deterministic synthetic rows. CDC measures 400
 business mutations per second over 900 seconds, with source markers counted
@@ -156,14 +158,16 @@ has 352,704 source rows including 11,328 customer roots. Both wide NEST fanout
 arms have 7,500 roots, with four or sixteen children per root.
 
 Each formal CDC recipe specifies one source rate and one scoring duration.
-Join steady-state, Map live, and Union live use ordered source batches of up
-to 32 changes per input at that rate. Union alternates input batches under one
-rate limit and keeps its configured share per input. The pacing protocol is a
-comparison condition for these workloads.
+Copy slow-target, Join steady-state, Map live, and Union live use ordered source
+batches of up to 32 changes per input at that rate. Both Copy arms use the same
+pacing protocol. Union alternates input batches under one rate limit and keeps
+its configured share per input.
 Formal backlog cases use the warm-up duration to inject while the pipeline is
-stopped, then resume and continue at the configured rate. Their zero
-`backlog_events` selects this timed protocol. Bounded qualification runs can
-still request an exact backlog with `--backlog-events`. Recover the original
+stopped, then resume and continue at the configured rate. The JavaScript backlog
+case uses the same ordered source batching after the pipeline resumes. The
+pacing protocol is a comparison condition for each of these workloads. Formal
+backlog cases select this timed protocol with zero `backlog_events`. Bounded
+qualification runs can request an exact backlog with `--backlog-events`. Recover the original
 paused 100,000-fact JOIN snapshot recipes at revision
 `6fd7d360a0d326638d42a1a7d99b49ebf9e05ad7`.
 

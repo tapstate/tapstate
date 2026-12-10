@@ -54,7 +54,7 @@ public final class MongoWorkloadGenerator {
     }
 
     private PressureObserver pressureObserver;
-    private boolean pacedLiveBulkWrites;
+    private boolean pacedBulkWrites;
     private final List<Map<String, Object>> pacingTrace = new ArrayList<>();
     private String pacingPhase = "paced";
 
@@ -63,8 +63,8 @@ public final class MongoWorkloadGenerator {
         return pacingTrace;
     }
 
-    public void enablePacedLiveBulkWrites() {
-        pacedLiveBulkWrites = true;
+    public void enablePacedBulkWrites() {
+        pacedBulkWrites = true;
     }
 
     public void observePressure(PressureObserver observer) {
@@ -507,9 +507,8 @@ public final class MongoWorkloadGenerator {
         long nextSample = start;
         long scoreStart = start;
         boolean seeding = seedWindow != null;
-        boolean bulk = pacedLiveBulkWrites && seedWindow == null;
         long second = TimeUnit.SECONDS.toNanos(1);
-        long interval = bulk ? Math.ceilDiv(second, rate) : second / rate;
+        long interval = pacedBulkWrites ? Math.ceilDiv(second, rate) : second / rate;
         long total = states.stream().mapToLong(state -> state.stream.requested.total()).sum();
         long deadline = start + windowNanos;
         long next = start;
@@ -557,7 +556,7 @@ public final class MongoWorkloadGenerator {
                     if (trace != null) sampleNanos += nanoClock.getAsLong() - sampleStarted;
                     nextSample = clock + TimeUnit.SECONDS.toNanos(1);
                 }
-                if (bulk) {
+                if (pacedBulkWrites && !seeding) {
                     long slots = Math.ceilDiv(deadline - nanoClock.getAsLong(), interval);
                     if (slots <= 0) break pacing;
                     int limit = (int) Math.min(slots, Math.min(batchSize,
