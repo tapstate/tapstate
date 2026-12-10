@@ -20,7 +20,7 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.stream.Collectors;
 
-/** Hosted MCP tool catalog projecting read and narrow authoring operations. */
+/** Hosted MCP tool catalog projecting read, authoring, lifecycle, and deletion operations. */
 final class HostedMcpTools {
     static final String VERIFIED_REQUEST = HostedMcpTools.class.getName() + ".verified";
 
@@ -190,7 +190,7 @@ final class HostedMcpTools {
                 if (!extension.error()) {
                     return result(extension.body(), false);
                 }
-                return result(sanitizedExtensionError(extension.body()), true);
+                return result(sanitizedExtensionError(operation, extension.body()), true);
             }
             if (writeExtensions != null && writeExtensionIds.contains(operation.id())) {
                 if (!verified.hasScope(HostedMcpCredentialVerifier.WRITE_SCOPE)) {
@@ -200,7 +200,7 @@ final class HostedMcpTools {
                 if (!extension.error()) {
                     return result(extension.body(), false);
                 }
-                return result(sanitizedExtensionError(extension.body()), true);
+                return result(sanitizedExtensionError(operation, extension.body()), true);
             }
             return result(access.execute(verified, operation, arguments), false);
         } catch (TapstateException failure) {
@@ -223,7 +223,7 @@ final class HostedMcpTools {
         }
     }
 
-    private static Map<String, Object> sanitizedExtensionError(Map<String, Object> errorBody) {
+    private static Map<String, Object> sanitizedExtensionError(Operation operation, Map<String, Object> errorBody) {
         Map<String, Object> safe = new LinkedHashMap<>();
         Object code = errorBody.get("code");
         safe.put("code", code instanceof String text && !text.isBlank() ? text : McpSchema.ErrorCodes.INTERNAL_ERROR);
@@ -235,6 +235,14 @@ final class HostedMcpTools {
         }
         if (errorBody.get("status") instanceof Number status) {
             safe.put("status", status);
+        }
+        if (operation == ControlOperations.PIPELINE_START) {
+            if (errorBody.get("startChecks") instanceof Map<?, ?> startChecks) {
+                safe.put("startChecks", startChecks);
+            }
+            if (errorBody.get("decisionsApplied") instanceof List<?> decisionsApplied) {
+                safe.put("decisionsApplied", decisionsApplied);
+            }
         }
         return safe;
     }

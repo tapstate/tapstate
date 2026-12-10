@@ -296,6 +296,9 @@ class McpOperationExecutorTest {
                             "expectedContentHash", "a".repeat(64),
                             "connector", "mysql",
                             "config", Map.of("host", "db"))),
+                    Map.entry(ControlOperations.SOURCE_DELETE, Map.of(
+                            "id", "orders",
+                            "expectedContentHash", "a".repeat(64))),
                     Map.entry(ControlOperations.SOURCE_DRAFT, Map.of(
                             "id", "orders", "connector", "mysql", "config", Map.of("host", "db"))),
                     Map.entry(ControlOperations.SOURCE_SCHEMA, Map.of("id", "orders")),
@@ -310,6 +313,13 @@ class McpOperationExecutorTest {
                     Map.entry(ControlOperations.ARTIFACT_DELETE,
                             Map.of("id", "orders", "expectedContentHash", "a".repeat(64))),
                     Map.entry(ControlOperations.PIPELINE_LIST, Map.of()),
+                    Map.entry(ControlOperations.PIPELINE_DELETE, Map.of(
+                            "id", "orders",
+                            "expectedContentHash", "a".repeat(64),
+                            "expectedDraftRevision", 2)),
+                    Map.entry(ControlOperations.PIPELINE_DRAFT_DELETE, Map.of(
+                            "pipelineId", "orders",
+                            "expectedRevision", 2)),
                     Map.entry(ControlOperations.PIPELINE_PREVIEW, Map.of(
                             "pipelineId", "orders",
                             "drafts", List.of(Map.of("content", "version: tapstate/v1\nkind: pipeline\nid: orders\n")))),
@@ -360,6 +370,7 @@ class McpOperationExecutorTest {
                     "/api/connections/orders/test-result", "/api/connections:discover-schema",
                     "/api/connections/orders/schema", "/api/artifacts:validate", "/api/artifacts:apply",
                     "/api/artifacts/orders", "/api/pipelines:artifacts?limit=50&offset=0",
+                    "/api/pipelines/orders", "/api/pipelines/orders/draft",
                     "/api/artifacts:preview",
                     "/api/pipelines/orders:start", "/api/pipelines/orders/start-checks?intent=rerun",
                     "/api/pipelines/orders:stop",
@@ -1537,6 +1548,149 @@ class McpOperationExecutorTest {
                 assertThat(bad.error()).as("%s", badArgs).isTrue();
                 assertThat(bad.body()).as("%s", badArgs).containsEntry("code", "TS0210001");
             }
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void conditionalResourceDeletesSendExactHeadersHandleNoContentAndRefuseInvalidArguments() throws Exception {
+        List<String> requests = Collections.synchronizedList(new ArrayList<>());
+        AtomicReference<Integer> nextStatus = new AtomicReference<>(204);
+        AtomicReference<String> nextErrorBody = new AtomicReference<>("");
+        HttpServer server = server(exchange -> {
+            String line = exchange.getRequestMethod() + " " + exchange.getRequestURI().getPath()
+                    + " If-Match=" + exchange.getRequestHeaders().getFirst("If-Match")
+                    + " If-Draft-Match=" + exchange.getRequestHeaders().getFirst("If-Draft-Match");
+            requests.add(line);
+            int status = nextStatus.get();
+            if (status == 204) {
+                exchange.sendResponseHeaders(204, -1);
+                exchange.close();
+            } else {
+                answer(exchange, status, nextErrorBody.get());
+            }
+        });
+        String hash = "a".repeat(64);
+        try (HttpControlClient client = new HttpControlClient(Duration.ofSeconds(10), Duration.ofSeconds(30))) {
+            McpOperationExecutor executor = new McpOperationExecutor(baseOf(server), "token", Map.of(), client);
+
+            // 1. source_delete sends DELETE /api/sources/{id} with quoted If-Match and returns structured confirmation.
+            McpResult sourceDeleted = executor.execute(ControlOperations.SOURCE_DELETE,
+                    Map.of("id", "orders_src", "expectedContentHash", hash));
+            assertThat(sourceDeleted.error()).isFalse();
+            assertThat(sourceDeleted.body())
+                    .containsEntry("deleted", true)
+                    .containsEntry("id", "orders_src")
+                    .containsEntry("kind", "source")
+                    .containsEntry("expectedContentHash", hash);
+
+            // 2. pipeline_delete with explicit expectedDraftRevision sends If-Match and quoted revision If-Draft-Match.
+            McpResult pipelineWithDraft = executor.execute(ControlOperations.PIPELINE_DELETE,
+                    Map.of("id", "orders_pipe", "expectedContentHash", hash,
+                            "expectedDraftRevision", java.math.BigInteger.valueOf(3)));
+            assertThat(pipelineWithDraft.error()).isFalse();
+            assertThat(pipelineWithDraft.body())
+                    .containsEntry("deleted", true)
+                    .containsEntry("id", "orders_pipe")
+                    .containsEntry("kind", "pipeline")
+                    .containsEntry("expectedContentHash", hash)
+                    .containsEntry("draftDeleted", true)
+                    .containsEntry("expectedDraftRevision", 3L);
+
+            // 3. pipeline_delete without expectedDraftRevision (omitted and explicit null) sends If-Draft-Match: "none".
+            McpResult pipelineNoDraft = executor.execute(ControlOperations.PIPELINE_DELETE,
+                    Map.of("id", "orders_pipe", "expectedContentHash", hash));
+            assertThat(pipelineNoDraft.error()).isFalse();
+            assertThat(pipelineNoDraft.body())
+                    .containsEntry("deleted", true)
+                    .containsEntry("id", "orders_pipe")
+                    .containsEntry("kind", "pipeline")
+                    .containsEntry("draftDeleted", false)
+                    .doesNotContainKey("expectedDraftRevision");
+
+            Map<String, Object> explicitNullDraft = new LinkedHashMap<>();
+            explicitNullDraft.put("id", "orders_pipe");
+            explicitNullDraft.put("expectedContentHash", hash);
+            explicitNullDraft.put("expectedDraftRevision", null);
+            assertThat(executor.execute(ControlOperations.PIPELINE_DELETE, explicitNullDraft).error()).isFalse();
+
+            // 4. pipeline_draft_delete sends DELETE /api/pipelines/{pipelineId}/draft with quoted revision If-Match.
+            McpResult draftDeleted = executor.execute(ControlOperations.PIPELINE_DRAFT_DELETE,
+                    Map.of("pipelineId", "orders_pipe", "expectedRevision", new java.math.BigDecimal("4")));
+            assertThat(draftDeleted.error()).isFalse();
+            assertThat(draftDeleted.body())
+                    .containsEntry("deleted", true)
+                    .containsEntry("pipelineId", "orders_pipe")
+                    .containsEntry("kind", "pipeline-draft")
+                    .containsEntry("expectedRevision", 4L);
+
+            // Integral double revisions are also accepted cleanly.
+            McpResult draftDouble = executor.execute(ControlOperations.PIPELINE_DRAFT_DELETE,
+                    Map.of("pipelineId", "orders_pipe", "expectedRevision", 5.0d));
+            assertThat(draftDouble.error()).isFalse();
+            assertThat(draftDouble.body()).containsEntry("expectedRevision", 5L);
+
+            assertThat(requests).containsExactly(
+                    "DELETE /api/sources/orders_src If-Match=\"" + hash + "\" If-Draft-Match=null",
+                    "DELETE /api/pipelines/orders_pipe If-Match=\"" + hash + "\" If-Draft-Match=\"3\"",
+                    "DELETE /api/pipelines/orders_pipe If-Match=\"" + hash + "\" If-Draft-Match=\"none\"",
+                    "DELETE /api/pipelines/orders_pipe If-Match=\"" + hash + "\" If-Draft-Match=\"none\"",
+                    "DELETE /api/pipelines/orders_pipe/draft If-Match=\"4\" If-Draft-Match=null",
+                    "DELETE /api/pipelines/orders_pipe/draft If-Match=\"5\" If-Draft-Match=null");
+
+            // 5. Coded conflict / in-use / not-found errors from server propagate cleanly as isError=true.
+            nextStatus.set(412);
+            nextErrorBody.set("{\"code\":\"source.version-conflict\",\"message\":\"Hash changed\",\"params\":{\"id\":\"orders_src\"}}");
+            McpResult sourceConflict = executor.execute(ControlOperations.SOURCE_DELETE,
+                    Map.of("id", "orders_src", "expectedContentHash", hash));
+            assertThat(sourceConflict.error()).isTrue();
+            assertThat(sourceConflict.body())
+                    .containsEntry("code", "source.version-conflict")
+                    .containsEntry("status", 412);
+
+            nextStatus.set(409);
+            nextErrorBody.set("{\"code\":\"artifact.pipeline-not-stopped\",\"message\":\"Still running\",\"params\":{\"id\":\"orders_pipe\"}}");
+            McpResult pipelineRunning = executor.execute(ControlOperations.PIPELINE_DELETE,
+                    Map.of("id", "orders_pipe", "expectedContentHash", hash));
+            assertThat(pipelineRunning.error()).isTrue();
+            assertThat(pipelineRunning.body())
+                    .containsEntry("code", "artifact.pipeline-not-stopped")
+                    .containsEntry("status", 409);
+
+            nextStatus.set(412);
+            nextErrorBody.set("{\"code\":\"pipeline-draft.revision-conflict\",\"message\":\"Stale revision\",\"params\":{\"id\":\"orders_pipe\"}}");
+            McpResult draftConflict = executor.execute(ControlOperations.PIPELINE_DRAFT_DELETE,
+                    Map.of("pipelineId", "orders_pipe", "expectedRevision", 2));
+            assertThat(draftConflict.error()).isTrue();
+            assertThat(draftConflict.body())
+                    .containsEntry("code", "pipeline-draft.revision-conflict")
+                    .containsEntry("status", 412);
+
+            // 6. Malformed local arguments fail closed with MALFORMED_REQUEST before issuing HTTP requests.
+            int requestsBeforeInvalid = requests.size();
+            for (Map.Entry<Operation, Map<String, Object>> bad : List.<Map.Entry<Operation, Map<String, Object>>>of(
+                    Map.entry(ControlOperations.SOURCE_DELETE, Map.of("id", "orders_src")),
+                    Map.entry(ControlOperations.SOURCE_DELETE, Map.of("id", "orders_src", "expectedContentHash", hash, "extra", 1)),
+                    Map.entry(ControlOperations.PIPELINE_DELETE, Map.of("id", "orders_pipe")),
+                    Map.entry(ControlOperations.PIPELINE_DELETE, Map.of("id", "orders_pipe", "expectedContentHash", hash, "expectedDraftRevision", 0)),
+                    Map.entry(ControlOperations.PIPELINE_DELETE, Map.of("id", "orders_pipe", "expectedContentHash", hash, "expectedDraftRevision", "2")),
+                    Map.entry(ControlOperations.PIPELINE_DELETE, Map.of("id", "orders_pipe", "expectedContentHash", hash, "expectedDraftRevision", 1.5d)),
+                    Map.entry(ControlOperations.PIPELINE_DELETE, Map.of("id", "orders_pipe", "expectedContentHash", hash,
+                            "expectedDraftRevision", java.math.BigInteger.TEN.pow(30))),
+                    Map.entry(ControlOperations.PIPELINE_DELETE, Map.of("id", "orders_pipe", "expectedContentHash", hash,
+                            "expectedDraftRevision", new java.math.BigDecimal("1.5"))),
+                    Map.entry(ControlOperations.PIPELINE_DRAFT_DELETE, Map.of("pipelineId", "orders_pipe")),
+                    Map.entry(ControlOperations.PIPELINE_DRAFT_DELETE, Map.of("pipelineId", "orders_pipe", "expectedRevision", 0)),
+                    Map.entry(ControlOperations.PIPELINE_DRAFT_DELETE, Map.of("pipelineId", "orders_pipe", "expectedRevision", -2)),
+                    Map.entry(ControlOperations.PIPELINE_DRAFT_DELETE, Map.of("pipelineId", "orders_pipe", "expectedRevision", "2")),
+                    Map.entry(ControlOperations.PIPELINE_DRAFT_DELETE, Map.of("pipelineId", "orders_pipe", "expectedRevision", 1, "extra", true)))) {
+                McpResult refused = executor.execute(bad.getKey(), bad.getValue());
+                assertThat(refused.error()).as("%s %s", bad.getKey().id(), bad.getValue()).isTrue();
+                assertThat(refused.body()).as("%s %s", bad.getKey().id(), bad.getValue())
+                        .containsEntry("code", "TS0210001");
+            }
+            assertThat(requests).hasSize(requestsBeforeInvalid);
         } finally {
             server.stop(0);
         }

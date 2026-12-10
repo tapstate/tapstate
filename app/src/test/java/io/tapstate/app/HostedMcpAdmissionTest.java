@@ -140,12 +140,27 @@ class HostedMcpAdmissionTest {
                 "user", "org", "cluster", "call-exp", Set.of("workload:read", "workload:write"),
                 fixed.instant());
 
+        for (var writeOp : List.of(
+                ControlOperations.SOURCE_DISCOVER_SCHEMA,
+                ControlOperations.SOURCE_DELETE,
+                ControlOperations.PIPELINE_DELETE,
+                ControlOperations.PIPELINE_DRAFT_DELETE,
+                ControlOperations.PIPELINE_START,
+                ControlOperations.PIPELINE_STOP,
+                ControlOperations.PIPELINE_PAUSE,
+                ControlOperations.PIPELINE_RESUME)) {
+            assertThat(catchThrowable(() -> writeExtensions.execute(
+                    readOnly, writeOp, Map.of("id", "orders"))))
+                    .as(writeOp.id())
+                    .isInstanceOfSatisfying(TapstateException.class,
+                            err -> assertThat(err.code()).isEqualTo(ControlError.FORBIDDEN));
+        }
         assertThat(catchThrowable(() -> writeExtensions.execute(
-                readOnly, ControlOperations.SOURCE_DISCOVER_SCHEMA, Map.of("id", "orders"))))
+                writeReq, ControlOperations.ARTIFACT_APPLY, Map.of("drafts", List.of()))))
                 .isInstanceOfSatisfying(TapstateException.class,
                         err -> assertThat(err.code()).isEqualTo(ControlError.FORBIDDEN));
         assertThat(catchThrowable(() -> writeExtensions.execute(
-                writeReq, ControlOperations.PIPELINE_START, Map.of("id", "orders"))))
+                writeReq, ControlOperations.ARTIFACT_DELETE, Map.of("id", "orders"))))
                 .isInstanceOfSatisfying(TapstateException.class,
                         err -> assertThat(err.code()).isEqualTo(ControlError.FORBIDDEN));
         assertThat(catchThrowable(() -> writeExtensions.execute(

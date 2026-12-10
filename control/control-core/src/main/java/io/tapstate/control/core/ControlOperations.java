@@ -154,8 +154,11 @@ public final class ControlOperations {
                     + "secrets are never returned.",
             CLI_AND_MCP);
     public static final Operation SOURCE_DELETE = new Operation(
-            "source.delete", Scope.WRITE, true, null,
-            "Delete one Source through the Server control API.", CLI_ONLY);
+            "source.delete", Scope.WRITE, true, ControlApiSchema.ref("source.delete"),
+            "Permanently delete one Source by id using its expectedContentHash precondition. Refused if "
+                    + "the stored version has moved on, if a Pipeline still references the Source, or if "
+                    + "it is a managed default store.",
+            CLI_AND_MCP);
     public static final Operation SAMPLE_SOURCE_LIST = new Operation(
             "sample-source.list", Scope.READ, false, null,
             "List sample databases configured by this deployment without disclosing credentials.", CLI_AND_REST);
@@ -303,9 +306,13 @@ public final class ControlOperations {
             "List a bounded page of Pipelines from the unified artifact-and-draft catalog, including lifecycle status.",
             CLI_AND_REST);
     public static final Operation PIPELINE_DELETE = new Operation(
-            "pipeline.delete", Scope.WRITE, true, null,
-            "Remove one applied Pipeline and the authoring draft revision the caller read, preserving the existing lifecycle, reference, and version guards.",
-            Map.of(Frontend.REST, Maturity.CURRENT));
+            "pipeline.delete", Scope.WRITE, true, ControlApiSchema.ref("pipeline.delete"),
+            "Permanently delete one applied Pipeline (and its companion authoring draft when "
+                    + "expectedDraftRevision is supplied) using expectedContentHash and optional "
+                    + "expectedDraftRevision preconditions. Omit expectedDraftRevision (or pass null) only "
+                    + "when no authoring draft exists. Refused if the Pipeline is not stopped, is still "
+                    + "referenced, or if the stored artifact hash or draft revision has moved on.",
+            Map.of(Frontend.REST, Maturity.CURRENT, Frontend.MCP, Maturity.CURRENT));
     public static final Operation VIEW_LIST = new Operation(
             "view.list", Scope.READ, false, null,
             "List materialized views and replicas with their location, maintaining pipeline, and freshness.",
@@ -346,8 +353,11 @@ public final class ControlOperations {
             "pipeline-draft.replace", Scope.WRITE, true, null,
             "Replace one Pipeline draft using its current revision.", CLI_AND_REST);
     public static final Operation PIPELINE_DRAFT_DELETE = new Operation(
-            "pipeline-draft.delete", Scope.WRITE, true, null,
-            "Discard one Pipeline draft using its current revision.", CLI_AND_REST);
+            "pipeline-draft.delete", Scope.WRITE, true, ControlApiSchema.ref("pipeline-draft.delete"),
+            "Permanently discard one editable Pipeline authoring draft using its expectedRevision "
+                    + "precondition. Does not remove an already-published Pipeline artifact. Refused if the "
+                    + "draft revision has moved on.",
+            Map.of(Frontend.CLI, Maturity.CURRENT, Frontend.REST, Maturity.CURRENT, Frontend.MCP, Maturity.CURRENT));
     public static final Operation PIPELINE_DRAFT_NODE_MODELS = new Operation(
             "pipeline-draft.node-models", Scope.READ, false, null,
             "Read model fields and refresh progress for selected draft nodes and streams.", CLI_AND_REST);
