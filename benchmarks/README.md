@@ -156,6 +156,10 @@ has 352,704 source rows including 11,328 customer roots. Both wide NEST fanout
 arms have 7,500 roots, with four or sixteen children per root.
 
 Each formal CDC recipe specifies one source rate and one scoring duration.
+Join steady-state, Map live, and Union live use ordered source batches of up
+to 32 changes per input at that rate. Union alternates input batches under one
+rate limit and keeps its configured share per input. The pacing protocol is a
+comparison condition for these workloads.
 Formal backlog cases use the warm-up duration to inject while the pipeline is
 stopped, then resume and continue at the configured rate. Their zero
 `backlog_events` selects this timed protocol. Bounded qualification runs can

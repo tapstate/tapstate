@@ -44,6 +44,7 @@ import org.bson.BsonTimestamp;
 
 /** Generates source data only. The caller owns the isolated source database and its cleanup. */
 public final class MongoWorkloadGenerator {
+    public static final String PACED_BULK_PROTOCOL = "mongo-source-paced-bulk-v1";
     private static final Duration IO_TIMEOUT = Duration.ofSeconds(10);
     private static final String HISTORY_MARKERS = "benchmark_source_history";
 
@@ -53,12 +54,17 @@ public final class MongoWorkloadGenerator {
     }
 
     private PressureObserver pressureObserver;
+    private boolean pacedLiveBulkWrites;
     private final List<Map<String, Object>> pacingTrace = new ArrayList<>();
     private String pacingPhase = "paced";
 
     /** Available only when the source pacing diagnostic is explicitly enabled. */
     public List<Map<String, Object>> pacingTrace() {
         return pacingTrace;
+    }
+
+    public void enablePacedLiveBulkWrites() {
+        pacedLiveBulkWrites = true;
     }
 
     public void observePressure(PressureObserver observer) {
@@ -501,7 +507,9 @@ public final class MongoWorkloadGenerator {
         long nextSample = start;
         long scoreStart = start;
         boolean seeding = seedWindow != null;
-        long interval = TimeUnit.SECONDS.toNanos(1) / rate;
+        boolean bulk = pacedLiveBulkWrites && seedWindow == null;
+        long second = TimeUnit.SECONDS.toNanos(1);
+        long interval = bulk ? Math.ceilDiv(second, rate) : second / rate;
         long total = states.stream().mapToLong(state -> state.stream.requested.total()).sum();
         long deadline = start + windowNanos;
         long next = start;
@@ -549,6 +557,34 @@ public final class MongoWorkloadGenerator {
                     if (trace != null) sampleNanos += nanoClock.getAsLong() - sampleStarted;
                     nextSample = clock + TimeUnit.SECONDS.toNanos(1);
                 }
+                if (bulk) {
+                    long slots = Math.ceilDiv(deadline - nanoClock.getAsLong(), interval);
+                    if (slots <= 0) break pacing;
+                    int limit = (int) Math.min(slots, Math.min(batchSize,
+                            state.stream.requested.total() - state.submitted));
+                    var events = new ArrayList<Event>(limit);
+                    var batch = new ArrayList<WriteModel<BsonDocument>>(limit);
+                    for (int index = 0; index < limit; index++) {
+                        var event = state.stream.next();
+                        events.add(event);
+                        batch.add(write(state.name(), event, lengths.get(state.name())));
+                    }
+                    long now = nanoClock.getAsLong();
+                    int before = state.submitted;
+                    writePacedBatch(state, batch, events, deadline, delays);
+                    int submitted = state.submitted - before;
+                    long writtenAt = nanoClock.getAsLong();
+                    boolean written = submitted > 0 && state.error == null;
+                    late = written && writtenAt > deadline;
+                    if (trace != null) trace.record(false, entered, due, woke, now, writtenAt,
+                            scoreStart, next, batchSize * interval, sampleNanos, 0, state,
+                            submitted > 0, written, false);
+                    if (!written || late || Thread.currentThread().isInterrupted()) break pacing;
+                    sent += submitted;
+                    // All inputs spend the same rate slots. Slow writes create no extra slots.
+                    next = now + submitted * interval;
+                    continue;
+                }
                 var event = state.stream.next();
                 var command = write(state.name(), event, lengths.get(state.name()));
                 long now = nanoClock.getAsLong();
@@ -586,6 +622,19 @@ public final class MongoWorkloadGenerator {
         if (pressureObserver != null) samplePressure(states, Math.min(nanoClock.getAsLong(), deadline) - scoreStart);
         if (trace != null) trace.result.put("finished_nanos", nanoClock.getAsLong() - start);
         return late;
+    }
+
+    private void writePacedBatch(StreamState state, List<WriteModel<BsonDocument>> batch, List<Event> events,
+            long deadline, Delays delays) {
+        // The driver dispatches each run of an ordered mixed bulk separately.
+        // Check the cutoff between those requests while preserving operation order.
+        for (int from = 0; from < events.size();) {
+            int to = from + 1;
+            while (to < events.size() && events.get(to).kind() == events.get(from).kind()) to++;
+            if (nanoClock.getAsLong() >= deadline || Thread.currentThread().isInterrupted()
+                    || !state.write(batch.subList(from, to), events.subList(from, to), delays)) return;
+            from = to;
+        }
     }
 
     private static final class PacingTrace {

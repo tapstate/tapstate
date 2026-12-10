@@ -259,6 +259,41 @@ class MongoWorkloadGeneratorIT {
 
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
+    void pacedLiveBatchesShareRateSlotsAndKeepEachInputHistory(boolean union) throws Exception {
+        withSource(source -> {
+            String id = union ? "union.live.basic.standard" : "map.live.basic.standard";
+            var rowCounts = union ? Map.of("left", 40, "right", 40) : Map.of("records", 40);
+            var clock = new AtomicLong();
+            var scoredStart = new AtomicLong(-1);
+            var writes = new ArrayList<Long>();
+            var observed = observingPhases(source, () -> {}, () -> {
+                if (scoredStart.get() < 0) return;
+                writes.add(TimeUnit.NANOSECONDS.toMillis(clock.get() - scoredStart.get()));
+                clock.addAndGet(TimeUnit.MILLISECONDS.toNanos(writes.size() == 1 ? 48 : 4));
+            });
+            var generator = new MongoWorkloadGenerator(observed, WorkloadRecipe.fromCatalog(definition(id),
+                    rowCounts, null), id, 4, clock::get, clock::addAndGet);
+            generator.enablePacedLiveBulkWrites();
+            var prepared = generator.prepare(generator.calibrateStringLengths());
+            var measured = prepared.inject(new LiveWindow(100, Duration.ofMillis(30), Duration.ofMillis(140)),
+                    new Mix(100, 0, 0), null, () -> scoredStart.set(clock.get())).measured();
+
+            assertTrue(measured.complete(), measured::toString);
+            for (var entry : measured.streams().entrySet()) {
+                var stream = entry.getValue();
+                int expected = union ? 7 : 14;
+                assertEquals(expected, stream.submittedOperations());
+                assertEquals(stream.acknowledged(), stream.observed());
+                assertEquals(expected, readHistory(source, entry.getKey(), stream).size());
+            }
+            assertEquals(union ? List.of(0L, 48L, 88L, 118L) : List.of(0L, 48L, 88L, 128L), writes);
+            assertEquals(4, measured.sourceRequestLatency().requests());
+            assertFalse(measured.acknowledgedAfterWindow());
+        });
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
     void readinessFailureKeepsWarmupEvidenceAndSkipsScoring(boolean assertion) throws Exception {
         withSource(source -> {
             var generator = generator(source, "copy.live.basic.standard", Map.of("records", 10));

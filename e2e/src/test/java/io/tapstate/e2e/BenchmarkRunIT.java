@@ -50,6 +50,8 @@ class BenchmarkRunIT {
     private static final String HANDOFF = "copy.live.handoff.standard";
     private static final int HANDOFF_WRITE_HOLD_MILLIS = 30_000;
     private static final String DUMMY = "dummy_orders";
+    private static final java.util.Set<String> PACED_BULK_CASES = java.util.Set.of(
+            "join.live.steady-state.standard", "map.live.basic.standard", "union.live.basic.standard");
     private static final ObjectMapper JSON = new ObjectMapper();
 
     @Test
@@ -479,6 +481,9 @@ class BenchmarkRunIT {
             var recipe = WorkloadRecipe.fromCatalog(definition, rowCounts, operators == null ? null : operators.fanout);
             evidence.result.put("effective_input_rows", rowCounts);
             var generator = new MongoWorkloadGenerator(sourceDb, recipe, text(evidence.request, "run_id"), 32);
+            boolean pacedBulk = text(entry, "scale").equals("formal")
+                    && PACED_BULK_CASES.contains(text(definition, "id"));
+            if (pacedBulk) generator.enablePacedLiveBulkWrites();
             if (Boolean.getBoolean("tapstate.benchmarks.cdc-pacing-trace")) {
                 evidence.result.put("source_pacing_trace", generator.pacingTrace());
             }
@@ -488,10 +493,12 @@ class BenchmarkRunIT {
             var prepared = generator.prepare(baseLengths);
             evidence.result.put("source_data", prepared.preparation());
             var settings = prepared.preparation().source();
-            evidence.result.put("database_conditions", Map.of("mongo_version", settings.mongoVersion(),
+            var databaseConditions = new LinkedHashMap<String, Object>(Map.of("mongo_version", settings.mongoVersion(),
                     "replica_set", settings.replicaSet(), "write_concern", settings.writeConcern(),
                     "pre_images", settings.preImages(), "batch_size", settings.batchSize(),
                     "string_base_lengths", settings.stringBaseLengths()));
+            if (pacedBulk) databaseConditions.put("source_pacing_protocol", MongoWorkloadGenerator.PACED_BULK_PROTOCOL);
+            evidence.result.put("database_conditions", databaseConditions);
             evidence.phase("prepare", preparing);
             var source = sourceDb.getCollection(RECORDS, BsonDocument.class);
             var target = targetDb.getCollection(RECORDS, BsonDocument.class);
