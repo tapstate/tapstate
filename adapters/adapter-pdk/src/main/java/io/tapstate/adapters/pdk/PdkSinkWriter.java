@@ -331,30 +331,18 @@ final class PdkSinkWriter implements SinkWriter {
     private synchronized WriteResult deliver(List<Envelope> records) {
         try {
             return connector.underLoader(() -> {
-                if (mode == WriteMode.APPEND) {
-                    EncodedBatch batch = encodedRows(records, new FlushedTotals());
-                    Map<String, List<TapRecordEvent>> rowsByTable = batch.rows();
-                    if (rowsByTable.isEmpty()) {
-                        return new WriteResult(0, 0);
-                    }
-                    if (rowsByTable.size() > 1) {
-                        // Reject before the first write so a retry cannot duplicate an earlier table.
-                        throw writeFailed(connector.connectorId(), new IllegalStateException(
-                                "append mode rejects a multi-table batch before any connector write"));
-                    }
-                    verifyBatchIdentities(batch.keys());
-                    return writeRows(rowsByTable, batch.logicalRows(), batch.envelopes());
+                List<PreparedRow> prepared = prepareBatchRows(records);
+                if (prepared.isEmpty()) {
+                    return new WriteResult(0, 0);
                 }
-                var flushed = new FlushedTotals();
-                EncodedBatch batch = encodedRows(records, flushed);
-                Map<String, List<TapRecordEvent>> rowsByTable = batch.rows();
-                if (rowsByTable.isEmpty()) {
-                    return new WriteResult(flushed.written, flushed.acknowledgedRows);
+                if (mode == WriteMode.APPEND && distinctStreamCount(prepared) > 1) {
+                    // Reject before the first write so a retry cannot duplicate an earlier table.
+                    throw writeFailed(connector.connectorId(), new IllegalStateException(
+                            "append mode rejects a multi-table batch before any connector write"));
                 }
-                verifyBatchIdentities(batch.keys());
-                WriteResult tail = writeRows(rowsByTable, batch.logicalRows(), batch.envelopes());
-                return new WriteResult(flushed.written + tail.written(),
-                        flushed.acknowledgedRows + tail.acknowledgedRows());
+                verifyBatchIdentities(collectBatchDocumentKeys(prepared));
+                List<BatchOp> plan = buildBatchPlan(prepared);
+                return executeBatchPlan(plan);
             });
         } catch (TapstateException e) {
             throw e;
@@ -377,78 +365,167 @@ final class PdkSinkWriter implements SinkWriter {
         keys.forEach((stream, streamKeys) -> PdkMongoIdentityGuard.verify(connector, identities.get(stream), streamKeys));
     }
 
-    private static final class FlushedTotals {
-        private long written;
-        private long acknowledgedRows;
-    }
-
-    private record EncodedBatch(Map<String, List<TapRecordEvent>> rows,
-            Map<String, Integer> logicalRows,
-            Map<String, List<Envelope>> envelopes,
-            Map<String, List<Map<String, Object>>> keys) { }
+    private record UniqueMove(TapDeleteRecordEvent delete, TapUpdateRecordEvent upsert, Set<String> removed) { }
 
     private record PreparedRow(Envelope row, TargetIdentityPlan identity, TargetTable target,
-            TapRecordEvent preview) { }
+            TapRecordEvent encoded, UniqueMove move) { }
 
-    private EncodedBatch encodedRows(List<Envelope> records, FlushedTotals flushed) throws Throwable {
-        List<PreparedRow> validated = validateBatchRows(records);
-        Map<String, List<Map<String, Object>>> keys = new LinkedHashMap<>();
-        Map<String, List<TapRecordEvent>> rowsByTable = new LinkedHashMap<>();
-        Map<String, List<Envelope>> envelopesByTable = new LinkedHashMap<>();
-        Map<String, Integer> logicalRows = new LinkedHashMap<>();
-        for (PreparedRow item : validated) {
-            Envelope row = item.row();
-            List<TapRecordEvent> encodedEvents = new ArrayList<>(2);
-            appendEncodedRow(item, encodedEvents, rowsByTable, logicalRows, envelopesByTable, keys, flushed);
-            if (!encodedEvents.isEmpty()) {
-                collectDocumentKeys(item.identity(), row, keys);
-                rowsByTable.computeIfAbsent(row.src(), ignored -> new ArrayList<>()).addAll(encodedEvents);
-                envelopesByTable.computeIfAbsent(row.src(), ignored -> new ArrayList<>()).add(row);
-                logicalRows.merge(row.src(), 1, Integer::sum);
-            }
+    private sealed interface BatchOp permits WriteChunk, MoveOp { }
+
+    private record WriteChunk(String stream, TargetTable target, TapTable table,
+            List<TapRecordEvent> rows, int logicalRows) implements BatchOp { }
+
+    private record MoveOp(PreparedRow item, TapTable table, WriteChunk preFlush) implements BatchOp { }
+
+    private static int distinctStreamCount(List<PreparedRow> prepared) {
+        Set<String> streams = new LinkedHashSet<>();
+        for (PreparedRow item : prepared) {
+            streams.add(item.row().src());
         }
-        return new EncodedBatch(rowsByTable, logicalRows, envelopesByTable, keys);
+        return streams.size();
     }
 
-    /** Validates every row in the batch before any lookup-driven flush can write to the connector. */
-    private List<PreparedRow> validateBatchRows(List<Envelope> records) {
+    private static Map<String, List<Map<String, Object>>> collectBatchDocumentKeys(List<PreparedRow> prepared) {
+        Map<String, List<Map<String, Object>>> keys = new LinkedHashMap<>();
+        for (PreparedRow item : prepared) {
+            collectDocumentKeys(item.identity(), item.row(), keys);
+        }
+        return keys;
+    }
+
+    /** Encodes and verifies every row in the batch before any identity check, table prep, flush, or key move writes. */
+    private List<PreparedRow> prepareBatchRows(List<Envelope> records) {
         List<PreparedRow> prepared = new ArrayList<>(records.size());
         for (Envelope env : records) {
             if (env.op() == Op.DDL) {
                 handleDdlEvent();
                 continue;
             }
-            TargetIdentityPlan identity = identities.get(env.src());
-            Envelope row = identity == null ? env : TargetIdentityProjection.apply(identity, env);
-            TargetTable target = projectedTarget(row.src(), targets.get(row.src()));
-            PdkSinkKeyConstraints.validateMatchFieldNames(connector.connectorId(), target);
-            TapRecordEvent preview = null;
-            if (mode != WriteMode.APPEND) {
-                if (selectedDocumentKey(target)) {
-                    requireImmutableDocumentId(target, row);
-                }
-                if (target != null && target.hasDeferredDecimal()) {
-                    var declared = tableModel(row.src(), target).write().getNameFieldMap();
-                    PdkDeferredDecimal.fields(target, declared, row.before());
-                    PdkDeferredDecimal.fields(target, declared, row.after());
-                }
-                if (target != null && target.matchFields() != null && !target.uniqueMatchKey()) {
-                    validateNonUniqueMatchRow(target, row);
-                }
-                if (target != null && target.matchFields() != null && target.uniqueMatchKey()
-                        && row.op() == Op.UPDATE) {
-                    preview = encode(row, target);
-                    verifyDocumentKeys(identity, row, preview);
-                    if (preview instanceof TapUpdateRecordEvent update && matchFieldsChanged(target, update)
-                            && connector.functions().getQueryByAdvanceFilterFunction() == null) {
-                        throw identityCheckFailed(target,
-                                "unique match_fields key move requires query support to verify destination key");
-                    }
-                }
-            }
-            prepared.add(new PreparedRow(row, identity, target, preview));
+            prepared.add(prepareRow(env));
         }
         return prepared;
+    }
+
+    private PreparedRow prepareRow(Envelope env) {
+        TargetIdentityPlan identity = identities.get(env.src());
+        Envelope row = identity == null ? env : TargetIdentityProjection.apply(identity, env);
+        TargetTable target = projectedTarget(row.src(), targets.get(row.src()));
+        PdkSinkKeyConstraints.validateMatchFieldNames(connector.connectorId(), target);
+        if (mode == WriteMode.APPEND) {
+            TapRecordEvent encoded = encode(asInsert(row), target);
+            verifyDocumentKeys(identity, row, encoded);
+            return new PreparedRow(row, identity, target, encoded, null);
+        }
+        if (selectedDocumentKey(target)) {
+            requireImmutableDocumentId(target, row);
+        }
+        if (target != null && target.hasDeferredDecimal()) {
+            var declared = tableModel(row.src(), target).write().getNameFieldMap();
+            PdkDeferredDecimal.fields(target, declared, row.before());
+            PdkDeferredDecimal.fields(target, declared, row.after());
+        }
+        if (target != null && target.matchFields() != null) {
+            if (!target.uniqueMatchKey()) {
+                return prepareNonUniqueMatchRow(row, identity, target);
+            }
+            if (row.op() == Op.UPDATE) {
+                return prepareUniqueMatchKeyUpdate(row, identity, target);
+            }
+        }
+        TapRecordEvent encoded = encode(row, target);
+        verifyDocumentKeys(identity, row, encoded);
+        return new PreparedRow(row, identity, target, encoded, null);
+    }
+
+    private PreparedRow prepareNonUniqueMatchRow(Envelope row, TargetIdentityPlan identity, TargetTable target) {
+        validateNonUniqueMatchRow(target, row);
+        List<String> matchFields = Objects.requireNonNull(target.matchFields(), "matchFields");
+        if (row.op() == Op.DELETE) {
+            TapRecordEvent encoded = encode(row, target);
+            verifyDocumentKeys(identity, row, encoded);
+            return new PreparedRow(row, identity, target, encoded, null);
+        }
+        Map<String, Object> after = withExplicitNullMatchFields(matchFields, row.after());
+        Envelope normalized = normalizeNonUniqueWriteRow(row, after);
+        TapRecordEvent encoded = encode(normalized, target);
+        verifyDocumentKeys(identity, normalized, encoded);
+        return new PreparedRow(row, identity, target, encoded, null);
+    }
+
+    private PreparedRow prepareUniqueMatchKeyUpdate(Envelope row, TargetIdentityPlan identity, TargetTable target) {
+        TapRecordEvent preview = encode(row, target);
+        verifyDocumentKeys(identity, row, preview);
+        if (preview instanceof TapUpdateRecordEvent update && matchFieldsChanged(target, update)) {
+            if (connector.functions().getQueryByAdvanceFilterFunction() == null) {
+                throw identityCheckFailed(target,
+                        "unique match_fields key move requires query support to verify destination key");
+            }
+            // Split provably unique key changes into DELETE(old_key) + UPSERT(new_key) via writeRecord
+            // only after confirming the destination key is not owned by an unrelated row.
+            Envelope deleteEnv = Envelope.delete(row.ts(), row.src(), row.before(), row.schema());
+            Set<String> removed = removedAbsentFromAfter(row, row.after());
+            Envelope upsertEnv = Envelope.update(row.ts(), row.src(), null, row.after(), row.schema())
+                    .withRemoved(removed);
+            TapDeleteRecordEvent delete = (TapDeleteRecordEvent) encode(deleteEnv, target);
+            TapUpdateRecordEvent upsert = (TapUpdateRecordEvent) encode(upsertEnv, target);
+            verifyDocumentKeys(identity, deleteEnv, delete);
+            verifyDocumentKeys(identity, upsertEnv, upsert);
+            return new PreparedRow(row, identity, target, null, new UniqueMove(delete, upsert, removed));
+        }
+        return new PreparedRow(row, identity, target, preview, null);
+    }
+
+    /** Prepares every write table for pre-move flushes, moves, and tail writes before the first connector write. */
+    private List<BatchOp> buildBatchPlan(List<PreparedRow> prepared) throws Throwable {
+        List<BatchOp> plan = new ArrayList<>();
+        Map<String, TargetTable> bufferedTargets = new LinkedHashMap<>();
+        Map<String, List<TapRecordEvent>> rowsByTable = new LinkedHashMap<>();
+        Map<String, List<Envelope>> envelopesByTable = new LinkedHashMap<>();
+        for (PreparedRow item : prepared) {
+            Envelope row = item.row();
+            String stream = row.src();
+            if (item.move() != null) {
+                WriteChunk preFlush = drainBufferedChunk(stream, bufferedTargets, rowsByTable, envelopesByTable);
+                TapTable moveTable = prepareTargetTableForWrite(stream, item.target(), List.of(row));
+                plan.add(new MoveOp(item, moveTable, preFlush));
+                continue;
+            }
+            bufferedTargets.putIfAbsent(stream, item.target());
+            rowsByTable.computeIfAbsent(stream, ignored -> new ArrayList<>()).add(item.encoded());
+            envelopesByTable.computeIfAbsent(stream, ignored -> new ArrayList<>()).add(row);
+        }
+        for (String stream : List.copyOf(rowsByTable.keySet())) {
+            plan.add(Objects.requireNonNull(
+                    drainBufferedChunk(stream, bufferedTargets, rowsByTable, envelopesByTable), "tail"));
+        }
+        return plan;
+    }
+
+    private WriteChunk drainBufferedChunk(String stream, Map<String, TargetTable> bufferedTargets,
+            Map<String, List<TapRecordEvent>> rowsByTable, Map<String, List<Envelope>> envelopesByTable)
+            throws Throwable {
+        List<TapRecordEvent> buffered = rowsByTable.remove(stream);
+        if (buffered == null) {
+            return null;
+        }
+        TargetTable target = bufferedTargets.remove(stream);
+        List<Envelope> envelopes = Objects.requireNonNull(envelopesByTable.remove(stream), "envelopes");
+        TapTable table = prepareTableForWrite(stream, target, buffered, envelopes);
+        return new WriteChunk(stream, target, table, buffered, envelopes.size());
+    }
+
+    private WriteResult executeBatchPlan(List<BatchOp> plan) throws Throwable {
+        long written = 0;
+        long acknowledgedRows = 0;
+        for (BatchOp op : plan) {
+            WriteResult step = switch (op) {
+                case WriteChunk chunk -> writeChunk(chunk);
+                case MoveOp move -> executeUniqueKeyMove(move);
+            };
+            written += step.written();
+            acknowledgedRows += step.acknowledgedRows();
+        }
+        return new WriteResult(written, acknowledgedRows);
     }
 
     private void validateNonUniqueMatchRow(TargetTable target, Envelope row) {
@@ -472,51 +549,6 @@ final class PdkSinkWriter implements SinkWriter {
                     new IllegalStateException("schema change reached a sink whose ddl policy is fail"));
         }
         // ignore: drop the schema change. apply: applying it to the target is a later slice, so drop it too.
-    }
-
-    private void appendEncodedRow(PreparedRow item, List<TapRecordEvent> targetRows,
-            Map<String, List<TapRecordEvent>> rowsByTable, Map<String, Integer> logicalRows,
-            Map<String, List<Envelope>> envelopesByTable, Map<String, List<Map<String, Object>>> keys,
-            FlushedTotals flushed) throws Throwable {
-        Envelope row = item.row();
-        TargetIdentityPlan identity = item.identity();
-        TargetTable target = item.target();
-        if (mode == WriteMode.APPEND) {
-            TapRecordEvent encoded = encode(asInsert(row), target);
-            verifyDocumentKeys(identity, row, encoded);
-            targetRows.add(encoded);
-            return;
-        }
-        if (target != null && target.matchFields() != null) {
-            if (!target.uniqueMatchKey()) {
-                appendNonUniqueMatchRow(row, identity, target, targetRows);
-                return;
-            }
-            if (row.op() == Op.UPDATE) {
-                appendUniqueMatchKeyUpdate(row, identity, target, item.preview(), targetRows,
-                        rowsByTable, logicalRows, envelopesByTable, keys, flushed);
-                return;
-            }
-        }
-        TapRecordEvent encoded = encode(row, target);
-        verifyDocumentKeys(identity, row, encoded);
-        targetRows.add(encoded);
-    }
-
-    private void appendNonUniqueMatchRow(Envelope row, TargetIdentityPlan identity, TargetTable target,
-            List<TapRecordEvent> targetRows) {
-        List<String> matchFields = Objects.requireNonNull(target.matchFields(), "matchFields");
-        if (row.op() == Op.DELETE) {
-            TapRecordEvent encoded = encode(row, target);
-            verifyDocumentKeys(identity, row, encoded);
-            targetRows.add(encoded);
-            return;
-        }
-        Map<String, Object> after = withExplicitNullMatchFields(matchFields, row.after());
-        Envelope normalized = normalizeNonUniqueWriteRow(row, after);
-        TapRecordEvent encoded = encode(normalized, target);
-        verifyDocumentKeys(identity, normalized, encoded);
-        targetRows.add(encoded);
     }
 
     private static Envelope normalizeNonUniqueWriteRow(Envelope row, Map<String, Object> after) {
@@ -557,59 +589,44 @@ final class PdkSinkWriter implements SinkWriter {
         return copy == null ? after : copy;
     }
 
-    private void appendUniqueMatchKeyUpdate(Envelope row, TargetIdentityPlan identity, TargetTable target,
-            TapRecordEvent preview, List<TapRecordEvent> targetRows, Map<String, List<TapRecordEvent>> rowsByTable,
-            Map<String, Integer> logicalRows, Map<String, List<Envelope>> envelopesByTable,
-            Map<String, List<Map<String, Object>>> keys, FlushedTotals flushed) throws Throwable {
-        TapRecordEvent encoded = preview != null ? preview : encode(row, target);
-        if (encoded instanceof TapUpdateRecordEvent update && matchFieldsChanged(target, update)) {
-            // Split provably unique key changes into DELETE(old_key) + UPSERT(new_key) via writeRecord
-            // only after confirming the destination key is not owned by an unrelated row.
-            Envelope deleteEnv = Envelope.delete(row.ts(), row.src(), row.before(), row.schema());
-            Set<String> removed = removedAbsentFromAfter(row, row.after());
-            Envelope upsertEnv = Envelope.update(row.ts(), row.src(), null, row.after(), row.schema())
-                    .withRemoved(removed);
-            TapDeleteRecordEvent delete = (TapDeleteRecordEvent) encode(deleteEnv, target);
-            TapUpdateRecordEvent upsert = (TapUpdateRecordEvent) encode(upsertEnv, target);
-            verifyDocumentKeys(identity, deleteEnv, delete);
-            verifyDocumentKeys(identity, upsertEnv, upsert);
-            executeUniqueKeyMove(row, identity, target, delete, upsert, removed,
-                    rowsByTable, logicalRows, envelopesByTable, keys, flushed);
-        } else {
-            targetRows.add(encoded);
-        }
-    }
-
     private enum BufferedKeyState { NONE, CREATED, UPDATED, DELETED }
 
-    private void executeUniqueKeyMove(Envelope row, TargetIdentityPlan identity, TargetTable target,
-            TapDeleteRecordEvent delete, TapUpdateRecordEvent upsert, Set<String> removed,
-            Map<String, List<TapRecordEvent>> rowsByTable, Map<String, Integer> logicalRows,
-            Map<String, List<Envelope>> envelopesByTable, Map<String, List<Map<String, Object>>> keys,
-            FlushedTotals flushed) throws Throwable {
-        Objects.requireNonNull(target, "target");
+    private WriteResult executeUniqueKeyMove(MoveOp moveOp) throws Throwable {
+        PreparedRow item = moveOp.item();
+        Envelope row = item.row();
+        TargetTable target = Objects.requireNonNull(item.target(), "target");
+        UniqueMove move = Objects.requireNonNull(item.move(), "move");
+        TapDeleteRecordEvent delete = move.delete();
+        TapUpdateRecordEvent upsert = move.upsert();
         List<String> matchFields = Objects.requireNonNull(target.matchFields(), "matchFields");
         QueryByAdvanceFilterFunction query = Objects.requireNonNull(
                 connector.functions().getQueryByAdvanceFilterFunction(), "query");
-        List<TapRecordEvent> buffered = rowsByTable.get(row.src());
-        if (buffered != null && !buffered.isEmpty()) {
+        TapTable writeTable = moveOp.table();
+        long written = 0;
+        long acknowledgedRows = 0;
+        WriteChunk preFlush = moveOp.preFlush();
+        if (preFlush != null) {
             // Before flushing buffered deletes that vacate the destination key, confirm the source key
             // exists unless an earlier buffered insert in this batch creates it. Otherwise a replay of
             // [delete(new), move(old->new)] or [update(old), delete(new), move(old->new)] would delete
             // the already-moved row and drop untouched fields.
-            if (bufferedKeyState(buffered, matchFields, upsert.getAfter()) == BufferedKeyState.DELETED
-                    && bufferedKeyState(buffered, matchFields, delete.getBefore()) != BufferedKeyState.CREATED) {
-                TapTable preFlushTable = prepareTargetTableForWrite(row.src(), target, List.of(row));
-                List<Map<String, Object>> oldBeforeFlush = lookupStoredRows(preFlushTable, matchFields, delete.getBefore(), query);
+            if (bufferedKeyState(preFlush.rows(), matchFields, upsert.getAfter()) == BufferedKeyState.DELETED
+                    && bufferedKeyState(preFlush.rows(), matchFields, delete.getBefore()) != BufferedKeyState.CREATED) {
+                List<Map<String, Object>> oldBeforeFlush = lookupStoredRows(writeTable, matchFields, delete.getBefore(), query);
                 if (oldBeforeFlush.isEmpty()
-                        && !lookupStoredRows(preFlushTable, matchFields, upsert.getAfter(), query).isEmpty()) {
+                        && !lookupStoredRows(writeTable, matchFields, upsert.getAfter(), query).isEmpty()) {
                     throw identityCheckFailed(target,
                             "unique match_fields key move cannot delete occupied destination when source row is absent");
                 }
             }
-            flushBufferedStream(row.src(), target, rowsByTable, logicalRows, envelopesByTable, keys, flushed);
+            WriteResult partial = writeChunk(preFlush);
+            if (partial.acknowledgedRows() != preFlush.logicalRows()) {
+                throw identityCheckFailed(target,
+                        "prior batch writes were not acknowledged before key move lookup");
+            }
+            written += partial.written();
+            acknowledgedRows += partial.acknowledgedRows();
         }
-        TapTable writeTable = prepareTargetTableForWrite(row.src(), target, List.of(row));
         List<Map<String, Object>> oldFound = lookupStoredRows(writeTable, matchFields, delete.getBefore(), query);
         if (oldFound.size() > 1) {
             throw identityCheckFailed(target,
@@ -622,21 +639,17 @@ final class PdkSinkWriter implements SinkWriter {
                     "unique match_fields key move destination already exists for " + matchFields);
         }
         if (oldStored != null) {
-            mergeStoredFields(row, oldStored, upsert, removed);
+            mergeStoredFields(row, oldStored, upsert, move.removed());
         } else {
-            String omitted = firstOmittedDeclaredField(target, Objects.requireNonNull(row.after(), "after"), removed);
+            String omitted = firstOmittedDeclaredField(target, Objects.requireNonNull(row.after(), "after"), move.removed());
             if (omitted != null) {
                 throw identityCheckFailed(target,
                         "unique match_fields key move cannot reconstruct omitted field " + omitted
                                 + " when source row is absent");
             }
         }
-        if (identity != null && documentIdentity(identity)) {
-            Map<String, List<Map<String, Object>>> moveKeys = new LinkedHashMap<>();
-            collectDocumentKeys(identity, row, moveKeys);
-            verifyBatchIdentities(moveKeys);
-        }
-        writeUniqueKeyMove(row, target, matchFields, writeTable, delete, upsert, oldStored, query, flushed);
+        WriteResult moved = writeUniqueKeyMove(row, target, matchFields, writeTable, delete, upsert, oldStored, query);
+        return new WriteResult(written + moved.written(), acknowledgedRows + moved.acknowledgedRows());
     }
 
     private String firstOmittedDeclaredField(TargetTable target, Map<String, Object> after, Set<String> removed) {
@@ -653,21 +666,20 @@ final class PdkSinkWriter implements SinkWriter {
         return null;
     }
 
-    private void writeUniqueKeyMove(Envelope row, TargetTable target, List<String> matchFields, TapTable writeTable,
+    private WriteResult writeUniqueKeyMove(Envelope row, TargetTable target, List<String> matchFields, TapTable writeTable,
             TapDeleteRecordEvent delete, TapUpdateRecordEvent upsert, Map<String, Object> oldStored,
-            QueryByAdvanceFilterFunction query, FlushedTotals flushed) throws Throwable {
+            QueryByAdvanceFilterFunction query) throws Throwable {
         var functions = connector.functions();
         TransactionBeginFunction begin = functions.getTransactionBeginFunction();
         TransactionCommitFunction commit = functions.getTransactionCommitFunction();
         TransactionRollbackFunction rollback = functions.getTransactionRollbackFunction();
-        List<TapRecordEvent> moveEvents = List.of(delete, upsert);
+        WriteChunk moveChunk = new WriteChunk(row.src(), target, writeTable, List.of(delete, upsert), 1);
         if (begin != null && commit != null && rollback != null) {
             connector.requireActive();
             begin.begin(connector.context());
             boolean committed = false;
             try {
-                WriteResult partial = writeRows(Map.of(row.src(), moveEvents), Map.of(row.src(), 1),
-                        Map.of(row.src(), List.of(row)));
+                WriteResult partial = writeChunk(moveChunk);
                 if (partial.acknowledgedRows() != 1L) {
                     throw identityCheckFailed(target,
                             "unique match_fields key move was not acknowledged by target");
@@ -675,8 +687,7 @@ final class PdkSinkWriter implements SinkWriter {
                 connector.requireActive();
                 commit.commit(connector.context());
                 committed = true;
-                flushed.written += partial.written();
-                flushed.acknowledgedRows += partial.acknowledgedRows();
+                return partial;
             } catch (Throwable failure) {
                 if (!committed) {
                     try {
@@ -687,17 +698,14 @@ final class PdkSinkWriter implements SinkWriter {
                 }
                 throw failure;
             }
-            return;
         }
         try {
-            WriteResult partial = writeRows(Map.of(row.src(), moveEvents), Map.of(row.src(), 1),
-                    Map.of(row.src(), List.of(row)));
+            WriteResult partial = writeChunk(moveChunk);
             if (partial.acknowledgedRows() != 1L) {
                 throw identityCheckFailed(target,
                         "unique match_fields key move was not acknowledged by target");
             }
-            flushed.written += partial.written();
-            flushed.acknowledgedRows += partial.acknowledgedRows();
+            return partial;
         } catch (Throwable failure) {
             if (oldStored != null) {
                 compensateFailedKeyMove(row, target, matchFields, writeTable, delete, upsert, oldStored, query, failure);
@@ -804,26 +812,6 @@ final class PdkSinkWriter implements SinkWriter {
         }
     }
 
-    private void flushBufferedStream(String stream, TargetTable target, Map<String, List<TapRecordEvent>> rowsByTable,
-            Map<String, Integer> logicalRows, Map<String, List<Envelope>> envelopesByTable,
-            Map<String, List<Map<String, Object>>> keys, FlushedTotals flushed) throws Throwable {
-        List<TapRecordEvent> buffered = Objects.requireNonNull(rowsByTable.remove(stream), "buffered");
-        int expectedLogical = Objects.requireNonNull(logicalRows.remove(stream), "logicalRows");
-        List<Envelope> bufferedEnvelopes = Objects.requireNonNull(envelopesByTable.remove(stream), "envelopes");
-        List<Map<String, Object>> streamKeys = keys.remove(stream);
-        if (streamKeys != null && !streamKeys.isEmpty()) {
-            verifyBatchIdentities(Map.of(stream, streamKeys));
-        }
-        WriteResult partial = writeRows(Map.of(stream, buffered),
-                Map.of(stream, expectedLogical), Map.of(stream, bufferedEnvelopes));
-        if (partial.acknowledgedRows() != expectedLogical) {
-            throw identityCheckFailed(target,
-                    "prior batch writes were not acknowledged before key move lookup");
-        }
-        flushed.written += partial.written();
-        flushed.acknowledgedRows += partial.acknowledgedRows();
-    }
-
     private List<Map<String, Object>> lookupStoredRows(TapTable writeTable, List<String> matchFields,
             Map<String, Object> keyImage, QueryByAdvanceFilterFunction query) throws Throwable {
         DataMap match = DataMap.create();
@@ -892,40 +880,31 @@ final class PdkSinkWriter implements SinkWriter {
         if (identity != null && documentIdentity(identity)) MongoIdentityKeys.verifyEncoded(connector.conversions(), identity, row, encoded);
     }
 
-    private WriteResult writeRows(Map<String, List<TapRecordEvent>> rowsByTable,
-            Map<String, Integer> logicalRowsByTable, Map<String, List<Envelope>> envelopesByTable) throws Throwable {
-        long written = 0;
-        long acknowledgedRows = 0;
-        for (Map.Entry<String, List<TapRecordEvent>> entry : rowsByTable.entrySet()) {
-            List<TapRecordEvent> rows = entry.getValue();
-            TargetTable target = projectedTarget(entry.getKey(), targets.get(entry.getKey()));
-            List<Envelope> streamEnvelopes = envelopesByTable.getOrDefault(entry.getKey(), List.of());
-            TapTable table = prepareTableForWrite(entry.getKey(), target, rows, streamEnvelopes);
-            if (target != null) {
-                // The connector receives both a table model and record events; its write path may
-                // route by the event table id, so both must name the resolved target collection.
-                rows.forEach(row -> row.setTableId(target.name()));
-            }
-            // A connector may report the batch in several flushes, one callback each; accumulate.
-            // The frozen PDK API stores alternatives by the current thread name.
-            writeAlternatives.forEach(connector.context().getConnectorCapabilities()::alternative);
-            connector.requireActive();
-            int logicalRows = logicalRowsByTable.getOrDefault(entry.getKey(), rows.size());
-            var outcome = new BatchOutcome();
-            try {
-                write.writeRecord(connector.context(), rows, table, outcome::accept);
-                if (outcome.failure != null) throw outcome.failure;
-            } catch (Throwable failure) {
-                operation(table.getId(), failure);
-                throw failure;
-            }
-            operation(table.getId(), null);
-            written += outcome.written;
-            // The synchronous writer completed this table's submitted envelopes without errors.
-            // Physical change counts can be lower for no-ops or higher when a unique key change splits.
-            if (outcome.reported) acknowledgedRows += logicalRows;
+    private WriteResult writeChunk(WriteChunk chunk) throws Throwable {
+        List<TapRecordEvent> rows = chunk.rows();
+        TargetTable target = chunk.target();
+        TapTable table = chunk.table();
+        if (target != null) {
+            // The connector receives both a table model and record events; its write path may
+            // route by the event table id, so both must name the resolved target collection.
+            rows.forEach(row -> row.setTableId(target.name()));
         }
-        return new WriteResult(written, acknowledgedRows);
+        // A connector may report the batch in several flushes, one callback each; accumulate.
+        // The frozen PDK API stores alternatives by the current thread name.
+        writeAlternatives.forEach(connector.context().getConnectorCapabilities()::alternative);
+        connector.requireActive();
+        var outcome = new BatchOutcome();
+        try {
+            write.writeRecord(connector.context(), rows, table, outcome::accept);
+            if (outcome.failure != null) throw outcome.failure;
+        } catch (Throwable failure) {
+            operation(table.getId(), failure);
+            throw failure;
+        }
+        operation(table.getId(), null);
+        // The synchronous writer completed this table's submitted envelopes without errors.
+        // Physical change counts can be lower for no-ops or higher when a unique key change splits.
+        return new WriteResult(outcome.written, outcome.reported ? chunk.logicalRows() : 0L);
     }
 
     private TargetTable projectedTarget(String stream, TargetTable original) {

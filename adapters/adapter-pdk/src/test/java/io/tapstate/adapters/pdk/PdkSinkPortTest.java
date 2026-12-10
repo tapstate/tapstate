@@ -922,6 +922,176 @@ class PdkSinkPortTest {
     }
 
     @Test
+    void uniqueKeyMoveRejectsBeforeAnyWriteWhenTailRowFailsVerifyDocumentKeysOrBatchIdentitiesOrTablePrep(
+            @TempDir Path dir) throws Throwable {
+        var jar = Synthetic.countingSink(dir);
+        var ref = provisioner(jar, "synthetic.CountingSink").resolve("demo");
+        var ordersTarget = new TargetTable("live_orders", List.of(
+                new TargetField("number", "int", true, io.tapstate.core.common.TapstateType.INT64),
+                new TargetField("tag", "varchar", false, io.tapstate.core.common.TapstateType.STRING),
+                new TargetField("untouched", "varchar", false, io.tapstate.core.common.TapstateType.STRING)),
+                List.of(), null, List.of("number"), null, true, false);
+        var unwind = new io.tapstate.spi.sink.UnwindIdentity(List.of("_id"), "_unwind_source_id");
+        var itemsTarget = new TargetTable("items_expanded", List.of(
+                new TargetField("_id", "bigint", true, io.tapstate.core.common.TapstateType.INT64),
+                new TargetField("position", "bigint", true, io.tapstate.core.common.TapstateType.INT64),
+                new TargetField("label", "varchar", false, io.tapstate.core.common.TapstateType.STRING)),
+                List.of(new TargetIndex(List.of("_id", "position"), true)), unwind);
+        var tailPrepTarget = new TargetTable("tail_prepared", List.of(
+                new TargetField("id", "int", true, io.tapstate.core.common.TapstateType.INT64)));
+        var config = new SinkConfig("mongodb-atlas", Map.of(), WriteMode.UPSERT, DdlPolicy.FAIL,
+                null, null, io.tapstate.spi.sink.OnFullLoad.APPEND, true);
+
+        // 1. Tail row fails verifyDocumentKeys (MongoIdentityKeys.verifyEncoded) -> ZERO connector writes; row 7 preserved, 8 vacant.
+        var stored1 = new java.util.LinkedHashMap<Object, Map<String, Object>>();
+        stored1.put(7, new java.util.LinkedHashMap<>(Map.of("number", 7, "tag", "v7", "untouched", "keep")));
+        var writes1 = new AtomicInteger();
+        var connector1 = PdkConnector.open("mongodb-atlas", ref, Map.of());
+        var unwindIdx = new io.tapdata.entity.schema.TapIndex().name("uk_unwind").unique(true)
+                .indexField(new io.tapdata.entity.schema.TapIndexField().name("_unwind_source_id").fieldAsc(true))
+                .indexField(new io.tapdata.entity.schema.TapIndexField().name("position").fieldAsc(true));
+        connector1.functions().supportGetTableNamesFunction((context, batchSize, consumer) ->
+                consumer.accept(List.of("live_orders", "items_expanded")));
+        connector1.functions().supportQueryIndexes((context, table, out) -> out.accept(List.of(unwindIdx)));
+        connector1.functions().supportCreateIndex((context, table, event) -> {});
+        connector1.functions().supportExecuteCommandFunction((context, command, out) -> out.accept(
+                new io.tapdata.pdk.apis.entity.ExecuteResult().result(List.of(Map.of("rows", List.of())))));
+        connector1.functions().supportQueryByAdvanceFilter((context, filter, table, consumer) -> {
+            var res = new io.tapdata.pdk.apis.entity.FilterResults();
+            Object key = filter.getMatch() == null ? null : filter.getMatch().get("number");
+            Map<String, Object> row = stored1.get(key);
+            res.setResults(row == null ? List.of() : List.of(new java.util.LinkedHashMap<>(row)));
+            consumer.accept(res);
+        });
+        connector1.functions().supportWriteRecord((context, events, table, result) -> {});
+        try (var writer = new PdkSinkWriter(connector1, (context, events, table, result) -> {
+            writes1.incrementAndGet();
+            result.accept(new WriteListResult<>(0L, (long) events.size(), 0L));
+        }, config, Map.of("orders", ordersTarget, "items", itemsTarget), null)) {
+            var move7to8 = Envelope.update(1L, "orders",
+                    Map.of("number", 7), Map.of("number", 8, "tag", "v8"), null);
+            var badEncodedTail = Envelope.insert(2L, "items",
+                    Map.of("_id", 10L, "label", "missing-position"), null);
+            assertThatThrownBy(() -> await(writer, List.of(move7to8, badEncodedTail)))
+                    .isInstanceOf(ExecutionException.class)
+                    .cause().isInstanceOfSatisfying(TapstateException.class, failure ->
+                            assertThat(failure.code()).isEqualTo(ConnectorError.TARGET_IDENTITY_CONFLICT));
+        }
+        assertThat(writes1.get()).isZero();
+        assertThat(stored1).containsKey(7).doesNotContainKey(8);
+
+        // 2. Tail row fails verifyBatchIdentities (PdkMongoIdentityGuard) -> ZERO connector writes; row 7 preserved, 8 vacant.
+        var stored2 = new java.util.LinkedHashMap<Object, Map<String, Object>>();
+        stored2.put(7, new java.util.LinkedHashMap<>(Map.of("number", 7, "tag", "v7", "untouched", "keep")));
+        var writes2 = new AtomicInteger();
+        var connector2 = PdkConnector.open("mongodb-atlas", ref, Map.of());
+        connector2.functions().supportGetTableNamesFunction((context, batchSize, consumer) ->
+                consumer.accept(List.of("live_orders", "items_expanded")));
+        connector2.functions().supportQueryIndexes((context, table, out) -> out.accept(List.of(unwindIdx)));
+        connector2.functions().supportCreateIndex((context, table, event) -> {});
+        connector2.functions().supportExecuteCommandFunction((context, command, out) -> out.accept(
+                new io.tapdata.pdk.apis.entity.ExecuteResult().result(List.of(
+                        Map.of("rows", List.of(Map.of("safe", false)))))));
+        connector2.functions().supportQueryByAdvanceFilter((context, filter, table, consumer) -> {
+            var res = new io.tapdata.pdk.apis.entity.FilterResults();
+            Object key = filter.getMatch() == null ? null : filter.getMatch().get("number");
+            Map<String, Object> row = stored2.get(key);
+            res.setResults(row == null ? List.of() : List.of(new java.util.LinkedHashMap<>(row)));
+            consumer.accept(res);
+        });
+        connector2.functions().supportWriteRecord((context, events, table, result) -> {});
+        try (var writer = new PdkSinkWriter(connector2, (context, events, table, result) -> {
+            writes2.incrementAndGet();
+            result.accept(new WriteListResult<>(0L, (long) events.size(), 0L));
+        }, config, Map.of("orders", ordersTarget, "items", itemsTarget), null)) {
+            var move7to8 = Envelope.update(1L, "orders",
+                    Map.of("number", 7), Map.of("number", 8, "tag", "v8"), null);
+            var guardedTail = Envelope.insert(2L, "items",
+                    Map.of("_id", 10L, "position", 0L, "label", "ok"), null);
+            assertThatThrownBy(() -> await(writer, List.of(move7to8, guardedTail)))
+                    .isInstanceOf(ExecutionException.class)
+                    .cause().isInstanceOfSatisfying(TapstateException.class, failure ->
+                            assertThat(failure.code()).isEqualTo(ConnectorError.TARGET_IDENTITY_CONFLICT));
+        }
+        assertThat(writes2.get()).isZero();
+        assertThat(stored2).containsKey(7).doesNotContainKey(8);
+
+        // 3. Tail stream fails prepareTableForWrite (both regular and deferred-decimal targets) -> ZERO writes; row 7 preserved, 8 vacant.
+        var stored3 = new java.util.LinkedHashMap<Object, Map<String, Object>>();
+        stored3.put(7, new java.util.LinkedHashMap<>(Map.of("number", 7, "tag", "v7", "untouched", "keep")));
+        var writes3 = new AtomicInteger();
+        var connector3 = PdkConnector.open("mongodb-atlas", ref, Map.of());
+        connector3.functions().supportGetTableNamesFunction((context, batchSize, consumer) ->
+                consumer.accept(List.of("live_orders")));
+        connector3.functions().supportCreateTableV2((context, event) -> {
+            if ("tail_prepared".equals(event.getTableId())) {
+                throw new IllegalStateException("tail table preparation failed");
+            }
+            return new io.tapdata.pdk.apis.functions.connector.target.CreateTableOptions().tableExists(false);
+        });
+        connector3.functions().supportQueryByAdvanceFilter((context, filter, table, consumer) -> {
+            var res = new io.tapdata.pdk.apis.entity.FilterResults();
+            Object key = filter.getMatch() == null ? null : filter.getMatch().get("number");
+            Map<String, Object> row = stored3.get(key);
+            res.setResults(row == null ? List.of() : List.of(new java.util.LinkedHashMap<>(row)));
+            consumer.accept(res);
+        });
+        connector3.functions().supportWriteRecord((context, events, table, result) -> {});
+        try (var writer = new PdkSinkWriter(connector3, (context, events, table, result) -> {
+            writes3.incrementAndGet();
+            result.accept(new WriteListResult<>(0L, (long) events.size(), 0L));
+        }, config, Map.of("orders", ordersTarget, "tail", tailPrepTarget), null)) {
+            var move7to8 = Envelope.update(1L, "orders",
+                    Map.of("number", 7), Map.of("number", 8, "tag", "v8"), null);
+            var tailRow = Envelope.insert(2L, "tail", Map.of("id", 1), null);
+            assertThatThrownBy(() -> await(writer, List.of(move7to8, tailRow)))
+                    .isInstanceOf(ExecutionException.class)
+                    .cause().isInstanceOfSatisfying(TapstateException.class, failure -> {
+                        assertThat(failure.code()).isEqualTo(ConnectorError.WRITE_FAILED);
+                        assertThat(failure).hasRootCauseMessage("tail table preparation failed");
+                    });
+        }
+        assertThat(writes3.get()).isZero();
+        assertThat(stored3).containsKey(7).doesNotContainKey(8);
+
+        // 4. Valid mixed batch [insert(7), move(7 -> 8), tailInsert(9)] flushes, moves, and writes cleanly.
+        var stored4 = new java.util.LinkedHashMap<Object, Map<String, Object>>();
+        var connector4 = PdkConnector.open("mongodb-atlas", ref, Map.of());
+        connector4.functions().supportQueryByAdvanceFilter((context, filter, table, consumer) -> {
+            var res = new io.tapdata.pdk.apis.entity.FilterResults();
+            Object key = filter.getMatch() == null ? null : filter.getMatch().get("number");
+            Map<String, Object> row = stored4.get(key);
+            res.setResults(row == null ? List.of() : List.of(new java.util.LinkedHashMap<>(row)));
+            consumer.accept(res);
+        });
+        try (var writer = new PdkSinkWriter(connector4, (context, events, table, result) -> {
+            for (var event : events) {
+                if (event instanceof TapInsertRecordEvent ins && ins.getAfter() != null) {
+                    stored4.put(ins.getAfter().get("number"), new java.util.LinkedHashMap<>(ins.getAfter()));
+                } else if (event instanceof io.tapdata.entity.event.dml.TapDeleteRecordEvent del && del.getBefore() != null) {
+                    stored4.remove(del.getBefore().get("number"));
+                } else if (event instanceof io.tapdata.entity.event.dml.TapUpdateRecordEvent upd && upd.getAfter() != null) {
+                    stored4.computeIfAbsent(upd.getAfter().get("number"), ignored -> new java.util.LinkedHashMap<>())
+                            .putAll(upd.getAfter());
+                }
+            }
+            result.accept(new WriteListResult<>(0L, (long) events.size(), 0L));
+        }, WriteMode.UPSERT, DdlPolicy.FAIL, Map.of("orders", ordersTarget))) {
+            var insert7 = Envelope.insert(1L, "orders",
+                    Map.of("number", 7, "tag", "v7", "untouched", "keep"), null);
+            var move7to8 = Envelope.update(2L, "orders",
+                    Map.of("number", 7), Map.of("number", 8, "tag", "v8"), null);
+            var insert9 = Envelope.insert(3L, "orders",
+                    Map.of("number", 9, "tag", "v9", "untouched", "tail"), null);
+            var result = await(writer, List.of(insert7, move7to8, insert9));
+            assertThat(result.acknowledgedRows()).isEqualTo(3L);
+            assertThat(stored4).doesNotContainKey(7).containsKeys(8, 9);
+            assertThat(stored4.get(8)).containsEntry("tag", "v8").containsEntry("untouched", "keep");
+            assertThat(stored4.get(9)).containsEntry("tag", "v9").containsEntry("untouched", "tail");
+        }
+    }
+
+    @Test
     void deferredDecimalMatchFieldReceivesKeyPositionAndResolvedTypeInWriteRecord(@TempDir Path dir) throws Throwable {
         var ref = provisioner(Synthetic.countingSink(dir), "synthetic.CountingSink").resolve("demo");
         var connector = PdkConnector.open("mongodb-atlas", ref, Map.of());

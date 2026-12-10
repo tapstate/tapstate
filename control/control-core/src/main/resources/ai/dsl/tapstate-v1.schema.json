@@ -1276,11 +1276,6 @@
               "pattern": "\\S"
             }
           }
-        },
-        "create_match_index": {
-          "description": "When true, create a matching index on the target write key during target preparation (unique when the key is proven unique, non-unique otherwise).",
-          "type": "boolean",
-          "default": false
         }
       },
       "required": [
@@ -1298,16 +1293,6 @@
               {
                 "required": [
                   "match_fields_by_table"
-                ]
-              },
-              {
-                "properties": {
-                  "create_match_index": {
-                    "const": true
-                  }
-                },
-                "required": [
-                  "create_match_index"
                 ]
               }
             ]
