@@ -10,7 +10,7 @@ from xml.etree import ElementTree
 
 COMMON_LIB = "https://github.com/tapdata/tapdata-common-lib.git"
 API_POM = "https://raw.githubusercontent.com/tapdata/tapdata-common-lib/{}/plugin-kit/tapdata-api/pom.xml"
-HOST_ARTIFACTS = ("tapdata-api", "tapdata-pdk-api")
+HOST_ARTIFACTS = ("tapdata-pdk-api", "tapdata-api")
 NS = {"m": "http://maven.apache.org/POM/4.0.0"}
 
 
@@ -21,7 +21,7 @@ def version_line(version):
     return match[1]
 
 
-def engine_version(bom):
+def engine_versions(bom):
     root = ElementTree.parse(bom).getroot()
     dependencies = root.findall("m:dependencyManagement/m:dependencies/m:dependency", NS)
     versions = []
@@ -38,9 +38,8 @@ def engine_version(bom):
         if variable := re.fullmatch(r"\$\{([\w.-]+)\}", version):
             version = root.findtext(f"m:properties/m:{variable[1]}", "", NS).strip()
         versions.append(version_line(version))
-    if versions[0] != versions[1]:
-        raise ValueError(f"Engine tapdata-api and tapdata-pdk-api version lines differ: {versions}")
-    return versions[0]
+    contract, entity = versions
+    return contract, entity
 
 
 def branch_head(branch):
@@ -59,11 +58,12 @@ def branch_head(branch):
     return match[1]
 
 
-def select_branch(expected):
-    branch = f"release-v{expected}"
+def select_branch(contract, entity):
+    print(f"Engine tapdata-pdk-api {contract}, tapdata-api {entity}", file=sys.stderr)
+    branch = f"release-v{contract}"
     revision = branch_head(branch)
     if revision:
-        print(f"Engine PDK {expected}: found common-lib {branch} at {revision}", file=sys.stderr)
+        print(f"Found common-lib {branch} at {revision}", file=sys.stderr)
         return branch
 
     revision = branch_head("main")
@@ -72,9 +72,9 @@ def select_branch(expected):
     with urlopen(API_POM.format(revision), timeout=30) as response:
         root = ElementTree.parse(response).getroot()
     actual = root.findtext("m:version", "", NS).strip()
-    if version_line(actual) != expected:
-        raise ValueError(f"Common-lib {branch} is absent and main at {revision} declares tapdata-api {actual}, expected {expected}")
-    print(f"Engine PDK {expected}: {branch} absent; verified common-lib main at {revision} declares tapdata-api {actual}", file=sys.stderr)
+    if version_line(actual) != entity:
+        raise ValueError(f"Common-lib {branch} is absent and main at {revision} declares tapdata-api {actual}, expected engine tapdata-api {entity}")
+    print(f"{branch} absent; verified common-lib main at {revision} declares tapdata-api {actual}", file=sys.stderr)
     return "main"
 
 
@@ -83,7 +83,7 @@ def main():
     parser.add_argument("bom", type=Path)
     args = parser.parse_args()
     try:
-        print(select_branch(engine_version(args.bom)))
+        print(select_branch(*engine_versions(args.bom)))
     except (ValueError, OSError, ElementTree.ParseError, subprocess.SubprocessError) as error:
         parser.exit(1, f"Connector branch selection: {error}\n")
 

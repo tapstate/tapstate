@@ -64,7 +64,7 @@ from unittest.mock import patch
 spec = importlib.util.spec_from_file_location('connector_branch', root/'.github/scripts/connector-branch.py')
 resolver = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(resolver)
-version = resolver.engine_version(root/'bom/pom.xml')
+version, entity_version = resolver.engine_versions(root/'bom/pom.xml')
 assert resolver.version_line('2.0.11-20261116.020136-8') == '2.0.11'
 assert resolver.version_line('2.0.11-SNAPSHOT') == '2.0.11'
 
@@ -75,20 +75,40 @@ missing = subprocess.CompletedProcess([], 2, '', '')
 main = subprocess.CompletedProcess([], 0, f'{revision}\trefs/heads/main\n', '')
 transport_error = subprocess.CompletedProcess([], 128, '', 'authentication failed')
 with patch.object(resolver.subprocess, 'run', return_value=exact) as probe, patch.object(resolver, 'urlopen') as pom:
-    assert resolver.select_branch(version) == exact_branch
+    assert resolver.select_branch(version, entity_version) == exact_branch
     assert probe.call_args.args[0][-1] == f'refs/heads/{exact_branch}'
     pom.assert_not_called()
 
 def api_pom(version):
     return io.BytesIO(f'<project xmlns="http://maven.apache.org/POM/4.0.0"><version>{version}</version></project>'.encode())
 
-with patch.object(resolver.subprocess, 'run', side_effect=[missing, main]), patch.object(resolver, 'urlopen', return_value=api_pom(f'{version}-SNAPSHOT')) as pom:
-    assert resolver.select_branch(version) == 'main'
+with patch.object(resolver.subprocess, 'run', side_effect=[missing, main]), patch.object(resolver, 'urlopen', return_value=api_pom(f'{entity_version}-SNAPSHOT')) as pom:
+    assert resolver.select_branch(version, entity_version) == 'main'
     assert f'/{revision}/plugin-kit/tapdata-api/pom.xml' in pom.call_args.args[0]
+
+# Older engines used PDK 2.0.8 with an entity artifact from 2.0.9.
+from tempfile import TemporaryDirectory
+from xml.etree import ElementTree
+
+with TemporaryDirectory() as temporary:
+    bom = ElementTree.parse(root/'bom/pom.xml')
+    properties = bom.getroot().find('m:properties', resolver.NS)
+    properties.find('m:pdk-api.version', resolver.NS).text = '2.0.8-SNAPSHOT'
+    properties.find('m:pdk-entity.version', resolver.NS).text = '2.0.9-SNAPSHOT'
+    historical_bom = pathlib.Path(temporary)/'bom.xml'
+    bom.write(historical_bom, encoding='utf-8')
+    historical = resolver.engine_versions(historical_bom)
+assert historical == ('2.0.8', '2.0.9')
+old_release = subprocess.CompletedProcess([], 0, f'{revision}\trefs/heads/release-v2.0.8\n', '')
+with patch.object(resolver.subprocess, 'run', return_value=old_release) as probe:
+    assert resolver.select_branch(*historical) == 'release-v2.0.8'
+    assert probe.call_args.args[0][-1] == 'refs/heads/release-v2.0.8'
+with patch.object(resolver.subprocess, 'run', side_effect=[missing, main]), patch.object(resolver, 'urlopen', return_value=api_pom('2.0.9-SNAPSHOT')):
+    assert resolver.select_branch(*historical) == 'main'
 
 with patch.object(resolver.subprocess, 'run', side_effect=[missing, main]), patch.object(resolver, 'urlopen', return_value=api_pom('99.0.0-SNAPSHOT')):
     try:
-        resolver.select_branch(version)
+        resolver.select_branch(version, entity_version)
     except ValueError as error:
         assert 'declares tapdata-api 99.0.0-SNAPSHOT' in str(error)
     else:
@@ -96,7 +116,7 @@ with patch.object(resolver.subprocess, 'run', side_effect=[missing, main]), patc
 
 with patch.object(resolver.subprocess, 'run', return_value=transport_error) as probe, patch.object(resolver, 'urlopen') as pom:
     try:
-        resolver.select_branch(version)
+        resolver.select_branch(version, entity_version)
     except ValueError as error:
         assert 'Could not verify' in str(error)
     else:
