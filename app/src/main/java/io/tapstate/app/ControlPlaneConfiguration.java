@@ -829,11 +829,12 @@ class ControlPlaneConfiguration {
             ArtifactStore artifactStore, SchemaStore schemaStore,
             DataBrowserCollectionsProbe collectionsProbe,
             DataBrowserStatsProbe statsProbe, DataBrowserFindProbe findProbe,
-            DataBrowserTailProbe tailProbe) {
+            DataBrowserTailProbe tailProbe, SourceConnectionResolver sourceConnections) {
         // The schema store is read, never written, from here: a listing reports what the last discovery
         // found and never runs one, which would turn a read into an audited write.
         return new DataBrowserService(
-                artifactStore, schemaStore, collectionsProbe, statsProbe, findProbe, tailProbe);
+                artifactStore, schemaStore, collectionsProbe, statsProbe, findProbe, tailProbe,
+                sourceConnections);
     }
 
     @Bean
