@@ -346,6 +346,22 @@ class CanonicalWriterTest {
                             a_archive: [tenant, id]
                             z_archive: [z_id]
                     """);
+
+            SyncElement withIndex = new SyncElement("out", "warehouse", null, null, null, null, null,
+                    List.of("customer_id"), null, true);
+            PipelineResource indexed = new PipelineResource("orders_sync", null,
+                    List.of(SourceRef.bare("orders")), null, null,
+                    new ServeBlock.Inline(null, FromRef.literal("orders"), List.of(withIndex), null, null),
+                    null, null);
+            assertThat(writer.write(indexed)).contains("      match_fields: [customer_id]\n      create_match_index: true\n");
+
+            SyncElement defaultFalse = new SyncElement("out", "warehouse", null, null, null, null, null,
+                    List.of("customer_id"), null, false);
+            PipelineResource unindexed = new PipelineResource("orders_sync", null,
+                    List.of(SourceRef.bare("orders")), null, null,
+                    new ServeBlock.Inline(null, FromRef.literal("orders"), List.of(defaultFalse), null, null),
+                    null, null);
+            assertThat(writer.write(unindexed)).doesNotContain("create_match_index");
         }
 
         @Test

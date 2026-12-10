@@ -65,14 +65,29 @@ class TargetModelResolverTest {
     void restoringPhysicalPreparationKeepsTheBindingMatchKey() {
         var physical = new TargetTable("orders", List.of(new TargetField("id", "bigint", true),
                 new TargetField("number", "bigint", false)));
-        var selected = new SyncElement("sync", "dest", null, null, null, null, null, List.of("number"), null);
+        var selected = new SyncElement("sync", "dest", null, null, null, null, null, List.of("number"), null, Boolean.TRUE);
         var planned = TargetModelResolver.syncTargets(Map.of("input", physical), List.of("input"), selected, Map.of()).get("input");
+        assertThat(planned.uniqueMatchKey()).isFalse();
+        assertThat(planned.createMatchIndex()).isTrue();
         var body = io.tapstate.adapters.pdk.PdkSinkPreparations.model(planned).canonical();
         assertThat(body).isEqualTo(io.tapstate.adapters.pdk.PdkSinkPreparations.model(physical).canonical());
 
-        var restored = StoreBackedDagSource.PdkSinkWriterBinder.restoreLogical(planned, body);
-        assertThat(restored.fields()).isEqualTo(physical.fields());
-        assertThat(restored.writeKey()).containsExactly("number");
+        var nonUniqueBound = new TargetTable(planned.name(), planned.fields(), planned.indexes(),
+                planned.unwindIdentity(), planned.matchFields(), "0".repeat(64), false, true);
+        var restoredNonUnique = StoreBackedDagSource.PdkSinkWriterBinder.restoreLogical(nonUniqueBound, body);
+        assertThat(restoredNonUnique.fields()).isEqualTo(physical.fields());
+        assertThat(restoredNonUnique.writeKey()).containsExactly("number");
+        assertThat(restoredNonUnique.matchOriginHash()).isEqualTo("0".repeat(64));
+        assertThat(restoredNonUnique.uniqueMatchKey()).isFalse();
+        assertThat(restoredNonUnique.createMatchIndex()).isTrue();
+
+        var uniqueBound = new TargetTable(planned.name(), planned.fields(), planned.indexes(),
+                planned.unwindIdentity(), planned.matchFields(), "1".repeat(64), true, false);
+        var restoredUnique = StoreBackedDagSource.PdkSinkWriterBinder.restoreLogical(uniqueBound, body);
+        assertThat(restoredUnique.writeKey()).containsExactly("number");
+        assertThat(restoredUnique.matchOriginHash()).isEqualTo("1".repeat(64));
+        assertThat(restoredUnique.uniqueMatchKey()).isTrue();
+        assertThat(restoredUnique.createMatchIndex()).isFalse();
     }
 
     @Test
@@ -95,6 +110,127 @@ class TargetModelResolverTest {
                     assertThat(error.code()).isEqualTo(ActuationError.SYNC_MATCH_FIELD_UNKNOWN);
                     assertThat(error.args()).containsEntry("field", "tenant").containsEntry("table", "archive_orders");
                 });
+    }
+
+    @Test
+    void reconcileSharedPhysicalTablesMergesCompatibleSchemasAndRejectsConflicts() {
+        var decimal18 = new io.tapstate.core.common.NumericType(64, true, true, false,
+                new java.math.BigDecimal("-99999999999999.9999"),
+                new java.math.BigDecimal("99999999999999.9999"), 18, 4);
+        var decimal10 = new io.tapstate.core.common.NumericType(64, true, true, false,
+                new java.math.BigDecimal("-99999999.99"),
+                new java.math.BigDecimal("99999999.99"), 10, 2);
+        var str10 = new io.tapstate.core.common.StringType(10L, false, false, null, null);
+        var str20 = new io.tapstate.core.common.StringType(20L, false, false, null, null);
+        var a = new TargetTable("all_orders", List.of(
+                new TargetField("id", "BIGINT", true, TapstateType.INT64),
+                new TargetField("tag", null, false, TapstateType.STRING, null, str10),
+                new TargetField("code", "varchar(10)", false, TapstateType.STRING),
+                new TargetField("note", "varchar", false, TapstateType.STRING)),
+                List.of(new io.tapstate.spi.sink.TargetIndex(List.of("id"), true),
+                        new io.tapstate.spi.sink.TargetIndex(List.of("note"), true),
+                        new io.tapstate.spi.sink.TargetIndex(List.of("tag"), false)),
+                null, List.of("id"), null, false, false);
+        var b = new TargetTable("all_orders", List.of(
+                new TargetField("id", "bigint", true, TapstateType.INT64),
+                new TargetField("tag", "varchar", false, TapstateType.STRING, null, str10),
+                new TargetField("code", "text", false, TapstateType.STRING)),
+                List.of(new io.tapstate.spi.sink.TargetIndex(List.of("id"), true)),
+                null, List.of("id"), null, false, false);
+        var ordered = new java.util.LinkedHashMap<String, TargetTable>();
+        ordered.put("orders_a", a);
+        ordered.put("orders_b", b);
+        var merged = TargetModelResolver.reconcileSharedPhysicalTables("sync_1", ordered, false);
+        assertThat(merged.get("orders_a")).isEqualTo(merged.get("orders_b"));
+        assertThat(merged.get("orders_a").fields()).extracting(TargetField::name)
+                .containsExactly("id", "tag", "code", "note");
+        assertThat(merged.get("orders_a").fields().get(0).type()).isEqualTo("BIGINT");
+        assertThat(merged.get("orders_a").fields().get(1).type()).isEqualTo("varchar");
+        assertThat(merged.get("orders_a").fields().get(2).type()).isNull();
+        // Unique index on note is dropped because only orders_a declares it; shared unique + non-unique remain.
+        assertThat(merged.get("orders_a").indexes()).extracting(io.tapstate.spi.sink.TargetIndex::fields)
+                .containsExactlyInAnyOrder(List.of("id"), List.of("tag"));
+
+        // Conflicting numericType, stringType, deferredDecimal, raw SQL type, and writeKey fail closed.
+        assertThatThrownBy(() -> TargetModelResolver.reconcileSharedTable("sync_1",
+                new TargetTable("t", List.of(new TargetField("amt", "decimal", false, TapstateType.DECIMAL, decimal18))),
+                new TargetTable("t", List.of(new TargetField("amt", "decimal", false, TapstateType.DECIMAL, decimal10))),
+                false)).isInstanceOf(io.tapstate.core.dsl.DslException.class);
+        assertThatThrownBy(() -> TargetModelResolver.reconcileSharedTable("sync_1",
+                new TargetTable("t", List.of(new TargetField("tag", "varchar", false, TapstateType.STRING, null, str10))),
+                new TargetTable("t", List.of(new TargetField("tag", "varchar", false, TapstateType.STRING, null, str20))),
+                false)).isInstanceOf(io.tapstate.core.dsl.DslException.class);
+        assertThatThrownBy(() -> TargetModelResolver.reconcileSharedTable("sync_1",
+                new TargetTable("t", List.of(TargetField.deferredDecimal("amt", decimal18))),
+                new TargetTable("t", List.of(new TargetField("amt", "varchar", false, TapstateType.STRING))),
+                false)).isInstanceOf(io.tapstate.core.dsl.DslException.class);
+        assertThatThrownBy(() -> TargetModelResolver.reconcileSharedTable("sync_1",
+                new TargetTable("t", List.of(new TargetField("raw", "bigint", false))),
+                new TargetTable("t", List.of(new TargetField("raw", "varchar", false))),
+                false)).isInstanceOf(io.tapstate.core.dsl.DslException.class);
+        assertThatThrownBy(() -> TargetModelResolver.reconcileSharedTable("sync_1",
+                new TargetTable("t", List.of(new TargetField("a", "bigint", true))),
+                new TargetTable("t", List.of(new TargetField("b", "bigint", true))),
+                false)).isInstanceOf(io.tapstate.core.dsl.DslException.class);
+        // Append mode tolerates differing source primary keys when column types are compatible.
+        var appended = TargetModelResolver.reconcileSharedTable("sync_1",
+                new TargetTable("t", List.of(new TargetField("a", "bigint", true))),
+                new TargetTable("t", List.of(new TargetField("b", "bigint", true))),
+                true);
+        assertThat(appended.fields()).extracting(TargetField::name).containsExactly("a", "b");
+
+        // Non-match_fields streams keep per-stream unwindIdentity untouched for identity checks.
+        var unwindA = new TargetTable("orders", List.of(new TargetField("_id", "varchar", true)),
+                List.of(), new io.tapstate.spi.sink.UnwindIdentity(List.of("_id"), "original_a"));
+        var unwindB = new TargetTable("orders", List.of(new TargetField("_id", "varchar", true)),
+                List.of(), new io.tapstate.spi.sink.UnwindIdentity(List.of("_id"), "original_b"));
+        var untouched = TargetModelResolver.reconcileSharedPhysicalTables("sync_1",
+                Map.of("orders_a", a, "orders_b", b, "u_a", unwindA, "u_b", unwindB), false);
+        assertThat(untouched.get("u_a").unwindIdentity()).isEqualTo(unwindA.unwindIdentity());
+        assertThat(untouched.get("u_b").unwindIdentity()).isEqualTo(unwindB.unwindIdentity());
+        assertThat(untouched).containsEntry("orders_a", untouched.get("orders_b"));
+
+        // Legacy decimal declarations without NumericType reject incompatible precision/scale in any stream order,
+        // while accepting case-only differences (DECIMAL(10,2) vs decimal(10,2)).
+        var dec10Lower = new TargetTable("all_dec", List.of(
+                new TargetField("id", "bigint", true, TapstateType.INT64),
+                new TargetField("amt", "decimal(10,2)", false, TapstateType.DECIMAL)),
+                List.of(), null, List.of("id"), null, false, false);
+        var dec10Upper = new TargetTable("all_dec", List.of(
+                new TargetField("id", "bigint", true, TapstateType.INT64),
+                new TargetField("amt", "DECIMAL(10,2)", false, TapstateType.DECIMAL)),
+                List.of(), null, List.of("id"), null, false, false);
+        var dec12 = new TargetTable("all_dec", List.of(
+                new TargetField("id", "bigint", true, TapstateType.INT64),
+                new TargetField("amt", "decimal(12,2)", false, TapstateType.DECIMAL)),
+                List.of(), null, List.of("id"), null, false, false);
+        var decCaseMerged = TargetModelResolver.reconcileSharedTable("sync_1", dec10Lower, dec10Upper, false);
+        assertThat(decCaseMerged.fields().get(1).type()).isEqualTo("DECIMAL(10,2)");
+
+        var conflictFirst = new java.util.LinkedHashMap<String, TargetTable>();
+        conflictFirst.put("s1", dec10Lower);
+        conflictFirst.put("s2", dec12);
+        conflictFirst.put("s3", dec10Lower);
+        assertThatThrownBy(() -> TargetModelResolver.reconcileSharedPhysicalTables("sync_1", conflictFirst, false))
+                .isInstanceOf(io.tapstate.core.dsl.DslException.class);
+
+        var conflictLast = new java.util.LinkedHashMap<String, TargetTable>();
+        conflictLast.put("s1", dec10Lower);
+        conflictLast.put("s2", dec10Upper);
+        conflictLast.put("s3", dec12);
+        assertThatThrownBy(() -> TargetModelResolver.reconcileSharedPhysicalTables("sync_1", conflictLast, false))
+                .isInstanceOf(io.tapstate.core.dsl.DslException.class);
+
+        // Unparseable or out-of-range legacy decimal tokens also fail closed against a differing decimal spelling.
+        for (String badDecimal : List.of("numeric(10,2)", "decimal(66,2)", "decimal(10,31)",
+                "decimal(5,6)", "decimal(999999999999,2)")) {
+            var badStream = new TargetTable("all_dec", List.of(
+                    new TargetField("id", "bigint", true, TapstateType.INT64),
+                    new TargetField("amt", badDecimal, false, TapstateType.DECIMAL)),
+                    List.of(), null, List.of("id"), null, false, false);
+            assertThatThrownBy(() -> TargetModelResolver.reconcileSharedTable("sync_1", dec10Lower, badStream, false))
+                    .isInstanceOf(io.tapstate.core.dsl.DslException.class);
+        }
     }
 
 
