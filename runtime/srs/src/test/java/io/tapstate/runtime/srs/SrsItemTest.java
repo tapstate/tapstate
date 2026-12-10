@@ -1,10 +1,16 @@
 package io.tapstate.runtime.srs;
 
+import com.hazelcast.config.SerializationConfig;
+import com.hazelcast.config.SerializerConfig;
+import com.hazelcast.internal.serialization.impl.DefaultSerializationServiceBuilder;
 import io.tapstate.core.event.Op;
+import io.tapstate.core.event.RowDelta;
 import io.tapstate.spi.capture.SourcePosition;
 import org.junit.jupiter.api.Test;
 
+import java.io.IOException;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -13,6 +19,35 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class SrsItemTest {
 
     private static final SourcePosition POS = new SourcePosition("gtid:aaa-1:100");
+
+    @Test
+    void readsConsecutiveRingItemsWithAndWithoutUpdateEvidence() throws IOException {
+        var config = new SerializationConfig().addSerializerConfig(new SerializerConfig()
+                .setTypeClass(SrsItem.class).setImplementation(new SrsItemSerializer()));
+        var builder = new DefaultSerializationServiceBuilder();
+        builder.setConfig(config);
+        var service = builder.build();
+        var insert = new SrsItem(POS, Op.INSERT, 1, null, Map.of("_id", 7), 0, null, 2);
+        var before = Map.<String, Object>of("_id", 7, "retired", true);
+        var after = new HashMap<String, Object>();
+        after.put("_id", 7);
+        after.put("value", null);
+        var evidence = new RowDelta("_id", List.of("value"), List.of("retired"));
+        var update = new SrsItem(null, Op.UPDATE, 2, before, after, 0, null, 0, evidence);
+        var last = new SrsItem(POS, Op.DELETE, 3, after, null, 1, null, 2);
+        var items = List.of(insert, insert, update, last);
+
+        var out = service.createObjectDataOutput();
+        for (var item : items) {
+            out.writeObject(item);
+        }
+        var in = service.createObjectDataInput(out.toByteArray());
+        for (var item : items) {
+            SrsItem decoded = in.readObject();
+            assertThat(decoded).isEqualTo(item);
+        }
+        assertThat(in.position()).isEqualTo(out.position());
+    }
 
     @Test
     void holdsTheChangeSlotsForAnUpdate() {

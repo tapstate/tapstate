@@ -46,8 +46,9 @@ public final class SrsItemSerializer implements StreamSerializer<SrsItem> {
         writeRow(out, item.after());
         out.writeLong(item.schemaVer());
         writeFence(out, item.captureFence());
-        out.writeLong(item.epoch());
         var delta = item.rowDelta();
+        // Epochs are non-negative. Use the sign bit for evidence without changing ordinary records.
+        out.writeLong(delta == null ? item.epoch() : ~item.epoch());
         if (delta != null) {
             out.writeString(delta.stableKey());
             writeFields(out, delta.assignments());
@@ -71,14 +72,11 @@ public final class SrsItemSerializer implements StreamSerializer<SrsItem> {
         } catch (java.io.EOFException legacy) {
             epoch = 0L;
         }
-        String stableKey;
-        try {
-            stableKey = in.readString();
-        } catch (java.io.EOFException legacy) {
+        if (epoch >= 0) {
             return new SrsItem(srcPos, op, ts, before, after, schemaVer, fence, epoch);
         }
-        var delta = new RowDelta(stableKey, readFields(in), readFields(in));
-        return new SrsItem(srcPos, op, ts, before, after, schemaVer, fence, epoch, delta);
+        var delta = new RowDelta(in.readString(), readFields(in), readFields(in));
+        return new SrsItem(srcPos, op, ts, before, after, schemaVer, fence, ~epoch, delta);
     }
 
     private static void writeFields(ObjectDataOutput out, List<String> fields) throws IOException {
