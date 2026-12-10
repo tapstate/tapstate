@@ -16,7 +16,7 @@ import java.util.Map;
 import java.util.function.UnaryOperator;
 
 /** Removes submitted credentials from connector-controlled connection diagnostics. */
-final class ConnectionTestResultRedactor {
+public final class ConnectionTestResultRedactor {
 
     private static final String REFERENCES = "references";
 
@@ -133,6 +133,11 @@ final class ConnectionTestResultRedactor {
             return safe;
         }
         return MongoUriUserInfo.REDACTED;
+    }
+
+    /** Redacts connection URI credentials and authorization headers from a diagnostic string. */
+    public static String redactDiagnosticText(String text) {
+        return SecretRedactor.redactConnectionDiagnostic(text, List.of());
     }
 
     private static String redact(String text, List<String> secretValues) {
