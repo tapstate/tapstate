@@ -365,7 +365,12 @@ class MongoCacheSrsStoresIT {
             assertThat(lookup.matching(id, ready.generation(), 1, required, List.of("category"),
                     List.of(Map.of("category", 10))).orElseThrow())
                     .containsExactlyInAnyOrder(expected, Map.of("_id", "b", "category", 10));
+            assertThat(store.targetExists(applied)).isTrue();
+            assertThatThrownBy(() -> store.targetExists(ready)).isInstanceOf(TapstateException.class);
+
             physical.drop();
+            assertThat(store.targetExists(applied)).isFalse();
+            assertThat(store.load(id)).contains(applied);
             assertThat(lookup.matching(id, 1, 1, -1, List.of("_id"), List.of(Map.of("_id", "a")))).isEmpty();
         });
     }
@@ -597,6 +602,8 @@ class MongoCacheSrsStoresIT {
 
             index.prune(CHAIN, reduced.revision(), saved.checkpointAt().plus(Duration.ofDays(2)), f.capture);
             assertThat(index.exact(CHAIN, "capture", "first", Set.of("orders"))).isEmpty();
+            assertThat(stores.chains().statuses(Set.of(CHAIN, "unused-chain")))
+                    .containsExactlyEntriesOf(Map.of(CHAIN, new SrsChainStore.Status(f.capture.key().resourceId(), true, false)));
             SystemCollections.SRS_BATCH_CHECKPOINTS.on(f.database).dropIndex(MongoSrsBatchCheckpointStore.TOKEN_INDEX);
             assertThatThrownBy(() -> index.exact(CHAIN, "capture", "last", Set.of("orders"))).isInstanceOf(TapstateException.class);
             assertThat(stores.chains().load(CHAIN).orElseThrow().checkpoint()).isEqualTo(last);

@@ -96,7 +96,7 @@ final class NativeSrsManagement implements SrsManagementViews {
     }
 
     private static boolean liveClaim(WorkloadClaimReading claim) {
-        return claim != null && !claim.leaseRemaining().isZero() && !claim.leaseRemaining().isNegative();
+        return claim != null && claim.leased();
     }
 
     private Source summary(SourceResource saved, String captureId, Supplier<Set<String>> enabledCaptures,
@@ -105,8 +105,8 @@ final class NativeSrsManagement implements SrsManagementViews {
         // A peer can keep the physical capture alive after this Source has detached.
         boolean stopping = !enabled && capturing && (port.isSourceLogAttached(saved.id(), captureId)
                 || !enabledCaptures.get().contains(captureId));
-        var state = enabled ? capturing && checkpointed ? LogState.RUNNING : LogState.STARTING
-                : stopping ? LogState.STOPPING : LogState.STOPPED;
+        LogState state = stopping ? LogState.STOPPING : LogState.STOPPED;
+        if (enabled) state = capturing && checkpointed ? LogState.RUNNING : LogState.STARTING;
         var failure = port.srsLogFailure(saved.id(), captureId);
         if (enabled && failure != null && failure.stopped()) state = LogState.FAILED;
         String retention = saved.srs() == null ? null : saved.srs().retention();

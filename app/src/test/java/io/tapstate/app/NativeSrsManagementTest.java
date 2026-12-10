@@ -68,6 +68,40 @@ class NativeSrsManagementTest {
     }
 
     @Test
+    void aSourcePageCanShowSavedSourcesBeforeAnyCaptureIsPrepared() {
+        var fixture = new Fixture();
+        var waiting = fixture.management.sources(0, 50);
+        assertThat(waiting).singleElement().satisfies(row -> {
+            assertThat(row.id()).isEqualTo(SOURCE);
+            assertThat(row.logState()).isEqualTo(STARTING);
+        });
+        assertThat(fixture.management.sources(1, 50)).isEmpty();
+        verifyNoInteractions(fixture.claims, fixture.chains);
+    }
+
+    @Test
+    void aSourcePageNeedsBothALiveClaimAndAMatchingCheckpointForRunning() {
+        var fixture = new Fixture();
+        var capture = fixture.capture;
+        var preparation = fixture.preparations.readForSource(CACHE.businessScope(), SOURCE, capture).orElseThrow();
+        when(fixture.preparations.readForSources(CACHE.businessScope(), Map.of(SOURCE, capture)))
+                .thenReturn(Map.of(SOURCE, preparation));
+        var key = new WorkloadClaimKey("cluster", WorkloadClaimType.CAPTURE, capture);
+        var claim = new WorkloadClaim(key, new WorkloadOwner("node", "boot"), 1, 1, 1, Instant.EPOCH.plusSeconds(30));
+        when(fixture.claims.readAll(argThat(keys -> keys != null && keys.size() == 1 && keys.contains(key)))).thenReturn(Map.of(key, new WorkloadClaimReading(claim, Duration.ofSeconds(30))));
+        for (var status : List.of(new SrsChainStore.Status(capture, false, false),
+                new SrsChainStore.Status(capture, true, true),
+                new SrsChainStore.Status("another-capture", true, false))) {
+            when(fixture.chains.statuses(Set.of(CHAIN))).thenReturn(Map.of(CHAIN, status));
+            assertThat(fixture.management.sources(0, 1).getFirst().logState()).isEqualTo(STARTING);
+        }
+        when(fixture.chains.statuses(Set.of(CHAIN))).thenReturn(Map.of(CHAIN, new SrsChainStore.Status(capture, true, false)));
+        assertThat(fixture.management.sources(0, 1).getFirst().logState()).isEqualTo(RUNNING);
+        when(fixture.claims.readAll(argThat(keys -> keys != null && keys.size() == 1 && keys.contains(key)))).thenReturn(Map.of(key, new WorkloadClaimReading(claim, Duration.ZERO)));
+        assertThat(fixture.management.sources(0, 1).getFirst().logState()).isEqualTo(STARTING);
+    }
+
+    @Test
     void tablePageReadsOnlyItsServingRingsAndKeepsUnknownFactsNull() {
         var fixture = new Fixture();
         fixture.schema(List.of("_id"));

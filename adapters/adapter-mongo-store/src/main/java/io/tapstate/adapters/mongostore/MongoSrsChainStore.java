@@ -41,6 +41,8 @@ import java.util.function.Function;
 /** Chain control and exact logged-capture checkpoints share the original capture claim transaction. */
 public final class MongoSrsChainStore implements SrsChainStore {
     private static final String RETENTION_POLICY = "retentionPolicy";
+    private static final String RETAINED_CHAIN_FIELD = "chain";
+    private static final String RETAINED_CHAIN_PATH = "_id." + RETAINED_CHAIN_FIELD;
     private static final TransactionOptions TRANSACTION = TransactionOptions.builder().readConcern(ReadConcern.SNAPSHOT)
             .writeConcern(WriteConcern.MAJORITY.withJournal(true)).build();
     private final MongoClient client;
@@ -133,9 +135,9 @@ public final class MongoSrsChainStore implements SrsChainStore {
             if (!missing.isEmpty()) {
                 for (var table : List.of(SystemCollections.SRS_MODELS, SystemCollections.SRS_MODEL_CONTEXTS,
                         SystemCollections.SRS_CONSUMERS, SystemCollections.CACHE_SRS_CONSUMER_OFFSETS)) {
-                    var retained = table.on(database).find(session, new Document("_id.chain", new Document("$in", missing)))
-                            .projection(new Document("_id.chain", 1)).first();
-                    if (retained != null) throw unproven(retained.get("_id", Document.class).getString("chain"));
+                    var retained = table.on(database).find(session, new Document(RETAINED_CHAIN_PATH, new Document("$in", missing)))
+                            .projection(new Document(RETAINED_CHAIN_PATH, 1)).first();
+                    if (retained != null) throw unproven(retained.get("_id", Document.class).getString(RETAINED_CHAIN_FIELD));
                 }
             }
             return Map.copyOf(result);
@@ -376,16 +378,16 @@ public final class MongoSrsChainStore implements SrsChainStore {
                 new Document("$match", new Document("_id", "cluster")),
                 new Document("$project", new Document("identity", "$$ROOT")),
                 MongoCaptureStartupRows.lookup(SystemCollections.CACHE_SCHEMA_MIGRATIONS, "schema", "business"),
-                MongoCaptureStartupRows.lookup(SystemCollections.SRS_CHAINS, "chain", chain))).first();
+                MongoCaptureStartupRows.lookup(SystemCollections.SRS_CHAINS, RETAINED_CHAIN_FIELD, chain))).first();
         if (captured == null || !"cluster".equals(captured.get("identity", Document.class).get("_id"))
                 || MongoCaptureStartupRows.ambiguous(captured, "schema", "business")
-                || MongoCaptureStartupRows.ambiguous(captured, "chain", chain)) {
+                || MongoCaptureStartupRows.ambiguous(captured, RETAINED_CHAIN_FIELD, chain)) {
             new MongoCacheBusinessIdentity(database, scope).requireReady(session);
             return null;
         }
         MongoCacheBusinessIdentity.requireObservedReady(captured.get("identity", Document.class),
                 MongoCaptureStartupRows.get(captured, "schema"), scope);
-        return MongoCaptureStartupRows.get(captured, "chain");
+        return MongoCaptureStartupRows.get(captured, RETAINED_CHAIN_FIELD);
     }
 
     @Override public boolean publishServingTables(String chain, long epoch, Set<String> tables, WorkloadClaimFence fence) {
@@ -574,7 +576,7 @@ public final class MongoSrsChainStore implements SrsChainStore {
     }
     boolean hasRetainedFacts(ClientSession session, String chain) {
         for (var table : List.of(SystemCollections.SRS_MODELS, SystemCollections.SRS_MODEL_CONTEXTS, SystemCollections.SRS_CONSUMERS, SystemCollections.CACHE_SRS_CONSUMER_OFFSETS)) {
-            if (table.on(database).find(session, new Document("_id.chain", chain)).limit(1).first() != null) return true;
+            if (table.on(database).find(session, new Document(RETAINED_CHAIN_PATH, chain)).limit(1).first() != null) return true;
         }
         return false;
     }
@@ -722,7 +724,7 @@ public final class MongoSrsChainStore implements SrsChainStore {
             } catch (RuntimeException failure) { controlLease.drop(); controlProofs.clear(); MongoStructureProof.invalidate(requireStructure); requireActive.run(); throw failure; }
         }));
     }
-    private static TapstateException unproven(String chain) { return new TapstateException(IoError.SRS_CHECKPOINT_UNPROVEN, Map.of("chain", chain), null); }
+    private static TapstateException unproven(String chain) { return new TapstateException(IoError.SRS_CHECKPOINT_UNPROVEN, Map.of(RETAINED_CHAIN_FIELD, chain), null); }
     private static TapstateException unreadable() { return new TapstateException(IoError.DOCUMENT_UNREADABLE, Map.of("id", "srs-chain", "field", "chain-control"), null); }
     private static TapstateException fenced() { return new TapstateException(IoError.WORKLOAD_CLAIM_FENCED, Map.of(), null); }
 }

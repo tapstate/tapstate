@@ -102,6 +102,21 @@ class NativeSrsReplicaCoordinatorTest {
         assertThat(drained.writer()).isNull();
     }
 
+    @Test
+    void anUnknownReleaseKeepsTheOriginalInitializationFailure() {
+        var fixture = new Fixture();
+        var owned = new SrsReplicaControl(ID, ID.shortName(0), 2, 1, 1, SrsReplicaControl.Phase.BUILDING,
+                "new", null, ANCHOR, null, -1, HOME);
+        var failure = new IllegalStateException("target preparation failed");
+        var cleanup = new IllegalStateException("release outcome is unknown");
+        when(fixture.controls.replace(owned, owned.release("new"))).thenThrow(cleanup);
+
+        org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                NativeSrsReplicaCoordinator.openOwned(fixture.controls, owned, () -> { throw failure; }))
+                .hasCause(failure);
+        assertThat(failure.getSuppressed()).containsExactly(cleanup);
+    }
+
     private static final class Fixture {
         final SrsReplicaControlStore controls = mock(SrsReplicaControlStore.class);
         final SrsLogStore log = mock(SrsLogStore.class);

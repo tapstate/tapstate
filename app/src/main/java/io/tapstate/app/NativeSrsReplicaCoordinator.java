@@ -192,7 +192,7 @@ final class NativeSrsReplicaCoordinator implements AutoCloseable {
     }
 
     private static final class InitializationFailed extends RuntimeException {
-        private final SrsReplicaControl owned;
+        private final transient SrsReplicaControl owned; // The Jet slot retains this proof locally.
 
         private InitializationFailed(SrsReplicaControl owned, RuntimeException failure) {
             super(failure);

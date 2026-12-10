@@ -93,7 +93,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
     }
 
     private record SavedSources(ArtifactStore artifacts, SchemaStore schemas) {}
-    private record SourceLogDemand(Set<String> tables, Integer retentionDays) {}
+    record SourceLogDemand(Set<String> tables, Integer retentionDays) {}
 
     private boolean boundedPdkDeliveries;
 
@@ -3080,22 +3080,9 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
             SrsConsumerStore.RetentionSnapshot snapshot, SavedSources configured) {
         var sources = Map.copyOf(owner.sourceDemand);
         if (sources.isEmpty()) return snapshot;
-        var pipelineIds = snapshot.consumers().stream().map(consumer -> consumer.membership().context().key().pipelineId())
-                .collect(java.util.stream.Collectors.toUnmodifiableSet());
-        var pipelines = configured == null || pipelineIds.isEmpty() ? Map.<String, Resource>of()
-                : configured.artifacts().getAll(pipelineIds);
-        var effective = new TreeMap<String, Integer>();
-        boolean complete = sources.values().stream().allMatch(demand -> demand.retentionDays() != null)
-                && snapshot.consumers().stream().allMatch(consumer -> {
-                    var key = consumer.membership().context().key();
-                    String sourceId = configured == null ? key.sourceId() : retentionSourceId(key, pipelines);
-                    var source = sourceId == null ? null : sources.get(sourceId);
-                    return source != null && source.tables().containsAll(consumer.membership().tables());
-                });
-        if (!complete) return new SrsConsumerStore.RetentionSnapshot(snapshot.chain(), snapshot.consumers());
-        for (var demand : sources.values())
-            for (String table : demand.tables())
-                if (snapshot.chain().servingTables().contains(table)) effective.merge(table, demand.retentionDays(), Math::max);
+        var days = scopedRetentionDays(sources, snapshot, configured == null ? null : configured.artifacts());
+        if (days.isEmpty()) return new SrsConsumerStore.RetentionSnapshot(snapshot.chain(), snapshot.consumers());
+        var effective = days.orElseThrow();
         if (effective.isEmpty()) return snapshot;
         var policy = snapshot.policy();
         if (policy == null || policy.trimOnly() || !effective.equals(policy.daysByTable())) {
@@ -3104,6 +3091,35 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         }
         return new SrsConsumerStore.RetentionSnapshot(snapshot.chain(), snapshot.consumers(), policy);
     }
+    static Optional<Map<String, Integer>> scopedRetentionDays(Map<String, SourceLogDemand> sources,
+            SrsConsumerStore.RetentionSnapshot snapshot, ArtifactStore artifacts) {
+        if (sources.values().stream().anyMatch(demand -> demand.retentionDays() == null)) return Optional.empty();
+        var pipelineIds = snapshot.consumers().stream().map(consumer -> consumer.membership().context().key().pipelineId())
+                .collect(java.util.stream.Collectors.toUnmodifiableSet());
+        var pipelines = artifacts == null || pipelineIds.isEmpty() ? Map.<String, Resource>of() : artifacts.getAll(pipelineIds);
+        Function<SrsConsumerKey, String> sourceId = artifacts == null
+                ? SrsConsumerKey::sourceId : key -> retentionSourceId(key, pipelines);
+        if (snapshot.consumers().stream().anyMatch(consumer -> !coveredByDemand(consumer, sources, sourceId))) {
+            return Optional.empty();
+        }
+        var effective = new TreeMap<String, Integer>();
+        var serving = snapshot.chain().servingTables();
+        for (var demand : sources.values()) {
+            for (String table : demand.tables()) {
+                if (serving.contains(table)) effective.merge(table, demand.retentionDays(), Math::max);
+            }
+        }
+        return Optional.of(effective);
+    }
+
+    private static boolean coveredByDemand(SrsConsumerStore.RetentionConsumer consumer,
+            Map<String, SourceLogDemand> sources, Function<SrsConsumerKey, String> sourceId) {
+        var member = consumer.membership();
+        String id = sourceId.apply(member.context().key());
+        var source = id == null ? null : sources.get(id);
+        return source != null && source.tables().containsAll(member.tables());
+    }
+
     static String retentionSourceId(SrsConsumerKey key, Map<String, Resource> pipelines) {
         if (pipelines.get(key.pipelineId()) instanceof PipelineResource pipeline) {
             return pipeline.sources().stream().filter(ref -> ref.binding().equals(key.sourceId()))
