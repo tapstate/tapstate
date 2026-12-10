@@ -251,9 +251,23 @@ class ValidationLinearRulesTest {
                     .isInstanceOf(TapstateException.class);
             assertThat(broken.closedRows).isEqualTo(broken.index);
         }
-        assertThat(ValidationOperatorScan.add(Long.MAX_VALUE - 1, 1)).isEqualTo(Long.MAX_VALUE);
-        assertThatThrownBy(() -> ValidationOperatorScan.add(Long.MAX_VALUE, 1))
-                .isInstanceOfSatisfying(TapstateException.class, error -> assertThat(error.code()).isEqualTo(ValidationError.VALUE_LIMIT_EXCEEDED));
+        var first = row(Map.of("id", 1, "contribution", Long.MAX_VALUE - 1));
+        var second = row(Map.of("id", 2, "contribution", 1L));
+        var maximum = new Cursor(List.of(first, second));
+        assertThat(ValidationOperatorScan.fold(maximum, key, "orders", () -> {},
+                input -> (long) input.fields().get("contribution"))).isEqualTo(Long.MAX_VALUE);
+        assertThat(maximum.closedRows).isEqualTo(2);
+
+        var unreachable = row(Map.of("id", 4, "contribution", 1L));
+        var overflow = new Cursor(List.of(first, second, row(Map.of("id", 3, "contribution", 1L)), unreachable));
+        assertThatThrownBy(() -> ValidationOperatorScan.fold(overflow, key, "orders", () -> {},
+                input -> (long) input.fields().get("contribution")))
+                .isInstanceOfSatisfying(TapstateException.class, error -> {
+                    assertThat(error.code()).isEqualTo(ValidationError.VALUE_LIMIT_EXCEEDED);
+                    assertThat(error.args()).containsEntry("limit", "validation.count");
+                });
+        assertThat(overflow.closedRows).isEqualTo(3);
+        assertThat(overflow.index).isEqualTo(3);
     }
 
     @Test

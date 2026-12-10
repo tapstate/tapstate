@@ -167,14 +167,25 @@ class NativeValidationPdkCountIT {
 
     @Test @Timeout(180)
     void isolatedNestedMissingMemberKeyPreservesParentPositionAndActualDocument() throws Exception {
-        verifyOperators(ValidationMethod.FULL_COLUMN,true,null,true);
+        verifyOperators(ValidationMethod.FULL_COLUMN, true, null, NestFault.MISSING_MEMBER_KEY);
     }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.EnumSource(value = ValidationMethod.class, names = {"UNIQUE_KEY", "FULL_COLUMN"})
+    @Timeout(180)
+    void isolatedNestedMemberUnderWrongParentReportsBothPaths(ValidationMethod method) throws Exception {
+        verifyOperators(method, true, null, NestFault.WRONG_PARENT);
+    }
+
+    private enum NestFault { NONE, MISSING_MEMBER_KEY, WRONG_PARENT }
 
     private static void verifyOperators(ValidationMethod method, boolean nested, String join) throws Exception {
-        verifyOperators(method,nested,join,false);
+        verifyOperators(method, nested, join, NestFault.NONE);
     }
 
-    private static void verifyOperators(ValidationMethod method, boolean nested, String join,boolean missingKey) throws Exception {
+    private static void verifyOperators(ValidationMethod method, boolean nested, String join, NestFault nestFault) throws Exception {
+        boolean missingKey = nestFault == NestFault.MISSING_MEMBER_KEY;
+        boolean wrongParent = nestFault == NestFault.WRONG_PARENT;
         boolean expand="EXPAND".equals(join);
         boolean left="LEFT".equals(join);
         boolean union="UNION".equals(join);
@@ -229,7 +240,13 @@ class NativeValidationPdkCountIT {
                                 new Document("_id",502L).append("item_id",12L).append("amount",22L))),
                         new Document("_id",11L).append("order_id",102L).append("parts",List.of(
                                 new Document("_id",501L).append("item_id",11L).append("amount",999L))));
-                if(missingKey)items.getLast().getList("parts",Document.class).getFirst().remove("_id");
+                if (missingKey) items.getLast().getList("parts", Document.class).getFirst().remove("_id");
+                if (wrongParent) {
+                    var misplaced = items.getLast().getList("parts", Document.class).getFirst().append("amount", 349L);
+                    var existing = items.getFirst().getList("parts", Document.class).getFirst();
+                    items.getFirst().put("parts", List.of(existing, misplaced));
+                    items.getLast().put("parts", List.of());
+                }
                 f.raw.getDatabase(database).getCollection("orders").insertOne(new Document("_id",102L).append("items",items)
                         .append("tags",List.of(new Document("_id",77L).append("order_id",102L))));
             } else f.raw.getDatabase(database).getCollection("orders").insertMany(List.of(
@@ -398,7 +415,7 @@ class NativeValidationPdkCountIT {
                     assertThat(check.targetCount()).isEqualTo(nested || replay?1:2);
                 });
                 } else {
-                    assertThat(report.rootCount()).isEqualTo(left ? 1 : join!=null && !replay ? (method==ValidationMethod.UNIQUE_KEY ? 1 : 2) : nested || replay ? (method==ValidationMethod.UNIQUE_KEY ? 0 : 1) : method==ValidationMethod.UNIQUE_KEY ? 3 : 4);
+                    assertThat(report.rootCount()).isEqualTo(wrongParent || left ? 1 : join!=null && !replay ? (method==ValidationMethod.UNIQUE_KEY ? 1 : 2) : nested || replay ? (method==ValidationMethod.UNIQUE_KEY ? 0 : 1) : method==ValidationMethod.UNIQUE_KEY ? 3 : 4);
                     var roots=access.reports().roots(reference,new ValidationReports.Paging(0,100));
                     assertThat(roots.items()).hasSize((int)report.rootCount());
                     for (var summary:roots.items())assertThat(access.reports().root(reference,summary.id()).orElseThrow().root()).isEqualTo(summary.root());
@@ -415,6 +432,12 @@ class NativeValidationPdkCountIT {
                             assertThat(unbound.get("identity",Document.class).toJson()).contains("102","orders");
                             assertThat(unbound.get("finding",Document.class).toJson()).contains("items","parts","11").doesNotContain("501");
                         }
+                        if (wrongParent) {
+                            assertThat(payload.get("counts", Document.class)).containsOnlyKeys("TARGET_MISSING", "TARGET_EXTRA");
+                            assertThat(payload.getList("findings", Document.class)).satisfiesExactlyInAnyOrder(
+                                    finding -> assertNestMemberFinding(finding, "TARGET_MISSING", "11"),
+                                    finding -> assertNestMemberFinding(finding, "TARGET_EXTRA", "12"));
+                        }
                         if (payload.get("counts",Document.class).containsKey("TARGET_VALUE")) {
                             sawValue=true;
                             var comparisonValue = payload.getList("operands",Document.class).getFirst();
@@ -423,12 +446,23 @@ class NativeValidationPdkCountIT {
                             assertThat(comparisonValue.get("target",Document.class).toJson()).contains("999");
                         }
                     }
-                    assertThat(sawValue).isEqualTo(method==ValidationMethod.FULL_COLUMN && !missingKey);
+                    assertThat(sawValue).isEqualTo(method==ValidationMethod.FULL_COLUMN && !missingKey && !wrongParent);
                 }
                 NativeValidationFullJobIT.await(()->f.resources.snapshot().metadataFrames()==0&&f.resources.snapshot().processReserved().isEmpty());
             }
             assertThat(f.configuration.operatorValidationWritesEnabled()).isFalse();
         }
+    }
+
+    private static void assertNestMemberFinding(Document finding, String kind, String item) {
+        assertThat(finding.getString("kind")).isEqualTo(kind);
+        var scope = finding.getEmbedded(List.of("location", "scope"), Document.class);
+        var ancestors = scope.getList("ancestors", Document.class);
+        assertThat(ancestors).extracting(ancestor -> ancestor.getList("fieldPath", String.class))
+                .containsExactly(List.of("items"), List.of("parts"));
+        assertThat(ancestors).extracting(ancestor -> ancestor.getList("key", Document.class).getFirst()
+                        .getEmbedded(List.of("value", "unscaled"), String.class))
+                .containsExactly(item, "501");
     }
 
     private static SourceResource seedScan(NativeValidationOwnerReservationsIT.Fixture f, ValidationTaskSpec.Table table, int count) {
