@@ -1107,9 +1107,27 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
                 var unavailable = includeDisplayState
                         ? MongoCachePipelineObservationStore.unavailableRunning(session, accesses.getFirst(), readings, observations)
                         : java.util.Set.<String>of();
+                var selected = new java.util.HashMap<String, Optional<Observation>>();
+                var pendingDiagnostics = new ArrayList<String>();
                 for (var reading : readings) {
                     var observation = MongoCachePipelineObservationStore.select(
                             reading, observations.get(reading.key()), terminal.get(reading.pipeline()));
+                    selected.put(reading.pipeline(), observation);
+                    if (reading.state().containsKey(MongoTerminalFailure.FIELD)
+                            && observation.filter(MongoCacheDomain::needsTerminalDiagnostic).isPresent()) {
+                        pendingDiagnostics.add(reading.pipeline());
+                    }
+                }
+                // Avoid loading the attachment twice for failures that already have a published diagnostic.
+                var attachments = pendingDiagnostics.isEmpty() ? Map.<Object, Document>of()
+                        : observationRows(session, SystemCollections.CACHE_PIPELINE_STATE, pendingDiagnostics,
+                                new Document(MongoTerminalFailure.FIELD, 1));
+                for (var reading : readings) {
+                    var observation = selected.get(reading.pipeline());
+                    var attachment = attachments.get(reading.pipeline());
+                    if (attachment != null) {
+                        observation = observation.map(value -> withTerminalDiagnostic(value, attachment, reading));
+                    }
                     var recovery = includeDisplayState ? MongoStateStore.leaseRecovery(reading.state()) : null;
                     boolean recovering = recovery != null && reading.actual() == io.tapstate.core.lifecycle.PipelineState.RUNNING
                             && (observation.isEmpty() || reading.claim().getLong("executionGeneration") <= recovery.failedExecution());
@@ -1120,6 +1138,23 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
             }
             return java.util.Map.copyOf(result);
         });
+    }
+
+    private static boolean needsTerminalDiagnostic(Observation value) {
+        return value.state() == io.tapstate.core.lifecycle.PipelineState.FAILED
+                && value.failure() != null && value.failure().diagnostic().isEmpty();
+    }
+
+    private static Observation withTerminalDiagnostic(Observation value, Document attachment,
+            MongoCachePipelineObservationStore.Reading reading) {
+        var durable = MongoTerminalFailure.read(attachment, reading.claim(), reading.epoch());
+        var observed = value.failure();
+        if (durable == null || durable.diagnostic().isEmpty()
+                || !durable.code().equals(observed.code()) || !durable.params().equals(observed.params())) {
+            return value;
+        }
+        return new Observation(value.pipelineId(), value.state(), value.metrics(), value.snapshot(), value.positions(),
+                durable, value.observedAt(), value.facts(), value.initialLoad());
     }
 
     private java.util.Map<Object, Document> observationRows(com.mongodb.client.ClientSession session,

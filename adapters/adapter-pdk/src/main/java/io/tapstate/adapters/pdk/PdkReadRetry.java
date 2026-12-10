@@ -18,6 +18,11 @@ final class PdkReadRetry {
 
     static Optional<Runnable> prepare(PdkConnector connector, PDKMethod method, Throwable failure) {
         if (failure == null || terminalFailure(connector, method, failure)) return Optional.empty();
+        try {
+            if (connector.permanentReadDenial(method, failure)) return Optional.empty();
+        } catch (RuntimeException | LinkageError unavailable) {
+            // An unavailable diagnostic cannot decide how an existing artifact retries.
+        }
         return prepareRetry(connector, method, failure);
     }
 

@@ -39,6 +39,19 @@ class PdkReadRetryTest {
     }
 
     @Test
+    void aVerifiedStreamRefusalTakesPrecedenceOverTheHookAndIoFallback() {
+        var hookCalls = new AtomicInteger();
+        var connector = mysqlWithRetryHook(hookCalls);
+        var failure = new RuntimeException(new EOFException("Rejected while preparing the read"));
+        when(connector.permanentReadDenial(PDKMethod.SOURCE_STREAM_READ, failure)).thenReturn(true);
+
+        assertThat(PdkReadRetry.prepare(connector, PDKMethod.SOURCE_STREAM_READ, failure)).isEmpty();
+        assertThat(hookCalls).hasValue(0);
+        assertThat(PdkReadRetry.prepare(connector, PDKMethod.SOURCE_BATCH_READ, failure)).isPresent();
+        assertThat(hookCalls).hasValue(1);
+    }
+
+    @Test
     void aMissingFailureDoesNotCallTheConnectorHook() {
         var hookCalls = new AtomicInteger();
 
