@@ -4,7 +4,7 @@ set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 CONNECTOR_WORKFLOW_ROOT="$(cd "$here/../.." && pwd)"
 export CONNECTOR_WORKFLOW_ROOT
-python3 - <<'PY'
+python3 -B - <<'PY'
 import os,pathlib,re
 root=pathlib.Path(os.environ['CONNECTOR_WORKFLOW_ROOT'])
 workflow=(root/'.github/workflows/real-connectors.yml').read_text()
@@ -48,6 +48,61 @@ else:
 assert 'artifact-prefix: ${{ steps.plan.outputs.artifact-prefix }}' in reactor
 assert 'artifact-prefix: ${{ steps.plan.outputs.artifact-prefix }}' in workflow
 assert 'artifact-prefix: ${{ steps.identity.outputs.artifact-prefix }}' in workflow
+
+assert 'test "$(git rev-parse HEAD)" = "$SOURCE_SHA"' in workflow
+assert 'ref: refs/heads/${{ steps.connector-branch.outputs.branch }}' in workflow
+assert 'git clone --depth 1 --branch "$CONNECTOR_BRANCH"' in workflow
+assert 'symbolic-ref HEAD)" = "refs/heads/$CONNECTOR_BRANCH"' in workflow
+assert workflow.index('branch=$(python3 -B "$resolver" bom/pom.xml)') < workflow.index('Read enterprise connector source')
+assert "inputs.source-sha != github.workflow_sha" in workflow and "sparse-checkout: /.github/scripts/connector-branch.py" in workflow
+
+import importlib.util
+import io
+import subprocess
+from unittest.mock import patch
+
+spec = importlib.util.spec_from_file_location('connector_branch', root/'.github/scripts/connector-branch.py')
+resolver = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(resolver)
+version = resolver.engine_version(root/'bom/pom.xml')
+assert resolver.version_line('2.0.11-20261116.020136-8') == '2.0.11'
+assert resolver.version_line('2.0.11-SNAPSHOT') == '2.0.11'
+
+revision = 'b' * 40
+exact_branch = f'release-v{version}'
+exact = subprocess.CompletedProcess([], 0, f'{revision}\trefs/heads/{exact_branch}\n', '')
+missing = subprocess.CompletedProcess([], 2, '', '')
+main = subprocess.CompletedProcess([], 0, f'{revision}\trefs/heads/main\n', '')
+transport_error = subprocess.CompletedProcess([], 128, '', 'authentication failed')
+with patch.object(resolver.subprocess, 'run', return_value=exact) as probe, patch.object(resolver, 'urlopen') as pom:
+    assert resolver.select_branch(version) == exact_branch
+    assert probe.call_args.args[0][-1] == f'refs/heads/{exact_branch}'
+    pom.assert_not_called()
+
+def api_pom(version):
+    return io.BytesIO(f'<project xmlns="http://maven.apache.org/POM/4.0.0"><version>{version}</version></project>'.encode())
+
+with patch.object(resolver.subprocess, 'run', side_effect=[missing, main]), patch.object(resolver, 'urlopen', return_value=api_pom(f'{version}-SNAPSHOT')) as pom:
+    assert resolver.select_branch(version) == 'main'
+    assert f'/{revision}/plugin-kit/tapdata-api/pom.xml' in pom.call_args.args[0]
+
+with patch.object(resolver.subprocess, 'run', side_effect=[missing, main]), patch.object(resolver, 'urlopen', return_value=api_pom('99.0.0-SNAPSHOT')):
+    try:
+        resolver.select_branch(version)
+    except ValueError as error:
+        assert 'declares tapdata-api 99.0.0-SNAPSHOT' in str(error)
+    else:
+        raise AssertionError('Mismatched common-lib main was accepted')
+
+with patch.object(resolver.subprocess, 'run', return_value=transport_error) as probe, patch.object(resolver, 'urlopen') as pom:
+    try:
+        resolver.select_branch(version)
+    except ValueError as error:
+        assert 'Could not verify' in str(error)
+    else:
+        raise AssertionError('An unverified release branch was treated as absent')
+    assert probe.call_count == 1
+    pom.assert_not_called()
 
 def check_producing_artifacts(reactor, workflow):
     reactor_plan = '${{ needs.plan.outputs.artifact-prefix }}'
