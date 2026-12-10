@@ -1081,7 +1081,12 @@ public final class MongoRequiredNoteStore implements RequiredNoteStore {
             return List.copyOf(result);
     }
     void requireRetiredScopes(ClientSession session,io.tapstate.spi.store.PipelineRetirementPreparation original) {
-        var request=original.request();var tokens=retirementScopes(session,request.scope(),request.operationId());
+        var request=original.request();
+        requireRetiredScopes(session,original,retirementScopes(session,request.scope(),request.operationId()));
+    }
+    void requireRetiredScopes(ClientSession session,io.tapstate.spi.store.PipelineRetirementPreparation original,
+            List<RequiredNoteScope> tokens) {
+        var request=original.request();
         if(tokens.size()!=original.privateScopesCount() || !MongoPipelineRetirementFacts.notesHash(tokens).equals(original.privateScopesHash()))throw unavailable();
         for(var token:tokens) {
             var fixed=new Retirement(token,request.operationId());checkRetiringOwner(session,fixed,false);

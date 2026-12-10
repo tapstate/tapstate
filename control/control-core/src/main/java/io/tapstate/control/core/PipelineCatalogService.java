@@ -170,11 +170,13 @@ public final class PipelineCatalogService {
                 && observation == null;
         boolean recoveryAtRest = needsRecovery
                 && (observed == null || observed == PipelineState.NEW || observed == PipelineState.STOPPED);
-        PipelineCatalogItem.DisplayState state = recoveryAtRest ? asDisplayState(observed)
+        boolean retiring = stateFacts != null && stateFacts.retiring();
+        PipelineCatalogItem.DisplayState state = retiring ? PipelineCatalogItem.DisplayState.STOPPED
+                : recoveryAtRest ? asDisplayState(observed)
                 : displayState(target, effective, intent.failure() == null);
-        var clearFailure = stateFacts == null ? null : stateFacts.stopClearFailure();
+        var clearFailure = retiring || stateFacts == null ? null : stateFacts.stopClearFailure();
         if (clearFailure != null) state = PipelineCatalogItem.DisplayState.FAILED;
-        else if (stoppedBeforeFirstRun) state = stateFacts.completedStopClear()
+        else if (!retiring && stoppedBeforeFirstRun) state = stateFacts.completedStopClear()
                 ? PipelineCatalogItem.DisplayState.STOPPED : PipelineCatalogItem.DisplayState.NEW;
 
         return new PipelineCatalogItem.Status(
@@ -243,7 +245,8 @@ public final class PipelineCatalogService {
 
     private static PipelineCatalogItem.StopState stopState(DesiredState intent,
             PipelineCatalogState facts, PipelineCatalogItem.DisplayState state, boolean recovering) {
-        if (recovering || intent == null || intent.targetState() != PipelineState.STOPPED) return null;
+        if (recovering || (facts != null && facts.retiring())
+                || intent == null || intent.targetState() != PipelineState.STOPPED) return null;
         if (intent.purgeState()) return PipelineCatalogItem.StopState.CLEARING;
         if (facts != null && facts.completedStopClear() && state == PipelineCatalogItem.DisplayState.STOPPED)
             return PipelineCatalogItem.StopState.CLEARED;
