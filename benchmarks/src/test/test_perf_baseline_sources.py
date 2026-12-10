@@ -373,7 +373,10 @@ class BaselineSourcesTest(unittest.TestCase):
                     "architecture": "x86_64", "cpu_count": "4", "memory_mib": "15983",
                     "java": 'openjdk version "21.0.13"'}
         initial = {**observed, "cpu": "Intel", "runner_image": "ubuntu24 build1", "memory_mib": "15701"}
-        row["runner"] = report.runner_identity(row, observed, snapshot=True)
+        runner = report.runner_identity(row, observed, snapshot=True)
+        row["runner"] = report.runner_identity(row, {**observed, "memory_mib": "15982"}, snapshot=True)
+        self.assertEqual(runner["snapshot_tier"], row["runner"]["snapshot_tier"])
+        self.assertEqual(15982, row["runner"]["memory_mib"])
         _, _, binding = next(report.source_metrics(row))
         conditions = {key: row.get(key) for key in (*report.CASE_CONDITIONS, "environment_profile")}
         conditions["runner"] = report.runner_identity(row, initial, snapshot=True)

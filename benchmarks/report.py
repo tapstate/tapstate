@@ -10,7 +10,7 @@ import pressure
 CASE_CONDITIONS = baseline_schema.CASE_CONDITIONS
 RUNNER_IDENTITY = ("cpu", "runner_image", "mongo_images")
 # Measurements from the standard x64 hosted tier currently qualify these MemTotal values.
-STANDARD_HOSTED_MEMORY_MIB = {"15701", "15983"}
+STANDARD_HOSTED_MEMORY_MIB = {"15701", "15982", "15983"}
 ARM_CONDITIONS = ("effective_input_rows", "mongo_topology", "target_delay_millis", "database_conditions",
                   "source_window_protocol")
 OOM_ATTRIBUTIONS = {"observed-java-out-of-memory", "observed-op-oom-kill"}
