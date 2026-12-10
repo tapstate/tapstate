@@ -746,8 +746,8 @@ final class ThreeLayerStorePort implements StorePort {
         var scopes = new ArrayList<PipelineIntentScope>();
         for (var entry : headers.entrySet()) {
             var header = entry.getValue();
-            if (header.mapping().phase() != PipelineStateMapping.Phase.ACTIVE) continue;
-            if (includeIntents && header.recovering()) continue;
+            if (header.mapping().phase() != PipelineStateMapping.Phase.ACTIVE
+                    || (includeIntents && header.recovering())) continue;
             if (header.preparation().phase() == PipelinePreparation.Phase.COMPLETE) {
                 var scope = activeScope(entry.getKey(), header.mapping());
                 if (scope.equals(header.preparation().scope())) scopes.add(scope);

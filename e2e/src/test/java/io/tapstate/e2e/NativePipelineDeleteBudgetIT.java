@@ -26,6 +26,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import org.bson.Document;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -140,18 +141,25 @@ class NativePipelineDeleteBudgetIT {
             var keepWriting = new AtomicBoolean(true);
             var started = new CountDownLatch(1);
             var writes = new AtomicInteger();
+            var writerFailure = new AtomicReference<Throwable>();
             try (var contender = MongoClients.create(storage.configurationUri())) {
                 var versions = SystemCollections.CONFIGURATION_VERSION.on(
                         contender.getDatabase(storage.configurationDatabase()));
                 var writer = Thread.ofVirtual().start(() -> {
-                    while (keepWriting.get()) {
-                        versions.updateOne(new Document("_id", "configuration"),
-                                new Document("$inc", new Document("alertWriteFence", 1L)));
-                        if (writes.incrementAndGet() == 1) started.countDown();
+                    try {
+                        while (keepWriting.get()) {
+                            versions.updateOne(new Document("_id", "configuration"),
+                                    new Document("$inc", new Document("alertWriteFence", 1L)));
+                            if (writes.incrementAndGet() == 1) started.countDown();
+                        }
+                    } catch (Throwable failure) {
+                        writerFailure.compareAndSet(null, failure);
+                        started.countDown();
                     }
                 });
                 try {
                     assertThat(started.await(5, TimeUnit.SECONDS)).isTrue();
+                    assertThat(writerFailure.get()).isNull();
                     control.deleteArtifact(pipelineId, hash);
                 } finally {
                     keepWriting.set(false);
@@ -159,6 +167,7 @@ class NativePipelineDeleteBudgetIT {
                 }
                 assertThat(writer.isAlive()).isFalse();
             }
+            assertThat(writerFailure.get()).isNull();
             assertThat(writes.get()).isGreaterThan(1);
             var resumed = Await.answered("the resumed DELETE request's own Mongo receipt",
                     Duration.ofSeconds(5), () -> Optional.ofNullable(READINGS.poll()));

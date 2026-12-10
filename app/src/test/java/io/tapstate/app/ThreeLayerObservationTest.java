@@ -188,7 +188,7 @@ class ThreeLayerObservationTest {
         var ids = List.of("pipeline");
         when(f.configuration.pipelineDisplayHeadersBeforeCache(eq(ids), any(CacheBusinessScope.class)))
                 .thenReturn(Map.of("pipeline", retiringHeader));
-        when(f.configuration.pipelineDisplayHeaders(eq(ids), eq(false)))
+        when(f.configuration.pipelineDisplayHeaders(ids, false))
                 .thenReturn(Map.of("pipeline", retiringHeader));
         var memory = new InMemoryStorePort();
         memory.artifacts().save(new PipelineResource("pipeline", null, List.of(), null, null, null, null, null));
@@ -235,7 +235,7 @@ class ThreeLayerObservationTest {
                 "retiring", new MongoConfigurationDomain.PipelineDisplayHeader(retiringMapping, retiringPrep,
                         Optional.of(new DesiredState("retiring", PipelineState.STOPPED, "hash")), Optional.empty(), false));
         when(f.configuration.pipelineDisplayHeadersBeforeCache(eq(page), any(CacheBusinessScope.class))).thenReturn(before);
-        when(f.configuration.pipelineDisplayHeadersAfterCache(eq(page), eq(List.of("active")), eq(before))).thenReturn(after);
+        when(f.configuration.pipelineDisplayHeadersAfterCache(page, List.of("active"), before)).thenReturn(after);
         var activeObserved = new Observation("active", PipelineState.RUNNING, Map.of(), Map.of(), Map.of(), null, Instant.EPOCH);
         when(f.cache.pipelineObservationBatch(eq(List.of(activeScope)), any(), eq(true))).thenReturn(Map.of(
                 "active", new MongoCacheDomain.PipelineObservationReading(Optional.of(activeObserved), false, PipelineState.RUNNING)));
