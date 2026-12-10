@@ -158,18 +158,18 @@ has 352,704 source rows including 11,328 customer roots. Both wide NEST fanout
 arms have 7,500 roots, with four or sixteen children per root.
 
 Each formal CDC recipe specifies one source rate and one scoring duration.
-Both Copy slow-target arms use ordered source batches of up to 96 changes at
-that rate. Join steady-state, Map live, and Union live use ordered batches of up
-to 32 changes per input. Union alternates input batches under one rate limiter
-and keeps its configured share per input.
+Both Copy slow-target arms and JavaScript live use ordered source batches of up
+to 96 changes at that rate. Join steady-state, Map live, and Union live use up to
+32 changes per input. Union alternates input batches under one rate limiter and
+keeps its configured share per input.
 Formal backlog cases use the warm-up duration to inject while the pipeline is
-stopped, then resume and continue at the configured rate. The JavaScript backlog
-case uses the same ordered source batching after the pipeline resumes. The
-pacing protocol is a comparison condition for each of these workloads. Formal
-backlog cases select this timed protocol with zero `backlog_events`. Bounded
-qualification runs can request an exact backlog with `--backlog-events`. Recover the original
-paused 100,000-fact JOIN snapshot recipes at revision
-`6fd7d360a0d326638d42a1a7d99b49ebf9e05ad7`.
+stopped, then resume and continue at the configured rate. Filter backlog uses
+ordered batches of up to 96 changes after resume. Join rekey and JavaScript
+backlog use up to 32. The pacing protocol is a comparison condition for each of
+these workloads. Formal backlog cases select this timed protocol with zero
+`backlog_events`. Bounded qualification runs can request an exact backlog with
+`--backlog-events`. Recover the original paused 100,000-fact JOIN snapshot recipes
+at revision `6fd7d360a0d326638d42a1a7d99b49ebf9e05ad7`.
 
 The Fixed CDC pressure table in the Actions summary and its downloadable
 Markdown report shows the configured offered source changes per second and the

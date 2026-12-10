@@ -52,8 +52,10 @@ class BenchmarkRunIT {
     private static final int HANDOFF_WRITE_HOLD_MILLIS = 30_000;
     private static final String DUMMY = "dummy_orders";
     private static final java.util.Set<String> PACED_BULK_CASES = java.util.Set.of(
-            SLOW_TARGET, "join.live.steady-state.standard", "js.backlog.basic.standard",
-            "map.live.basic.standard", "union.live.basic.standard");
+            SLOW_TARGET, "filter.backlog.basic.standard", "join.backlog.rekey.standard", "join.live.steady-state.standard",
+            "js.backlog.basic.standard", "js.live.basic.standard", "map.live.basic.standard", "union.live.basic.standard");
+    private static final java.util.Set<String> LARGE_SOURCE_BATCH_CASES = java.util.Set.of(
+            SLOW_TARGET, "filter.backlog.basic.standard", "js.live.basic.standard");
     private static final ObjectMapper JSON = new ObjectMapper();
 
     @Test
@@ -484,7 +486,7 @@ class BenchmarkRunIT {
             evidence.result.put("effective_input_rows", rowCounts);
             String caseId = text(definition, "id");
             boolean pacedBulk = text(entry, "scale").equals("formal") && PACED_BULK_CASES.contains(caseId);
-            int batchSize = pacedBulk && caseId.equals(SLOW_TARGET) ? 96 : 32;
+            int batchSize = pacedBulk && LARGE_SOURCE_BATCH_CASES.contains(caseId) ? 96 : 32;
             var generator = new MongoWorkloadGenerator(sourceDb, recipe, text(evidence.request, "run_id"), batchSize);
             if (pacedBulk) generator.enablePacedBulkWrites();
             if (Boolean.getBoolean("tapstate.benchmarks.cdc-pacing-trace")) {

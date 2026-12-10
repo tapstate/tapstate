@@ -508,7 +508,7 @@ public final class MongoWorkloadGenerator {
         long scoreStart = start;
         boolean seeding = seedWindow != null;
         long second = TimeUnit.SECONDS.toNanos(1);
-        long interval = pacedBulkWrites ? Math.ceilDiv(second, rate) : second / rate;
+        long interval = pacedBulkWrites && !seeding ? Math.ceilDiv(second, rate) : second / rate;
         long total = states.stream().mapToLong(state -> state.stream.requested.total()).sum();
         long deadline = start + windowNanos;
         long next = start;
@@ -548,6 +548,7 @@ public final class MongoWorkloadGenerator {
                     next = scoreStart;
                     nextSample = scoreStart;
                     seeding = false;
+                    if (pacedBulkWrites) interval = Math.ceilDiv(second, rate);
                     if (pressureObserver != null) pressureObserver.begin("catch-up");
                 }
                 if (pressureObserver != null && !seeding && clock >= nextSample) {

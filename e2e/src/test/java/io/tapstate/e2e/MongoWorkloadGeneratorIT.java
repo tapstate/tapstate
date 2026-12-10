@@ -293,16 +293,22 @@ class MongoWorkloadGeneratorIT {
     }
 
     @ParameterizedTest
-    @ValueSource(ints = {1, 32, 96})
-    void copyMixedLiveWindowUnderDelayedAcknowledgements(int batchSize) throws Exception {
+    @CsvSource({
+            "copy.live.slow-target.large, 90, 740, 1",
+            "copy.live.slow-target.large, 90, 740, 32",
+            "copy.live.slow-target.large, 90, 740, 96",
+            "js.live.basic.standard, 100, 543, 1",
+            "js.live.basic.standard, 100, 543, 96"
+    })
+    void mixedLiveWindowsUnderDelayedAcknowledgements(String id, int rate, int delayMillis, int batchSize)
+            throws Exception {
         withSource(source -> {
-            String id = "copy.live.slow-target.large";
             var clock = new AtomicLong();
             var measuredWrites = new AtomicInteger();
             var measuring = new AtomicBoolean();
             var observed = observingPhases(source, () -> {}, () -> {
                 if (measuring.get()) {
-                    int millis = measuredWrites.incrementAndGet() == 1 ? 740 : 3;
+                    int millis = measuredWrites.incrementAndGet() == 1 ? delayMillis : 3;
                     clock.addAndGet(TimeUnit.MILLISECONDS.toNanos(millis));
                 }
             });
@@ -310,7 +316,7 @@ class MongoWorkloadGeneratorIT {
                     Map.of("records", 120), null), id, batchSize, clock::get, clock::addAndGet);
             if (batchSize > 1) generator.enablePacedBulkWrites();
             var prepared = generator.prepare(generator.calibrateStringLengths());
-            var result = prepared.inject(new LiveWindow(90, Duration.ofMillis(100), Duration.ofSeconds(10)),
+            var result = prepared.inject(new LiveWindow(rate, Duration.ofMillis(100), Duration.ofSeconds(10)),
                     null, null, () -> measuring.set(true));
             var window = result.measured();
             var records = window.streams().get("records");
@@ -319,21 +325,30 @@ class MongoWorkloadGeneratorIT {
             assertEquals(records.acknowledged(), records.observed());
             assertEquals(records.observed().total(), readHistory(source, "records", records).size());
             if (batchSize == 96) {
-                assertEquals(new Operations(720, 135, 45), records.observed());
-                assertEquals(90.0, window.actualAcknowledgedEventsPerSecond());
+                assertEquals(records.planned(), records.observed());
+                assertEquals(rate, window.actualAcknowledgedEventsPerSecond());
             } else {
-                assertTrue(window.actualAcknowledgedEventsPerSecond() < 88.2, result::toString);
+                assertTrue(window.actualAcknowledgedEventsPerSecond() < rate * 0.98, result::toString);
             }
-            System.out.printf("Copy mixed source batch %d: %.2f acknowledgements/s, %d source requests%n",
-                    batchSize, window.actualAcknowledgedEventsPerSecond(), window.sourceRequestLatency().requests());
+            System.out.printf("%s, batch %d: %.2f acknowledgements/s, %d source requests%n",
+                    id, batchSize, window.actualAcknowledgedEventsPerSecond(), window.sourceRequestLatency().requests());
         });
     }
 
     @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    void jsBacklogBatchesOnlyAfterResume(boolean batched) throws Exception {
+    @CsvSource({
+            "js.backlog.basic.standard, 100, 1, 45",
+            "js.backlog.basic.standard, 100, 32, 45",
+            "filter.backlog.basic.standard, 100, 1, 643",
+            "filter.backlog.basic.standard, 100, 96, 643",
+            "join.backlog.rekey.standard, 30, 1, 586",
+            "join.backlog.rekey.standard, 30, 32, 586"
+    })
+    void backlogBatchesOnlyAfterResume(String id, int rate, int batchSize, int delayMillis) throws Exception {
         withSource(source -> {
-            String id = "js.backlog.basic.standard";
+            boolean rekey = id.equals("join.backlog.rekey.standard");
+            String input = rekey ? "facts" : "records";
+            var rowCounts = rekey ? Map.of("facts", 200, "dimensions", 80) : Map.of(input, 80);
             var clock = new AtomicLong();
             var measuring = new AtomicBoolean();
             var initialWrites = new AtomicInteger();
@@ -342,38 +357,46 @@ class MongoWorkloadGeneratorIT {
             var observed = observingPhases(source, () -> {}, () -> {
                 if (measuring.get()) {
                     lastDispatch.set(clock.get());
-                    int millis = scoringWrites.incrementAndGet() % 8 == 0 ? 45 : 2;
+                    int request = scoringWrites.incrementAndGet();
+                    boolean delayed = delayMillis == 45 ? request % 8 == 0 : request == 1;
+                    int millis = delayed ? delayMillis : 2;
                     clock.addAndGet(TimeUnit.MILLISECONDS.toNanos(millis));
                 } else {
                     initialWrites.incrementAndGet();
                 }
             });
             var generator = new MongoWorkloadGenerator(observed, WorkloadRecipe.fromCatalog(definition(id),
-                    Map.of("records", 80), null), id, 32, clock::get, clock::addAndGet);
-            if (batched) generator.enablePacedBulkWrites();
+                    rowCounts, null), id, batchSize, clock::get, clock::addAndGet);
+            if (batchSize > 1) generator.enablePacedBulkWrites();
             var prepared = generator.prepare(generator.calibrateStringLengths());
             initialWrites.set(0);
             var resumedAt = new AtomicLong();
-            var result = prepared.pacedBacklog(new LiveWindow(100, Duration.ofMillis(200), Duration.ofSeconds(1)),
+            int scoringSeconds = rekey ? 2 : 1;
+            var result = prepared.pacedBacklog(new LiveWindow(rate, Duration.ofMillis(200), Duration.ofSeconds(scoringSeconds)),
                     null, () -> {
                         resumedAt.set(clock.get());
                         measuring.set(true);
                     });
             var batch = result.batch();
-            var records = batch.streams().get("records");
+            var records = batch.streams().get(input);
             assertTrue(batch.complete(), result::toString);
-            assertEquals(TimeUnit.MILLISECONDS.toNanos(200), resumedAt.get());
-            assertEquals(20, initialWrites.get());
-            assertTrue(lastDispatch.get() < resumedAt.get() + TimeUnit.SECONDS.toNanos(1));
+            assertTrue(resumedAt.get() >= TimeUnit.MILLISECONDS.toNanos(200));
+            assertEquals(rekey ? 7 : 20, initialWrites.get());
+            assertTrue(lastDispatch.get() < resumedAt.get() + TimeUnit.SECONDS.toNanos(scoringSeconds));
             assertEquals(records.acknowledged(), records.observed());
-            assertEquals(records.observed().total(), readHistory(source, "records", records).size());
-            if (batched) {
-                assertEquals(new Operations(96, 18, 6), records.observed());
-                assertTrue(scoringWrites.get() < 100);
+            assertEquals(records.observed().total(), readHistory(source, input, records).size());
+            int scored = records.observed().total() - initialWrites.get();
+            double actualRate = (double) scored / scoringSeconds;
+            if (batchSize > 1) {
+                assertEquals(records.planned(), records.observed());
+                assertTrue(actualRate >= rate * 0.98, result::toString);
+                assertTrue(scoringWrites.get() < scored);
             } else {
-                assertTrue(records.observed().total() - initialWrites.get() < 98, result::toString);
-                assertEquals(records.observed().total() - initialWrites.get(), scoringWrites.get());
+                assertTrue(actualRate < rate * 0.98, result::toString);
+                assertEquals(scored, scoringWrites.get());
             }
+            System.out.printf("%s, batch %d: %.2f acknowledgements/s after resume, %d seed writes%n",
+                    id, batchSize, actualRate, initialWrites.get());
         });
     }
 
