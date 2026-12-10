@@ -113,7 +113,13 @@ public interface SrsConsumerStore {
     /** Complete topology, checkpoint and current progress from one original storage snapshot. */
     default Optional<ControlSnapshot> controlSnapshot(String chain){throw new UnsupportedOperationException();}
 
-    record RetentionConsumer(SrsConsumerMembership membership, Map<String, Long> ringDoneThrough) {
+    /** Authored Pipeline and saved Source hashes fixed by the attached execution's retained preparation. */
+    record RetainedSource(String pipelineHash, String sourceHash) {}
+
+    record RetentionConsumer(SrsConsumerMembership membership, Map<String, Long> ringDoneThrough, RetainedSource source) {
+        public RetentionConsumer(SrsConsumerMembership membership, Map<String, Long> ringDoneThrough) {
+            this(membership, ringDoneThrough, null);
+        }
         public RetentionConsumer { ringDoneThrough = Map.copyOf(ringDoneThrough); }
     }
 

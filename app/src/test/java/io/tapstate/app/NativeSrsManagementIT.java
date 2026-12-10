@@ -25,12 +25,14 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.boot.builder.SpringApplicationBuilder;
 import org.springframework.boot.web.server.context.WebServerApplicationContext;
+import org.springframework.boot.web.servlet.FilterRegistrationBean;
 import org.springframework.context.ConfigurableApplicationContext;
 import org.springframework.core.ParameterizedTypeReference;
 import org.springframework.http.MediaType;
 import org.springframework.web.client.HttpClientErrorException;
 import org.springframework.web.client.RestClient;
 import org.springframework.web.client.RestClientResponseException;
+import org.springframework.web.filter.OncePerRequestFilter;
 import org.testcontainers.containers.MongoDBContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.utility.DockerImageName;
@@ -43,6 +45,7 @@ import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -60,6 +63,8 @@ class NativeSrsManagementIT {
     private static final String OTHER = "items";
     private static final String SOURCE_PATH = "/api/sources/input/srs";
     private static final String PIPELINE = "srs_handoff";
+    private static final String SOURCE_PAGE_PROBE = "X-Srs-Test-Source-Page";
+    private final AtomicReference<CloudReadCommandProbe.Observation> sourcePageCommands = new AtomicReference<>();
 
     @TempDir
     Path work;
@@ -488,6 +493,67 @@ class NativeSrsManagementIT {
         });
     }
 
+    @Test
+    void httpSourcePageBatchesScopeReadsForDistinctPreparedCaptures() throws Exception {
+        withApp("srs_distinct_capture_page", Set.of(TABLE), false, Set.of(), fixture -> {
+            var primary = (io.tapstate.core.model.SourceResource) fixture.port().artifacts().get("input").orElseThrow();
+            var sources = new java.util.ArrayList<io.tapstate.core.model.Resource>();
+            try (var mongo = MongoClients.create(MONGO.getReplicaSetUrl())) {
+                for (int index = 0; index < 5; index++) {
+                    String database = fixture.source().getName() + "_p" + index;
+                    mongo.getDatabase(database).getCollection(TABLE).insertOne(row(1, TABLE));
+                    var settings = new java.util.HashMap<>(primary.config());
+                    settings.put("uri", MONGO.getReplicaSetUrl(database));
+                    settings.put("database", database);
+                    sources.add(new io.tapstate.core.model.SourceResource("page-" + index, null, primary.connector(),
+                            settings, primary.mode(), primary.tables(), primary.srs(), null));
+                }
+            }
+            fixture.port().artifacts().saveAll(sources);
+            observeSourceHttpPage(fixture.http(), 6); // Warm all chain proofs before measuring scoped claim reads.
+            var small = observeSourceHttpPage(fixture.http(), 1);
+            await().atMost(Duration.ofSeconds(5)).untilAsserted(() ->
+                    assertThat(observeSourceHttpPage(fixture.http(), 6))
+                            .as("scope verification does not add claim finds per capture").isLessThanOrEqualTo(small));
+        });
+    }
+
+    private int observeSourceHttpPage(RestClient http, int limit) {
+        var pageType = new ParameterizedTypeReference<List<SrsManagementViews.Source>>() {};
+        await().atMost(BOUND).untilAsserted(() -> {
+            var page = http.get().uri("/api/srs/sources?limit=" + limit + "&offset=0")
+                    .header(SOURCE_PAGE_PROBE, "true").retrieve().body(pageType);
+            assertThat(page).hasSize(limit)
+                    .allMatch(source -> source.logState() == SrsManagementViews.LogState.RUNNING);
+            assertThat(page).extracting(SrsManagementViews.Source::capture).doesNotHaveDuplicates();
+        });
+        var commands = sourcePageCommands.get();
+        assertThat(commands).isNotNull();
+        int validates = commands.collectionCommands().getOrDefault("find:workload_claims", 0);
+        System.out.println("srs-distinct-http-page limit=" + limit + " commands=" + commands.started()
+                + " claimFinds=" + validates + " byCollection=" + commands.collectionCommands());
+        return validates;
+    }
+
+    private FilterRegistrationBean<OncePerRequestFilter> sourcePageProbe() {
+        var registration = new FilterRegistrationBean<OncePerRequestFilter>(new OncePerRequestFilter() {
+            @Override protected void doFilterInternal(jakarta.servlet.http.HttpServletRequest request,
+                    jakarta.servlet.http.HttpServletResponse response, jakarta.servlet.FilterChain chain)
+                    throws jakarta.servlet.ServletException, java.io.IOException {
+                if (request.getHeader(SOURCE_PAGE_PROBE) == null) {
+                    chain.doFilter(request, response);
+                    return;
+                }
+                try (var probe = new CloudReadCommandProbe()) {
+                    chain.doFilter(request, response);
+                    sourcePageCommands.set(probe.observation());
+                }
+            }
+        });
+        registration.setOrder(Integer.MIN_VALUE);
+        return registration;
+    }
+
     private static CloudReadCommandProbe.Observation observeSources(SrsManagementViews management, int limit) {
         try (var probe = new CloudReadCommandProbe()) {
             assertThat(management.sources(0, limit)).hasSize(limit);
@@ -560,7 +626,9 @@ class NativeSrsManagementIT {
     }
 
     private ConfigurableApplicationContext boot(NativeAppStorage binding) {
-        return new SpringApplicationBuilder(Bootstrap.class).environment(CloudFixtureEnvironment.isolated()).run(
+        return new SpringApplicationBuilder(Bootstrap.class).environment(CloudFixtureEnvironment.isolated())
+                .initializers(context -> context.getBeanFactory().registerSingleton("srsSourcePageProbe", sourcePageProbe()))
+                .run(
                 "--server.address=127.0.0.1", "--server.port=0", "--logging.level.root=ERROR",
                 "--tapstate.store.mongo.uri=" + binding.configurationUri(), "--tapstate.hz.member-port=0",
                 "--tapstate.hz.jet.cooperative-thread-count=2", "--tapstate.connectors.seed-dir=" + work.resolve("no-seeds"),

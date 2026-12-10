@@ -435,6 +435,12 @@ public final class MongoWorkloadClaimStore implements WorkloadClaimStore {
      */
     @Override
     public Map<WorkloadClaimKey, WorkloadClaimReading> readAll(Collection<WorkloadClaimKey> keys) {
+        return readAll(keys, (key, row) -> {});
+    }
+
+    /** Run a scoped caller's checks on the same rows as the lease calculation. */
+    Map<WorkloadClaimKey, WorkloadClaimReading> readAll(Collection<WorkloadClaimKey> keys,
+            java.util.function.BiConsumer<WorkloadClaimKey, Document> requireScope) {
         Objects.requireNonNull(keys, "keys");
         Map<Document, WorkloadClaimKey> asked = new LinkedHashMap<>();
         for (WorkloadClaimKey key : keys) {
@@ -451,7 +457,9 @@ public final class MongoWorkloadClaimStore implements WorkloadClaimStore {
         List<Document> found = io(() -> (session == null ? collection.aggregate(pipeline)
                 : collection.aggregate(session, pipeline)).into(new ArrayList<>()));
         for (Document document : found) {
-            readings.put(asked.get(document.get("_id", Document.class)), reading(document));
+            var key = asked.get(document.get("_id", Document.class));
+            requireScope.accept(key, document);
+            readings.put(key, reading(document));
         }
         return readings;
     }

@@ -93,7 +93,9 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
     }
 
     private record SavedSources(ArtifactStore artifacts, SchemaStore schemas) {}
-    record SourceLogDemand(Set<String> tables, Integer retentionDays) {}
+    record SourceLogDemand(Set<String> tables, Integer retentionDays, String sourceHash) {
+        SourceLogDemand(Set<String> tables, Integer retentionDays) { this(tables, retentionDays, null); }
+    }
 
     private boolean boundedPdkDeliveries;
 
@@ -2675,7 +2677,8 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
     private synchronized void admitSourceLog(SourceResource source, SourceCaptureResolution selected) {
         if (closed.get()) return;
         var artifact = connectors.resolveCaptureStartup(source.connector());
-        var request = stores.configuration().issueForSource(stores.scope(), source.id(), CanonicalHash.of(source),
+        var sourceHash = CanonicalHash.of(source);
+        var request = stores.configuration().issueForSource(stores.scope(), source.id(), sourceHash,
                 artifact.contentHash(), execution.node().get().orElseThrow(ScopedPipelineCaptureCoordinator::refused));
         var prepared = request instanceof CaptureCreationResult.Issued issued
                 ? stores.preparations().createFirst(issued.creation())
@@ -2712,7 +2715,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         }
         var selectedTables = new HashSet<>(selected.tables());
         if (replicas != null) selectedTables.addAll(replicas.enabledTables(source.id(), original.captureId()));
-        var demand = new SourceLogDemand(Set.copyOf(selectedTables), retentionDays(source));
+        var demand = new SourceLogDemand(Set.copyOf(selectedTables), retentionDays(source), sourceHash);
         if (!demand.equals(owner.sourceDemand.put(source.id(), demand))) {
             owner.retireToTrim = false;
             owner.demandRevision++;
@@ -3097,8 +3100,9 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         var pipelineIds = snapshot.consumers().stream().map(consumer -> consumer.membership().context().key().pipelineId())
                 .collect(java.util.stream.Collectors.toUnmodifiableSet());
         var pipelines = artifacts == null || pipelineIds.isEmpty() ? Map.<String, Resource>of() : artifacts.getAll(pipelineIds);
-        Function<SrsConsumerKey, String> sourceId = artifacts == null
-                ? SrsConsumerKey::sourceId : key -> retentionSourceId(key, pipelines);
+        Function<SrsConsumerStore.RetentionConsumer, String> sourceId = artifacts == null
+                ? consumer -> consumer.membership().context().key().sourceId()
+                : consumer -> retainedRetentionSourceId(consumer, sources, pipelines);
         if (snapshot.consumers().stream().anyMatch(consumer -> !coveredByDemand(consumer, sources, sourceId))) {
             return Optional.empty();
         }
@@ -3113,11 +3117,26 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
     }
 
     private static boolean coveredByDemand(SrsConsumerStore.RetentionConsumer consumer,
-            Map<String, SourceLogDemand> sources, Function<SrsConsumerKey, String> sourceId) {
+            Map<String, SourceLogDemand> sources, Function<SrsConsumerStore.RetentionConsumer, String> sourceId) {
         var member = consumer.membership();
-        String id = sourceId.apply(member.context().key());
+        String id = sourceId.apply(consumer);
         var source = id == null ? null : sources.get(id);
         return source != null && source.tables().containsAll(member.tables());
+    }
+
+    private static String retainedRetentionSourceId(SrsConsumerStore.RetentionConsumer consumer,
+            Map<String, SourceLogDemand> sources, Map<String, Resource> pipelines) {
+        var retained = consumer.source();
+        if (retained == null) return null;
+        var key = consumer.membership().context().key();
+        if (pipelines.get(key.pipelineId()) instanceof PipelineResource pipeline
+                && CanonicalHash.of(pipeline).equals(retained.pipelineHash())) {
+            // Only the original definition proves the alias after a saved Source setting changes.
+            return retentionSourceId(key, pipelines);
+        }
+        var matching = sources.entrySet().stream().filter(entry -> retained.sourceHash().equals(entry.getValue().sourceHash()))
+                .map(Map.Entry::getKey).limit(2).toList();
+        return matching.size() == 1 ? matching.getFirst() : null;
     }
 
     static String retentionSourceId(SrsConsumerKey key, Map<String, Resource> pipelines) {

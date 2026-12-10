@@ -721,6 +721,18 @@ class MongoCacheSrsStoresIT {
             assertThat(config.readForSource(f.scope, "unrelated", birth.preparation().captureId())).isEmpty();
             assertThat(prepares.load(birth.preparation())).isEqualTo(birth);
             assertThat(SystemCollections.PIPELINE_INTENTS.on(f.configDatabase).countDocuments()).isZero();
+
+            var key = new WorkloadClaimKey(f.scope.clusterId(), WorkloadClaimType.CAPTURE, birth.preparation().captureId());
+            var absent = new WorkloadClaimKey(f.scope.clusterId(), WorkloadClaimType.CAPTURE, "absent-capture");
+            var claims = f.domain.workloadClaims(f.scope);
+            assertThat(claims.readAll(List.of(key, absent))).containsOnlyKeys(key);
+
+            // A scoped bulk read must reject the same unreadable preparation as the point read.
+            var documents = SystemCollections.CACHE_WORKLOAD_CLAIMS.on(f.database);
+            var byKey = new Document("_id", MongoWorkloadClaimStore.id(key));
+            assertThat(documents.updateOne(byKey, new Document("$unset", new Document("capturePreparation", "")))
+                    .getModifiedCount()).isOne();
+            code(() -> claims.readAll(List.of(key, absent)), IoError.DOCUMENT_UNREADABLE);
         });
     }
 

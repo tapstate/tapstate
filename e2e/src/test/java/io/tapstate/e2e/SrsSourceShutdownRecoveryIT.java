@@ -15,6 +15,7 @@ import io.tapstate.testsupport.DockerGate;
 import java.net.http.HttpResponse;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
@@ -403,6 +404,13 @@ class SrsSourceShutdownRecoveryIT {
                     () -> control.state(copy).filter(PipelineState.PAUSED::equals).isPresent(),
                     () -> control.state(copy).toString());
             long heldAck = fixture.sequence(chain, A);
+            String path = copy + ".tap.yml";
+            var renamed = control.sourceResponse("POST", "/api/artifacts:apply",
+                    Map.of("resolveStored", true, "drafts", List.of(Map.of("source", path,
+                            "content", fixture.workspace.get(path).replace("as: review_input", "as: review_input2")))), null);
+            assertThat(renamed.statusCode()).as(renamed.body()).isEqualTo(200);
+            assertThat(control.state(copy)).contains(PipelineState.PAUSED);
+            assertThat(fixture.sequence(chain, A)).isEqualTo(heldAck);
             fixture.writeMixedBatch(3, 2);
             var unreadMarker = Await.answered("the paused Copy's unread marker to be durable", WAIT, () ->
                     fixture.marks(chain, A, 3).stream().findFirst());

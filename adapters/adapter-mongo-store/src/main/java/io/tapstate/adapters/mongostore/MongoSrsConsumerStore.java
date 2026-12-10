@@ -63,6 +63,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BiFunction;
 import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 import java.util.function.Supplier;
@@ -831,7 +832,7 @@ public final class MongoSrsConsumerStore implements SrsConsumerStore {
 
     @Override public boolean supportsControlSnapshot(){return true;}
     @Override public Optional<ControlSnapshot> controlSnapshot(String chain) {
-        return readControlSnapshot(chain, view -> {
+        return readControlSnapshot(chain, false, (session, view) -> {
             var active = activeConsumers(view);
             var cursors = active.stream().map(member -> view.cursors().get(member.context().key().consumerId()).value()).toList();
             return new ControlSnapshot(new SrsConsumerTopology(scope, chain, view.state().consumerRevision(), active),
@@ -840,13 +841,44 @@ public final class MongoSrsConsumerStore implements SrsConsumerStore {
     }
 
     @Override public Optional<RetentionSnapshot> retentionSnapshot(String chain) {
-        return readControlSnapshot(chain, true, view -> {
-            var consumers = activeConsumers(view).stream()
-                    .map(member -> new RetentionConsumer(member,
-                            view.cursors().get(member.context().key().consumerId()).ringDoneThrough()))
-                    .toList();
+        return readControlSnapshot(chain, true, (session, view) -> {
+            var members = activeConsumers(view);
+            var claims = SystemCollections.CACHE_WORKLOAD_CLAIMS.on(database);
+            var retained = new HashMap<Document, Document>();
+            if (!members.isEmpty()) {
+                var ids = members.stream().map(member -> MongoWorkloadClaimStore.id(member.commandFence().key()))
+                        .distinct().toList();
+                var projection = MongoValidationMetadata.claimProjection("pipelineScope", "pipelinePreparation", "pipelineSources");
+                for (var row : claims.find(session, new Document("_id", new Document("$in", ids))).projection(projection)) {
+                    retained.put(row.get("_id", Document.class), row);
+                }
+            }
+            var reader = new MongoWorkloadClaimStore(claims).inStrictSession(session);
+            var consumers = members.stream().map(member -> new RetentionConsumer(member,
+                    view.cursors().get(member.context().key().consumerId()).ringDoneThrough(),
+                    retainedSource(member, retained.get(MongoWorkloadClaimStore.id(member.commandFence().key())), reader))).toList();
             return new RetentionSnapshot(view.state(), consumers, MongoSrsChainStore.readRetentionPolicy(view.root()).orElse(null));
         });
+    }
+
+    private RetainedSource retainedSource(SrsConsumerMembership member, Document claim, MongoWorkloadClaimStore reader) {
+        if (claim == null) return null;
+        try {
+            var original = member.commandFence();
+            var current = WorkloadClaimFence.from(reader.decodeStored(claim));
+            if (original.executionGeneration() != current.executionGeneration()
+                    || !MongoPositionFences.retained(original, current)) return null;
+            var retained = MongoCacheWorkloadClaimStore.preparedScope(claim, original.key(), scope);
+            if (retained.stateGeneration() != member.context().stateGeneration()) return null;
+            var inputs = MongoPipelineSourcePreparations.retained(claim, retained);
+            String binding = member.context().key().sourceId();
+            var sourceHash = inputs.sourceHashes().get(binding);
+            if (sourceHash == null || !inputs.selectedTables().get(binding).containsAll(member.tables())) return null;
+            return new RetainedSource(inputs.pipelineHash(), sourceHash);
+        } catch (TapstateException unproved) {
+            // Keep the confirmed floors available even if this consumer cannot prove a Source policy.
+            return null;
+        }
     }
 
     private static List<SrsConsumerMembership> activeConsumers(View view) {
@@ -854,11 +886,7 @@ public final class MongoSrsConsumerStore implements SrsConsumerStore {
                 .sorted(Comparator.comparing(member -> member.context().key().consumerId())).toList();
     }
 
-    private <T> Optional<T> readControlSnapshot(String chain, Function<View, T> project) {
-        return readControlSnapshot(chain, false, project);
-    }
-
-    private <T> Optional<T> readControlSnapshot(String chain, boolean retention, Function<View, T> project) {
+    private <T> Optional<T> readControlSnapshot(String chain, boolean retention, BiFunction<ClientSession, View, T> project) {
         requireChainName(chain);
         return readSnapshot(
                 session -> Optional.ofNullable(controlView(session, chain))
@@ -867,7 +895,7 @@ public final class MongoSrsConsumerStore implements SrsConsumerStore {
                         .map(view -> Optional.of(projectControlSnapshot(session, chain, view, retention, project))));
     }
 
-    private <T> T projectControlSnapshot(ClientSession session, String chain, View view, boolean retention, Function<View, T> project) {
+    private <T> T projectControlSnapshot(ClientSession session, String chain, View view, boolean retention, BiFunction<ClientSession, View, T> project) {
         var root = view.root();
         var models=new java.util.HashSet<SrsModelKey>();
         for(var member:view.members().values())if(!member.detached()
@@ -885,7 +913,7 @@ public final class MongoSrsConsumerStore implements SrsConsumerStore {
             if(!models.isEmpty())new MongoSrsModelStore(client,database,scope,requireActive,requireStructure).requireSnapshotReferences(session,models);
             chains.rememberReferences(session,root,fingerprint,check);
         }
-        return project.apply(view);
+        return project.apply(session, view);
     }
 
     private record BatchedRelations(Document root, List<Document> members, List<Document> offsets) {}

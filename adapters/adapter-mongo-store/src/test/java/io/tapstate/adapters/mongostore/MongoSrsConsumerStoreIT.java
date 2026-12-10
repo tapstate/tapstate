@@ -112,6 +112,19 @@ class MongoSrsConsumerStoreIT {
             assertThatThrownBy(() -> f.consumers().attachForStartup(A, tables, WorkloadClaimFence.from(second)))
                     .isInstanceOf(TapstateException.class);
             assertThat(f.consumers().find(A.key())).contains(attached);
+
+            var inputs = new io.tapstate.spi.store.PipelinePreparationInputs("a".repeat(64),
+                    Map.of(A.key().sourceId(), "b".repeat(64)), Map.of(A.key().sourceId(), tables), List.of());
+            SystemCollections.CACHE_WORKLOAD_CLAIMS.on(f.database()).updateOne(
+                    new Document("_id", MongoWorkloadClaimStore.id(currentFence.key())),
+                    new Document("$set", new Document("pipelineSources", MongoPipelineSourcePreparations.encode(inputs))));
+            assertThat(admitted.retentionSnapshot(CHAIN).orElseThrow().consumers()).singleElement()
+                    .extracting(io.tapstate.spi.store.SrsConsumerStore.RetentionConsumer::source)
+                    .isEqualTo(new io.tapstate.spi.store.SrsConsumerStore.RetainedSource("a".repeat(64), "b".repeat(64)));
+
+            authority.advanceExecution(third, 1, Set.of(third.owner().nodeId())).orElseThrow();
+            assertThat(admitted.retentionSnapshot(CHAIN).orElseThrow().consumers()).singleElement()
+                    .extracting(io.tapstate.spi.store.SrsConsumerStore.RetentionConsumer::source).isNull();
         });
     }
 
