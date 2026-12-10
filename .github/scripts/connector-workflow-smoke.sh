@@ -4,7 +4,7 @@ set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 CONNECTOR_WORKFLOW_ROOT="$(cd "$here/../.." && pwd)"
 export CONNECTOR_WORKFLOW_ROOT
-python3 - <<'PY'
+python3 -B - <<'PY'
 import os,pathlib,re
 root=pathlib.Path(os.environ['CONNECTOR_WORKFLOW_ROOT'])
 workflow=(root/'.github/workflows/real-connectors.yml').read_text()
@@ -48,6 +48,89 @@ else:
 assert 'artifact-prefix: ${{ steps.plan.outputs.artifact-prefix }}' in reactor
 assert 'artifact-prefix: ${{ steps.plan.outputs.artifact-prefix }}' in workflow
 assert 'artifact-prefix: ${{ steps.identity.outputs.artifact-prefix }}' in workflow
+
+assert 'test "$(git rev-parse HEAD)" = "$SOURCE_SHA"' in workflow
+assert 'ref: refs/heads/${{ steps.connector-branch.outputs.branch }}' in workflow
+assert 'git clone --depth 1 --branch "$CONNECTOR_BRANCH"' in workflow
+assert 'symbolic-ref HEAD)" = "refs/heads/$CONNECTOR_BRANCH"' in workflow
+assert workflow.index('branch=$(python3 -B "$resolver" bom/pom.xml)') < workflow.index('Read enterprise connector source')
+
+import importlib.util
+import io
+import subprocess
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+from xml.etree import ElementTree
+
+spec = importlib.util.spec_from_file_location('connector_branch', root/'.github/scripts/connector-branch.py')
+resolver = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(resolver)
+version, entity_version = resolver.engine_versions(root/'bom/pom.xml')
+assert resolver.version_line('2.0.11-20261116.020136-8') == '2.0.11'
+assert resolver.version_line('2.0.11-SNAPSHOT') == '2.0.11'
+
+revision = 'b' * 40
+exact_branch = f'release-v{version}'
+exact = subprocess.CompletedProcess([], 0, f'{revision}\trefs/heads/{exact_branch}\n', '')
+missing = subprocess.CompletedProcess([], 2, '', '')
+main = subprocess.CompletedProcess([], 0, f'{revision}\trefs/heads/main\n', '')
+transport_error = subprocess.CompletedProcess([], 128, '', 'authentication failed')
+with patch.object(resolver.subprocess, 'run', return_value=exact) as probe, patch.object(resolver, 'urlopen') as pom:
+    assert resolver.select_branch(version, entity_version) == exact_branch
+    assert probe.call_args.args[0][-1] == f'refs/heads/{exact_branch}'
+    pom.assert_not_called()
+
+def api_pom(version):
+    return io.BytesIO(f'<project xmlns="http://maven.apache.org/POM/4.0.0"><version>{version}</version></project>'.encode())
+
+def main_poms(contract, entity):
+    return [api_pom(f'{contract}-SNAPSHOT'), api_pom(f'{entity}-SNAPSHOT')]
+
+with patch.object(resolver.subprocess, 'run', side_effect=[missing, main]), patch.object(resolver, 'urlopen', side_effect=main_poms(version, entity_version)) as pom:
+    assert resolver.select_branch(version, entity_version) == 'main'
+    assert [call.args[0] for call in pom.call_args_list] == [
+        f'https://raw.githubusercontent.com/tapdata/tapdata-common-lib/{revision}/plugin-kit/{artifact}/pom.xml'
+        for artifact in ('tapdata-pdk-api', 'tapdata-api')
+    ]
+
+# Older engines used PDK 2.0.8 with an entity artifact from 2.0.9.
+with TemporaryDirectory() as temporary:
+    bom = ElementTree.parse(root/'bom/pom.xml')
+    properties = bom.getroot().find('m:properties', resolver.NS)
+    properties.find('m:pdk-api.version', resolver.NS).text = '2.0.8-SNAPSHOT'
+    properties.find('m:pdk-entity.version', resolver.NS).text = '2.0.9-SNAPSHOT'
+    historical_bom = pathlib.Path(temporary)/'bom.xml'
+    bom.write(historical_bom, encoding='utf-8')
+    historical = resolver.engine_versions(historical_bom)
+assert historical == ('2.0.8', '2.0.9')
+old_release = subprocess.CompletedProcess([], 0, f'{revision}\trefs/heads/release-v2.0.8\n', '')
+with patch.object(resolver.subprocess, 'run', return_value=old_release) as probe:
+    assert resolver.select_branch(*historical) == 'release-v2.0.8'
+    assert probe.call_args.args[0][-1] == 'refs/heads/release-v2.0.8'
+with patch.object(resolver.subprocess, 'run', side_effect=[missing, main]), patch.object(resolver, 'urlopen', side_effect=main_poms(*historical)):
+    assert resolver.select_branch(*historical) == 'main'
+
+for artifact, versions in (
+        ('tapdata-pdk-api', ('99.0.0', entity_version)),
+        ('tapdata-api', (version, '99.0.0')),
+):
+    with patch.object(resolver.subprocess, 'run', side_effect=[missing, main]), patch.object(resolver, 'urlopen', side_effect=main_poms(*versions)):
+        try:
+            resolver.select_branch(version, entity_version)
+        except ValueError as error:
+            assert f'declares {artifact} 99.0.0-SNAPSHOT' in str(error)
+        else:
+            raise AssertionError(f'Common-lib main with a mismatched {artifact} was accepted')
+
+with patch.object(resolver.subprocess, 'run', return_value=transport_error) as probe, patch.object(resolver, 'urlopen') as pom:
+    try:
+        resolver.select_branch(version, entity_version)
+    except ValueError as error:
+        assert 'Could not verify' in str(error)
+    else:
+        raise AssertionError('An unverified release branch was treated as absent')
+    assert probe.call_count == 1
+    pom.assert_not_called()
 
 def check_producing_artifacts(reactor, workflow):
     reactor_plan = '${{ needs.plan.outputs.artifact-prefix }}'
@@ -145,6 +228,10 @@ def check(text):
     jobs={m.group(1):text[m.end():starts[i+1].start() if i+1<len(starts) else len(text)] for i,m in enumerate(starts)}
     aggregate=jobs['real-connectors']; witness=jobs['connector-witnesses']; jars=jobs['connector-jars']; plan=jobs['connector-plan']
     assert 'needs: connector-plan' in jars
+    jar_steps = re.split(r'^      - ', jars, flags=re.M)[1:]
+    historical, = (step for step in jar_steps if step.startswith('name: Load connector branch resolver for a historical source'))
+    assert "if: env.CONNECTOR_INPUT_MODE == 'upstream' && inputs.source-sha != github.workflow_sha" in historical
+    assert 'ref: ${{ github.workflow_sha }}' in historical and 'sparse-checkout: /.github/scripts/connector-branch.py' in historical
     assert "if: steps.plan.outputs.requires_atlas == 'true'" in plan
     assert "jq -r '.requires_atlas_fixtures'" in plan and '.connector_deferrals' in plan
     assert plan.index('connector-witnesses.sh plan --input-mode') < plan.index('test -n "$TAPSTATE_ATLAS_TEST_URI"')
@@ -244,6 +331,8 @@ assert "inputs.connector-inputs != 'release'" in nightly
 assert 'uses: ./.github/workflows/real-connectors.yml' not in release
 assert 'gh workflow run real-connectors.yml' not in release
 mutations = [
+    ("name: Load connector branch resolver for a historical source\n        if: env.CONNECTOR_INPUT_MODE == 'upstream' && inputs.source-sha != github.workflow_sha",
+     "name: Load connector branch resolver for a historical source\n        if: env.CONNECTOR_INPUT_MODE == 'upstream'"),
     ('  real-connectors:', '  real-connectors-renamed:'),
     ('real-connectors-release', 'unbound-release-verdict'),
     ('_connector-inputs.py verify', '_connector-inputs.py record'),
