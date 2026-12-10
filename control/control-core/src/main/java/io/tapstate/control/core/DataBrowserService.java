@@ -73,6 +73,7 @@ public final class DataBrowserService {
     private final DataBrowserStatsProbe statsProbe;
     private final DataBrowserFindProbe findProbe;
     private final DataBrowserTailProbe tailProbe;
+    private final SourceConnectionResolver sourceConnections;
 
     public DataBrowserService(
             ArtifactStore store,
@@ -81,12 +82,25 @@ public final class DataBrowserService {
             DataBrowserStatsProbe statsProbe,
             DataBrowserFindProbe findProbe,
             DataBrowserTailProbe tailProbe) {
+        this(store, schemaStore, collectionsProbe, statsProbe, findProbe, tailProbe,
+                new SourceConnectionResolver(store));
+    }
+
+    public DataBrowserService(
+            ArtifactStore store,
+            SchemaStore schemaStore,
+            DataBrowserCollectionsProbe collectionsProbe,
+            DataBrowserStatsProbe statsProbe,
+            DataBrowserFindProbe findProbe,
+            DataBrowserTailProbe tailProbe,
+            SourceConnectionResolver sourceConnections) {
         this.store = Objects.requireNonNull(store, "store");
         this.schemaStore = Objects.requireNonNull(schemaStore, "schemaStore");
         this.collectionsProbe = Objects.requireNonNull(collectionsProbe, "collectionsProbe");
         this.statsProbe = Objects.requireNonNull(statsProbe, "statsProbe");
         this.findProbe = Objects.requireNonNull(findProbe, "findProbe");
         this.tailProbe = Objects.requireNonNull(tailProbe, "tailProbe");
+        this.sourceConnections = Objects.requireNonNull(sourceConnections, "sourceConnections");
     }
 
     /**
@@ -354,11 +368,11 @@ public final class DataBrowserService {
         }
     }
 
-    private static <T> T callProbe(ConnectionConfig config, Supplier<T> action) {
+    private <T> T callProbe(ConnectionConfig config, Supplier<T> action) {
         try {
             return action.get();
         } catch (TapstateException failure) {
-            throw ConnectionTestResultRedactor.redact(failure, SourceConnectionResolver.secretValuesFor(config));
+            throw ConnectionTestResultRedactor.redact(failure, sourceConnections.secretValuesFor(config));
         }
     }
 

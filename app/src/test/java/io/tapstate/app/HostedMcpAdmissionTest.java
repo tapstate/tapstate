@@ -268,4 +268,458 @@ class HostedMcpAdmissionTest {
         assertThat(upperTrust.issuer()).isEqualTo("HTTPS://cloud.example.test");
         assertThat(upperTrust.jwksUri().toString()).isEqualTo("HTTPS://cloud.example.test/v1/api/jwks.json");
     }
+
+    @Test
+    void hostedMcpPipelineStartPreservesStartChecksDecisionsAppliedAndRedactsSecretsOverRealMvcChain()
+            throws Exception {
+        String cluster = "cluster-start-refusal";
+        String issuer = "https://cloud.example.test";
+        String uriSecret = "uri-secret-456";
+        String customSecret = "registered-auth-token-999";
+        String bearerSecret = "bearer-secret-111";
+
+        var json = tools.jackson.databind.json.JsonMapper.builder().build();
+        var root = mock(StorageRoot.class, RETURNS_DEEP_STUBS);
+        var bound = mock(StorageRuntime.Bound.class);
+        var nativeStorage = mock(NativeMemberStorage.class);
+        var membership = mock(ClusterMembershipGate.class);
+        when(nativeStorage.nodeActive()).thenReturn(true);
+        when(membership.businessEligible()).thenReturn(true);
+
+        try (var child = new GenericApplicationContext()) {
+            child.registerBean(ClusterMembershipGate.class, () -> membership);
+            child.refresh();
+            var business = new NativeBusinessContext(root, bound, child);
+            ReflectionTestUtils.setField(business, "context", child);
+            ReflectionTestUtils.setField(business, "memberStorage", nativeStorage);
+            ((AtomicBoolean) ReflectionTestUtils.getField(business, "active")).set(true);
+            when(root.runtime().business()).thenReturn(Optional.of(business));
+
+            try (var app = new org.springframework.boot.builder.SpringApplicationBuilder(StartRefusalMvcApp.class)
+                    .initializers(context -> {
+                        var beans = context.getBeanFactory();
+                        beans.registerSingleton("hostedMcpTrust",
+                                new io.tapstate.hostedmcp.HostedMcpTrust(
+                                        cluster, issuer, java.net.URI.create(issuer + "/v1/api/jwks.json")));
+                        beans.registerSingleton("startRefusalStorageRoot", root);
+                        beans.registerSingleton("startRefusalJwtDecoder",
+                                (org.springframework.security.oauth2.jwt.JwtDecoder) token -> {
+                                    boolean writable = token.startsWith("write:");
+                                    String digest = token.substring(token.indexOf(':') + 1);
+                                    Instant now = Instant.now();
+                                    return org.springframework.security.oauth2.jwt.Jwt.withTokenValue(token)
+                                            .header("typ", "tapstate-mcp+jwt")
+                                            .header("alg", "RS256")
+                                            .header("kid", "fixture")
+                                            .issuer(issuer)
+                                            .subject("cloud-operator")
+                                            .jti("call-start-" + (writable ? "w" : "r"))
+                                            .audience(List.of("urn:tapstate:cloud:mcp:cluster:" + cluster))
+                                            .issuedAt(now.minusSeconds(1))
+                                            .expiresAt(now.plusSeconds(20))
+                                            .claim("profile", HostedMcpCredentialVerifier.PROFILE)
+                                            .claim("org_id", "org-start")
+                                            .claim("cluster_id", cluster)
+                                            .claim("scope", writable
+                                                    ? List.of("workload:read", "workload:write")
+                                                    : List.of("workload:read"))
+                                            .claim("mcp_method", "tools/call")
+                                            .claim("mcp_tool", "pipeline_start")
+                                            .claim("body_sha256", digest)
+                                            .build();
+                                });
+                    })
+                    .run("--server.address=127.0.0.1", "--server.port=0", "--spring.main.banner-mode=off",
+                            "--logging.level.root=ERROR");
+                    var http = java.net.http.HttpClient.newHttpClient()) {
+                int port = ((org.springframework.boot.web.server.context.WebServerApplicationContext) app)
+                        .getWebServer().getPort();
+                var mcpUri = java.net.URI.create("http://127.0.0.1:" + port + "/mcp");
+                var artifacts = app.getBean(StartRefusalArtifacts.class);
+                String originalHash = io.tapstate.core.model.canonical.CanonicalHash.of(
+                        artifacts.get("orders_sync").orElseThrow());
+
+                // 1. workload:read token is refused with 403 insufficient_scope before reaching MVC.
+                byte[] startBody = json.writeValueAsBytes(Map.of(
+                        "jsonrpc", "2.0",
+                        "id", 1,
+                        "method", "tools/call",
+                        "params", Map.of("name", "pipeline_start", "arguments", Map.of("id", "orders_sync"))));
+                var readDenied = sendHostedMcp(http, mcpUri, startBody,
+                        "read:" + HostedMcpCredentialVerifier.digest(startBody));
+                assertThat(readDenied.statusCode()).isEqualTo(403);
+                assertThat(readDenied.headers().firstValue("WWW-Authenticate"))
+                        .contains("Bearer error=\"insufficient_scope\", scope=\"workload:read workload:write\"");
+
+                // 2. Real PipelineController -> ApiExceptionHandler 409 START_NEEDS_CONFIRMATION ->
+                // InProcessMvcControlTransport -> McpResult -> HostedMcpTools preserves startChecks
+                // and redacts URI, Bearer, and registered custom catalog secrets end-to-end.
+                var confirmResp = sendHostedMcp(http, mcpUri, startBody,
+                        "write:" + HostedMcpCredentialVerifier.digest(startBody));
+                assertThat(confirmResp.statusCode()).as(confirmResp.body()).isEqualTo(200);
+                var confirmResult = json.readTree(confirmResp.body()).path("result");
+                assertThat(confirmResult.path("isError").asBoolean()).isTrue();
+                var confirmContent = confirmResult.path("structuredContent");
+                assertThat(confirmContent.path("code").asString())
+                        .isEqualTo(io.tapstate.core.lifecycle.LifecycleError.START_NEEDS_CONFIRMATION.code());
+                assertThat(confirmContent.path("status").asInt()).isEqualTo(409);
+                assertThat(confirmContent.path("message").asString()).isNotBlank();
+                assertThat(confirmContent.has("params")).isFalse();
+
+                var startChecks = confirmContent.path("startChecks");
+                assertThat(startChecks.path("pipelineId").asString()).isEqualTo("orders_sync");
+                assertThat(startChecks.path("intent").asString()).isEqualTo("START");
+                assertThat(startChecks.path("contentHash").asString()).isEqualTo(originalHash);
+                assertThat(startChecks.path("outcome").asString()).isEqualTo("NEEDS_CONFIRMATION");
+                assertThat(startChecks.path("evaluatedAt").asString()).isNotBlank();
+                assertThat(startChecks.path("plan")).hasSize(2);
+                var findings = startChecks.path("findings");
+                assertThat(findings).hasSize(2);
+                boolean sawConfirm = false;
+                boolean sawUnavailable = false;
+                for (var finding : findings) {
+                    String key = finding.path("key").asString();
+                    if ("target-not-empty/warehouse/orders".equals(key)) {
+                        sawConfirm = true;
+                        assertThat(finding.path("behavior").asString()).isEqualTo("CONFIRM");
+                        assertThat(finding.path("actions")).hasSize(2);
+                    } else if ("target-not-empty/warehouse/audit_events".equals(key)) {
+                        sawUnavailable = true;
+                        assertThat(finding.path("behavior").asString()).isEqualTo("WARN");
+                        assertThat(finding.path("evaluation").asString()).isEqualTo("UNAVAILABLE");
+                    }
+                }
+                assertThat(sawConfirm).isTrue();
+                assertThat(sawUnavailable).isTrue();
+                assertThat(confirmResp.body())
+                        .doesNotContain(uriSecret, customSecret, bearerSecret, "raw-secret-cause");
+
+                // 3. Real post-rewrite 409 StartRefusal preserves decisionsApplied end-to-end.
+                byte[] decisionBody = json.writeValueAsBytes(Map.of(
+                        "jsonrpc", "2.0",
+                        "id", 2,
+                        "method", "tools/call",
+                        "params", Map.of(
+                                "name", "pipeline_start",
+                                "arguments", Map.of(
+                                        "id", "orders_sync",
+                                        "expectedContentHash", originalHash,
+                                        "decisions", List.of(Map.of(
+                                                "finding", "target-not-empty/warehouse/orders",
+                                                "action", "clear"))))));
+                var appliedResp = sendHostedMcp(http, mcpUri, decisionBody,
+                        "write:" + HostedMcpCredentialVerifier.digest(decisionBody));
+                assertThat(appliedResp.statusCode()).as(appliedResp.body()).isEqualTo(200);
+                var appliedResult = json.readTree(appliedResp.body()).path("result");
+                assertThat(appliedResult.path("isError").asBoolean()).isTrue();
+                var appliedContent = appliedResult.path("structuredContent");
+                assertThat(appliedContent.path("code").asString())
+                        .isEqualTo(io.tapstate.core.lifecycle.LifecycleError.ILLEGAL_TRANSITION.code());
+                assertThat(appliedContent.path("status").asInt()).isEqualTo(409);
+                var decisionsApplied = appliedContent.path("decisionsApplied");
+                assertThat(decisionsApplied).hasSize(1);
+                var appliedEntry = decisionsApplied.get(0);
+                assertThat(appliedEntry.path("finding").asString()).isEqualTo("target-not-empty/warehouse/orders");
+                assertThat(appliedEntry.path("action").asString()).isEqualTo("clear");
+                assertThat(appliedEntry.path("changes")).isNotEmpty();
+                assertThat(appliedEntry.path("contentHash").asString())
+                        .isNotBlank()
+                        .isNotEqualTo(originalHash);
+            }
+        }
+    }
+
+    private static java.net.http.HttpResponse<String> sendHostedMcp(
+            java.net.http.HttpClient http, java.net.URI uri, byte[] body, String bearerToken) throws Exception {
+        return http.send(java.net.http.HttpRequest.newBuilder(uri)
+                .timeout(java.time.Duration.ofSeconds(10))
+                .header("Content-Type", "application/json")
+                .header("Accept", "application/json, text/event-stream")
+                .header("MCP-Protocol-Version", "2025-11-25")
+                .header("Authorization", "Bearer " + bearerToken)
+                .POST(java.net.http.HttpRequest.BodyPublishers.ofByteArray(body))
+                .build(), java.net.http.HttpResponse.BodyHandlers.ofString());
+    }
+
+    static final class StartRefusalArtifacts implements io.tapstate.spi.store.ArtifactStore {
+        private final Map<String, io.tapstate.core.model.Resource> byId = new java.util.LinkedHashMap<>();
+
+        StartRefusalArtifacts() {
+            var parser = new io.tapstate.core.dsl.DslParser();
+            for (String yaml : List.of(
+                    """
+                    version: tapstate/v1
+                    kind: source
+                    id: src
+                    connector: mysql
+                    config: { host: 10.0.0.1, database: crm, username: u, password: p }
+                    mode: cdc
+                    tables: [ orders, audit_events ]
+                    """,
+                    """
+                    version: tapstate/v1
+                    kind: source
+                    id: warehouse
+                    connector: mongodb
+                    config:
+                      uri: "mongodb://admin:uri-secret-456@db.internal:27017/dw"
+                      authToken: "registered-auth-token-999"
+                    """,
+                    """
+                    version: tapstate/v1
+                    kind: pipeline
+                    id: orders_sync
+                    source: src
+                    serve:
+                      from: /.*/
+                      sync: [ { id: out, source: warehouse } ]
+                    """)) {
+                var parsed = parser.parse(yaml);
+                byId.put(parsed.id(), parsed);
+            }
+        }
+
+        @Override
+        public io.tapstate.spi.store.ArtifactMutation replace(
+                String id, String expectedContentHash, io.tapstate.core.model.Resource replacement) {
+            var current = byId.get(id);
+            if (current == null) {
+                return io.tapstate.spi.store.ArtifactMutation.NOT_FOUND;
+            }
+            if (!io.tapstate.core.model.canonical.CanonicalHash.of(current).equals(expectedContentHash)) {
+                return io.tapstate.spi.store.ArtifactMutation.VERSION_CONFLICT;
+            }
+            byId.put(id, replacement);
+            return io.tapstate.spi.store.ArtifactMutation.REPLACED;
+        }
+
+        @Override
+        public void saveAll(List<io.tapstate.core.model.Resource> artifacts) {
+            artifacts.forEach(resource -> byId.put(resource.id(), resource));
+        }
+
+        @Override
+        public Optional<String> saveAll(
+                List<io.tapstate.core.model.Resource> artifacts, Map<String, String> expectedContentHashes) {
+            for (var entry : expectedContentHashes.entrySet()) {
+                var stored = byId.get(entry.getKey());
+                if (stored == null
+                        || !io.tapstate.core.model.canonical.CanonicalHash.of(stored).equals(entry.getValue())) {
+                    return Optional.of(entry.getKey());
+                }
+            }
+            saveAll(artifacts);
+            return Optional.empty();
+        }
+
+        @Override
+        public Optional<io.tapstate.core.model.Resource> get(String id) {
+            return Optional.ofNullable(byId.get(id));
+        }
+
+        @Override
+        public List<io.tapstate.core.model.Resource> list() {
+            return List.copyOf(byId.values());
+        }
+    }
+
+    @org.springframework.boot.SpringBootConfiguration
+    @org.springframework.boot.autoconfigure.EnableAutoConfiguration
+    @org.springframework.context.annotation.Import({
+            io.tapstate.hostedmcp.HostedMcpConfiguration.class,
+            io.tapstate.control.restapi.RestApiConfiguration.class
+    })
+    @org.springframework.context.annotation.ComponentScan(
+            basePackages = "io.tapstate.control.restapi",
+            useDefaultFilters = false,
+            includeFilters = @org.springframework.context.annotation.ComponentScan.Filter(
+                    type = org.springframework.context.annotation.FilterType.REGEX,
+                    pattern = ".*\\.(PipelineController|ApiExceptionHandler)$"))
+    static class StartRefusalMvcApp {
+
+        @org.springframework.context.annotation.Bean
+        @org.springframework.context.annotation.Primary
+        HostedMcpCredentialVerifier startRefusalVerifier(
+                io.tapstate.hostedmcp.HostedMcpTrust trust,
+                org.springframework.security.oauth2.jwt.JwtDecoder decoder) {
+            return new HostedMcpCredentialVerifier(trust, decoder, Clock.systemUTC());
+        }
+
+        @org.springframework.context.annotation.Bean
+        io.tapstate.hostedmcp.HostedMcpAccess startRefusalAccess() {
+            return (verified, operation, arguments) -> Map.of("items", List.of());
+        }
+
+        @org.springframework.context.annotation.Bean
+        io.tapstate.hostedmcp.HostedMcpWriteExtensions startRefusalWriteExtensions(
+                StorageRoot storage,
+                org.springframework.beans.factory.ObjectProvider<org.springframework.web.servlet.DispatcherServlet> dispatcher,
+                org.springframework.beans.factory.ObjectProvider<jakarta.servlet.ServletContext> servletContext) {
+            return new HostedMcpRuntimeConfiguration().hostedMcpWriteExtensions(storage, dispatcher, servletContext);
+        }
+
+        @org.springframework.context.annotation.Bean
+        StartRefusalArtifacts startRefusalArtifacts() {
+            return new StartRefusalArtifacts();
+        }
+
+        @org.springframework.context.annotation.Bean
+        io.tapstate.control.core.PipelineProjectionService pipelineProjectionService() {
+            return mock(io.tapstate.control.core.PipelineProjectionService.class);
+        }
+
+        @org.springframework.context.annotation.Bean(destroyMethod = "close")
+        java.util.concurrent.ExecutorService startCheckExecutor() {
+            return java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor();
+        }
+
+        @org.springframework.context.annotation.Bean
+        Map<String, io.tapstate.core.lifecycle.DesiredState> desiredStateMap() {
+            return new java.util.concurrent.ConcurrentHashMap<>();
+        }
+
+        @org.springframework.context.annotation.Bean
+        io.tapstate.control.core.PipelineLifecycleService pipelineLifecycleService(
+                StartRefusalArtifacts artifacts,
+                Map<String, io.tapstate.core.lifecycle.DesiredState> desiredById) {
+            var desiredStore = new io.tapstate.spi.store.DesiredStore() {
+                @Override
+                public void save(io.tapstate.core.lifecycle.DesiredState state) {
+                    desiredById.put(state.pipelineId(), state);
+                }
+
+                @Override
+                public Optional<io.tapstate.core.lifecycle.DesiredState> read(String pipelineId) {
+                    return Optional.ofNullable(desiredById.get(pipelineId));
+                }
+
+                @Override
+                public List<String> pipelineIds() {
+                    return List.copyOf(desiredById.keySet());
+                }
+
+                @Override
+                public void delete(String pipelineId) {
+                    desiredById.remove(pipelineId);
+                }
+            };
+            return new io.tapstate.control.core.PipelineLifecycleService(
+                    new io.tapstate.control.core.ArtifactQueryService(artifacts),
+                    desiredStore,
+                    new AuditGate(record -> { }, Clock.systemUTC()),
+                    pipelineId -> Optional.empty());
+        }
+
+        @org.springframework.context.annotation.Bean
+        io.tapstate.control.core.PipelineStartService pipelineStartService(
+                StartRefusalArtifacts artifacts,
+                io.tapstate.control.core.PipelineLifecycleService lifecycle,
+                Map<String, io.tapstate.core.lifecycle.DesiredState> desiredById,
+                java.util.concurrent.ExecutorService startCheckExecutor) {
+            var bundled = io.tapstate.core.catalog.TapstateCatalog.load();
+            var customMongo = io.tapstate.core.catalog.CatalogEntryReader.read("""
+                    {
+                      "id": "mongodb", "name": "MongoDB", "displayName": "MongoDB", "icon": "icons/mongodb.png",
+                      "group": "database", "modes": ["snapshot", "cdc"], "discovery": "catalog",
+                      "sink": {"capable": true, "writeSemantics": ["upsert", "append"]}, "pushOut": false,
+                      "config": [
+                        {"name": "authToken", "type": "string", "label": {"en": "Auth Token"},
+                         "required": false, "default": null, "secret": true, "options": [], "visibleWhen": null}
+                      ],
+                      "provenance": {"specPath": "spec.json", "specContentHash": "h",
+                        "pdkApiVersion": "1.0.0", "requiredLevel": null,
+                        "modeSource": {"snapshot": "derived", "cdc": "derived"}}
+                    }
+                    """);
+            var mergedCatalog = io.tapstate.core.catalog.TapstateCatalog.merged(bundled, List.of(customMongo));
+            var resolver = new io.tapstate.control.core.SourceConnectionResolver(artifacts, () -> mergedCatalog);
+            var schemaStore = new io.tapstate.spi.store.SchemaStore() {
+                @Override
+                public void save(io.tapstate.spi.store.DiscoveredSourceModel discovered) { }
+
+                @Override
+                public Optional<io.tapstate.spi.store.DiscoveredSourceModel> get(String connectionId) {
+                    return Optional.empty();
+                }
+            };
+            var dataBrowser = new ControlPlaneConfiguration().dataBrowserService(
+                    artifacts,
+                    schemaStore,
+                    config -> List.of("orders", "audit_events"),
+                    (config, collection) -> new io.tapstate.spi.store.DataBrowserTableInfo(42L, 1024L, 24L),
+                    (config, query) -> {
+                        if ("audit_events".equals(query.collection())) {
+                            String leak = "connect failed for mongodb://admin:uri-secret-456@db.internal:27017/dw "
+                                    + "authToken=registered-auth-token-999 Authorization: Bearer bearer-secret-111";
+                            throw new TapstateException(
+                                    ControlError.MALFORMED_REQUEST,
+                                    Map.of("reason", leak),
+                                    new RuntimeException("raw-secret-cause"));
+                        }
+                        return new io.tapstate.spi.store.DataBrowserPreview(List.of(Map.of("id", 1)), 42L, false);
+                    },
+                    (config, request, listener) -> {
+                        throw new AssertionError("follow probe must not be opened during start checks");
+                    },
+                    resolver);
+
+            io.tapstate.control.core.StartPlanner planner = new io.tapstate.control.core.StartPlanner(definition -> {
+                List<io.tapstate.control.core.PipelineWriteTargets.WriteTarget> targets = new java.util.ArrayList<>();
+                if (definition.serve() instanceof io.tapstate.core.model.ServeBlock.Inline inline) {
+                    for (var sync : inline.sync()) {
+                        var onFullLoad = sync.onFullLoad() == null
+                                ? io.tapstate.core.model.OnFullLoad.APPEND
+                                : sync.onFullLoad();
+                        for (String table : List.of("orders", "audit_events")) {
+                            targets.add(new io.tapstate.control.core.PipelineWriteTargets.WriteTarget(
+                                    sync.id(),
+                                    io.tapstate.control.core.PipelineWriteTargets.WriteTarget.Kind.SYNC,
+                                    sync.source(),
+                                    table,
+                                    onFullLoad,
+                                    null));
+                        }
+                    }
+                }
+                return new io.tapstate.control.core.StartPlanner.Reads(
+                        List::of,
+                        chainId -> Optional.empty(),
+                        () -> targets,
+                        () -> { },
+                        Optional::empty);
+            });
+            var messages = io.tapstate.messages.MessageCatalog.bundled();
+            var evaluator = new io.tapstate.control.core.StartCheckEvaluator(
+                    io.tapstate.control.core.StartChecks.registered(),
+                    planner,
+                    new io.tapstate.control.core.DataBrowserTargetProbe(dataBrowser),
+                    (code, params) -> messages.render(code, params).message(),
+                    startCheckExecutor,
+                    Clock.systemUTC());
+            var apply = new io.tapstate.control.core.ApplyService(
+                    () -> mergedCatalog,
+                    artifacts,
+                    new AuditGate(record -> { }, Clock.systemUTC()),
+                    schemaStore,
+                    io.tapstate.control.core.PlanAdvisories.none(),
+                    io.tapstate.control.core.SchemaDerivation.none());
+            var baseWriter = io.tapstate.control.core.StartDefinitionWriter.through(apply);
+            io.tapstate.control.core.StartDefinitionWriter racingWriter =
+                    (principal, changed, expectedContentHash, changes) -> {
+                        String changedHash = baseWriter.write(principal, changed, expectedContentHash, changes);
+                        // Simulate a concurrent start arriving after the definition rewrite so
+                        // PipelineStartService throws a real 409 StartRefusal carrying decisionsApplied.
+                        desiredById.put(changed.id(), new io.tapstate.core.lifecycle.DesiredState(
+                                changed.id(),
+                                io.tapstate.core.lifecycle.PipelineState.RUNNING,
+                                changedHash,
+                                false,
+                                null,
+                                false,
+                                null));
+                        return changedHash;
+                    };
+            return new io.tapstate.control.core.PipelineStartService(lifecycle, evaluator, racingWriter);
+        }
+    }
 }

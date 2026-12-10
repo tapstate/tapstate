@@ -175,6 +175,71 @@ class DataBrowserServiceTest {
     }
 
     @Test
+    void probeFailuresRedactCustomRegisteredConnectorSecretsFromInjectedCatalog() {
+        String customSecret = "registered-auth-token-999";
+        var bundled = io.tapstate.core.catalog.TapstateCatalog.load();
+        var overriddenMongo = io.tapstate.core.catalog.CatalogEntryReader.read("""
+                {
+                  "id": "mongodb", "name": "MongoDB", "displayName": "MongoDB", "icon": "icons/mongodb.png",
+                  "group": "database", "modes": ["snapshot", "cdc"], "discovery": "catalog",
+                  "sink": {"capable": true, "writeSemantics": ["upsert", "append"]}, "pushOut": false,
+                  "config": [
+                    {"name": "authToken", "type": "string", "label": {"en": "Auth Token"},
+                     "required": false, "default": null, "secret": true, "options": [], "visibleWhen": null}
+                  ],
+                  "provenance": {"specPath": "spec.json", "specContentHash": "h",
+                    "pdkApiVersion": "1.0.0", "requiredLevel": null,
+                    "modeSource": {"snapshot": "derived", "cdc": "derived"}}
+                }
+                """);
+        var merged = io.tapstate.core.catalog.TapstateCatalog.merged(bundled, List.of(overriddenMongo));
+        SourceResource secured = new SourceResource(
+                "custom_mongo", null, "mongodb",
+                Map.of("uri", "mongodb://db.internal:27017/shop", "authToken", customSecret),
+                null, null, null, null);
+        ArtifactStore artifacts = store(secured);
+        java.util.concurrent.atomic.AtomicInteger catalogReads = new java.util.concurrent.atomic.AtomicInteger();
+        SourceConnectionResolver resolver = new SourceConnectionResolver(artifacts, () -> {
+            catalogReads.incrementAndGet();
+            return merged;
+        });
+        TapstateException rawFailure = new TapstateException(
+                ControlError.MALFORMED_REQUEST,
+                Map.of("reason", "probe rejected authToken=" + customSecret),
+                new RuntimeException("authToken=" + customSecret));
+
+        DataBrowserService service = new DataBrowserService(
+                artifacts,
+                new EmptySchemaStore(),
+                config -> List.of("orders"),
+                (config, collection) -> {
+                    throw rawFailure;
+                },
+                (config, query) -> {
+                    throw rawFailure;
+                },
+                NO_FOLLOWS,
+                resolver);
+
+        assertThatThrownBy(() -> service.find("custom_mongo", "orders", null, null, 1))
+                .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                    assertThat(failure.getCause()).isNull();
+                    assertThat(String.valueOf(failure.args())).doesNotContain(customSecret);
+                });
+        assertThatThrownBy(() -> service.stats("custom_mongo", "orders"))
+                .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                    assertThat(failure.getCause()).isNull();
+                    assertThat(String.valueOf(failure.args())).doesNotContain(customSecret);
+                });
+        assertThatThrownBy(() -> new DataBrowserTargetProbe(service).rows(secured, "orders"))
+                .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                    assertThat(failure.getCause()).isNull();
+                    assertThat(String.valueOf(failure.args())).doesNotContain(customSecret);
+                });
+        assertThat(catalogReads).hasValue(3);
+    }
+
+    @Test
     void listsThroughTheProbeOnTheSourcesOwnConnection() {
         AtomicReference<ConnectionConfig> driven = new AtomicReference<>();
         DataBrowserService service = service(store(VIEWS), config -> {

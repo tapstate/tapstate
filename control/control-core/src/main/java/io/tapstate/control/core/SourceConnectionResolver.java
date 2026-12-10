@@ -25,11 +25,15 @@ import java.util.function.Supplier;
 /** Resolves a connection request against persisted Source configuration when one exists. */
 public final class SourceConnectionResolver {
 
+    private static final class BundledCatalogHolder {
+        static final TapstateCatalog INSTANCE = TapstateCatalog.load();
+    }
+
     private final Function<String, Optional<Resource>> artifactLookup;
     private final Supplier<TapstateCatalog> catalog;
 
     public SourceConnectionResolver(ArtifactStore artifacts) {
-        this(artifacts, TapstateCatalog::load);
+        this(artifacts, () -> BundledCatalogHolder.INSTANCE);
     }
 
     public SourceConnectionResolver(ArtifactStore artifacts, Supplier<TapstateCatalog> catalog) {
@@ -44,7 +48,7 @@ public final class SourceConnectionResolver {
 
     /** Creates an explicit resolver for an operation that cannot refer to a persisted Source. */
     public static SourceConnectionResolver forAdHocConnections() {
-        return new SourceConnectionResolver(id -> Optional.empty(), TapstateCatalog::load);
+        return new SourceConnectionResolver(id -> Optional.empty(), () -> BundledCatalogHolder.INSTANCE);
     }
 
     /**
@@ -119,9 +123,9 @@ public final class SourceConnectionResolver {
         return resolveWithSecrets(connectionId, connectorId, settings).config();
     }
 
-    static List<String> secretValuesFor(ConnectionConfig config) {
+    List<String> secretValuesFor(ConnectionConfig config) {
         Objects.requireNonNull(config, "config");
-        return secretValues(secretPaths(TapstateCatalog.load(), config.connectorId()), config.settings());
+        return secretValues(secretPaths(catalog.get(), config.connectorId()), config.settings());
     }
 
     private static List<Path> secretPaths(TapstateCatalog catalog, String connectorId) {
