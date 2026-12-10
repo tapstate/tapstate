@@ -147,6 +147,10 @@ final class Synthetic {
      * it issued", rather than only as "the call did not throw".
      */
     static Path positionedSource(Path dir) {
+        return positionedSource(dir, 1, 2);
+    }
+
+    static Path positionedSource(Path dir, int snapshotRows, int cdcRows) {
         String source = ""
                 + "package synthetic;"
                 + "import io.tapdata.pdk.apis.TapConnector;"
@@ -184,6 +188,8 @@ final class Synthetic {
                 + "      List<TapEvent> evs = new ArrayList<>();"
                 + row("r1", 1)
                 + "      evs.add(TapInsertRecordEvent.create().table(\"t1\").referenceTime(1L).after(r1));"
+                + "      if (size != 1000) throw new AssertionError(size);"
+                + "      while (evs.size() < " + snapshotRows + ") evs.add(evs.get(0));"
                 + "      consumer.accept(evs, null);"
                 + "    });"
                 + "    functions.supportStreamRead((context, tables, offset, size, consumer) -> {"
@@ -194,6 +200,8 @@ final class Synthetic {
                 + "      batch.add(TapInsertRecordEvent.create().table(\"t1\").referenceTime(1L).after(a));"
                 + "      Map<String,Object> b = new LinkedHashMap<>(); b.put(\"id\", \"second\");"
                 + "      batch.add(TapInsertRecordEvent.create().table(\"t1\").referenceTime(2L).after(b));"
+                + "      if (size != 1000) throw new AssertionError(size);"
+                + "      while (batch.size() < " + cdcRows + ") batch.add(batch.get(1));"
                 + "      consumer.accept(batch, new Offset(\"batch-9\"));"
                 + "      consumer.streamReadEnded();"
                 + "    });"

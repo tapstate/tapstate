@@ -236,7 +236,7 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
 
     Object hostedMcpCall(io.tapstate.hostedmcp.HostedMcpCredentialVerifier.VerifiedRequest request,
             io.tapstate.control.core.Operation operation, java.util.Map<String, Object> arguments,
-            io.tapstate.hostedmcp.HostedMcpSourceProfiles profiles, java.time.Clock clock) {
+            java.time.Clock clock) {
         if (!available()) throw StorageRuntime.unavailable();
         original.requireBusiness();
         return new io.tapstate.hostedmcp.HostedMcpOperations(
@@ -244,7 +244,6 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
                 context.getBean(io.tapstate.control.core.PipelineViewService.class),
                 context.getBean(io.tapstate.control.core.PipelineDraftService.class),
                 context.getBean(io.tapstate.control.core.AuditGate.class),
-                profiles,
                 clock)
                 .execute(request, operation, arguments);
     }
@@ -937,8 +936,14 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
                     return owner.original.cache().clusterMembership(owner.original.preparation().businessScope(), node, owner.memberStorage::requireNode);
                 }
                 @Override public Optional<ClusterMembership> read(String id) { return read.read(id); }
+                @Override public Observation observe(String id, List<NativeMember> local, boolean completeSample) {
+                    return read.observe(id, local, completeSample);
+                }
                 @Override public ClusterMembership createIfAbsent(String id, Set<String> nodes) { return writer().createIfAbsent(id, nodes); }
                 @Override public Optional<ClusterMembership> compareAndSet(String id, long revision, Set<String> nodes) { return writer().compareAndSet(id, revision, nodes); }
+                @Override public void publishNativeView(ClusterMembership membership, List<NativeMember> members, Duration ttl) {
+                    writer().publishNativeView(membership, members, ttl);
+                }
             };
         }
         @Bean ClusterWorkloadClaims clusterWorkloadClaims(WorkloadClaimStore claims, ClusterMembershipGate membership) {
@@ -1107,6 +1112,7 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
                             cluster.getWorkloadClaimRenewInterval(), owner.memberStorage::requireNode, clock), runtime, buffer, connectors).withSourceOperations(owner.configuration.artifacts()::sourceBinding, signals::source)
                     .withSharedStartupSourceIdentities(owner.configuration::retainedCaptureSourceBinding)
                     .withConnectorExecutions(connectorExecutions)
+                    .withBoundedPdkDeliveries(cluster.getProfile() != ClusterProperties.Profile.SINGLE)
                     .withReadRetries(new RetryPolicies(owner.configuration.retrySettings())::policy);
         }
         @Bean(destroyMethod="close") NativeValidationCaptureRoutes nativeValidationCaptureRoutes(NativeBusinessContext owner,
@@ -1134,14 +1140,25 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
                     environment.getProperty("tapstate.execution.max-blocking-processors-per-member", Integer.class, 128));
         }
         @Bean DagSource dagSource(NativeBusinessContext owner, NestSettings nests, ConnectionTester tester, HazelcastInstance member,
-                CloudRuntimeSettings cloud, ParallelismBudget budget, ConnectorProvisioner connectors, ArtifactStore artifacts, SnapshotLoadReceipts boundedLoads,NativePipelineRecovery recovery, ValidationPipelineInitials initialLoads, PipelineConnectorExecutions connectorExecutions) {
-            return StoreBackedDagSource.scopedRoot(owner.port, nests, StoreReachability.probing(tester, Duration.ofSeconds(10)),
+                CloudRuntimeSettings cloud, ParallelismBudget budget, ConnectorProvisioner connectors, ArtifactStore artifacts, SnapshotLoadReceipts boundedLoads,NativePipelineRecovery recovery, ValidationPipelineInitials initialLoads, PipelineConnectorExecutions connectorExecutions, SnapshotBuffer buffer) {
+            var source = StoreBackedDagSource.scopedRoot(owner.port, nests, StoreReachability.probing(tester, Duration.ofSeconds(10)),
                     SourcePlacement.on(member.getCluster().getLocalMember().getAddress()), cloud.cloud(),
                     () -> ClusterMembershipGate.dataMembers(member), budget, owner.configuration.requiredNotes(), connectors, artifacts,owner::captureRecoveryPinned,boundedLoads::forRun,recovery.capturedStartGuard(owner::prepareRetainedSwitch)).observedInitialLoads(initialLoads::decorate).withRuntimeBindings(connectorExecutions, owner.original.binding().defaultSourceId());
+            if (member.getCluster().getLocalMember().getAttribute(ClusterMembershipGate.PROFILE_HASH_ATTRIBUTE) != null)
+                source.withCapacitySizing(new DagCapacityInspection.Sizing(member.getConfig().getJetConfig().getCooperativeThreadCount(),
+                        member.getConfig().getRingbufferConfigs().get("srs.*").getCapacity(), buffer.capacity(),
+                        java.util.OptionalLong.of(io.tapstate.adapters.pdk.PdkCapturePort.boundedStagingRecordsPerSource())));
+            return source;
         }
         @Bean(destroyMethod = "close") BoundedPipelinePreviewExecutor boundedPipelinePreviewExecutor(StorePort store, ConnectorProvisioner connectors,
                 HazelcastInstance member, NestSettings nests, Clock clock) {
             return new BoundedPipelinePreviewExecutor(store, connectors, member, nests, clock);
+        }
+        @Bean io.tapstate.spi.store.ClusterCapacityStore clusterCapacityStore(NativeBusinessContext owner) {
+            return owner.original.cache().clusterCapacity(owner.original.preparation().businessScope());
+        }
+        @Bean io.tapstate.spi.store.ClusterRecoveryStore clusterRecoveryStore(NativeBusinessContext owner) {
+            return owner.original.cache().clusterRecovery(owner.original.preparation().businessScope(), owner.original::requireBusiness);
         }
         @Bean HazelcastExecutionPlans executionPlans(HazelcastInstance member) { return new HazelcastExecutionPlans(member); }
         @Bean EngineLifecycleActuator lifecycleActuator(NativeBusinessContext owner, Engine engine, DagSource dags,
@@ -1179,9 +1196,13 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
                     owner.port, reading, ownership, captures, () -> node.currentFence().orElseThrow(ThreeLayerStorePort::refused),
                     owner.memberStorage::requireNode, engine, actuator, new HazelcastOperatorReadiness(member, Duration.ofSeconds(30)), plans, clock);
         }
-        @Bean RebuildAdmission rebuildAdmission(ClusterProperties cluster, HazelcastProperties hazelcast,
-                PipelineActuationOwnership ownership, Engine engine) {
-            return new DataPlaneActuationConfiguration().rebuildAdmission(cluster, hazelcast, ownership, engine);
+        @Bean RebuildAdmission rebuildAdmission(NativeBusinessContext owner, ClusterProperties cluster,
+                HazelcastProperties hazelcast, PipelineActuationOwnership ownership, Engine engine,
+                ClusterWorkloadClaims claims, ClusterMembershipGate membership, NodeSessionLease node) {
+            if (cluster.getProfile() == ClusterProperties.Profile.SINGLE) return RebuildAdmission.never();
+            return new DurableClusterRebuildAdmission(
+                    owner.original.cache().clusterRecovery(owner.original.preparation().businessScope(), owner.memberStorage::requireNode),
+                    cluster, membership, claims, node, ownership, engine, hazelcast.getMaximumNoHeartbeat());
         }
         @Bean PipelineConverger pipelineConverger(NativeBusinessContext owner, EngineLifecycleActuator actuator, Clock clock, RebuildAdmission admission) {
             return new PipelineConverger(owner.port.desired(), owner.port.state(), actuator, clock, admission);
@@ -1374,7 +1395,10 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
                     rebuilds::rebuild, (original, command) -> plans.forRun(original, () -> {
                         owner.memberStorage.requireNode(); if (!ownership.proveClaim(original.scope(), command)) throw ThreeLayerStorePort.refused();
                     }), original -> localCapturePreparationLease(cloud.cloud(), cluster.getProfile(), hz.getDiscovery().getMode(), owner.original.binding().mode(),
-                            member, membership, ownership, original), connectorExecutions, operators::closeOriginalCapture);
+                            member, membership, ownership, original), connectorExecutions,
+                    cluster.getProfile() == ClusterProperties.Profile.SINGLE ? null : owner.original.cache().clusterCapacity(scope),
+                    admission instanceof DurableClusterRebuildAdmission durable ? durable : null,
+                    previous -> ClusterMembershipController.sameCohort(member, membership, previous), operators::closeOriginalCapture);
             var observationSampling = new NativeObservationSampling(owner.configuration, owner.original.cache(), scopedCaptures,
                     pipeline -> engine.captureRun(pipeline).map(run -> {
                         if (!(run.operatorManifest().executionIdentity() instanceof ExecutionFence original)) throw ThreeLayerStorePort.refused();
@@ -1384,10 +1408,7 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
                     () -> owner.active.get() && node.active() && (cluster.getProfile() == ClusterProperties.Profile.SINGLE || membership.businessEligible()),
                     ownership, new ConvergenceDriver.ScopedPorts(owner.configuration.intents(), owner.original.cache(),
                             owner.memberStorage::requireNode, pass -> actuator.forPass(pass, ports, runProgress), pass -> {
-                                if (admission instanceof ClusterRebuildAdmission rebuildAdmission) {
-                                    rebuildAdmission.observeScope(pass.scope(), () -> owner.pipelineLogWindow(pass.scope().pipelineId()));
-                                }
-                                return admission;
+                                return admission instanceof DurableClusterRebuildAdmission durable ? durable.forPass(pass) : admission;
                             }, admission::retain,
                             alerts, owner.context.getBean(PipelineFirstStatePreparer.class)::prepareDeferred,
                             pipelineId -> owner.configuration.intents().load(pipelineId)
@@ -1419,11 +1440,12 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
                     owner.configuration.intents(), owner.configuration.preparations(), owner.active::get, owner.original.cache());
         }
         @Bean(destroyMethod = "close") NativePipelineRunProgressPublisher pipelineRunProgressPublisher(
-                NativeBusinessContext owner, HazelcastInstance member, Engine engine) {
+                NativeBusinessContext owner, HazelcastInstance member, Engine engine, RebuildAdmission rebuilds) {
             var sender = owner.parent.getBeanProvider(CloudProductOutcomes.class).getIfAvailable();
             return new NativePipelineRunProgressPublisher(owner.original.cache(), owner.original.preparation().businessScope(),
                     owner.configuration.intents(), owner.memberStorage::requireNode, member, engine)
-                    .withOutcomes(sender == null ? null : sender.pipelineReceipts());
+                    .withOutcomes(sender == null ? null : sender.pipelineReceipts())
+                    .withRecovery(rebuilds instanceof DurableClusterRebuildAdmission durable ? durable : null);
         }
         @Bean(initMethod = "start", destroyMethod = "")
         RetiredPipelinePayloadCleanup retiredPipelinePayloadCleanup(NativeBusinessContext owner, NodeSessionLease node) {

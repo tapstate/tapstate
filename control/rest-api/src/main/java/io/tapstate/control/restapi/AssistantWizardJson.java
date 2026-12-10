@@ -51,6 +51,9 @@ final class AssistantWizardJson {
     private static final String MATCH_FIELDS_SNAKE = "match_fields";
     private static final String MATCH_FIELDS_BY_TABLE = "matchFieldsByTable";
     private static final String MATCH_FIELDS_BY_TABLE_SNAKE = "match_fields_by_table";
+    private static final String DESTINATION_CREATE_MATCH_INDEX = "destinationCreateMatchIndex";
+    private static final String CREATE_MATCH_INDEX = "createMatchIndex";
+    private static final String CREATE_MATCH_INDEX_SNAKE = "create_match_index";
     private AssistantWizardJson() { }
     static void validateViewShape(Map<String, Object> view) {
         requireList(view, "relations");
@@ -58,6 +61,7 @@ final class AssistantWizardJson {
         validateDestinationOnFullLoad(view);
         validateDestinationMatchFields(view);
         validateDestinationMatchFieldsByTable(view);
+        validateDestinationCreateMatchIndex(view);
         Map<String, Object> root = requireObject(view.get("root"));
         requireList(root, "keys");
         requireList(root, "columns");
@@ -70,7 +74,7 @@ final class AssistantWizardJson {
         Object raw = view.get(DESTINATION_ON_FULL_LOAD);
         if (raw == null) return;
         if (!(raw instanceof String policy) || !List.of("", "append", "clear", "fail").contains(policy)) {
-            throw new IllegalArgumentException("invalid destinationOnFullLoad");
+            throw new InvalidField(DESTINATION_ON_FULL_LOAD, FieldRejection.UNSUPPORTED_POLICY);
         }
     }
 
@@ -84,28 +88,76 @@ final class AssistantWizardJson {
         Object raw = view.get(DESTINATION_MATCH_FIELDS_BY_TABLE);
         if (raw == null) return;
         if (!(raw instanceof Map<?, ?> tables)) {
-            throw new IllegalArgumentException("expected object: " + DESTINATION_MATCH_FIELDS_BY_TABLE);
+            throw new InvalidField(DESTINATION_MATCH_FIELDS_BY_TABLE, FieldRejection.EXPECTED_OBJECT);
         }
         for (var entry : tables.entrySet()) {
             if (!(entry.getKey() instanceof String table) || table.isBlank()) {
-                throw new IllegalArgumentException("invalid " + DESTINATION_MATCH_FIELDS_BY_TABLE);
+                throw new InvalidField(DESTINATION_MATCH_FIELDS_BY_TABLE, FieldRejection.INVALID_TABLE_KEY);
             }
-            validateMatchFieldList(entry.getValue(), DESTINATION_MATCH_FIELDS_BY_TABLE + "." + table, false);
+            validateMatchFieldList(entry.getValue(), DESTINATION_MATCH_FIELDS_BY_TABLE, false);
+        }
+    }
+
+    private static void validateDestinationCreateMatchIndex(Map<String, Object> view) {
+        Object raw = view.get(DESTINATION_CREATE_MATCH_INDEX);
+        if (raw != null && !(raw instanceof Boolean)) {
+            throw new InvalidField(DESTINATION_CREATE_MATCH_INDEX, FieldRejection.EXPECTED_BOOLEAN);
         }
     }
 
     private static void validateMatchFieldList(Object raw, String path, boolean allowEmpty) {
         if (!(raw instanceof List<?> fields)) {
-            throw new IllegalArgumentException("expected array: " + path);
+            throw new InvalidField(path, FieldRejection.EXPECTED_ARRAY);
         }
         if (!allowEmpty && fields.isEmpty()) {
-            throw new IllegalArgumentException("empty array: " + path);
+            throw new InvalidField(path, FieldRejection.EMPTY_ARRAY);
         }
         HashSet<String> seen = new HashSet<>();
         for (Object item : fields) {
             if (!(item instanceof String field) || field.isBlank() || !seen.add(field)) {
-                throw new IllegalArgumentException("invalid " + path);
+                throw new InvalidField(path, FieldRejection.INVALID_MATCH_FIELD);
             }
+        }
+    }
+
+    private enum FieldRejection {
+        UNSUPPORTED_POLICY("unsupported-policy", " must be append, clear, or fail."),
+        EXPECTED_OBJECT("expected-object", " must be an object."),
+        INVALID_TABLE_KEY("invalid-table-key", " must use nonblank table keys."),
+        EXPECTED_ARRAY("expected-array", " must be an array."),
+        EMPTY_ARRAY("empty-array", " must contain a nonempty match field array per table."),
+        INVALID_MATCH_FIELD("invalid-match-field", " must contain unique, nonblank field names."),
+        EXPECTED_BOOLEAN("expected-boolean", " must be a boolean.");
+
+        private final String id;
+        private final String explanation;
+
+        FieldRejection(String id, String explanation) {
+            this.id = id;
+            this.explanation = explanation;
+        }
+    }
+
+    static final class InvalidField extends IllegalArgumentException {
+        private final String path;
+        private final FieldRejection rejection;
+
+        private InvalidField(String path, FieldRejection rejection) {
+            super(path + rejection.explanation);
+            this.path = path;
+            this.rejection = rejection;
+        }
+
+        String path() {
+            return path;
+        }
+
+        String reasonId() {
+            return rejection.id;
+        }
+
+        String safeReason() {
+            return path + rejection.explanation;
         }
     }
 
@@ -179,6 +231,10 @@ final class AssistantWizardJson {
         if (!matchFieldsByTable.isEmpty()) {
             value.put(DESTINATION_MATCH_FIELDS_BY_TABLE, matchFieldsByTable);
         }
+        Object createMatchIndex = targetOption(config, CREATE_MATCH_INDEX, CREATE_MATCH_INDEX_SNAKE);
+        if (Boolean.TRUE.equals(createMatchIndex)) {
+            value.put(DESTINATION_CREATE_MATCH_INDEX, true);
+        }
         return value;
     }
 
@@ -190,6 +246,7 @@ final class AssistantWizardJson {
         Map<String, Object> candidate = view(wire, true);
         candidate.putIfAbsent(DESTINATION_MATCH_FIELDS, List.of());
         candidate.putIfAbsent(DESTINATION_MATCH_FIELDS_BY_TABLE, Map.of());
+        candidate.putIfAbsent(DESTINATION_CREATE_MATCH_INDEX, false);
         if (wire.containsKey(SOURCE_NODE_CONFIGS)) {
             candidate.put(SOURCE_NODE_CONFIGS, object(wire.get(SOURCE_NODE_CONFIGS)));
         }
@@ -277,6 +334,7 @@ final class AssistantWizardJson {
         }
         writeDestinationMatchFields(view, output);
         writeDestinationMatchFieldsByTable(view, output);
+        writeDestinationCreateMatchIndex(view, output);
         var nextRoot = Map.<String, Object>of("id", rootId, SOURCE_ID, text(root.get(SOURCE)),
                 TABLE, text(root.get(TABLE)), "key", list(root.get("keys")),
                 PRE_TRANSFORMS, writeTransforms(root.get(TRANSFORMS)));
@@ -312,6 +370,17 @@ final class AssistantWizardJson {
             Map<String, Object> copy = new LinkedHashMap<>();
             byTable.forEach((table, fields) -> copy.put(table, List.copyOf(list(fields))));
             output.put(MATCH_FIELDS_BY_TABLE, copy);
+        }
+    }
+
+    private static void writeDestinationCreateMatchIndex(Map<String, Object> view, Map<String, Object> output) {
+        Object raw = view.get(DESTINATION_CREATE_MATCH_INDEX);
+        if (raw == null) return;
+        output.remove(CREATE_MATCH_INDEX_SNAKE);
+        if (Boolean.TRUE.equals(raw)) {
+            output.put(CREATE_MATCH_INDEX, true);
+        } else {
+            output.remove(CREATE_MATCH_INDEX);
         }
     }
 

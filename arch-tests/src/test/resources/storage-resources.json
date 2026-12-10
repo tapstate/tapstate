@@ -1,6 +1,16 @@
 {
   "schemaVersion": 1,
   "recoveryProfiles": {
+    "cluster-recovery-preparation": {
+      "goal": "Preserve the original business and Pipeline scope and refuse missing required recovery facts after preparation.",
+      "entry": "Initial business preparation, original Pipeline preparation, or the controlled stopped upgrade of a verified CACHE business version 1 or 2. A separately confirmed Cluster history reset creates the new roots only with the authorized new scope.",
+      "prerequisites": [
+        "Verify the original CACHE identity, binding, preparation, and source structures against the retained CONFIG scope.",
+        "The stopped upgrade requires isolated old writers, retired authorization, and completed original Validation preparation if present.",
+        "Normal opening verifies retained roots. A missing root after publication grants no preparation authority.",
+        "An isolated old domain with known Cluster history loss is recoverable only with an administrator-confirmed original CACHE inventory and a verified group replacement receipt. New business publishes directly as READY version 3 with HISTORY_RESET origin after all affected Pipeline intents are durably stopped."
+      ]
+    },
     "validation-success-handoff-v1": {
       "goal": "Keep each committed FULL completion recoverable by its exact original run identity and completion time, within independent CONFIG capacity.",
       "entry": "After explicit stopped-writer preparation, join the preexisting CONFIG transaction that admits the original FULL. Scan handoff reservations by phase and original immutable key.",
@@ -43,11 +53,12 @@
       ]
     },
     "direct-channel-start": {
-      "goal": "Resume at the settled source checkpoint while retaining any pending initial timestamp cutoff.",
-      "entry": "Original direct channel restart from its safe source token or an admitted manual resume token, applying its saved cutoff until a qualifying batch settles.",
+      "goal": "Resume at the safe source checkpoint while retaining any pending initial timestamp cutoff, or run the original read configuration after a proven unpositioned cold restart.",
+      "entry": "Restart the original direct channel from its safe source token or an admitted manual resume token, applying its saved cutoff until a qualifying batch settles. A proven first cold-restart successor with a never-positioned window opens at the original configured start.",
       "prerequisites": [
         "Original CACHE scope, claims and direct batch closure are intact.",
-        "The source can resume from the selected token. Records without a pending cutoff use their original position-only recovery."
+        "A retained token must still be accepted by the source.",
+        "Reopening an unpositioned window requires a matching issued cold-restart successor and the absence of any durable position, batch or ACK."
       ]
     },
     "pipeline-resume-metric-continuation": {
@@ -255,7 +266,8 @@
         "All native writers, planners and readers resolve one trusted effective physical chain and use matching ring/model/consumer keys. The canonical CAPTURE read identity and the original canonical shared notes namespace remain stable; the new physical identity must never create empty replacement necessary notes or change their original connector/config/artifact origin. Position-edit restrictions follow canonical historical identity across replacement namespaces.",
         "For A reading S1 and S2, B reading S1 and C reading S2, only damaged S1 and actual A/B are jointly recovered. A later explicit full may detach A from healthy S2 and update ordinary membership counters, but cannot reset S2 epoch/checkpoint/models or C authorization/cursor/execution. No running, stopped or completed Pipeline is automatically started.",
         "No new collection, protocol lease, event history, stored model body or credential is added by this control contract. CONFIG retains one current bounded plan, one current mapping plus flat predecessor per canonical capture, and one scope gate per affected Pipeline. Each actual recovery leaves an old quarantined physical namespace and retirement marker; precise final destruction is outside this entry, required identity cannot be discarded for a budget and insufficient capacity refuses. Existing ordinary model/log/retention and pending-full budgets and validation remain.",
-        "The recovery CAPTURE claim annex is exactly formatVersion 2, original (the complete immutable version 1 birth row), physicalChain and preparationId. The preparationId equals the fixed operation UUID. Its CONFIG currentRecovery keeps only previousPhysicalChain and previousPreparationId as a flat predecessor; canonical predecessor coordinates must match the immutable birth. The Pipeline sharedRecovery marker never changes original operationId/preparation/stateRebuild and is consumed only by the winning exact old-scope full completion, never by replay or an unrelated generation."
+        "The recovery CAPTURE claim annex is exactly formatVersion 2, original (the complete immutable version 1 birth row), physicalChain and preparationId. The preparationId equals the fixed operation UUID. Its CONFIG currentRecovery keeps only previousPhysicalChain and previousPreparationId as a flat predecessor; canonical predecessor coordinates must match the immutable birth. The Pipeline sharedRecovery marker never changes original operationId/preparation/stateRebuild and is consumed only by the winning exact old-scope full completion, never by replay or an unrelated generation.",
+        "Explicit Cluster history reset uses a separate annex and requires verified original CACHE ownership and unavailable authoritative history. Its original operation and inventory, old scope, reset phase, verified seal and group receipt, and one new auth scope are fenced by the existing CONFIG root revision. Incomplete shared SRS or other recovery operations exclude reset and vice versa. CONFIG controls never impersonate a CACHE commit."
       ]
     },
     "shared-srs-replacement-srs_events": {
@@ -1464,6 +1476,10 @@
     }
   },
   "consistencyProfiles": {
+    "cluster-recovery-preparation": {
+      "atomicDomain": "CACHE",
+      "fencing": "The original CACHE client and session own the marker, roots and receipts. CONFIG checks are separate. Upgrade steps compare the original operation, CACHE scope and step before writing. Each batch writes at most 100 Pipeline pairs and its cursor in one CACHE transaction. First Pipeline state creation and explicit generation replacement seed both Pipeline roots in the transaction that establishes their original preparation. Every reset clear and seal writes the original CACHE identity in the same transaction as its protected CACHE changes. Late steps cannot match the replacement scope."
+    },
     "validation-success-handoff-v1": {
       "atomicDomain": "CONFIG",
       "fencing": "Exact validation capability and original Cluster; same operation resumes preparation. A CONFIG quota row serializes distinct reservations and bounded snapshot batches in the same transaction as their insertion."
@@ -1486,7 +1502,7 @@
     },
     "direct-channel-start": {
       "atomicDomain": "CACHE",
-      "fencing": "Use the original scope, revision and workload fences in the same CACHE transaction. Save the pending cutoff with the initial anchor. Preserve it through heartbeat settlement and manual resume. Clear it in the transaction that settles the first qualifying batch and advances the source checkpoint."
+      "fencing": "Use the original scope, revision and workload fences in the same CACHE transaction. Verify an unpositioned cold-restart window against the exact issued successor in that transaction. Save a pending cutoff with the initial anchor, preserve it through heartbeat settlement and manual resume, and clear it when the first qualifying batch settles and advances the source checkpoint."
     },
     "auth": {
       "atomicDomain": "CACHE",
@@ -2852,28 +2868,31 @@
     {
       "id": "mongo.config.storage_recovery",
       "resourceVersion": 2,
-      "proposalVersion": 2,
+      "proposalVersion": 3,
       "kind": "COLLECTION",
       "layer": "CONFIG",
       "database": "CONFIG",
       "physicalNames": [
         "storage_recovery"
       ],
-      "responsibility": "Authentication/runtime recovery identity, scope and bounded operation summary.",
+      "responsibility": "Authentication/runtime recovery identity, scope and bounded operation summary. A bounded clusterHistoryReset annex retains one explicit Cluster reset and the receipt for its verified CACHE group replacement.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoStorageRecoveryStore",
-        "io.tapstate.adapters.mongostore.MongoStorageRecoveryCommands"
+        "io.tapstate.adapters.mongostore.MongoStorageRecoveryCommands",
+        "io.tapstate.adapters.mongostore.MongoClusterHistoryResetControl"
       ],
       "readers": [
         "io.tapstate.adapters.mongostore.MongoStorageRecoveryStore",
-        "io.tapstate.adapters.mongostore.MongoStorageRecoveryCommands"
+        "io.tapstate.adapters.mongostore.MongoStorageRecoveryCommands",
+        "io.tapstate.adapters.mongostore.MongoClusterHistoryResetControl"
       ],
       "recovery": "shared-srs-replacement-storage_recovery",
       "consistency": "shared-srs-config",
-      "growth": "One bounded aggregate per Cluster/domain; no event or lease history. Partial shared recovery keeps the bounded current controls and quarantined old physical namespaces described by its recovery profile; no retry-generated identities or automatic old-data destruction.",
+      "growth": "One bounded aggregate per Cluster/domain; no event or lease history. Partial shared recovery keeps the bounded current controls and quarantined old physical namespaces described by its recovery profile; no retry-generated identities or automatic old-data destruction. One version-1 reset annex binds the original operation, inventory and scope, reset phase, original CACHE receipts, and a single new authentication preparation. No new collection or retained pipeline payloads.",
       "evidence": [
         "app/src/test/java/io/tapstate/app/ManagedMongoStoreIsolationIT.java",
-        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoCapturePreparationsIT.java"
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoCapturePreparationsIT.java",
+        "e2e/src/test/java/io/tapstate/e2e/ThreeLayerCacheReconstructionIT.java"
       ]
     },
     {
@@ -3146,52 +3165,188 @@
     {
       "id": "mongo.cache.cache_identity",
       "resourceVersion": 2,
-      "proposalVersion": 2,
+      "proposalVersion": 3,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "cache_identity"
       ],
-      "responsibility": "Bound CACHE identity with separate authentication/business preparation. A versioned claim namespace proof is published only with READY during native creation of a business scope, in the same CACHE transaction as its prepared workload_claims record. A legacy scope without the version continues unchanged and is never backfilled by startup or admission.",
+      "responsibility": "Bound CACHE identity with separate authentication/business preparation. A versioned claim namespace proof is published only with READY during native creation of a business scope, in the same CACHE transaction as its prepared workload_claims record. A legacy scope without the version continues unchanged and is never backfilled by startup or admission. The confirmed history reset holds a bounded original-scope clear and seal marker and a group replacement receipt binding the original and new scope and verified inventory. Auth readiness and all claim admission compete on the retired original root.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoCacheIdentity",
-        "io.tapstate.adapters.mongostore.MongoCacheBusinessPreparation"
+        "io.tapstate.adapters.mongostore.MongoCacheBusinessPreparation",
+        "io.tapstate.adapters.mongostore.MongoCacheHistoryReset"
       ],
       "readers": [
-        "io.tapstate.adapters.mongostore.MongoCacheIdentity"
+        "io.tapstate.adapters.mongostore.MongoCacheIdentity",
+        "io.tapstate.adapters.mongostore.MongoCacheHistoryReset"
       ],
       "recovery": "cache-identity",
       "consistency": "cache",
       "growth": "One bounded aggregate per Cluster/domain; no event or lease history.",
       "evidence": [
         "app/src/test/java/io/tapstate/app/ManagedMongoStoreIsolationIT.java",
-        "e2e/src/test/java/io/tapstate/e2e/AClaimCannotRecreateItsDroppedCacheCollectionIT.java"
+        "e2e/src/test/java/io/tapstate/e2e/AClaimCannotRecreateItsDroppedCacheCollectionIT.java",
+        "e2e/src/test/java/io/tapstate/e2e/ThreeLayerCacheReconstructionIT.java"
       ]
     },
     {
       "id": "mongo.cache.schema_migrations",
-      "resourceVersion": 3,
-      "proposalVersion": 3,
+      "resourceVersion": 4,
+      "proposalVersion": 5,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "schema_migrations"
       ],
-      "responsibility": "Storage-domain schema version and migration ownership. Explicit validation schema version 1-to-2 preparation records the original maintenance operation; normal access never adds missing validation resources. CONFIG/CACHE commit independently and both must be verified before validation starts; version 1 synchronization remains available. Controlled validation preparation also establishes independent CONFIG markers and same-key CACHE birth/cancellation semantics. Ordinary version-1 synchronization stays admitted; validation access requires its complete supported preparation and never fills missing version-2 facts.",
+      "responsibility": "CACHE authentication, operator and business schema readiness. CACHE business version 3 retains the separate Validation marker and one Cluster recovery preparation record with operation, original scope, source version, CONFIG revision, phase, cursor and prepared count. Publish version 3 with READY after verifying the original scope and the complete prepared set. Reopening READY verifies existing facts and grants no root creation. Reset preparation publishes business version 3 directly with HISTORY_RESET origin and the original replacement operation. Its authority depends on the verified group receipt and all-stopped confirmation. Existing Validation and legacy upgrade preparation retain their own meanings.",
       "writers": [
-        "io.tapstate.adapters.mongostore.MongoCacheIdentity"
+        "io.tapstate.adapters.mongostore.MongoCacheIdentity",
+        "io.tapstate.adapters.mongostore.MongoCacheBusinessPreparation",
+        "io.tapstate.adapters.mongostore.MongoCacheClusterRecoveryPreparation",
+        "io.tapstate.adapters.mongostore.MongoCacheHistoryReset"
       ],
       "readers": [
-        "io.tapstate.adapters.mongostore.MongoCacheIdentity"
+        "io.tapstate.adapters.mongostore.MongoCacheIdentity",
+        "io.tapstate.adapters.mongostore.MongoCacheBusinessIdentity",
+        "io.tapstate.adapters.mongostore.MongoCacheClusterRecoveryPreparation",
+        "io.tapstate.adapters.mongostore.MongoCacheHistoryReset"
       ],
       "recovery": "cache-identity",
       "consistency": "cache",
       "growth": "One bounded aggregate per Cluster/domain; no event or lease history.",
       "evidence": [
         "app/src/test/java/io/tapstate/app/ManagedMongoStoreIsolationIT.java",
-        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoValidationSchemaIT.java"
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoValidationSchemaIT.java",
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoCacheBusinessPreparationIT.java",
+        "e2e/src/test/java/io/tapstate/e2e/ThreeLayerCacheReconstructionIT.java"
+      ]
+    },
+    {
+      "id": "mongo.cache.cluster_execution_profiles",
+      "resourceVersion": 2,
+      "proposalVersion": 11,
+      "kind": "COLLECTION",
+      "layer": "CACHE",
+      "database": "CACHE",
+      "physicalNames": [
+        "cluster_execution_profiles"
+      ],
+      "responsibility": "Current Cluster execution profile and admission authority. Initial genesis is generation zero, with no observed profile or prior authorization. The pre-join NODE_SESSION transaction installs the canonical profile hash and ordered inputs, advances its generation only after old authority retires, and fences renewal and release by touching the original profile revision. Capacity admission and retirement contend on the profile revision and publish a bounded per-member aggregate plus the latest refusal. A versioned native-membership protocol and rebuild ceiling are part of the immutable profile. The recovery queue allocates its monotonic ordering sequence through the same profile revision. It also retains the latest pre-join profile rejection for the current generation as an observational diagnostic. A first complete, mutually qualified native member view at or above the configured bootstrap size witnesses readiness for that profile generation. The existing profile CAS records the witnessed generation as a single optional BSON long. The record and its underlying membership and NODE fences share the CACHE transaction. A superseding profile generation clears it. An older record without the field waits for a qualifying view.",
+      "writers": [
+        "io.tapstate.adapters.mongostore.MongoCacheClusterHistory",
+        "io.tapstate.adapters.mongostore.MongoCacheClusterCapacityStore",
+        "io.tapstate.adapters.mongostore.MongoCacheClusterRecoveryStore",
+        "io.tapstate.adapters.mongostore.MongoCacheHistoryReset"
+      ],
+      "readers": [
+        "io.tapstate.adapters.mongostore.MongoCacheClusterHistory",
+        "io.tapstate.adapters.mongostore.MongoCacheNativeCohort",
+        "io.tapstate.adapters.mongostore.MongoCacheHistoryReset"
+      ],
+      "recovery": "cluster-recovery-preparation",
+      "consistency": "cluster-recovery-preparation",
+      "growth": "One version-2 aggregate per CACHE business scope. Keep its generation, authority and counters; no TTL or history of superseded profiles. A rejection replaces the prior rejection, allocates no NODE registration, and is cleared on profile advancement.",
+      "evidence": [
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoCacheClusterHistoryIT.java",
+        "app/src/test/java/io/tapstate/app/ClusterProjectionReadBudgetIT.java",
+        "e2e/src/test/java/io/tapstate/e2e/ColdClusterRecoveryIT.java"
+      ]
+    },
+    {
+      "id": "mongo.cache.cluster_node_registry",
+      "resourceVersion": 2,
+      "proposalVersion": 9,
+      "kind": "COLLECTION",
+      "layer": "CACHE",
+      "database": "CACHE",
+      "physicalNames": [
+        "cluster_node_registry"
+      ],
+      "responsibility": "Stable Cluster member registration and integrity root. The original preparation creates the root with revision zero and zero observed rows. Each retained row captures the exact stable node, boot, claim generation and profile generation in the same transaction as reservation; root counters prove registration completeness. A live NODE session publishes its joined native coordinates and one latest complete native observation with its profile, committed revision, publisher fence, server-timed deadline and deterministic content hash. Capacity, recovery and allocation compare and conditionally touch the matching observations across the actual cohort. A joined boot may retain its advertised control URL so an observational reader can report a departed member.",
+      "writers": [
+        "io.tapstate.adapters.mongostore.MongoCacheClusterHistory",
+        "io.tapstate.adapters.mongostore.MongoCacheNativeCohort",
+        "io.tapstate.adapters.mongostore.MongoCacheHistoryReset"
+      ],
+      "readers": [
+        "io.tapstate.adapters.mongostore.MongoCacheClusterHistory",
+        "io.tapstate.adapters.mongostore.MongoCacheNativeCohort",
+        "io.tapstate.adapters.mongostore.MongoCacheHistoryReset"
+      ],
+      "recovery": "cluster-recovery-preparation",
+      "consistency": "cluster-recovery-preparation",
+      "growth": "One joined native identity and one latest observation per registered member. Each observation contains one member tuple per member of its complete native sample and expires with the original publisher's lease or earlier. The optional control URL is part of the single retained boot, with no separate address history.",
+      "evidence": [
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoCacheClusterHistoryIT.java",
+        "app/src/test/java/io/tapstate/app/ClusterProjectionReadBudgetIT.java",
+        "e2e/src/test/java/io/tapstate/e2e/ColdClusterRecoveryIT.java"
+      ]
+    },
+    {
+      "id": "mongo.cache.cluster_capacity_occupancy",
+      "resourceVersion": 2,
+      "proposalVersion": 10,
+      "kind": "COLLECTION",
+      "layer": "CACHE",
+      "database": "CACHE",
+      "physicalNames": [
+        "cluster_capacity_occupancy"
+      ],
+      "responsibility": "Pipeline capacity reservation and submitted occupancy. Preparing a Pipeline scope seeds a root with revision zero and zero receipts in the same CACHE transaction, including the replacement scope of a clearing stop. Offline business 1 or 2 migration can also record the exact original paused execution, issuing claim generation and committed multi-member topology revision in that root after proving old writers stopped. A manual resume uses this evidence only from the original untouched root under a later claim. One reserved execution stores its frozen member set and six countable dimensions under the exact Pipeline claim and Cluster profile. A recovery permit and its successor reservation commit in one CACHE transaction. The same reservation carries occupancy into the live execution. A matching native RUNNING Job is recorded for cold recovery eligibility and the last released execution retains its provenance.",
+      "writers": [
+        "io.tapstate.adapters.mongostore.MongoCacheClusterHistory",
+        "io.tapstate.adapters.mongostore.MongoRetiredPipelinePayloads",
+        "io.tapstate.adapters.mongostore.MongoCacheClusterCapacityStore",
+        "io.tapstate.adapters.mongostore.MongoCacheHistoryReset"
+      ],
+      "readers": [
+        "io.tapstate.adapters.mongostore.MongoCacheClusterHistory",
+        "io.tapstate.adapters.mongostore.MongoCacheClusterRecoveryStore",
+        "io.tapstate.adapters.mongostore.MongoCacheHistoryReset"
+      ],
+      "recovery": "cluster-recovery-preparation",
+      "consistency": "cluster-recovery-preparation",
+      "growth": "One reservation, bounded native-execution provenance and at most one fixed legacy pause record per prepared Pipeline scope. A pending, allocated or live execution retains occupancy until exact retirement is proved.",
+      "evidence": [
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoCacheClusterHistoryIT.java",
+        "e2e/src/test/java/io/tapstate/e2e/AMemberLosingActuationLetsGoOfItsCaptureIT.java",
+        "e2e/src/test/java/io/tapstate/e2e/ColdClusterRecoveryIT.java",
+        "e2e/src/test/java/io/tapstate/e2e/ColdClusterUpgradeIT.java"
+      ]
+    },
+    {
+      "id": "mongo.cache.cluster_recovery_queue",
+      "resourceVersion": 2,
+      "proposalVersion": 10,
+      "kind": "COLLECTION",
+      "layer": "CACHE",
+      "database": "CACHE",
+      "physicalNames": [
+        "cluster_recovery_queue"
+      ],
+      "responsibility": "Single Pipeline recovery aggregate containing the known initial IDLE state, current item and latest terminal outcome. The scope preparation transaction seeds IDLE for a new Pipeline and for the replacement scope of a clearing stop. Enqueue order is assigned under the CACHE profile revision. A recovery claim fences capacity-backed permits. The existing Pipeline allocator atomically records the exact successor and start authority. A later holder observes or retires that successor, preserving the original failure or unknown result. The cluster read face retrieves bounded batches by the returned Pipeline scopes and publishes the current reason and named diagnostic parameters. Whole-cluster restart permits and execution allocation require the current profile generation to have witnessed bootstrap readiness. After that proof, each permit uses current quorum, native topology and capacity. Waiting before a permit consumes no execution or attempt.",
+      "writers": [
+        "io.tapstate.adapters.mongostore.MongoCacheClusterHistory",
+        "io.tapstate.adapters.mongostore.MongoRetiredPipelinePayloads",
+        "io.tapstate.adapters.mongostore.MongoCacheClusterRecoveryStore",
+        "io.tapstate.adapters.mongostore.MongoCacheHistoryReset"
+      ],
+      "readers": [
+        "io.tapstate.adapters.mongostore.MongoCacheClusterHistory",
+        "io.tapstate.adapters.mongostore.MongoCacheClusterRecoveryStore",
+        "io.tapstate.adapters.mongostore.MongoCacheHistoryReset"
+      ],
+      "recovery": "cluster-recovery-preparation",
+      "consistency": "cluster-recovery-preparation",
+      "growth": "One version-2 root per prepared Pipeline scope with one active item and a bounded terminal result. Missing roots refuse admission. Ready-source observations are bounded by the compiled source roster. Named failure parameters are limited to the coded error schema and kept with the same outcome.",
+      "evidence": [
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoCacheClusterHistoryIT.java",
+        "app/src/test/java/io/tapstate/app/ClusterProjectionReadBudgetIT.java",
+        "e2e/src/test/java/io/tapstate/e2e/AMemberLosingActuationLetsGoOfItsCaptureIT.java",
+        "e2e/src/test/java/io/tapstate/e2e/ColdClusterRecoveryIT.java"
       ]
     },
     {
@@ -3396,14 +3551,14 @@
     {
       "id": "mongo.cache.workload_claims",
       "resourceVersion": 5,
-      "proposalVersion": 10,
+      "proposalVersion": 11,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "workload_claims"
       ],
-      "responsibility": "Runtime NODE/Pipeline/CAPTURE leases, epochs and write fences. Independent VALIDATION ownership per Cluster/Pipeline uses the existing complete lease/generation fence. Its original claim and validation control are born together under an independent CONFIG validation capability and a valid NODE_SESSION. Cancellation and closed-predecessor replacement preserve known counters; ordinary validation admission does not depend on production claims/state and refuses missing original state. A first manual COUNT validation claim may retain a server-timed initial owner and execution lease in the original CACHE birth transaction. Authority requires the same CONFIG preparation to be COMPLETE. For a newly prepared business scope, a reserved singleton record binds this collection to the original scope and preparation operation. Controlled new-scope preparation writes the record with the claim proof version and READY in the original CACHE transaction. Admission that can create claims uses the original session to verify the record before upsert on a protected scope. A legacy scope keeps its prior admission behavior without creating a preparation record. The original sink preparation roster binds optional ordered matchFields per target and checks all entries before admission. The same manifest includes a 64-hex origin digest per explicit selection. A reset after explicit matching carries a full replacement requirement in the same roster. It survives repeated resets and incomplete target preparation until all sync targets have confirmed a clearing snapshot preparation. A prepared explicit sync roster also records its node defaults and override table names. Rebuild the prior inline selections from that layout and ordered receipt fields, then require the original Pipeline hash before a stopped comparison. Missing layout permits legacy inferred keys only when the original hash agrees. A verified change replaces this layout, manifest, authoring hash, READY selections and private capture anchors together under the live Pipeline claim in CACHE.",
+      "responsibility": "Runtime NODE/Pipeline/CAPTURE leases, epochs and write fences. Independent VALIDATION ownership per Cluster/Pipeline uses the existing complete lease/generation fence. Its original claim and validation control are born together under an independent CONFIG validation capability and a valid NODE_SESSION. Cancellation and closed-predecessor replacement preserve known counters; ordinary validation admission does not depend on production claims/state and refuses missing original state. A first manual COUNT validation claim may retain a server-timed initial owner and execution lease in the original CACHE birth transaction. Authority requires the same CONFIG preparation to be COMPLETE. For a newly prepared business scope, a reserved singleton record binds this collection to the original scope and preparation operation. Controlled new-scope preparation writes the record with the claim proof version and READY in the original CACHE transaction. Admission that can create claims uses the original session to verify the record before upsert on a protected scope. A legacy scope keeps its prior admission behavior without creating a preparation record. The original sink preparation roster binds optional ordered matchFields per target and checks all entries before admission. The same manifest includes a 64-hex origin digest per explicit selection. A reset after explicit matching carries a full replacement requirement in the same roster. It survives repeated resets and incomplete target preparation until all sync targets have confirmed a clearing snapshot preparation. A prepared explicit sync roster also records its node defaults and override table names. Rebuild the prior inline selections from that layout and ordered receipt fields, then require the original Pipeline hash before a stopped comparison. Missing layout permits legacy inferred keys only when the original hash agrees. A verified change replaces this layout, manifest, authoring hash, READY selections and private capture anchors together under the live Pipeline claim in CACHE. The exact live Pipeline claim serializes Cluster capacity reservation and retirement with execution allocation using its capacity fence. The existing CACHE claim namespace also fences recovery coordination and native membership observations. A matched Pipeline execution advance commits its successor receipt in the same transaction.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoCachePipelineRebuilds",
         "io.tapstate.adapters.mongostore.MongoSinkPreparationStore",
@@ -3411,7 +3566,10 @@
         "io.tapstate.adapters.mongostore.MongoCaptureCachePreparations",
         "io.tapstate.adapters.mongostore.MongoValidationControlStore",
         "io.tapstate.adapters.mongostore.MongoValidationCachePreparations",
-        "io.tapstate.adapters.mongostore.MongoCacheBusinessPreparation"
+        "io.tapstate.adapters.mongostore.MongoCacheBusinessPreparation",
+        "io.tapstate.adapters.mongostore.MongoCacheClusterCapacityStore",
+        "io.tapstate.adapters.mongostore.MongoCacheNativeCohort",
+        "io.tapstate.adapters.mongostore.MongoCacheClusterRecoveryStore"
       ],
       "readers": [
         "io.tapstate.adapters.mongostore.MongoCachePipelineRebuilds",
@@ -3420,7 +3578,8 @@
         "io.tapstate.adapters.mongostore.MongoCaptureCachePreparations",
         "io.tapstate.adapters.mongostore.MongoValidationControlStore",
         "io.tapstate.adapters.mongostore.MongoValidationCachePreparations",
-        "io.tapstate.adapters.mongostore.MongoCacheBusinessIdentity"
+        "io.tapstate.adapters.mongostore.MongoCacheBusinessIdentity",
+        "io.tapstate.adapters.mongostore.MongoCacheClusterRecoveryStore"
       ],
       "recovery": "shared-srs-replacement-workload_claims",
       "consistency": "shared-srs-cache",
@@ -3434,7 +3593,9 @@
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSrsConsumerStoreIT.java",
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoValidationSchemaIT.java",
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoValidationIndependentPreparationIT.java",
-        "e2e/src/test/java/io/tapstate/e2e/AClaimCannotRecreateItsDroppedCacheCollectionIT.java"
+        "e2e/src/test/java/io/tapstate/e2e/AClaimCannotRecreateItsDroppedCacheCollectionIT.java",
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoCacheClusterHistoryIT.java",
+        "e2e/src/test/java/io/tapstate/e2e/ColdClusterRecoveryIT.java"
       ]
     },
     {
@@ -3601,14 +3762,14 @@
     {
       "id": "mongo.cache.direct_channel_offsets",
       "resourceVersion": 2,
-      "proposalVersion": 2,
+      "proposalVersion": 3,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "direct_channel_offsets"
       ],
-      "responsibility": "Private direct-channel original checkpoint, target ACK frontier and pending initial timestamp cutoff.",
+      "responsibility": "Private direct-channel original checkpoint, target ACK frontier and pending initial timestamp cutoff. A first cold-restart successor may open a new window with the original read configuration only when the retained window proves it never obtained a position or produced a batch or ACK. The same CACHE transaction verifies the original execution and exact issued successor against the recovery queue and fences both claims.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoDirectChannelStore"
       ],
@@ -3619,7 +3780,9 @@
       "consistency": "direct-channel-start",
       "growth": "Existing bounded progress per channel plus at most one ISO-8601 instant preserving full precision, present only while an initial cutoff is pending.",
       "evidence": [
-        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoDirectChannelStoreIT.java"
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoDirectChannelStoreIT.java",
+        "e2e/src/test/java/io/tapstate/e2e/ColdClusterRecoveryIT.java",
+        "e2e/src/test/java/io/tapstate/e2e/ColdClusterUpgradeIT.java"
       ]
     },
     {
@@ -3911,25 +4074,30 @@
     {
       "id": "mongo.cache.cluster_membership",
       "resourceVersion": 1,
-      "proposalVersion": 1,
+      "proposalVersion": 3,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "cluster_membership"
       ],
-      "responsibility": "Committed runtime member/topology history.",
+      "responsibility": "Committed runtime member/topology history. A new execution profile generation reopens bootstrap only when old authority has been retired, preserving a monotonic membership revision. A native cohort qualification conditionally touches its original committed revision. A view can confirm the data cohort without changing the committed quorum denominator.",
       "writers": [
-        "io.tapstate.adapters.mongostore.MongoCacheClusterMembershipStore"
+        "io.tapstate.adapters.mongostore.MongoCacheClusterMembershipStore",
+        "io.tapstate.adapters.mongostore.MongoCacheClusterHistory",
+        "io.tapstate.adapters.mongostore.MongoCacheNativeCohort"
       ],
       "readers": [
-        "io.tapstate.adapters.mongostore.MongoCacheClusterMembershipStore"
+        "io.tapstate.adapters.mongostore.MongoCacheClusterMembershipStore",
+        "io.tapstate.adapters.mongostore.MongoCacheNativeCohort"
       ],
       "recovery": "runtime-state",
       "consistency": "cache",
       "growth": "Scales with the resource population; retain necessary history/references, reject unsupported loss instead of discarding required facts for budget.",
       "evidence": [
-        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoCacheClusterMembershipStoreIT.java"
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoCacheClusterMembershipStoreIT.java",
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoCacheClusterHistoryIT.java",
+        "e2e/src/test/java/io/tapstate/e2e/ColdClusterRecoveryIT.java"
       ]
     },
     {

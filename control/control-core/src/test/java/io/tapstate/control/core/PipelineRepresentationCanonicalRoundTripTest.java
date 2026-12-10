@@ -21,9 +21,10 @@ class PipelineRepresentationCanonicalRoundTripTest {
                 "orders_sync", null, List.of("mysql_orders"), null, null,
                 Map.of("from", "orders", "sync", List.of(
                         Map.of("source", "mongodb_target", "matchFields", List.of("tenant_id", "order_no"),
-                                "matchFieldsByTable", Map.of("archive_orders", List.of("tenant_id", "external_no"))),
-                        Map.of("id", "warehouse", "source", "archive_target"),
-                        Map.of("source", "audit_target"))),
+                                "matchFieldsByTable", Map.of("archive_orders", List.of("tenant_id", "external_no")),
+                                "createMatchIndex", true),
+                        Map.of("id", "warehouse", "source", "archive_target", "createMatchIndex", false),
+                        Map.of("source", "audit_target", "create_match_index", true))),
                 null, null);
 
         PipelineResource model = new PipelineRepresentation().toModel(input, null);
@@ -46,13 +47,18 @@ class PipelineRepresentationCanonicalRoundTripTest {
         assertThat(configured.matchFields()).containsExactly("tenant_id", "order_no");
         assertThat(configured.matchFieldsByTable()).containsEntry("archive_orders",
                 List.of("tenant_id", "external_no"));
+        assertThat(configured.createsMatchIndex()).isTrue();
+        assertThat(((ServeBlock.Inline) readback.serve()).sync().get(1).createsMatchIndex()).isFalse();
+        assertThat(((ServeBlock.Inline) readback.serve()).sync().get(2).createsMatchIndex()).isTrue();
 
         Map<String, Object> projected = new PipelineRepresentation().toView(model, storedHash,
                 List.of(new PipelineSourceSummary("mysql_orders", null, "mysql"))).serve();
         @SuppressWarnings("unchecked")
         List<Map<String, Object>> projectedSync = (List<Map<String, Object>>) projected.get("sync");
         assertThat(projectedSync.getFirst()).containsEntry("matchFields", List.of("tenant_id", "order_no"))
-                .containsEntry("matchFieldsByTable", Map.of("archive_orders", List.of("tenant_id", "external_no")));
-        assertThat(projectedSync.get(1)).doesNotContainKeys("matchFields", "matchFieldsByTable");
+                .containsEntry("matchFieldsByTable", Map.of("archive_orders", List.of("tenant_id", "external_no")))
+                .containsEntry("createMatchIndex", true);
+        assertThat(projectedSync.get(1)).doesNotContainKeys("matchFields", "matchFieldsByTable", "createMatchIndex");
+        assertThat(projectedSync.get(2)).containsEntry("createMatchIndex", true);
     }
 }

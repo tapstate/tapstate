@@ -60,14 +60,28 @@ final class MongoCacheClusterMembershipStore implements ClusterMembershipStore {
         return access.read(READ_BUDGET, session -> Optional.ofNullable(read(session)));
     }
 
+    @Override public Observation observe(String clusterId, List<NativeMember> local, boolean completeSample) {
+        requireCluster(clusterId);
+        return access.read(READ_BUDGET, session -> {
+            var membership = read(session);
+            var identity = new MongoCacheBusinessIdentity(database, scope).readReadyIdentity(session);
+            var profile = new MongoCacheClusterHistory(database).profile(session, scope, identity.getString("businessPreparationId"));
+            return new MongoCacheNativeCohort(database, scope).observe(session, profile, membership, local, completeSample);
+        });
+    }
+
     @Override public ClusterMembership createIfAbsent(String clusterId, Set<String> activeNodeIds) {
         requireCluster(clusterId); List<String> captured = nodes(activeNodeIds);
         return access.write(session -> {
-            proveNode(session); ClusterMembership current = read(session);
+            proveNode(session);
+            var original = access.collection.find(session, new Document("_id", scope.clusterId())).first();
+            if (original == null) throw unreadable(scope);
+            ClusterMembership current = decode(original);
             if (current != null) return current;
+            long revision = original.getLong("revision");
             Document result = access.collection.findOneAndReplace(session, new Document("_id", scope.clusterId())
-                            .append("cacheScope", header(scope)).append("phase", GENESIS).append("revision", 0L),
-                    committed(1L, captured), new FindOneAndReplaceOptions().returnDocument(ReturnDocument.AFTER));
+                            .append("cacheScope", header(scope)).append("phase", GENESIS).append("revision", revision),
+                    committed(revision + 1, captured), new FindOneAndReplaceOptions().returnDocument(ReturnDocument.AFTER));
             if (result == null) throw new IllegalStateException("membership genesis changed within its transaction snapshot");
             return decode(result);
         });
@@ -88,7 +102,19 @@ final class MongoCacheClusterMembershipStore implements ClusterMembershipStore {
         });
     }
 
-    private ClusterMembership read(ClientSession session) {
+    @Override public void publishNativeView(ClusterMembership membership, List<NativeMember> members, Duration ttl) {
+        requireCluster(membership.clusterId());
+        if (node == null) throw fenced();
+        access.write(session -> {
+            if (!membership.equals(read(session))) return null;
+            var identity = new MongoCacheBusinessIdentity(database, scope).readReadyIdentity(session);
+            var profile = new MongoCacheClusterHistory(database).profile(session, scope, identity.getString("businessPreparationId"));
+            new MongoCacheNativeCohort(database, scope).publish(session, profile, membership, node, members, ttl);
+            return null;
+        });
+    }
+
+    ClusterMembership read(ClientSession session) {
         Document row = access.collection.find(session, new Document("_id", scope.clusterId())).first();
         if (row == null) throw unreadable(scope);
         return decode(row);
@@ -97,11 +123,15 @@ final class MongoCacheClusterMembershipStore implements ClusterMembershipStore {
         try {
             if (!scope.clusterId().equals(row.get("_id")) || !access.inScope(row, scope.clusterId()) || !(row.get("revision") instanceof Long revision)) throw unreadable(scope);
             if (GENESIS.equals(row.get("phase"))) {
-                if (revision != 0 || !row.keySet().equals(Set.of("_id", "cacheScope", "phase", "revision"))) throw unreadable(scope);
+                if (revision < 0 || revision >= Long.MAX_VALUE - 1
+                        || !row.keySet().equals(Set.of("_id", "cacheScope", "phase", "revision"))) throw unreadable(scope);
                 return null;
             }
+            var fields = new java.util.HashSet<>(row.keySet());
+            if (fields.remove("nativeQualificationFence")
+                    && (!(row.get("nativeQualificationFence") instanceof Long fence) || fence < 0)) throw unreadable(scope);
             if (!COMMITTED.equals(row.get("phase")) || revision < 1 || revision == Long.MAX_VALUE
-                    || !row.keySet().equals(Set.of("_id", "cacheScope", "phase", "revision", "activeNodeIds"))
+                    || !fields.equals(Set.of("_id", "cacheScope", "phase", "revision", "activeNodeIds"))
                     || !(row.get("activeNodeIds") instanceof List<?> raw)) throw unreadable(scope);
             var ids = new ArrayList<String>();
             for (Object value : raw) { if (!(value instanceof String id) || id.isBlank()) throw unreadable(scope); ids.add(id); }
@@ -109,6 +139,19 @@ final class MongoCacheClusterMembershipStore implements ClusterMembershipStore {
             if (!nodes(membership.activeNodeIds()).equals(ids)) throw unreadable(scope);
             return membership;
         } catch (TapstateException | IllegalArgumentException | ClassCastException | NullPointerException invalid) { throw unreadable(scope); }
+    }
+
+    static void resetForProfileChange(ClientSession session, MongoDatabase database, CacheBusinessScope scope) {
+        var table = SystemCollections.CACHE_CLUSTER_MEMBERSHIP.on(database);
+        var row = table.find(session, new Document("_id", scope.clusterId())).first();
+        if (row == null || !header(scope).equals(row.get("cacheScope"))
+                || !(row.get("revision") instanceof Long revision) || revision < 0 || revision >= Long.MAX_VALUE - 1)
+            throw unreadable(scope);
+        if (GENESIS.equals(row.get("phase"))) return;
+        if (!COMMITTED.equals(row.get("phase")) || !(row.get("activeNodeIds") instanceof List<?> members) || members.isEmpty())
+            throw unreadable(scope);
+        if (table.replaceOne(session, row, new Document("_id", scope.clusterId()).append("cacheScope", header(scope))
+                .append("phase", GENESIS).append("revision", revision)).getMatchedCount() != 1) throw fenced();
     }
     private Document committed(long revision, List<String> ids) { return new Document("_id", scope.clusterId()).append("cacheScope", header(scope))
             .append("phase", COMMITTED).append("revision", revision).append("activeNodeIds", ids); }

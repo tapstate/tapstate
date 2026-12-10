@@ -66,7 +66,7 @@ class ScopedConvergenceDriverTest {
     private final InMemoryWorkloadClaimStore claims = new InMemoryWorkloadClaimStore();
     private final Intents intents = new Intents();
     private final Views views = new Views();
-    private PipelineActuationOwnership ownership = mock(PipelineActuationOwnership.class);
+    private PipelineActuationOwnership ownership = ownershipWithNoPendingStop();
     private boolean realOwnership;
     private final AtomicBoolean eligible = new AtomicBoolean(true);
     private final AtomicBoolean carrying = new AtomicBoolean();
@@ -92,6 +92,12 @@ class ScopedConvergenceDriverTest {
     private ProcessObservationWriter observationWrites;
     private StoppedTerminalRecheck stoppedRecheck;
     private DeliveryReading stoppedDelivery;
+
+    private static PipelineActuationOwnership ownershipWithNoPendingStop() {
+        var ownership = mock(PipelineActuationOwnership.class);
+        when(ownership.finishStoppedRelease(any())).thenReturn(true);
+        return ownership;
+    }
 
     private ConvergenceDriver driver() {
         claims.acquire(KEY, OWNER, 7, Duration.ofMinutes(1));
@@ -1003,7 +1009,7 @@ class ScopedConvergenceDriverTest {
             var ports = new ConvergenceDriver.ScopedPorts(input, mock(PipelineStoreViews.class), () -> {},
                     ignored -> { throw new AssertionError("no prepared intent"); }, ignored -> RebuildAdmission.never(), ignored -> {});
             var driver = ConvergenceDriver.scoped(mock(PipelineConverger.class), mock(ObservationPublisher.class),
-                    null, MetricsExport.none(), () -> true, mock(PipelineActuationOwnership.class), ports, null, work);
+                    null, MetricsExport.none(), () -> true, ownershipWithNoPendingStop(), ports, null, work);
             try {
                 driver.reconcile();
                 assertThat(firstEntered.await(5, TimeUnit.SECONDS)).isTrue();

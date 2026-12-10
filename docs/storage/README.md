@@ -225,8 +225,9 @@ When only connectivity failed and all retained state is intact, restore the orig
 let the runtime verify it. Do not request full recovery just because a connection timed out.
 Missing or damaged Configuration, its keyring, binding or OP account cannot be repaired by
 creating a new key or administrator. Restore a matching Configuration backup and deployment
-materials, then recheck. Partial cache loss or identity conflicts are not treated as an empty
-new cache; retain the evidence and resolve the reported dependency first.
+materials, then recheck. For known loss of Cluster recovery history, use the separate reset
+procedure below. For other damage or identity conflicts, retain the evidence and resolve the
+reported dependency first.
 
 ### Recover a wholly lost durable cache
 
@@ -260,6 +261,32 @@ If a preview becomes stale, **Recheck this scope** and review it again. After an
 inspect the Pipeline error, stop its failed run where required, and use **Continue this operation**
 only when offered for the original operation. If the server requests a previous recovery ID, use
 the recorded predecessor; do not invent an ID or silently redirect an old request to a new scope.
+
+### Reset known Cluster recovery history loss
+
+Use this procedure when the administrator can still sign in and the server can verify that the
+bound CACHE has lost required execution profile, node registry, capacity occupancy, or recovery
+queue history. The reset clears the owned runtime CACHE data for the entire Cluster, so every
+affected Pipeline loses its cached progress. It preserves Configuration, encryption keys,
+accounts, and source and target data. A later full rebuild uses each Pipeline's confirmed target
+handling policy.
+
+1. Stop and isolate every old member, its source and target connections, and all in-flight writes.
+   Keep those members and uncontrolled collection or index changes out of the recovery window.
+2. As an administrator, call `POST /api/storage/recovery/plan` with
+   `{"scope":"CLUSTER_HISTORY_RESET","pipelineIds":[]}`. Review `missingResources` and the complete
+   `affectedPipelineIds` list. If preflight refuses the reset, retain the reported evidence.
+3. Call `POST /api/storage/recovery/confirm` with the exact `operationId`, `planHash` and
+   `controlRevision`, and set both `confirmed` and `oldWritersIsolated` to `true` once isolation is
+   verified. Save the operation ID. The reset invalidates old sessions and binds the original
+   CACHE databases to a new incarnation.
+4. Sign in again with the original account and query the saved operation via
+   `POST /api/storage/recovery/status`. If the original confirmation response was interrupted as
+   the session expired, query that same operation. After it completes, request ordinary `CLUSTER`
+   recovery with the reset ID as `previousOperationId`. Confirm that operation to prepare runtime
+   storage and leave all affected Pipelines stopped.
+5. Use the per-Pipeline full recovery below for each Pipeline you choose to rebuild. Check its
+   actual target result after the rebuild.
 
 ### Rebuild a pending Pipeline
 

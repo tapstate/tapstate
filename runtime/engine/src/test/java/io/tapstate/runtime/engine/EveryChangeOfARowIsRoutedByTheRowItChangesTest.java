@@ -165,6 +165,83 @@ class EveryChangeOfARowIsRoutedByTheRowItChangesTest {
         }
     }
 
+    @Test
+    void nonUniqueMatchFieldsRouteStrictlyByAfterWithoutRejectingKeyChangesOrMissingBefore() {
+        var before = row("eu", 7, "new");
+        var after = row("us", 8, "paid");
+        var keyChange = Envelope.update(1L, "orders", before, after, null);
+        var missingBefore = Envelope.update(2L, "orders", null, after, null);
+        var nullMatchKey = Envelope.update(3L, "orders", before, Map.of("status", "orphan"), null);
+        var nonUnique = new SinkTarget("orders", REGION_AND_ID, SinkTarget.MatchMode.NON_UNIQUE);
+
+        var rowRoute = RoutingKeys.forSink("sink", Map.of("orders", nonUnique), false);
+        Object expectedAfterLane = rowRoute.apply(Envelope.insert(4L, "orders", after, null));
+        assertThat(rowRoute.apply(keyChange)).isEqualTo(expectedAfterLane);
+        assertThat(rowRoute.apply(missingBefore)).isEqualTo(expectedAfterLane);
+        // Nullable or conditional match fields route cleanly to the table's fallback lane rather than failing.
+        assertThat(rowRoute.apply(nullMatchKey)).isNotNull();
+        // Deletes still route by before when present.
+        assertThat(rowRoute.apply(Envelope.delete(5L, "orders", before, null)))
+                .isEqualTo(rowRoute.apply(Envelope.insert(6L, "orders", before, null)));
+        assertThat(RoutingKeys.selectedKeyChanges("sink", nonUnique, keyChange)).isFalse();
+
+        // Coordinated table-ordered ingress routes non-unique CDC by table while keeping snapshot rows by key.
+        var tableRoute = RoutingKeys.forSink("sink", Map.of("orders", nonUnique), true);
+        assertThat(tableRoute.apply(keyChange))
+                .isEqualTo(tableRoute.apply(Envelope.delete(7L, "orders", before, null)));
+        assertThat(tableRoute.apply(Envelope.read(8L, "orders", before, null)))
+                .isNotEqualTo(tableRoute.apply(Envelope.read(9L, "orders", after, null)));
+    }
+
+    @Test
+    void uncoordinatedUniqueMatchFieldsOrderChangesByTableAcrossKeyMovesWhileDistributingTablesAndSnapshots() {
+        var ordersTarget = new SinkTarget("orders", List.of("order_no"), SinkTarget.MatchMode.UNCOORDINATED_UNIQUE);
+        var customersTarget = new SinkTarget("customers", List.of("cust_no"), SinkTarget.MatchMode.UNCOORDINATED_UNIQUE);
+        var route = RoutingKeys.forSink("sink", Map.of("orders", ordersTarget, "customers", customersTarget), false);
+
+        var insertA = Envelope.insert(1L, "orders", Map.of("order_no", "A", "amount", 10), null);
+        var moveAToB = Envelope.update(2L, "orders",
+                Map.of("order_no", "A", "amount", 10), Map.of("order_no", "B", "amount", 20), null);
+        var reinsertA = Envelope.insert(3L, "orders", Map.of("order_no", "A", "amount", 30), null);
+        var deleteB = Envelope.delete(4L, "orders", Map.of("order_no", "B", "amount", 20), null);
+        var updateWithoutBefore = Envelope.update(5L, "orders", null, Map.of("order_no", "B", "amount", 40), null);
+        var ddl = Envelope.ddl(6L, "orders", Map.of("order_no", "TEXT"));
+
+        Object ordersLane = route.apply(insertA);
+        assertThat(route.apply(moveAToB)).as("key move stays on the table lane without rejecting").isEqualTo(ordersLane);
+        assertThat(route.apply(reinsertA)).as("reused old key stays ordered behind the move").isEqualTo(ordersLane);
+        assertThat(route.apply(deleteB)).isEqualTo(ordersLane);
+        assertThat(route.apply(updateWithoutBefore)).isEqualTo(ordersLane);
+        assertThat(route.apply(ddl)).isEqualTo(ordersLane);
+
+        Object customersLane = route.apply(Envelope.insert(7L, "customers", Map.of("cust_no", "C1"), null));
+        assertThat(customersLane).as("distinct physical tables still distribute across lanes").isNotEqualTo(ordersLane);
+
+        Object snapshotA = route.apply(Envelope.read(8L, "orders", Map.of("order_no", "A"), null));
+        Object snapshotB = route.apply(Envelope.read(9L, "orders", Map.of("order_no", "B"), null));
+        assertThat(snapshotA).as("snapshot rows still distribute by key before spreading").isNotEqualTo(snapshotB);
+
+        TapstateException missingAfter = catchThrowableOfType(TapstateException.class,
+                () -> route.apply(Envelope.update(10L, "orders",
+                        Map.of("order_no", "A"), Map.of("amount", 50), null)));
+        assertThat(missingAfter.code()).isEqualTo(EngineError.ROUTING_KEY_MISSING);
+        assertThat(RoutingKeys.selectedKeyChanges("sink", ordersTarget, moveAToB)).isFalse();
+
+        // Mixed sink: coordinated ingress orders INFERRED peer by table, while writer edge routes
+        // UNCOORDINATED_UNIQUE by table and keeps INFERRED row-partitioned.
+        var inferredTarget = new SinkTarget("inferred_tbl", List.of("id"), SinkTarget.MatchMode.INFERRED);
+        var mixedTargets = Map.of("orders", ordersTarget, "inferred_tbl", inferredTarget);
+        var coordinatedIngress = RoutingKeys.forSink("sink", mixedTargets, true);
+        var writerEdge = RoutingKeys.forSink("sink", mixedTargets, false);
+        var inferredMove = Envelope.update(11L, "inferred_tbl",
+                Map.of("id", 1L), Map.of("id", 2L), null);
+        assertThat(coordinatedIngress.apply(inferredMove))
+                .isEqualTo(coordinatedIngress.apply(Envelope.insert(12L, "inferred_tbl", Map.of("id", 1L), null)));
+        assertThat(writerEdge.apply(moveAToB)).isEqualTo(ordersLane);
+        assertThat(writerEdge.apply(Envelope.insert(13L, "inferred_tbl", Map.of("id", 1L), null)))
+                .isNotEqualTo(writerEdge.apply(Envelope.insert(14L, "inferred_tbl", Map.of("id", 2L), null)));
+    }
+
     private static Map<String, Object> row(String region, int id, String status) {
         Map<String, Object> row = new LinkedHashMap<>();
         row.put("region", region);

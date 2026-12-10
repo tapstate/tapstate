@@ -94,6 +94,40 @@ class PdkDeferredDecimalTest {
         assertThat(dynamicAfter).doesNotContainKey("amount");
     }
 
+    @Test
+    void deferredMatchFieldPreservesKeyPositionAndResolvesTypeOnWriteDescriptor() {
+        var matchedTarget = new TargetTable("orders", List.of(
+                new TargetField("id", "bigint", true),
+                new TargetField("tenant", "varchar", false),
+                TargetField.deferredDecimal("amount", NUMBER)),
+                List.of(), null, List.of("tenant", "amount"), null, false, false);
+        var baseWrite = TargetTapTable.buildForWrite(matchedTarget);
+        assertThat(baseWrite.primaryKeys(true)).containsExactly("tenant", "amount");
+
+        var carried = carried(new BigDecimal("12.3400"), SOURCE);
+        var decimalFields = PdkDeferredDecimal.fields(
+                matchedTarget, baseWrite.getNameFieldMap(), Map.of("tenant", "t1", "amount", carried));
+        assertThat(decimalFields.get("amount").getPrimaryKeyPos()).isEqualTo(2);
+        assertThat(PdkTypeMapping.numericType(decimalFields.get("amount").getTapType())).isEqualTo(NUMBER);
+
+        // When a row emits a non-decimal value, the deferred stub is stripped for dynamic encoding.
+        var stringFields = PdkDeferredDecimal.fields(
+                matchedTarget, baseWrite.getNameFieldMap(), Map.of("tenant", "t1", "amount", "free"));
+        assertThat(stringFields).doesNotContainKey("amount");
+
+        // All-decimal batch resolves TapNumber + primaryKeyPos onto the write descriptor.
+        var decimalRow = Envelope.insert(1L, "orders", Map.of("tenant", "t1", "amount", carried), null);
+        var resolvedWrite = PdkDeferredDecimal.writeTable(matchedTarget, baseWrite, List.of(decimalRow), table -> {});
+        assertThat(resolvedWrite.primaryKeys(true)).containsExactly("tenant", "amount");
+        assertThat(PdkTypeMapping.numericType(resolvedWrite.getNameFieldMap().get("amount").getTapType()))
+                .isEqualTo(NUMBER);
+
+        // Non-decimal or mixed batch preserves key position without falsely declaring DECIMAL.
+        var stringRow = Envelope.insert(2L, "orders", Map.of("tenant", "t1", "amount", "free"), null);
+        assertThat(PdkDeferredDecimal.writeTable(matchedTarget, baseWrite, List.of(decimalRow, stringRow), table -> {}))
+                .isSameAs(baseWrite);
+    }
+
     private static ConvertedValue carried(BigDecimal value, TapNumber type) {
         return new ConvertedValue(value, "DECIMAL128", "TapNumberValue", description(type), null);
     }
