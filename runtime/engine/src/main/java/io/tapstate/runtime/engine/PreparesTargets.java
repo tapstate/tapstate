@@ -48,6 +48,16 @@ public interface PreparesTargets extends Serializable {
         return false;
     }
 
+    /** Whether this factory can inspect target unique constraints for explicit unique match selections. */
+    default boolean supportsSelectedKeyVerification() {
+        return supportsParallelKeyMoves();
+    }
+
+    /** Whether startup defers creating this stream's target table until write time (verified before first write). */
+    default boolean defersCreation(String stream) {
+        return false;
+    }
+
     /** Prepares before reading the constraints the resulting target tables actually enforce. */
     default Map<String, TargetKeyConstraints> prepareTargetConstraints(HazelcastInstance coordinator) {
         prepareTargets(coordinator);

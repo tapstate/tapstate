@@ -24,7 +24,7 @@ record TargetPreparationGroup(List<Selected> selected) implements Serializable {
                 var prepared = new LinkedHashMap<String, PreparesTargets.VerifiedPreparation>();
                 for (var sink : selected) {
                     var checks = TargetPreparationStart.checks(sink.node(), sink.streams());
-                    if (sink.preparation() == null || !sink.preparation().supportsParallelKeyMoves()) {
+                    if (sink.preparation() == null || !sink.preparation().supportsSelectedKeyVerification()) {
                         checks.values().iterator().next().accept(TargetKeyConstraints.unknown());
                         throw new IllegalStateException("sink cannot verify selected keys before full load");
                     }

@@ -392,18 +392,170 @@ final class TargetModelResolver {
             Map<String, TargetTable> targets, Iterable<String> streams, SyncElement sync,
             Map<String, String> sourceIdByTable) {
         var renamed = renameAll(targets, streams, sync.rename(), sourceIdByTable);
-        if (sync.matchFields() == null && sync.matchFieldsByTable() == null) return renamed;
+        boolean createMatchIndex = sync.createsMatchIndex();
+        if (!sync.hasMatchFields()) {
+            if (!createMatchIndex) return renamed;
+            var indexed = new LinkedHashMap<String, TargetTable>();
+            renamed.forEach((stream, table) -> indexed.put(stream, table.withCreateMatchIndex(true)));
+            return Collections.unmodifiableMap(indexed);
+        }
+        String node = PipelineConnectorNodes.syncNodeId(sync);
+        boolean append = sync.writeMode() == io.tapstate.core.model.WriteMode.APPEND;
         var unmatched = new LinkedHashSet<String>();
         if (sync.matchFieldsByTable() != null) unmatched.addAll(sync.matchFieldsByTable().keySet());
         var resolved = new LinkedHashMap<String, TargetTable>();
-        String node = PipelineConnectorNodes.syncNodeId(sync);
         renamed.forEach((stream, table) -> {
             unmatched.remove(table.name());
             var selected = sync.matchFieldsForTable(table.name());
-            resolved.put(stream, selected.map(fields -> selectedKey(node, table, fields)).orElse(table));
+            resolved.put(stream, selected.map(fields -> selectedKey(node, table, fields, createMatchIndex))
+                    .orElseGet(() -> createMatchIndex ? table.withCreateMatchIndex(true) : table));
         });
         requireMatchedTables(node, unmatched);
-        return Collections.unmodifiableMap(resolved);
+        return reconcileSharedPhysicalTables(node, resolved, append);
+    }
+
+    /**
+     * Resolves one compatible preparation model per physical target table when multiple streams write
+     * into the same physical table using explicit {@code match_fields}, keeping the returned map keyed
+     * by stream for routing while leaving non-{@code match_fields} streams untouched for per-stream
+     * identity checks.
+     */
+    static Map<String, TargetTable> reconcileSharedPhysicalTables(
+            String node, Map<String, TargetTable> resolved, boolean append) {
+        Map<String, TargetTable> byPhysicalTable = new LinkedHashMap<>();
+        boolean shared = false;
+        for (TargetTable table : resolved.values()) {
+            if (table.matchFields() == null) {
+                continue;
+            }
+            TargetTable previous = byPhysicalTable.get(table.name());
+            if (previous == null) {
+                byPhysicalTable.put(table.name(), table);
+            } else {
+                shared = true;
+                byPhysicalTable.put(table.name(), reconcileSharedTable(node, previous, table, append));
+            }
+        }
+        if (!shared) {
+            return Collections.unmodifiableMap(resolved);
+        }
+        Map<String, TargetTable> unified = new LinkedHashMap<>(resolved.size());
+        resolved.forEach((stream, table) -> unified.put(stream,
+                table.matchFields() == null ? table : byPhysicalTable.get(table.name())));
+        return Collections.unmodifiableMap(unified);
+    }
+
+    static TargetTable reconcileSharedTable(String node, TargetTable first, TargetTable second, boolean append) {
+        if (first.equals(second)) {
+            return first;
+        }
+        String tableName = first.name();
+        if (!Objects.equals(first.matchFields(), second.matchFields())
+                || first.uniqueMatchKey() != second.uniqueMatchKey()
+                || !Objects.equals(first.matchOriginHash(), second.matchOriginHash())
+                || first.createMatchIndex() != second.createMatchIndex()
+                || !Objects.equals(first.unwindIdentity(), second.unwindIdentity())
+                || (!append && !first.writeKey().equals(second.writeKey()))) {
+            throw incompatibleSharedTable(node, tableName, "conflicting-key-or-target-options");
+        }
+        Map<String, TargetField> fields = new LinkedHashMap<>();
+        first.fields().forEach(field -> fields.put(field.name(), field));
+        for (TargetField next : second.fields()) {
+            TargetField existing = fields.get(next.name());
+            if (existing == null) {
+                fields.put(next.name(), next);
+            } else {
+                fields.put(next.name(), reconcileSharedField(node, tableName, existing, next));
+            }
+        }
+        Set<TargetIndex> indexes = new LinkedHashSet<>(first.indexes());
+        indexes.addAll(second.indexes());
+        indexes.removeIf(index -> index.unique()
+                && (!first.indexes().contains(index) || !second.indexes().contains(index)));
+        return new TargetTable(tableName, List.copyOf(fields.values()), List.copyOf(indexes),
+                first.unwindIdentity(), first.matchFields(), first.matchOriginHash(),
+                first.uniqueMatchKey(), first.createMatchIndex());
+    }
+
+    private static final java.util.regex.Pattern LEGACY_DECIMAL =
+            java.util.regex.Pattern.compile("(?i)decimal\\(([1-9]\\d*),(\\d+)\\)");
+
+    private static TargetField reconcileSharedField(
+            String node, String tableName, TargetField first, TargetField second) {
+        if (first.equals(second)) {
+            return first;
+        }
+        String fieldReason = "incompatible-field:" + first.name();
+        if (first.isDeferredDecimal() != second.isDeferredDecimal()
+                || (first.inferredType() != null && second.inferredType() != null
+                        && first.inferredType() != second.inferredType())
+                || (first.stringType() != null && second.stringType() != null
+                        && !first.stringType().equals(second.stringType()))) {
+            throw incompatibleSharedTable(node, tableName, fieldReason);
+        }
+        io.tapstate.core.common.TapstateType inferred =
+                first.inferredType() != null ? first.inferredType() : second.inferredType();
+        io.tapstate.core.common.NumericType firstNumeric = effectiveNumericType(first, inferred);
+        io.tapstate.core.common.NumericType secondNumeric = effectiveNumericType(second, inferred);
+        if (firstNumeric != null && secondNumeric != null && !firstNumeric.equals(secondNumeric)) {
+            throw incompatibleSharedTable(node, tableName, fieldReason);
+        }
+        if ((inferred == null || (inferred == io.tapstate.core.common.TapstateType.DECIMAL
+                        && (firstNumeric == null || secondNumeric == null)))
+                && first.type() != null && second.type() != null
+                && !first.type().equalsIgnoreCase(second.type())) {
+            throw incompatibleSharedTable(node, tableName, fieldReason);
+        }
+        String declaredType = mergeDeclaredType(first.type(), second.type());
+        return new TargetField(first.name(), declaredType, first.primaryKey() && second.primaryKey(), inferred,
+                first.numericType() != null ? first.numericType() : second.numericType(),
+                first.stringType() != null ? first.stringType() : second.stringType());
+    }
+
+    private static io.tapstate.core.common.NumericType effectiveNumericType(
+            TargetField field, io.tapstate.core.common.TapstateType inferred) {
+        if (field.numericType() != null) {
+            return field.numericType();
+        }
+        if (inferred != io.tapstate.core.common.TapstateType.DECIMAL || field.type() == null) {
+            return null;
+        }
+        var match = LEGACY_DECIMAL.matcher(field.type());
+        if (!match.matches()) {
+            return null;
+        }
+        try {
+            int precision = Integer.parseInt(match.group(1));
+            int scale = Integer.parseInt(match.group(2));
+            if (precision > 65 || scale > 30 || scale > precision) {
+                return null;
+            }
+            var max = java.math.BigDecimal.TEN.pow(precision).subtract(java.math.BigDecimal.ONE);
+            return new io.tapstate.core.common.NumericType(null, true, null, null, max.negate(), max, precision, scale);
+        } catch (NumberFormatException ignored) {
+            return null;
+        }
+    }
+
+    private static String mergeDeclaredType(String first, String second) {
+        if (Objects.equals(first, second)) {
+            return first;
+        }
+        if (first == null) {
+            return second;
+        }
+        if (second == null) {
+            return first;
+        }
+        if (first.equalsIgnoreCase(second)) {
+            return first.compareTo(second) <= 0 ? first : second;
+        }
+        return null;
+    }
+
+    private static io.tapstate.core.dsl.DslException incompatibleSharedTable(
+            String node, String tableName, String reason) {
+        return io.tapstate.core.dsl.MatchFieldsRules.unavailableOutput(node, tableName, reason);
     }
 
     static void requireMatchedTables(String node, Set<String> unmatched) {
@@ -413,12 +565,14 @@ final class TargetModelResolver {
         }
     }
 
-    private static TargetTable selectedKey(String node, TargetTable table, List<String> fields) {
+    private static TargetTable selectedKey(String node, TargetTable table, List<String> fields, boolean createMatchIndex) {
         var missing = new LinkedHashSet<>(fields);
         table.fields().forEach(field -> missing.remove(field.name()));
         requireMatchedFields(node, table.name(), missing);
         // Selection names the write key. It supplies no new constraint on the output or physical table.
-        return new TargetTable(table.name(), table.fields(), table.indexes(), table.unwindIdentity(), fields);
+        // Default uniqueMatchKey to false until VerifiedMatchPlan.bind proves uniqueness.
+        return new TargetTable(table.name(), table.fields(), table.indexes(), table.unwindIdentity(),
+                fields, null, false, createMatchIndex);
     }
 
     static void requireMatchedFields(String node, String table, Set<String> missing) {

@@ -43,6 +43,7 @@ class TargetNotEmptyCheckTest {
                   execution: { parallelism: 2 }
                   match_fields: [tenant_id, order_no]
                   match_fields_by_table: { archive_orders: [tenant_id, external_no] }
+                  create_match_index: true
                 - id: copy
                   source: archive
             """);
@@ -185,6 +186,7 @@ class TargetNotEmptyCheckTest {
                 .containsExactly("tenant_id", "order_no");
         assertThat(serve.sync().getFirst().matchFieldsByTable())
                 .containsEntry("archive_orders", List.of("tenant_id", "external_no"));
+        assertThat(serve.sync().getFirst().createsMatchIndex()).isTrue();
         assertThat(cleared.sources()).isEqualTo(definition.sources());
         assertThat(cleared.transforms()).isEqualTo(definition.transforms());
     }
