@@ -1080,10 +1080,6 @@ public final class MongoRequiredNoteStore implements RequiredNoteStore {
             }
             return List.copyOf(result);
     }
-    void requireRetiredScopes(ClientSession session,io.tapstate.spi.store.PipelineRetirementPreparation original) {
-        var request=original.request();
-        requireRetiredScopes(session,original,retirementScopes(session,request.scope(),request.operationId()));
-    }
     void requireRetiredScopes(ClientSession session,io.tapstate.spi.store.PipelineRetirementPreparation original,
             List<RequiredNoteScope> tokens) {
         var request=original.request();

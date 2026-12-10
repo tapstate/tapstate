@@ -22,7 +22,10 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.bson.Document;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -62,7 +65,10 @@ class NativePipelineDeleteBudgetIT {
         }
     }
 
-    @Test void preparedAndUnpreparedFixturesStayWithinTheirRequestThreadCommandBudgets(@TempDir Path directory) throws Exception {
+    @TempDir
+    Path directory;
+
+    @Test void preparedAndUnpreparedFixturesStayWithinTheirRequestThreadCommandBudgets() throws Exception {
         READINGS.clear();
         try (var storage = PreparedNativeStore.create();
              var server = InProcessServer.startPrepared(storage,
@@ -91,7 +97,7 @@ class NativePipelineDeleteBudgetIT {
         } finally { READINGS.clear(); }
     }
 
-    @Test void retiringPipelineReportsStoppedAndResumesDeletionOverHttp(@TempDir Path directory) throws Exception {
+    @Test void retiringPipelineReportsStoppedAndResumesDeletionOverHttp() throws Exception {
         READINGS.clear();
         try (var storage = PreparedNativeStore.create();
              var server = InProcessServer.startPrepared(storage,
@@ -132,6 +138,8 @@ class NativePipelineDeleteBudgetIT {
 
             // Resume DELETE over HTTP while concurrent alert writes update configuration_version.
             var keepWriting = new AtomicBoolean(true);
+            var started = new CountDownLatch(1);
+            var writes = new AtomicInteger();
             try (var contender = MongoClients.create(storage.configurationUri())) {
                 var versions = SystemCollections.CONFIGURATION_VERSION.on(
                         contender.getDatabase(storage.configurationDatabase()));
@@ -139,16 +147,19 @@ class NativePipelineDeleteBudgetIT {
                     while (keepWriting.get()) {
                         versions.updateOne(new Document("_id", "configuration"),
                                 new Document("$inc", new Document("alertWriteFence", 1L)));
-                        try { Thread.sleep(5); } catch (InterruptedException interrupted) { break; }
+                        if (writes.incrementAndGet() == 1) started.countDown();
                     }
                 });
                 try {
+                    assertThat(started.await(5, TimeUnit.SECONDS)).isTrue();
                     control.deleteArtifact(pipelineId, hash);
                 } finally {
                     keepWriting.set(false);
                     writer.join(Duration.ofSeconds(5));
                 }
+                assertThat(writer.isAlive()).isFalse();
             }
+            assertThat(writes.get()).isGreaterThan(1);
             var resumed = Await.answered("the resumed DELETE request's own Mongo receipt",
                     Duration.ofSeconds(5), () -> Optional.ofNullable(READINGS.poll()));
             requireBudget("resumed", resumed, PREPARED_MAX_COMMANDS);

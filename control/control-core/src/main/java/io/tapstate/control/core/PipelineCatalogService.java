@@ -142,8 +142,13 @@ public final class PipelineCatalogService {
             PipelineState engineState) {
         boolean hasArtifact = artifact != null;
         var observation = readObservation(id, hasArtifact, stateFacts);
-        var status = statusOf(id, hasArtifact, stateFacts, engineState,
-                observation == null ? null : observations.statusOf(observation));
+        PipelineCatalogItem.Status status;
+        if (stateFacts != null && stateFacts.retiring()) {
+            status = retiringStatus(hasArtifact, readIntent(id, hasArtifact, stateFacts));
+        } else {
+            status = statusOf(id, hasArtifact, stateFacts, engineState,
+                    observation == null ? null : observations.statusOf(observation));
+        }
         String description = draft != null ? draft.description() : descriptionOf(artifact);
         String mode = draft == null ? null : draft.mode().name().toLowerCase(java.util.Locale.ROOT);
         String name = draft != null && draft.name() != null && !draft.name().isBlank() ? draft.name() : id;
@@ -170,13 +175,11 @@ public final class PipelineCatalogService {
                 && observation == null;
         boolean recoveryAtRest = needsRecovery
                 && (observed == null || observed == PipelineState.NEW || observed == PipelineState.STOPPED);
-        boolean retiring = stateFacts != null && stateFacts.retiring();
-        PipelineCatalogItem.DisplayState state = retiring ? PipelineCatalogItem.DisplayState.STOPPED
-                : recoveryAtRest ? asDisplayState(observed)
+        PipelineCatalogItem.DisplayState state = recoveryAtRest ? asDisplayState(observed)
                 : displayState(target, effective, intent.failure() == null);
-        var clearFailure = retiring || stateFacts == null ? null : stateFacts.stopClearFailure();
+        var clearFailure = stateFacts == null ? null : stateFacts.stopClearFailure();
         if (clearFailure != null) state = PipelineCatalogItem.DisplayState.FAILED;
-        else if (!retiring && stoppedBeforeFirstRun) state = stateFacts.completedStopClear()
+        else if (stoppedBeforeFirstRun) state = stateFacts.completedStopClear()
                 ? PipelineCatalogItem.DisplayState.STOPPED : PipelineCatalogItem.DisplayState.NEW;
 
         return new PipelineCatalogItem.Status(
@@ -186,6 +189,14 @@ public final class PipelineCatalogService {
                 target, observed, clearFailure != null ? clearFailure : observation == null ? null : observation.failure(),
                 observation == null ? null : observation.observedAt(),
                 intent.failure(), stopState(intent.desired(), stateFacts, state, recoveryAtRest));
+    }
+
+    private static PipelineCatalogItem.Status retiringStatus(boolean hasArtifact, CatalogIntent intent) {
+        PipelineState target = intent.desired() == null ? null : intent.desired().targetState();
+        return new PipelineCatalogItem.Status(
+                PipelineCatalogItem.DisplayState.STOPPED,
+                PipelineCatalogItem.UiState.of(PipelineCatalogItem.DisplayState.STOPPED, hasArtifact),
+                target, null, null, null, intent.failure(), null);
     }
 
     private Observation readObservation(String id, boolean hasArtifact, PipelineCatalogState stateFacts) {
@@ -245,8 +256,7 @@ public final class PipelineCatalogService {
 
     private static PipelineCatalogItem.StopState stopState(DesiredState intent,
             PipelineCatalogState facts, PipelineCatalogItem.DisplayState state, boolean recovering) {
-        if (recovering || (facts != null && facts.retiring())
-                || intent == null || intent.targetState() != PipelineState.STOPPED) return null;
+        if (recovering || intent == null || intent.targetState() != PipelineState.STOPPED) return null;
         if (intent.purgeState()) return PipelineCatalogItem.StopState.CLEARING;
         if (facts != null && facts.completedStopClear() && state == PipelineCatalogItem.DisplayState.STOPPED)
             return PipelineCatalogItem.StopState.CLEARED;
