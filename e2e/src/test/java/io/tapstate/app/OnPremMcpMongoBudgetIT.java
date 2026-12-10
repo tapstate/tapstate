@@ -131,11 +131,14 @@ class OnPremMcpMongoBudgetIT {
                         .isEqualTo(restAuthCommands);
                 assertThat(((Map<?, ?>) previewMissing.body().get("result")).get("isError")).isEqualTo(true);
 
-                // 4. Read token cannot invoke write tool (403 insufficient_scope).
-                var readWriteRefused = mcpRequest(http, origin, readToken,
-                        Map.of("jsonrpc", "2.0", "id", 2, "method", "tools/call",
-                                "params", Map.of("name", "source_discover_schema", "arguments", Map.of("id", "default"))));
-                assertThat(readWriteRefused.status()).isEqualTo(403);
+                // 4. Read token cannot invoke write or delete tools (403 insufficient_scope).
+                for (String writeTool : List.of(
+                        "source_discover_schema", "source_delete", "pipeline_delete", "pipeline_draft_delete")) {
+                    var readWriteRefused = mcpRequest(http, origin, readToken,
+                            Map.of("jsonrpc", "2.0", "id", 2, "method", "tools/call",
+                                    "params", Map.of("name", writeTool, "arguments", Map.of())));
+                    assertThat(readWriteRefused.status()).as(writeTool).isEqualTo(403);
+                }
 
                 // 5. Write token mutating artifact_apply succeeds and writes an audit record attributed to the token.
                 String transformYaml = """
@@ -160,20 +163,57 @@ class OnPremMcpMongoBudgetIT {
                                 .append("principal", writeTokenId));
                 assertThat(auditMatches).isGreaterThanOrEqualTo(1L);
 
-                // 6. Admin token is clamped to 34 remote-safe tools (no storage/admin tools).
+                // 6. Admin token is clamped to 37 remote-safe tools (no storage/admin tools).
                 var adminList = mcpRequest(http, origin, adminToken,
                         Map.of("jsonrpc", "2.0", "id", 4, "method", "tools/list"));
                 assertThat(adminList.status()).isEqualTo(200);
                 List<?> adminTools = (List<?>) ((Map<?, ?>) adminList.body().get("result")).get("tools");
-                assertThat(adminTools).hasSize(34);
+                assertThat(adminTools).hasSize(37);
                 List<String> adminToolNames = new ArrayList<>();
                 for (Object item : adminTools) {
                     adminToolNames.add(String.valueOf(((Map<?, ?>) item).get("name")));
                 }
                 assertThat(adminToolNames)
-                        .contains("source_get", "source_create", "source_update",
-                                "source_schema", "source_discover_schema", "artifact_apply", "pipeline_preview")
+                        .contains("source_get", "source_create", "source_update", "source_delete",
+                                "source_schema", "source_discover_schema", "artifact_apply", "pipeline_preview",
+                                "pipeline_delete", "pipeline_draft_delete")
                         .doesNotContain("storage_status", "configuration_export", "token_create");
+
+                // 6b. Write token can create and conditionally delete a Source over OP HTTP /mcp without extra auth.
+                var restBeforeDelete = rawRequest(http, origin, "GET", "/api/sources?limit=50&offset=0",
+                        writeToken, null, Map.of());
+                assertThat(restBeforeDelete.status()).isEqualTo(200);
+                long expectedAuthAfterTransform = authCommands(restBeforeDelete);
+
+                var createdSrc = mcpRequest(http, origin, writeToken,
+                        Map.of("jsonrpc", "2.0", "id", 7, "method", "tools/call",
+                                "params", Map.of("name", "source_create", "arguments", Map.of(
+                                        "id", "mcp_budget_src",
+                                        "connector", "mysql",
+                                        "mode", "snapshot",
+                                        "config", Map.of(
+                                                "host", "db.invalid",
+                                                "port", 3306,
+                                                "database", "orders",
+                                                "username", "app",
+                                                "password", "budget-secret-sentinel")))));
+                assertThat(createdSrc.status()).isEqualTo(200);
+                assertThat(authCommands(createdSrc)).isEqualTo(expectedAuthAfterTransform);
+                Map<?, ?> srcResult = (Map<?, ?>) ((Map<?, ?>) createdSrc.body().get("result")).get("structuredContent");
+                String srcHash = String.valueOf(srcResult.get("contentHash"));
+                assertThat(srcHash).isNotBlank();
+                var deletedSrc = mcpRequest(http, origin, writeToken,
+                        Map.of("jsonrpc", "2.0", "id", 8, "method", "tools/call",
+                                "params", Map.of("name", "source_delete", "arguments", Map.of(
+                                        "id", "mcp_budget_src",
+                                        "expectedContentHash", srcHash))));
+                assertThat(deletedSrc.status()).isEqualTo(200);
+                Map<?, ?> delEnvelope = (Map<?, ?>) deletedSrc.body().get("result");
+                assertThat(delEnvelope.get("isError")).as(String.valueOf(deletedSrc.body())).isEqualTo(false);
+                Map<?, ?> delContent = (Map<?, ?>) delEnvelope.get("structuredContent");
+                assertThat(delContent.get("deleted")).isEqualTo(true);
+                assertThat(delContent.get("kind")).isEqualTo("source");
+                assertThat(authCommands(deletedSrc)).isEqualTo(expectedAuthAfterTransform);
 
                 // 7. Revoking writeToken immediately causes 401 on POST /mcp.
                 tokens.revoke(writeTokenId);

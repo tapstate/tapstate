@@ -189,6 +189,22 @@ class PipelineStatusResponseTest {
     }
 
     @Test
+    void projectsRetiringStoppedStatusWithoutInventingAnObservation() {
+        var status = new PipelineCatalogItem.Status(PipelineCatalogItem.DisplayState.STOPPED,
+                PipelineCatalogItem.UiState.STOPPED, PipelineState.STOPPED, null, null, null, null, null);
+        var item = new PipelineCatalogItem("orders", "Orders", null, "cdc", null, OBSERVED_AT,
+                "content-hash", true, status);
+
+        var response = PipelineStatusResponse.of(item, catalog);
+
+        assertThat(response.state()).isEqualTo(PipelineState.STOPPED);
+        assertThat(response.displayState()).isEqualTo(PipelineCatalogItem.UiState.STOPPED);
+        assertThat(response.desiredState()).isEqualTo(PipelineState.STOPPED);
+        assertThat(response.observedState()).isNull();
+        assertThat(response.stopState()).isNull();
+    }
+
+    @Test
     void usesAuthoritativeRunningWithoutInventingAnObservation() {
         var status = new PipelineCatalogItem.Status(PipelineCatalogItem.DisplayState.RUNNING,
                 PipelineCatalogItem.UiState.RUNNING, PipelineState.RUNNING, null, null, null);

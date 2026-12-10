@@ -17,10 +17,10 @@ class ControlApiSchemaTest {
             "storage.status", "storage.test", "storage.setup.commit", "storage.setup.status", "storage.setup.activate", "storage.recovery.plan", "storage.recovery.confirm", "storage.recovery.status",
             "configuration.export", "configuration.import.preflight", "configuration.import.commit", "configuration.import.status", "system.version",
             "connector.list", "connector.get",
-            "source.create", "source.draft", "source.list", "source.get", "source.schema", "source.discover-schema", "source.update",
+            "source.create", "source.draft", "source.list", "source.get", "source.schema", "source.discover-schema", "source.update", "source.delete",
             "connection.test", "connection.test-result", "connection.discover-schema", "connection.schema",
             "artifact.validate", "artifact.apply", "artifact.delete", "artifact.get",
-            "pipeline.list", "pipeline.preview", "pipeline.start", "pipeline.start-checks", "pipeline.stop", "pipeline.pause",
+            "pipeline.list", "pipeline.delete", "pipeline-draft.delete", "pipeline.preview", "pipeline.start", "pipeline.start-checks", "pipeline.stop", "pipeline.pause",
             "pipeline.resume", "pipeline.status", "pipeline.metrics",
             "pipeline.snapshot", "pipeline.logs", "pipeline.metrics.history", "pipeline.explain",
             "data-browser.collections", "data-browser.find", "data-browser.stats");
@@ -165,6 +165,34 @@ class ControlApiSchemaTest {
         assertThat(request.get("additionalProperties"))
                 .as("an unknown argument must be refused, not silently dropped")
                 .isEqualTo(false);
+    }
+
+    @Test
+    void resourceDeleteSchemasRequireOptimisticConcurrencyPreconditions() {
+        Map<?, ?> sourceDelete = ControlApiSchema.resolve(ControlOperations.SOURCE_DELETE.schema().params());
+        assertThat(sourceDelete.get("additionalProperties")).isEqualTo(false);
+        assertThat(sourceDelete.get("required")).isEqualTo(List.of("id", "expectedContentHash"));
+        Map<?, ?> sourceResult = ControlApiSchema.resolve(ControlOperations.SOURCE_DELETE.schema().result());
+        assertThat(sourceResult.get("required")).isEqualTo(List.of("deleted", "id", "kind", "expectedContentHash"));
+
+        Map<?, ?> pipelineDelete = ControlApiSchema.resolve(ControlOperations.PIPELINE_DELETE.schema().params());
+        assertThat(pipelineDelete.get("additionalProperties")).isEqualTo(false);
+        assertThat(pipelineDelete.get("required")).isEqualTo(List.of("id", "expectedContentHash"));
+        Map<?, ?> pipelineDeleteProps = (Map<?, ?>) pipelineDelete.get("properties");
+        assertThat(pipelineDeleteProps.keySet().stream().map(String::valueOf).toList())
+                .containsExactlyInAnyOrder("id", "expectedContentHash", "expectedDraftRevision");
+        Map<?, ?> pipelineResult = ControlApiSchema.resolve(ControlOperations.PIPELINE_DELETE.schema().result());
+        assertThat(pipelineResult.get("required"))
+                .isEqualTo(List.of("deleted", "id", "kind", "expectedContentHash", "draftDeleted"));
+
+        Map<?, ?> draftDelete = ControlApiSchema.resolve(ControlOperations.PIPELINE_DRAFT_DELETE.schema().params());
+        assertThat(draftDelete.get("additionalProperties")).isEqualTo(false);
+        assertThat(draftDelete.get("required")).isEqualTo(List.of("pipelineId", "expectedRevision"));
+        Map<?, ?> draftDeleteProps = (Map<?, ?>) draftDelete.get("properties");
+        assertThat(((Map<?, ?>) draftDeleteProps.get("expectedRevision")).get("minimum")).isEqualTo(1);
+        Map<?, ?> draftResult = ControlApiSchema.resolve(ControlOperations.PIPELINE_DRAFT_DELETE.schema().result());
+        assertThat(draftResult.get("required"))
+                .isEqualTo(List.of("deleted", "pipelineId", "kind", "expectedRevision"));
     }
 
     @Test
