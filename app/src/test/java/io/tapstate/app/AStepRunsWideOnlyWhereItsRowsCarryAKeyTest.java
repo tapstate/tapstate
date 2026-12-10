@@ -92,6 +92,62 @@ class AStepRunsWideOnlyWhereItsRowsCarryAKeyTest {
     }
 
     @Test
+    void anUncoordinatedUniqueSinkAlsoPreservesUpstreamTransformOrderWhileRunningWide() {
+        var four = new ExecutionSpec(4, null);
+        var transform = Step.inline("enrich", FromClause.list(FromRef.literal("orders")),
+                new TransformBody.Filter("after.active"), four, null);
+        var sync = new SyncElement("s", "dest", null, null, null, null, null, List.of("order_no"), null);
+        var pipeline = new PipelineResource("p", null, List.of(SourceRef.bare("src")),
+                List.of(transform), null,
+                new ServeBlock.Inline(null, FromClause.list(FromRef.literal("enrich")), List.of(sync), null, null),
+                null, null);
+        var sink = new ExecutionShapes.Sink("serve.s", four, Map.of("orders",
+                new SinkTarget("orders", List.of("order_no"), SinkTarget.MatchMode.UNCOORDINATED_UNIQUE)));
+        var shape = ExecutionShapes.of("p", pipeline, 2, ParallelismBudget.DEFAULTS,
+                graph(Map.of("orders", List.of("id")), List.of("enrich")), List.of(sink));
+        assertThat(shape.nodes().get("enrich").effective()).isOne();
+        assertThat(shape.nodes().get("enrich").reasons()).containsExactly("match-key-order");
+        assertThat(shape.effectiveOf("serve.s")).isEqualTo(4);
+    }
+
+    @Test
+    void aNonUniqueMatchSinkPreservesUpstreamTransformOrderOnBothNativeAndSerialWriters() {
+        var four = new ExecutionSpec(4, null);
+        var filter = Step.inline("visible", FromClause.list(FromRef.literal("orders")),
+                new TransformBody.Filter("after.active"), four, null);
+        var map = Step.inline("project", FromClause.list(FromRef.literal("visible")),
+                new TransformBody.MapProjection(Map.of("customer_id", FieldRule.rename("cust_no"))), four, null);
+        var sync = new SyncElement("s", "dest", null, null, null, null, null, List.of("customer_id"), null);
+        var pipeline = new PipelineResource("p", null, List.of(SourceRef.bare("src")),
+                List.of(filter, map, wide("independent", "orders")), null,
+                new ServeBlock.Inline(null, FromClause.list(FromRef.literal("project")), List.of(sync), null, null),
+                null, null);
+        var nonUniqueTarget = new SinkTarget("orders", List.of("customer_id"), SinkTarget.MatchMode.NON_UNIQUE);
+        var nativeSink = new ExecutionShapes.Sink("serve.s", four, Map.of("orders", nonUniqueTarget));
+        var nativeShape = ExecutionShapes.of("p", pipeline, 2, ParallelismBudget.DEFAULTS,
+                graph(Map.of("orders", List.of("id")), List.of("visible", "project", "independent")),
+                List.of(nativeSink));
+        for (String step : List.of("visible", "project")) {
+            assertThat(nativeShape.nodes().get(step).effective()).isOne();
+            assertThat(nativeShape.nodes().get(step).reasons()).containsExactly("match-key-order");
+        }
+        assertThat(nativeShape.effectiveOf("independent")).isEqualTo(4);
+        assertThat(nativeShape.effectiveOf("serve.s")).isEqualTo(4);
+
+        var serialSink = new ExecutionShapes.Sink("serve.s", new ExecutionSpec(1, null),
+                Map.of("orders", nonUniqueTarget));
+        var serialShape = ExecutionShapes.of("p", pipeline, 2, ParallelismBudget.DEFAULTS,
+                graph(Map.of("orders", List.of("id")), List.of("visible", "project", "independent")),
+                List.of(serialSink));
+        for (String step : List.of("visible", "project")) {
+            assertThat(serialShape.nodes().get(step).effective()).isOne();
+            assertThat(serialShape.nodes().get(step).reasons()).containsExactly("match-key-order");
+        }
+        assertThat(serialShape.isNative("serve.s")).isFalse();
+        assertThat(serialShape.sinkTargets().get("serve.s").get("orders").nonUniqueMatchFields()).isTrue();
+    }
+
+    @Test
     void aStepReadingAKeyedTableRunsWideAndRoutesByTheTablesKey() {
         ExecutionShape shape = shape(Map.of("orders", List.of("id")), wide("w", "orders"));
 

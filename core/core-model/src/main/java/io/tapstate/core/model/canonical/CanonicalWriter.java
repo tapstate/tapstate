@@ -606,6 +606,9 @@ public final class CanonicalWriter {
             new TreeMap<>(e.matchFieldsByTable()).forEach(byTable::scalarSeq);
             b.put("match_fields_by_table", byTable.build());
         }
+        if (e.createsMatchIndex()) {
+            b.scalar("create_match_index", true);
+        }
         return b.build();
     }
 

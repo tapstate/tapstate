@@ -242,6 +242,55 @@ class ASinkBatchesByCountOrByTimeTest {
     }
 
     @Test
+    void nonUniqueMatchFieldKeyChangesBatchNormallyWithoutQueuedMove() throws Exception {
+        var writer = new RecordingWriter();
+        var sink = sink(writer, null, null, 3, 20)
+                .withNativeTargets(Map.of("orders",
+                        new SinkTarget("orders", List.of("customer_id"), SinkTarget.MatchMode.NON_UNIQUE)));
+        var before = Map.<String, Object>of("id", 4, "customer_id", 101);
+        var after = Map.<String, Object>of("id", 4, "customer_id", 103);
+        sink.process(0, inbox(row("orders", 1), Envelope.update(2, "orders", before, after, null), row("orders", 3)));
+        assertThat(writer.batches).containsExactly(List.of(1, 4, 3));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void uncoordinatedUniqueMatchFieldKeyMoveIsolatesMoveBatchOnNativeAndSerialWriters(boolean singleWriter)
+            throws Exception {
+        var writer = new ManualWriter();
+        var sink = sink(writer, null, null, 32, 20);
+        var targets = Map.of("orders",
+                new SinkTarget("orders", List.of("order_no"), SinkTarget.MatchMode.UNCOORDINATED_UNIQUE));
+        if (singleWriter) sink.withSerialMatchFields("copy", targets);
+        else sink.withNativeTargets(targets);
+        var insertA = Envelope.insert(1, "orders", Map.of("id", 1, "order_no", "A"), null);
+        var moveAToB = Envelope.update(2, "orders",
+                Map.of("id", 1, "order_no", "A"), Map.of("id", 2, "order_no", "B"), null);
+        var reuseA = Envelope.insert(3, "orders", Map.of("id", 3, "order_no", "A"), null);
+        var otherStream = Envelope.insert(4, "other", Map.of("id", 4), null);
+        var inbox = inbox(insertA, moveAToB, reuseA, otherStream);
+
+        sink.process(0, inbox);
+        elapse(20);
+        sink.tryProcess();
+        assertThat(writer.batches).containsExactly(List.of(1));
+
+        writer.completeAll();
+        sink.tryProcess();
+        assertThat(writer.batches).containsExactly(List.of(1), List.of(2));
+
+        writer.completeAll();
+        sink.process(0, inbox);
+        elapse(20);
+        sink.tryProcess();
+        assertThat(writer.batches).containsExactly(List.of(1), List.of(2), List.of(3));
+
+        writer.completeAll();
+        sink.tryProcess();
+        assertThat(writer.batches).containsExactly(List.of(1), List.of(2), List.of(3), List.of(4));
+    }
+
+    @Test
     void aSingleWriterChecksEverySelectedRowBeforeWritingAndStillBatchesStableUpdates() throws Exception {
         var writer = new RecordingWriter();
         var sink = sink(writer, null, null, 3, 20).withSerialMatchFields("copy",

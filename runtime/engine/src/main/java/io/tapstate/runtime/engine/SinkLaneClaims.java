@@ -81,10 +81,19 @@ final class SinkLaneClaims implements java.io.Serializable {
 
     static Map<String, SinkLaneClaims> prepare(String node, Map<String, SinkTarget> targets,
             Map<String, TargetKeyConstraints> evidence, Set<String> assembledStreams) {
+        var uncoordinatedTables = new HashSet<String>();
+        targets.values().forEach(target -> {
+            if (target.nonUniqueMatchFields() || target.uncoordinatedUniqueMatchFields()) {
+                uncoordinatedTables.add(target.table());
+            }
+        });
         var byStream = new LinkedHashMap<String, SinkLaneClaims>();
         var byTable = new HashMap<String, SinkLaneClaims>();
         targets.forEach((stream, target) -> {
-            if (!target.keyed()) return;
+            if (!target.keyed() || target.nonUniqueMatchFields() || target.uncoordinatedUniqueMatchFields()) return;
+            if (uncoordinatedTables.contains(target.table())) {
+                throw RoutingKeys.unknownTargetOrder(node, stream);
+            }
             var claims = new SinkLaneClaims(node, stream, target,
                     evidence.getOrDefault(stream, TargetKeyConstraints.unknown()),
                     assembledStreams.contains(stream));
@@ -137,6 +146,9 @@ final class SinkLaneClaims implements java.io.Serializable {
     }
 
     static void requireSelectedKey(String node, String stream, SinkTarget target, TargetKeyConstraints constraints) {
+        if (!target.uniqueMatchFields()) {
+            throw RoutingKeys.unknownTargetOrder(node, stream);
+        }
         List<String> columns = target.keyColumns();
         if (columns.isEmpty() || Set.copyOf(columns).size() != columns.size()
                 || !constraints.exactScalarEquality() || !constraints.provesTableWideUniqueness()

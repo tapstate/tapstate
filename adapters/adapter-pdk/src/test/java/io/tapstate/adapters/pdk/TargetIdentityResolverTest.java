@@ -25,6 +25,22 @@ class TargetIdentityResolverTest {
         assertThat(plan.target().fields()).extracting(TargetField::name)
                 .containsExactly(PRESERVED, "position", "value");
         assertThat(plan.target().indexes()).containsExactly(new TargetIndex(List.of(PRESERVED, "position"), true));
+
+        // Automatic identity projection preserves explicit matchFields (renamed), uniqueMatchKey, and createMatchIndex.
+        var base = expanded("_id", PRESERVED);
+        var withMatch = new TargetTable(base.name(), base.fields(), base.indexes(), base.unwindIdentity(),
+                List.of("_id", "position"), "a".repeat(64), false, true);
+        var matchPlan = TargetIdentityResolver.resolve(withMatch, document());
+        assertThat(matchPlan.status()).isEqualTo(TargetIdentityPlan.AUTOMATIC);
+        assertThat(matchPlan.target().matchFields()).containsExactly(PRESERVED, "position");
+        assertThat(matchPlan.target().matchOriginHash()).isEqualTo("a".repeat(64));
+        assertThat(matchPlan.target().uniqueMatchKey()).isFalse();
+        assertThat(matchPlan.target().createMatchIndex()).isTrue();
+
+        var withIndexOnly = base.withCreateMatchIndex(true);
+        var indexOnlyPlan = TargetIdentityResolver.resolve(withIndexOnly, document());
+        assertThat(indexOnlyPlan.target().matchFields()).isNull();
+        assertThat(indexOnlyPlan.target().createMatchIndex()).isTrue();
     }
 
     @Test
@@ -234,6 +250,64 @@ class TargetIdentityResolverTest {
         var ordinary = new TargetIdentityPlan("not-required", "compatible-key", first.target(), null, null, List.of("id"));
         assertThat(TargetIdentityResolver.reconcile(Map.of("a", unchanged, "b", ordinary)).values())
                 .noneMatch(TargetIdentityPlan::blocked);
+    }
+
+    @Test
+    void nonUniqueMatchFieldsReconcileAutomaticUnwindValidationWithoutUniqueIndex() {
+        var baseDoc = expanded("_id", PRESERVED);
+        var docNonUnique = new TargetTable(baseDoc.name(), baseDoc.fields(), baseDoc.indexes(),
+                baseDoc.unwindIdentity(), List.of("value"), null, false, true);
+        var prePrepDoc = TargetIdentityResolver.resolve(docNonUnique, document());
+        assertThat(prePrepDoc.isAutomatic()).isTrue();
+        assertThat(prePrepDoc.requireDocumentKeys()).isFalse();
+        assertThat(prePrepDoc.requireSignedInt64Keys()).isFalse();
+
+        // Post-preparation: target exists with only _id and no unique (_unwind_source_id, position) index.
+        var postPrepDoc = new TargetIdentityFacts(true, true, List.of("_id"), Set.of("_id"), Set.of(),
+                List.of(List.of("_id")), Set.of(), true, true, false, false, Set.of());
+        assertThat(TargetIdentityResolver.resolve(docNonUnique, postPrepDoc).isAutomatic()).isTrue();
+
+        // Existing target carrying a unique (_unwind_source_id, position) index conflicts with match_fields: [value].
+        var existingWithProjected = new TargetIdentityFacts(true, true, List.of("_id"), Set.of("_id"), Set.of(),
+                List.of(List.of("_id"), List.of(PRESERVED, "position")), Set.of(), true, true, false, false, Set.of());
+        assertThat(TargetIdentityResolver.resolve(docNonUnique, existingWithProjected).reason())
+                .isEqualTo("other-unique-constraint");
+
+        // Existing unique index covering the effective match key [value] is accepted alongside generated _id.
+        var existingCoveringMatchKey = new TargetIdentityFacts(true, true, List.of("_id"), Set.of("_id"), Set.of(),
+                List.of(List.of("_id"), List.of("value", "position")), Set.of(), true, true, false, false, Set.of());
+        assertThat(TargetIdentityResolver.resolve(docNonUnique, existingCoveringMatchKey).isAutomatic()).isTrue();
+
+        // Unrelated secondary unique constraint still blocks automatic separation.
+        var unrelatedUnique = new TargetIdentityFacts(true, true, List.of("_id"), Set.of("_id"), Set.of(),
+                List.of(List.of("_id"), List.of("email")), Set.of(), true, true, false, false, Set.of());
+        assertThat(TargetIdentityResolver.resolve(docNonUnique, unrelatedUnique).reason())
+                .isEqualTo("other-unique-constraint");
+
+        // Compatible non-unwind-projected path also checks existing unique constraints against effective match_fields.
+        var compatibleNonUnique = new TargetTable("rows",
+                List.of(new TargetField("business_id", "string", true),
+                        new TargetField("position", "long", true),
+                        new TargetField("value", "string", false)),
+                List.of(), new UnwindIdentity(List.of("business_id"), PRESERVED),
+                List.of("value"), null, false, false);
+        assertThat(TargetIdentityResolver.resolve(compatibleNonUnique,
+                new TargetIdentityFacts(true, true, List.of("_id"), Set.of("_id"), Set.of(),
+                        List.of(List.of("_id"), List.of("business_id", "position")),
+                        Set.of(), true, true, false, false, Set.of())).reason())
+                .isEqualTo("other-unique-constraint");
+
+        // Relational target with non-unique match_fields still checks target columns but skips unique index/nullable checks.
+        var baseRel = expanded("id", PRESERVED);
+        var relNonUnique = new TargetTable(baseRel.name(), baseRel.fields(), baseRel.indexes(),
+                baseRel.unwindIdentity(), List.of("value"), null, false, false);
+        assertThat(TargetIdentityResolver.resolve(relNonUnique,
+                relational(true, Set.of("id", "position"), List.of(), Set.of())).reason())
+                .isEqualTo("target-columns-missing");
+        var relPlan = TargetIdentityResolver.resolve(relNonUnique,
+                relational(true, Set.of("id", PRESERVED, "position", "value"), List.of(List.of("id")), Set.of("position")));
+        assertThat(relPlan.isAutomatic()).isTrue();
+        assertThat(relPlan.requireSignedInt64Keys()).isFalse();
     }
 
     private static TargetTable expanded(String id, String preserved) {
