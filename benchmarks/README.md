@@ -163,9 +163,9 @@ to 96 changes at that rate. Join steady-state, Map live, and Union live use up t
 32 changes per input. Union alternates input batches under one rate limiter and
 keeps its configured share per input.
 Formal backlog cases use the warm-up duration to inject while the pipeline is
-stopped, then resume and continue at the configured rate. Filter backlog uses
-ordered batches of up to 96 changes after resume. Join rekey and JavaScript
-backlog use up to 32. The pacing protocol is a comparison condition for each of
+stopped, then resume and continue at the configured rate. Filter and Nest
+backlog use ordered batches of up to 96 changes after resume. Join rekey and
+JavaScript backlog use up to 32. The pacing protocol is a comparison condition for each of
 these workloads. Formal backlog cases select this timed protocol with zero
 `backlog_events`. Bounded qualification runs can request an exact backlog with
 `--backlog-events`. Recover the original paused 100,000-fact JOIN snapshot recipes

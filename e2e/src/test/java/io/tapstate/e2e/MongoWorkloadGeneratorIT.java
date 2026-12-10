@@ -342,13 +342,23 @@ class MongoWorkloadGeneratorIT {
             "filter.backlog.basic.standard, 100, 1, 643",
             "filter.backlog.basic.standard, 100, 96, 643",
             "join.backlog.rekey.standard, 30, 1, 586",
-            "join.backlog.rekey.standard, 30, 32, 586"
+            "join.backlog.rekey.standard, 30, 32, 586",
+            "nest.backlog.basic.standard, 100, 1, 502",
+            "nest.backlog.basic.standard, 100, 96, 502"
     })
     void backlogBatchesOnlyAfterResume(String id, int rate, int batchSize, int delayMillis) throws Exception {
         withSource(source -> {
             boolean rekey = id.equals("join.backlog.rekey.standard");
-            String input = rekey ? "facts" : "records";
-            var rowCounts = rekey ? Map.of("facts", 200, "dimensions", 80) : Map.of(input, 80);
+            String input = switch (id) {
+                case "join.backlog.rekey.standard" -> "facts";
+                case "nest.backlog.basic.standard" -> "children";
+                default -> "records";
+            };
+            var rowCounts = switch (input) {
+                case "facts" -> Map.of("facts", 200, "dimensions", 80);
+                case "children" -> Map.of("children", 320, "roots", 80);
+                default -> Map.of(input, 80);
+            };
             var clock = new AtomicLong();
             var measuring = new AtomicBoolean();
             var initialWrites = new AtomicInteger();
