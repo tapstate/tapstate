@@ -3287,6 +3287,11 @@ final class StoreBackedDagSource implements DagSource {
     // to the generation even on resume, when the original READY receipt suppresses another clear.
     private static Map<String, StoppedNestTable> stoppedNestTables(io.tapstate.spi.store.PipelineIntentScope scope,
             PipelineResource pipeline, String step, VerifiedMatchPlan verified, Map<String, String> owners, boolean inferred) {
+        for (var entry : verified.keys().entrySet()) {
+            if (!entry.getValue().unique()) {
+                throw unverifiedSelection(scope.pipelineId(), entry.getKey().node(), entry.getKey().table());
+            }
+        }
         var tables = new LinkedHashMap<String, StoppedNestTable>();
         for (var sync : ((ServeBlock.Inline) pipeline.serve()).sync()) {
             var node = syncNodeId(sync);
@@ -3302,6 +3307,10 @@ final class StoreBackedDagSource implements DagSource {
         }
         if (tables.size() != verified.keys().size()) throw ThreeLayerStorePort.refused();
         return Map.copyOf(tables);
+    }
+
+    private static boolean isNonUniqueSelection(TargetTable target) {
+        return target.matchFields() != null && !target.uniqueMatchKey();
     }
 
     private static SinkPreparationStore.Input stoppedInput(io.tapstate.spi.store.PipelineIntentScope scope,
@@ -3350,6 +3359,9 @@ final class StoreBackedDagSource implements DagSource {
             var old = before.remove(key);
             var next = after.remove(key);
             if (old == null || !previous.equals(old.input()) || next == null || !old.stream().equals(next.stream())) {
+                throw unverifiedSelection(scope.pipelineId(), key.nodeId(), key.target());
+            }
+            if (isNonUniqueSelection(old.target()) || isNonUniqueSelection(next.target())) {
                 throw unverifiedSelection(scope.pipelineId(), key.nodeId(), key.target());
             }
             requireRekey(previous, next.input());

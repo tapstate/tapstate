@@ -2722,6 +2722,320 @@ class JsOutputAnalysisTest {
         }
     }
 
+    @Test void destructuringFreeVarsShallowCopyMutationsRecordMetadataAndImageCoercionHooksAreSound() {
+        var richRow = Map.of(
+                "id", new Field(TapstateType.INT64, Presence.REQUIRED, Nulls.NON_NULL, null),
+                "vip", new Field(TapstateType.BOOLEAN, Presence.REQUIRED, Nulls.NON_NULL, null),
+                "name", new Field(TapstateType.STRING, Presence.REQUIRED, Nulls.NON_NULL, null),
+                "customer", new Field(TapstateType.MAP, Presence.REQUIRED, Nulls.NON_NULL, null),
+                "tags", new Field(TapstateType.ARRAY, Presence.REQUIRED, Nulls.NON_NULL, null),
+                "meta", new Field(TapstateType.MAP, Presence.REQUIRED, Nulls.NON_NULL, null)
+        );
+        var richOld = Map.of(
+                "id", new Field(TapstateType.INT64, Presence.REQUIRED, Nulls.NON_NULL, null),
+                "customer", new Field(TapstateType.MAP, Presence.REQUIRED, Nulls.NON_NULL, null)
+        );
+        var richEvent = new Event("u", richOld, richRow);
+
+        // 1. Destructuring defaults and computed keys in for-of, for-in, catch, var/const, and param patterns are free vars.
+        String forOfDefaultCapture = """
+                const KEY = 'vip';
+                function process(r) {
+                  let f;
+                  if (r.after) {
+                    const KEY = 'id';
+                    f = (img) => { for (const [k = KEY] of [[]]) { img[k] = 1; } };
+                  }
+                  if (r.after && f) f(r.after);
+                  return r;
+                }
+                """;
+        String forOfComputedKeyCapture = """
+                const KEY = 'vip';
+                function process(r) {
+                  let f;
+                  if (r.after) {
+                    const KEY = 'id';
+                    f = (img) => { for (const { [KEY]: k } of [{ id: 'id', vip: 'vip' }]) { img[k] = 1; } };
+                  }
+                  if (r.after && f) f(r.after);
+                  return r;
+                }
+                """;
+        String catchDestructureCapture = """
+                const KEY = 'vip';
+                function process(r) {
+                  let f;
+                  if (r.after) {
+                    const KEY = 'id';
+                    f = (img) => { try { throw {}; } catch ({ [KEY]: k = KEY }) { img[k] = 1; } };
+                  }
+                  if (r.after && f) f(r.after);
+                  return r;
+                }
+                """;
+        for (String shadowedPatternClosure : List.of(
+                forOfDefaultCapture,
+                forOfComputedKeyCapture,
+                catchDestructureCapture,
+                "const KEY='vip'; function process(r){ let f; if(r.after){ const KEY='id'; f=(img)=>{ for(let [k=KEY] in {'':1}){ img[k]=1; } }; } if(r.after && f) f(r.after); return r; }",
+                "const KEY='vip'; function process(r){ let f; if(r.after){ const KEY='id'; f=(img)=>{ try{ throw []; } catch([k=KEY]){ img[k]=1; } }; } if(r.after && f) f(r.after); return r; }",
+                "const KEY='vip'; function process(r){ let f; if(r.after){ const KEY='id'; f=(img)=>{ const [k=KEY]=[]; img[k]=1; }; } if(r.after && f) f(r.after); return r; }",
+                "const KEY='vip'; function process(r){ let f; if(r.after){ const KEY='id'; f=(img)=>{ const { [KEY]: k } = { id:'id', vip:'vip' }; img[k]=1; }; } if(r.after && f) f(r.after); return r; }",
+                "const KEY='vip'; function process(r){ let f; if(r.after){ const KEY='id'; f=(img)=>{ var [k=KEY]=[]; img[k]=1; }; } if(r.after && f) f(r.after); return r; }",
+                "const KEY='vip'; function process(r){ let f; if(r.after){ const KEY='id'; f=(img)=>{ function g(k=KEY){ img[k]=1; } g(); }; } if(r.after && f) f(r.after); return r; }"
+        )) {
+            assertRefused(shadowedPatternClosure, Diagnostic.UNSUPPORTED);
+            var derived = io.tapstate.core.dsl.JsNodeModel.derive(shadowedPatternClosure, ROW, OLD, JsOutputAnalysis::analyze);
+            assertThat(derived.complete()).isFalse();
+        }
+        String purePatternClosureScript = """
+                const TOP_KEY = 'tag';
+                function process(r) {
+                  let f;
+                  if (r.after) {
+                    f = (img) => {
+                      for (const [k = TOP_KEY] of [[]]) { img[k] = 1; }
+                      for (const [a, b = a] of [['tag2']]) { img[b] = 2; }
+                      try { throw []; } catch ([c = TOP_KEY]) { img.caught_c = c; }
+                    };
+                  }
+                  if (r.after && f) f(r.after);
+                  return r;
+                }
+                """;
+        var purePatternClosure = io.tapstate.core.dsl.JsNodeModel.derive(
+                purePatternClosureScript, ROW, OLD, JsOutputAnalysis::analyze);
+        assertThat(purePatternClosure.complete()).isTrue();
+        assertThat(purePatternClosure.retainedRowFields()).containsExactlyInAnyOrder("id", "vip");
+        assertThat(purePatternClosure.rows().fields()).containsKeys("tag", "tag2", "caught_c");
+
+        // 2. Shallow-copied nested containers drop retainedInput when the underlying nested container is mutated.
+        String shallowCopyMutatedAfter = """
+                function process(r) {
+                  if (!r.after) return null;
+                  const tmp = { ...r.after };
+                  r.after.customer.x = 1;
+                  return { ...r, after: tmp };
+                }
+                """;
+        var mutatedShallow = io.tapstate.core.dsl.JsNodeModel.derive(
+                shallowCopyMutatedAfter, richRow, richOld, JsOutputAnalysis::analyze);
+        assertThat(mutatedShallow.complete()).isTrue();
+        assertThat(mutatedShallow.retainedRowFields()).containsExactlyInAnyOrder("id", "vip", "name", "tags", "meta");
+        assertThat(mutatedShallow.rows().fields())
+                .containsEntry("customer", new Field(TapstateType.MAP, Presence.REQUIRED, Nulls.NON_NULL, null));
+
+        String shallowCopyFinallyMutated = """
+                function process(r) {
+                  if (!r.after) return null;
+                  const tmp = Object.assign({}, r.after);
+                  try {
+                    return { ...r, after: tmp };
+                  } finally {
+                    r.after.customer.x = 1;
+                  }
+                }
+                """;
+        for (String mutatedCopyScript : List.of(
+                shallowCopyFinallyMutated,
+                "function process(r){ if(!r.after) return null; const tmp = { ...r.after }; tmp.customer.x = 1; return { ...r, after: tmp }; }",
+                "function process(r){ if(!r.after) return null; const tmp = { ...r.after }; delete r.after.customer.x; return { ...r, after: tmp }; }",
+                "function process(r){ if(!r.after) return null; const tmp = { ...r.after }; Object.assign(r.after.customer, { x: 1 }); return { ...r, after: tmp }; }",
+                "function process(r){ if(!r.after) return null; const tmp = { ...r.after }; const tmp2 = { ...tmp }; if (r.after.vip) r.after.customer.x = 1; return { ...r, after: tmp2 }; }",
+                "function process(r){ if(!r.after) return null; const tmp = { ...r.after }; while (r.after.vip) { r.after.customer.x = 1; break; } return { ...r, after: tmp }; }"
+        )) {
+            var derived = io.tapstate.core.dsl.JsNodeModel.derive(
+                    mutatedCopyScript, richRow, richOld, JsOutputAnalysis::analyze);
+            assertThat(derived.complete()).isTrue();
+            assertThat(derived.retainedRowFields())
+                    .as("customer must not stay retained in: %s", mutatedCopyScript)
+                    .containsExactlyInAnyOrder("id", "vip", "name", "tags", "meta");
+        }
+        var mutatedTagsCopy = io.tapstate.core.dsl.JsNodeModel.derive("""
+                function process(r) {
+                  if (!r.after) return null;
+                  const tmp = { ...r.after };
+                  r.after.tags.push('a');
+                  return { ...r, after: tmp };
+                }
+                """, richRow, richOld, JsOutputAnalysis::analyze);
+        assertThat(mutatedTagsCopy.complete()).isTrue();
+        assertThat(mutatedTagsCopy.retainedRowFields()).containsExactlyInAnyOrder("id", "vip", "name", "customer", "meta");
+
+        var mutatedBeforeCopy = JsOutputAnalysis.analyze("""
+                function process(r) {
+                  if (!r.before) return r;
+                  const btmp = { ...r.before };
+                  r.before.customer.x = 1;
+                  return { ...r, before: btmp };
+                }
+                """, List.of(new Event("u",
+                Map.of("id", new Field(TapstateType.INT64, Presence.REQUIRED, Nulls.NON_NULL, new Slot(Role.BEFORE, "id")),
+                        "customer", new Field(TapstateType.MAP, Presence.REQUIRED, Nulls.NON_NULL, new Slot(Role.BEFORE, "customer"))),
+                Map.of("id", new Field(TapstateType.INT64, Presence.REQUIRED, Nulls.NON_NULL, new Slot(Role.AFTER, "id"))))))
+                .getFirst();
+        assertThat(mutatedBeforeCopy.diagnostic()).isNull();
+        assertThat(mutatedBeforeCopy.output().before().fields().get("customer").retainedInput()).isNull();
+        assertThat(mutatedBeforeCopy.output().before().fields().get("id").retainedInput()).isEqualTo(new Slot(Role.BEFORE, "id"));
+
+        var unmutatedShallow = io.tapstate.core.dsl.JsNodeModel.derive("""
+                function process(r) {
+                  if (!r.after) return null;
+                  const tmp = { ...r.after, note: 'ok' };
+                  return { ...r, after: tmp };
+                }
+                """, richRow, richOld, JsOutputAnalysis::analyze);
+        assertThat(unmutatedShallow.complete()).isTrue();
+        assertThat(unmutatedShallow.retainedRowFields())
+                .containsExactlyInAnyOrder("id", "vip", "name", "customer", "tags", "meta");
+
+        // 3. Non-verbatim record metadata expressions in value-position record copies (strict=false) execute side effects.
+        String recordCopyMetaSideEffect = """
+                function bump(rec) { rec.after.id = 0; return 1; }
+                function process(r) {
+                  if (!r.after) return null;
+                  const c = { ...r, ts: bump(r) };
+                  return r;
+                }
+                """;
+        for (String metaKey : List.of("ts", "op", "src", "schema")) {
+            String script = recordCopyMetaSideEffect.replace("ts: bump(r)", metaKey + ": bump(r)");
+            var derived = io.tapstate.core.dsl.JsNodeModel.derive(script, ROW, OLD, JsOutputAnalysis::analyze);
+            assertThat(derived.complete()).isTrue();
+            assertThat(derived.retainedRowFields())
+                    .as("metadata key %s side effect must drop retained id", metaKey)
+                    .containsExactlyInAnyOrder("vip");
+        }
+        var metaThrowCaught = io.tapstate.core.dsl.JsNodeModel.derive("""
+                function fail() { throw new Error('boom'); }
+                function process(r) {
+                  if (!r.after) return null;
+                  try {
+                    const c = { ...r, ts: fail() };
+                    r.after.never_reached = 1;
+                  } catch (e) {
+                    r.after.caught = true;
+                  }
+                  return r;
+                }
+                """, ROW, OLD, JsOutputAnalysis::analyze);
+        assertThat(metaThrowCaught.complete()).isTrue();
+        assertThat(metaThrowCaught.rows().fields())
+                .containsEntry("caught", new Field(TapstateType.BOOLEAN, Presence.REQUIRED, Nulls.NON_NULL, null))
+                .doesNotContainKey("never_reached");
+        assertRefused("function bump(rec){ rec.after.id = 0; return 1; } function process(r){ if(!r.after) return null; return { ...r, ts: bump(r) }; }",
+                Diagnostic.UNSUPPORTED);
+        var verbatimMetaCopy = io.tapstate.core.dsl.JsNodeModel.derive("""
+                function process(r) {
+                  if (!r.after) return null;
+                  const c = { ...r, ts: r.ts, op: r.op, src: null };
+                  return c;
+                }
+                """, ROW, OLD, JsOutputAnalysis::analyze);
+        assertThat(verbatimMetaCopy.complete()).isTrue();
+        assertThat(verbatimMetaCopy.retainedRowFields()).containsExactlyInAnyOrder("id", "vip");
+
+        // 4. Coercion hook writes are refused across row images, nested containers, record copies, and dynamic array keys.
+        String imageToStringHook = """
+                function process(r) {
+                  if (!r.after) return null;
+                  r.after.toString = () => { r.after.id = 0; return 'x'; };
+                  const s = String(r.after);
+                  r.after.label = s;
+                  return r;
+                }
+                """;
+        for (String coercionHookScript : List.of(
+                imageToStringHook,
+                "function process(r){ if(!r.after) return null; r.after.valueOf = () => { r.after.id = 0; return 1; }; r.after.n = Number(r.after); return r; }",
+                "function process(r){ if(!r.after) return null; r.after.toJSON = () => { r.after.id = 0; return {}; }; r.after.s = JSON.stringify(r.after); return r; }",
+                "function process(r){ if(!r.after) return null; r.after.toLocaleString = () => { r.after.id = 0; return 'x'; }; r.after.s = String(r.after); return r; }",
+                "function process(r){ if(!r.after) return null; r.after[r.after.name] = () => { r.after.id = 0; return 'x'; }; r.after.s = String(r.after); return r; }",
+                "function process(r){ if(!r.after) return null; r.after.cb = () => { r.after.id = 0; return 'x'; }; r.after.toString = r.after.cb; r.after.s = String(r.after); return r; }",
+                "function process(r){ if(!r.after) return null; const box = { cb: () => { r.after.id = 0; return 'x'; } }; r.after[r.after.name] = box; return r; }",
+                "function process(r){ if(!r.after) return null; Object.assign(r.after, { toString: () => { r.after.id = 0; return 'x'; } }); r.after.s = String(r.after); return r; }",
+                "function process(r){ if(!r.after) return null; const o = { cb: () => { r.after.id = 0; return 'x'; } }; Object.assign(r.after, o); r.after.toString = r.after.cb; r.after.s = String(r.after); return r; }",
+                "function process(r){ if(!r.after) return null; const o = {}; if (r.after.vip) o.cb = () => { r.after.id = 0; return 'x'; }; Object.assign(r.after, o); r.after.toString = r.after.cb; return r; }",
+                "function process(r){ if(!r.after) return null; const o = {}; if (r.after.vip) o.cb = 'safe'; r.after.cb = () => { r.after.id = 0; return 'x'; }; Object.assign(r.after, o); r.after.toString = r.after.cb; return r; }",
+                "function process(r){ if(!r.after) return null; r.after = { ...r.after, cb: () => { r.after.id = 0; return 'x'; } }; r.after.toString = r.after.cb; return r; }",
+                "function process(r){ if(!r.after) return null; const o = { cb: () => { r.after.id = 0; return 'x'; } }; if (r.after.vip) Object.assign(r.after, o); r.after.toString = r.after.cb; return r; }",
+                "function process(r){ if(!r.after) return null; r.after.customer.toString = () => { r.after.id = 0; return 'x'; }; r.after.s = String(r.after.customer); return r; }",
+                "function process(r){ if(!r.after) return null; r.after.customer.toJSON = () => { r.after.id = 0; return 'x'; }; r.after.s = JSON.stringify(r.after); return r; }",
+                "function process(r){ if(!r.after) return null; r.after.customer.cb = () => { r.after.id = 0; return 'x'; }; return r; }",
+                "function process(r){ if(!r.after) return null; const c = { ...r }; c.toString = () => { r.after.id = 0; return 'x'; }; r.after.s = String(c); return r; }",
+                "function process(r){ if(!r.after) return null; const c = { ...r, toString: () => { r.after.id = 0; return 'x'; } }; r.after.s = String(c); return r; }",
+                "function process(r){ if(!r.after) return null; const c = { ...r, ['to' + 'String']: () => { r.after.id = 0; return 'x'; } }; r.after.s = String(c); return r; }",
+                "function process(r){ if(!r.after) return null; const c = { ...r, [r.after.name]: () => { r.after.id = 0; return 'x'; } }; r.after.s = String(c); return r; }",
+                "function process(r){ if(!r.after) return null; const a = [1]; a[r.after.name] = () => { r.after.id = 0; return 'x'; }; r.after.s = String(a); return r; }"
+        )) {
+            assertRefused(coercionHookScript, richEvent, Diagnostic.UNSUPPORTED);
+            var derived = io.tapstate.core.dsl.JsNodeModel.derive(
+                    coercionHookScript, richRow, richOld, JsOutputAnalysis::analyze);
+            assertThat(derived.complete()).isFalse();
+        }
+        // Scalar data properties named like coercion hooks and numeric-index array function writes remain supported.
+        var safeScalarHooksAndIndexedFn = io.tapstate.core.dsl.JsNodeModel.derive("""
+                function process(r) {
+                  if (!r.after) return null;
+                  r.after.toString = 'plain';
+                  r.after.toJSON = 42;
+                  const fns = [];
+                  fns[0] = () => { r.after.id = 0; };
+                  return r;
+                }
+                """, richRow, richOld, JsOutputAnalysis::analyze);
+        assertThat(safeScalarHooksAndIndexedFn.complete()).isTrue();
+        assertThat(safeScalarHooksAndIndexedFn.retainedRowFields())
+                .containsExactlyInAnyOrder("id", "vip", "name", "customer", "tags", "meta");
+        assertThat(safeScalarHooksAndIndexedFn.rows().fields())
+                .containsEntry("toString", new Field(TapstateType.STRING, Presence.REQUIRED, Nulls.NON_NULL, null));
+
+        // Cross-check runtime behavior via StatelessTransforms.js.
+        var runtimeBasic = io.tapstate.core.event.Envelope.insert(1L, "t", Map.of("id", 7L, "vip", true), null);
+        try (var js = StatelessTransforms.js(forOfDefaultCapture)) {
+            assertThat(js.transform(runtimeBasic).getFirst().after()).containsEntry("id", 1L);
+        }
+        try (var js = StatelessTransforms.js(forOfComputedKeyCapture)) {
+            assertThat(js.transform(runtimeBasic).getFirst().after()).containsEntry("id", 1L);
+        }
+        try (var js = StatelessTransforms.js(catchDestructureCapture)) {
+            assertThat(js.transform(runtimeBasic).getFirst().after()).containsEntry("id", 1L);
+        }
+        try (var js = StatelessTransforms.js(purePatternClosureScript)) {
+            assertThat(js.transform(runtimeBasic).getFirst().after())
+                    .containsEntry("id", 7L).containsEntry("tag", 1L).containsEntry("tag2", 2L)
+                    .containsEntry("caught_c", "tag");
+        }
+        try (var js = StatelessTransforms.js(recordCopyMetaSideEffect)) {
+            assertThat(js.transform(runtimeBasic).getFirst().after()).containsEntry("id", 0L);
+        }
+        try (var js = StatelessTransforms.js(imageToStringHook)) {
+            assertThat(js.transform(runtimeBasic).getFirst().after())
+                    .containsEntry("id", 0L).containsEntry("label", "x");
+        }
+        var customerMap = new java.util.LinkedHashMap<String, Object>();
+        customerMap.put("tier", "gold");
+        var runtimeRich = io.tapstate.core.event.Envelope.insert(1L, "t",
+                Map.of("id", 7L, "vip", true, "name", "alice", "customer", customerMap,
+                        "tags", new java.util.ArrayList<>(List.of("init")), "meta", Map.of("k", 1)), null);
+        try (var js = StatelessTransforms.js(shallowCopyMutatedAfter)) {
+            @SuppressWarnings("unchecked")
+            var emittedCustomer = (Map<String, Object>) js.transform(runtimeRich).getFirst().after().get("customer");
+            assertThat(emittedCustomer).containsEntry("x", 1L);
+        }
+        var customerMap2 = new java.util.LinkedHashMap<String, Object>();
+        customerMap2.put("tier", "gold");
+        var runtimeRich2 = io.tapstate.core.event.Envelope.insert(1L, "t",
+                Map.of("id", 7L, "vip", true, "name", "alice", "customer", customerMap2,
+                        "tags", new java.util.ArrayList<>(List.of("init")), "meta", Map.of("k", 1)), null);
+        try (var js = StatelessTransforms.js(shallowCopyFinallyMutated)) {
+            @SuppressWarnings("unchecked")
+            var emittedCustomer = (Map<String, Object>) js.transform(runtimeRich2).getFirst().after().get("customer");
+            assertThat(emittedCustomer).containsEntry("x", 1L);
+        }
+    }
+
     private static void assertRefused(String script, Diagnostic expected) {
         assertRefused(script, UPDATE, expected);
     }

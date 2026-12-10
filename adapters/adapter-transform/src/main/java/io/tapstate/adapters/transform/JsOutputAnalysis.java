@@ -577,6 +577,7 @@ public final class JsOutputAnalysis {
         Shape before;
         Shape after;
         final Map<String, Binding> bindings = new HashMap<>();
+        final Set<Slot> mutatedNestedSlots = new HashSet<>();
         boolean ended;
         boolean broken;
         boolean continued;
@@ -694,6 +695,7 @@ public final class JsOutputAnalysis {
         var memo = new IdentityHashMap<Binding, Binding>();
         var next = new Path(copy(path.before, memo), copy(path.after, memo));
         path.bindings.forEach((name, binding) -> next.bindings.put(name, copyBinding(binding, memo)));
+        next.mutatedNestedSlots.addAll(path.mutatedNestedSlots);
         next.ended = path.ended;
         next.broken = path.broken;
         next.continued = path.continued;
@@ -788,6 +790,24 @@ public final class JsOutputAnalysis {
 
     private static boolean containsNestedAlias(Binding binding) {
         return anyReachable(binding, NestedFieldRef.class::isInstance);
+    }
+
+    private static boolean containsCoercionRisk(Binding binding) {
+        return anyReachable(binding, JsOutputAnalysis::isCoercionRisk);
+    }
+
+    private static boolean isTrackedImageAlias(Binding binding) {
+        return containsNestedAlias(binding) || containsCoercionRisk(binding);
+    }
+
+    private static void checkCoercionHookWrite(String key, Binding value) {
+        if (!isCoercionRisk(value)) return;
+        if (key == null) {
+            throw unsupported("dynamic function or ambiguous property on object");
+        }
+        if (COERCION_HOOKS.contains(key)) {
+            throw unsupported(ERR_COERCION_HOOK + key);
+        }
     }
 
     private static boolean containsForeignNestedAlias(Binding binding, String image, String rootField) {
@@ -903,6 +923,7 @@ public final class JsOutputAnalysis {
         var rightPaired = new IdentityHashMap<Binding, Binding>();
         target.before = joinShape(target.before, other.before, memo, leftPaired, rightPaired);
         target.after = joinShape(target.after, other.after, memo, leftPaired, rightPaired);
+        target.mutatedNestedSlots.addAll(other.mutatedNestedSlots);
         target.minEmissions = Math.min(target.minEmissions, other.minEmissions);
         target.maxEmissions = Math.max(target.maxEmissions, other.maxEmissions);
         target.returnValue = joinBinding(target.returnValue, other.returnValue, memo, leftPaired, rightPaired);
@@ -1189,6 +1210,7 @@ public final class JsOutputAnalysis {
                 && a.minEmissions == b.minEmissions && a.maxEmissions == b.maxEmissions
                 && bindingEquals(a.deferredReturn, b.deferredReturn, seen)
                 && shapeEquals(a.before, b.before, seen) && shapeEquals(a.after, b.after, seen)
+                && a.mutatedNestedSlots.equals(b.mutatedNestedSlots)
                 && bindingMapEquals(a.bindings, b.bindings, seen);
     }
 
@@ -1370,6 +1392,7 @@ public final class JsOutputAnalysis {
                     var target = cn.getDestructuringPattern() != null ? cn.getDestructuringPattern() : cn.getException();
                     if (target != null) collectPatternNames(target, excNames);
                     var bodyVisitor = excNames.isEmpty() ? this : freeVarVisitor(union(bound, excNames), free);
+                    if (cn.getDestructuringPattern() != null) cn.getDestructuringPattern().accept(bodyVisitor);
                     if (cn.getBody() != null) cn.getBody().accept(bodyVisitor);
                     return false;
                 }
@@ -1391,7 +1414,9 @@ public final class JsOutputAnalysis {
                         if (loop.getModify() != null) loop.getModify().accept(this);
                         var iterNames = new HashSet<String>();
                         collectPatternNames(loop.getInit(), iterNames);
-                        loop.getBody().accept(freeVarVisitor(union(bound, iterNames), free));
+                        var bodyVisitor = freeVarVisitor(union(bound, iterNames), free);
+                        loop.getInit().accept(bodyVisitor);
+                        loop.getBody().accept(bodyVisitor);
                         return false;
                     }
                     return true;
@@ -2212,6 +2237,8 @@ public final class JsOutputAnalysis {
         target.after = source.after;
         target.bindings.clear();
         target.bindings.putAll(source.bindings);
+        target.mutatedNestedSlots.clear();
+        target.mutatedNestedSlots.addAll(source.mutatedNestedSlots);
         target.minEmissions = source.minEmissions;
         target.maxEmissions = source.maxEmissions;
     }
@@ -2910,6 +2937,9 @@ public final class JsOutputAnalysis {
         if (containsForeignNestedAlias(value, nested.image(), nested.rootField())) {
             throw unsupported("storing cross-field nested reference inside a nested field");
         }
+        if (containsCoercionRisk(value)) {
+            throw unsupported("storing function or ambiguous reference inside a nested field");
+        }
     }
 
     private static boolean isOptional(BaseNode base) {
@@ -2988,6 +3018,7 @@ public final class JsOutputAnalysis {
         if (owner instanceof RecordCopyRef copyRef) {
             if (copyRef.frozen) throw unsupported("mutation of top-level constant object");
             if (prop == null) throw unsupported("dynamic property write on record copy");
+            checkCoercionHookWrite(prop, value);
             if (IMAGE_BEFORE.equals(prop)) {
                 copyRef.before = value;
             } else if (IMAGE_AFTER.equals(prop)) {
@@ -3002,27 +3033,29 @@ public final class JsOutputAnalysis {
             if (containsEventAlias(value)) {
                 throw unsupported(ERR_EVENT_ALIAS_IN_IMAGE);
             }
+            checkCoercionHookWrite(prop, value);
             if (prop == null) {
-                if (containsNestedAlias(value)) {
-                    throw unsupported("storing nested reference under dynamic image key");
+                if (isTrackedImageAlias(value)) {
+                    throw unsupported("storing nested or function reference under dynamic image key");
                 }
                 shape.invalidate();
             } else {
                 shape.put(prop, toAssignedField(value, path));
-                if (containsNestedAlias(value)) shape.aliases.put(prop, value);
+                if (isTrackedImageAlias(value)) shape.aliases.put(prop, value);
                 else shape.aliases.remove(prop);
             }
             return;
         }
         if (owner instanceof NestedFieldRef nested) {
             var shape = requireImage(nested.image(), path);
+            checkCoercionHookWrite(prop, value);
             checkNestedWriteValue(value, nested);
             var existing = shape.get(nested.rootField());
             if (existing == null && !shape.open) {
                 throw unsupported("property write on absent nested field: " + nested.rootField());
             }
             // Mutating a nested property updates only its enclosing top-level container field.
-            mutateNestedRoot(shape, nested.rootField(), existing);
+            mutateNestedRoot(path, shape, nested, existing);
             return;
         }
         if (owner instanceof ObjectShapeRef objRef) {
@@ -3035,6 +3068,7 @@ public final class JsOutputAnalysis {
             if (prop != null && parseArrayIndex(prop) < 0) {
                 throw unsupported("named property write on array: " + prop);
             }
+            checkCoercionHookWrite(prop, value);
             arrRef.definitelyEmpty = false;
             arrRef.elements = null;
             arrRef.elementAlias = joinArrayElement(arrRef.elementAlias, value);
@@ -3093,7 +3127,7 @@ public final class JsOutputAnalysis {
                 if (existing == null && !shape.open) {
                     throw unsupported("delete on absent nested field: " + nested.rootField());
                 }
-                mutateNestedRoot(shape, nested.rootField(), existing);
+                mutateNestedRoot(path, shape, nested, existing);
                 return;
             }
             if (owner instanceof ObjectShapeRef objRef) {
@@ -3111,12 +3145,33 @@ public final class JsOutputAnalysis {
         throw unsupported("delete outside a row image");
     }
 
-    private static void mutateNestedRoot(Shape shape, String rootField, Field existing) {
+    private static void mutateNestedRoot(Path path, Shape shape, NestedFieldRef nested, Field existing) {
+        path.mutatedNestedSlots.add(slotOf(nested.image(), nested.rootField()));
         var type = existing != null && CONTAINER_TYPES.contains(existing.type())
                 ? existing.type() : TapstateType.UNKNOWN;
         var presence = existing != null ? existing.presence() : Presence.CONDITIONAL;
         var nulls = existing != null ? existing.nulls() : Nulls.MAY_BE_NULL;
-        shape.put(rootField, new Field(type, presence, nulls, null));
+        shape.put(nested.rootField(), new Field(type, presence, nulls, null));
+    }
+
+    private static Slot slotOf(String image, String field) {
+        return new Slot(IMAGE_BEFORE.equals(image) ? Role.BEFORE : Role.AFTER, field);
+    }
+
+    private Shape stripMutatedSlots(Shape shape, Set<Slot> mutated) {
+        if (shape == null || mutated.isEmpty()) return shape;
+        var stripped = new LinkedHashMap<String, Field>();
+        boolean changed = false;
+        for (var entry : materialize(shape).entrySet()) {
+            var field = entry.getValue();
+            if (field.retainedInput() != null && mutated.contains(field.retainedInput())) {
+                stripped.put(entry.getKey(), new Field(field.type(), field.presence(), field.nulls(), null));
+                changed = true;
+            } else {
+                stripped.put(entry.getKey(), field);
+            }
+        }
+        return changed ? new Shape(Map.of(), stripped, shape.aliases, shape.open) : shape;
     }
 
     private Binding evalMemberRead(BaseNode base, Path path, Function fn) {
@@ -3313,7 +3368,9 @@ public final class JsOutputAnalysis {
         if (base instanceof AccessNode access) return access.getProperty();
         if (base instanceof IndexNode index) {
             var key = eval(index.getIndex(), path, fn);
-            return key instanceof ValueRef vr ? vr.stringValue() : null;
+            if (key instanceof ValueRef vr && vr.stringValue() != null) return vr.stringValue();
+            int idx = arrayIndexOf(key);
+            return idx >= 0 ? Integer.toString(idx) : null;
         }
         return null;
     }
@@ -3603,7 +3660,7 @@ public final class JsOutputAnalysis {
                 for (var src : sources) checkNestedWriteValue(src, nested);
                 var existing = shape.get(nested.rootField());
                 if (existing == null && !shape.open) throw unsupported("Object.assign on absent nested field");
-                mutateNestedRoot(shape, nested.rootField(), existing);
+                mutateNestedRoot(path, shape, nested, existing);
                 return target;
             }
             throw unsupported("Object.assign target is not an object");
@@ -3695,7 +3752,7 @@ public final class JsOutputAnalysis {
             Binding joined = joinBinding(refs.get(k), UNKNOWN_VAL);
             if (isImage) {
                 if (containsEventAlias(joined)) throw unsupported(ERR_EVENT_ALIAS_IN_IMAGE);
-                if (containsNestedAlias(joined)) refs.put(k, joined);
+                if (isTrackedImageAlias(joined)) refs.put(k, joined);
                 else refs.remove(k);
             } else if (isTrackedPropValue(joined)) {
                 refs.put(k, joined);
@@ -3712,7 +3769,7 @@ public final class JsOutputAnalysis {
                         incomingField.nulls() == Nulls.NULL_ONLY ? NullKind.NULL_OR_UNDEFINED : NullKind.NONE);
         if (incomingField.presence() == Presence.REQUIRED) {
             if (isImage) {
-                if (incomingRef != null && containsNestedAlias(incomingRef)) targetAliases.put(key, incomingRef);
+                if (incomingRef != null && isTrackedImageAlias(incomingRef)) targetAliases.put(key, incomingRef);
                 else targetAliases.remove(key);
             }
             if (targetRefs != null) {
@@ -3721,11 +3778,11 @@ public final class JsOutputAnalysis {
             }
             return;
         }
-        if (isImage && (targetAliases.containsKey(key) || (incomingRef != null && containsNestedAlias(incomingRef)))) {
+        if (isImage && (targetAliases.containsKey(key) || (incomingRef != null && isTrackedImageAlias(incomingRef)))) {
             Binding prev = targetAliases.getOrDefault(key, existingField == null ? UNDEFINED_VAL : UNKNOWN_VAL);
             Binding joined = joinBinding(prev, incomingBinding);
             if (containsEventAlias(joined)) throw unsupported(ERR_EVENT_ALIAS_IN_IMAGE);
-            if (containsNestedAlias(joined)) targetAliases.put(key, joined);
+            if (isTrackedImageAlias(joined)) targetAliases.put(key, joined);
             else targetAliases.remove(key);
         }
         if (targetRefs != null && (targetRefs.containsKey(key) || incomingRef != null)) {
@@ -3961,7 +4018,7 @@ public final class JsOutputAnalysis {
         if (receiver instanceof NestedFieldRef nested) {
             var shape = requireImage(nested.image(), path);
             for (var v : argVals) checkNestedWriteValue(v, nested);
-            mutateNestedRoot(shape, nested.rootField(), shape.get(nested.rootField()));
+            mutateNestedRoot(path, shape, nested, shape.get(nested.rootField()));
         } else if (receiver instanceof FreshArrayRef arr) {
             if (arr.frozen) throw unsupported("mutation of top-level constant array");
             if ("push".equals(method) && !hasSpread && arr.elements != null
@@ -4426,8 +4483,8 @@ public final class JsOutputAnalysis {
 
     private void emitDeferred(Binding deferred, Path path) {
         if (deferred instanceof RecordRef) {
-            before.add(path.before);
-            after.add(path.after);
+            before.add(stripMutatedSlots(path.before, path.mutatedNestedSlots));
+            after.add(stripMutatedSlots(path.after, path.mutatedNestedSlots));
         } else if (deferred instanceof RecordCopyRef copyRef && copyRef.validMetadata) {
             before.add(toImageShape(copyRef.before == null ? NULL_VAL : copyRef.before, path));
             after.add(toImageShape(copyRef.after == null ? NULL_VAL : copyRef.after, path));
@@ -4454,18 +4511,21 @@ public final class JsOutputAnalysis {
 
     private Shape toImageShape(Binding binding, Path path) {
         if (binding == null || isDefinitelyNullOrUndefined(binding, path)) return null;
-        if (binding instanceof ImageRef img && !img.maybeUndefined()) return path.image(img.image());
+        if (binding instanceof ImageRef img && !img.maybeUndefined()) {
+            return stripMutatedSlots(path.image(img.image()), path.mutatedNestedSlots);
+        }
         if (binding instanceof ObjectShapeRef objRef) {
             var aliases = new HashMap<String, Binding>(objRef.shape.aliases);
             for (var entry : objRef.refProps.entrySet()) {
                 if (containsEventAlias(entry.getValue())) {
                     throw unsupported(ERR_EVENT_ALIAS_IN_IMAGE);
                 }
-                if (containsNestedAlias(entry.getValue())) {
+                if (isTrackedImageAlias(entry.getValue())) {
                     aliases.put(entry.getKey(), entry.getValue());
                 }
             }
-            return new Shape(objRef.shape.base, new LinkedHashMap<>(objRef.shape.overlay), aliases, objRef.shape.open);
+            var shape = new Shape(objRef.shape.base, new LinkedHashMap<>(objRef.shape.overlay), aliases, objRef.shape.open);
+            return stripMutatedSlots(shape, path.mutatedNestedSlots);
         }
         throw unsupported("constructed image must be an object");
     }
@@ -4511,8 +4571,10 @@ public final class JsOutputAnalysis {
                     throw unsupported("accessor or __proto__ property");
                 } else if (property.isComputed()) {
                     if (strict) throw unsupported("computed, spread or accessor property");
-                    eval(property.getKey(), path, fn);
-                    eval(property.getValue(), path, fn);
+                    var keyVal = eval(property.getKey(), path, fn);
+                    var val = eval(property.getValue(), path, fn);
+                    String key = keyVal instanceof ValueRef kv ? kv.stringValue() : null;
+                    checkCoercionHookWrite(key, val);
                     pinnedBinding(path, recKey, RecordCopyRef.class).validMetadata = false;
                 } else {
                     String key = propertyName(property);
@@ -4526,10 +4588,12 @@ public final class JsOutputAnalysis {
                         var value = unwrap(property.getValue());
                         if (!nullLiteral(value) && !isVerbatimRecordMetadata(value, key, path)) {
                             if (strict) throw unsupported("computed record metadata");
+                            eval(property.getValue(), path, fn);
                             pinnedBinding(path, recKey, RecordCopyRef.class).validMetadata = false;
                         }
                     } else {
-                        eval(property.getValue(), path, fn);
+                        var val = eval(property.getValue(), path, fn);
+                        checkCoercionHookWrite(key, val);
                     }
                 }
             }
@@ -4541,16 +4605,13 @@ public final class JsOutputAnalysis {
 
     private void putObjectProperty(Shape shape, Map<String, Binding> refProps, String key, Binding valBinding,
             Path path, boolean invalidateOnDynamic) {
+        checkCoercionHookWrite(key, valBinding);
         if (key == null) {
-            if (isCoercionRisk(valBinding)) throw unsupported("dynamic function or ambiguous property on object");
             if (invalidateOnDynamic) shape.invalidate();
             else shape.dropRetainedAndOpen();
             widenOpenRefs(shape.aliases, refProps, false);
             if (isTrackedPropValue(valBinding)) refProps.put("*", AMBIGUOUS_REF);
             return;
-        }
-        if (COERCION_HOOKS.contains(key) && isCoercionRisk(valBinding)) {
-            throw unsupported(ERR_COERCION_HOOK + key);
         }
         shape.put(key, toAssignedField(valBinding, path));
         if (isTrackedPropValue(valBinding)) refProps.put(key, valBinding);

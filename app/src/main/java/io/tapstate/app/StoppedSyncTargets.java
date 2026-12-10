@@ -45,7 +45,7 @@ final class StoppedSyncTargets implements AutoCloseable {
         @Override public String toString() { return "StoppedSyncTarget[" + destination.previous().node() + "]"; }
 
         void requireIndexes(String pipeline, Runnable guard, ValidationMemberResources.Member resources) {
-            if (!initial.equals(destination.requireIndexes(connection, connector, guard, resources))) {
+            if (!initial.equals(destination.requireIndexes(pipeline, connection, connector, guard, resources))) {
                 throw StoreBackedDagSource.unverifiedSelection(pipeline, destination.previous().node(), destination.target().name());
             }
         }
@@ -119,9 +119,10 @@ final class StoppedSyncTargets implements AutoCloseable {
     }
 
     record Destination(StoppedKeyPairs.Identity previous, TargetTable target) {
-        TargetKeyConstraints requireIndexes(ConnectionConfig connection, ConnectorRef connector, Runnable guard,
-                ValidationMemberResources.Member resources) {
+        TargetKeyConstraints requireIndexes(String pipeline, ConnectionConfig connection, ConnectorRef connector,
+                Runnable guard, ValidationMemberResources.Member resources) {
             guard.run();
+            requireUniqueCandidate(pipeline);
             var budget = new ValidationLocalBudget.Amount(NativeValidationPdkRows.rowReadBytes(connector), 0, 1, 1);
             try (var reservation = resources.reserve(budget, 0)) {
                 var port = new PdkSinkPort(id -> connector).withCatalogFallback(MongoTargetCatalogProbe::read);
@@ -132,9 +133,23 @@ final class StoppedSyncTargets implements AutoCloseable {
                 var inspected = target.matchFields() != null ? target : new TargetTable(target.name(), target.fields(),
                         target.indexes(), target.unwindIdentity(), target.writeKey());
                 var facts = port.inspectTargetConstraints(config, Map.of(node, inspected)).get(node);
-                new SinkTarget(target.name(), previous.key(), true).requireSelectedKey(node, target.name(), facts);
-                new SinkTarget(target.name(), target.writeKey(), true).requireSelectedKey(node, target.name(), facts);
+                verifyUniqueIndexes(pipeline, facts);
                 return facts;
+            }
+        }
+
+        void verifyUniqueIndexes(String pipeline, TargetKeyConstraints facts) {
+            requireUniqueCandidate(pipeline);
+            var node = previous.node();
+            new SinkTarget(target.name(), previous.key(), SinkTarget.MatchMode.COORDINATED_UNIQUE)
+                    .requireSelectedKey(node, target.name(), facts);
+            new SinkTarget(target.name(), target.writeKey(), SinkTarget.MatchMode.COORDINATED_UNIQUE)
+                    .requireSelectedKey(node, target.name(), facts);
+        }
+
+        private void requireUniqueCandidate(String pipeline) {
+            if (target.matchFields() != null && !target.uniqueMatchKey()) {
+                throw StoreBackedDagSource.unverifiedSelection(pipeline, previous.node(), target.name());
             }
         }
 
@@ -167,7 +182,7 @@ final class StoppedSyncTargets implements AutoCloseable {
                 var hash = CanonicalHash.of(resource);
                 var target = destination.target();
                 var proposed = target.writeKey();
-                var facts = destination.requireIndexes(connection, connector, guard, resources);
+                var facts = destination.requireIndexes(pipeline.id(), connection, connector, guard, resources);
                 var identity = destination.comparisonIdentity(facts);
                 var fields = PdkValidationReads.targetIdentityFields(connector, StoppedKeyPairs.historyColumns(identity, proposed));
                 PdkValidationReads.Metadata metadata;

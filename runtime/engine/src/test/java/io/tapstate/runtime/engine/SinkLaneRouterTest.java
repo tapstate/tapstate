@@ -147,6 +147,19 @@ class SinkLaneRouterTest {
                 .isInstanceOfSatisfying(TapstateException.class,
                         error -> assertThat(error.code()).isEqualTo(EngineError.TARGET_KEY_ORDER_UNKNOWN));
 
+        // requireSelectedKey accepts only COORDINATED_UNIQUE targets, rejecting NON_UNIQUE/UNCOORDINATED/INFERRED even with a unique index.
+        var orderConstraints = new TargetKeyConstraints(List.of(List.of("order_no")), true, false,
+                Map.of("order_no", TapstateType.STRING), true);
+        new SinkTarget("orders", List.of("order_no"), SinkTarget.MatchMode.COORDINATED_UNIQUE)
+                .requireSelectedKey("copy", "orders", orderConstraints);
+        for (var mode : List.of(SinkTarget.MatchMode.NON_UNIQUE, SinkTarget.MatchMode.UNCOORDINATED_UNIQUE,
+                SinkTarget.MatchMode.INFERRED)) {
+            var rejectedTarget = new SinkTarget("orders", List.of("order_no"), mode);
+            assertThatThrownBy(() -> rejectedTarget.requireSelectedKey("copy", "orders", orderConstraints))
+                    .isInstanceOfSatisfying(TapstateException.class,
+                            error -> assertThat(error.code()).isEqualTo(EngineError.TARGET_KEY_ORDER_UNKNOWN));
+        }
+
         try (var f = fixture(mixedTargets, evidence, 16)) {
             var uncoordinatedMove = Envelope.update(1, "orders",
                     Map.of("order_no", "A"), Map.of("order_no", "B"), null);
