@@ -21,6 +21,11 @@
   <dependencies>
     <dependency>
       <groupId>io.tapstate</groupId>
+      <artifactId>mcp-core</artifactId>
+      <version>${revision}</version>
+    </dependency>
+    <dependency>
+      <groupId>io.tapstate</groupId>
       <artifactId>control-client</artifactId>
       <version>${revision}</version>
     </dependency>

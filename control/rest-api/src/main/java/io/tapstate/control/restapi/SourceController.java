@@ -1,5 +1,6 @@
 package io.tapstate.control.restapi;
 
+import io.tapstate.control.core.SchemaDiscoveryService;
 import io.tapstate.control.core.SchemaReport;
 import io.tapstate.control.core.SourceSchemaQueryService;
 import io.tapstate.control.core.SourceLogQueryService;
@@ -9,6 +10,7 @@ import io.tapstate.control.core.SourceError;
 import io.tapstate.control.core.SourceProjectionService;
 import io.tapstate.control.core.SourceView;
 import io.tapstate.core.common.TapstateException;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
@@ -34,13 +36,18 @@ class SourceController {
 
     private final SourceProjectionService sources;
     private final SourceSchemaQueryService schemas;
-    private final org.springframework.beans.factory.ObjectProvider<SourceLogQueryService> sharedLogs;
+    private final ObjectProvider<SourceLogQueryService> sharedLogs;
+    private final ObjectProvider<SchemaDiscoveryService> discovery;
 
-    SourceController(SourceProjectionService sources, SourceSchemaQueryService schemas,
-            org.springframework.beans.factory.ObjectProvider<SourceLogQueryService> sharedLogs) {
+    SourceController(
+            SourceProjectionService sources,
+            SourceSchemaQueryService schemas,
+            ObjectProvider<SourceLogQueryService> sharedLogs,
+            ObjectProvider<SchemaDiscoveryService> discovery) {
         this.sources = Objects.requireNonNull(sources, "sources");
         this.schemas = Objects.requireNonNull(schemas, "schemas");
         this.sharedLogs = Objects.requireNonNull(sharedLogs, "sharedLogs");
+        this.discovery = Objects.requireNonNull(discovery, "discovery");
     }
 
     @Verb("source.create")
@@ -73,6 +80,12 @@ class SourceController {
     @GetMapping("/sources/{id}/schema")
     ResponseEntity<SchemaReport> schema(@PathVariable("id") String id) {
         return ResponseEntity.of(schemas.find(id));
+    }
+
+    @Verb("source.discover-schema")
+    @PostMapping("/sources/{id}:discover-schema")
+    SchemaReport discoverSchema(@PathVariable("id") String id) {
+        return discovery.getObject().discoverSource(id, AuthenticatedCaller.subject());
     }
 
     @Verb("source.schema")

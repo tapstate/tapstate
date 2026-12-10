@@ -147,109 +147,123 @@ class HostedMcpAuthoringTest {
                 null));
     }
 
-    @Test
-    void listsProfilesAndCreatesSnapshotSourceWithoutSecretsOrOverwritingDuplicates() throws Exception {
-        HttpResponse<String> listed = callTool("source_profile_list", Map.of(), List.of("workload:read"), CLUSTER_A);
-        assertThat(listed.statusCode()).isEqualTo(200);
-        JsonNode profiles = structured(listed).path("items");
-        assertThat(profiles).hasSize(2);
-        assertThat(profiles.get(0).path("profileId").asText()).isEqualTo("pilot-mysql");
-        assertThat(profiles.get(0).path("connector").asText()).isEqualTo("mysql");
-        assertThat(profiles.get(0).path("mode").asText()).isEqualTo("snapshot");
-        assertThat(listed.body()).doesNotContain(SECRET_HOST, SECRET_PASSWORD);
+    private static Map<String, Object> mysqlConfig(String password) {
+        return Map.of(
+                "host", SECRET_HOST,
+                "port", 3306,
+                "database", "orders",
+                "username", "pilot",
+                "password", password);
+    }
 
-        // CDC mode is refused before dispatch.
-        HttpResponse<String> cdcRefused = callTool("source_create",
-                Map.of("id", "cdc_orders", "profileId", "pilot-mysql", "mode", "cdc"),
+    @Test
+    void createsSourcesDirectlyWithWebFormParametersWithoutSecretsOrOverwritingDuplicates() throws Exception {
+        // Legacy source_profile_list tool is permanently removed.
+        HttpResponse<String> legacyList = callTool("source_profile_list", Map.of(), List.of("workload:read"), CLUSTER_A);
+        assertThat(legacyList.statusCode()).isEqualTo(400);
+
+        // Legacy profileId parameter is rejected before dispatch.
+        HttpResponse<String> profileRefused = callTool("source_create",
+                Map.of("id", "legacy_orders", "profileId", "pilot-mysql"),
                 List.of("workload:read", "workload:write"), CLUSTER_A);
-        assertThat(cdcRefused.statusCode()).isEqualTo(200);
-        assertThat(isToolError(cdcRefused)).isTrue();
-        assertThat(cdcRefused.body()).doesNotContain(SECRET_HOST, SECRET_PASSWORD);
-        assertThat(artifacts.get("cdc_orders")).isEmpty();
+        assertThat(profileRefused.statusCode()).isEqualTo(200);
+        assertThat(isToolError(profileRefused)).isTrue();
+        assertThat(structured(profileRefused).path("code").asString()).isEqualTo(ControlError.MALFORMED_REQUEST.code());
+        assertThat(artifacts.get("legacy_orders")).isEmpty();
         assertThat(audits).isEmpty();
 
-        // Arbitrary settings overrides are refused before dispatch.
-        HttpResponse<String> overrideRefused = callTool("source_create",
-                Map.of("id", "override_orders", "profileId", "pilot-mysql",
-                        "config", Map.of("host", "attacker.example.test")),
+        // Direct Web-form Source creation supports CDC mode (not restricted to snapshot), stores credentials verbatim
+        // without expanding server env vars, and returns redacted config + configuredSecrets names only.
+        HttpResponse<String> createdCdc = callTool("source_create",
+                Map.of(
+                        "id", "cdc_orders",
+                        "connector", "mysql",
+                        "mode", "cdc",
+                        "metadata", Map.of("labels", Map.of("env", "prod"), "description", "CDC orders"),
+                        "config", mysqlConfig("${PATH}")),
                 List.of("workload:read", "workload:write"), CLUSTER_A);
-        assertThat(overrideRefused.statusCode()).isEqualTo(200);
-        assertThat(isToolError(overrideRefused)).isTrue();
-        assertThat(overrideRefused.body()).doesNotContain(SECRET_HOST, SECRET_PASSWORD);
-        assertThat(artifacts.get("override_orders")).isEmpty();
+        assertThat(createdCdc.statusCode()).isEqualTo(200);
+        assertThat(isToolError(createdCdc)).as(createdCdc.body()).isFalse();
+        JsonNode cdcResult = structured(createdCdc);
+        assertThat(cdcResult.path("id").asString()).isEqualTo("cdc_orders");
+        assertThat(cdcResult.path("connector").asString()).isEqualTo("mysql");
+        assertThat(cdcResult.path("mode").asString()).isEqualTo("cdc");
+        assertThat(cdcResult.path("metadata").path("description").asString()).isEqualTo("CDC orders");
+        assertThat(cdcResult.path("config").path("host").asString()).isEqualTo(SECRET_HOST);
+        assertThat(cdcResult.path("config").has("password")).isFalse();
+        assertThat(cdcResult.path("configuredSecrets").get(0).asString()).isEqualTo("password");
+        assertThat(cdcResult.has("profileId")).isFalse();
+        assertThat(createdCdc.body()).doesNotContain("${PATH}");
+        SourceResource storedCdc = (SourceResource) artifacts.get("cdc_orders").orElseThrow();
+        assertThat(storedCdc.mode()).isEqualTo(SourceMode.CDC);
+        assertThat(storedCdc.config()).containsEntry("password", "${PATH}");
 
-        // Defense in depth: even bypassing SDK schema validation, HostedMcpOperations refuses CDC and overrides.
-        var directAccess = application.getBean(HostedMcpAccess.class);
-        var writeRequest = new HostedMcpCredentialVerifier.VerifiedRequest(
-                "user-a", "org-a", CLUSTER_A, "direct-call",
-                java.util.Set.of("workload:read", "workload:write"), clock.instant().plusSeconds(20));
-        org.assertj.core.api.Assertions.assertThatThrownBy(() -> directAccess.execute(
-                writeRequest, io.tapstate.control.core.ControlOperations.SOURCE_CREATE,
-                Map.of("id", "cdc_direct", "profileId", "pilot-mysql", "mode", "cdc")))
-                .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class,
-                        err -> assertThat(err.code()).isEqualTo(ControlError.MALFORMED_REQUEST));
-        org.assertj.core.api.Assertions.assertThatThrownBy(() -> directAccess.execute(
-                writeRequest, io.tapstate.control.core.ControlOperations.SOURCE_CREATE,
-                Map.of("id", "override_direct", "profileId", "pilot-mysql",
-                        "config", Map.of("host", "attacker.example.test"))))
-                .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class,
-                        err -> assertThat(err.code()).isEqualTo(ControlError.MALFORMED_REQUEST));
-        assertThat(artifacts.get("cdc_direct")).isEmpty();
-        assertThat(artifacts.get("override_direct")).isEmpty();
-
-        // Valid profile-backed snapshot Source creation succeeds with credential-free response.
+        // Valid snapshot Source creation with user-supplied password returns a secret-redacted view.
         HttpResponse<String> created = callTool("source_create",
-                Map.of("id", "pilot_orders", "profileId", "pilot-mysql", "description", "Orders snapshot"),
+                Map.of(
+                        "id", "pilot_orders",
+                        "connector", "mysql",
+                        "mode", "snapshot",
+                        "metadata", Map.of("description", "Orders snapshot"),
+                        "config", mysqlConfig(SECRET_PASSWORD)),
                 List.of("workload:read", "workload:write"), CLUSTER_A);
         assertThat(created.statusCode()).isEqualTo(200);
-        assertThat(isToolError(created)).isFalse();
+        assertThat(isToolError(created)).as(created.body()).isFalse();
         JsonNode createdResult = structured(created);
-        assertThat(createdResult.path("id").asText()).isEqualTo("pilot_orders");
-        assertThat(createdResult.path("connector").asText()).isEqualTo("mysql");
-        assertThat(createdResult.path("mode").asText()).isEqualTo("snapshot");
-        assertThat(createdResult.path("profileId").asText()).isEqualTo("pilot-mysql");
-        assertThat(createdResult.path("contentHash").asText()).isNotBlank();
-        assertThat(createdResult.path("callId").asText()).isEqualTo("call-a");
-        assertThat(created.body()).doesNotContain(SECRET_HOST, SECRET_PASSWORD, "config");
+        assertThat(createdResult.path("id").asString()).isEqualTo("pilot_orders");
+        assertThat(createdResult.path("connector").asString()).isEqualTo("mysql");
+        assertThat(createdResult.path("mode").asString()).isEqualTo("snapshot");
+        assertThat(createdResult.path("config").has("password")).isFalse();
+        assertThat(createdResult.path("configuredSecrets").get(0).asString()).isEqualTo("password");
+        assertThat(createdResult.path("contentHash").asString()).isNotBlank();
+        assertThat(createdResult.path("callId").asString()).isEqualTo("call-a");
+        assertThat(created.body()).doesNotContain(SECRET_PASSWORD);
 
         SourceResource stored = (SourceResource) artifacts.get("pilot_orders").orElseThrow();
         String originalHash = CanonicalHash.of(stored);
         assertThat(stored.mode()).isEqualTo(SourceMode.SNAPSHOT);
         assertThat(stored.connector()).isEqualTo("mysql");
+        assertThat(stored.config()).containsEntry("password", SECRET_PASSWORD);
         assertThat(stored.metadata().description()).isEqualTo("Orders snapshot");
-        assertThat(audits).singleElement().satisfies(record -> {
+        assertThat(audits).hasSize(2);
+        assertThat(audits.get(1)).satisfies(record -> {
             assertThat(record.principal()).isEqualTo("user-a");
             assertThat(record.operationId()).isEqualTo("source.create");
             assertThat(record.resourceId()).isEqualTo("pilot_orders");
         });
 
-        // Duplicate ID preserves the existing artifact and its content hash.
+        // Duplicate ID preserves the existing artifact and its content hash without disclosing passwords.
         HttpResponse<String> duplicate = callTool("source_create",
-                Map.of("id", "pilot_orders", "profileId", "pilot-mysql", "description", "Overwrite attempt"),
+                Map.of(
+                        "id", "pilot_orders",
+                        "connector", "mysql",
+                        "metadata", Map.of("description", "Overwrite attempt"),
+                        "config", mysqlConfig(SECRET_PASSWORD)),
                 List.of("workload:read", "workload:write"), CLUSTER_A);
         assertThat(duplicate.statusCode()).isEqualTo(200);
         assertThat(isToolError(duplicate)).isTrue();
-        assertThat(structured(duplicate).path("code").asText()).isEqualTo(SourceError.ALREADY_EXISTS.code());
+        assertThat(structured(duplicate).path("code").asString()).isEqualTo(SourceError.ALREADY_EXISTS.code());
         assertThat(CanonicalHash.of(artifacts.get("pilot_orders").orElseThrow())).isEqualTo(originalHash);
-        assertThat(duplicate.body()).doesNotContain(SECRET_HOST, SECRET_PASSWORD);
+        assertThat(duplicate.body()).doesNotContain(SECRET_PASSWORD);
 
         // Pre-seeded Source is likewise preserved on duplicate ID.
         String seededHash = CanonicalHash.of(artifacts.get("existing_orders").orElseThrow());
         HttpResponse<String> duplicateSeeded = callTool("source_create",
-                Map.of("id", "existing_orders", "profileId", "pilot-mysql"),
+                Map.of("id", "existing_orders", "connector", "mysql", "config", mysqlConfig(SECRET_PASSWORD)),
                 List.of("workload:read", "workload:write"), CLUSTER_A);
         assertThat(isToolError(duplicateSeeded)).isTrue();
-        assertThat(structured(duplicateSeeded).path("code").asText()).isEqualTo(SourceError.ALREADY_EXISTS.code());
+        assertThat(structured(duplicateSeeded).path("code").asString()).isEqualTo(SourceError.ALREADY_EXISTS.code());
         assertThat(CanonicalHash.of(artifacts.get("existing_orders").orElseThrow())).isEqualTo(seededHash);
     }
 
     @Test
     void createsReadsEditsPreviewsAndPublishesDraftAsStoppedPipeline() throws Exception {
-        // 1. Create snapshot Source first so the Pipeline references a real Source.
+        // 1. Create Source directly with Web-form config so the Pipeline references a real Source.
         HttpResponse<String> createdSource = callTool("source_create",
-                Map.of("id", "crm_orders", "profileId", "pilot-mysql"),
+                Map.of("id", "crm_orders", "connector", "mysql", "mode", "snapshot",
+                        "config", mysqlConfig(SECRET_PASSWORD)),
                 List.of("workload:read", "workload:write"), CLUSTER_A);
-        assertThat(isToolError(createdSource)).isFalse();
+        assertThat(isToolError(createdSource)).as(createdSource.body()).isFalse();
 
         Map<String, Object> initialGraph = Map.of(
                 "nodes", List.of(
@@ -378,7 +392,7 @@ class HostedMcpAuthoringTest {
     void enforcesWriteScopeDeadlineAndInstanceBindingBeforeDurableDispatch() throws Exception {
         // Read-only grant gets 403 insufficient_scope and never touches storage or audit.
         HttpResponse<String> scopeDenied = callTool("source_create",
-                Map.of("id", "blocked_source", "profileId", "pilot-mysql"),
+                Map.of("id", "blocked_source", "connector", "mysql", "config", mysqlConfig(SECRET_PASSWORD)),
                 List.of("workload:read"), CLUSTER_A);
         assertThat(scopeDenied.statusCode()).isEqualTo(403);
         assertThat(scopeDenied.headers().firstValue("WWW-Authenticate"))
@@ -388,14 +402,16 @@ class HostedMcpAuthoringTest {
 
         // Wrong Cluster identity gets 401 and never touches storage.
         HttpResponse<String> wrongCluster = callTool("source_create",
-                Map.of("id", "wrong_cluster_source", "profileId", "pilot-mysql"),
+                Map.of("id", "wrong_cluster_source", "connector", "mysql", "config", mysqlConfig(SECRET_PASSWORD)),
                 List.of("workload:read", "workload:write"), CLUSTER_B);
         assertThat(wrongCluster.statusCode()).isEqualTo(401);
         assertThat(artifacts.get("wrong_cluster_source")).isEmpty();
 
         // Tampered request body bytes with signature from original body get 401.
-        byte[] signedBody = requestBody("source_create", Map.of("id", "orig", "profileId", "pilot-mysql"));
-        byte[] tamperedBody = requestBody("source_create", Map.of("id", "tampered", "profileId", "pilot-mysql"));
+        byte[] signedBody = requestBody("source_create",
+                Map.of("id", "orig", "connector", "mysql", "config", mysqlConfig(SECRET_PASSWORD)));
+        byte[] tamperedBody = requestBody("source_create",
+                Map.of("id", "tampered", "connector", "mysql", "config", mysqlConfig(SECRET_PASSWORD)));
         String tokenForOrig = credential(signedBody, "tools/call", "source_create",
                 List.of("workload:read", "workload:write"), CLUSTER_A);
         HttpResponse<String> tampered = post(tamperedBody, tokenForOrig);
@@ -405,11 +421,11 @@ class HostedMcpAuthoringTest {
         // Pause a valid write right before durable dispatch until its signed deadline passes -> cannot start.
         beforeWriteHook.set(() -> clock.set(BASE_TIME.plusSeconds(25)));
         HttpResponse<String> expiredAtDispatch = callTool("source_create",
-                Map.of("id", "late_source", "profileId", "pilot-mysql"),
+                Map.of("id", "late_source", "connector", "mysql", "config", mysqlConfig(SECRET_PASSWORD)),
                 List.of("workload:read", "workload:write"), CLUSTER_A);
         assertThat(expiredAtDispatch.statusCode()).isEqualTo(200);
         assertThat(isToolError(expiredAtDispatch)).isTrue();
-        assertThat(structured(expiredAtDispatch).path("code").asText())
+        assertThat(structured(expiredAtDispatch).path("code").asString())
                 .isEqualTo(ControlError.UNAUTHENTICATED.code());
         assertThat(artifacts.get("late_source")).isEmpty();
         assertThat(audits).isEmpty();
@@ -418,7 +434,8 @@ class HostedMcpAuthoringTest {
         // while keeping the local dispatch deadline bounded to the token TTL.
         clock.set(BASE_TIME);
         beforeWriteHook.set(() -> { });
-        byte[] skewedBody = requestBody("source_create", Map.of("id", "skewed_source", "profileId", "pilot-mysql"));
+        byte[] skewedBody = requestBody("source_create",
+                Map.of("id", "skewed_source", "connector", "mysql", "config", mysqlConfig(SECRET_PASSWORD)));
         String skewedToken = credential(skewedBody, "tools/call", "source_create",
                 List.of("workload:read", "workload:write"), CLUSTER_A,
                 claims -> claims.issueTime(Date.from(clock.instant().minusSeconds(40)))
@@ -432,7 +449,7 @@ class HostedMcpAuthoringTest {
         clock.set(BASE_TIME);
         beforeWriteHook.set(() -> clock.set(BASE_TIME.plusSeconds(21)));
         byte[] stalledSkewedBody = requestBody("source_create",
-                Map.of("id", "stalled_skewed_source", "profileId", "pilot-mysql"));
+                Map.of("id", "stalled_skewed_source", "connector", "mysql", "config", mysqlConfig(SECRET_PASSWORD)));
         String stalledSkewedToken = credential(stalledSkewedBody, "tools/call", "source_create",
                 List.of("workload:read", "workload:write"), CLUSTER_A,
                 claims -> claims.issueTime(Date.from(clock.instant().plusSeconds(5)))
@@ -440,7 +457,7 @@ class HostedMcpAuthoringTest {
         HttpResponse<String> stalledSkewed = post(stalledSkewedBody, stalledSkewedToken);
         assertThat(stalledSkewed.statusCode()).isEqualTo(200);
         assertThat(isToolError(stalledSkewed)).isTrue();
-        assertThat(structured(stalledSkewed).path("code").asText())
+        assertThat(structured(stalledSkewed).path("code").asString())
                 .isEqualTo(ControlError.UNAUTHENTICATED.code());
         assertThat(artifacts.get("stalled_skewed_source")).isEmpty();
 
@@ -448,7 +465,7 @@ class HostedMcpAuthoringTest {
         clock.set(BASE_TIME);
         beforeWriteHook.set(() -> clock.set(BASE_TIME.plusSeconds(21)));
         byte[] stalledPastBody = requestBody("source_create",
-                Map.of("id", "stalled_past_skewed_source", "profileId", "pilot-mysql"));
+                Map.of("id", "stalled_past_skewed_source", "connector", "mysql", "config", mysqlConfig(SECRET_PASSWORD)));
         String stalledPastToken = credential(stalledPastBody, "tools/call", "source_create",
                 List.of("workload:read", "workload:write"), CLUSTER_A,
                 claims -> claims.issueTime(Date.from(clock.instant().minusSeconds(40)))
@@ -456,7 +473,7 @@ class HostedMcpAuthoringTest {
         HttpResponse<String> stalledPast = post(stalledPastBody, stalledPastToken);
         assertThat(stalledPast.statusCode()).isEqualTo(200);
         assertThat(isToolError(stalledPast)).isTrue();
-        assertThat(structured(stalledPast).path("code").asText())
+        assertThat(structured(stalledPast).path("code").asString())
                 .isEqualTo(ControlError.UNAUTHENTICATED.code());
         assertThat(artifacts.get("stalled_past_skewed_source")).isEmpty();
     }
@@ -547,9 +564,14 @@ class HostedMcpAuthoringTest {
                 java.util.Set.of("workload:read"), clock.instant().plusSeconds(20));
 
         assertRefused(directAccess, readReq, io.tapstate.control.core.ControlOperations.SOURCE_CREATE,
-                Map.of("id", "s", "profileId", "pilot-mysql"), ControlError.FORBIDDEN);
+                Map.of("id", "s", "connector", "mysql", "config", mysqlConfig(SECRET_PASSWORD)), ControlError.FORBIDDEN);
         assertRefused(directAccess, writeReq, io.tapstate.control.core.ControlOperations.SOURCE_CREATE,
-                Map.of("id", "s", "profileId", "missing-profile"), ControlError.MALFORMED_REQUEST);
+                Map.of("id", "s", "profileId", "legacy-profile"), ControlError.MALFORMED_REQUEST);
+        assertRefused(directAccess, writeReq, io.tapstate.control.core.ControlOperations.SOURCE_CREATE,
+                Map.of("id", "s", "connector", "mysql", "config", "not-an-object"), ControlError.MALFORMED_REQUEST);
+        assertRefused(directAccess, writeReq, io.tapstate.control.core.ControlOperations.SOURCE_CREATE,
+                Map.of("id", "s", "connector", "mysql", "config", mysqlConfig(SECRET_PASSWORD), "mode", "invalid"),
+                ControlError.MALFORMED_REQUEST);
         assertRefused(directAccess, readReq, io.tapstate.control.core.ControlOperations.SOURCE_LIST,
                 Map.of("extra", 1), ControlError.MALFORMED_REQUEST);
         assertRefused(directAccess, readReq, io.tapstate.control.core.ControlOperations.SOURCE_LIST,
@@ -619,26 +641,6 @@ class HostedMcpAuthoringTest {
                 Map.of("pipelineId", "valid_or_on", "expectedRevision", Long.MAX_VALUE, "mode", "wizard",
                         "wizard", Map.of()),
                 PipelineDraftError.REVISION_CONFLICT);
-
-        var nestedProfile = new HostedMcpSourceProfile("nested-db", "mysql",
-                Map.of("nested", Map.of("k", "v"), "items", List.of("a", "b")), "   ");
-        assertThat(nestedProfile.description()).isNull();
-        assertThat(HostedMcpSourceProfiles.empty().isEmpty()).isTrue();
-        assertThat(HostedMcpSourceProfiles.empty().find(null)).isEmpty();
-        assertThat(HostedMcpSourceProfiles.of(List.of()).isEmpty()).isTrue();
-        org.assertj.core.api.Assertions.assertThatThrownBy(() ->
-                new HostedMcpSourceProfile("BAD_UPPER", "mysql", Map.of("host", "h"), null))
-                .isInstanceOf(IllegalArgumentException.class);
-        org.assertj.core.api.Assertions.assertThatThrownBy(() ->
-                new HostedMcpSourceProfile("empty-cfg", "mysql", Map.of(), null))
-                .isInstanceOf(IllegalArgumentException.class);
-        org.assertj.core.api.Assertions.assertThatThrownBy(() ->
-                HostedMcpSourceProfiles.of(List.of(nestedProfile, nestedProfile)))
-                .isInstanceOf(IllegalArgumentException.class);
-        org.assertj.core.api.Assertions.assertThatThrownBy(() ->
-                HostedMcpSourceProfiles.of(java.util.Arrays.asList(nestedProfile, null)))
-                .isInstanceOf(NullPointerException.class)
-                .hasMessage("profile");
     }
 
     @Test
@@ -666,65 +668,107 @@ class HostedMcpAuthoringTest {
     }
 
     @Test
-    void readsAndUpdatesSnapshotSourcesWithTableSelectorsAndOptimisticLocking() throws Exception {
+    void readsAndUpdatesSourcesWithWebFormConfigSecretPreservationClearSecretsAndOptimisticLocking() throws Exception {
         var scopes = List.of("workload:read", "workload:write");
         var createdResp = callTool("source_create", Map.of(
                 "id", "adjustable_orders",
-                "profileId", "pilot-mysql",
-                "description", "Initial orders",
+                "connector", "mysql",
+                "mode", "snapshot",
+                "metadata", Map.of("description", "Initial orders"),
+                "config", mysqlConfig(SECRET_PASSWORD),
                 "tables", List.of(
                         Map.of("type", "literal", "name", "orders"),
                         Map.of("type", "regex", "pattern", "audit_.*"))),
                 scopes, CLUSTER_A);
         assertThat(isToolError(createdResp)).as(createdResp.body()).isFalse();
-        assertThat(createdResp.body()).doesNotContain(SECRET_HOST, SECRET_PASSWORD, "config");
-        String hashV1 = structured(createdResp).path("contentHash").asString();
+        assertThat(createdResp.body()).doesNotContain(SECRET_PASSWORD);
+        JsonNode created = structured(createdResp);
+        assertThat(created.path("config").path("host").asString()).isEqualTo(SECRET_HOST);
+        assertThat(created.path("config").has("password")).isFalse();
+        assertThat(created.path("configuredSecrets").get(0).asString()).isEqualTo("password");
+        String hashV1 = created.path("contentHash").asString();
         assertThat(hashV1).isNotBlank();
 
         var fetchedResp = callTool("source_get", Map.of("id", "adjustable_orders"),
                 List.of("workload:read"), CLUSTER_A);
         assertThat(isToolError(fetchedResp)).as(fetchedResp.body()).isFalse();
-        assertThat(fetchedResp.body()).doesNotContain(SECRET_HOST, SECRET_PASSWORD, "config");
+        assertThat(fetchedResp.body()).doesNotContain(SECRET_PASSWORD);
         JsonNode fetched = structured(fetchedResp);
         assertThat(fetched.path("contentHash").asString()).isEqualTo(hashV1);
+        assertThat(fetched.path("config").has("password")).isFalse();
+        assertThat(fetched.path("configuredSecrets").get(0).asString()).isEqualTo("password");
         assertThat(fetched.path("tables")).hasSize(2);
 
+        // Partial update (metadata + tables + mode -> cdc) preserves stored config & password.
         var updatedArgs = new LinkedHashMap<String, Object>();
         updatedArgs.put("id", "adjustable_orders");
         updatedArgs.put("expectedContentHash", hashV1);
-        updatedArgs.put("description", "Refined orders");
+        updatedArgs.put("mode", "cdc");
+        updatedArgs.put("metadata", Map.of("description", "Refined orders"));
         updatedArgs.put("tables", List.of(Map.of(
                 "type", "spec", "name", "orders", "filter", "status = 'PAID'", "pk", List.of("id"))));
         var updatedResp = callTool("source_update", updatedArgs, scopes, CLUSTER_A);
         assertThat(isToolError(updatedResp)).as(updatedResp.body()).isFalse();
-        assertThat(updatedResp.body()).doesNotContain(SECRET_HOST, SECRET_PASSWORD, "config");
+        assertThat(updatedResp.body()).doesNotContain(SECRET_PASSWORD);
         JsonNode updated = structured(updatedResp);
         String hashV2 = updated.path("contentHash").asString();
         assertThat(hashV2).isNotBlank().isNotEqualTo(hashV1);
-        assertThat(updated.path("description").asString()).isEqualTo("Refined orders");
+        assertThat(updated.path("mode").asString()).isEqualTo("cdc");
+        assertThat(updated.path("metadata").path("description").asString()).isEqualTo("Refined orders");
         assertThat(updated.path("tables").get(0).path("filter").asString()).isEqualTo("status = 'PAID'");
 
         SourceResource stored = (SourceResource) artifacts.get("adjustable_orders").orElseThrow();
+        assertThat(stored.mode()).isEqualTo(SourceMode.CDC);
         assertThat(stored.config()).containsEntry("password", SECRET_PASSWORD).containsEntry("host", SECRET_HOST);
 
+        // Stale expectedContentHash is refused with VERSION_CONFLICT.
         var staleResp = callTool("source_update", Map.of(
-                "id", "adjustable_orders", "expectedContentHash", hashV1, "description", "Stale"),
+                "id", "adjustable_orders", "expectedContentHash", hashV1,
+                "metadata", Map.of("description", "Stale")),
                 scopes, CLUSTER_A);
         assertThat(isToolError(staleResp)).isTrue();
         assertThat(structured(staleResp).path("code").asString()).isEqualTo(SourceError.VERSION_CONFLICT.code());
 
-        var switchedArgs = new LinkedHashMap<String, Object>();
-        switchedArgs.put("id", "adjustable_orders");
-        switchedArgs.put("expectedContentHash", hashV2);
-        switchedArgs.put("profileId", "replica-mysql");
-        switchedArgs.put("description", null);
-        switchedArgs.put("tables", null);
-        var switchedResp = callTool("source_update", switchedArgs, scopes, CLUSTER_A);
-        assertThat(isToolError(switchedResp)).as(switchedResp.body()).isFalse();
-        JsonNode switched = structured(switchedResp);
-        assertThat(switched.path("profileId").asString()).isEqualTo("replica-mysql");
-        assertThat(switched.has("description")).isFalse();
-        assertThat(switched.has("tables")).isFalse();
+        // Direct config update with rotated password and cleared metadata/tables succeeds without leaking new secret.
+        String rotatedPassword = "rotated-secret-password";
+        var rotatedArgs = new LinkedHashMap<String, Object>();
+        rotatedArgs.put("id", "adjustable_orders");
+        rotatedArgs.put("expectedContentHash", hashV2);
+        rotatedArgs.put("config", Map.of("host", "replica.internal", "port", 3307,
+                "database", "orders_ro", "username", "pilot", "password", rotatedPassword));
+        rotatedArgs.put("metadata", null);
+        rotatedArgs.put("tables", null);
+        var rotatedResp = callTool("source_update", rotatedArgs, scopes, CLUSTER_A);
+        assertThat(isToolError(rotatedResp)).as(rotatedResp.body()).isFalse();
+        assertThat(rotatedResp.body()).doesNotContain(SECRET_PASSWORD, rotatedPassword);
+        JsonNode rotated = structured(rotatedResp);
+        assertThat(rotated.path("config").path("host").asString()).isEqualTo("replica.internal");
+        assertThat(rotated.path("config").has("password")).isFalse();
+        assertThat(rotated.has("metadata")).isFalse();
+        assertThat(rotated.has("tables")).isFalse();
+        SourceResource rotatedStored = (SourceResource) artifacts.get("adjustable_orders").orElseThrow();
+        assertThat(rotatedStored.config()).containsEntry("password", rotatedPassword)
+                .containsEntry("host", "replica.internal");
+
+        // AWS RDS MySQL supports clearing optional password via clearSecrets.
+        var rdsCreated = callTool("source_create", Map.of(
+                "id", "rds_orders",
+                "connector", "aws-rds-mysql",
+                "config", Map.of("host", "rds.internal", "port", 3306, "database", "orders",
+                        "username", "reader", "password", SECRET_PASSWORD)),
+                scopes, CLUSTER_A);
+        assertThat(isToolError(rdsCreated)).as(rdsCreated.body()).isFalse();
+        assertThat(rdsCreated.body()).doesNotContain(SECRET_PASSWORD);
+        String rdsHash = structured(rdsCreated).path("contentHash").asString();
+        var rdsCleared = callTool("source_update", Map.of(
+                "id", "rds_orders",
+                "expectedContentHash", rdsHash,
+                "clearSecrets", List.of("password")),
+                scopes, CLUSTER_A);
+        assertThat(isToolError(rdsCleared)).as(rdsCleared.body()).isFalse();
+        assertThat(structured(rdsCleared).path("configuredSecrets")).isEmpty();
+        assertThat(((SourceResource) artifacts.get("rds_orders").orElseThrow()).config())
+                .doesNotContainKey("password");
 
         // Metadata-only update on a MongoDB alias Source preserves its stored credentialed URI without leaking it.
         String mongoUri = "mongodb://pilot:" + SECRET_PASSWORD + "@" + SECRET_HOST + ":27017/orders";
@@ -733,13 +777,206 @@ class HostedMcpAuthoringTest {
                 SourceMode.SNAPSHOT, null, null, null));
         String mongoHash = CanonicalHash.of(artifacts.get("aliyun_mongo_orders").orElseThrow());
         var mongoUpdated = callTool("source_update", Map.of(
-                "id", "aliyun_mongo_orders", "expectedContentHash", mongoHash, "description", "After"),
+                "id", "aliyun_mongo_orders", "expectedContentHash", mongoHash,
+                "metadata", Map.of("description", "After")),
                 scopes, CLUSTER_A);
         assertThat(isToolError(mongoUpdated)).as(mongoUpdated.body()).isFalse();
-        assertThat(mongoUpdated.body()).doesNotContain(SECRET_HOST, SECRET_PASSWORD, "uri");
+        assertThat(mongoUpdated.body()).doesNotContain(SECRET_PASSWORD);
+        assertThat(structured(mongoUpdated).path("config").path("uri").asString())
+                .isEqualTo("mongodb://<redacted>@" + SECRET_HOST + ":27017/orders");
         SourceResource updatedMongo = (SourceResource) artifacts.get("aliyun_mongo_orders").orElseThrow();
         assertThat(updatedMongo.metadata().description()).isEqualTo("After");
         assertThat(updatedMongo.config()).containsEntry("uri", mongoUri);
+    }
+
+    @Test
+    void rejectsConnectorChangeWithoutConfigWhilePreservingSecretsOnSameConnectorUpdate() throws Exception {
+        var scopes = List.of("workload:read", "workload:write");
+        var createdResp = callTool("source_create", Map.of(
+                "id", "connector_guard_orders",
+                "connector", "mysql",
+                "mode", "snapshot",
+                "config", mysqlConfig(SECRET_PASSWORD)),
+                scopes, CLUSTER_A);
+        assertThat(isToolError(createdResp)).as(createdResp.body()).isFalse();
+        String hashV1 = structured(createdResp).path("contentHash").asString();
+
+        // Changing connector without supplying config is rejected and leaves stored source and password intact.
+        var rejectedResp = callTool("source_update", Map.of(
+                "id", "connector_guard_orders",
+                "expectedContentHash", hashV1,
+                "connector", "aws-rds-mysql"),
+                scopes, CLUSTER_A);
+        assertThat(isToolError(rejectedResp)).as(rejectedResp.body()).isTrue();
+        assertThat(structured(rejectedResp).path("code").asString()).isEqualTo(ControlError.MALFORMED_REQUEST.code());
+        assertThat(rejectedResp.body()).doesNotContain(SECRET_PASSWORD);
+        SourceResource unchanged = (SourceResource) artifacts.get("connector_guard_orders").orElseThrow();
+        assertThat(unchanged.connector()).isEqualTo("mysql");
+        assertThat(unchanged.config()).containsEntry("password", SECRET_PASSWORD).containsEntry("host", SECRET_HOST);
+        assertThat(CanonicalHash.of(unchanged)).isEqualTo(hashV1);
+
+        // Passing the same connector without config still succeeds and preserves stored config and secrets.
+        var sameConnectorResp = callTool("source_update", Map.of(
+                "id", "connector_guard_orders",
+                "expectedContentHash", hashV1,
+                "connector", "mysql",
+                "metadata", Map.of("description", "Same connector update")),
+                scopes, CLUSTER_A);
+        assertThat(isToolError(sameConnectorResp)).as(sameConnectorResp.body()).isFalse();
+        assertThat(sameConnectorResp.body()).doesNotContain(SECRET_PASSWORD);
+        JsonNode sameConnectorBody = structured(sameConnectorResp);
+        String hashV2 = sameConnectorBody.path("contentHash").asString();
+        assertThat(sameConnectorBody.path("configuredSecrets").get(0).asString()).isEqualTo("password");
+        SourceResource afterSameConnector = (SourceResource) artifacts.get("connector_guard_orders").orElseThrow();
+        assertThat(afterSameConnector.connector()).isEqualTo("mysql");
+        assertThat(afterSameConnector.metadata().description()).isEqualTo("Same connector update");
+        assertThat(afterSameConnector.config()).containsEntry("password", SECRET_PASSWORD)
+                .containsEntry("host", SECRET_HOST);
+
+        // Changing connector WITH explicit config succeeds and replaces connector and config cleanly.
+        String rdsPassword = "rds-explicit-password";
+        var explicitChangeResp = callTool("source_update", Map.of(
+                "id", "connector_guard_orders",
+                "expectedContentHash", hashV2,
+                "connector", "aws-rds-mysql",
+                "config", Map.of("host", "rds.internal", "port", 3306, "database", "orders",
+                        "username", "reader", "password", rdsPassword)),
+                scopes, CLUSTER_A);
+        assertThat(isToolError(explicitChangeResp)).as(explicitChangeResp.body()).isFalse();
+        assertThat(explicitChangeResp.body()).doesNotContain(SECRET_PASSWORD, rdsPassword);
+        SourceResource afterExplicitChange = (SourceResource) artifacts.get("connector_guard_orders").orElseThrow();
+        assertThat(afterExplicitChange.connector()).isEqualTo("aws-rds-mysql");
+        assertThat(afterExplicitChange.config()).containsEntry("host", "rds.internal")
+                .containsEntry("password", rdsPassword);
+
+        // Direct operation check verifies sources.replace is never called when connector changes without config.
+        SourceProjectionService mockSources = org.mockito.Mockito.mock(SourceProjectionService.class);
+        org.mockito.Mockito.when(mockSources.get("guarded_src")).thenReturn(new io.tapstate.control.core.SourceView(
+                "guarded_src", null, "mysql", Map.of("host", SECRET_HOST), List.of("password"),
+                "snapshot", null, Map.of(), null, null, "hash-guard"));
+        HostedMcpOperations directOps = new HostedMcpOperations(mockSources, null, null,
+                new AuditGate(record -> { }, clock), clock);
+        var writeReq = new HostedMcpCredentialVerifier.VerifiedRequest(
+                "user-a", "org-a", CLUSTER_A, "call-connector-guard",
+                java.util.Set.of("workload:read", "workload:write"), clock.instant().plusSeconds(20));
+        assertRefused(directOps, writeReq, io.tapstate.control.core.ControlOperations.SOURCE_UPDATE,
+                Map.of("id", "guarded_src", "expectedContentHash", "hash-guard", "connector", "aws-rds-mysql"),
+                ControlError.MALFORMED_REQUEST);
+        org.mockito.Mockito.verify(mockSources, org.mockito.Mockito.never())
+                .replace(org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any(),
+                        org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any());
+    }
+
+    @Test
+    void mergesPartialNestedMetadataFieldsAndAllowsExplicitClearing() throws Exception {
+        var scopes = List.of("workload:read", "workload:write");
+        var createdResp = callTool("source_create", Map.of(
+                "id", "metadata_merge_orders",
+                "connector", "mysql",
+                "mode", "snapshot",
+                "metadata", Map.of("labels", Map.of("team", "sales"), "description", "old"),
+                "config", mysqlConfig(SECRET_PASSWORD)),
+                scopes, CLUSTER_A);
+        assertThat(isToolError(createdResp)).as(createdResp.body()).isFalse();
+        String hashV1 = structured(createdResp).path("contentHash").asString();
+
+        // Updating only description preserves existing labels.
+        var descOnlyResp = callTool("source_update", Map.of(
+                "id", "metadata_merge_orders",
+                "expectedContentHash", hashV1,
+                "metadata", Map.of("description", "new")),
+                scopes, CLUSTER_A);
+        assertThat(isToolError(descOnlyResp)).as(descOnlyResp.body()).isFalse();
+        JsonNode descOnlyBody = structured(descOnlyResp);
+        assertThat(descOnlyBody.path("metadata").path("description").asString()).isEqualTo("new");
+        assertThat(descOnlyBody.path("metadata").path("labels").path("team").asString()).isEqualTo("sales");
+        SourceResource afterDescOnly = (SourceResource) artifacts.get("metadata_merge_orders").orElseThrow();
+        assertThat(afterDescOnly.metadata().description()).isEqualTo("new");
+        assertThat(afterDescOnly.metadata().labels()).containsExactlyEntriesOf(Map.of("team", "sales"));
+        String hashV2 = descOnlyBody.path("contentHash").asString();
+
+        // Updating only labels preserves existing description.
+        var labelsOnlyResp = callTool("source_update", Map.of(
+                "id", "metadata_merge_orders",
+                "expectedContentHash", hashV2,
+                "metadata", Map.of("labels", Map.of("env", "prod"))),
+                scopes, CLUSTER_A);
+        assertThat(isToolError(labelsOnlyResp)).as(labelsOnlyResp.body()).isFalse();
+        JsonNode labelsOnlyBody = structured(labelsOnlyResp);
+        assertThat(labelsOnlyBody.path("metadata").path("description").asString()).isEqualTo("new");
+        assertThat(labelsOnlyBody.path("metadata").path("labels").path("env").asString()).isEqualTo("prod");
+        assertThat(labelsOnlyBody.path("metadata").path("labels").has("team")).isFalse();
+        SourceResource afterLabelsOnly = (SourceResource) artifacts.get("metadata_merge_orders").orElseThrow();
+        assertThat(afterLabelsOnly.metadata().description()).isEqualTo("new");
+        assertThat(afterLabelsOnly.metadata().labels()).containsExactlyEntriesOf(Map.of("env", "prod"));
+        String hashV3 = labelsOnlyBody.path("contentHash").asString();
+
+        // Explicit empty labels map clears labels while preserving description.
+        var clearLabelsResp = callTool("source_update", Map.of(
+                "id", "metadata_merge_orders",
+                "expectedContentHash", hashV3,
+                "metadata", Map.of("labels", Map.of())),
+                scopes, CLUSTER_A);
+        assertThat(isToolError(clearLabelsResp)).as(clearLabelsResp.body()).isFalse();
+        JsonNode clearLabelsBody = structured(clearLabelsResp);
+        assertThat(clearLabelsBody.path("metadata").has("labels")).isFalse();
+        assertThat(clearLabelsBody.path("metadata").path("description").asString()).isEqualTo("new");
+        SourceResource afterClearLabels = (SourceResource) artifacts.get("metadata_merge_orders").orElseThrow();
+        assertThat(afterClearLabels.metadata().labels()).isEmpty();
+        assertThat(afterClearLabels.metadata().description()).isEqualTo("new");
+        String hashV4 = clearLabelsBody.path("contentHash").asString();
+
+        // Re-seed labels, then clear description via empty string while preserving labels.
+        var restoreLabelsResp = callTool("source_update", Map.of(
+                "id", "metadata_merge_orders",
+                "expectedContentHash", hashV4,
+                "metadata", Map.of("labels", Map.of("tier", "gold"))),
+                scopes, CLUSTER_A);
+        assertThat(isToolError(restoreLabelsResp)).as(restoreLabelsResp.body()).isFalse();
+        String hashV5 = structured(restoreLabelsResp).path("contentHash").asString();
+
+        var clearDescResp = callTool("source_update", Map.of(
+                "id", "metadata_merge_orders",
+                "expectedContentHash", hashV5,
+                "metadata", Map.of("description", "")),
+                scopes, CLUSTER_A);
+        assertThat(isToolError(clearDescResp)).as(clearDescResp.body()).isFalse();
+        JsonNode clearDescBody = structured(clearDescResp);
+        assertThat(clearDescBody.path("metadata").has("description")).isFalse();
+        assertThat(clearDescBody.path("metadata").path("labels").path("tier").asString()).isEqualTo("gold");
+        SourceResource afterClearDesc = (SourceResource) artifacts.get("metadata_merge_orders").orElseThrow();
+        assertThat(afterClearDesc.metadata().description()).isNull();
+        assertThat(afterClearDesc.metadata().labels()).containsExactlyEntriesOf(Map.of("tier", "gold"));
+
+        // Explicit description: null also clears description while preserving labels.
+        var setDescResp = callTool("source_update", Map.of(
+                "id", "metadata_merge_orders",
+                "expectedContentHash", clearDescBody.path("contentHash").asString(),
+                "metadata", Map.of("description", "temporary")),
+                scopes, CLUSTER_A);
+        assertThat(isToolError(setDescResp)).as(setDescResp.body()).isFalse();
+        Map<String, Object> nullDescMap = new LinkedHashMap<>();
+        nullDescMap.put("description", null);
+        var clearNullDescResp = callTool("source_update", Map.of(
+                "id", "metadata_merge_orders",
+                "expectedContentHash", structured(setDescResp).path("contentHash").asString(),
+                "metadata", nullDescMap),
+                scopes, CLUSTER_A);
+        assertThat(isToolError(clearNullDescResp)).as(clearNullDescResp.body()).isFalse();
+        JsonNode clearNullDescBody = structured(clearNullDescResp);
+        assertThat(clearNullDescBody.path("metadata").has("description")).isFalse();
+        assertThat(clearNullDescBody.path("metadata").path("labels").path("tier").asString()).isEqualTo("gold");
+
+        // Non-string metadata description is still rejected.
+        var directAccess = application.getBean(HostedMcpAccess.class);
+        var writeReq = new HostedMcpCredentialVerifier.VerifiedRequest(
+                "user-a", "org-a", CLUSTER_A, "call-meta-bad-desc",
+                java.util.Set.of("workload:read", "workload:write"), clock.instant().plusSeconds(20));
+        assertRefused(directAccess, writeReq, io.tapstate.control.core.ControlOperations.SOURCE_UPDATE,
+                Map.of("id", "metadata_merge_orders", "expectedContentHash",
+                        clearNullDescBody.path("contentHash").asString(),
+                        "metadata", Map.of("description", 123)),
+                ControlError.MALFORMED_REQUEST);
     }
 
     @Test
@@ -762,39 +999,26 @@ class HostedMcpAuthoringTest {
         assertRefused(directAccess, writeReq, io.tapstate.control.core.ControlOperations.SOURCE_UPDATE,
                 Map.of("id", "missing_src", "expectedContentHash", "abc"), SourceError.NOT_FOUND);
         assertRefused(directAccess, writeReq, io.tapstate.control.core.ControlOperations.SOURCE_UPDATE,
-                Map.of("id", "s", "expectedContentHash", "abc", "profileId", "missing-profile"),
-                ControlError.MALFORMED_REQUEST);
-        assertRefused(directAccess, writeReq, io.tapstate.control.core.ControlOperations.SOURCE_UPDATE,
-                Map.of("id", "s", "expectedContentHash", "abc", "mode", "cdc"),
+                Map.of("id", "s", "expectedContentHash", "abc", "profileId", "legacy-profile"),
                 ControlError.MALFORMED_REQUEST);
         assertRefused(directAccess, writeReq, io.tapstate.control.core.ControlOperations.SOURCE_CREATE,
-                Map.of("id", "s", "profileId", "pilot-mysql", "tables", "not-a-list"),
+                Map.of("id", "s", "connector", "mysql", "config", mysqlConfig(SECRET_PASSWORD),
+                        "tables", "not-a-list"),
                 ControlError.MALFORMED_REQUEST);
         assertRefused(directAccess, writeReq, io.tapstate.control.core.ControlOperations.SOURCE_CREATE,
-                Map.of("id", "s", "profileId", "pilot-mysql", "tables", List.of("bad-item")),
+                Map.of("id", "s", "connector", "mysql", "config", mysqlConfig(SECRET_PASSWORD),
+                        "tables", List.of("bad-item")),
                 ControlError.MALFORMED_REQUEST);
         assertRefused(directAccess, writeReq, io.tapstate.control.core.ControlOperations.SOURCE_CREATE,
-                Map.of("id", "s", "profileId", "pilot-mysql",
+                Map.of("id", "s", "connector", "mysql", "config", mysqlConfig(SECRET_PASSWORD),
                         "tables", List.of(Map.of("type", "spec", "name", "orders", "pk", "id"))),
                 ControlError.MALFORMED_REQUEST);
         assertRefused(directAccess, writeReq, io.tapstate.control.core.ControlOperations.SOURCE_CREATE,
-                Map.of("id", "s", "profileId", "pilot-mysql",
+                Map.of("id", "s", "connector", "mysql", "config", mysqlConfig(SECRET_PASSWORD),
                         "tables", List.of(Map.of("type", "spec", "name", "orders", "pk", List.of(" ")))),
                 ControlError.MALFORMED_REQUEST);
 
-        artifacts.seed(new SourceResource("cdc_existing", null, "mysql",
-                Map.of("host", SECRET_HOST, "port", 3306, "database", "orders",
-                        "username", "pilot", "password", SECRET_PASSWORD),
-                io.tapstate.core.model.SourceMode.CDC, null, null, null, Map.of()));
-        String cdcHash = CanonicalHash.of(artifacts.get("cdc_existing").orElseThrow());
-        assertRefused(directAccess, writeReq, io.tapstate.control.core.ControlOperations.SOURCE_UPDATE,
-                Map.of("id", "cdc_existing", "expectedContentHash", cdcHash, "description", "blocked"),
-                ControlError.MALFORMED_REQUEST);
-        assertRefused(directAccess, writeReq, io.tapstate.control.core.ControlOperations.SOURCE_UPDATE,
-                Map.of("id", "cdc_existing", "expectedContentHash", cdcHash, "profileId", "pilot-mysql"),
-                ControlError.MALFORMED_REQUEST);
-        assertThat(CanonicalHash.of(artifacts.get("cdc_existing").orElseThrow())).isEqualTo(cdcHash);
-
+        // Connection-only Sources (mode == null) can also be read and updated cleanly.
         artifacts.seed(new SourceResource("connection_only", null, "mysql",
                 Map.of("host", SECRET_HOST, "port", 3306, "database", "orders",
                         "username", "pilot", "password", SECRET_PASSWORD),
@@ -808,15 +1032,16 @@ class HostedMcpAuthoringTest {
                 .containsEntry("connector", "mysql")
                 .containsEntry("contentHash", connectionOnlyHash)
                 .doesNotContainKey("mode");
-        assertRefused(directAccess, writeReq, io.tapstate.control.core.ControlOperations.SOURCE_UPDATE,
-                Map.of("id", "connection_only", "expectedContentHash", connectionOnlyHash, "description", "blocked"),
-                ControlError.MALFORMED_REQUEST);
-        assertRefused(directAccess, writeReq, io.tapstate.control.core.ControlOperations.SOURCE_UPDATE,
-                Map.of("id", "connection_only", "expectedContentHash", connectionOnlyHash, "profileId", "pilot-mysql"),
-                ControlError.MALFORMED_REQUEST);
-        SourceResource unchangedSupplier = (SourceResource) artifacts.get("connection_only").orElseThrow();
-        assertThat(unchangedSupplier.mode()).isNull();
-        assertThat(CanonicalHash.of(unchangedSupplier)).isEqualTo(connectionOnlyHash);
+        @SuppressWarnings("unchecked")
+        Map<String, Object> updatedConnectionOnly = (Map<String, Object>) directAccess.execute(
+                writeReq, io.tapstate.control.core.ControlOperations.SOURCE_UPDATE,
+                Map.of("id", "connection_only", "expectedContentHash", connectionOnlyHash,
+                        "metadata", Map.of("description", "Updated connection")));
+        assertThat(updatedConnectionOnly).doesNotContainKey("mode");
+        SourceResource updatedSupplier = (SourceResource) artifacts.get("connection_only").orElseThrow();
+        assertThat(updatedSupplier.mode()).isNull();
+        assertThat(updatedSupplier.metadata().description()).isEqualTo("Updated connection");
+        assertThat(updatedSupplier.config()).containsEntry("password", SECRET_PASSWORD);
 
         // If sources.get stalls past request.expiresAt(), updateSource refuses before calling sources.replace.
         MutableClock stallClock = new MutableClock(BASE_TIME);
@@ -827,12 +1052,13 @@ class HostedMcpAuthoringTest {
                     Map.of("host", SECRET_HOST), List.of(), "snapshot", null, Map.of(), null, null, "hash-1");
         });
         HostedMcpOperations slowOps = new HostedMcpOperations(slowSources, null, null,
-                new AuditGate(record -> { }, stallClock), HostedMcpSourceProfiles.empty(), stallClock);
+                new AuditGate(record -> { }, stallClock), stallClock);
         var stallReq = new HostedMcpCredentialVerifier.VerifiedRequest(
                 "user-a", "org-a", CLUSTER_A, "call-src-stall",
                 java.util.Set.of("workload:read", "workload:write"), BASE_TIME.plusSeconds(20));
         assertRefused(slowOps, stallReq, io.tapstate.control.core.ControlOperations.SOURCE_UPDATE,
-                Map.of("id", "stalled_src", "expectedContentHash", "hash-1", "description", "late"),
+                Map.of("id", "stalled_src", "expectedContentHash", "hash-1",
+                        "metadata", Map.of("description", "late")),
                 ControlError.UNAUTHENTICATED);
         org.mockito.Mockito.verify(slowSources, org.mockito.Mockito.never())
                 .replace(org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any(),
@@ -840,26 +1066,129 @@ class HostedMcpAuthoringTest {
     }
 
     @Test
+    void supportsFullWebFormSourceFieldsAndRejectsMalformedNestedInputs() throws Exception {
+        var scopes = List.of("workload:read", "workload:write");
+        Map<String, Object> createArgs = new LinkedHashMap<>();
+        createArgs.put("id", "rich_orders");
+        createArgs.put("connector", "mysql");
+        createArgs.put("mode", "cdc");
+        createArgs.put("metadata", Map.of("labels", Map.of("team", "data"), "description", "Rich source"));
+        createArgs.put("config", mysqlConfig(SECRET_PASSWORD));
+        createArgs.put("tables", List.of(Map.of("type", "literal", "name", "orders")));
+        createArgs.put("options", Map.of());
+        createArgs.put("srs", Map.of(
+                "key", "orders-srs", "retention", "24h", "schemaEvolution", "track",
+                "queryable", false, "enabled", true));
+        createArgs.put("execution", Map.of("parallelism", 2, "batch", Map.of("maxRecords", 256, "maxWait", "100ms")));
+        createArgs.put("experimental", Map.of("flag", true));
+        createArgs.put("clearSecrets", List.of());
+
+        var created = callTool("source_create", createArgs, scopes, CLUSTER_A);
+        assertThat(isToolError(created)).as(created.body()).isFalse();
+        assertThat(created.body()).doesNotContain(SECRET_PASSWORD);
+        JsonNode createdBody = structured(created);
+        assertThat(createdBody.path("metadata").path("labels").path("team").asString()).isEqualTo("data");
+        assertThat(createdBody.path("srs").path("key").asString()).isEqualTo("orders-srs");
+        assertThat(createdBody.path("srs").path("enabled").asBoolean()).isTrue();
+        assertThat(createdBody.path("execution").path("parallelism").asInt()).isEqualTo(2);
+        assertThat(createdBody.path("experimental").path("flag").asBoolean()).isTrue();
+
+        // Update clearing srs, execution, experimental, and metadata with explicit null.
+        Map<String, Object> clearArgs = new LinkedHashMap<>();
+        clearArgs.put("id", "rich_orders");
+        clearArgs.put("expectedContentHash", createdBody.path("contentHash").asString());
+        clearArgs.put("srs", null);
+        clearArgs.put("execution", null);
+        clearArgs.put("experimental", null);
+        clearArgs.put("options", null);
+        clearArgs.put("metadata", null);
+        var cleared = callTool("source_update", clearArgs, scopes, CLUSTER_A);
+        assertThat(isToolError(cleared)).as(cleared.body()).isFalse();
+        JsonNode clearedBody = structured(cleared);
+        assertThat(clearedBody.has("srs")).isFalse();
+        assertThat(clearedBody.has("execution")).isFalse();
+        assertThat(clearedBody.has("experimental")).isFalse();
+        assertThat(clearedBody.has("metadata")).isFalse();
+
+        // Direct validation coverage for malformed nested Source fields and non-storable numbers.
+        var directAccess = application.getBean(HostedMcpAccess.class);
+        var writeReq = new HostedMcpCredentialVerifier.VerifiedRequest(
+                "user-a", "org-a", CLUSTER_A, "call-nested-val",
+                java.util.Set.of("workload:read", "workload:write"), clock.instant().plusSeconds(20));
+        assertRefused(directAccess, writeReq, io.tapstate.control.core.ControlOperations.SOURCE_CREATE,
+                Map.of("id", "b1", "connector", "mysql", "config", mysqlConfig(SECRET_PASSWORD), "metadata", "bad"),
+                ControlError.MALFORMED_REQUEST);
+        assertRefused(directAccess, writeReq, io.tapstate.control.core.ControlOperations.SOURCE_CREATE,
+                Map.of("id", "b2", "connector", "mysql", "config", mysqlConfig(SECRET_PASSWORD),
+                        "metadata", Map.of("labels", "not-map")),
+                ControlError.MALFORMED_REQUEST);
+        assertRefused(directAccess, writeReq, io.tapstate.control.core.ControlOperations.SOURCE_CREATE,
+                Map.of("id", "b3", "connector", "mysql", "config", mysqlConfig(SECRET_PASSWORD),
+                        "metadata", Map.of("labels", Map.of("k", 123))),
+                ControlError.MALFORMED_REQUEST);
+        assertRefused(directAccess, writeReq, io.tapstate.control.core.ControlOperations.SOURCE_CREATE,
+                Map.of("id", "b4", "connector", "mysql", "config", mysqlConfig(SECRET_PASSWORD), "srs", "bad"),
+                ControlError.MALFORMED_REQUEST);
+        assertRefused(directAccess, writeReq, io.tapstate.control.core.ControlOperations.SOURCE_CREATE,
+                Map.of("id", "b5", "connector", "mysql", "config", mysqlConfig(SECRET_PASSWORD),
+                        "srs", Map.of("enabled", "yes")),
+                ControlError.MALFORMED_REQUEST);
+        assertRefused(directAccess, writeReq, io.tapstate.control.core.ControlOperations.SOURCE_CREATE,
+                Map.of("id", "b6", "connector", "mysql", "config", mysqlConfig(SECRET_PASSWORD), "execution", "bad"),
+                ControlError.MALFORMED_REQUEST);
+        assertRefused(directAccess, writeReq, io.tapstate.control.core.ControlOperations.SOURCE_CREATE,
+                Map.of("id", "b7", "connector", "mysql", "config", mysqlConfig(SECRET_PASSWORD), "clearSecrets", "bad"),
+                ControlError.MALFORMED_REQUEST);
+        assertRefused(directAccess, writeReq, io.tapstate.control.core.ControlOperations.SOURCE_CREATE,
+                Map.of("id", "b8", "connector", "mysql", "config", mysqlConfig(SECRET_PASSWORD),
+                        "clearSecrets", List.of(" ")),
+                ControlError.MALFORMED_REQUEST);
+        assertRefused(directAccess, writeReq, io.tapstate.control.core.ControlOperations.SOURCE_CREATE,
+                Map.of("id", "b9", "connector", "mysql",
+                        "config", Map.of("host", SECRET_HOST, "port", java.math.BigInteger.ONE.shiftLeft(80))),
+                ControlError.MALFORMED_REQUEST);
+    }
+
+    @Test
     void discoversFullHostedCatalogWithoutBackendHandshake() throws Exception {
         byte[] listBody = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}"
                 .getBytes(StandardCharsets.UTF_8);
-        HttpResponse<String> response = post(listBody,
+        HttpResponse<String> readOnlyResponse = post(listBody,
                 credential(listBody, "tools/list", null, List.of("workload:read"), CLUSTER_A));
-        assertThat(response.statusCode()).isEqualTo(200);
-        List<String> toolNames = new ArrayList<>();
-        for (JsonNode tool : json.readTree(response.body()).path("result").path("tools")) {
-            toolNames.add(tool.path("name").asString());
+        assertThat(readOnlyResponse.statusCode()).isEqualTo(200);
+        List<String> readToolNames = new ArrayList<>();
+        for (JsonNode tool : json.readTree(readOnlyResponse.body()).path("result").path("tools")) {
+            readToolNames.add(tool.path("name").asString());
         }
-        assertThat(toolNames).containsExactlyInAnyOrder(
-                "source_list", "source_get", "source_profile_list",
+        assertThat(readToolNames).containsExactlyInAnyOrder(
+                "source_list", "source_get",
+                "pipeline_list", "pipeline_get",
+                "pipeline_draft_list", "pipeline_draft_get",
+                "pipeline_draft_preview");
+        assertThat(readOnlyResponse.body()).doesNotContain(
+                "source_profile_list", "profileId",
+                "source_create", "source_update",
+                "pipeline_draft_create", "pipeline_draft_replace", "pipeline_draft_publish");
+        assertThat(readOnlyResponse.headers().firstValue("Mcp-Session-Id")).isEmpty();
+
+        HttpResponse<String> writeResponse = post(listBody,
+                credential(listBody, "tools/list", null, List.of("workload:read", "workload:write"), CLUSTER_A));
+        assertThat(writeResponse.statusCode()).isEqualTo(200);
+        List<String> writeToolNames = new ArrayList<>();
+        for (JsonNode tool : json.readTree(writeResponse.body()).path("result").path("tools")) {
+            writeToolNames.add(tool.path("name").asString());
+        }
+        assertThat(writeToolNames).containsExactlyInAnyOrder(
+                "source_list", "source_get",
                 "source_create", "source_update",
                 "pipeline_list", "pipeline_get",
                 "pipeline_draft_list", "pipeline_draft_get",
                 "pipeline_draft_create", "pipeline_draft_replace",
                 "pipeline_draft_preview", "pipeline_draft_publish");
-        assertThat(response.body()).doesNotContain("artifact_apply", "artifact_delete", "pipeline_start",
+        assertThat(writeResponse.body()).doesNotContain("source_profile_list", "profileId",
+                "artifact_apply", "artifact_delete", "pipeline_start",
                 "pipeline_stop", "storage_", "connection_", "data_browser_");
-        assertThat(response.headers().firstValue("Mcp-Session-Id")).isEmpty();
+        assertThat(writeResponse.headers().firstValue("Mcp-Session-Id")).isEmpty();
     }
 
     @org.junit.jupiter.params.ParameterizedTest
@@ -988,20 +1317,7 @@ class HostedMcpAuthoringTest {
                     apply, queries, mutations, new SourceRepresentation(() -> catalog));
             PipelineViewService pipelines = new PipelineViewService(queries, new PipelineRepresentation());
             PipelineDraftService draftService = new PipelineDraftService(drafts, queries, auditGate, apply);
-            HostedMcpSourceProfiles profiles = HostedMcpSourceProfiles.of(List.of(
-                    new HostedMcpSourceProfile(
-                            "pilot-mysql",
-                            "mysql",
-                            Map.of("host", SECRET_HOST, "port", "3306", "database", "orders",
-                                    "username", "pilot", "password", SECRET_PASSWORD),
-                            "Pilot MySQL database"),
-                    new HostedMcpSourceProfile(
-                            "replica-mysql",
-                            "mysql",
-                            Map.of("host", SECRET_HOST, "port", "3307", "database", "orders_ro",
-                                    "username", "pilot", "password", SECRET_PASSWORD),
-                            "Replica MySQL database")));
-            return new HostedMcpOperations(sources, pipelines, draftService, auditGate, profiles,
+            return new HostedMcpOperations(sources, pipelines, draftService, auditGate,
                     clock, () -> beforeWriteHook.get().run());
         }
     }
