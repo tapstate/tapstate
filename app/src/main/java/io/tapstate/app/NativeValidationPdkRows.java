@@ -232,8 +232,8 @@ final class NativeValidationPdkRows implements NativeValidationFullJob.Plan {
                     var physical=new ValidationKeyBinding("union",branch.read().physicalKey(),Set.of(),ROW);
                     branches.add(new ValidationUnionRows.Input(table,physical,branch(table,physical,guard)));
                 }
-                var union=new ValidationUnionRows(branches,declarations.get(index).sync().writeMode()!=io.tapstate.core.model.WriteMode.APPEND,
-                        ()->{require();guard.run();});
+                boolean countOnlyIdentity = !full() && declarations.get(index).sync().writeMode() != io.tapstate.core.model.WriteMode.APPEND;
+                var union=new ValidationUnionRows(branches, countOnlyIdentity, ()->{require();guard.run();});
                 return new ValidationOrderedGroups(UUID.randomUUID().toString(),union,unused->union.key(),ROW.bytes(),clock);
             }catch(RuntimeException|Error failed){
                 for(var input:branches)try{input.cursor().close();}catch(RuntimeException|Error cleanup){record(cleanup);}
@@ -387,12 +387,19 @@ final class NativeValidationPdkRows implements NativeValidationFullJob.Plan {
                                     String::equals,new ValidationValueComparison.TraversalLimits(ROW,100000),result);
                         });
             }
-            return ValidationRootReader.readOrderedDirect(observation,original.spec().method(),ordered,
-                    new ValidationRootCheck.Limits(256L*1024,256,256,8,2),()->{require();guard.run();},(pair,result)->{
-                        if(full())ValidationFieldCheck.check(observation,List.of(),pair.source().working(),pair.target().working(),
-                                pair.sourceSample(),pair.targetSample(),generated,String::equals,
-                                new ValidationValueComparison.TraversalLimits(ROW,100000),result);
-                    });
+            ValidationRootReader.ContentCheck content = (pair, result) -> {
+                if (mapping.operator() != null) result.comparisonRule(mapping.operator().rules().getLast().stepId());
+                if(full())ValidationFieldCheck.check(observation,List.of(),pair.source().working(),pair.target().working(),
+                        pair.sourceSample(),pair.targetSample(),generated,String::equals,
+                        new ValidationValueComparison.TraversalLimits(ROW,100000),result);
+            };
+            var limits = new ValidationRootCheck.Limits(256L*1024,256,256,8,2);
+            Runnable active = () -> { require(); guard.run(); };
+            if (full() && mapping.operator() != null && !mapping.operator().branches().isEmpty()
+                    && declarations.get(index).sync().writeMode() != io.tapstate.core.model.WriteMode.APPEND) {
+                return ValidationRootReader.readOrderedUpsertCandidates(observation, original.spec().method(), ordered, limits, active, content);
+            }
+            return ValidationRootReader.readOrderedDirect(observation, original.spec().method(), ordered, limits, active, content);
         }catch(RuntimeException failed){throw tableFailure(failed, ValidationTableFailure.Side.PAIR);}
         finally{consumers.decrementAndGet();releaseWorking();}
     }

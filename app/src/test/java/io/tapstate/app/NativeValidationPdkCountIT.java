@@ -151,6 +151,11 @@ class NativeValidationPdkCountIT {
     }
 
     @Test @Timeout(180)
+    void isolatedUnionFullColumnChecksDisjointRowsWithoutChoosingAnUpsertWinner() throws Exception {
+        verifyOperators(ValidationMethod.FULL_COLUMN, false, "UNION_FULL");
+    }
+
+    @Test @Timeout(180)
     void isolatedAggregateReadsPublishedGroupsAndExactValues() throws Exception {
         verifyOperators(ValidationMethod.FULL_COLUMN,false,"AGGREGATE");
     }
@@ -243,7 +248,8 @@ class NativeValidationPdkCountIT {
         var secondItems = List.of(new Document("_id", 13L).append("order_id", 102L).append("amount", 7L));
         boolean expand="EXPAND".equals(join);
         boolean left="LEFT".equals(join);
-        boolean union="UNION".equals(join);
+        boolean fullUnion = "UNION_FULL".equals(join);
+        boolean union = fullUnion || "UNION".equals(join);
         boolean aggregate="AGGREGATE".equals(join);
         boolean replay="REPLAY".equals(join) || aggregate;
         var artifact = artifact("mongodb");
@@ -263,6 +269,11 @@ class NativeValidationPdkCountIT {
                 sourceRows.insertOne(new Document("_id",1L).append("amount",349L));
             } else if(replay) {
                 sourceRows.insertOne(new Document("_id",1L).append("amount",348L));
+            } else if (fullUnion) {
+                sourceRows.insertMany(List.of(new Document("_id", 1L).append("amount", 349L),
+                        new Document("_id", 2L).append("amount", 20L)));
+                f.raw.getDatabase(sourceDb).getCollection("items").insertMany(List.of(
+                        new Document("_id", 2L).append("amount", 21L), new Document("_id", 3L)));
             } else if (union) {
                 sourceRows.insertMany(List.of(new Document("_id",1L),new Document("_id",2L)));
                 f.raw.getDatabase(sourceDb).getCollection("items").insertMany(List.of(new Document("_id",2L),new Document("_id",3L)));
@@ -311,6 +322,9 @@ class NativeValidationPdkCountIT {
             } else if(replay){
                 f.raw.getDatabase(database).getCollection("orders").insertOne(new Document("_id",1L).append("amount",348L)
                         .append("price",999L).append("flag",1L));
+            } else if (fullUnion) {
+                f.raw.getDatabase(database).getCollection("orders").insertMany(List.of(
+                        new Document("_id", 1L).append("amount", 999L), new Document("_id", 2L).append("amount", 20L)));
             } else if(join!=null) {
                 f.raw.getDatabase(database).getCollection("orders").insertMany(List.of(
                         new Document("_id",1L).append("price",999L),new Document("_id",2L).append("price",null)));
@@ -599,13 +613,24 @@ class NativeValidationPdkCountIT {
                     assertThat(businessReads(f, database, "orders")).isPositive();
                 }
                 } else {
-                    assertThat(report.rootCount()).isEqualTo(nestFilter ? method == ValidationMethod.FULL_COLUMN || filterDuplicate ? 3 : 2 : flat ? 3 : wrongParent || left ? 1 : join!=null && !replay ? (method==ValidationMethod.UNIQUE_KEY ? 1 : 2) : nested || replay ? (method==ValidationMethod.UNIQUE_KEY ? 0 : 1) : method==ValidationMethod.UNIQUE_KEY ? 3 : 4);
+                    assertThat(report.rootCount()).isEqualTo(fullUnion ? 3 : nestFilter ? method == ValidationMethod.FULL_COLUMN || filterDuplicate ? 3 : 2 : flat ? 3 : wrongParent || left ? 1 : join!=null && !replay ? (method==ValidationMethod.UNIQUE_KEY ? 1 : 2) : nested || replay ? (method==ValidationMethod.UNIQUE_KEY ? 0 : 1) : method==ValidationMethod.UNIQUE_KEY ? 3 : 4);
                     var roots=access.reports().roots(reference,new ValidationReports.Paging(0,100));
                     assertThat(roots.items()).hasSize((int)report.rootCount());
                     for (var summary:roots.items())assertThat(access.reports().root(reference,summary.id()).orElseThrow().root()).isEqualTo(summary.root());
                     var differences=f.raw.getDatabase(f.configName).getCollection("validation_differences").find().into(new ArrayList<>());
                     assertThat(differences).hasSize((int)report.rootCount());
                     boolean sawValue=false;
+                    if (fullUnion) {
+                        var overlap = root(differences, "orders", 2).get("payload", Document.class);
+                        assertThat(overlap.get("counts", Document.class)).containsOnlyKeys("SOURCE_DUPLICATE");
+                        assertThat(overlap.get("checks", Document.class))
+                                .containsEntry("IDENTITY", ValidationRootCheck.Status.COMPLETE.name())
+                                .containsEntry("PARTICIPATION", ValidationRootCheck.Status.COMPLETE.name())
+                                .containsEntry("VALUES", ValidationRootCheck.Status.BLOCKED.name());
+                        assertThat(overlap.getList("operands", Document.class)).isEmpty();
+                        assertThat(root(differences, "orders", 3).getEmbedded(List.of("payload", "counts"), Document.class))
+                                .containsOnlyKeys("TARGET_MISSING");
+                    }
                     if (nestFilter) {
                         if (filterDuplicate) {
                             var ambiguous = root(differences, "orders", 101).get("payload", Document.class);
