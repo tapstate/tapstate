@@ -20,14 +20,14 @@ class McpToolCatalogTest {
     private static final List<String> READ_TOOLS = List.of(
             "storage_status", "storage_setup_status", "storage_recovery_status", "configuration_import_status", "system_version",
             "connector_list", "connector_get",
-            "source_draft", "source_list",
+            "source_draft", "source_list", "source_get", "source_schema",
             "connection_test_result", "connection_schema", "artifact_validate", "artifact_get",
-            "pipeline_list", "pipeline_status", "pipeline_metrics", "pipeline_snapshot", "pipeline_logs",
+            "pipeline_list", "pipeline_preview", "pipeline_status", "pipeline_metrics", "pipeline_snapshot", "pipeline_logs",
             "pipeline_metrics_history", "pipeline_explain", "pipeline_start_checks",
             "data_browser_collections", "data_browser_find", "data_browser_stats");
 
     private static final List<String> WRITE_TOOLS = List.of(
-            "storage_test", "storage_setup_commit", "storage_setup_activate", "storage_recovery_plan", "storage_recovery_confirm", "configuration_export", "configuration_import_preflight", "configuration_import_commit", "artifact_apply", "artifact_delete", "connection_test", "connection_discover_schema",
+            "storage_test", "storage_setup_commit", "storage_setup_activate", "storage_recovery_plan", "storage_recovery_confirm", "configuration_export", "configuration_import_preflight", "configuration_import_commit", "source_create", "source_update", "source_discover_schema", "artifact_apply", "artifact_delete", "connection_test", "connection_discover_schema",
             "pipeline_start", "pipeline_stop", "pipeline_pause", "pipeline_resume");
 
     /**

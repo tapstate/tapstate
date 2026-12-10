@@ -1600,6 +1600,12 @@
     },
     {
       "module": "e2e",
+      "class": "io.tapstate.app.OnPremMcpMongoBudgetIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: Extended integration contract for On-Prem HTTP MCP single-auth MongoDB command budget, audit writes, revocation, admin clamping, BrowserGrant mcpHttpEnabled, and kill switch. onPremHttpMcpReusesSingleAuthBudgetAuditsMutationsRevokesImmediatelyAndHonorsKillSwitch"
+    },
+    {
+      "module": "e2e",
       "class": "io.tapstate.cli.AReplStreamCanBeCancelledDuringUpgradeIT",
       "nightly": "feature",
       "reason": "R-FEATURE: A loopback peer withholds its WebSocket upgrade response; REPL cancellation returns successfully within one second with one attach, no failure diagnostic, and continued command dispatch."

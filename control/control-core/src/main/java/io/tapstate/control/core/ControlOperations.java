@@ -110,11 +110,15 @@ public final class ControlOperations {
                     + "version has moved on, if another resource still references the id, or if the id is a "
                     + "pipeline that is not stopped.");
 
-    // Source mutations and single-resource reads remain off MCP; source.list and source.draft are the
-    // read-only Source operations exposed to model-facing clients.
+    // Source authoring and reads use the structured Web-form connection contract; responses always
+    // redact secret fields and return configuredSecrets field names only.
     public static final Operation SOURCE_CREATE = new Operation(
             "source.create", Scope.WRITE, true, ControlApiSchema.ref("source.create"),
-            "Create and persist one Source through the Server control API.", CLI_ONLY);
+            "Create and persist one Source using the same connection parameters as the Web form "
+                    + "(connector, config including user-supplied credentials, optional mode, metadata, "
+                    + "tables, srs, and execution). Returns a secret-redacted Source view with "
+                    + "configuredSecrets field names and contentHash; raw secrets are never returned.",
+            CLI_AND_MCP);
     public static final Operation SOURCE_DRAFT = mcp(
             "source.draft", Scope.READ, false,
             "Render canonical YAML for a Source with a known connector through the live connector contract."
@@ -127,17 +131,28 @@ public final class ControlOperations {
                     + "and offset to page.", CLI_AND_MCP);
     public static final Operation SOURCE_GET = new Operation(
             "source.get", Scope.READ, false, ControlApiSchema.ref("source.get"),
-            "Get one Source with secret-redacted config and configured-secret field names.", CLI_ONLY);
+            "Get one Source with secret-redacted config, configured-secret field names, and contentHash.",
+            CLI_AND_MCP);
     public static final Operation SOURCE_REVEAL_CONFIG = new Operation(
             "source.reveal-config", Scope.ADMIN, true, ControlApiSchema.ref("source.reveal-config"),
             "Reserved single-Source plaintext config flow. This release has no successful production "
                     + "authorizer and exposes it on no CLI, MCP, or Web face.", Map.of());
     public static final Operation SOURCE_SCHEMA = new Operation(
-            "source.schema", Scope.READ, false, null,
-            "Read a Source's latest discovered schema, limited to the tables that Source declares.", CLI_ONLY);
+            "source.schema", Scope.READ, false, ControlApiSchema.ref("source.schema"),
+            "Read a Source's latest discovered schema, limited to the tables that Source declares.",
+            CLI_AND_MCP);
+    public static final Operation SOURCE_DISCOVER_SCHEMA = new Operation(
+            "source.discover-schema", Scope.WRITE, true, ControlApiSchema.ref("source.discover-schema"),
+            "Discover schema for an applied Source using its server-stored configuration and persist the latest result.",
+            Map.of(Frontend.REST, Maturity.CURRENT, Frontend.MCP, Maturity.CURRENT));
     public static final Operation SOURCE_UPDATE = new Operation(
-            "source.update", Scope.WRITE, true, null,
-            "Replace one Source through the Server control API.", CLI_ONLY);
+            "source.update", Scope.WRITE, true, ControlApiSchema.ref("source.update"),
+            "Update an existing Source using expectedContentHash optimistic concurrency control and the "
+                    + "same connection parameters as the Web form. Omitted fields keep their current "
+                    + "values, omitted secrets stay preserved when the connector is unchanged unless "
+                    + "listed in clearSecrets, changing connector requires supplying config, and raw "
+                    + "secrets are never returned.",
+            CLI_AND_MCP);
     public static final Operation SOURCE_DELETE = new Operation(
             "source.delete", Scope.WRITE, true, null,
             "Delete one Source through the Server control API.", CLI_ONLY);
@@ -340,9 +355,11 @@ public final class ControlOperations {
             "pipeline-draft.preview", Scope.READ, false, null,
             "Compile one Pipeline draft without publishing or changing the applied artifact.", CLI_AND_REST);
     public static final Operation PIPELINE_PREVIEW = new Operation(
-            "pipeline.preview", Scope.READ, false, null,
-            "Run a bounded preview of an uncommitted Pipeline candidate without writing a target or artifact.",
-            CLI_AND_REST);
+            "pipeline.preview", Scope.READ, false, ControlApiSchema.ref("pipeline.preview"),
+            "Run a bounded, read-only data preview of a Pipeline (applied or uncommitted drafts) without "
+                    + "writing to any target or mutating artifacts. Omit drafts to preview an applied "
+                    + "Pipeline by pipelineId, or pass drafts to preview unsaved tapstate/v1 YAML.",
+            Map.of(Frontend.CLI, Maturity.CURRENT, Frontend.REST, Maturity.CURRENT, Frontend.MCP, Maturity.CURRENT));
     public static final Operation PIPELINE_DRAFT_PUBLISH = new Operation(
             "pipeline-draft.publish", Scope.WRITE, true, null,
             "Compile and atomically publish one Pipeline draft after its revision and artifact checks.", CLI_AND_REST);
@@ -518,6 +535,7 @@ public final class ControlOperations {
             SOURCE_GET,
             SOURCE_REVEAL_CONFIG,
             SOURCE_SCHEMA,
+            SOURCE_DISCOVER_SCHEMA,
             SOURCE_UPDATE,
             SOURCE_DELETE,
             SAMPLE_SOURCE_LIST,

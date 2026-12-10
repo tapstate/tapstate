@@ -321,7 +321,7 @@ final class PdkConnector implements AutoCloseable {
             PdkConnector result = new PdkConnector(
                     connectorId, loaderUse, connector, functions, context, codecs, stateNamespace, pipelineId, logGeneration,
                     () -> notesActive.set(false), driveGuard, material, ref.spec());
-            result.runtimeDiagnostic = PdkRuntimeDiagnostic.bind(connectorId, ref, settings, node, purpose);
+            result.runtimeDiagnostic = PdkRuntimeDiagnostic.bind(connectorId, ref, settings, node, purpose, connector.getClass().getClassLoader());
             try {
                 result.requireActive();
             } catch (RuntimeException | Error failure) {
@@ -598,6 +598,38 @@ final class PdkConnector implements AutoCloseable {
      */
     void requireActive() {
         driveGuard.run();
+    }
+
+    boolean permanentReadDenial(io.tapdata.pdk.apis.functions.PDKMethod method, Throwable failure) {
+        return runtimeDiagnostic != null && runtimeDiagnostic.permanentReadDenial(method, failure);
+    }
+
+    record CapturedReadFailure(Throwable original, io.tapstate.core.common.FailureFact fact, int suppressedCount) {}
+
+    CapturedReadFailure captureReadFailure(Throwable original, Throwable reported) {
+        int suppressed = original.getSuppressed().length;
+        return new CapturedReadFailure(original, failureFact(reported), suppressed);
+    }
+
+    io.tapstate.core.common.FailureFact finishReadFailure(CapturedReadFailure captured) {
+        var fact = captured.fact();
+        if (captured.original().getSuppressed().length <= captured.suppressedCount()) return fact;
+        var latest = failureFact(fact.cause()).diagnostic();
+        var diagnostic = new java.util.LinkedHashMap<>(fact.diagnostic());
+        if (captured.original() == fact.cause()) {
+            copyRetryStack(diagnostic, latest);
+        } else if (diagnostic.get("cause") instanceof Map<?, ?> first && latest.get("cause") instanceof Map<?, ?> last) {
+            var original = new java.util.LinkedHashMap<>(io.tapstate.core.common.DiagnosticProjection.read(first));
+            copyRetryStack(original, last);
+            diagnostic.put("cause", original);
+        }
+        return new io.tapstate.core.common.FailureFact(fact.cause(), diagnostic, fact.publicFailure());
+    }
+
+    private static void copyRetryStack(Map<String, Object> diagnostic, Map<?, ?> latest) {
+        // A retry hook can add suppressed details after the source facts have been captured.
+        if (latest.get("stackTrace") instanceof String stack) diagnostic.put("stackTrace", stack);
+        if (Boolean.TRUE.equals(latest.get("truncated"))) diagnostic.put("truncated", true);
     }
 
     io.tapstate.core.common.FailureFact failureFact(Throwable failure) {
