@@ -1,6 +1,7 @@
 package io.tapstate.app;
 
 import io.tapstate.core.common.TapstateException;
+import io.tapstate.core.dsl.RollupFold;
 import io.tapstate.core.model.EmbedAs;
 import io.tapstate.core.model.TransformBody;
 import io.tapstate.core.validation.*;
@@ -21,12 +22,23 @@ final class ValidationNestedProgram {
     private final ValidationTaskSpec.Mapping mapping;
     private final ValidationStaticMap identity;
     private final Optional<ValidationNestFilter> filter;
+    private final RollupFold.Validation rollups;
     private final Map<List<String>, ValidationNestTree.Contribution> contributions;
     private final Map<List<String>,ValidationOperatorBinding.Relation> paths = new HashMap<>();
 
     ValidationNestedProgram(ValidationSavedDeclarations saved, ValidationTaskSpec.Mapping mapping) {
+        this(saved, mapping, new RollupFold.Validation(), () -> {});
+    }
+
+    ValidationNestedProgram(ValidationSavedDeclarations saved, ValidationTaskSpec.Mapping mapping,
+            RollupFold.Validation rollups, Runnable authorized) {
         this.mapping = mapping;
+        this.rollups = rollups;
         contributions = saved.nestContributions.getOrDefault(mapping.mappingId(), Map.of());
+        for (var contribution : contributions.values()) for (var spec : contribution.rollups()) {
+            authorized.run();
+            rollups.prepare(spec);
+        }
         var declaration = ValidationNestPreflight.declare(saved.mapping(mapping.mappingId()),mapping,saved.artifacts())
                 .orElseThrow(ValidationNestedProgram::invalid);
         filter = declaration.filters().isEmpty() ? Optional.empty()
@@ -88,7 +100,7 @@ final class ValidationNestedProgram {
                 plan,new ValidationNestObjectProjection.RootKeys(source,source),bindings,
                 new ValidationNestTree.Limits(ROW, COUNT_SCRATCH_BYTES, 64L*1024*1024,100000,256,4096,32,4096,
                         new ValidationRootCheck.Limits(256L*1024,256,256,256,8)), Set.of("object","json","array"),
-                String::equals, generated, contributions, filter);
+                String::equals, generated, contributions, filter, rollups);
     }
 
     private void bind(List<ValidationNestRelations.Relation> children, Map<List<String>,ValidationNestTree.Binding> bindings, Open open) {

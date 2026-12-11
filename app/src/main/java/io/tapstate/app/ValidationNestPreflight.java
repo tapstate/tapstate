@@ -11,6 +11,8 @@ import io.tapstate.runtime.engine.validation.ValidationNestTree;
 import io.tapstate.runtime.engine.validation.ValidationNestFilter;
 import io.tapstate.core.model.Embed;
 import io.tapstate.core.model.EmbedAs;
+import io.tapstate.core.model.RollupField;
+import io.tapstate.core.model.RollupPick;
 import io.tapstate.core.model.Step;
 import io.tapstate.core.model.TransformBody;
 import io.tapstate.core.validation.ValidationError;
@@ -26,9 +28,11 @@ import io.tapstate.spi.store.SourceTable;
 
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 
 /** Resolves plain physical Nest inputs and checks each source-side relationship independently. */
 final class ValidationNestPreflight {
@@ -123,7 +127,7 @@ final class ValidationNestPreflight {
         }
         var contributions = new LinkedHashMap<List<String>, ValidationNestTree.Contribution>();
         try {
-            contributions(declaration.nest().root().embed(), List.of(), models, method, contributions);
+            contributions(declaration.nest().root().embed(), plan.children(), List.of(), models, method, contributions);
         } catch (TapstateException unsupported) {
             if (unsupported.code() != ValidationError.RULE_UNSUPPORTED) throw unsupported;
             findings.add(unverified(node, (String) unsupported.args().get("field")));
@@ -131,14 +135,17 @@ final class ValidationNestPreflight {
         return new Inspection(new ValidationRelationEvidence(relations, findings), Map.copyOf(contributions));
     }
 
-    private static void contributions(List<Embed> children, List<String> parent, Map<String, SourceTable> models,
-            ValidationMethod method, Map<List<String>, ValidationNestTree.Contribution> result) {
+    private static void contributions(List<Embed> children, List<ValidationNestRelations.Relation> relations,
+            List<String> parent, Map<String, SourceTable> models, ValidationMethod method,
+            Map<List<String>, ValidationNestTree.Contribution> result) {
         if (children == null) return;
-        for (var child : children) {
+        for (int i = 0; i < children.size(); i++) {
+            var child = children.get(i);
+            var relation = relations.get(i);
             var steps = new ArrayList<>(parent);
             steps.add(child.treeSegment());
             var path = List.copyOf(steps);
-            contributions(child.embed(), path, models, method, result);
+            contributions(child.embed(), relation.children(), path, models, method, result);
             var model = models.get(child.from());
             if (child.as() == EmbedAs.FLAT) {
                 var fields = model.fields().stream().map(field -> field.name()).toList();
@@ -151,45 +158,64 @@ final class ValidationNestPreflight {
                     result.put(path, new ValidationNestTree.Contribution(names, List.of()));
                     continue;
                 }
-                var types = new LinkedHashMap<String, ValueType>();
-                model.fields().forEach(field -> types.put(field.name(), field.numericType() != null
-                        && field.type() == io.tapstate.core.common.TapstateType.DECIMAL
-                        ? ValueType.decimal(field.numericType().scale()) : ValueType.of(field.type())));
-                if (child.embed() != null) {
-                    for (var nested : child.embed()) {
-                        var nestedPath = new ArrayList<>(path);
-                        nestedPath.add(nested.treeSegment());
-                        var contribution = result.get(nestedPath);
-                        if (contribution != null) for (var spec : contribution.rollups()) {
-                            types.put(spec.field(), spec.resultType());
-                        }
-                    }
-                }
-                var scope = RollupScope.ofColumns(types, true);
+                var scope = rollupScope(child, relation, path, models, result);
                 var specs = new ArrayList<RollupSpec>();
+                var inputs = new LinkedHashMap<String, Set<List<String>>>();
                 for (var item : child.rollupFields().entrySet()) {
-                    final RollupSpec spec;
+                    requireShortExpressions(item.getValue());
                     try {
-                        spec = RollupCompiler.compile(item.getKey(), item.getValue(), scope);
+                        var spec = RollupCompiler.compile(item.getKey(), item.getValue(), scope);
+                        var fields = new LinkedHashSet<>(RollupExpressions.validationInputs(spec.field(), spec.argument(), false, scope));
+                        fields.addAll(RollupExpressions.validationInputs(spec.field(), spec.filter(), true, scope));
+                        for (String order : spec.by()) fields.addAll(RollupExpressions.validationInputs(spec.field(), order, false, scope));
+                        specs.add(spec);
+                        inputs.put(spec.field(), Set.copyOf(fields));
                     } catch (TapstateException invalid) {
+                        if (invalid.code() == ValidationError.VALUE_LIMIT_EXCEEDED) throw invalid;
                         throw unsupported(child, "nest.rollupExpression");
                     }
-                    if (!bare(spec.argument(), types) || !bare(spec.filter(), types)
-                            || spec.by().stream().anyMatch(expression -> !bare(expression, types))) {
-                        throw unsupported(child, "nest.rollupExpression");
-                    }
-                    specs.add(spec);
                 }
-                result.put(path, new ValidationNestTree.Contribution(names, specs));
+                result.put(path, new ValidationNestTree.Contribution(names, specs, inputs, scope.referenceObjects().keySet()));
             }
         }
     }
 
-    private static boolean bare(String expression, Map<String, ValueType> columns) {
-        if (expression == null) return true;
-        if (!expression.startsWith("after.")) return false;
-        var column = expression.substring("after.".length());
-        return RollupExpressions.isColumnName(column) && columns.containsKey(column);
+    private static RollupScope rollupScope(Embed child, ValidationNestRelations.Relation relation, List<String> path,
+            Map<String, SourceTable> models, Map<List<String>, ValidationNestTree.Contribution> contributions) {
+        var element = new RollupScope.Element(rollupTypes(models.get(child.from())));
+        if (child.embed() != null) for (int i = 0; i < child.embed().size(); i++) {
+            var nested = child.embed().get(i);
+            element.addChild(nested, rollupTypes(models.get(nested.from())),
+                    relation.children().get(i).direction() == ValidationNestRelations.Direction.REFERENCE);
+            var nestedPath = new ArrayList<>(path);
+            nestedPath.add(nested.treeSegment());
+            var contribution = contributions.get(nestedPath);
+            if (contribution != null) for (var spec : contribution.rollups()) element.addResult(spec.field(), spec.resultType());
+        }
+        return element.build();
+    }
+
+    private static Map<String, ValueType> rollupTypes(SourceTable model) {
+        var types = new LinkedHashMap<String, ValueType>();
+        model.fields().forEach(field -> types.put(field.name(), field.numericType() != null
+                && field.type() == io.tapstate.core.common.TapstateType.DECIMAL
+                ? ValueType.decimal(field.numericType().scale()) : ValueType.of(field.type())));
+        return types;
+    }
+
+    private static void requireShortExpressions(RollupField field) {
+        if (field.argument() instanceof String argument) requireShortExpression(argument);
+        if (field.argument() instanceof RollupPick pick) {
+            if (pick.by().size() > 16) throw new TapstateException(ValidationError.VALUE_LIMIT_EXCEEDED,
+                    Map.of("limit", "nest.rollupOrder"), null);
+            requireShortExpression(pick.value());
+            pick.by().forEach(ValidationNestPreflight::requireShortExpression);
+        }
+        requireShortExpression(field.filter());
+    }
+
+    private static void requireShortExpression(String expression) {
+        if (expression != null) RollupExpressions.requireValidationLength(RollupExpressions.expressionOf(expression));
     }
 
     private static TapstateException unsupported(Embed child, String rule) {

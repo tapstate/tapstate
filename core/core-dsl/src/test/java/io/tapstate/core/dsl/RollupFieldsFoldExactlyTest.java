@@ -11,6 +11,7 @@ import io.tapstate.core.model.RollupField;
 import io.tapstate.core.model.RollupFunction;
 import io.tapstate.core.model.RollupPick;
 import io.tapstate.core.model.RollupResultType;
+import io.tapstate.core.validation.ValidationError;
 import org.junit.jupiter.api.Test;
 
 import java.math.BigDecimal;
@@ -24,6 +25,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.IntStream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -324,6 +327,8 @@ class RollupFieldsFoldExactlyTest {
         RollupSpec tolerant = RollupCompiler.compile("amount_total", RollupField.of(RollupFunction.SUM,
                 "=has(after.prize) ? after.amount * after.prize.value : 0", null, null, null), scope);
         assertThat(tolerant.references()).as("the expression says what a missing prize contributes").isEmpty();
+        assertThat(RollupExpressions.validationInputs(tolerant.field(), tolerant.argument(), false, scope))
+                .containsExactlyInAnyOrder(List.of("prize"), List.of("prize", "value"), List.of("amount"));
         List<RollupElement> missing = List.of(
                 new RollupElement(List.of(1), row("amount", 2L, "prize", Map.of("value", 5L)), Set.of()),
                 new RollupElement(List.of(2), row("amount", 1L), Set.of("prize")));
@@ -354,6 +359,46 @@ class RollupFieldsFoldExactlyTest {
                 .isInstanceOf(TapstateException.class)
                 .satisfies(e -> assertThat(((TapstateException) e).code()).isEqualTo(RollupError.EVALUATION_FAILED))
                 .satisfies(e -> assertThat(((TapstateException) e).args()).containsEntry("root", "(document)"));
+    }
+
+    @Test
+    void validationRollupChargesEachProgramAndStopsOnCancellation() {
+        var spec = compile("total", field(RollupFunction.SUM, "=after.qty * 2"));
+        var run = new RollupFold.Validation();
+        run.prepare(spec);
+        var rows = List.of(element(1, row("qty", 3L)), element(2, row("qty", 4L)));
+        var operations = new AtomicInteger();
+        assertThat(run.apply(List.of(spec), rows, "order", () -> {}, cost -> operations.addAndGet((int) cost)))
+                .containsEntry("total", 14L);
+        assertThat(operations.get()).isEqualTo(128);
+
+        var exhausted = new TapstateException(ValidationError.VALUE_LIMIT_EXCEEDED, Map.of("limit", "nestTree.operations"), null);
+        assertThatThrownBy(() -> run.apply(List.of(spec), List.of(element(1, row("qty", "wrong type"))),
+                "order", () -> {}, cost -> { throw exhausted; })).isSameAs(exhausted);
+
+        var cancelled = new TapstateException(ValidationError.READ_CANCELLED, Map.of("table", "items"), null);
+        var checks = new AtomicInteger();
+        assertThatThrownBy(() -> run.apply(List.of(spec), rows, "order", () -> {
+            if (checks.incrementAndGet() == 4) throw cancelled;
+        }, cost -> {})).isSameAs(cancelled);
+        assertThat(checks.get()).isEqualTo(4);
+    }
+
+    @Test
+    void validationRollupRefusesUnboundedExpressionShapesAtBinding() {
+        assertThatThrownBy(() -> RollupExpressions.validationInputs("total", "after.qty" + " + 1".repeat(40), false, ITEMS))
+                .satisfies(error -> assertThat(((TapstateException) error).code()).isEqualTo(ValidationError.VALUE_LIMIT_EXCEEDED));
+        assertThatThrownBy(() -> RollupExpressions.validationInputs("total", "[after.qty].map(n, n + 1)", false, ITEMS))
+                .satisfies(error -> assertThat(((TapstateException) error).code()).isEqualTo(ValidationError.RULE_UNSUPPORTED));
+    }
+
+    @Test
+    void validationRollupLimitsDistinctProgramsBeforePreparation() {
+        var specs = IntStream.rangeClosed(1, 129).mapToObj(value -> new RollupSpec("total", RollupFunction.SUM,
+                "after.qty * " + value, List.of(), null, ValueType.INT64, ValueType.INT64, null, null, Set.of())).toList();
+        RollupFold.Validation.requireProgramLimit(specs.stream().limit(128));
+        assertThatThrownBy(() -> RollupFold.Validation.requireProgramLimit(specs.stream()))
+                .satisfies(error -> assertThat(((TapstateException) error).code()).isEqualTo(ValidationError.VALUE_LIMIT_EXCEEDED));
     }
 
     // ---- helpers ------------------------------------------------------------------------------------

@@ -4,6 +4,7 @@ import io.tapstate.adapters.pdk.ConnectorRef;
 import io.tapstate.adapters.pdk.PdkValidationCounts;
 import io.tapstate.adapters.pdk.PdkValidationReads;
 import io.tapstate.core.common.TapstateException;
+import io.tapstate.core.dsl.RollupFold;
 import io.tapstate.core.model.SourceResource;
 import io.tapstate.core.model.TableRef;
 import io.tapstate.core.model.canonical.CanonicalHash;
@@ -58,6 +59,7 @@ final class NativeValidationPdkRows implements NativeValidationFullJob.Plan {
         this.original=original;this.saved=saved;this.declarations=declarations;this.artifacts=artifacts;this.clock=clock;
         programs=ValidationOperatorProgram.compile(saved,artifacts);
         nodeId=original.resources().budget().identity().owner().nodeId();
+        var rollups = new RollupFold.Validation();
         var mappings=new ArrayList<ValidationFullScan.Mapping>();
         for(int index=0;index<declarations.size();index++){
             int selected=index;var declared=declarations.get(index);requireStaticScope(saved,declared);
@@ -69,7 +71,7 @@ final class NativeValidationPdkRows implements NativeValidationFullJob.Plan {
                         .map(field->field.path().getFirst()).toList(),item.source().table(),this::require));
             } else if(join!=null) joins.put(declared.mapping().mappingId(),new ValidationJoinProgram(join,declared.mapping().operator()));
             else if (!saved.aggregates.containsKey(declared.mapping().mappingId()) && declared.mapping().operator()!=null && declared.mapping().operator().branches().isEmpty() && !programs.containsKey(declared.mapping().mappingId()))
-                trees.put(declared.mapping().mappingId(),new ValidationNestedProgram(saved,declared.mapping()));
+                trees.put(declared.mapping().mappingId(),new ValidationNestedProgram(saved, declared.mapping(), rollups, this::require));
             var keys=ValidationOperatorProgram.keys(declared.mapping());
             if (!keys.deferred()) requireKeyDomains(keys);
             mappings.add(ValidationFullScan.Mapping.paired(declared.mapping().mappingId(),guard->open(selected,guard),

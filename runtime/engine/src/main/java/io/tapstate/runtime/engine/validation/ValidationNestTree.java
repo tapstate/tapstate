@@ -58,10 +58,17 @@ public final class ValidationNestTree {
         public FlatKeys { keyDomains(source, target); }
     }
 
-    public record Contribution(List<String> fields, List<RollupSpec> rollups) {
+    public record Contribution(List<String> fields, List<RollupSpec> rollups,
+                               Map<String, Set<List<String>>> inputs, Set<String> references) {
+        public Contribution(List<String> fields, List<RollupSpec> rollups) {
+            this(fields, rollups, Map.of(), Set.of());
+        }
+
         public Contribution {
             fields = List.copyOf(fields);
             rollups = List.copyOf(rollups);
+            inputs = Map.copyOf(inputs);
+            references = Set.copyOf(references);
         }
     }
 
@@ -100,6 +107,7 @@ public final class ValidationNestTree {
     private final Map<List<String>, Contribution> contributions;
     private final Set<List<String>> flatObjects = new HashSet<>();
     private final Optional<ValidationNestFilter> filter;
+    private final RollupFold.Validation rollups;
 
     public ValidationNestTree(ValidationNestObjectProjection.Scope scope, ValidationNestRelations.Plan plan,
             ValidationNestObjectProjection.RootKeys rootKeys, Map<List<String>, Binding> bindings, Limits limits,
@@ -110,7 +118,7 @@ public final class ValidationNestTree {
     public ValidationNestTree(ValidationNestObjectProjection.Scope scope, ValidationNestRelations.Plan plan,
             ValidationNestObjectProjection.RootKeys rootKeys, Map<List<String>, Binding> bindings, Limits limits,
             Set<String> containers, BiPredicate<String, String> compatible, Optional<ValidationFieldCheck.GeneratedId> generatedId) {
-        this(scope, plan, rootKeys, bindings, limits, containers, compatible, generatedId, Map.of(), Optional.empty());
+        this(scope, plan, rootKeys, bindings, limits, containers, compatible, generatedId, Map.of(), Optional.empty(), new RollupFold.Validation());
     }
 
     public static ValidationNestTree forFull(ValidationNestObjectProjection.Scope scope, ValidationNestRelations.Plan plan,
@@ -124,14 +132,24 @@ public final class ValidationNestTree {
             ValidationNestObjectProjection.RootKeys rootKeys, Map<List<String>, Binding> bindings, Limits limits,
             Set<String> containers, BiPredicate<String, String> compatible, Optional<ValidationFieldCheck.GeneratedId> generatedId,
             Map<List<String>, Contribution> contributions, Optional<ValidationNestFilter> filter) {
+        var rollups = new RollupFold.Validation();
+        contributions.values().forEach(contribution -> contribution.rollups().forEach(rollups::prepare));
+        return forFull(scope, plan, rootKeys, bindings, limits, containers, compatible, generatedId, contributions, filter, rollups);
+    }
+
+    public static ValidationNestTree forFull(ValidationNestObjectProjection.Scope scope, ValidationNestRelations.Plan plan,
+            ValidationNestObjectProjection.RootKeys rootKeys, Map<List<String>, Binding> bindings, Limits limits,
+            Set<String> containers, BiPredicate<String, String> compatible, Optional<ValidationFieldCheck.GeneratedId> generatedId,
+            Map<List<String>, Contribution> contributions, Optional<ValidationNestFilter> filter, RollupFold.Validation rollups) {
         return new ValidationNestTree(scope, plan, rootKeys, bindings, limits, containers, compatible, generatedId,
-                Map.copyOf(contributions), filter);
+                Map.copyOf(contributions), filter, rollups);
     }
 
     private ValidationNestTree(ValidationNestObjectProjection.Scope scope, ValidationNestRelations.Plan plan,
             ValidationNestObjectProjection.RootKeys rootKeys, Map<List<String>, Binding> bindings, Limits limits,
             Set<String> containers, BiPredicate<String, String> compatible, Optional<ValidationFieldCheck.GeneratedId> generatedId,
-            Map<List<String>, Contribution> contributions, Optional<ValidationNestFilter> filter) {
+            Map<List<String>, Contribution> contributions, Optional<ValidationNestFilter> filter, RollupFold.Validation rollups) {
+        this.rollups = Objects.requireNonNull(rollups, "rollups");
         this.filter = Objects.requireNonNull(filter);
         this.contributions = contributions;
         this.generatedId = Objects.requireNonNull(generatedId, "generatedId");
@@ -693,26 +711,62 @@ public final class ValidationNestTree {
         Map<String, Object> foldArray(ValidationNestScope parent, Branch branch, Contribution contribution) {
             var elements = new ArrayList<RollupElement>();
             var blocked = new HashSet<String>();
+            long paths = contribution.inputs().values().stream().flatMap(Set::stream).mapToLong(List::size).sum();
             for (var member : branch.members.entrySet()) {
+                authorized.run();
+                if (elements.size() == limits.elements()) throw limit("rollupElements");
                 var child = member.getValue();
+                budget.reserve(640L + 256L * paths + member.getKey().elementKey().retainedBytes());
+                budget.operations(1024L * (1L + contribution.rollups().size()));
+                var values = new LinkedHashMap<String, Object>();
+                var missing = new LinkedHashSet<String>();
                 for (var spec : contribution.rollups()) {
                     var output = parent.location(List.of(spec.field()));
-                    if (blockRollupInput(child, spec.argument(), output)) blocked.add(spec.field());
-                    if (blockRollupInput(child, spec.filter(), output)) blocked.add(spec.field());
-                    for (String order : spec.by()) if (blockRollupInput(child, order, output)) blocked.add(spec.field());
+                    for (var input : contribution.inputs().get(spec.field())) {
+                        if (!rollupInput(child, input, values, missing, contribution.references())) {
+                            propagate(child.scope.location(input), output);
+                            blocked.add(spec.field());
+                        }
+                    }
                 }
-                addRollupElement(elements, member.getKey().elementKey(), child.view.row(), contribution);
+                elements.add(new RollupElement(keyParts(member.getKey().elementKey()), values, missing));
             }
             return fold(contribution.rollups().stream().filter(spec -> !blocked.contains(spec.field())).toList(), elements);
         }
 
-        boolean blockRollupInput(Node child, String expression, Location output) {
-            if (expression == null) return false;
-            // Full preflight binds each rollup expression to one known field.
-            String field = expression.substring("after.".length());
-            if (known(child.view, field)) return false;
-            propagate(child.scope.location(List.of(field)), output);
+        @SuppressWarnings("unchecked")
+        boolean rollupInput(Node node, List<String> input, Map<String, Object> values, Set<String> missing, Set<String> references) {
+            String field = input.getFirst();
+            budget.operations(1L + input.size() + node.children.size());
+            if (!references.contains(field)) {
+                if (!known(node.view, field)) return false;
+                if (node.view.row().fields().containsKey(field)) values.put(field, unwrapRollup(node.view.row().fields().get(field)));
+                return true;
+            }
+            if (issues.containsKey(new Finding(Kind.SOURCE_REFERENCE_MISSING, node.scope.location(List.of(field))))) {
+                missing.add(field);
+                return true;
+            }
+            if (!known(node.view, field)) return false;
+            var reference = node.children.stream().filter(branch -> branch.child != null && path(branch.relation).equals(List.of(field)))
+                    .findFirst().orElse(null);
+            if (reference == null) return true;
+            var object = (Map<String, Object>) values.computeIfAbsent(field, ignored -> new LinkedHashMap<String, Object>());
+            if (input.size() == 1) return true;
+            String selected = input.getLast();
+            if (!known(reference.child.view, selected)) return false;
+            if (reference.child.view.row().fields().containsKey(selected))
+                object.put(selected, unwrapRollup(reference.child.view.row().fields().get(selected)));
             return true;
+        }
+
+        List<Object> keyParts(ValidationKey key) {
+            return key.parts().stream().map(ValidationKey.Part::value).toList();
+        }
+
+        Object unwrapRollup(Object value) {
+            while (value instanceof ValidationValues.Typed typed) value = typed.value();
+            return value;
         }
 
         void addRollupElement(List<RollupElement> elements, ValidationKey key, ValidationValues.Row row, Contribution contribution) {
@@ -721,18 +775,14 @@ public final class ValidationNestTree {
             budget.reserve(512L + 3L * row.accountedBytes() + key.retainedBytes());
             budget.operations(1024L * (1L + contribution.rollups().size()));
             var values = new LinkedHashMap<String, Object>();
-            for (var field : row.fields().entrySet()) {
-                Object value = field.getValue();
-                while (value instanceof ValidationValues.Typed typed) value = typed.value();
-                values.put(field.getKey(), value);
-            }
-            elements.add(new RollupElement(key.parts().stream().map(ValidationKey.Part::value).toList(), values, Set.of()));
+            row.fields().forEach((name, value) -> values.put(name, unwrapRollup(value)));
+            elements.add(new RollupElement(keyParts(key), values, Set.of()));
         }
 
         Map<String, Object> fold(List<RollupSpec> rollups, List<RollupElement> elements) {
             authorized.run();
             budget.reserve(1024L + 128L * elements.size() + (long) limits.row().bytes() * rollups.size());
-            var result = RollupFold.apply(rollups, elements, "validation root");
+            var result = ValidationNestTree.this.rollups.apply(rollups, elements, "validation root", authorized, budget::operations);
             authorized.run();
             return result;
         }

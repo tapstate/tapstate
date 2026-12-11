@@ -19,9 +19,11 @@ import dev.cel.compiler.CelCompiler;
 import dev.cel.compiler.CelCompilerBuilder;
 import dev.cel.compiler.CelCompilerFactory;
 import dev.cel.parser.CelStandardMacro;
+import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.common.TapstateType;
 import io.tapstate.core.dsl.aggregate.RollupScope;
 import io.tapstate.core.dsl.aggregate.ValueType;
+import io.tapstate.core.validation.ValidationError;
 
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -47,6 +49,10 @@ import java.util.regex.Pattern;
 public final class RollupExpressions {
 
     private static final String ROW = "after";
+    private static final int VALIDATION_EXPRESSION_CHARS = 1024;
+    private static final int VALIDATION_EXPRESSION_NODES = 64;
+    private static final Set<String> VALIDATION_SCALAR_CALLS = Set.of("_+_", "_-_", "_*_", "_/_", "_%_", "-_",
+            "_==_", "_!=_", "_<_", "_<=_", "_>_", "_>=_", "_&&_", "_||_", "!_", "_?_:_");
     private static final String ROOT_TYPE = "tapstate.Rollup";
     private static final Pattern COLUMN = Pattern.compile("[A-Za-z_][A-Za-z0-9_]*");
 
@@ -104,6 +110,75 @@ public final class RollupExpressions {
         } catch (CelValidationException e) {
             throw new IllegalArgumentException(e.getMessage(), e);
         }
+    }
+
+    /** The visible scalar paths and presence tests a bounded validation expression needs. */
+    public static Set<List<String>> validationInputs(String field, String expression, boolean predicate, RollupScope scope) {
+        if (expression == null) return Set.of();
+        var ast = validationAst(field, expression, predicate);
+        var paths = new LinkedHashSet<List<String>>();
+        for (var node : CelNavigableAst.fromAst(ast).getRoot().allNodes().toList()) {
+            if (node.getKind() != CelExpr.ExprKind.Kind.SELECT
+                    || node.parent().filter(parent -> parent.getKind() == CelExpr.ExprKind.Kind.SELECT).isPresent()) continue;
+            var path = readPath(node.expr(), true);
+            if (path.size() == 1 && node.expr().select().testOnly() && scope.referenceObjects().containsKey(path.getFirst())) {
+                paths.add(path);
+                continue;
+            }
+            ValueType type = path.size() == 1 ? scope.columns().get(path.getFirst())
+                    : scope.referenceObjects().containsKey(path.getFirst())
+                            ? scope.referenceObjects().get(path.getFirst()).columns().get(path.getLast()) : null;
+            boolean bare = node.expr().equals(ast.getExpr()) && path.size() == 1 && !node.expr().select().testOnly();
+            if (type == null || !bare && !type.numeric() && type.type() != TapstateType.BOOLEAN) throw validationUnsupported(field);
+            paths.add(path);
+        }
+        return Set.copyOf(paths);
+    }
+
+    public static void requireValidationLength(String expression) {
+        if (expression.length() > VALIDATION_EXPRESSION_CHARS) throw validationLimit();
+    }
+
+    static CelAbstractSyntaxTree validationAst(String field, String expression, boolean predicate) {
+        requireValidationLength(expression);
+        var ast = evaluableAst(expression, predicate);
+        var nodes = CelNavigableAst.fromAst(ast).getRoot().allNodes().limit(VALIDATION_EXPRESSION_NODES + 1).toList();
+        if (nodes.size() > VALIDATION_EXPRESSION_NODES) throw validationLimit();
+        for (var node : nodes) {
+            var expr = node.expr();
+            boolean valid = switch (node.getKind()) {
+                case CONSTANT -> switch (expr.constant().getKind()) {
+                    case INT64_VALUE, UINT64_VALUE, DOUBLE_VALUE, BOOLEAN_VALUE, NULL_VALUE -> true;
+                    default -> false;
+                };
+                case IDENT -> expr.ident().name().equals(ROW) && node.parent()
+                        .filter(parent -> parent.getKind() == CelExpr.ExprKind.Kind.SELECT).isPresent();
+                case SELECT -> {
+                    var path = readPath(expr, true);
+                    yield !path.isEmpty() && path.size() <= 2;
+                }
+                case CALL -> expr.call().target().isEmpty() && VALIDATION_SCALAR_CALLS.contains(expr.call().function());
+                default -> false;
+            };
+            if (!valid) throw validationUnsupported(field);
+        }
+        return ast;
+    }
+
+    private static TapstateException validationUnsupported(String field) {
+        return new TapstateException(ValidationError.RULE_UNSUPPORTED,
+                Map.of("node", field, "field", field, "rule", "nest.rollupExpression"), null);
+    }
+
+    static List<List<String>> validationValuePaths(CelAbstractSyntaxTree ast) {
+        return CelNavigableAst.fromAst(ast).getRoot().allNodes()
+                .filter(node -> node.getKind() == CelExpr.ExprKind.Kind.SELECT && !node.expr().select().testOnly()
+                        && node.parent().filter(parent -> parent.getKind() == CelExpr.ExprKind.Kind.SELECT).isEmpty())
+                .map(node -> readPath(node.expr())).distinct().toList();
+    }
+
+    static TapstateException validationLimit() {
+        return new TapstateException(ValidationError.VALUE_LIMIT_EXCEEDED, Map.of("limit", "nest.rollupProgram"), null);
     }
 
     /**
@@ -260,9 +335,13 @@ public final class RollupExpressions {
 
     /** The fields {@code expr} does nothing but read, outermost first, or empty when it does anything more. */
     private static List<String> readPath(CelExpr expr) {
+        return readPath(expr, false);
+    }
+
+    private static List<String> readPath(CelExpr expr, boolean includePresence) {
         List<String> path = new ArrayList<>();
         CelExpr at = expr;
-        while (at.getKind() == CelExpr.ExprKind.Kind.SELECT && !at.select().testOnly()) {
+        while (at.getKind() == CelExpr.ExprKind.Kind.SELECT && (includePresence || !at.select().testOnly())) {
             path.addFirst(at.select().field());
             at = at.select().operand();
         }

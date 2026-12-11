@@ -22,6 +22,8 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.LongConsumer;
+import java.util.stream.Stream;
 
 /**
  * Computes a level's rollup fields from its live elements as rendered. This is the whole of a rollup at
@@ -51,10 +53,81 @@ public final class RollupFold {
     public static Map<String, Object> apply(List<RollupSpec> specs, List<RollupElement> elements, String root) {
         // A refusal names the document; one nobody named is still refused, under a name that says so.
         String named = root == null ? "(document)" : root;
-        return fold(specs, elements, named);
+        return fold(specs, elements, named, RollupFold::evaluate, () -> {});
     }
 
-    private static Map<String, Object> fold(List<RollupSpec> specs, List<RollupElement> elements, String root) {
+    @FunctionalInterface
+    private interface Evaluation {
+        Object evaluate(RollupSpec spec, String expression, boolean predicate, Map<String, Object> row, String root);
+    }
+
+    /** The finite set of programs prepared for one validation run before it opens business readers. */
+    public static final class Validation {
+        private static final int MAX_PROGRAMS = 128;
+        private record Expression(String text, boolean predicate) {}
+        private record Prepared(CelRuntime.Program program, List<List<String>> inputs) {}
+        private final Map<Expression, Prepared> programs = new HashMap<>();
+
+        public static void requireProgramLimit(Stream<RollupSpec> specs) {
+            long programs = specs.flatMap(spec -> expressions(spec).stream()).distinct().limit(MAX_PROGRAMS + 1).count();
+            if (programs > MAX_PROGRAMS) throw RollupExpressions.validationLimit();
+        }
+
+        private static List<Expression> expressions(RollupSpec spec) {
+            var result = new ArrayList<Expression>();
+            if (!bare(spec.argument())) result.add(new Expression(spec.argument(), false));
+            if (spec.filter() != null) result.add(new Expression(spec.filter(), true));
+            for (String order : spec.by()) if (!bare(order)) result.add(new Expression(order, false));
+            return result;
+        }
+
+        public void prepare(RollupSpec spec) {
+            for (var expression : expressions(spec)) prepare(spec.field(), expression);
+        }
+
+        private void prepare(String field, Expression key) {
+            if (programs.containsKey(key)) return;
+            if (programs.size() == MAX_PROGRAMS) throw RollupExpressions.validationLimit();
+            var ast = RollupExpressions.validationAst(field, key.text(), key.predicate());
+            try {
+                programs.put(key, new Prepared(RUNTIME.createProgram(ast), RollupExpressions.validationValuePaths(ast)));
+            } catch (CelEvaluationException failed) {
+                throw new IllegalStateException("a checked rollup expression did not build: " + key.text(), failed);
+            }
+        }
+
+        public Map<String, Object> apply(List<RollupSpec> specs, List<RollupElement> elements, String root,
+                Runnable authorized, LongConsumer operations) {
+            authorized.run();
+            var result = fold(specs, elements, root, (spec, expr, predicate, row, name) -> {
+                authorized.run();
+                operations.accept(64);
+                String column = bareColumn(expr);
+                var value = column != null && !predicate ? row.get(column)
+                        : evaluateBounded(spec, expr, predicate, row, name);
+                authorized.run();
+                return value;
+            }, authorized);
+            authorized.run();
+            return result;
+        }
+
+        private Object evaluateBounded(RollupSpec spec, String expression, boolean predicate, Map<String, Object> row, String root) {
+            var prepared = programs.get(new Expression(expression, predicate));
+            for (var input : prepared.inputs()) {
+                Object value = row.get(input.getFirst());
+                if (input.size() == 2) value = value instanceof Map<?, ?> nested ? nested.get(input.getLast()) : null;
+                if (value != null && !(value instanceof Number) && !(value instanceof Boolean)) {
+                    throw new TapstateException(RollupError.EVALUATION_FAILED, Map.of("field", spec.field(), "root", root,
+                            "expression", expression, "reason", "validation expression requires a numeric or boolean value"), null);
+                }
+            }
+            return evaluateProgram(prepared.program(), spec, expression, row, root);
+        }
+    }
+
+    private static Map<String, Object> fold(List<RollupSpec> specs, List<RollupElement> elements, String root,
+            Evaluation evaluation, Runnable authorized) {
         Map<String, Object> results = new LinkedHashMap<>();
         if (specs.isEmpty()) {
             return results;
@@ -75,6 +148,7 @@ public final class RollupFold {
             }
         }
         for (RollupElement element : ordered) {
+            authorized.run();
             // Binding copies the element for the expression language; a field that only reads columns by name
             // reads them straight off the element instead, which is most fields and nearly all of the cost.
             Map<String, Object> row = needsBinding ? bound(element.values()) : element.values();
@@ -88,7 +162,7 @@ public final class RollupFold {
                     continue;
                 }
                 try {
-                    contribute(spec, accumulators[i], element, row, root);
+                    contribute(spec, accumulators[i], element, row, root, evaluation);
                 } catch (AggregateFailure failure) {
                     throw coded(failure, spec, root);
                 }
@@ -114,23 +188,23 @@ public final class RollupFold {
     }
 
     private static void contribute(RollupSpec spec, Accumulator accumulator, RollupElement element,
-            Map<String, Object> row, String root) {
-        if (spec.filter() != null && !Boolean.TRUE.equals(evaluate(spec, spec.filter(), true, row, root))) {
+            Map<String, Object> row, String root, Evaluation evaluation) {
+        if (spec.filter() != null && !Boolean.TRUE.equals(evaluation.evaluate(spec, spec.filter(), true, row, root))) {
             return;
         }
         if (spec.function() == RollupFunction.FIRST || spec.function() == RollupFunction.LAST) {
             List<Object> by = new ArrayList<>(spec.by().size());
             for (String order : spec.by()) {
-                by.add(evaluate(spec, order, false, row, root));
+                by.add(evaluation.evaluate(spec, order, false, row, root));
             }
-            accumulator.add(new Contribution(evaluate(spec, spec.argument(), false, row, root), by, element.key()));
+            accumulator.add(new Contribution(evaluation.evaluate(spec, spec.argument(), false, row, root), by, element.key()));
             return;
         }
         if (spec.argument() == null) {
             accumulator.add(Contribution.of(Boolean.TRUE, element.key()));
             return;
         }
-        Object value = evaluate(spec, spec.argument(), false, row, root);
+        Object value = evaluation.evaluate(spec, spec.argument(), false, row, root);
         if (value != null) {
             accumulator.add(Contribution.of(value, element.key()));
         }
@@ -153,6 +227,11 @@ public final class RollupFold {
                 throw new IllegalStateException("a checked rollup expression did not build: " + expr, e);
             }
         });
+        return evaluateProgram(program, spec, expr, row, root);
+    }
+
+    private static Object evaluateProgram(CelRuntime.Program program, RollupSpec spec, String expr,
+            Map<String, Object> row, String root) {
         try {
             return program.eval(Map.of("after", row));
         } catch (CelEvaluationException e) {

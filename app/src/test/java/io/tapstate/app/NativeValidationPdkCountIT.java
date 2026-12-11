@@ -254,8 +254,13 @@ class NativeValidationPdkCountIT {
         verifyOperators(method, true, null, NestFault.DESCENDANT_ROLLUP);
     }
 
+    @Test @Timeout(180)
+    void isolatedNestRollupEvaluatesCurrentReferencesWithoutPartialTotals() throws Exception {
+        verifyOperators(ValidationMethod.FULL_COLUMN, true, null, NestFault.REFERENCE_ROLLUP);
+    }
+
     private enum NestFault {
-        NONE, MISSING_MEMBER_KEY, WRONG_PARENT, ROLLUP, ARRAY_ROLLUP, DESCENDANT_ROLLUP, FLAT, ROLLUP_OVERFLOW,
+        NONE, MISSING_MEMBER_KEY, WRONG_PARENT, ROLLUP, ARRAY_ROLLUP, DESCENDANT_ROLLUP, REFERENCE_ROLLUP, FLAT, ROLLUP_OVERFLOW,
         FILTER, FILTER_MEMBER_OBJECT, FILTER_MISSING_MEMBER_VALUE, FILTER_DUPLICATE_MEMBER, FLAT_NESTED, FLAT_NESTED_MISSING_KEY, FLAT_NESTED_OBJECT
     }
 
@@ -271,7 +276,8 @@ class NativeValidationPdkCountIT {
         boolean flatNested = nestFault == NestFault.FLAT_NESTED || flatMissingKey || flatObject;
         boolean flat = nestFault == NestFault.FLAT || flatNested;
         boolean descendantRollup = nestFault == NestFault.DESCENDANT_ROLLUP;
-        boolean arrayRollup = nestFault == NestFault.ARRAY_ROLLUP || descendantRollup;
+        boolean referenceRollup = nestFault == NestFault.REFERENCE_ROLLUP;
+        boolean arrayRollup = nestFault == NestFault.ARRAY_ROLLUP || descendantRollup || referenceRollup;
         boolean overflow = nestFault == NestFault.ROLLUP_OVERFLOW;
         boolean filterMissingValue = nestFault == NestFault.FILTER_MISSING_MEMBER_VALUE;
         boolean filterDuplicate = nestFault == NestFault.FILTER_DUPLICATE_MEMBER;
@@ -285,6 +291,15 @@ class NativeValidationPdkCountIT {
         var rollupParts = descendantRollup ? List.of(new Document("_id", 51L).append("item_id", 11L).append("amount", 2L),
                 new Document("_id", 52L).append("item_id", 11L).append("amount", 3L),
                 new Document("_id", 53L).append("item_id", 13L).append("amount", 7L)) : List.<Document>of();
+        var firstDetail = new Document("_id", 61L).append("score", 2L);
+        var secondDetail = new Document("_id", 62L).append("score", 3L);
+        var missingReference = new Document("_id", 15L).append("order_id", 104L).append("amount", 4L).append("part_id", 63L);
+        var completeAlongsideMissing = new Document("_id", 16L).append("order_id", 104L).append("amount", 8L).append("part_id", 61L);
+        if (referenceRollup) {
+            firstItems.getFirst().append("part_id", 61L);
+            firstItems.getLast().append("part_id", 62L);
+            secondItems.getFirst().append("part_id", 61L);
+        }
         boolean expand="EXPAND".equals(join);
         boolean left="LEFT".equals(join);
         boolean fullUnion = "UNION_FULL".equals(join);
@@ -354,6 +369,11 @@ class NativeValidationPdkCountIT {
                 items.insertMany(firstItems);
                 items.insertMany(secondItems);
                 if (descendantRollup) f.raw.getDatabase(sourceDb).getCollection("parts").insertMany(rollupParts);
+                if (referenceRollup) {
+                    sourceRows.insertOne(new Document("_id", 104L));
+                    items.insertMany(List.of(missingReference, completeAlongsideMissing));
+                    f.raw.getDatabase(sourceDb).getCollection("parts").insertMany(List.of(firstDetail, secondDetail));
+                }
             } else if (nested) {
                 var db=f.raw.getDatabase(sourceDb);
                 sourceRows.insertOne(new Document("_id",102L));
@@ -415,6 +435,21 @@ class NativeValidationPdkCountIT {
                             new Document(firstItems.getFirst()).append("line_total", 5L).append("parts", rollupParts.subList(0, 2).reversed())));
                     second.append("items", List.of(new Document(secondItems.getFirst()).append("line_total", 7L).append("parts", List.of(rollupParts.getLast()))));
                     empty.append("items", List.of());
+                } else if (referenceRollup) {
+                    first.put("total", 13L);
+                    second.put("total", 15L);
+                    empty.put("total", 42L);
+                    first.append("tolerant", 13L);
+                    second.append("tolerant", 14L);
+                    empty.append("tolerant", 42L);
+                    first.append("items", List.of(new Document(firstItems.getLast()).append("detail", secondDetail),
+                            new Document(firstItems.getFirst()).append("detail", firstDetail)));
+                    second.append("items", List.of(new Document(secondItems.getFirst()).append("detail", firstDetail)));
+                    empty.append("items", List.of());
+                    f.raw.getDatabase(database).getCollection("orders").insertOne(new Document("_id", 104L)
+                            .append("n", 2L).append("total", null).append("tolerant", 16L)
+                            .append("items", List.of(missingReference,
+                                    new Document(completeAlongsideMissing).append("detail", firstDetail))));
                 } else if (arrayRollup) {
                     first.append("items", firstItems.reversed());
                     second.append("items", secondItems);
@@ -556,10 +591,13 @@ class NativeValidationPdkCountIT {
                               key: [_id]
                               on: { order_id: _id }
                               %s
-                              rollup: { n: { count: true }, total: { sum: $%s, type: int64 } }%s
+                              rollup: { n: { count: true }, total: { sum: %s, type: int64%s }%s }%s
                     serve: { from: assembled, sync: [{ id: out, source: dest }] }
-                    """.formatted(descendantRollup ? ", p: input.parts" : "", arrayRollup ? "as: array\n          path: items\n          arrayKey: [_id]" : "as: rollup", descendantRollup ? "line_total" : "amount",
-                            descendantRollup ? "\n          embed: [{ from: p, key: [_id], on: { item_id: _id }, as: array, path: parts, rollup: { line_total: { sum: $amount, type: int64, default: 0 } } }]" : "") : nested ? """
+                    """.formatted(descendantRollup || referenceRollup ? ", p: input.parts" : "", arrayRollup ? "as: array\n          path: items\n          arrayKey: [_id]" : "as: rollup", descendantRollup ? "$line_total" : referenceRollup ? "'=after.amount * after.detail.score'" : "$amount",
+                            referenceRollup ? ", default: 42" : "",
+                            referenceRollup ? ", tolerant: { sum: '=has(after.detail) ? after.amount * after.detail.score : 0', type: int64, default: 42 }" : "",
+                            descendantRollup ? "\n          embed: [{ from: p, key: [_id], on: { item_id: _id }, as: array, path: parts, rollup: { line_total: { sum: $amount, type: int64, default: 0 } } }]"
+                            : referenceRollup ? "\n          embed: [{ from: p, key: [_id], on: { _id: part_id }, as: object, path: detail }]" : "") : nested ? """
                     version: tapstate/v1
                     kind: pipeline
                     id: flow
@@ -664,6 +702,9 @@ class NativeValidationPdkCountIT {
                         assertThat(relations).extracting(ValidationOperatorBinding.Relation::shape)
                                 .containsExactly(ValidationOperatorBinding.Shape.ARRAY, ValidationOperatorBinding.Shape.ARRAY);
                         assertThat(relations.getLast().parentId()).isEqualTo(relations.getFirst().id());
+                    } else if (referenceRollup) {
+                        assertThat(relations).extracting(ValidationOperatorBinding.Relation::shape)
+                                .containsExactly(ValidationOperatorBinding.Shape.ARRAY, ValidationOperatorBinding.Shape.OBJECT);
                     } else if (flatNested) {
                         assertThat(relations).extracting(ValidationOperatorBinding.Relation::shape)
                                 .containsExactly(ValidationOperatorBinding.Shape.FLAT,
@@ -722,13 +763,19 @@ class NativeValidationPdkCountIT {
                     assertThat(businessReads(f, database, "orders")).isPositive();
                 }
                 } else {
-                    assertThat(report.rootCount()).isEqualTo(fullUnion ? 3 : nestFilter ? method == ValidationMethod.FULL_COLUMN || filterDuplicate ? 3 : 2 : flat ? 3 : wrongParent || left ? 1 : join!=null && !replay ? (method==ValidationMethod.UNIQUE_KEY ? 1 : 2) : nested || replay ? (method==ValidationMethod.UNIQUE_KEY ? 0 : 1) : method==ValidationMethod.UNIQUE_KEY ? 3 : 4);
+                    assertThat(report.rootCount()).isEqualTo(referenceRollup ? 2 : fullUnion ? 3 : nestFilter ? method == ValidationMethod.FULL_COLUMN || filterDuplicate ? 3 : 2 : flat ? 3 : wrongParent || left ? 1 : join!=null && !replay ? (method==ValidationMethod.UNIQUE_KEY ? 1 : 2) : nested || replay ? (method==ValidationMethod.UNIQUE_KEY ? 0 : 1) : method==ValidationMethod.UNIQUE_KEY ? 3 : 4);
                     var roots=access.reports().roots(reference,new ValidationReports.Paging(0,100));
                     assertThat(roots.items()).hasSize((int)report.rootCount());
                     for (var summary:roots.items())assertThat(access.reports().root(reference,summary.id()).orElseThrow().root()).isEqualTo(summary.root());
                     var differences=f.raw.getDatabase(f.configName).getCollection("validation_differences").find().into(new ArrayList<>());
                     assertThat(differences).hasSize((int)report.rootCount());
                     boolean sawValue=false;
+                    if (referenceRollup) {
+                        var missing = root(differences, "orders", 104).get("payload", Document.class);
+                        assertThat(missing.get("counts", Document.class)).containsOnlyKeys("SOURCE_REFERENCE_MISSING");
+                        assertThat(missing.getList("operands", Document.class)).isEmpty();
+                        assertThat(missing.getList("findings", Document.class).getFirst().toJson()).contains("items", "detail", "15");
+                    }
                     if (fullUnion) {
                         var overlap = root(differences, "orders", 2).get("payload", Document.class);
                         assertThat(overlap.get("counts", Document.class)).containsOnlyKeys("SOURCE_DUPLICATE");
@@ -844,8 +891,8 @@ class NativeValidationPdkCountIT {
                                 assertThat(comparisonValue.get("finding", Document.class).getEmbedded(List.of("location", "fieldPath"), List.class))
                                         .containsExactly("total");
                                 assertThat(difference.get("root", Document.class).toJson()).contains("102");
-                                assertThat(comparisonValue.get("source", Document.class).toJson()).contains("7");
-                                assertThat(comparisonValue.get("target", Document.class).toJson()).contains("8");
+                                assertThat(comparisonValue.get("source", Document.class).toJson()).contains(referenceRollup ? "14" : "7");
+                                assertThat(comparisonValue.get("target", Document.class).toJson()).contains(referenceRollup ? "15" : "8");
                             } else {
                                 if(nested && !flat)assertThat(comparisonValue.get("finding",Document.class).toJson()).contains("items","parts","501","amount");
                                 assertThat(comparisonValue.get("source",Document.class).toJson()).contains("349");

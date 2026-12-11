@@ -3,6 +3,7 @@ package io.tapstate.app;
 import io.tapstate.adapters.mongostore.MongoConfigurationDomain;
 import io.tapstate.adapters.pdk.*;
 import io.tapstate.core.common.TapstateException;
+import io.tapstate.core.dsl.RollupFold;
 import io.tapstate.core.model.SourceResource;
 import io.tapstate.core.model.canonical.CanonicalHash;
 import io.tapstate.core.validation.*;
@@ -243,6 +244,9 @@ final class NativeValidationMetadata {
                         : withDiscovery(ValidationJoinPreflight.declarations(step, tables), tables);
                 retainRelations(mapping.mappingId(),evidence);
             }
+            RollupFold.Validation.requireProgramLimit(nestContributions.values().stream()
+                    .flatMap(contributions -> contributions.values().stream())
+                    .flatMap(contribution -> contribution.rollups().stream()));
         }
         private void inspectOperatorInputs() {
             var groups = new LinkedHashMap<String,Set<String>>();
