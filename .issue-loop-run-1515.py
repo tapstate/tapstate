@@ -10,14 +10,11 @@ from xml.etree import ElementTree
 CASE = "PostgresAddColumnClearingStopIT"
 METHOD = "acceptedRefreshUnderLoadDoesNotStrandThePipeline"
 RESOURCE = Path("/Users/samuel/tapstate/memory/.issue-loop/resources/1515")
-DEFAULT = RESOURCE / "572ca2af24bc4bfbbbc2e39e82a1ef48/tmp"
 JARS = RESOURCE / "c7204f3b227d499aa1c8dda173a3f301/tmp/connectors"
 
 
 def main():
-    tmp = Path(os.environ.get("TMPDIR", "")).resolve()
-    if tmp.parent.parent != RESOURCE or tmp.name != "tmp":
-        tmp = DEFAULT
+    tmp = Path(tempfile.gettempdir()).resolve()
     env = dict(os.environ, TMPDIR=str(tmp), TMP=str(tmp), TEMP=str(tmp), TESTCONTAINERS_RYUK_DISABLED="true")
     env["JAVA_TOOL_OPTIONS"] = (env.get("JAVA_TOOL_OPTIONS", "") + f" -Djava.io.tmpdir={tmp}").strip()
     subprocess.run(["docker", "info", "--format", "{{.ServerVersion}}"], env=env, check=True)
@@ -29,9 +26,11 @@ def main():
     command = ["mvn", "-o", "-B", "-ntp", "-T", "2", "-pl", "e2e", "-am", "-Dtest=NoUnitTestsSelected",
                "-Dsurefire.failIfNoSpecifiedTests=false", f"-Dit.test={CASE}#{METHOD}",
                "-Dfailsafe.failIfNoSpecifiedTests=false", "-Dapi.version=1.44",
-               f"-Dtapstate.it.jvmArgs=-Djava.io.tmpdir={tmp}", f"-Dtapstate.e2e.connectors-dir={connectors}",
-               "-Dtapstate.e2e.resource-owner-label=io.tapstate.issue-loop.owner",
-               f"-Dtapstate.e2e.resource-owner={tmp.parent.name}", "verify"]
+               f"-Dtapstate.it.jvmArgs=-Djava.io.tmpdir={tmp}", f"-Dtapstate.e2e.connectors-dir={connectors}"]
+    if tmp.parent.parent == RESOURCE and tmp.name == "tmp":
+        command.extend(["-Dtapstate.e2e.resource-owner-label=io.tapstate.issue-loop.owner",
+                        f"-Dtapstate.e2e.resource-owner={tmp.parent.name}"])
+    command.append("verify")
     print(f"Running {CASE}#{METHOD} in {source}", flush=True)
     build = subprocess.run(command, cwd=source, env=env)
     report = source / f"e2e/target/failsafe-reports/TEST-io.tapstate.e2e.{CASE}.xml"
