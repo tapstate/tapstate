@@ -75,8 +75,7 @@ final class NativePipelineDeletion implements ArtifactMutationService.PipelineDe
             return mapping.operationId();
         }
         if (mapping.phase() != PipelineStateMapping.Phase.ACTIVE) throw fenced();
-        requireRest(scope, settledSnap != null ? settledSnap.preparation() : null,
-                settledSnap != null ? settledSnap.intent() : null, null);
+        requireRest(scope, settledSnap != null ? settledSnap.preparation() : null, settledSnap, null);
         return UUID.randomUUID().toString();
     }
 
@@ -136,11 +135,11 @@ final class NativePipelineDeletion implements ArtifactMutationService.PipelineDe
     }
 
     private PipelineIntentSnapshot requirePurgeSuccessor(PipelineIntentScope target, PurgeHandoff handoff,
-            Optional<PipelineIntentSnapshot> preloadedIntent) {
+            MongoConfigurationDomain.PipelineDeletionSnapshot preloaded) {
         if (handoff == null) return null;
         if (!handoff.node().equals(node.get())) throw fenced();
         var purge = handoff.intent();
-        var current = (preloadedIntent != null ? preloadedIntent : configuration.intents().load(target.pipelineId()))
+        var current = (preloaded != null ? preloaded.intent() : configuration.intents().load(target.pipelineId()))
                 .orElseThrow(NativePipelineDeletion::fenced);
         if (current.deleted() || !current.scope().equals(target) || current.intentRevision() != purge.intentRevision() + 1
                 || current.desired().purgeState() || current.desired().targetState() != PipelineState.STOPPED) throw fenced();
@@ -175,7 +174,7 @@ final class NativePipelineDeletion implements ArtifactMutationService.PipelineDe
         var beforeSnap = trySnapshot(original.id(), true);
         var mapping = beforeSnap != null ? beforeSnap.mapping() : mapping(original.id());
         requireMatchingMapping(mapping, scope, operation);
-        requireHash(original.id(), expectedHash, beforeSnap != null ? beforeSnap.artifact() : null);
+        requireHash(original.id(), expectedHash, beforeSnap);
         var pending = loadPendingRetirement(mapping, scope);
         boolean firstClear = validateHandoffBeforeControl(handoff, scope, mapping);
         if (pending.isPresent() && !pending.orElseThrow().request().definitionHash().equals(expectedHash)) {
@@ -236,16 +235,15 @@ final class NativePipelineDeletion implements ArtifactMutationService.PipelineDe
         var heldSnap = trySnapshot(ctx.original().id(), true);
         var heldMapping = heldSnap != null ? heldSnap.mapping() : mapping(ctx.original().id());
         if (!ctx.mapping().equals(heldMapping)) throw fenced();
-        var successor = requirePurgeSuccessor(ctx.scope(), ctx.handoff(), heldSnap != null ? heldSnap.intent() : null);
-        requireHash(ctx.original().id(), ctx.expectedHash(), heldSnap != null ? heldSnap.artifact() : null);
+        var successor = requirePurgeSuccessor(ctx.scope(), ctx.handoff(), heldSnap);
+        requireHash(ctx.original().id(), ctx.expectedHash(), heldSnap);
         var heldPrep = heldSnap != null ? heldSnap.preparation()
                 : configuration.preparations().read(ctx.original().id()).orElseThrow(NativePipelineDeletion::fenced);
         if (!ctx.preparation().equals(heldPrep)) throw fenced();
         CheckpointDoc checkpoint = ctx.unprepared() ? null : state(ctx.scope());
         var admittedIntent = new java.util.concurrent.atomic.AtomicReference<PipelineIntentSnapshot>();
         if (ctx.mapping().phase() == PipelineStateMapping.Phase.ACTIVE) {
-            admittedIntent.set(requireRest(ctx.scope(), ctx.preparation(),
-                    heldSnap != null ? heldSnap.intent() : null, checkpoint).orElse(null));
+            admittedIntent.set(requireRest(ctx.scope(), ctx.preparation(), heldSnap, checkpoint).orElse(null));
         }
         var isolated = resolveCacheOriginal(ctx, control, checkpoint);
         var request = ctx.pending().map(PipelineRetirementPreparation::request)
@@ -305,13 +303,12 @@ final class NativePipelineDeletion implements ArtifactMutationService.PipelineDe
         activeDeletion.control().requireHeld();
         var proofSnap = trySnapshot(ctx.original().id(), false);
         var current = proofSnap != null ? proofSnap.mapping() : mapping(ctx.original().id());
-        var currentIntent = proofSnap != null ? proofSnap.intent() : null;
         if (current.stateGeneration() != ctx.scope().stateGeneration()) throw fenced();
         if (current.phase() == PipelineStateMapping.Phase.ACTIVE) {
-            verifyActiveProof(activeDeletion, successor, admittedIntent, proofSnap, currentIntent);
+            verifyActiveProof(activeDeletion, successor, admittedIntent, proofSnap);
         } else if (current.phase() == PipelineStateMapping.Phase.RETIRING
                 && activeDeletion.request().operationId().equals(current.operationId())) {
-            verifyRetiringProof(ctx, activeDeletion.request(), activeDeletion.control(), currentIntent);
+            verifyRetiringProof(ctx, activeDeletion.request(), activeDeletion.control(), proofSnap);
         } else {
             throw fenced();
         }
@@ -319,19 +316,19 @@ final class NativePipelineDeletion implements ArtifactMutationService.PipelineDe
 
     private void verifyActiveProof(ActiveDeletion activeDeletion, PipelineIntentSnapshot successor,
             java.util.concurrent.atomic.AtomicReference<PipelineIntentSnapshot> admittedIntent,
-            MongoConfigurationDomain.PipelineDeletionSnapshot proofSnap,
-            Optional<PipelineIntentSnapshot> currentIntent) {
+            MongoConfigurationDomain.PipelineDeletionSnapshot proofSnap) {
         var ctx = activeDeletion.ctx();
         if (ctx.alreadyRetired()) throw fenced();
         activeDeletion.control().requireActive();
         var observed = requireRest(ctx.scope(), proofSnap != null ? proofSnap.preparation() : null,
-                currentIntent, null).orElse(null);
+                proofSnap, null).orElse(null);
         if (successor != null && !successor.equals(observed)) throw fenced();
         admittedIntent.set(observed);
     }
 
     private void verifyRetiringProof(DeletionContext ctx, PipelineRetirementRequest request,
-            PipelineActuationOwnership.Control control, Optional<PipelineIntentSnapshot> currentIntent) {
+            PipelineActuationOwnership.Control control,
+            MongoConfigurationDomain.PipelineDeletionSnapshot proofSnap) {
         var scope = ctx.scope();
         var held = lifecycle.pending(scope, request.operationId()).orElseThrow(NativePipelineDeletion::fenced);
         if (!held.request().equals(request)) throw fenced();
@@ -342,7 +339,7 @@ final class NativePipelineDeletion implements ArtifactMutationService.PipelineDe
         }
         try {
             control.requireActive();
-            requireRest(scope, held.previousPreparation(), currentIntent, null);
+            requireRest(scope, held.previousPreparation(), proofSnap, null);
         } catch (TapstateException lost) {
             if (held.request().cache().isEmpty() || ctx.alreadyRetired()
                     || retirement.completed(held, node.get()).isEmpty()) throw lost;
@@ -458,11 +455,11 @@ final class NativePipelineDeletion implements ArtifactMutationService.PipelineDe
     private CheckpointDoc state(PipelineIntentScope scope) { return cache.pipelineStates(scope).read(scope.pipelineId()).orElseThrow(NativePipelineDeletion::fenced); }
 
     private Optional<PipelineIntentSnapshot> requireRest(PipelineIntentScope scope, PipelinePreparation preparation,
-            Optional<PipelineIntentSnapshot> preloadedIntent, CheckpointDoc preloadedState) {
+            MongoConfigurationDomain.PipelineDeletionSnapshot preloaded, CheckpointDoc preloadedState) {
         var resolved = preparation != null ? preparation
                 : configuration.preparations().read(scope.pipelineId()).orElseThrow(NativePipelineDeletion::fenced);
         CheckpointDoc checkpoint = resolveCheckpoint(scope, resolved, preloadedState);
-        var intent = (preloadedIntent != null ? preloadedIntent : configuration.intents().load(scope.pipelineId()))
+        var intent = (preloaded != null ? preloaded.intent() : configuration.intents().load(scope.pipelineId()))
                 .filter(value -> !value.deleted());
         if (intent.isPresent() && !intent.orElseThrow().scope().equals(scope)) throw fenced();
         DesiredState desired = intent.map(PipelineIntentSnapshot::desired).orElse(null);
@@ -485,8 +482,9 @@ final class NativePipelineDeletion implements ArtifactMutationService.PipelineDe
         requireHash(pipeline, expected, null);
     }
 
-    private void requireHash(String pipeline, String expected, Optional<io.tapstate.core.model.Resource> preloaded) {
-        var current = (preloaded != null ? preloaded : configuration.artifacts().get(pipeline))
+    private void requireHash(String pipeline, String expected,
+            MongoConfigurationDomain.PipelineDeletionSnapshot preloaded) {
+        var current = (preloaded != null ? preloaded.artifact() : configuration.artifacts().get(pipeline))
                 .orElseThrow(() -> new TapstateException(ArtifactError.NOT_FOUND, Map.of("id", pipeline), null));
         if (!CanonicalHash.of(current).equals(expected)) throw conflict(pipeline);
     }

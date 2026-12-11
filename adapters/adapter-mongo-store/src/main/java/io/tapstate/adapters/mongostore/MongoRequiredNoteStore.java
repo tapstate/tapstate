@@ -39,14 +39,6 @@ public final class MongoRequiredNoteStore implements RequiredNoteStore {
     private static final TransactionOptions TRANSACTION = TransactionOptions.builder()
             .readConcern(ReadConcern.SNAPSHOT).writeConcern(WriteConcern.MAJORITY.withJournal(true)).build();
     private static final String ALL_KEYS = "cleared";
-    private static final String CLUSTER_ID = "cluster";
-    private static final String BINDING_VERSION_ID = "_id.bindingVersion";
-    private static final String NAMESPACE_ID = "_id.namespace";
-    private static final String OWNER_KIND = "ownerKind";
-    private static final String OWNER_ID = "ownerId";
-    private static final String STATE_GENERATION = "stateGeneration";
-    private static final String ORIGIN_GENERATION = "originGeneration";
-    private static final String LAST_RETIREMENT = "lastRetirement";
     private static final String OPERATION_ID = "operationId";
     private static final String FROM_GENERATION = "fromGeneration";
     private final MongoClient client;
@@ -163,9 +155,9 @@ public final class MongoRequiredNoteStore implements RequiredNoteStore {
     }
 
     private static Document newScope(RequiredNoteOwner owner) {
-        return new Document("_id", scopeId(owner)).append(OWNER_KIND, owner.kind().name())
-                .append(OWNER_ID, owner.ownerId()).append("generation", 1L).append("writeFence", 0L)
-                .append("outgoingCarries", 0L).append("incomingCarries", 0L).append(ORIGIN_GENERATION, 0L);
+        return new Document("_id", scopeId(owner)).append("ownerKind", owner.kind().name())
+                .append("ownerId", owner.ownerId()).append("generation", 1L).append("writeFence", 0L)
+                .append("outgoingCarries", 0L).append("incomingCarries", 0L).append("originGeneration", 0L);
     }
 
     void reserveSharedCapture(ClientSession session, RequiredNoteOwner owner, boolean known) {
@@ -216,15 +208,15 @@ public final class MongoRequiredNoteStore implements RequiredNoteStore {
             var key = scopeId(owner);
             var existing = rows.get(key);
             if (existing != null) scopeOf(owner, existing);
-            else fresh.putIfAbsent(key, new Document("_id", key).append(OWNER_KIND, owner.kind().name())
-                    .append(OWNER_ID, owner.ownerId()).append("generation", 1L).append("writeFence", 0L)
-                    .append("outgoingCarries", 0L).append("incomingCarries", 0L).append(ORIGIN_GENERATION, 0L));
+            else fresh.putIfAbsent(key, new Document("_id", key).append("ownerKind", owner.kind().name())
+                    .append("ownerId", owner.ownerId()).append("generation", 1L).append("writeFence", 0L)
+                    .append("outgoingCarries", 0L).append("incomingCarries", 0L).append("originGeneration", 0L));
         }
         if (!fresh.isEmpty()) refusePublicationRetainedFacts(session, global.bindingVersion(), fresh.keySet().stream()
                 .map(key -> key.getString("namespace")).toList());
         var owner = added.getFirst();
         var fence = operator.getLong("noteWriteFence");
-        var filter = new Document("_id", owner.ownerId()).append(STATE_GENERATION, owner.stateGeneration())
+        var filter = new Document("_id", owner.ownerId()).append("stateGeneration", owner.stateGeneration())
                 .append("phase", "ACTIVE").append("noteWriteFence", fence);
         if (operators.updateOne(session, filter, new Document("$inc", new Document("noteWriteFence", (long) added.size())))
                 .getMatchedCount() != 1) throw unavailable();
@@ -233,7 +225,7 @@ public final class MongoRequiredNoteStore implements RequiredNoteStore {
 
     private void refusePublicationRetainedFacts(ClientSession session, long binding, List<String> namespaces) {
         var names = new Document("$in", namespaces);
-        var prefix = new Document(BINDING_VERSION_ID, binding).append(NAMESPACE_ID, names);
+        var prefix = new Document("_id.bindingVersion", binding).append("_id.namespace", names);
         var projection = new Document("_id", 1);
         if (notes.find(session, prefix).projection(projection).first() != null
                 || origins.find(session, prefix).projection(projection).first() != null
@@ -245,8 +237,8 @@ public final class MongoRequiredNoteStore implements RequiredNoteStore {
     }
 
     private void refuseRetainedFacts(ClientSession session, RequiredNoteOwner owner) {
-        Document prefix = new Document(BINDING_VERSION_ID, owner.bindingVersion())
-                .append(NAMESPACE_ID, owner.namespace());
+        Document prefix = new Document("_id.bindingVersion", owner.bindingVersion())
+                .append("_id.namespace", owner.namespace());
         if (notes.find(session, prefix).projection(new Document("_id", 1)).first() != null
                 || origins.find(session, prefix).projection(new Document("_id", 1)).first() != null
                 || migrations.find(session, prefix).projection(new Document("_id", 1)).first() != null
@@ -331,7 +323,7 @@ public final class MongoRequiredNoteStore implements RequiredNoteStore {
                 var snapshot = MongoStartConfigRead.snapshot(database, stages);
                 var first = capturedExact(snapshot, "primary", scopeId(primary));
                 var second = capturedExact(snapshot, "global", scopeId(global));
-                if (snapshot != null && CLUSTER_ID.equals(snapshot.get("_id")) && first != null && second != null) {
+                if (snapshot != null && "cluster".equals(snapshot.get("_id")) && first != null && second != null) {
                     checkBinding(snapshot, primary);
                     checkBinding(snapshot, global);
                     var result = new CaptureScopes(scopeOf(primary, first), scopeOf(global, second));
@@ -340,7 +332,7 @@ public final class MongoRequiredNoteStore implements RequiredNoteStore {
                 }
             }
             return transaction(session -> {
-                Document cluster = identity.find(session, new Document("_id", CLUSTER_ID)).first();
+                Document cluster = identity.find(session, new Document("_id", "cluster")).first();
                 checkBinding(cluster, primary);
                 checkBinding(cluster, global);
                 return new CaptureScopes(scopeOf(primary, scopes.find(session, byScope(primary)).first()),
@@ -382,8 +374,8 @@ public final class MongoRequiredNoteStore implements RequiredNoteStore {
                 if (oldOrigin == null || !oldOrigin.connectorId().equals(expected.connectorId())
                         || !java.util.Arrays.equals(oldOrigin.settings(), expected.settings())
                         || carryCount(oldMetadata, "outgoingCarries") != 0) throw unavailable();
-                var filters = new Document(BINDING_VERSION_ID, previous.owner().bindingVersion())
-                        .append(NAMESPACE_ID, previous.owner().namespace()).append("_id.generation", previous.generation());
+                var filters = new Document("_id.bindingVersion", previous.owner().bindingVersion())
+                        .append("_id.namespace", previous.owner().namespace()).append("_id.generation", previous.generation());
                 try (var values = notes.find(session, filters).iterator()) {
                     while (values.hasNext()) {
                         var row = values.next();
@@ -399,7 +391,7 @@ public final class MongoRequiredNoteStore implements RequiredNoteStore {
             }
             origins.insertOne(session, originDocument(scope, expected, cipher).append("localArtifactReady", true));
             if (scopes.updateOne(session, byScope(candidate).append("generation", scope.generation())
-                    .append(ORIGIN_GENERATION, 0L), new Document("$set", new Document(ORIGIN_GENERATION, scope.generation())))
+                    .append("originGeneration", 0L), new Document("$set", new Document("originGeneration", scope.generation())))
                     .getMatchedCount() != 1) throw unavailable();
             return scope;
         });
@@ -441,14 +433,14 @@ public final class MongoRequiredNoteStore implements RequiredNoteStore {
                 if (!retained.equals(origin)) throw originMismatch();
                 return retained;
             }
-            if (notes.find(session, new Document(BINDING_VERSION_ID, scope.owner().bindingVersion())
-                    .append(NAMESPACE_ID, scope.owner().namespace()).append("_id.generation", scope.generation())).first() != null) {
+            if (notes.find(session, new Document("_id.bindingVersion", scope.owner().bindingVersion())
+                    .append("_id.namespace", scope.owner().namespace()).append("_id.generation", scope.generation())).first() != null) {
                 throw unavailable();
             }
             origins.insertOne(session, originDocument(scope, origin, cipher));
             if (scopes.updateOne(session, byScope(scope.owner()).append("generation", scope.generation())
-                            .append(ORIGIN_GENERATION, 0L),
-                    new Document("$set", new Document(ORIGIN_GENERATION, scope.generation()))).getMatchedCount() != 1) throw unavailable();
+                            .append("originGeneration", 0L),
+                    new Document("$set", new Document("originGeneration", scope.generation()))).getMatchedCount() != 1) throw unavailable();
             return origin;
         });
     }
@@ -466,7 +458,7 @@ public final class MongoRequiredNoteStore implements RequiredNoteStore {
         if (operator == null || metadata == null) return null;
         checkBinding(snapshot, owner);
         checkPipelineOwner(operator, owner, false);
-        var operatorFence = new Document("_id", owner.ownerId()).append(STATE_GENERATION, owner.stateGeneration())
+        var operatorFence = new Document("_id", owner.ownerId()).append("stateGeneration", owner.stateGeneration())
                 .append("phase", "ACTIVE").append("noteWriteFence", operator.getLong("noteWriteFence"));
         if (operators.updateOne(session, operatorFence, new Document("$inc", new Document("noteWriteFence", 1L)))
                 .getMatchedCount() != 1) throw unavailable();
@@ -481,12 +473,12 @@ public final class MongoRequiredNoteStore implements RequiredNoteStore {
         var filter = byScope(owner).append("generation", scope.generation()).append("writeFence", fence);
         var update = new Document("$inc", new Document("writeFence", 1L));
         if (retained == null) {
-            if (notes.find(session, new Document(BINDING_VERSION_ID, owner.bindingVersion())
-                    .append(NAMESPACE_ID, owner.namespace()).append("_id.generation", scope.generation())).first() != null)
+            if (notes.find(session, new Document("_id.bindingVersion", owner.bindingVersion())
+                    .append("_id.namespace", owner.namespace()).append("_id.generation", scope.generation())).first() != null)
                 throw unavailable();
             origins.insertOne(session, originDocument(scope, origin, cipher));
-            filter.append(ORIGIN_GENERATION, 0L);
-            update.append("$set", new Document(ORIGIN_GENERATION, scope.generation()));
+            filter.append("originGeneration", 0L);
+            update.append("$set", new Document("originGeneration", scope.generation()));
         }
         if (scopes.updateOne(session, filter, update).getMatchedCount() != 1) throw unavailable();
         return origin;
@@ -525,12 +517,12 @@ public final class MongoRequiredNoteStore implements RequiredNoteStore {
             var filter = byScope(scope.owner()).append("generation", scope.generation()).append("writeFence", writeFence);
             var update = new Document("$inc", new Document("writeFence", 1L));
             if (retained == null) {
-                if (notes.find(session, new Document(BINDING_VERSION_ID, scope.owner().bindingVersion())
-                        .append(NAMESPACE_ID, scope.owner().namespace()).append("_id.generation", scope.generation())).first() != null)
+                if (notes.find(session, new Document("_id.bindingVersion", scope.owner().bindingVersion())
+                        .append("_id.namespace", scope.owner().namespace()).append("_id.generation", scope.generation())).first() != null)
                     throw unavailable();
                 origins.insertOne(session, originDocument(scope, origin, cipher));
-                filter.append(ORIGIN_GENERATION, 0L);
-                update.append("$set", new Document(ORIGIN_GENERATION, scope.generation()));
+                filter.append("originGeneration", 0L);
+                update.append("$set", new Document("originGeneration", scope.generation()));
             }
             if (scopes.updateOne(session, filter, update).getMatchedCount() != 1) throw unavailable();
             return origin;
@@ -710,7 +702,7 @@ public final class MongoRequiredNoteStore implements RequiredNoteStore {
             if (blockEarlierValues) block(session, scope.owner(), ALL_KEYS);
             long matched = scopes.updateOne(session, byScope(scope.owner()).append("generation", scope.generation()),
                     new Document("$inc", new Document("generation", 1L))
-                            .append("$set", new Document(ORIGIN_GENERATION, origin == null ? 0L : next.generation()))).getMatchedCount();
+                            .append("$set", new Document("originGeneration", origin == null ? 0L : next.generation()))).getMatchedCount();
             if (matched != 1) throw unavailable();
             return new RequiredNoteScope(scope.owner(), scope.generation() + 1);
         }));
@@ -874,7 +866,7 @@ public final class MongoRequiredNoteStore implements RequiredNoteStore {
             long matched = scopes.updateOne(session, byScope(shared.owner()).append("generation", shared.generation())
                             .append("outgoingCarries", carryCount(metadata, "outgoingCarries")),
                     new Document("$inc", new Document("generation", 1L))
-                            .append("$set", new Document("outgoingCarries", 0L).append(ORIGIN_GENERATION, 0L))).getMatchedCount();
+                            .append("$set", new Document("outgoingCarries", 0L).append("originGeneration", 0L))).getMatchedCount();
             if (matched != 1) throw unavailable();
             return new RequiredNoteScope(shared.owner(), shared.generation() + 1);
         });
@@ -939,23 +931,23 @@ public final class MongoRequiredNoteStore implements RequiredNoteStore {
         // Authoring reserves logical namespaces before any execution. Validate only empty reservations;
         // the target owner is used for shape checks and never returned as an invented predecessor.
         Document cluster = null;
-        try(var rows=scopes.find(session,new Document(BINDING_VERSION_ID,target.bindingVersion())
-                .append(OWNER_KIND,"PIPELINE").append(OWNER_ID,target.pipelineId())).iterator()) {
+        try(var rows=scopes.find(session,new Document("_id.bindingVersion",target.bindingVersion())
+                .append("ownerKind","PIPELINE").append("ownerId",target.pipelineId())).iterator()) {
             while(rows.hasNext()) {
                 var metadata=rows.next();
                 if(!(metadata.get("_id") instanceof Document id) || !(id.get("namespace") instanceof String namespace))throw unavailable();
                 RequiredNoteOwner owner;
                 try {owner=new RequiredNoteOwner(target.bindingVersion(),namespace,RequiredNoteOwner.Kind.PIPELINE,target.pipelineId(),target.stateGeneration());}
                 catch(IllegalArgumentException corrupt){throw unavailable();}
-                if (cluster == null) cluster = identity.find(session, new Document("_id", CLUSTER_ID)).first();
+                if (cluster == null) cluster = identity.find(session, new Document("_id", "cluster")).first();
                 checkBinding(cluster,owner);var token=scopeOf(owner,metadata);
-                if(token.generation()!=1 || !Long.valueOf(0).equals(metadata.get(ORIGIN_GENERATION)) || metadata.containsKey(LAST_RETIREMENT)
+                if(token.generation()!=1 || !Long.valueOf(0).equals(metadata.get("originGeneration")) || metadata.containsKey("lastRetirement")
                         || !Long.valueOf(0).equals(metadata.get("incomingCarries")) || !Long.valueOf(0).equals(metadata.get("outgoingCarries")))throw unavailable();
                 refuseRetainedFacts(session,owner);
             }
         }
         var namespace=java.util.regex.Pattern.compile("^pdk\\.state\\."+java.util.regex.Pattern.quote(target.pipelineId())+"\\.");
-        var filter=new Document(BINDING_VERSION_ID,target.bindingVersion()).append(NAMESPACE_ID,namespace);
+        var filter=new Document("_id.bindingVersion",target.bindingVersion()).append("_id.namespace",namespace);
         for(var table:List.of(notes,origins,migrations))if(table.find(session,filter).projection(new Document("_id",1)).first()!=null)throw unavailable();
         if(carryRows.find(session,new Document("$or",List.of(
                 new Document("_id.sourceBindingVersion",target.bindingVersion()).append("_id.sourceNamespace",namespace),
@@ -975,7 +967,7 @@ public final class MongoRequiredNoteStore implements RequiredNoteStore {
         var token=fixed.scope();var metadata=scopes.find(session,byScope(token.owner())).first();
         if(retiredResult(fixed,metadata)!=null)return new io.tapstate.spi.store.RequiredNoteContext(token,java.util.Optional.empty(),true);
         metadata=verifyPhysicalScope(session,token,false);var origin=retainedOrigin(session,token,metadata);
-        if(origin==null && notes.find(session,new Document(BINDING_VERSION_ID,token.owner().bindingVersion()).append(NAMESPACE_ID,token.owner().namespace())).first()!=null)throw unavailable();
+        if(origin==null && notes.find(session,new Document("_id.bindingVersion",token.owner().bindingVersion()).append("_id.namespace",token.owner().namespace())).first()!=null)throw unavailable();
         return new io.tapstate.spi.store.RequiredNoteContext(token,java.util.Optional.ofNullable(origin),false);
     }
     /** The native recovery store has checked the current summary in this same CONFIG snapshot. */
@@ -997,12 +989,12 @@ public final class MongoRequiredNoteStore implements RequiredNoteStore {
     private Document capturedStartup(ClientSession session, RequiredNoteOwner owner, boolean barrier) {
         if (retirement != null || MongoValidationClaimObservation.lacksSnapshotRead(client)) return null;
         var stages = new ArrayList<Document>();
-        stages.add(new Document("$match", new Document("_id", CLUSTER_ID)));
+        stages.add(new Document("$match", new Document("_id", "cluster")));
         captureSharedOrigin(stages, owner);
         if (barrier) capturedLookup(stages, SystemCollections.PDK_NOTE_MIGRATIONS, "barrier",
                 new Document("_id", markerId(owner, ALL_KEYS)));
         var snapshot = session == null ? MongoStartConfigRead.snapshot(database, stages) : identity.aggregate(session, stages).first();
-        return snapshot != null && CLUSTER_ID.equals(snapshot.get("_id")) ? snapshot : null;
+        return snapshot != null && "cluster".equals(snapshot.get("_id")) ? snapshot : null;
     }
 
     private static Document capturedExact(Document snapshot, String slot, Object expected) {
@@ -1097,8 +1089,8 @@ public final class MongoRequiredNoteStore implements RequiredNoteStore {
         requireOrdinary(); requireActive.run();
         var result = new ArrayList<RetirementScopeRow>();
         Document cluster = null;
-        try (var rows = scopes.find(session, new Document(BINDING_VERSION_ID, original.bindingVersion())
-                .append(OWNER_KIND, "PIPELINE").append(OWNER_ID, original.pipelineId())).iterator()) {
+        try (var rows = scopes.find(session, new Document("_id.bindingVersion", original.bindingVersion())
+                .append("ownerKind", "PIPELINE").append("ownerId", original.pipelineId())).iterator()) {
             while (rows.hasNext()) {
                 var metadata = rows.next();
                 if (!(metadata.get("_id") instanceof Document id) || !(id.get("namespace") instanceof String namespace)) throw unavailable();
@@ -1106,10 +1098,10 @@ public final class MongoRequiredNoteStore implements RequiredNoteStore {
                 try { owner = new RequiredNoteOwner(original.bindingVersion(), namespace, RequiredNoteOwner.Kind.PIPELINE,
                         original.pipelineId(), original.stateGeneration()); }
                 catch (IllegalArgumentException invalid) { throw unavailable(); }
-                if (cluster == null) cluster = identity.find(session, new Document("_id", CLUSTER_ID)).first();
+                if (cluster == null) cluster = identity.find(session, new Document("_id", "cluster")).first();
                 var token = scopeOf(owner, metadata); checkBinding(cluster, owner);
-                if (metadata.get(LAST_RETIREMENT) instanceof Document retired && operationId.equals(retired.get(OPERATION_ID))) {
-                    if (!Long.valueOf(original.stateGeneration()).equals(retired.get(STATE_GENERATION))) throw unavailable();
+                if (metadata.get("lastRetirement") instanceof Document retired && operationId.equals(retired.get(OPERATION_ID))) {
+                    if (!Long.valueOf(original.stateGeneration()).equals(retired.get("stateGeneration"))) throw unavailable();
                     token = new RequiredNoteScope(owner, retired.getLong(FROM_GENERATION));
                 }
                 result.add(new RetirementScopeRow(token, metadata));
@@ -1128,16 +1120,16 @@ public final class MongoRequiredNoteStore implements RequiredNoteStore {
         var request = original.request();
         if (tokens.size() != original.privateScopesCount() || !MongoPipelineRetirementFacts.notesHash(tokens).equals(original.privateScopesHash())) throw unavailable();
         if (tokens.isEmpty()) return;
-        Document cluster = identity.find(session, new Document("_id", CLUSTER_ID)).first();
+        Document cluster = identity.find(session, new Document("_id", "cluster")).first();
         Document operator = operatorRow != null ? operatorRow
                 : operators.find(session, new Document("_id", request.scope().pipelineId())).first();
         for (var token : tokens) {
             var fixed = new Retirement(token, request.operationId());
             checkRetiringOwner(session, fixed, false, cluster, operator);
             var metadata = scopes.find(session, byScope(token.owner())).first();
-            if (retiredResult(fixed, metadata) == null || !Long.valueOf(0).equals(metadata.get(ORIGIN_GENERATION))
+            if (retiredResult(fixed, metadata) == null || !Long.valueOf(0).equals(metadata.get("originGeneration"))
                     || !incoming(session, token.owner(), metadata).isEmpty() || origins.find(session, byScope(token.owner())).first() != null
-                    || notes.find(session, new Document(BINDING_VERSION_ID, token.owner().bindingVersion()).append(NAMESPACE_ID, token.owner().namespace())).first() != null) throw unavailable();
+                    || notes.find(session, new Document("_id.bindingVersion", token.owner().bindingVersion()).append("_id.namespace", token.owner().namespace())).first() != null) throw unavailable();
         }
     }
 
@@ -1195,7 +1187,7 @@ public final class MongoRequiredNoteStore implements RequiredNoteStore {
     private RequiredNoteScope completePrivate(Retirement fixed) {
         return transactionWithInspection(session -> {
             var owner = fixed.scope().owner();
-            Document cluster = identity.find(session, new Document("_id", CLUSTER_ID)).first();
+            Document cluster = identity.find(session, new Document("_id", "cluster")).first();
             Document operator = operators.find(session, new Document("_id", owner.ownerId())).first();
             checkRetiringOwner(session, fixed, false, cluster, operator);
             var original = fixed.scope();
@@ -1207,25 +1199,25 @@ public final class MongoRequiredNoteStore implements RequiredNoteStore {
             cipherForWrite(session); checkRetiringOwner(session, fixed, true, cluster, operator);
             verifyPhysicalScope(session, original, true);
             long next = original.generation() + 1;
-            Document result = new Document(OPERATION_ID, fixed.operationId())
-                    .append(STATE_GENERATION, original.owner().stateGeneration())
-                    .append(FROM_GENERATION, original.generation()).append("toGeneration", next);
+            Document result = new Document("operationId", fixed.operationId())
+                    .append("stateGeneration", original.owner().stateGeneration())
+                    .append("fromGeneration", original.generation()).append("toGeneration", next);
             Document low = notePrefix(original.owner(), Long.MIN_VALUE).append("key", new MinKey());
             Document high = notePrefix(original.owner(), next).append("key", new MinKey());
             notes.deleteMany(session, new Document("_id", new Document("$gte", low).append("$lt", high)));
             origins.deleteOne(session, byScope(original.owner()).append("generation", original.generation()));
             if (scopes.updateOne(session, byScope(original.owner()).append("generation", original.generation()),
-                    new Document("$set", new Document("generation", next).append(ORIGIN_GENERATION, 0L)
-                            .append(LAST_RETIREMENT, result))).getMatchedCount() != 1) throw unavailable();
+                    new Document("$set", new Document("generation", next).append("originGeneration", 0L)
+                            .append("lastRetirement", result))).getMatchedCount() != 1) throw unavailable();
             return new RequiredNoteScope(original.owner(), next);
         });
     }
 
     private RequiredNoteScope retiredResult(Retirement fixed, Document metadata) {
         var original = fixed.scope(); scopeOf(original.owner(), metadata);
-        if (metadata.get(LAST_RETIREMENT) instanceof Document result && fixed.operationId().equals(result.get(OPERATION_ID))) {
-            if (!Long.valueOf(original.owner().stateGeneration()).equals(result.get(STATE_GENERATION))
-                    || !Long.valueOf(original.generation()).equals(result.get(FROM_GENERATION))) throw unavailable();
+        if (metadata.get("lastRetirement") instanceof Document result && fixed.operationId().equals(result.get("operationId"))) {
+            if (!Long.valueOf(original.owner().stateGeneration()).equals(result.get("stateGeneration"))
+                    || !Long.valueOf(original.generation()).equals(result.get("fromGeneration"))) throw unavailable();
             return new RequiredNoteScope(original.owner(), result.getLong("toGeneration"));
         }
         return null;
@@ -1243,15 +1235,15 @@ public final class MongoRequiredNoteStore implements RequiredNoteStore {
         if (fixed.scope().owner().kind() == RequiredNoteOwner.Kind.PIPELINE
                 && !incoming(session, fixed.scope().owner(), metadata).isEmpty()) throw referenced();
         RequiredNoteOrigin origin = retainedOrigin(session, fixed.scope(), metadata);
-        if (origin == null && notes.find(session, new Document(BINDING_VERSION_ID, fixed.scope().owner().bindingVersion())
-                .append(NAMESPACE_ID, fixed.scope().owner().namespace())).projection(new Document("_id", 1)).first() != null)
+        if (origin == null && notes.find(session, new Document("_id.bindingVersion", fixed.scope().owner().bindingVersion())
+                .append("_id.namespace", fixed.scope().owner().namespace())).projection(new Document("_id", 1)).first() != null)
             throw unavailable();
     }
 
     /** Every retirement mutation, including GLOBAL writes, competes with completion on this exact row. */
     private void checkRetiringOwner(ClientSession session, Retirement fixed, boolean write) {
         var owner = fixed.scope().owner();
-        Document cluster = identity.find(session, new Document("_id", CLUSTER_ID)).first();
+        Document cluster = identity.find(session, new Document("_id", "cluster")).first();
         Document operator = operators.find(session, new Document("_id", owner.ownerId())).first();
         checkRetiringOwner(session, fixed, write, cluster, operator);
     }
@@ -1272,8 +1264,8 @@ public final class MongoRequiredNoteStore implements RequiredNoteStore {
                 || !fixed.operationId().equals(mapping.operationId())) throw unavailable();
         if (write) {
             long fence = operator.getLong("noteWriteFence"); if (fence >= Long.MAX_VALUE - 1) throw unreadable("noteWriteFence");
-            if (operators.updateOne(session, new Document("_id", owner.ownerId()).append(STATE_GENERATION, mapping.stateGeneration())
-                            .append("phase", mapping.phase().name()).append(OPERATION_ID, fixed.operationId()).append("noteWriteFence", fence),
+            if (operators.updateOne(session, new Document("_id", owner.ownerId()).append("stateGeneration", mapping.stateGeneration())
+                            .append("phase", mapping.phase().name()).append("operationId", fixed.operationId()).append("noteWriteFence", fence),
                     new Document("$inc", new Document("noteWriteFence", 1L))).getMatchedCount() != 1) throw unavailable();
         }
     }
@@ -1362,7 +1354,7 @@ public final class MongoRequiredNoteStore implements RequiredNoteStore {
     }
 
     private RequiredNoteOrigin retainedOrigin(RequiredNoteScope scope, Document metadata, Document stored) {
-        if (Long.valueOf(0).equals(metadata.get(ORIGIN_GENERATION))) {
+        if (Long.valueOf(0).equals(metadata.get("originGeneration"))) {
             if (stored != null) throw unreadable("origin");
             return null;
         }
@@ -1491,7 +1483,7 @@ public final class MongoRequiredNoteStore implements RequiredNoteStore {
     }
 
     private void checkBinding(ClientSession session, RequiredNoteOwner owner) {
-        Document cluster = identity.find(session, new Document("_id", CLUSTER_ID)).first();
+        Document cluster = identity.find(session, new Document("_id", "cluster")).first();
         checkBinding(cluster, owner);
     }
 
@@ -1522,7 +1514,7 @@ public final class MongoRequiredNoteStore implements RequiredNoteStore {
     }
 
     private void fenceNoteOwner(ClientSession session, RequiredNoteOwner owner, Document operator) {
-        var filter = new Document("_id", owner.ownerId()).append(STATE_GENERATION, owner.stateGeneration())
+        var filter = new Document("_id", owner.ownerId()).append("stateGeneration", owner.stateGeneration())
                 .append("phase", "ACTIVE").append("noteWriteFence", operator.getLong("noteWriteFence"));
         if (operators.updateOne(session, filter,
                 new Document("$inc", new Document("noteWriteFence", 1L))).getMatchedCount() != 1) throw unavailable();
@@ -1554,23 +1546,23 @@ public final class MongoRequiredNoteStore implements RequiredNoteStore {
     }
 
     private static RequiredNoteScope scopeOf(RequiredNoteOwner owner, Document document) {
-        if (document == null || !owner.kind().name().equals(document.get(OWNER_KIND))
-                || !owner.ownerId().equals(document.get(OWNER_ID))
+        if (document == null || !owner.kind().name().equals(document.get("ownerKind"))
+                || !owner.ownerId().equals(document.get("ownerId"))
                 || !(document.get("generation") instanceof Long generation) || generation < 1) throw unavailable();
         if (!(document.get("writeFence") instanceof Long fence) || fence < 0 || fence == Long.MAX_VALUE) {
             throw unreadable("writeFence");
         }
-        if (!(document.get(ORIGIN_GENERATION) instanceof Long originGeneration)
+        if (!(document.get("originGeneration") instanceof Long originGeneration)
                 || (originGeneration != 0 && originGeneration.longValue() != generation.longValue())
-                || (owner.kind() == RequiredNoteOwner.Kind.GLOBAL && originGeneration != 0)) throw unreadable(ORIGIN_GENERATION);
-        if (document.containsKey(LAST_RETIREMENT)) {
-            if (!(document.get(LAST_RETIREMENT) instanceof Document result)
-                    || !result.keySet().equals(java.util.Set.of(OPERATION_ID, STATE_GENERATION, FROM_GENERATION, "toGeneration"))
-                    || !(result.get(OPERATION_ID) instanceof String operation) || operation.isBlank()
-                    || !(result.get(STATE_GENERATION) instanceof Long state) || state < 1 || state == Long.MAX_VALUE
-                    || !(result.get(FROM_GENERATION) instanceof Long from) || from < 1 || from >= Long.MAX_VALUE - 1
+                || (owner.kind() == RequiredNoteOwner.Kind.GLOBAL && originGeneration != 0)) throw unreadable("originGeneration");
+        if (document.containsKey("lastRetirement")) {
+            if (!(document.get("lastRetirement") instanceof Document result)
+                    || !result.keySet().equals(java.util.Set.of("operationId", "stateGeneration", "fromGeneration", "toGeneration"))
+                    || !(result.get("operationId") instanceof String operation) || operation.isBlank()
+                    || !(result.get("stateGeneration") instanceof Long state) || state < 1 || state == Long.MAX_VALUE
+                    || !(result.get("fromGeneration") instanceof Long from) || from < 1 || from >= Long.MAX_VALUE - 1
                     || !(result.get("toGeneration") instanceof Long to) || to != from + 1 || to > generation
-                    || owner.kind() != RequiredNoteOwner.Kind.PIPELINE) throw unreadable(LAST_RETIREMENT);
+                    || owner.kind() != RequiredNoteOwner.Kind.PIPELINE) throw unreadable("lastRetirement");
         }
         long outgoing = carryCount(document, "outgoingCarries");
         long incoming = carryCount(document, "incomingCarries");
