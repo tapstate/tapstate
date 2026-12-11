@@ -9,6 +9,7 @@ import io.tapstate.spi.store.ValidationTaskStore;
 import java.time.*;
 import java.util.*;
 import java.util.function.Function;
+import java.util.stream.IntStream;
 import io.tapstate.runtime.probe.ValidationOperation.OwnerLease;
 
 /** Direct FULL authoring over independent evaluation and the original CONFIG compare-and-swap. */
@@ -141,8 +142,24 @@ public final class ValidationConfigurationService {
                 Long.toString(value.full().nextStartSequence()),value.closed(),value.settings().full().method().name(),value.comparison().fingerprint(),value.settings().full().historyLimit(),
                 schedule(value.settings().full().schedule()),value.settings().full().scheduleEnabled(),value.comparison().mappings().stream().map(mapping->new SavedMapping(
                     mapping.mappingId(),mapping.outputId(),mapping.source().sourceId(),mapping.source().table(),mapping.target().sourceId(),mapping.target().table(),
-                    mapping.keys()==null?null:new Key(mapping.keys().confirmationId(),java.util.stream.IntStream.range(0,mapping.keys().sourcePaths().size())
-                            .mapToObj(index->new SavedPair(mapping.keys().sourcePaths().get(index),mapping.keys().targetPaths().get(index))).toList()))).toList(),ValidationExecutionService.Context.from(context),permission(value),observation(observations.read(value.task(),value.revision()).orElse(null))));
+                    savedKey(mapping, value.settings().full().method()))).toList(),ValidationExecutionService.Context.from(context),permission(value),observation(observations.read(value.task(),value.revision()).orElse(null))));
+    }
+    private static Key savedKey(ValidationTaskSpec.Mapping mapping, ValidationMethod method) {
+        var direct = mapping.keys();
+        if (direct != null) return savedKey(direct.confirmationId(), direct.sourcePaths(), direct.targetPaths());
+
+        var operator = mapping.operator();
+        if (method == ValidationMethod.COUNT || operator == null || operator.comparisonKey().isEmpty()
+                || operator.rules().isEmpty()) return null;
+
+        // A keyed operator stores the confirmation in its first frozen rule and the effective key in its binding.
+        var sourcePaths = operator.comparisonKey().stream().map(component -> component.binding().path()).toList();
+        var targetPaths = operator.target().physicalKey().stream().map(ValidationKeyBinding.Component::path).toList();
+        return savedKey(operator.rules().getFirst().version(), sourcePaths, targetPaths);
+    }
+    private static Key savedKey(String confirmationId, List<List<String>> sourcePaths, List<List<String>> targetPaths) {
+        return new Key(confirmationId, IntStream.range(0, sourcePaths.size())
+                .mapToObj(index -> new SavedPair(sourcePaths.get(index), targetPaths.get(index))).toList());
     }
     private Permission permission(ValidationTaskStore.Snapshot snapshot){
         var value=snapshot.full().permission();if(value==null)return null;var original=value.start();

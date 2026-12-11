@@ -94,6 +94,37 @@ class ValidationConfigurationServiceTest {
         assertThat(result.outcome()).isEqualTo("APPLIED");assertThat(result.receiptRevision()).isEqualTo("8");assertThat(result.scheduleEnabled()).isFalse();
         assertThat(probe.calls).isZero();assertThat(calls).hasValue(1);assertThat(audits).singleElement().satisfies(value->assertThat(value.operationId()).isEqualTo("validation.schedule-disable"));
     }
+    @Test void taskReadReturnsTheExactStoredOperatorKeyConfirmation() {
+        var store = new Store();
+        var probe = new Probe();
+        var confirmation = UUID.randomUUID().toString();
+        var hash = "a".repeat(64);
+        var sourceKey = new ValidationKeyBinding.Component(List.of("_id"), ValidationKey.Kind.EXACT_NUMBER, Set.of());
+        var targetKey = new ValidationKeyBinding.Component(List.of("order_id"), ValidationKey.Kind.EXACT_NUMBER, Set.of());
+        var operator = new ValidationOperatorBinding(
+                new ValidationOperatorBinding.Side(ValidationOperatorBinding.Strategy.ORDERED_SCAN, List.of(sourceKey), hash, hash),
+                new ValidationOperatorBinding.Side(ValidationOperatorBinding.Strategy.ORDERED_SCAN, List.of(targetKey), hash, hash),
+                List.of(new ValidationOperatorBinding.Component(ValidationOperatorBinding.Origin.FIELD, null, sourceKey)),
+                List.of(), List.of(new ValidationOperatorBinding.Rule("assemble", "NEST", confirmation, hash)));
+        var base = comparison(hash);
+        var original = base.mappings().getFirst();
+        var comparison = new ValidationTaskSpec(base.pipelineId(), base.dependencyHashes(), 1, "operator-full-v1",
+                List.of(new ValidationTaskSpec.Mapping(original.mappingId(), original.outputKind(), original.outputId(),
+                        original.source(), original.target(), null, operator)));
+        var task = new ValidationReportAdmission.Task("cluster", "flow", "task", GENERATION);
+        var expected = new ValidationConfigurationService.Key(confirmation,
+                List.of(new ValidationConfigurationService.SavedPair(List.of("_id"), List.of("order_id"))));
+        for (var method : List.of(ValidationMethod.UNIQUE_KEY, ValidationMethod.FULL_COLUMN)) {
+            store.current = new ValidationTaskStore.Snapshot(task, 1, UUID.randomUUID(), comparison,
+                    ValidationTaskStore.Settings.defaults(method, 0), 1, UUID.randomUUID(), false,
+                    new ValidationTaskStore.Mode(1, null), new ValidationTaskStore.Mode(1, null));
+            var read = service(store, probe, ignored -> {}).read("flow", "task").orElseThrow();
+            assertThat(read.mappings().getFirst().keys()).isEqualTo(expected);
+            assertThat(read.comparisonFingerprint()).isEqualTo(comparison.fingerprint());
+        }
+        assertThat(store.creates + store.updates + probe.calls).isZero();
+    }
+
     @Test void taskReadRetainsAnOriginalPermissionAcrossDefinitionChangesWithoutExecutingMetadata(){
         var store=new Store();var probe=new Probe();var comparison=comparison("a".repeat(64));
         var task=new ValidationReportAdmission.Task("cluster","flow","task",GENERATION);var owner=new ValidationOwner("cluster","flow","node","boot",1,1,1);
