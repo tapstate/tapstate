@@ -86,6 +86,76 @@ class AQuietNestTableResumesAfterRestartIT {
         }
     }
 
+
+    @Test
+    void appendRootRendersOrderedSharedLogChangesAndContinuesFromColdState(@TempDir Path plugins) throws Exception {
+        String uri = SharedMongo.replicaSetUrl("append_nest_input");
+        var input = EndpointAddress.uri(uri);
+        try (var storage = PreparedNativeStore.create(); var mongo = new MongoEndpoints();
+                var documents = new NativeSrsDocuments(storage)) {
+            var target = EndpointAddress.uri(storage.masterUri());
+            String chain;
+            String consumer;
+            try (var server = Tiers.IN_PROCESS.launch(storage, plugins)) {
+                var control = new ControlPlane(server.baseUrl());
+                storage.loginAndAwaitBusiness(control);
+                mongo.seed(input, "orders", List.of(Map.of("id", 101, "note", "original")));
+                mongo.seed(input, QUIET, List.of(Map.of("id", 42, "order_id", 101, "sku", "one")));
+                control.registerConnector("mongodb", ConnectorJars.bytesFor("mongodb"));
+                var resources = new java.util.LinkedHashMap<>(workspace(uri));
+                resources.compute(PIPELINE + ".tap.yml", (file, yaml) -> yaml.replace(
+                        "      from: o\n", "      from: o\n      mode: append\n"));
+                control.apply(Map.of(SOURCE + ".tap.yml", resources.get(SOURCE + ".tap.yml")));
+                control.discoverSchema(SOURCE, "mongodb", Map.of("isUri", true, "uri", uri));
+                control.apply(resources);
+                control.lifecycle(PIPELINE, LifecycleVerb.START);
+                Await.until("the snapshot root and child to land", WAIT, () -> {
+                    var snapshots = control.snapshotTables(PIPELINE);
+                    return snapshots.size() == 2 && snapshots.values().stream().allMatch(TableSnapshot::landed)
+                            && items(mongo, target).equals(List.of("one"));
+                }, () -> control.failure(PIPELINE) + " " + mongo.documents(target, VIEW));
+                var membership = documents.pipelineMembership(PIPELINE, SOURCE).get("_id", Document.class);
+                chain = membership.getString("chain");
+                consumer = membership.getString("consumer");
+
+                mongo.update(input, "orders", Map.of("id", 101), Map.of("note", "edited"));
+                Await.until("the first shared-log change to render the old child", WAIT, () ->
+                        onlyRoot(mongo, target).getString("note").equals("edited")
+                        && items(mongo, target).equals(List.of("one"))
+                        && documents.consumerReadSeq(chain, consumer, "orders") >= 0,
+                        () -> control.failure(PIPELINE) + " " + mongo.documents(target, VIEW));
+
+                mongo.update(input, QUIET, Map.of("id", 42), Map.of("sku", "two"));
+                Await.until("the next shared-log change to render the new child", WAIT, () ->
+                        items(mongo, target).equals(List.of("two"))
+                        && documents.consumerReadSeq(chain, consumer, QUIET) >= 0,
+                        () -> control.failure(PIPELINE) + " " + mongo.documents(target, VIEW));
+                assertThat(onlyRoot(mongo, target).getString("note")).isEqualTo("edited");
+            }
+            try (var server = Tiers.IN_PROCESS.launch(storage, plugins)) {
+                var control = new ControlPlane(server.baseUrl());
+                storage.loginAndAwaitBusiness(control);
+                Await.until("the append root to resume", WAIT,
+                        () -> control.state(PIPELINE).filter(state -> state == PipelineState.RUNNING
+                                || state == PipelineState.FAILED).isPresent(), () -> control.failure(PIPELINE).toString());
+                assertThat(control.state(PIPELINE)).as("recovery outcome: %s", control.failure(PIPELINE))
+                        .contains(PipelineState.RUNNING);
+                mongo.update(input, QUIET, Map.of("id", 42), Map.of("sku", "three"));
+                Await.until("the restarted NEST to update the retained root", WAIT, () ->
+                        items(mongo, target).equals(List.of("three"))
+                        && documents.consumerReadSeq(chain, consumer, QUIET) >= 1,
+                        () -> control.failure(PIPELINE) + " " + mongo.documents(target, VIEW));
+                assertThat(onlyRoot(mongo, target).getString("note")).isEqualTo("edited");
+            }
+        }
+    }
+
+    private static Document onlyRoot(MongoEndpoints mongo, EndpointAddress target) {
+        var rows = mongo.documents(target, VIEW);
+        assertThat(rows).hasSize(1);
+        return rows.getFirst();
+    }
+
     private static void restoreOldEpochBoundary(PreparedNativeStore storage, Document row) {
         // Replay the previous writer's version-one BSON output after the original server has stopped.
         var progress = row.get("progress", Document.class);

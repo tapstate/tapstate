@@ -935,12 +935,14 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
                 var structure = new MongoCacheMetadataStructure(database, rateRetention);
                 structure.verifyFacet(SystemCollections.CACHE_NEST_STATE);
                 structure.verifyFacet(SystemCollections.CACHE_NEST_SHAPES);
+                access.requireNestCompatibility(session, target.getName());
                 return null;
             });
             return;
         }
         access.operatorPreparation(session -> {
             var inventory = MongoOperatorInventory.require(session, database, scope);
+            access.requireNestCompatibility(session, target.getName());
             String stored = MongoCacheOperatorDatabases.prepare(session, database, target, operatorDatabases, operationId, requireActive);
             MongoOperatorInventory.rememberDatabase(session, database, scope, inventory, target.getName(), stored);
             return null;
@@ -1067,6 +1069,10 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
     public io.tapstate.core.lifecycle.CheckpointDoc startCheckpoint(io.tapstate.spi.store.PipelineIntentScope scope,
             Runnable requireActive) {
         return pipelineAccess(scope, null, requireActive).startCheckpoint();
+    }
+
+    public CheckpointDoc startCheckpoint(PipelineIntentScope scope, Runnable requireActive, boolean checkNest) {
+        return pipelineAccess(scope, null, requireActive).startCheckpoint(checkNest);
     }
 
     /** Loads the committed effective routes without accessing a source log or a connector. */

@@ -2021,7 +2021,7 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
 
     private long stateBytes(Touched document) {
         if (store instanceof MapNestStore<?> map && map.batchesRoots()) {
-            if (document.encoded == null) document.encoded = StateWaveSize.encode(document.assembly);
+            if (document.encoded == null) document.encoded = NestStateEncoding.encode(document.assembly);
             return document.encoded.length;
         }
         return StateWaveSize.of(document.assembly);

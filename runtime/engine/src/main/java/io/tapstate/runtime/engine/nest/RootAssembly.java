@@ -1,5 +1,7 @@
 package io.tapstate.runtime.engine.nest;
 
+import static io.tapstate.runtime.engine.nest.NestStateEncoding.*;
+
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.event.ChainPosition;
 import io.tapstate.core.event.ConvertedValue;
@@ -23,6 +25,7 @@ import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Function;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
@@ -150,9 +153,96 @@ public final class RootAssembly implements Serializable {
         var original = outputHistory;
         try {
             outputHistory = candidate;
-            return StateWaveSize.encode(this);
+            return NestStateEncoding.encode(this);
         } finally {
             outputHistory = original;
+        }
+    }
+
+    Map<String, Object> coldState() {
+        var nodes = new ColdNodes();
+        return doc("rootRow", value(rootFields), "rootOrder", order(rootOrder), "rootPresent", rootPresent,
+                "flatFields", flatFields == null ? null : entries(flatFields, key -> key, keys -> List.copyOf(keys)),
+                "missing", missingObjectReferences == null ? null : array(missingObjectReferences,
+                        ref -> doc("path", ref.path(), "namespace", ref.namespace(), "key", value(ref.key()))),
+                "children", nodes.encodeChildren(children),
+                "byIdentity", entries(byIdentity, path -> path, index -> entries(index, NestStateEncoding::value, nodes::id)),
+                "waiting", entries(waiting, on -> doc("path", on.pathId(), "identity", value(on.identity())),
+                        bucket -> array(bucket, pending -> doc("held", element(pending.held()),
+                                "node", pending.node() == null ? null : nodes.id(pending.node())))),
+                "rootLowest", positions(fromRoot.lowest), "rootHighest", positions(fromRoot.highest),
+                "held", array(heldElements, NestStateEncoding::element), "history", history(outputHistory),
+                "nodes", nodes.documents);
+    }
+
+    static RootAssembly fromColdState(Fields state) {
+        var root = new RootAssembly();
+        root.rootFields = row(state.get("rootRow"));
+        root.rootOrder = readOrder(state.get("rootOrder"));
+        root.rootPresent = state.bool("rootPresent");
+        if (root.rootPresent && (root.rootFields == null || root.rootOrder == null)) throw new IllegalArgumentException();
+        Object flat = state.get("flatFields");
+        root.flatFields = flat == null ? null : map(flat, NestStateEncoding::string,
+                keys -> set(strings(keys)));
+        Object missing = state.get("missing");
+        root.missingObjectReferences = missing == null ? null : set(readArray(missing, encoded -> {
+            var ref = fields(encoded);
+            return new MissingObjectReference(strings(ref.get("path")), ref.text("namespace"), tuple(ref.get("key")));
+        }));
+        var documents = readArray(state.get("nodes"), NestStateEncoding::fields);
+        var nodes = documents.stream().map(node -> {
+            var restored = new ElementNode(row(node.get("row")), requiredOrder(node.get("order")), Map.of());
+            restored.deletedAt = readOrders(node.get("deletedAt"));
+            if (!restored.deleted() && !restored.deletedAt.isEmpty()) throw new IllegalArgumentException();
+            return restored;
+        }).toList();
+        Function<Object, ElementNode> link = id -> nodes.get(readInt(id));
+        for (int i = 0; i < documents.size(); i++) {
+            nodes.get(i).children.putAll(ColdNodes.decodeChildren(documents.get(i).get("children"), link));
+        }
+        root.children = ColdNodes.decodeChildren(state.get("children"), link);
+        root.byIdentity = map(state.get("byIdentity"), NestStateEncoding::strings,
+                index -> map(index, NestStateEncoding::readValue, link));
+        root.waiting = map(state.get("waiting"), encoded -> {
+            var on = fields(encoded);
+            return new WaitingOn(strings(on.get("path")), readValue(on.get("identity")));
+        }, bucket -> new ArrayList<>(readArray(bucket, encoded -> {
+            var pending = fields(encoded);
+            Object node = pending.get("node");
+            return new Pending(readElement(pending.get("held")), node == null ? null : link.apply(node));
+        })));
+        root.fromRoot.lowest.putAll(readPositions(state.get("rootLowest")));
+        root.fromRoot.highest.putAll(readPositions(state.get("rootHighest")));
+        root.heldElements = new ArrayList<>(readArray(state.get("held"), NestStateEncoding::readElement));
+        root.outputHistory = readHistory(state.get("history"));
+        return root;
+    }
+
+    /**
+     * The tree, waiting buckets and identity index can name the same mutable node. Store the
+     * node once and reconstruct its shared identity using local document ordinals.
+     */
+    private static final class ColdNodes {
+        private final Map<ElementNode, Integer> ids = new java.util.IdentityHashMap<>();
+        private final List<Object> documents = new ArrayList<>();
+
+        Object id(ElementNode node) {
+            Integer found = ids.get(node);
+            if (found != null) return i32(found);
+            int ordinal = documents.size();
+            ids.put(node, ordinal);
+            documents.add(null);
+            documents.set(ordinal, doc("row", value(node.fields), "order", order(node.order),
+                    "deletedAt", orders(node.deletedAt), "children", encodeChildren(node.children)));
+            return i32(ordinal);
+        }
+
+        Object encodeChildren(Map<String, Map<List<Object>, ElementNode>> children) {
+            return entries(children, slot -> slot, child -> entries(child, NestStateEncoding::value, this::id));
+        }
+
+        static Map<String, Map<List<Object>, ElementNode>> decodeChildren(Object encoded, Function<Object, ElementNode> link) {
+            return map(encoded, slot -> (String) slot, children -> map(children, NestStateEncoding::tuple, link));
         }
     }
 

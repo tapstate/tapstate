@@ -43,7 +43,7 @@ final class RootStateBatch {
 
     void add(Object key, RootAssembly state) {
         long arrival = clock.millis();
-        byte[] prepared = reuseEncoding ? StateWaveSize.encode(state) : null;
+        byte[] prepared = reuseEncoding ? NestStateEncoding.encode(state) : null;
         long weight = (prepared == null ? StateWaveSize.of(state) : prepared.length) + 1024L;
         if (pending() && bytes + weight > MAX_BYTES) {
             // Settle the current replacement too so the caller can emit all queued output in order.

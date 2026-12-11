@@ -24,6 +24,7 @@ import java.time.Duration;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
+import static io.tapstate.adapters.mongostore.MongoNestStateFixture.nestState;
 import static org.assertj.core.api.Assertions.*;
 
 /** Actual transactions bind opaque operator bytes to one physical scope and original execution. */
@@ -36,26 +37,69 @@ class MongoCacheOperatorStateStoreIT {
     private static final WorkloadOwner OWNER = new WorkloadOwner("node-a", "boot-a");
     private static final Runnable ACTIVE = () -> {};
 
+    @Test void formatChecksDistinguishLegacyRowsFromUnknownAndDamagedRowsWithoutChangingTheCheckpoint() {
+        withFixture(f -> {
+            var at = f.at(OperatorPlacement.Resource.NEST_STATE);
+            var writer = f.writer(at);
+            writer.save(at.mapName(), "key", nestState(1, 2));
+            f.stop(7);
+            var table = SystemCollections.CACHE_NEST_STATE.on(f.database);
+            var current = table.find().first();
+            assertThat(current.getInteger("formatVersion")).isEqualTo(3);
+            assertThat(current.get("state", Document.class).getInteger("payloadVersion")).isEqualTo(1);
+            assertThat(writer.load(at.mapName(), "missing")).isEmpty();
+
+            var legacy = new Document(current).append("formatVersion", 2).append("state", new Binary(javaObject()));
+            var unknown = new Document(current).append("formatVersion", 4);
+            var malformed = new Document(current).append("formatVersion", 2).append("state", new Binary(new byte[]{1}));
+            var unknownPayload = new Document(current).append("state",
+                    new Document(current.get("state", Document.class)).append("payloadVersion", 2));
+            for (var row : List.of(legacy, unknown, malformed, unknownPayload)) {
+                table.replaceOne(new Document("_id", current.get("_id")), row);
+                var before = f.snapshot();
+                var expected = row.equals(legacy) ? IoError.PIPELINE_STATE_REBUILD_REQUIRED : IoError.DOCUMENT_UNREADABLE;
+                code(() -> writer.load(at.mapName(), "key"), expected);
+                code(() -> writer.loadAll(at.mapName(), List.of("key")), expected);
+                code(() -> f.inspect(7, (placement, key, bytes, pending) -> fail("unreadable state was returned")), expected);
+                code(() -> f.domain.startCheckpoint(SCOPE, ACTIVE, true), expected);
+                code(() -> f.domain.prepareOperatorDatabase(SCOPE, f.database.getName(),
+                        WorkloadClaimFence.from(f.claim), UUID.randomUUID().toString(), ACTIVE), expected);
+                assertThat(f.snapshot()).isEqualTo(before);
+            }
+        });
+    }
+
+    private static byte[] javaObject() {
+        try (var bytes = new java.io.ByteArrayOutputStream();
+             var objects = new java.io.ObjectOutputStream(bytes)) {
+            objects.writeObject(new LinkedHashMap<>(Map.of("legacy", 1)));
+            objects.flush();
+            return bytes.toByteArray();
+        } catch (java.io.IOException impossible) {
+            throw new AssertionError(impossible);
+        }
+    }
+
     @Test void openingNestRechecksBytesWhenOtherWritesAdvanceTheFence() {
         withFixture(f -> {
             var root = f.at(OperatorPlacement.Resource.NEST_STATE);
             var writer = f.writer(root);
-            writer.save(root.mapName(), "one", new byte[]{1});
+            writer.save(root.mapName(), "one", nestState(1));
             SystemCollections.CACHE_PIPELINE_STATE.on(f.database).updateOne(new Document("_id", SCOPE.pipelineId()),
                     new Document("$set", new Document("stateJson", "RUNNING").append("epoch", 7L)));
             var access = new MongoCachePipelineAccess(f.client, f.database, SCOPE, WorkloadClaimFence.from(f.claim), ACTIVE);
             var image = new MongoStoppedNest(access, 7).starting(f.client, ACTIVE, (p, key, state, pending) -> {},
-                    root, replay -> replay.accept("one", new byte[]{3}));
+                    root, replay -> replay.accept("one", nestState(3)));
             Runnable replace = () -> access.stateTransaction(true, session -> {
                 MongoStoppedNest.replace(session, access, image.replacement());
                 return null;
             });
-            writer.save(root.mapName(), "one", new byte[]{2});
+            writer.save(root.mapName(), "one", nestState(2));
             code(replace::run, IoError.WORKLOAD_CLAIM_FENCED);
-            assertThat(writer.load(root.mapName(), "one").orElseThrow()).containsExactly(2);
-            writer.save(root.mapName(), "one", new byte[]{1});
+            assertThat(writer.load(root.mapName(), "one").orElseThrow()).isEqualTo(nestState(2));
+            writer.save(root.mapName(), "one", nestState(1));
             replace.run();
-            assertThat(writer.load(root.mapName(), "one").orElseThrow()).containsExactly(3);
+            assertThat(writer.load(root.mapName(), "one").orElseThrow()).isEqualTo(nestState(3));
             code(replace::run, IoError.WORKLOAD_CLAIM_FENCED);
         });
     }
@@ -66,13 +110,13 @@ class MongoCacheOperatorStateStoreIT {
             var peer = new OperatorPlacement(SCOPE, at.database(), at.resource(), "step", "root", "empty");
             var writer = (NestReleaseStore) f.writer(at);
             var rows = new LinkedHashMap<String, byte[]>();
-            for (int i = 0; i < 260; i++) rows.put("order-" + i, new byte[]{(byte) i});
+            for (int i = 0; i < 260; i++) rows.put("order-" + i, nestState((byte) i));
             writer.saveAll(at.mapName(), rows);
             String pending = "\u8ba2\u5355\0\u5f85\u79fb\u4ea4";
-            writer.saveWithRelease(at.mapName(), pending, new byte[]{7}, new byte[]{8});
-            rows.put(pending, new byte[]{7});
+            writer.saveWithRelease(at.mapName(), pending, nestState(7), new byte[]{8});
+            rows.put(pending, nestState(7));
             var empty = f.writer(peer);
-            empty.save(peer.mapName(), "gone", new byte[]{1});
+            empty.save(peer.mapName(), "gone", nestState(1));
             empty.delete(peer.mapName(), "gone");
             PipelineStoreViews.NestVisitor unexpected = (p, key, bytes, release) -> fail("unexpected row");
             code(() -> f.inspect(0, unexpected), IoError.WORKLOAD_CLAIM_FENCED);
@@ -100,7 +144,7 @@ class MongoCacheOperatorStateStoreIT {
         withFixture(f -> {
             var at = f.at(OperatorPlacement.Resource.NEST_STATE);
             var rows = new LinkedHashMap<String, byte[]>();
-            for (int i = 0; i < 300; i++) rows.put("order-" + i, new byte[]{1});
+            for (int i = 0; i < 300; i++) rows.put("order-" + i, nestState(1));
             f.writer(at).saveAll(at.mapName(), rows);
             f.stop(7);
             var visited = new HashSet<String>();
@@ -117,12 +161,12 @@ class MongoCacheOperatorStateStoreIT {
         withFixture(f -> {
             var at = f.at(OperatorPlacement.Resource.NEST_STATE);
             var writer = f.writer(at);
-            writer.save(at.mapName(), "key", new byte[]{1});
+            writer.save(at.mapName(), "key", nestState(1));
             f.stop(7);
             code(() -> f.inspect(7, (p, key, bytes, release) ->
-                    writer.save(at.mapName(), key, new byte[]{2})), IoError.WORKLOAD_CLAIM_FENCED);
+                    writer.save(at.mapName(), key, nestState(2))), IoError.WORKLOAD_CLAIM_FENCED);
             code(() -> f.inspect(7, (p, key, bytes, release) -> f.stop(8)), IoError.WORKLOAD_CLAIM_FENCED);
-            assertThat(f.inspect(8, (p, key, bytes, release) -> assertThat(bytes).containsExactly((byte) 2)))
+            assertThat(f.inspect(8, (p, key, bytes, release) -> assertThat(bytes).isEqualTo(nestState(2))))
                     .isEqualTo(Map.of(at, 1L));
         });
     }
@@ -131,18 +175,18 @@ class MongoCacheOperatorStateStoreIT {
         withFixture(f -> {
             var at = f.at(OperatorPlacement.Resource.NEST_STATE);
             var peer = new OperatorPlacement(SCOPE, at.database(), at.resource(), "step", "root", "peer");
-            for (var p : List.of(at, peer)) f.writer(p).save(p.mapName(), "key", new byte[]{1});
+            for (var p : List.of(at, peer)) f.writer(p).save(p.mapName(), "key", nestState(1));
             f.stop(7);
             var table = SystemCollections.CACHE_NEST_STATE.on(f.database);
             var first = new AtomicBoolean(true);
             var counts = f.inspect(7, (p, key, bytes, release) -> {
-                assertThat(bytes).containsExactly((byte) 1);
+                assertThat(bytes).isEqualTo(nestState(1));
                 // Bypass the application counter to isolate Mongo's snapshot across two cursors.
                 if (first.getAndSet(false)) table.updateMany(new Document(),
-                        new Document("$set", new Document("state", new Binary(new byte[]{2}))));
+                        new Document("$set", new Document("state", org.bson.BsonDocument.parse(new String(nestState(2), java.nio.charset.StandardCharsets.UTF_8)))));
             });
             assertThat(counts).isEqualTo(Map.of(at, 1L, peer, 1L));
-            assertThat(f.inspect(7, (p, key, bytes, release) -> assertThat(bytes).containsExactly((byte) 2)))
+            assertThat(f.inspect(7, (p, key, bytes, release) -> assertThat(bytes).isEqualTo(nestState(2))))
                     .isEqualTo(counts);
             table.updateMany(new Document(), new Document("$set", new Document("pendingRelease", true)));
             code(() -> f.inspect(7, (p, key, bytes, release) -> fail("broken row")), IoError.DOCUMENT_UNREADABLE);
@@ -162,7 +206,7 @@ class MongoCacheOperatorStateStoreIT {
                 var first = claims.advanceExecution(pipeline, 1, Set.of(node.owner().nodeId())).orElseThrow();
                 var at = f.at(OperatorPlacement.Resource.NEST_STATE);
                 var fence = WorkloadClaimFence.from(first);
-                f.domain.executionBoundNestState(at, fence, ACTIVE).save(at.mapName(), "key", new byte[]{1});
+                f.domain.executionBoundNestState(at, fence, ACTIVE).save(at.mapName(), "key", nestState(1));
                 f.stop(7);
                 code(() -> f.domain.inspectStoppedNest(SCOPE, fence, 7, ACTIVE,
                         (p, key, bytes, release) -> fail("writer still owns placement")), IoError.WORKLOAD_CLAIM_FENCED);
@@ -182,7 +226,7 @@ class MongoCacheOperatorStateStoreIT {
             bound.nestShapes(SCOPE, target.getName(), fence, ACTIVE).recordIfAbsent("extra", Set.of("root"));
             var at = new OperatorPlacement(SCOPE, target.getName(), OperatorPlacement.Resource.NEST_STATE,
                     "extra", "root", "orders");
-            bound.operatorState(at, fence, ACTIVE).save(at.mapName(), "key", new byte[]{1});
+            bound.operatorState(at, fence, ACTIVE).save(at.mapName(), "key", nestState(1));
             f.stop(7);
             assertThat(bound.inspectStoppedNest(SCOPE, fence, 7, ACTIVE,
                     (p, key, bytes, release) -> assertThat(key).isEqualTo("key"))).isEqualTo(Map.of(at, 1L));
@@ -203,14 +247,14 @@ class MongoCacheOperatorStateStoreIT {
             var placement = f.at(OperatorPlacement.Resource.NEST_STATE);
             var namespace = placement.mapName();
             var writer = (MongoCacheOperatorStateStore) f.domain.executionBoundNestState(placement, WorkloadClaimFence.from(f.claim), ACTIVE);
-            writer.save(namespace, "order", new byte[]{1});
+            writer.save(namespace, "order", nestState(1));
             long opens = MongoCacheOperatorStateStore.LEASE_OPENS.get();
             Thread.sleep(MongoCacheOperatorStateStore.DEFAULT_LEASE_MILLIS + 100);
-            writer.save(namespace, "order", new byte[]{2});
-            assertThat(writer.load(namespace, "order")).hasValue(new byte[]{2});
+            writer.save(namespace, "order", nestState(2));
+            assertThat(writer.load(namespace, "order")).hasValue(nestState(2));
             assertThat(MongoCacheOperatorStateStore.LEASE_OPENS.get()).isEqualTo(opens);
             writer.dropLease();
-            writer.save(namespace, "order", new byte[]{3});
+            writer.save(namespace, "order", nestState(3));
             assertThat(MongoCacheOperatorStateStore.LEASE_OPENS.get()).isEqualTo(opens + 1);
             assertThat(f.domain.workloadClaims(BUSINESS).release(f.claim)).isTrue();
             code(() -> writer.delete(namespace, "order"), IoError.WORKLOAD_CLAIM_FENCED);
@@ -238,7 +282,7 @@ class MongoCacheOperatorStateStoreIT {
                         .map(path -> new OperatorPlacement(SCOPE, at.database(), at.resource(), at.stepId(), path, at.namespace()))
                         .toList();
                 for (var position : otherPositions) {
-                    f.domain.executionBoundNestState(position, fence, ACTIVE).save(position.mapName(), "other", new byte[]{5});
+                    f.domain.executionBoundNestState(position, fence, ACTIVE).save(position.mapName(), "other", nestState(5));
                 }
                 var fences = SystemCollections.CACHE_NEST_WRITE_FENCES.on(f.database);
                 var gate = new CountDownLatch(1);
@@ -268,22 +312,22 @@ class MongoCacheOperatorStateStoreIT {
                     var writer = new MongoCacheOperatorStateStore(access, at, true);
                     writer.openLease();
                     commands.clear();
-                    writer.save(namespace, "first", new byte[]{1});
+                    writer.save(namespace, "first", nestState(1));
                     assertThat(commands).containsExactly("find:operator_cleanup", "update:" + fenceCollection,
                             "update:nest_state", "commitTransaction");
                     commands.clear();
                     writer.saveAllWithRelease(namespace, Map.of(
-                            "first", new NestReleaseStore.ReleaseWrite(new byte[]{2}, new byte[]{8}),
-                            "second", new NestReleaseStore.ReleaseWrite(new byte[]{3}, null)));
+                            "first", new NestReleaseStore.ReleaseWrite(nestState(2), new byte[]{8}),
+                            "second", new NestReleaseStore.ReleaseWrite(nestState(3), null)));
                     assertThat(commands).containsExactly("find:operator_cleanup", "update:" + fenceCollection,
                             "update:nest_state", "commitTransaction");
                     assertThat(fences.countDocuments()).isEqualTo(3);
                     assertThat(writer.pendingReleases(namespace, null)).containsExactly(
                             new NestReleaseStore.PendingKey("first", new byte[]{8}));
-                    assertThat(writer.load(namespace, "first")).hasValue(new byte[]{2});
-                    assertThat(writer.load(namespace, "second")).hasValue(new byte[]{3});
+                    assertThat(writer.load(namespace, "first")).hasValue(nestState(2));
+                    assertThat(writer.load(namespace, "second")).hasValue(nestState(3));
                     pause.set(true);
-                    var delayed = worker.submit(() -> writer.save(namespace, "old", new byte[]{9}));
+                    var delayed = worker.submit(() -> writer.save(namespace, "old", nestState(9)));
                     WorkloadClaim next;
                     try {
                         assertThat(gate.await(5, TimeUnit.SECONDS)).isTrue();
@@ -298,11 +342,11 @@ class MongoCacheOperatorStateStoreIT {
                     assertThat(successor.load(namespace, "old")).isEmpty();
                     assertThat(successor.pendingReleases(namespace, null)).containsExactly(
                             new NestReleaseStore.PendingKey("first", new byte[]{8}));
-                    code(() -> writer.save(namespace, "late-open", new byte[]{9}), IoError.WORKLOAD_CLAIM_FENCED);
-                    successor.save(namespace, "new", new byte[]{2});
-                    assertThat(successor.load(namespace, "new")).hasValue(new byte[]{2});
+                    code(() -> writer.save(namespace, "late-open", nestState(9)), IoError.WORKLOAD_CLAIM_FENCED);
+                    successor.save(namespace, "new", nestState(2));
+                    assertThat(successor.load(namespace, "new")).hasValue(nestState(2));
                     assertThat(claims.release(next)).isTrue();
-                    code(() -> successor.save(namespace, "late", new byte[]{3}), IoError.WORKLOAD_CLAIM_FENCED);
+                    code(() -> successor.save(namespace, "late", nestState(3)), IoError.WORKLOAD_CLAIM_FENCED);
                 }
             } finally {
                 ProcessNodeSession.close(node);
@@ -340,7 +384,7 @@ class MongoCacheOperatorStateStoreIT {
                 var writer = new MongoCacheOperatorStateStore(new MongoCachePipelineAccess(client,
                         client.getDatabase(f.database.getName()), SCOPE, WorkloadClaimFence.from(f.claim), ACTIVE,
                         MongoRateHistoryStore.DEFAULT_RETENTION), at);
-                var write = workers.submit(() -> writer.save(at.mapName(), "key", new byte[]{4}));
+                var write = workers.submit(() -> writer.save(at.mapName(), "key", nestState(4)));
                 try {
                     assertThat(paused.await(5, TimeUnit.SECONDS)).isTrue();
                     var renewed = workers.submit(() -> f.domain.workloadClaims(BUSINESS).renew(f.claim, Duration.ofMinutes(6)));
@@ -348,7 +392,7 @@ class MongoCacheOperatorStateStoreIT {
                     assertThat(write.isDone()).isFalse();
                 } finally { resume.countDown(); }
                 write.get(15, TimeUnit.SECONDS);
-                assertThat(writer.load(at.mapName(), "key")).hasValue(new byte[]{4});
+                assertThat(writer.load(at.mapName(), "key")).hasValue(nestState(4));
             }
         });
     }
@@ -375,8 +419,8 @@ class MongoCacheOperatorStateStoreIT {
                         MongoRateHistoryStore.DEFAULT_RETENTION), at);
                 var otherWriter = new MongoCacheOperatorStateStore(new MongoCachePipelineAccess(otherClient,
                         otherClient.getDatabase(f.database.getName()), SCOPE, WorkloadClaimFence.from(f.claim), ACTIVE), at);
-                var first = workers.submit(() -> writer.save(at.mapName(), "old-one", new byte[]{1}));
-                var second = workers.submit(() -> otherWriter.save(at.mapName(), "old-two", new byte[]{2}));
+                var first = workers.submit(() -> writer.save(at.mapName(), "old-one", nestState(1)));
+                var second = workers.submit(() -> otherWriter.save(at.mapName(), "old-two", nestState(2)));
                 try {
                     assertThat(paused.await(5, TimeUnit.SECONDS)).isTrue();
                     f.domain.workloadClaims(BUSINESS).advanceExecution(f.claim, 1, Set.of(OWNER.nodeId())).orElseThrow();
@@ -396,8 +440,8 @@ class MongoCacheOperatorStateStoreIT {
         withFixture(f -> {
             var at = f.at(OperatorPlacement.Resource.NEST_STATE);
             var original = (NestReleaseStore) f.writer(at);
-            original.saveWithRelease(at.mapName(), "key-0", new byte[]{9}, new byte[]{8});
-            original.saveWithRelease(at.mapName(), "untouched", new byte[]{7}, new byte[]{6});
+            original.saveWithRelease(at.mapName(), "key-0", nestState(9), new byte[]{8});
+            original.saveWithRelease(at.mapName(), "untouched", nestState(7), new byte[]{6});
             var sizes = new ArrayList<Integer>();
             var listener = new CommandListener() { @Override public void commandStarted(CommandStartedEvent event) {
                 if (event.getDatabaseName().equals(f.database.getName()) && event.getCommandName().equals("update")
@@ -407,7 +451,7 @@ class MongoCacheOperatorStateStoreIT {
                 }
             }};
             var values = new LinkedHashMap<String, byte[]>();
-            for (int index = 0; index < count; index++) values.put("key-" + index, new byte[stateBytes]);
+            for (int index = 0; index < count; index++) values.put("key-" + index, nestState(new byte[stateBytes]));
             try (var client = observed(listener)) {
                 var writer = new MongoCacheOperatorStateStore(new MongoCachePipelineAccess(client, client.getDatabase(f.database.getName()),
                         SCOPE, WorkloadClaimFence.from(f.claim), ACTIVE), at);
@@ -437,7 +481,7 @@ class MongoCacheOperatorStateStoreIT {
                         }), at);
                 // The lease's own bookkeeping (placement, claim proof) belongs to the open, not to the refused write.
                 writer.openLease(); before = f.snapshot();
-                code(() -> writer.saveAll(at.mapName(), Map.of("first", new byte[]{1}, "second", new byte[]{2})),
+                code(() -> writer.saveAll(at.mapName(), Map.of("first", nestState(1), "second", nestState(2))),
                         IoError.WORKLOAD_CLAIM_FENCED);
             }
             assertThat(lost).isTrue(); assertThat(f.snapshot()).isEqualTo(before);
@@ -448,7 +492,7 @@ class MongoCacheOperatorStateStoreIT {
         withFixture(f -> {
             var at = f.at(OperatorPlacement.Resource.NEST_STATE);
             var writer = (NestReleaseStore) f.writer(at);
-            writer.saveWithRelease(at.mapName(), "initial", new byte[]{1}, new byte[]{9});
+            writer.saveWithRelease(at.mapName(), "initial", nestState(1), new byte[]{9});
             var table = SystemCollections.CACHE_NEST_STATE.on(f.database); var template = table.find().first();
             var placement = template.get("_id",Document.class).get("placement",Document.class);
             var rows = new ArrayList<Document>(); var expected = new HashSet<String>(); expected.add("initial");
@@ -490,10 +534,10 @@ class MongoCacheOperatorStateStoreIT {
             assertThat(((Number)stats.get("nReturned")).intValue()).isEqualTo(NestReleaseStore.MAX_PAGE_KEYS);
             assertThat(((Number)stats.get("totalDocsExamined")).intValue()).isLessThanOrEqualTo(NestReleaseStore.MAX_PAGE_KEYS);
             assertThat(explained.get("queryPlanner",Document.class).toJson()).contains("nest_pending_releases").doesNotContain("COLLSCAN");
-            writer.saveWithRelease(at.mapName(),"initial",new byte[]{2},null);
+            writer.saveWithRelease(at.mapName(),"initial",nestState(2),null);
             var current = table.find(new Document("_id.key",OperatorStateText.encode("initial"))).first();
             assertThat(current).doesNotContainKeys("pendingRelease","releaseKey");
-            assertThat(((Binary)current.get("state")).getData()).containsExactly((byte)2);
+            assertThat(current.get("state", Document.class).getString("kind")).isEqualTo("lookup");
         });
     }
 
@@ -501,7 +545,7 @@ class MongoCacheOperatorStateStoreIT {
     @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
     void aPendingMarkerAndPayloadRollBackTogetherAfterTheOriginalGuardIsLost(boolean batch) {
         withFixture(f -> {
-            var at = f.at(OperatorPlacement.Resource.NEST_STATE); f.writer(at).save(at.mapName(),"key",new byte[]{1});
+            var at = f.at(OperatorPlacement.Resource.NEST_STATE); f.writer(at).save(at.mapName(),"key",nestState(1));
             var lost = new AtomicBoolean();
             var listener = new CommandListener() { @Override public void commandStarted(CommandStartedEvent event) {
                 if (event.getCommandName().equals("update") && event.getCommand().getString("update").getValue().equals("nest_state")) lost.set(true);
@@ -512,9 +556,9 @@ class MongoCacheOperatorStateStoreIT {
                 writer.openLease(); var before = f.snapshot();
                 code(() -> {
                     if (batch) writer.saveAllWithRelease(at.mapName(), Map.of(
-                            "key", new NestReleaseStore.ReleaseWrite(new byte[]{2}, new byte[]{9}),
-                            "other", new NestReleaseStore.ReleaseWrite(new byte[]{3}, null)));
-                    else writer.saveWithRelease(at.mapName(), "key", new byte[]{2}, new byte[]{9});
+                            "key", new NestReleaseStore.ReleaseWrite(nestState(2), new byte[]{9}),
+                            "other", new NestReleaseStore.ReleaseWrite(nestState(3), null)));
+                    else writer.saveWithRelease(at.mapName(), "key", nestState(2), new byte[]{9});
                 }, IoError.WORKLOAD_CLAIM_FENCED);
                 assertThat(lost).isTrue(); assertThat(f.snapshot()).isEqualTo(before);
             }
@@ -525,12 +569,12 @@ class MongoCacheOperatorStateStoreIT {
         withFixture(f -> {
             var at = f.at(OperatorPlacement.Resource.NEST_STATE);
             var writer = (NestReleaseStore) f.writer(at);
-            writer.saveWithRelease(at.mapName(), "key", new byte[]{1}, new byte[]{9});
+            writer.saveWithRelease(at.mapName(), "key", nestState(1), new byte[]{9});
             var table = SystemCollections.CACHE_NEST_STATE.on(f.database);
             table.dropIndex("nest_pending_releases");
             code(() -> writer.pendingReleases(at.mapName(), null), IoError.STORE_UNAVAILABLE);
-            writer.saveWithRelease(at.mapName(), "key", new byte[]{2}, null);
-            assertThat(f.writer(at).load(at.mapName(), "key")).hasValue(new byte[]{2});
+            writer.saveWithRelease(at.mapName(), "key", nestState(2), null);
+            assertThat(f.writer(at).load(at.mapName(), "key")).hasValue(nestState(2));
             assertThat(table.listIndexes().into(new ArrayList<>())).noneSatisfy(index ->
                     assertThat(index.getString("name")).isEqualTo("nest_pending_releases"));
         });
@@ -539,11 +583,11 @@ class MongoCacheOperatorStateStoreIT {
     @Test void anOldExecutionCannotDiscoverOrClearPendingReleaseRows() {
         withFixture(f -> {
             var at = f.at(OperatorPlacement.Resource.NEST_STATE); var writer = (NestReleaseStore) f.writer(at);
-            writer.saveWithRelease(at.mapName(),"key",new byte[]{1},new byte[]{9});
+            writer.saveWithRelease(at.mapName(),"key",nestState(1),new byte[]{9});
             f.domain.workloadClaims(BUSINESS).advanceExecution(f.claim,1,Set.of(OWNER.nodeId())).orElseThrow();
             var before = f.snapshot();
             code(() -> writer.pendingReleases(at.mapName(),null),IoError.WORKLOAD_CLAIM_FENCED);
-            code(() -> writer.saveWithRelease(at.mapName(),"key",new byte[]{2},null),IoError.WORKLOAD_CLAIM_FENCED);
+            code(() -> writer.saveWithRelease(at.mapName(),"key",nestState(2),null),IoError.WORKLOAD_CLAIM_FENCED);
             assertThat(f.snapshot()).isEqualTo(before);
         });
     }
@@ -551,7 +595,7 @@ class MongoCacheOperatorStateStoreIT {
     @Test void aPendingRowWithAnExtendedIdCannotBecomeANonexistentCanonicalKey() {
         withFixture(f -> {
             var at = f.at(OperatorPlacement.Resource.NEST_STATE); var writer = (NestReleaseStore)f.writer(at);
-            writer.saveWithRelease(at.mapName(),"key",new byte[]{1},new byte[]{9});
+            writer.saveWithRelease(at.mapName(),"key",nestState(1),new byte[]{9});
             var table = SystemCollections.CACHE_NEST_STATE.on(f.database); var row = table.find().first();
             var extended = new Document(row); extended.put("_id",new Document(row.get("_id",Document.class)).append("extra","unexpected"));
             table.deleteMany(new Document()); table.insertOne(extended); var before = f.snapshot();
@@ -562,7 +606,7 @@ class MongoCacheOperatorStateStoreIT {
 
     @Test void losingBothKnownShapeAndColdBytesStillCannotBecomeANewFirstShape() {
         withFixture(f -> {
-            var at = f.at(OperatorPlacement.Resource.NEST_STATE); f.writer(at).save(at.mapName(),"key",new byte[]{1});
+            var at = f.at(OperatorPlacement.Resource.NEST_STATE); f.writer(at).save(at.mapName(),"key",nestState(1));
             SystemCollections.CACHE_NEST_STATE.on(f.database).deleteMany(new Document());
             SystemCollections.CACHE_NEST_SHAPES.on(f.database).deleteMany(new Document()); var before = f.snapshot();
             code(() -> f.domain.nestShapes(SCOPE,f.database.getName(),WorkloadClaimFence.from(f.claim),ACTIVE)
@@ -588,7 +632,7 @@ class MongoCacheOperatorStateStoreIT {
                     continue;
                 }
                 code(() -> f.writer(at).load(at.mapName(),"key"),IoError.DOCUMENT_UNREADABLE);
-                code(() -> f.writer(at).save(at.mapName(),"key",new byte[]{1}),IoError.DOCUMENT_UNREADABLE);
+                code(() -> f.writer(at).save(at.mapName(),"key",nestState(1)),IoError.DOCUMENT_UNREADABLE);
             }
             assertThat(f.snapshot()).isEqualTo(before);
         });
@@ -640,7 +684,7 @@ class MongoCacheOperatorStateStoreIT {
 
     @Test void aMissingShapeMustNotAuthorizeANewInterpretationOfExistingColdBytes() {
         withFixture(f -> {
-            var at = f.at(OperatorPlacement.Resource.NEST_STATE); f.writer(at).save(at.mapName(),"key",new byte[]{1});
+            var at = f.at(OperatorPlacement.Resource.NEST_STATE); f.writer(at).save(at.mapName(),"key",nestState(1));
             SystemCollections.CACHE_NEST_SHAPES.on(f.database).deleteMany(new Document()); var before = f.snapshot();
             code(() -> f.domain.nestShapes(SCOPE,f.database.getName(),WorkloadClaimFence.from(f.claim),ACTIVE)
                     .recordIfAbsent("step",Set.of("another-path")),IoError.DOCUMENT_UNREADABLE);
@@ -652,7 +696,7 @@ class MongoCacheOperatorStateStoreIT {
         withFixture(f -> {
             var at = f.at(OperatorPlacement.Resource.NEST_STATE); var writer = f.writer(at);
             SystemCollections.CACHE_NEST_SHAPES.on(f.database).deleteMany(new Document()); var before = f.snapshot();
-            code(() -> writer.save(at.mapName(),"key",new byte[]{1}),IoError.DOCUMENT_UNREADABLE);
+            code(() -> writer.save(at.mapName(),"key",nestState(1)),IoError.DOCUMENT_UNREADABLE);
             code(() -> writer.load(at.mapName(),"key"),IoError.DOCUMENT_UNREADABLE); assertThat(f.snapshot()).isEqualTo(before);
         });
     }
@@ -731,11 +775,11 @@ class MongoCacheOperatorStateStoreIT {
                     assertThat(MongoCacheOperatorStateStore.table(kind).on(f.database).countDocuments()).isOne();
                     continue;
                 }
-                store.save(placement.mapName(), "key", new byte[]{(byte)kind.ordinal()});
-                assertThat(store.saveIfAbsent(placement.mapName(), "key", new byte[]{99})).hasValue(new byte[]{(byte)kind.ordinal()});
-                assertThat(store.saveIfAbsent(placement.mapName(), "other", new byte[]{42})).isEmpty();
+                store.save(placement.mapName(), "key", state(kind, (byte)kind.ordinal()));
+                assertThat(store.saveIfAbsent(placement.mapName(), "key", state(kind, 99))).hasValue(state(kind, (byte)kind.ordinal()));
+                assertThat(store.saveIfAbsent(placement.mapName(), "other", state(kind, 42))).isEmpty();
                 assertThat(store.loadAll(placement.mapName(), List.of("key", "other", "missing"))).containsOnlyKeys("key", "other");
-                assertThat(store.load(placement.mapName(), "key")).hasValue(new byte[]{(byte)kind.ordinal()});
+                assertThat(store.load(placement.mapName(), "key")).hasValue(state(kind, (byte)kind.ordinal()));
                 assertThat(store.count(placement.mapName())).isEqualTo(2);
                 store.delete(placement.mapName(), "other"); assertThat(store.count(placement.mapName())).isOne();
                 assertThat(MongoCacheOperatorStateStore.table(kind).on(f.database).countDocuments()).isOne();
@@ -746,9 +790,9 @@ class MongoCacheOperatorStateStoreIT {
 
     @Test void originalScopeCanReloadAfterReopenWithoutCreatingOrChangingAnything() {
         withFixture(f -> {
-            var at = f.at(OperatorPlacement.Resource.NEST_STATE); f.writer(at).save(at.mapName(), "key", new byte[]{1,2}); var before = f.snapshot();
+            var at = f.at(OperatorPlacement.Resource.NEST_STATE); f.writer(at).save(at.mapName(), "key", nestState(1,2)); var before = f.snapshot();
             try (var reopened = MongoCacheDomain.connect(f.binding, Duration.ofSeconds(5), "reopen")) {
-                assertThat(reopened.operatorState(at).load(at.mapName(), "key")).hasValue(new byte[]{1,2});
+                assertThat(reopened.operatorState(at).load(at.mapName(), "key")).hasValue(nestState(1,2));
             }
             assertThat(f.snapshot()).isEqualTo(before);
         });
@@ -768,12 +812,12 @@ class MongoCacheOperatorStateStoreIT {
 
     @Test void inputBytesAreCapturedBeforeAnyGuardCallback() {
         withFixture(f -> {
-            var at = f.at(OperatorPlacement.Resource.NEST_STATE); byte[] bytes = {1,2}; var once = new AtomicBoolean();
+            var at = f.at(OperatorPlacement.Resource.NEST_STATE); byte[] bytes = nestState(1, 2); var once = new AtomicBoolean();
             var writer = new MongoCacheOperatorStateStore(new MongoCachePipelineAccess(f.client, f.database, SCOPE, WorkloadClaimFence.from(f.claim), () -> {
                 if (once.compareAndSet(false,true)) bytes[0] = 99;
             }), at);
             writer.save(at.mapName(), "key", bytes);
-            assertThat(f.writer(at).load(at.mapName(), "key")).hasValue(new byte[]{1,2}); assertThat(bytes[0]).isEqualTo((byte)99);
+            assertThat(f.writer(at).load(at.mapName(), "key")).hasValue(nestState(1,2)); assertThat(bytes[0]).isEqualTo((byte)99);
         });
     }
 
@@ -802,7 +846,7 @@ class MongoCacheOperatorStateStoreIT {
 
     private static void aNewStableGenerationUnderAStandingLease() {
         withFixture(f -> {
-            var oldAt = f.at(OperatorPlacement.Resource.NEST_STATE); var old = f.writer(oldAt); old.save(oldAt.mapName(), "key", new byte[]{1});
+            var oldAt = f.at(OperatorPlacement.Resource.NEST_STATE); var old = f.writer(oldAt); old.save(oldAt.mapName(), "key", nestState(1));
             var next = new PipelineIntentScope("cluster-a",1,"cache-a","orders",2);
             SystemCollections.CACHE_PIPELINE_STATE.on(f.database).updateOne(new Document("_id","orders"),new Document("$set",new Document("scope",MongoPipelinePreparationFacts.scope(next))));
             f.claims().updateOne(new Document("_id",MongoWorkloadClaimStore.id(KEY)),new Document("$set",new Document("pipelineScope",MongoPipelinePreparationFacts.scope(next))));
@@ -811,16 +855,16 @@ class MongoCacheOperatorStateStoreIT {
             f.domain.nestShapes(next,f.database.getName(),WorkloadClaimFence.from(f.claim),ACTIVE).recordIfAbsent("step",Set.of("root"));
             var current = f.domain.operatorState(nextAt,WorkloadClaimFence.from(f.claim),ACTIVE);
             assertThat(nextAt.mapName()).isNotEqualTo(oldAt.mapName()); assertThat(current.load(nextAt.mapName(),"key")).isEmpty();
-            current.save(nextAt.mapName(),"key",new byte[]{2}); var before = f.snapshot();
+            current.save(nextAt.mapName(),"key",nestState(2)); var before = f.snapshot();
             // Within its lease the old writer may still read its own old address; its next write is refused by
             // the claim compare-and-set, and that refusal ends the lease, so everything after it proves again.
-            assertThat(old.load(oldAt.mapName(),"key")).hasValue(new byte[]{1});
-            code(() -> old.save(oldAt.mapName(),"key",new byte[]{99}),IoError.WORKLOAD_CLAIM_FENCED);
+            assertThat(old.load(oldAt.mapName(),"key")).hasValue(nestState(1));
+            code(() -> old.save(oldAt.mapName(),"key",nestState(99)),IoError.WORKLOAD_CLAIM_FENCED);
             code(() -> old.load(oldAt.mapName(),"key"),IoError.CACHE_BUSINESS_FENCED);
-            code(() -> old.save(oldAt.mapName(),"key",new byte[]{99}),IoError.CACHE_BUSINESS_FENCED);
+            code(() -> old.save(oldAt.mapName(),"key",nestState(99)),IoError.CACHE_BUSINESS_FENCED);
             code(() -> old.delete(oldAt.mapName(),"key"),IoError.CACHE_BUSINESS_FENCED);
             assertThat(f.snapshot()).isEqualTo(before); assertThat(SystemCollections.CACHE_NEST_STATE.on(f.database).countDocuments()).isEqualTo(2);
-            assertThat(current.load(nextAt.mapName(),"key")).hasValue(new byte[]{2});
+            assertThat(current.load(nextAt.mapName(),"key")).hasValue(nestState(2));
         });
     }
 
@@ -832,8 +876,8 @@ class MongoCacheOperatorStateStoreIT {
             assertThat(f.snapshot()).isEqualTo(before);
             table.drop();
             var writer = f.writer(at);
-            writer.save(at.mapName(), "key", new byte[]{1});
-            assertThat(writer.load(at.mapName(), "key")).hasValue(new byte[]{1});
+            writer.save(at.mapName(), "key", nestState(1));
+            assertThat(writer.load(at.mapName(), "key")).hasValue(nestState(1));
             assertThat(table.listIndexes().into(new ArrayList<>())).extracting(index -> index.getString("name")).containsExactly("_id_");
         });
     }
@@ -878,7 +922,7 @@ class MongoCacheOperatorStateStoreIT {
             }};
             try (var observed = observed(listener); var worker = Executors.newSingleThreadExecutor()) {
                 var writer = new MongoCacheOperatorStateStore(new MongoCachePipelineAccess(observed,observed.getDatabase(f.database.getName()),SCOPE,WorkloadClaimFence.from(f.claim),ACTIVE),at);
-                var future = worker.submit(() -> writer.save(at.mapName(),"key",new byte[]{1}));
+                var future = worker.submit(() -> writer.save(at.mapName(),"key",nestState(1)));
                 try { assertThat(pause.await(10,TimeUnit.SECONDS)).isTrue(); f.domain.workloadClaims(BUSINESS).advanceExecution(f.claim,1,Set.of(OWNER.nodeId())).orElseThrow(); }
                 finally { resume.countDown(); }
                 assertThatThrownBy(() -> future.get(15,TimeUnit.SECONDS)).hasCauseInstanceOf(TapstateException.class)
@@ -908,9 +952,9 @@ class MongoCacheOperatorStateStoreIT {
         withFixture(f -> {
             var at = f.at(OperatorPlacement.Resource.NEST_STATE); var store = f.writer(at);
             String replacement = Character.toString(0xfffd); String unpaired = new String(new char[]{0xd800});
-            store.save(at.mapName(),replacement,new byte[]{1}); store.save(at.mapName(),unpaired,new byte[]{2});
-            assertThat(store.load(at.mapName(),replacement)).hasValue(new byte[]{1});
-            assertThat(store.load(at.mapName(),unpaired)).hasValue(new byte[]{2});
+            store.save(at.mapName(),replacement,nestState(1)); store.save(at.mapName(),unpaired,nestState(2));
+            assertThat(store.load(at.mapName(),replacement)).hasValue(nestState(1));
+            assertThat(store.load(at.mapName(),unpaired)).hasValue(nestState(2));
             assertThat(store.loadAll(at.mapName(),List.of(replacement,unpaired))).hasSize(2);
         });
     }
@@ -920,9 +964,9 @@ class MongoCacheOperatorStateStoreIT {
             var original = f.at(OperatorPlacement.Resource.NEST_STATE);
             var replacement = new OperatorPlacement(SCOPE,f.database.getName(),original.resource(),"step","root",Character.toString(0xfffd));
             var unpaired = new OperatorPlacement(SCOPE,f.database.getName(),original.resource(),"step","root",new String(new char[]{0xd800}));
-            f.writer(replacement).save(replacement.mapName(),"key",new byte[]{1}); f.writer(unpaired).save(unpaired.mapName(),"key",new byte[]{2});
-            assertThat(f.writer(replacement).load(replacement.mapName(),"key")).hasValue(new byte[]{1});
-            assertThat(f.writer(unpaired).load(unpaired.mapName(),"key")).hasValue(new byte[]{2});
+            f.writer(replacement).save(replacement.mapName(),"key",nestState(1)); f.writer(unpaired).save(unpaired.mapName(),"key",nestState(2));
+            assertThat(f.writer(replacement).load(replacement.mapName(),"key")).hasValue(nestState(1));
+            assertThat(f.writer(unpaired).load(unpaired.mapName(),"key")).hasValue(nestState(2));
             assertThat(SystemCollections.CACHE_NEST_STATE.on(f.database).countDocuments()).isEqualTo(2);
         });
     }
@@ -934,9 +978,9 @@ class MongoCacheOperatorStateStoreIT {
             assertThat(shape.recordIfAbsent("extra-step",Set.of("root"))).isEmpty();
             var at = new OperatorPlacement(SCOPE,target.getName(),OperatorPlacement.Resource.NEST_STATE,"extra-step","root","extra-logical");
             var state = bound.operatorState(at,WorkloadClaimFence.from(f.claim),ACTIVE);
-            ((NestReleaseStore)state).saveWithRelease(at.mapName(),"key",new byte[]{1,2,3},new byte[]{9});
+            ((NestReleaseStore)state).saveWithRelease(at.mapName(),"key",nestState(1,2,3),new byte[]{9});
             assertThat(((NestReleaseStore)state).pendingReleases(at.mapName(),null)).singleElement().satisfies(key -> assertThat(key.stateKey()).isEqualTo("key"));
-            assertThat(state.load(at.mapName(),"key")).hasValue(new byte[]{1,2,3});
+            assertThat(state.load(at.mapName(),"key")).hasValue(nestState(1,2,3));
             assertThat(SystemCollections.CACHE_NEST_STATE.on(target).countDocuments()).isEqualTo(1);
             assertThat(SystemCollections.CACHE_NEST_SHAPES.on(target).countDocuments()).isEqualTo(1);
             assertThat(SystemCollections.CACHE_NEST_STATE.on(f.database).countDocuments()).isZero();
@@ -960,7 +1004,7 @@ class MongoCacheOperatorStateStoreIT {
             var location = new OperatorPlacement(SCOPE, target.getName(), OperatorPlacement.Resource.NEST_STATE,
                     "extra-step", "root", "extra-logical");
             var oldWriter = bound.operatorState(location, fence, ACTIVE);
-            oldWriter.save(location.mapName(), "retired", new byte[]{1});
+            oldWriter.save(location.mapName(), "retired", nestState(1));
             // The legacy business fixture did not go through cluster membership preparation.
             SystemCollections.CACHE_CLUSTER_MEMBERSHIP.on(f.database).insertOne(new Document("_id", BUSINESS.clusterId())
                     .append("cacheScope", MongoValidationControlStore.scope(BUSINESS)).append("phase", "COMMITTED")
@@ -1039,11 +1083,11 @@ class MongoCacheOperatorStateStoreIT {
             bound.prepareOperatorDatabase(SCOPE,target.getName(),fence,UUID.randomUUID().toString(),ACTIVE);
             bound.nestShapes(SCOPE,target.getName(),fence,ACTIVE).recordIfAbsent("extra-step",Set.of("root"));
             var at = new OperatorPlacement(SCOPE,target.getName(),OperatorPlacement.Resource.NEST_STATE,"extra-step","root","extra-logical");
-            var writer = bound.operatorState(at,fence,ACTIVE); writer.save(at.mapName(),"kept",new byte[]{1});
+            var writer = bound.operatorState(at,fence,ACTIVE); writer.save(at.mapName(),"kept",nestState(1));
             assertThat(f.domain.workloadClaims(BUSINESS).release(f.claim)).isTrue();
             var before = SystemCollections.CACHE_PIPELINE_STATE.on(f.database).find().first();
             var inventory = SystemCollections.CACHE_OPERATOR_CLEANUP.on(f.database).find().first();
-            code(() -> writer.save(at.mapName(),"late",new byte[]{2}),IoError.WORKLOAD_CLAIM_FENCED);
+            code(() -> writer.save(at.mapName(),"late",nestState(2)),IoError.WORKLOAD_CLAIM_FENCED);
             assertThat(SystemCollections.CACHE_NEST_STATE.on(target).countDocuments()).isEqualTo(1);
             assertThat(SystemCollections.CACHE_PIPELINE_STATE.on(f.database).find().first()).isEqualTo(before);
             assertThat(SystemCollections.CACHE_OPERATOR_CLEANUP.on(f.database).find().first()).isEqualTo(inventory);
@@ -1108,7 +1152,7 @@ class MongoCacheOperatorStateStoreIT {
             if (used) {
                 bound.nestShapes(SCOPE,target.getName(),fence,ACTIVE).recordIfAbsent("extra-step",Set.of("root"));
                 var at = new OperatorPlacement(SCOPE,target.getName(),OperatorPlacement.Resource.NEST_STATE,"extra-step","root","extra-logical");
-                bound.operatorState(at,fence,ACTIVE).save(at.mapName(),"key",new byte[]{1});
+                bound.operatorState(at,fence,ACTIVE).save(at.mapName(),"key",nestState(1));
             }
             target.drop(); var before = f.snapshot();
             code(() -> bound.prepareOperatorDatabase(SCOPE,target.getName(),fence,operation,ACTIVE),IoError.DOCUMENT_UNREADABLE);
@@ -1175,7 +1219,7 @@ class MongoCacheOperatorStateStoreIT {
                         SCOPE,fence,() -> { if (lost.get()) throw new TapstateException(IoError.WORKLOAD_CLAIM_FENCED,Map.of(),null); },
                         MongoRateHistoryStore.DEFAULT_RETENTION,policy),at);
                 writer.openLease(); before = f.snapshot();
-                code(() -> writer.save(at.mapName(),"late",new byte[]{1}),IoError.WORKLOAD_CLAIM_FENCED);
+                code(() -> writer.save(at.mapName(),"late",nestState(1)),IoError.WORKLOAD_CLAIM_FENCED);
             }
             assertThat(lost).isTrue(); assertThat(f.snapshot()).isEqualTo(before);
             assertThat(SystemCollections.CACHE_NEST_STATE.on(target).countDocuments()).isZero();
@@ -1213,7 +1257,7 @@ class MongoCacheOperatorStateStoreIT {
             SystemCollections.CACHE_NEST_STATE.on(target).drop();
             target.createView(physicalName, "unrelated_fixture", List.of());
             try (var diagnostics = MongoHttpDiagnosticsScope.open()) {
-                assertThatThrownBy(() -> writer.save(at.mapName(), "late", new byte[]{1}))
+                assertThatThrownBy(() -> writer.save(at.mapName(), "late", nestState(1)))
                         .isInstanceOfSatisfying(TapstateException.class, error -> {
                             assertThat(error.code()).isEqualTo(IoError.STORE_UNAVAILABLE);
                             assertThat(error.args().get("detail").toString())
@@ -1244,6 +1288,11 @@ class MongoCacheOperatorStateStoreIT {
                 code(() -> f.domain.operatorState(foreign),IoError.CACHE_BUSINESS_FENCED);
             }
         });
+    }
+
+
+    private static byte[] state(OperatorPlacement.Resource resource, int value) {
+        return resource == OperatorPlacement.Resource.NEST_STATE ? nestState(value) : new byte[]{(byte) value};
     }
 
     private static MongoClient observed(CommandListener listener) { return MongoClients.create(MongoClientSettings.builder()

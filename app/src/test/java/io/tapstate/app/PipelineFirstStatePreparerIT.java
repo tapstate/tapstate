@@ -864,24 +864,24 @@ class PipelineFirstStatePreparerIT {
                 var original = new io.tapstate.runtime.engine.OperatorMapBinding(placement,originalFence,originalFence.operatorExecutionKey());
                 var embeddedOriginal = new io.tapstate.runtime.engine.OperatorMapBinding(embeddedPlacement,originalFence,originalFence.operatorExecutionKey());
                 registry.install(List.of(original,embeddedOriginal)); var old = mapStore(member,original); var embeddedOld = mapStore(member,embeddedOriginal);
-                Object key = List.of("key"); old.store(key,"before"); embeddedOld.store(key,"embedded-before");
+                Object key = List.of("key"); old.store(key, rootState("before")); embeddedOld.store(key, resolverState("embedded-before"));
                 var nextClaim = claims.advanceExecution(first,1,java.util.Set.of(OWNER.nodeId())).orElseThrow();
                 var nextFence = new ExecutionFence(f.scope,WorkloadClaimFence.from(nextClaim));
                 var next = new io.tapstate.runtime.engine.OperatorMapBinding(placement,nextFence,nextFence.operatorExecutionKey());
                 var embeddedNext = new io.tapstate.runtime.engine.OperatorMapBinding(embeddedPlacement,nextFence,nextFence.operatorExecutionKey());
                 registry.install(List.of(next,embeddedNext)); var current = mapStore(member,next); var embeddedCurrent = mapStore(member,embeddedNext);
-                assertThat(current.load(key)).isEqualTo("before"); assertThat(embeddedCurrent.load(key)).isEqualTo("embedded-before");
-                current.store(key,"after"); embeddedCurrent.store(key,"embedded-after"); var before = f.state();
-                assertCode(() -> old.store(key,"late"),IoError.WORKLOAD_CLAIM_FENCED);
-                assertCode(() -> old.storeAll(Map.of(key,"late")),IoError.WORKLOAD_CLAIM_FENCED);
+                assertThat(stateValue(current.load(key))).isEqualTo("before"); assertThat(stateValue(embeddedCurrent.load(key))).isEqualTo("embedded-before");
+                current.store(key, rootState("after")); embeddedCurrent.store(key, resolverState("embedded-after")); var before = f.state();
+                assertCode(() -> old.store(key, rootState("late")),IoError.WORKLOAD_CLAIM_FENCED);
+                assertCode(() -> old.storeAll(Map.of(key, rootState("late"))),IoError.WORKLOAD_CLAIM_FENCED);
                 assertCode(() -> old.delete(key),IoError.WORKLOAD_CLAIM_FENCED);
                 assertCode(() -> old.deleteAll(List.of(key)),IoError.WORKLOAD_CLAIM_FENCED);
                 assertCode(() -> embeddedOld.deleteAll(List.of(key)),IoError.WORKLOAD_CLAIM_FENCED);
                 assertCode(() -> f.cache.operatorState(placement,WorkloadClaimFence.from(first),ACTIVE)
                         .save(placement.mapName(),"late",new byte[]{1}),IoError.WORKLOAD_CLAIM_FENCED);
-                assertThat(f.state()).isEqualTo(before); assertThat(current.load(key)).isEqualTo("after");
-                assertThat(registry.release(original)).isFalse(); assertThat(current.load(key)).isEqualTo("after");
-                assertThat(registry.release(embeddedOriginal)).isFalse(); assertThat(embeddedCurrent.load(key)).isEqualTo("embedded-after");
+                assertThat(f.state()).isEqualTo(before); assertThat(stateValue(current.load(key))).isEqualTo("after");
+                assertThat(registry.release(original)).isFalse(); assertThat(stateValue(current.load(key))).isEqualTo("after");
+                assertThat(registry.release(embeddedOriginal)).isFalse(); assertThat(stateValue(embeddedCurrent.load(key))).isEqualTo("embedded-after");
                 var encoded = new java.io.ByteArrayOutputStream();
                 try (var output = new java.io.ObjectOutputStream(encoded)) { output.writeObject(key); }
                 var rows = f.cacheDatabase.getCollection("nest_state");
@@ -997,14 +997,14 @@ class PipelineFirstStatePreparerIT {
                     registry.install(originals);
                     for (var binding : originals) {
                         var map = member.<Object, Object>getMap(binding.mapName());
-                        map.set("key", "generation-one"); map.evict("key");
-                        assertThat(map.get("key")).isEqualTo("generation-one");
+                        map.set("key", operatorState(binding, "generation-one")); map.evict("key");
+                        assertThat(stateValue(map.get("key"))).isEqualTo("generation-one");
                     }
                     var pending = new ArrayList<java.util.concurrent.Future<?>>();
                     try {
                         for (var binding : originals) {
                             for (var action : List.<java.util.function.Consumer<com.hazelcast.map.MapStore<Object, Object>>>of(
-                                    callbacks -> callbacks.store("key", "late"), callbacks -> callbacks.storeAll(Map.of("key", "late")),
+                                    callbacks -> callbacks.store("key", operatorState(binding, "late")), callbacks -> callbacks.storeAll(Map.of("key", operatorState(binding, "late"))),
                                     callbacks -> callbacks.delete("key"), callbacks -> callbacks.deleteAll(List.of("key")))) {
                                 // Independent loaders let every callback cross the original guard. Calls on one
                                 // Nest loader intentionally queue behind its in-flight backend write.
@@ -1047,7 +1047,7 @@ class PipelineFirstStatePreparerIT {
                         successors.forEach(binding -> member.getConfig().addMapConfig(scopedMapConfiguration(binding))); registry.install(successors);
                         for (var binding : successors) {
                             assertThat(originals).noneMatch(old -> old.mapName().equals(binding.mapName()));
-                            var map = member.<Object, Object>getMap(binding.mapName()); assertThat(map.get("key")).isNull(); map.set("key", "generation-two");
+                            var map = member.<Object, Object>getMap(binding.mapName()); assertThat(map.get("key")).isNull(); map.set("key", operatorState(binding, "generation-two"));
                         }
                         var successorState = f.state(); var successorClaim = f.claim();
                         release.countDown();
@@ -1056,7 +1056,7 @@ class PipelineFirstStatePreparerIT {
                         assertThat(registry.originals(scope)).containsExactlyInAnyOrderElementsOf(successors);
                         for (var binding : successors) {
                             var map = member.<Object, Object>getMap(binding.mapName()); assertThat(map.localKeySet()).contains("key");
-                            assertThat(map.get("key")).isEqualTo("generation-two"); map.evict("key"); assertThat(map.get("key")).isEqualTo("generation-two");
+                            assertThat(stateValue(map.get("key"))).isEqualTo("generation-two"); map.evict("key"); assertThat(stateValue(map.get("key"))).isEqualTo("generation-two");
                         }
                         for (String table : List.of("nest_state", "join_facts", "join_dimensions", "join_indexes", "join_writers"))
                             assertThat(f.cacheDatabase.getCollection(table).countDocuments()).as(table).isOne();
@@ -1101,8 +1101,8 @@ class PipelineFirstStatePreparerIT {
                 registry.install(List.of(oldBinding));
                 var oldCallbacks = mapStore(member, oldBinding);
                 var oldMap = member.<Object, Object>getMap(oldBinding.mapName());
-                Object key = List.of("key"); oldMap.set(key, "generation-one"); oldMap.evict(key);
-                assertThat(oldMap.get(key)).isEqualTo("generation-one");
+                Object key = List.of("key"); oldMap.set(key, rootState("generation-one")); oldMap.evict(key);
+                assertThat(stateValue(oldMap.get(key))).isEqualTo("generation-one");
                 var hot = new HazelcastOperatorReadiness(member, Duration.ofSeconds(10));
                 hot.releaseHot(manifest);
                 assertThat(registry.originals(f.scope)).isEmpty();
@@ -1141,9 +1141,9 @@ class PipelineFirstStatePreparerIT {
                 nextMapConfig.getMapStoreConfig().getProperties().setProperty(io.tapstate.runtime.engine.OperatorMapBindings.SCOPED_PROPERTY, "true");
                 member.getConfig().addMapConfig(nextMapConfig); registry.install(List.of(nextBinding));
                 var nextMap = member.<Object, Object>getMap(nextBinding.mapName());
-                assertThat(nextMap.get(key)).isNull(); nextMap.set(key, "generation-two");
-                assertCode(() -> oldCallbacks.store(key, "late"), IoError.WORKLOAD_CLAIM_FENCED);
-                assertCode(() -> oldCallbacks.storeAll(Map.of(key, "late")), IoError.WORKLOAD_CLAIM_FENCED);
+                assertThat(nextMap.get(key)).isNull(); nextMap.set(key, rootState("generation-two"));
+                assertCode(() -> oldCallbacks.store(key, rootState("late")), IoError.WORKLOAD_CLAIM_FENCED);
+                assertCode(() -> oldCallbacks.storeAll(Map.of(key, rootState("late"))), IoError.WORKLOAD_CLAIM_FENCED);
                 assertCode(() -> oldCallbacks.delete(key), IoError.WORKLOAD_CLAIM_FENCED);
                 assertCode(() -> oldCallbacks.deleteAll(List.of(key)), IoError.WORKLOAD_CLAIM_FENCED);
                 var successorState = f.state(); var successorClaim = f.claim();
@@ -1161,8 +1161,8 @@ class PipelineFirstStatePreparerIT {
                 assertThat(f.cacheDatabase.getCollection("cache_identity").find().first()).isEqualTo(identity);
                 assertThat(f.cacheDatabase.getCollection("workload_claims").find(nodeFilter).first()).isEqualTo(
                         new Document(nodeBefore).append("fencedPreparationWrites", nodeBefore.getLong("fencedPreparationWrites") + 2));
-                assertThat(nextMap.get(key)).isEqualTo("generation-two"); nextMap.evict(key);
-                assertThat(nextMap.get(key)).isEqualTo("generation-two");
+                assertThat(stateValue(nextMap.get(key))).isEqualTo("generation-two"); nextMap.evict(key);
+                assertThat(stateValue(nextMap.get(key))).isEqualTo("generation-two");
                 assertThat(f.cacheDatabase.getCollection("nest_state").countDocuments()).isOne();
                 assertThat(f.cacheDatabase.getCollection("nest_shapes").countDocuments()).isOne();
                 assertThat(f.cache.retiredPipelinePayloads(f.business(), ACTIVE).find(f.scope)).isPresent();
@@ -1523,6 +1523,31 @@ class PipelineFirstStatePreparerIT {
         var tables = Map.of("customer",new io.tapstate.runtime.engine.nest.NestTable("customers",List.of("customer_id")),
                 "policy",new io.tapstate.runtime.engine.nest.NestTable("policies",List.of("policy_id")),"claim",new io.tapstate.runtime.engine.nest.NestTable("claims",List.of("claim_id")));
         return io.tapstate.runtime.engine.nest.NestTopology.compile("flow","step",tree,tables::get);
+    }
+
+    private static Object operatorState(io.tapstate.runtime.engine.OperatorMapBinding binding, String value) {
+        return binding.placement().resource() == io.tapstate.spi.store.OperatorPlacement.Resource.NEST_STATE
+                ? rootState(value) : value;
+    }
+
+    private static io.tapstate.runtime.engine.nest.RootAssembly rootState(String value) {
+        var root = new io.tapstate.runtime.engine.nest.RootAssembly();
+        root.applyRoot(Map.of("value", value), new io.tapstate.core.event.SourceOrder(1, 1));
+        return root;
+    }
+
+    private static io.tapstate.runtime.engine.nest.ResolverState resolverState(String value) {
+        var resolver = new io.tapstate.runtime.engine.nest.ResolverState();
+        resolver.declare(value, new io.tapstate.core.event.SourceOrder(1, 1));
+        return resolver;
+    }
+
+    private static Object stateValue(Object state) {
+        return switch (state) {
+            case io.tapstate.runtime.engine.nest.RootAssembly root -> root.render(List.of()).orElseThrow().get("value");
+            case io.tapstate.runtime.engine.nest.ResolverState resolver -> resolver.parentKey();
+            case null, default -> state;
+        };
     }
 
     @SuppressWarnings("unchecked") private static com.hazelcast.map.MapStore<Object,Object> mapStore(com.hazelcast.core.HazelcastInstance member,

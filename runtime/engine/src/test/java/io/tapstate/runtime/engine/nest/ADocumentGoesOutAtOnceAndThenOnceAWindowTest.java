@@ -234,13 +234,13 @@ class ADocumentGoesOutAtOnceAndThenOnceAWindowTest {
                 List.of("policies"), new ChainPosition(at(2), "child"));
         feed(processor, ROOT_ROWS, customer(1, "C1", "100"));
         feed(processor, FROM_POLICIES, policyElement(2, "C1", "P1"));
-        var pending = StateWaveSize.encode(store.load(key));
+        var pending = NestStateEncoding.encode(store.load(key));
         org.assertj.core.api.Assertions.assertThatThrownBy(() -> NestOutputReplay.inferredImage(
                 address, pending, TOPOLOGY, "doc", List.of(), confirmed))
                 .isInstanceOf(io.tapstate.core.common.TapstateException.class);
         clock.advance(WINDOW + 1);
         idle(processor);
-        var original = StateWaveSize.encode(store.load(key));
+        var original = NestStateEncoding.encode(store.load(key));
         for (var path : confirmed.keySet()) {
             var stale = new java.util.HashMap<>(confirmed);
             stale.put(path, new ChainPosition(at(0), null));
@@ -274,7 +274,7 @@ class ADocumentGoesOutAtOnceAndThenOnceAWindowTest {
         var first = throttled(0);
         feed(first, ROOT_ROWS, customer(1, "C1", "100"));
         feed(first, FROM_POLICIES, policyElement(2, "C1", "P1"));
-        var bytes = StateWaveSize.encode(store.load(key));
+        var bytes = NestStateEncoding.encode(store.load(key));
         var candidate = baseline.candidate(address, bytes, "doc", List.of()).prepare(List.of(selected));
         assertThat(store.load(key).outputHistory()).isNull();
         var replay = NestOutputReplay.inspectStored(address, candidate, TOPOLOGY, "doc", List.of());
@@ -299,7 +299,7 @@ class ADocumentGoesOutAtOnceAndThenOnceAWindowTest {
         var explicit = List.of(business, peer);
         var defaults = List.of(inferred, peer);
         feed(throttled(0).withOutputTargets(explicit), ROOT_ROWS, customer(1, "C1", "100"));
-        byte[] original = StateWaveSize.encode(store.load(key));
+        byte[] original = NestStateEncoding.encode(store.load(key));
         var stored = NestOutputReplay.readStored(address, original, TOPOLOGY, "doc", List.of());
         org.assertj.core.api.Assertions.assertThatThrownBy(() -> stored.prepareInferred(List.of(inferred)))
                 .isInstanceOf(io.tapstate.core.common.TapstateException.class);
@@ -317,7 +317,7 @@ class ADocumentGoesOutAtOnceAndThenOnceAWindowTest {
                 Map.of("customer", "customer", "policy", "policy", "claim", "claim"),
                 Map.of("customer", new ChainPosition(at(2), "c2"), "policy", new ChainPosition(at(1), "p1"),
                         "claim", new ChainPosition(at(1), "a1")));
-        var selected = cutoff.candidate(address, StateWaveSize.encode(store.load(key)), "doc", List.of()).prepare(explicit);
+        var selected = cutoff.candidate(address, NestStateEncoding.encode(store.load(key)), "doc", List.of()).prepare(explicit);
         store.save(key, (RootAssembly) NestStateMapStore.decodeState(TOPOLOGY.assembler().mapName(), selected));
         var move = feed(throttled(0).withOutputTargets(explicit), ROOT_ROWS, customer(3, "C1", "102")).getFirst();
         assertThat(move.before()).containsEntry("name", "101");
@@ -329,7 +329,7 @@ class ADocumentGoesOutAtOnceAndThenOnceAWindowTest {
         var target = new NestBinding.OutputTarget("names", "people", "origin", List.of("name"), List.of());
         var processor = throttled(0).withOutputTargets(List.of(target));
         feed(processor, ROOT_ROWS, customer(1, "C1", "100"));
-        var bytes = StateWaveSize.encode(store.load(List.of("C1")));
+        var bytes = NestStateEncoding.encode(store.load(List.of("C1")));
         var other = NestStateKeys.nameOf(List.of("C2"));
         org.assertj.core.api.Assertions.assertThatThrownBy(() -> NestOutputReplay.inferredImage(
                 NestStateKeys.nameOf(List.of("C1")), bytes, TOPOLOGY, "doc", List.of(),
@@ -340,7 +340,7 @@ class ADocumentGoesOutAtOnceAndThenOnceAWindowTest {
                 .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class,
                         error -> assertThat(error.code()).isEqualTo(NestError.ROOT_HANDOVER_UNCONFIRMED));
         org.assertj.core.api.Assertions.assertThatThrownBy(() -> NestOutputReplay.inspectStored(other,
-                StateWaveSize.encode("wrong state type"), TOPOLOGY, "doc", List.of()))
+                NestStateEncoding.encode(Map.of("wrong", "state type")), TOPOLOGY, "doc", List.of()))
                 .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class,
                         error -> assertThat(error.code()).isEqualTo(NestError.ROOT_HANDOVER_UNCONFIRMED));
         org.assertj.core.api.Assertions.assertThatThrownBy(() -> NestOutputReplay.inspectStored(other,
@@ -357,7 +357,7 @@ class ADocumentGoesOutAtOnceAndThenOnceAWindowTest {
         var key = List.of("C1");
         var address = NestStateKeys.nameOf(key);
         feed(throttled(0).withOutputTargets(List.of(old, peer)), ROOT_ROWS, customer(1, "C1", "100"));
-        var original = StateWaveSize.encode(store.load(key));
+        var original = NestStateEncoding.encode(store.load(key));
         var stored = NestOutputReplay.readStored(address, original, TOPOLOGY, "doc", List.of());
         var wrong = new NestBinding.OutputTarget("names", "other", "new", next.key(), List.of());
         var missing = new NestBinding.OutputTarget("names", "people", "new", List.of("unknown"), List.of());
@@ -372,12 +372,10 @@ class ADocumentGoesOutAtOnceAndThenOnceAWindowTest {
         assertThat(replay.positions()).isEqualTo(stored.replay().positions());
         assertThat(NestOutputReplay.inspectStored(address, original, TOPOLOGY, "doc", List.of()).targets())
                 .containsExactlyInAnyOrder(old, peer);
-        try (var input = new java.io.ObjectInputStream(new java.io.ByteArrayInputStream(bytes))) {
-            store.save(key, (RootAssembly) input.readObject());
-        }
+        store.save(key, (RootAssembly) NestStateMapStore.decodeState(TOPOLOGY.assembler().mapName(), bytes));
         var deleted = feed(throttled(0).withOutputTargets(destinations), ROOT_ROWS, customerGone(2, "C1")).getFirst();
         assertThat(deleted.before()).containsExactlyEntriesOf(Map.of("customer_id", "C1"));
-        var gone = NestOutputReplay.readStored(address, StateWaveSize.encode(store.load(key)), TOPOLOGY, "doc", List.of());
+        var gone = NestOutputReplay.readStored(address, NestStateEncoding.encode(store.load(key)), TOPOLOGY, "doc", List.of());
         var reverted = NestOutputReplay.inspectStored(address, gone.prepare(List.of(old, peer)), TOPOLOGY, "doc", List.of());
         assertThat(reverted.image()).isEmpty();
         assertThat(reverted.positions().get("customer").order()).isEqualTo(at(2));
@@ -397,7 +395,7 @@ class ADocumentGoesOutAtOnceAndThenOnceAWindowTest {
         var key = List.of("C1");
         var held = store.load(key);
         org.assertj.core.api.Assertions.assertThatThrownBy(() -> NestOutputReplay.inspectStored(
-                NestStateKeys.nameOf(key), StateWaveSize.encode(held), TOPOLOGY, "doc", List.of()))
+                NestStateKeys.nameOf(key), NestStateEncoding.encode(held), TOPOLOGY, "doc", List.of()))
                 .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class,
                         error -> assertThat(error.code()).isEqualTo(NestError.ROOT_HANDOVER_UNCONFIRMED));
         var previous = held.outputHistory().outputs();
@@ -409,10 +407,8 @@ class ADocumentGoesOutAtOnceAndThenOnceAWindowTest {
         assertThat(changed.op()).isEqualTo(Op.UPDATE);
         assertThat(changed.before()).containsEntry("name", "100").containsEntry("customer_id", "C1");
         assertThat(changed.after()).containsEntry("name", "102");
-        var bytes = StateWaveSize.encode(store.load(key));
-        try (var input = new java.io.ObjectInputStream(new java.io.ByteArrayInputStream(bytes))) {
-            store.save(key, (RootAssembly) input.readObject());
-        }
+        var bytes = NestStateEncoding.encode(store.load(key));
+        store.save(key, (RootAssembly) NestStateMapStore.decodeState(TOPOLOGY.assembler().mapName(), bytes));
         var replay = NestOutputReplay.inspectStored(NestStateKeys.nameOf(key), bytes, TOPOLOGY, "doc", List.of());
         assertThat(replay.rootPresent()).isTrue();
         assertThat(replay.image()).contains(changed.after());
@@ -426,7 +422,7 @@ class ADocumentGoesOutAtOnceAndThenOnceAWindowTest {
             assertThat(last.visible()).isFalse();
             assertThat(last.positions().get("customer").order()).isEqualTo(at(4));
         });
-        var tombstone = NestOutputReplay.inspectStored(NestStateKeys.nameOf(key), StateWaveSize.encode(store.load(key)),
+        var tombstone = NestOutputReplay.inspectStored(NestStateKeys.nameOf(key), NestStateEncoding.encode(store.load(key)),
                 TOPOLOGY, "doc", List.of());
         assertThat(tombstone.rootPresent()).isFalse();
         assertThat(tombstone.image()).isEmpty();

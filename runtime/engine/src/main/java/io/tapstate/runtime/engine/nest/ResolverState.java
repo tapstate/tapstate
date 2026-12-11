@@ -1,5 +1,7 @@
 package io.tapstate.runtime.engine.nest;
 
+import static io.tapstate.runtime.engine.nest.NestStateEncoding.*;
+
 import io.tapstate.core.event.ChainPosition;
 import io.tapstate.core.event.SourceOrder;
 
@@ -48,6 +50,38 @@ public final class ResolverState implements Serializable {
     private boolean deleted;
     private final List<Waiting> waiting = new ArrayList<>();
     private final List<Release> releases = new ArrayList<>();
+
+    Map<String, Object> coldState() {
+        return doc("parent", value(parentKey), "order", order(order), "declared", positions(declaredAt),
+                "deleted", deleted, "waiting", array(waiting, pending -> doc(
+                        "child", element(pending.child()), "arrived", i64(pending.arrivedAt()))),
+                "releases", array(releases, release -> doc("order", order(release.order()),
+                        "covered", orders(release.covered()), "children", i32(release.children()),
+                        "deliveries", array(release.deliveries(), delivery -> doc(
+                                "key", value(delivery.key()), "element", element(delivery.element()), "time", i64(delivery.ts()))))));
+    }
+
+    static ResolverState fromColdState(Fields state) {
+        var resolver = new ResolverState();
+        resolver.parentKey = readValue(state.get("parent"));
+        resolver.order = readOrder(state.get("order"));
+        resolver.declaredAt = readPositions(state.get("declared"));
+        resolver.deleted = state.bool("deleted");
+        resolver.waiting.addAll(readArray(state.get("waiting"), encoded -> {
+            var waiting = fields(encoded);
+            return new Waiting(readElement(waiting.get("child")), waiting.number("arrived"));
+        }));
+        resolver.releases.addAll(readArray(state.get("releases"), encoded -> {
+            var release = fields(encoded);
+            return new Release(requiredOrder(release.get("order")), readOrders(release.get("covered")),
+                    readArray(release.get("deliveries"), item -> {
+                        var delivery = fields(item);
+                        return new KeyedElement(readValue(delivery.get("key")), readElement(delivery.get("element")),
+                                delivery.number("time"));
+                    }), release.integer("children"));
+        }));
+        return resolver;
+    }
 
     /** A drain owns its changes until the replacement has committed. */
     ResolverState copy() {

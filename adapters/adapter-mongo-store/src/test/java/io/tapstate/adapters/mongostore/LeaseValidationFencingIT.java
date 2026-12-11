@@ -46,6 +46,7 @@ import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.LockSupport;
 
+import static io.tapstate.adapters.mongostore.MongoNestStateFixture.nestState;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -78,10 +79,10 @@ class LeaseValidationFencingIT {
             assertThat(f.stored()).as("nothing of the refused group lands").isEqualTo(before);
             // The refusal ended the lease; every later write proves again and is refused, while reads stay what
             // they always were: a former owner may still read what it wrote, as a successor's recovery needs.
-            code(() -> store.save(f.at.mapName(), "c", new byte[]{1}), IoError.WORKLOAD_CLAIM_FENCED);
+            code(() -> store.save(f.at.mapName(), "c", nestState(1)), IoError.WORKLOAD_CLAIM_FENCED);
             assertThat(store.loadAll(f.at.mapName(), List.of("a1"))).containsKey("a1");
             assertThat(f.writer().loadAll(f.at.mapName(), List.of("a1"))).as("a store opened after the takeover reads too").containsKey("a1");
-            code(() -> store.save(f.at.mapName(), "d", new byte[]{1}), IoError.WORKLOAD_CLAIM_FENCED);
+            code(() -> store.save(f.at.mapName(), "d", nestState(1)), IoError.WORKLOAD_CLAIM_FENCED);
             assertThat(f.stored()).isEqualTo(before);
         });
     }
@@ -167,7 +168,7 @@ class LeaseValidationFencingIT {
             f.addTtlIndex();
             f.assertTtlDrift();
             f.removeShape();
-            code(() -> store.save(f.at.mapName(), "b", new byte[]{1}), IoError.DOCUMENT_UNREADABLE);
+            code(() -> store.save(f.at.mapName(), "b", nestState(1)), IoError.DOCUMENT_UNREADABLE);
             code(() -> store.loadAll(f.at.mapName(), List.of("a1")), IoError.DOCUMENT_UNREADABLE);
             assertThat(f.stored()).isEqualTo(10);
         });
@@ -212,7 +213,7 @@ class LeaseValidationFencingIT {
 
     private static Map<String, byte[]> keys(String prefix, int count) {
         Map<String, byte[]> out = new LinkedHashMap<>();
-        for (int i = 0; i < count; i++) out.put(prefix + i, new byte[]{(byte) i, 1, 2, 3});
+        for (int i = 0; i < count; i++) out.put(prefix + i, nestState((byte) i, 1, 2, 3));
         return out;
     }
 
