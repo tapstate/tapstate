@@ -203,9 +203,12 @@ final class NativeSourcePositionEdits implements PipelinePositionService.WriteBa
         }
     }
     private void requireRest(String pipeline) {
-        var actual=port.state().read(pipeline).map(value -> StateJson.parse(value.stateJson())).orElse(PipelineState.NEW);
-        var desired=port.desired().read(pipeline).map(DesiredState::targetState).orElse(PipelineState.NEW);
-        if (!LivePipelines.isAtRest(actual,desired)) throw new TapstateException(PositionError.WRITE_BACK_WHILE_LIVE,Map.of("chain",pipeline,"pipelines",List.of(pipeline)),null);
+        CheckpointDoc actual = port.state().read(pipeline).orElse(null);
+        DesiredState desired = port.desired().read(pipeline).orElse(null);
+        if (!LivePipelines.isAtRest(actual, desired)) {
+            throw new TapstateException(PositionError.WRITE_BACK_WHILE_LIVE,
+                    Map.of("chain", pipeline, "pipelines", List.of(pipeline)), null);
+        }
     }
     private static TapstateException fenced() { return ThreeLayerStorePort.refused(); }
 }
