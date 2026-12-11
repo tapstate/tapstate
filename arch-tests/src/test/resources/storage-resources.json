@@ -3931,15 +3931,15 @@
     },
     {
       "id": "mongo.cache.srs_consumers",
-      "resourceVersion": 1,
-      "proposalVersion": 4,
+      "resourceVersion": 2,
+      "proposalVersion": 5,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "srs_consumers"
       ],
-      "responsibility": "Original shared chain/Pipeline membership and revisions. Candidate membership protects the new retention window during a handoff. Until CONFIG commits the effective binding, the old membership remains authoritative. After commit release only the old membership of the switching Pipeline.",
+      "responsibility": "Original shared chain/Pipeline membership and revisions. Candidate membership protects the new retention window during a handoff. Until CONFIG commits the effective binding, the old membership remains authoritative. After commit release only the old membership of the switching Pipeline. Version 2 records the original saved Source ID and creation UUID from a verified execution binding for retention. Version 1 retains its existing read format. A missing or conflicting source identity never authorizes time trimming. Stop old writers before version 2 writes and use a version 2 reader for binary rollback afterwards.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoSrsConsumerStore",
         "io.tapstate.adapters.mongostore.MongoCaptureCachePreparations"
@@ -3950,7 +3950,7 @@
       ],
       "recovery": "versioned-srs-consumers",
       "consistency": "versioned-srs-consumers",
-      "growth": "Scales with the resource population; retain necessary history/references, reject unsupported loss instead of discarding required facts for budget. Partial shared recovery keeps the bounded current controls and quarantined old physical namespaces described by its recovery profile; no retry-generated identities or automatic old-data destruction. Existing membership records keyed by chain, Pipeline and source. During preparation there can be one additional candidate membership for a switching source.",
+      "growth": "Scales with the resource population; retain necessary history/references, reject unsupported loss instead of discarding required facts for budget. Partial shared recovery keeps the bounded current controls and quarantined old physical namespaces described by its recovery profile; no retry-generated identities or automatic old-data destruction. Existing membership records keyed by chain, Pipeline and source. During preparation there can be one additional candidate membership for a switching source. Version 2 adds one bounded Source identity per attached membership, without adding a history or changing the cursor format.",
       "evidence": [
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSrsConsumerStoreIT.java",
         "e2e/src/test/java/io/tapstate/e2e/MongoSampledStringWidthRestartIT.java",

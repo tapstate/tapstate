@@ -93,7 +93,10 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
     }
 
     private record SavedSources(ArtifactStore artifacts, SchemaStore schemas) {}
-    record SourceLogDemand(Set<String> tables, Integer retentionDays, String sourceHash) {
+    record SourceLogDemand(Set<String> tables, Integer retentionDays, String sourceHash, String sourceIncarnation) {
+        SourceLogDemand(Set<String> tables, Integer retentionDays, String sourceHash) {
+            this(tables, retentionDays, sourceHash, null);
+        }
         SourceLogDemand(Set<String> tables, Integer retentionDays) { this(tables, retentionDays, null); }
     }
 
@@ -1004,12 +1007,14 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         var tables = Set.copyOf(source.selected.tables());
         var fence = claim(session.original);
         var consumers = source.srs.consumers();
+        var sourceIdentity = source.identity == null ? null : source.identity.identity();
         Optional<SrsConsumerMembership> attached;
         if (source.legacyMember != null) {
             var member = source.legacyMember;
             if (!member.context().equals(context) || !member.tables().equals(tables)) throw refused();
-            var resumed = member.commandFence().equals(fence) ? consumers.find(key).filter(member::equals)
-                    : consumers.attach(context, member.revision(), tables, fence);
+            var resumed = member.commandFence().equals(fence) && (sourceIdentity == null || member.sourceIdentity() != null)
+                    ? consumers.find(key).filter(member::equals)
+                    : consumers.attach(context, member.revision(), tables, fence, sourceIdentity);
             source.consumer = SrsConsumerRun.of(session.original.scope(),
                     resumed.orElseThrow(ScopedPipelineCaptureCoordinator::refused));
             return;
@@ -1017,23 +1022,24 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         source.admittedStartup = (retained || newHistory) && source.owner != null && !source.positionEditsRestricted
                 && stores.sources().supportsAdmittedCaptureStartup();
         if (newHistory && !source.admittedStartup) {
-            var first = consumers.attach(context, 0, tables, fence);
+            var first = consumers.attach(context, 0, tables, fence, sourceIdentity);
             if (first.isPresent()) {
                 source.consumer = SrsConsumerRun.of(session.original.scope(), first.orElseThrow());
                 return;
             }
         }
         if (source.admittedStartup && source.owner.physical == null && session.inputs.sourceHashes().size() == 1) {
-            var prepared = consumers.attachAndPrepareForStartup(context, tables, fence);
+            var prepared = consumers.attachAndPrepareForStartup(context, tables, fence, sourceIdentity);
             source.startupPreparation = prepared.flatMap(SrsConsumerStore.StartupAttachment::preparation).orElse(null);
             attached = prepared.map(SrsConsumerStore.StartupAttachment::member);
         } else if (source.admittedStartup) {
-            attached = consumers.attachForStartup(context, tables, fence);
+            attached = consumers.attachForStartup(context, tables, fence, sourceIdentity);
         } else {
             var held = consumers.find(key);
             attached = held.filter(member -> !member.detached() && member.context().equals(context)
-                    && member.tables().equals(tables) && member.commandFence().equals(fence))
-                    .or(() -> consumers.attach(context, held.map(SrsConsumerMembership::revision).orElse(0L), tables, fence));
+                    && member.tables().equals(tables) && member.commandFence().equals(fence)
+                    && (sourceIdentity == null || member.sourceIdentity() != null))
+                    .or(() -> consumers.attach(context, held.map(SrsConsumerMembership::revision).orElse(0L), tables, fence, sourceIdentity));
         }
         var relation = attached.orElseThrow(ScopedPipelineCaptureCoordinator::refused);
         source.consumer = SrsConsumerRun.of(session.original.scope(), relation);
@@ -2715,7 +2721,10 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         }
         var selectedTables = new HashSet<>(selected.tables());
         if (replicas != null) selectedTables.addAll(replicas.enabledTables(source.id(), original.captureId()));
-        var demand = new SourceLogDemand(Set.copyOf(selectedTables), retentionDays(source), sourceHash);
+        var incarnation = sharedStartupSourceIdentities.apply(source.id())
+                .filter(binding -> binding.contentHash().equals(sourceHash))
+                .map(binding -> binding.identity().incarnation()).orElse(null);
+        var demand = new SourceLogDemand(Set.copyOf(selectedTables), retentionDays(source), sourceHash, incarnation);
         if (!demand.equals(owner.sourceDemand.put(source.id(), demand))) {
             owner.retireToTrim = false;
             owner.demandRevision++;
@@ -3126,6 +3135,11 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
 
     private static String retainedRetentionSourceId(SrsConsumerStore.RetentionConsumer consumer,
             Map<String, SourceLogDemand> sources, Map<String, Resource> pipelines) {
+        var identity = consumer.membership().sourceIdentity();
+        if (identity != null) {
+            var demand = sources.get(identity.sourceId());
+            return demand != null && identity.incarnation().equals(demand.sourceIncarnation()) ? identity.sourceId() : null;
+        }
         var retained = consumer.source();
         if (retained == null) return null;
         var key = consumer.membership().context().key();

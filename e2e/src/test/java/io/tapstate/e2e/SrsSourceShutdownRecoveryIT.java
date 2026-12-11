@@ -388,40 +388,68 @@ class SrsSourceShutdownRecoveryIT {
     void anAliasedSourceKeepsTimeRetentionWhileItsCopyRunsAndPauses() {
         DockerGate.require();
         RealConnectorGate.require("mongodb");
-        try (var fixture = new SrsLogJobRecoveryIT.Fixture();
-                var process = Tiers.REAL_PROCESS.launch(fixture.storage)) {
-            var control = fixture.configureWithSourceAlias(process, A, "review_input");
-            String chain = fixture.warm(control);
-            var runningMarker = fixture.marks(chain, A, 2).getFirst();
-            ageEvent(fixture, runningMarker, 8);
-            Await.until("an acknowledged event of the aliased Copy to expire", WAIT,
-                    () -> fixture.marks(chain, A, 2).isEmpty(),
-                    () -> fixture.documents.chain(chain).toJson());
-
+        try (var fixture = new SrsLogJobRecoveryIT.Fixture()) {
+            String chain;
+            long heldAck;
             String copy = pipeline(A);
-            control.lifecycle(copy, LifecycleVerb.PAUSE);
-            Await.until("the aliased Copy to pause", WAIT,
-                    () -> control.state(copy).filter(PipelineState.PAUSED::equals).isPresent(),
-                    () -> control.state(copy).toString());
-            long heldAck = fixture.sequence(chain, A);
-            String path = copy + ".tap.yml";
-            var renamed = control.sourceResponse("POST", "/api/artifacts:apply",
-                    Map.of("resolveStored", true, "drafts", List.of(Map.of("source", path,
-                            "content", fixture.workspace.get(path).replace("as: review_input", "as: review_input2")))), null);
-            assertThat(renamed.statusCode()).as(renamed.body()).isEqualTo(200);
-            assertThat(control.state(copy)).contains(PipelineState.PAUSED);
-            assertThat(fixture.sequence(chain, A)).isEqualTo(heldAck);
-            fixture.writeMixedBatch(3, 2);
-            var unreadMarker = Await.answered("the paused Copy's unread marker to be durable", WAIT, () ->
-                    fixture.marks(chain, A, 3).stream().findFirst());
-            ageEvent(fixture, unreadMarker, 8);
-            long expired = SrsLogJobRecoveryIT.logSequence(unreadMarker);
-            var bounds = fixture.cache.getCollection("srs_log_bounds");
-            var ringKey = new Document("_id", "srs-log-bounds:" + SrsRingbuffer.ringName(chain, A));
-            Await.until("the aliased consumer's unread event to expire", WAIT, () ->
-                    fixture.marks(chain, A, 3).isEmpty() && bounds.find(ringKey).first().getLong("trimmedThrough") >= expired,
-                    () -> String.valueOf(bounds.find(ringKey).first()));
-            assertThat(fixture.sequence(chain, A)).isEqualTo(heldAck);
+            var memberKey = new Document("pipelineId", copy).append("sourceId", "review_input");
+            var memberships = fixture.cache.getCollection("srs_consumers");
+            Document originalSource;
+            try (var process = Tiers.REAL_PROCESS.launch(fixture.storage)) {
+                var control = fixture.configureWithSourceAlias(process, A, "review_input");
+                chain = fixture.warm(control);
+                var runningMarker = fixture.marks(chain, A, 2).getFirst();
+                ageEvent(fixture, runningMarker, 8);
+                Await.until("an acknowledged event of the aliased Copy to expire", WAIT,
+                        () -> fixture.marks(chain, A, 2).isEmpty(),
+                        () -> fixture.documents.chain(chain).toJson());
+
+                control.lifecycle(copy, LifecycleVerb.PAUSE);
+                Await.until("the aliased Copy to pause", WAIT,
+                        () -> control.state(copy).filter(PipelineState.PAUSED::equals).isPresent(),
+                        () -> control.state(copy).toString());
+                heldAck = fixture.sequence(chain, A);
+                var member = memberships.find(memberKey).first();
+                assertThat(member).containsEntry("formatVersion", 2);
+                originalSource = member.get("savedSource", Document.class);
+                assertThat(originalSource).containsEntry("id", SOURCE);
+                String path = copy + ".tap.yml";
+                var renamed = control.sourceResponse("POST", "/api/artifacts:apply",
+                        Map.of("resolveStored", true, "drafts", List.of(Map.of("source", path,
+                                "content", fixture.workspace.get(path).replace("as: review_input", "as: review_input2")))), null);
+                assertThat(renamed.statusCode()).as(renamed.body()).isEqualTo(200);
+                ok(logs(control, fixture, SOURCE, true, "3d"));
+                assertThat(control.state(copy)).contains(PipelineState.PAUSED);
+                assertThat(fixture.sequence(chain, A)).isEqualTo(heldAck);
+            }
+            try (var process = Tiers.REAL_PROCESS.launch(fixture.storage)) {
+                var control = new ControlPlane(process.baseUrl());
+                fixture.storage.loginAndAwaitBusiness(control);
+                assertThat(control.state(copy)).contains(PipelineState.PAUSED);
+                assertThat(memberships.find(memberKey).first().get("savedSource")).isEqualTo(originalSource);
+                assertThat(fixture.sequence(chain, A)).isEqualTo(heldAck);
+                Await.until("the edited Source's 3-day retention to take effect after restart", WAIT,
+                        () -> effectiveDays(fixture, chain, A) == 3,
+                        () -> fixture.documents.chain(chain).toJson());
+                fixture.writeMixedBatch(3, 2);
+                var unreadMarker = Await.answered("the paused Copy's unread marker to be durable", WAIT, () ->
+                        fixture.marks(chain, A, 3).stream().findFirst());
+                ageEvent(fixture, unreadMarker, 4);
+                long expired = SrsLogJobRecoveryIT.logSequence(unreadMarker);
+                var checkpoints = fixture.cache.getCollection("srs_batch_checkpoints");
+                var checkpoint = Await.answered("the capture's batch checkpoint to be indexed", WAIT,
+                        () -> java.util.Optional.ofNullable(checkpoints.find(new Document("chain", chain)).first()));
+                var checkpointKey = new Document("_id", checkpoint.get("_id"));
+                assertThat(checkpoints.updateOne(checkpointKey, new Document("$set", new Document("committedAt",
+                        java.util.Date.from(Instant.now().minus(Duration.ofDays(4)))))).getModifiedCount()).isOne();
+                var bounds = fixture.cache.getCollection("srs_log_bounds");
+                var ringKey = new Document("_id", "srs-log-bounds:" + SrsRingbuffer.ringName(chain, A));
+                Await.until("the aliased consumer's unread event to expire", WAIT, () ->
+                        fixture.marks(chain, A, 3).isEmpty() && bounds.find(ringKey).first().getLong("trimmedThrough") >= expired
+                                && checkpoints.find(checkpointKey).first() == null,
+                        () -> String.valueOf(bounds.find(ringKey).first()));
+                assertThat(fixture.sequence(chain, A)).isEqualTo(heldAck);
+            }
         }
     }
 

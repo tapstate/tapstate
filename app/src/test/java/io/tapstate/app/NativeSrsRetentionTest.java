@@ -84,6 +84,19 @@ class NativeSrsRetentionTest {
         assertThat(ScopedPipelineCaptureCoordinator.scopedRetentionDays(
                 Map.of("mongo-source", source, "peer", peer), snapshot, artifacts)).contains(Map.of("orders", 7));
 
+        var originalId = new SourceBindingIdentity("mongo-source", UUID.randomUUID().toString(), 1);
+        var named = new SrsConsumerMembership(membership.context(), 1, false, membership.tables(), fence, originalId);
+        var retained = new SrsConsumerStore.RetentionSnapshot(chain,
+                List.of(new SrsConsumerStore.RetentionConsumer(named, Map.of("orders", 2L))));
+        var reduced = new ScopedPipelineCaptureCoordinator.SourceLogDemand(Set.of("orders"), 3,
+                "c".repeat(64), originalId.incarnation());
+        assertThat(ScopedPipelineCaptureCoordinator.scopedRetentionDays(
+                Map.of("mongo-source", reduced), retained, artifacts)).contains(Map.of("orders", 3));
+        var replaced = new ScopedPipelineCaptureCoordinator.SourceLogDemand(Set.of("orders"), 3,
+                reduced.sourceHash(), UUID.randomUUID().toString());
+        assertThat(ScopedPipelineCaptureCoordinator.scopedRetentionDays(
+                Map.of("mongo-source", replaced), retained, artifacts)).isEmpty();
+
         var unproved = new SrsConsumerStore.RetentionConsumer(membership, Map.of("orders", 2L));
         assertThat(ScopedPipelineCaptureCoordinator.scopedRetentionDays(Map.of("input", peer),
                 new SrsConsumerStore.RetentionSnapshot(chain, List.of(unproved)), artifacts)).isEmpty();

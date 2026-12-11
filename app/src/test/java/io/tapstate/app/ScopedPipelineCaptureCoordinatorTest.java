@@ -49,7 +49,7 @@ class ScopedPipelineCaptureCoordinatorTest {
                 when(f.configuration.issueForStartup(any(), anyString())).thenReturn(issued);
                 when(f.configuration.inspectSharedHistory(eq(preparation), anyString(), anyString(), anyString(), anyString()))
                         .thenReturn(new CaptureSharedHistory(preparation, false));
-                when(consumers.attachAndPrepareForStartup(context, tables, PIPELINE)).thenReturn(Optional.of(attachment));
+                when(consumers.attachAndPrepareForStartup(context, tables, PIPELINE, null)).thenReturn(Optional.of(attachment));
                 when(f.notes.openCaptureScopes(any(), any())).thenCallRealMethod();
                 when(f.notes.prepareSharedOrigin(any(), any())).thenCallRealMethod();
                 var artifact = f.connectors.resolve("fixture");
@@ -1772,8 +1772,8 @@ class ScopedPipelineCaptureCoordinatorTest {
             var context = new SrsConsumerContext(new SrsConsumerKey(held.chain(), "flow", "input"), 7);
             verify(f.configuration, never()).issueFirstCreate(any());
             verify(consumers).findMembership(context.key());
-            verify(consumers, times(claimChanged ? 1 : 0)).attach(context, 1, Set.of("orders"), PIPELINE);
-            verify(consumers, never()).attach(eq(context), eq(0L), anySet(), any());
+            verify(consumers, times(claimChanged ? 1 : 0)).attach(context, 1, Set.of("orders"), PIPELINE, null);
+            verify(consumers, never()).attach(eq(context), eq(0L), anySet(), any(), nullable(SourceBindingIdentity.class));
             assertThat(held.run().captureBindings().logged().get("input").run().context()).isEqualTo(context);
         }
     }
@@ -1791,7 +1791,7 @@ class ScopedPipelineCaptureCoordinatorTest {
             var context = new SrsConsumerContext(new SrsConsumerKey(binding.chainId(), "flow", "input"), 7);
             assertThat(held.run().captureBindings().logged().get("input").run().context()).isEqualTo(context);
             verify(f.configuration, never()).issueFirstCreate(any());
-            verify(f.sources.srs(BUSINESS, () -> {}).consumers(), never()).attach(eq(context), eq(0L), anySet(), any());
+            verify(f.sources.srs(BUSINESS, () -> {}).consumers(), never()).attach(eq(context), eq(0L), anySet(), any(), nullable(SourceBindingIdentity.class));
         }
     }
 
@@ -1840,11 +1840,14 @@ class ScopedPipelineCaptureCoordinatorTest {
         org.mockito.Mockito.doAnswer(call -> f.ownership.acquire(call.getArgument(0))).when(f.ownership).acquireInitial(any());
         when(f.ownership.acquire(any())).thenReturn(new CaptureOwnership.Permit(true,capture));
         when(consumers.find(context.key())).thenReturn(Optional.of(membership));
+        when(consumers.attach(eq(context), eq(revision), eq(Set.of("orders")), eq(PIPELINE), any(SourceBindingIdentity.class)))
+                .thenAnswer(call -> Optional.of(new SrsConsumerMembership(context, revision, false,
+                        Set.of("orders"), PIPELINE, call.getArgument(4))));
         if (legacyFence != null) {
             var original = new SrsConsumerMembership(context, 1, false, Set.of("orders"), legacyFence);
             when(f.configuration.read(BUSINESS, captureId)).thenReturn(Optional.of(prepared));
             when(consumers.findMembership(context.key())).thenReturn(Optional.of(original));
-            when(consumers.attach(context, 1, Set.of("orders"), PIPELINE)).thenReturn(Optional.of(membership));
+            when(consumers.attach(context, 1, Set.of("orders"), PIPELINE, null)).thenReturn(Optional.of(membership));
         }
         when(consumers.progress(context)).thenAnswer(ignored -> Optional.of(progress.get()));
         when(consumers.attached(physical)).thenReturn(new SrsConsumerTopology(BUSINESS,physical,1,List.of(membership)));

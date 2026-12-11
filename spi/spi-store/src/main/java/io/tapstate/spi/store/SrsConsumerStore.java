@@ -305,6 +305,22 @@ public interface SrsConsumerStore {
     Optional<SrsConsumerMembership> attach(SrsConsumerContext context, long expectedRevision, Set<String> tables,
                                           WorkloadClaimFence originalPipelineFence);
 
+    /** Supplies the saved Source binding proved during preparation of the original execution. */
+    default Optional<SrsConsumerMembership> attach(SrsConsumerContext context, long expectedRevision, Set<String> tables,
+            WorkloadClaimFence fence, SourceBindingIdentity sourceIdentity) {
+        return attach(context, expectedRevision, tables, fence);
+    }
+
+    default Optional<SrsConsumerMembership> attachForStartup(SrsConsumerContext context, Set<String> tables,
+            WorkloadClaimFence fence, SourceBindingIdentity sourceIdentity) {
+        return attachForStartup(context, tables, fence);
+    }
+
+    default Optional<StartupAttachment> attachAndPrepareForStartup(SrsConsumerContext context, Set<String> tables,
+            WorkloadClaimFence fence, SourceBindingIdentity sourceIdentity) {
+        return attachAndPrepareForStartup(context, tables, fence);
+    }
+
     /** A confirmed original rebuild may detach its retired consumer under the current node session. */
     default Optional<SrsConsumerMembership> detachForRebuild(PipelineRebuildPreparation original,SrsConsumerMembership membership,
             WorkloadClaimFence currentNode) {

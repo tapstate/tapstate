@@ -12,6 +12,7 @@ import io.tapstate.spi.store.SrsConsumerMembership;
 import io.tapstate.spi.store.SrsConsumerStore;
 import io.tapstate.spi.store.SrsConsumerRun;
 import io.tapstate.spi.store.SrsSnapshotPin;
+import io.tapstate.spi.store.PipelineIntentScope;
 import io.tapstate.spi.store.SrsCaptureCheckpoint;
 import io.tapstate.spi.store.SrsTableCheckpoint;
 import io.tapstate.spi.store.StorageBinding;
@@ -122,9 +123,24 @@ class MongoSrsConsumerStoreIT {
                     .extracting(io.tapstate.spi.store.SrsConsumerStore.RetentionConsumer::source)
                     .isEqualTo(new io.tapstate.spi.store.SrsConsumerStore.RetainedSource("a".repeat(64), "b".repeat(64)));
 
-            authority.advanceExecution(third, 1, Set.of(third.owner().nodeId())).orElseThrow();
+            var fourth = authority.advanceExecution(third, 1, Set.of(third.owner().nodeId())).orElseThrow();
             assertThat(admitted.retentionSnapshot(CHAIN).orElseThrow().consumers()).singleElement()
                     .extracting(io.tapstate.spi.store.SrsConsumerStore.RetentionConsumer::source).isNull();
+            var nextFence = WorkloadClaimFence.from(fourth);
+            var original = admitted.attachForStartup(A, tables, nextFence).orElseThrow();
+            var proof = new io.tapstate.spi.store.SourceBindingIdentity("saved-source", UUID.randomUUID().toString(), 1);
+            assertThat(original.sourceIdentity()).isNull();
+            var retained = admitted.attachForStartup(A, tables, nextFence, proof).orElseThrow();
+            assertThat(retained.sourceIdentity()).isEqualTo(proof);
+            assertThat(retained.revision()).isEqualTo(original.revision());
+            var reopened = new MongoSrsConsumerStore(f.client(), f.database(), SCOPE);
+            assertThat(reopened.find(A.key())).contains(retained);
+            var progress = reopened.progress(A).orElseThrow();
+            assertThat(progress.cursor()).isEqualTo(before.cursor());
+            assertThat(progress.revision()).isEqualTo(before.revision());
+            assertThat(reopened.startLoadProgress(new PipelineIntentScope(SCOPE.clusterId(), SCOPE.bindingVersion(),
+                    SCOPE.cacheIncarnation(), A.key().pipelineId(), A.stateGeneration()), CHAIN, Set.of(A.key().sourceId())))
+                    .isPresent();
         });
     }
 
