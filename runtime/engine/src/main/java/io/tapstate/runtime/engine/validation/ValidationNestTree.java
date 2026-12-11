@@ -9,6 +9,7 @@ import io.tapstate.core.model.TransformBody;
 import io.tapstate.core.validation.*;
 import java.time.Clock;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -97,6 +98,7 @@ public final class ValidationNestTree {
     private final ValidationStaticMap identity;
     private final Optional<ValidationFieldCheck.GeneratedId> generatedId;
     private final Map<List<String>, Contribution> contributions;
+    private final Set<List<String>> flatObjects = new HashSet<>();
     private final Optional<ValidationNestFilter> filter;
 
     public ValidationNestTree(ValidationNestObjectProjection.Scope scope, ValidationNestRelations.Plan plan,
@@ -141,7 +143,7 @@ public final class ValidationNestTree {
         bindings.forEach((path, binding) -> copy.put(List.copyOf(path), Objects.requireNonNull(binding, "binding")));
         this.bindings = Map.copyOf(copy); this.containers = Set.copyOf(containers);
         this.containers.forEach(type -> ValidationError.fieldName(type, "tree.containerType"));
-        var used = new LinkedHashSet<List<String>>(); validate(plan.children(), used, 2);
+        var used = new LinkedHashSet<List<String>>(); validate(plan.children(), used, 2, false);
         if (!used.equals(this.bindings.keySet())) throw invalid("extraBinding");
         identity = ValidationStaticMap.compile(plan.node(), new TransformBody.MapProjection(Map.of()), limits.row());
     }
@@ -239,6 +241,7 @@ public final class ValidationNestTree {
         private final Runnable authorized;
         private final ValidationNestBudget budget;
         private final ValidationMethod method;
+        private final Set<String> unkeyedReads = new HashSet<>();
         private final Map<Finding, ValidationRootReader.SourceIssue> issues = new LinkedHashMap<>();
         Session(ValidationObservation root, String read, Clock clock, Runnable authorized, ValidationMethod method) {
             this.method = method;
@@ -417,24 +420,30 @@ public final class ValidationNestTree {
                 fields.add(new ValidationNestFieldCheck.Field("parent", ValidationNestFieldCheck.FieldKind.PARENT, List.of(name)));
             var projected = new LinkedHashMap<String, Map<String, Object>>();
             var flatChecks = new LinkedHashMap<String, FlatCheck>();
+            var liftedPaths = new LinkedHashSet<String>();
             for (int i = 0; i < relations.size(); i++) {
                 var relation = relations.get(i);
                 String owner = "embed-" + i;
                 var contribution = contributions.get(relation.treePath());
                 if (relation.outputPath().isPresent()) {
-                    fields.add(new ValidationNestFieldCheck.Field(owner, ValidationNestFieldCheck.FieldKind.EMBED_PATH, path(relation)));
+                    var outputPath = path(relation);
+                    fields.add(new ValidationNestFieldCheck.Field(owner, ValidationNestFieldCheck.FieldKind.EMBED_PATH, outputPath));
                 }
                 if (contribution == null) continue;
                 var binding = bindings.get(relation.treePath());
                 var names = contribution.fields();
                 if (relation.shape() == EmbedAs.FLAT) {
                     budget.depth(depth + 1);
-                    var flat = flat(scope, original, input, relation, binding, contribution);
+                    var flat = flat(scope, original, input, relation, binding, contribution, depth);
                     if (flat == null) continue;
-                    var values = flat.sample().working().fields();
+                    var values = flat.child() == null ? flat.sample().working().fields() : flat.child().view().row().fields();
                     projected.put(owner, values);
                     flatChecks.put(owner, flat);
-                    names = new ArrayList<>(values.keySet());
+                    var claimed = new LinkedHashSet<>(values.keySet());
+                    if (flat.child() != null) {
+                        claimed.addAll(flat.child().liftedPaths());
+                    }
+                    names = new ArrayList<>(claimed);
                 } else if (relation.shape() == EmbedAs.ROLLUP && method == ValidationMethod.FULL_COLUMN) {
                     budget.depth(depth + 1);
                     projected.put(owner, rollup(scope, original, input, relation, binding, contribution));
@@ -488,12 +497,30 @@ public final class ValidationNestTree {
                 if (branch.object != null && branch.object.state() == ValidationNestSingleSource.State.EMPTY) continue;
                 if (branch.object != null && branch.object.state() == ValidationNestSingleSource.State.BLOCKED || branch.array == null && branch.object == null) continue;
                 prefixes(output, path); budget.reserve(128L + 128L * path.size()); branches.add(branch);
+                liftedPaths.add(path.getFirst());
             }
+            var passedFlatFields = new HashSet<ValidationNestFieldCheck.Field>();
             for (var field : conflicts.uncontested()) {
                 if (field.kind() != ValidationNestFieldCheck.FieldKind.FLAT) continue;
+                passedFlatFields.add(field);
                 var values = projected.get(field.owner());
                 String name = field.path().getFirst();
                 if (values != null && values.containsKey(name)) output.put(name, values.get(name));
+            }
+            var keyChecks = new ArrayList<>(flatChecks.values());
+            for (var entry : flatChecks.entrySet()) {
+                var child = entry.getValue().child();
+                if (child == null) continue;
+                for (var branch : child.children()) {
+                    var branchPath = path(branch.relation());
+                    if (passedFlatFields.contains(new ValidationNestFieldCheck.Field(
+                            entry.getKey(), ValidationNestFieldCheck.FieldKind.FLAT, List.of(branchPath.getFirst())))) {
+                        budget.reserve(128L + 128L * branchPath.size());
+                        branches.add(branch);
+                        liftedPaths.add(branchPath.getFirst());
+                    }
+                }
+                keyChecks.addAll(child.flatChecks());
             }
             var masks = new LinkedHashSet<List<Object>>(input.unavailablePaths());
             for (var issue : issues.values()) for (var affected : issue.affected()) {
@@ -506,24 +533,26 @@ public final class ValidationNestTree {
                 }
             }
             long bytes = input.row().accountedBytes();
-            for (var flat : flatChecks.values()) bytes += flat.sample().working().accountedBytes();
+            for (var flat : flatChecks.values()) {
+                bytes += flat.child() == null ? flat.sample().working().accountedBytes() : flat.child().view().row().accountedBytes();
+            }
             budget.reserve(3L * bytes + 4096L * (masks.size() + relations.size()) + 1024);
             var view = identity.applyPartial(ValidationValues.ownRow(output, limits.row()), new ArrayList<>(masks), input.definedFields());
-            return new Node(scope, original, view, List.copyOf(branches), List.copyOf(flatChecks.values()));
+            return new Node(scope, original, view, List.copyOf(branches), List.copyOf(keyChecks), Set.copyOf(liftedPaths));
         }
         FlatCheck flat(ValidationNestScope scope, SampledSide parent, ValidationStaticMap.Projection input,
-                ValidationNestRelations.Relation relation, Binding binding, Contribution contribution) {
+                ValidationNestRelations.Relation relation, Binding binding, Contribution contribution, int depth) {
             budget.reserve(256L + 64L * contribution.fields().size());
             var fields = new LinkedHashSet<>(contribution.fields());
+            flatDescendantFields(relation.children(), fields);
+            var first = new ArrayList<ValidationStaticMap.Projection>(1);
             var uncertainty = new LinkedHashSet<Finding>();
             var source = readContribution(scope, input, binding, (readId, raw) -> {
                 var row = classify(binding.rule(), scope, readId, raw);
+                if (first.isEmpty() && row.source().row().disposition() == ValidationRelationRows.Disposition.INCLUDED)
+                    first.add(row.projection());
                 budget.operations(1L + row.projection().row().fields().size());
-                for (String field : row.projection().row().fields().keySet()) if (!fields.contains(field)) {
-                    if (fields.size() == 256) throw limit("flatFields");
-                    budget.reserve(96L + 2L * field.length());
-                    fields.add(field);
-                }
+                for (String field : row.projection().row().fields().keySet()) addFlatField(fields, field);
                 uncertainty.addAll(row.source().uncertainty());
                 return row.source().row();
             });
@@ -543,7 +572,33 @@ public final class ValidationNestTree {
             for (var finding : single.issues()) {
                 issue(new ValidationRootReader.SourceIssue(finding.finding(), parentSample, finding.affected()));
             }
-            return single.unique().map(sample -> new FlatCheck(sample, binding.flatKeys())).orElse(null);
+            if (single.unique().isEmpty()) return null;
+            var sample = single.unique().orElseThrow();
+            Node child = null;
+            if (!relation.children().isEmpty()) {
+                var physical = sample.physical().orElseThrow(() -> invalid("flatPhysicalIdentity"));
+                unkeyedRead(rows.read().readId());
+                child = node(scope, new SampledSide(physical, sample.original(), rows.read().readId()),
+                        first.getFirst(), relation.children(), depth + 1);
+            }
+            return new FlatCheck(sample, binding.flatKeys(), child);
+        }
+
+        void flatDescendantFields(List<ValidationNestRelations.Relation> children, Set<String> fields) {
+            for (var child : children) {
+                var contribution = contributions.get(child.treePath());
+                if (child.outputPath().isPresent()) addFlatField(fields, path(child).getFirst());
+                if (contribution != null) for (String name : contribution.fields()) addFlatField(fields, name);
+                if (child.shape() == EmbedAs.FLAT) flatDescendantFields(child.children(), fields);
+            }
+        }
+
+        void addFlatField(Set<String> fields, String field) {
+            if (!fields.contains(field)) {
+                if (fields.size() == 256) throw limit("flatFields");
+                budget.reserve(96L + 2L * field.length());
+                fields.add(field);
+            }
         }
 
         Map<String, Object> rollup(ValidationNestScope scope, SampledSide parent, ValidationStaticMap.Projection input,
@@ -677,9 +732,13 @@ public final class ValidationNestTree {
         Branch object(ValidationNestScope scope, SampledSide parent, ValidationStaticMap.Projection input,
                       ValidationNestRelations.Relation relation, Binding binding, int depth) {
             var nodes = new IdentityHashMap<ValidationValues.Row, Node>(); var uncertain = new LinkedHashSet<Finding>();
+            boolean unkeyed = flatObjects.contains(relation.treePath());
             final String[] readId = { null };
             var result = ValidationNestRelationRead.read(scope.observation(), binding.lookup(), input, request -> {
-                var query = budget.prepare(scope.observation(), () -> binding.queries().prepare(request)); readId[0] = query.readId(); return query;
+                var query = budget.prepare(scope.observation(), () -> binding.queries().prepare(request));
+                readId[0] = query.readId();
+                if (unkeyed) unkeyedRead(readId[0]);
+                return query;
             }, new ValidationRelationRows.Limits(limits.bytes(), limits.row()), clock, authorized, raw -> {
                 budget.row(scope.observation()); budget.reserve(raw.accountedBytes());
                 var childScope = scope.object(path(relation)); var classified = classify(binding.rule(), childScope, readId[0], raw);
@@ -691,7 +750,8 @@ public final class ValidationNestTree {
                 var physical = classified.source().row().physical().orElseThrow(() -> invalid("objectPhysicalIdentity"));
                 var child = node(childScope, new SampledSide(physical, raw, readId[0]), classified.projection(), relation.children(), depth + 1);
                 budget.reserve(128); nodes.put(raw, child);
-                return new ValidationRelationReader.Evaluation(ValidationRelationRows.Disposition.INCLUDED, child.view.row(), Optional.of(physical));
+                return new ValidationRelationReader.Evaluation(ValidationRelationRows.Disposition.INCLUDED, child.view.row(),
+                        unkeyed ? Optional.empty() : Optional.of(physical));
             });
             if (!prepared(scope, parent, relation, result.preparation())) return null;
             if (result.rows().isEmpty()) return new Branch(relation, binding, result.preparation(), null, null, Map.of(), null);
@@ -748,7 +808,8 @@ public final class ValidationNestTree {
                 }
             }
             budget.operations(limits.checkOperations());
-            if (result.method() == ValidationMethod.FULL_COLUMN) ValidationFieldCheck.checkComposed(node.scope, node.view.row(), target, Optional.of(node.original), Optional.empty(),
+            var sourceSample = Optional.of(node.original).filter(sample -> !unkeyedReads.contains(sample.readId()));
+            if (result.method() == ValidationMethod.FULL_COLUMN) ValidationFieldCheck.checkComposed(node.scope, node.view.row(), target, sourceSample, Optional.empty(),
                     node.scope.observation().root().ancestors().isEmpty() && node.scope.objectPath().isEmpty() ? generatedId : Optional.empty(), compatible,
                     new ValidationValueComparison.TraversalLimits(limits.row(), limits.checkOperations()), node.view.unavailablePaths(), node.view.definedFields(), checked, result);
             authorized.run();
@@ -774,7 +835,16 @@ public final class ValidationNestTree {
             for (var read : evidence.reads()) budget.read(read);
             for (var issue : evidence.issues()) issue(issue);
         }
+        void unkeyedRead(String readId) {
+            budget.reserve(128L + 2L * readId.length());
+            unkeyedReads.add(readId);
+        }
+
         void issue(ValidationRootReader.SourceIssue value) {
+            // Intermediate rows without keyed output positions cannot own a physical sample here.
+            if (value.sample().filter(sample -> unkeyedReads.contains(sample.readId())).isPresent()) {
+                value = new ValidationRootReader.SourceIssue(value.finding(), Optional.empty(), value.affected());
+            }
             var previous = issues.get(value.finding());
             if (previous == null && issues.size() == 256) throw limit("issues");
             budget.reserve(512L + 2048L * (value.affected().size() + (previous == null ? 0 : previous.affected().size()))
@@ -815,13 +885,13 @@ public final class ValidationNestTree {
                             issue.sample(), issue.affected().stream().map(at -> prefix(scope, at)).toList())).toList());
         }
     }
-    private record FlatCheck(ValidationRelationRows.Sample sample, Optional<FlatKeys> keys) {}
+    private record FlatCheck(ValidationRelationRows.Sample sample, Optional<FlatKeys> keys, Node child) {}
     private record Node(ValidationNestScope scope, SampledSide original, ValidationStaticMap.Projection view,
-                        List<Branch> children, List<FlatCheck> flatChecks) {}
+                        List<Branch> children, List<FlatCheck> flatChecks, Set<String> liftedPaths) {}
     private record Branch(ValidationNestRelations.Relation relation, Binding binding, ValidationNestLookupBinding.Result preparation,
                           ValidationNestArrayMembers.Source array, ValidationNestSingleSource.Result object,
                           Map<ValidationNestArrayMembers.Member, Node> members, Node child) {}
-    private void validate(List<ValidationNestRelations.Relation> relations, Set<List<String>> used, int depth) {
+    private void validate(List<ValidationNestRelations.Relation> relations, Set<List<String>> used, int depth, boolean beneathFlat) {
         if (relations.isEmpty()) return;
         if (depth > limits.depth()) throw limit("depth");
         for (var relation : relations) {
@@ -830,7 +900,9 @@ public final class ValidationNestTree {
                     Map.of("node", plan.node(), "field", relation.treePath().toString(), "rule", "nest.mixedTreeFlat"), null);
             var binding = bindings.get(relation.treePath());
             if (!used.add(relation.treePath()) || binding == null || !binding.lookup().relation().equals(relation)) throw invalid("relationBinding");
-            path(relation); validate(relation.children(), used, depth + 1);
+            if (beneathFlat && relation.shape() == EmbedAs.OBJECT) flatObjects.add(relation.treePath());
+            path(relation);
+            validate(relation.children(), used, depth + 1, beneathFlat || relation.shape() == EmbedAs.FLAT);
         }
     }
     private static Location prefix(ValidationNestScope scope, Location at) {

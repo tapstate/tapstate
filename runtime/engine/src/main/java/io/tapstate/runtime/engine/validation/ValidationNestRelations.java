@@ -108,7 +108,7 @@ public final class ValidationNestRelations {
                 throw unsupported(embed.treeSegment(), "nest.rollupFields");
             }
             String segment = name(embed.treeSegment(), "nestRelations.path");
-            if (full && (embed.as() == EmbedAs.FLAT || embed.as() == EmbedAs.ROLLUP)
+            if (full && embed.as() == EmbedAs.ROLLUP
                     && embed.embed() != null && !embed.embed().isEmpty()) {
                 throw unsupported(segment, "nest.contributionDescendants");
             }

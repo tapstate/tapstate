@@ -197,12 +197,62 @@ class ValidationNestTreeTest {
         assertThat(fixture.read(List.of(order())).observedAgreement()).isTrue();
     }
 
+    @Test void flatLiftsAnArrayWithMemberIdentityAndKeepsFieldConflictsLocal() {
+        var fixture = new Fixture();
+        fixture.flat = true;
+        fixture.flatChildren = true;
+        var shipment = Map.<String, Object>of("ship_key", 77, "order_id", 102, "zip", "02101");
+        var first = Map.<String, Object>of("id", 501, "ship_ref", 77, "weight", 2);
+        var second = Map.<String, Object>of("id", 502, "ship_ref", 77, "weight", 4);
+        fixture.data.put("shipping", List.of(shipment));
+        fixture.data.put("product", List.of(first, second));
+        var target = new HashMap<>(order());
+        target.putAll(shipment);
+        target.put("packages", List.of(second, first));
+        assertThat(fixture.read(List.of(target)).observedAgreement()).isTrue();
+
+        target.put("packages", List.of(second, Map.of("id", 501, "ship_ref", 77, "weight", 3)));
+        var mismatch = fixture.read(List.of(target));
+        assertThat(mismatch.findings().keySet()).singleElement().satisfies(finding -> {
+            assertThat(finding.kind()).isEqualTo(Kind.TARGET_VALUE);
+            assertThat(finding.location().scope().ancestors()).containsExactly(new ValidationRoot.Ancestor(List.of("packages"), key(501)));
+            assertThat(finding.location().fieldPath()).containsExactly("weight");
+        });
+
+        var parent = new HashMap<>(order());
+        parent.put("packages", Map.of("legacy", true));
+        fixture.data.put("root", List.of(parent));
+        target.put("zip", "wrong");
+        var conflict = fixture.read(List.of(target));
+        assertThat(conflict.counts()).containsOnlyKeys(Kind.SOURCE_FIELD_CONFLICT, Kind.TARGET_VALUE);
+        assertThat(conflict.findings().keySet()).anySatisfy(finding -> {
+            assertThat(finding.kind()).isEqualTo(Kind.TARGET_VALUE);
+            assertThat(finding.location().fieldPath()).containsExactly("zip");
+        });
+    }
+
+    @Test void flatOmitsANullObjectReferenceWithoutClaimingTheParentField() {
+        var fixture = new Fixture();
+        fixture.flat = true;
+        fixture.flatOptionalObject = true;
+        var parent = new HashMap<>(order());
+        parent.put("profile", Map.of("name", "parent"));
+        fixture.data.put("root", List.of(parent));
+        var shipment = new HashMap<String, Object>(Map.of("ship_key", 77, "order_id", 102, "zip", "02101"));
+        shipment.put("profile_ref", null);
+        fixture.data.put("shipping", List.of(shipment));
+        var target = new HashMap<>(parent);
+        target.putAll(shipment);
+        assertThat(fixture.read(List.of(target)).counts()).isEmpty();
+        assertThat(fixture.opened).doesNotContain("product");
+    }
+
     private static final class Fixture {
         final Map<String, List<Map<String, Object>>> data = new HashMap<>();
         final List<String> opened = new ArrayList<>(); final List<Cursor> cursors = new ArrayList<>();
         final AtomicInteger queryIds = new AtomicInteger(); boolean partialProduct; boolean failProduct; int queryLimit = 20;
         boolean excludeItems; String sourceElement = "id"; boolean noChildren; long bytes = 32 * 1024 * 1024;
-        boolean wideTarget; boolean foreignEvidence; boolean partialItem; int rowLimit = 100; boolean rootArrayOnly; boolean flat;
+        boolean wideTarget; boolean foreignEvidence; boolean partialItem; int rowLimit = 100; boolean rootArrayOnly; boolean flat; boolean flatChildren; boolean flatOptionalObject;
         Fixture() {
             data.put("root", List.of(order())); data.put("customer", List.of(Map.of("id", 9, "name", "Ada")));
             data.put("items", List.of(item(11), item(12)));
@@ -214,8 +264,15 @@ class ValidationNestTreeTest {
             var items = embed("items", Map.of("customer_id", "id"), EmbedAs.ARRAY, List.of(product));
             var customer = embed("customer", Map.of("id", "customer_id"), EmbedAs.OBJECT, List.of(items));
             var shipping = embed("shipping", Map.of("id", "shipping_id"), EmbedAs.OBJECT, List.of());
-            if (flat) shipping = new Embed("shipping", Map.of("order_id", "id"), EmbedAs.FLAT,
-                    null, List.of("ship_key"), null, null, null, List.of());
+            if (flat) {
+                var packages = new Embed("product", Map.of("ship_ref", "ship_key"), EmbedAs.ARRAY,
+                        "packages", List.of("id"), List.of("id"), null, null, List.of());
+                var profile = new Embed("product", Map.of("id", "profile_ref"), EmbedAs.OBJECT,
+                        "profile", List.of("id"), null, null, null, List.of());
+                var children = flatChildren ? List.of(packages) : flatOptionalObject ? List.of(profile) : List.<Embed>of();
+                shipping = new Embed("shipping", Map.of("order_id", "id"), EmbedAs.FLAT,
+                        null, List.of("ship_key"), null, null, null, children);
+            }
             var root = new NestRoot("root", List.of("id"), null, null, noChildren ? List.of()
                     : rootArrayOnly ? List.of(items) : flat ? List.of(shipping) : List.of(customer, shipping));
             var plan = ValidationNestRelations.compile("tree", root,

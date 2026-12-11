@@ -117,11 +117,8 @@ final class MongoValidationStoredObservation {
         String parent = null;
         ValidationOperatorBinding.Relation found = null;
         for (var ancestor : scope.ancestors()) {
-            String expectedParent = parent;
-            var matches = binding.relations().stream().filter(candidate -> Objects.equals(expectedParent, candidate.parentId())
-                    && candidate.path().equals(ancestor.fieldPath())).toList();
-            if (matches.size() != 1) throw unreadable();
-            found = matches.getFirst();
+            found = MongoValidationObservationCodec.outputRelation(binding, parent, ancestor.fieldPath());
+            if (found == null) throw unreadable();
             requireKeyDomains(ancestor.key(), found.targetMemberKey());
             parent = found.id();
         }
@@ -163,8 +160,20 @@ final class MongoValidationStoredObservation {
             if (!findings.contains(finding) || !(row.get("position") instanceof Integer position) || position < 0) throw unreadable();
             var scope = relation(finding.location().scope(), binding);
             var parentId = scope == null ? null : scope.id();
-            var relation = binding.relations().stream().filter(candidate -> candidate.id().equals(string(row, "relationId"))
-                    && Objects.equals(candidate.parentId(), parentId)).findFirst().orElseThrow(MongoValidationStoredObservation::unreadable);
+            var relation = binding.relations().stream().filter(candidate -> candidate.id().equals(string(row, "relationId")))
+                    .findFirst().orElseThrow(MongoValidationStoredObservation::unreadable);
+            if (!Objects.equals(relation.parentId(), parentId)) {
+                var path = new ArrayList<String>();
+                var fields = finding.location().fieldPath();
+                for (Object part : fields) {
+                    if (!(part instanceof String field)) break;
+                    path.add(field);
+                }
+                if (path.isEmpty() || path.size() == fields.size() || !fields.get(path.size()).equals(position)
+                        || !relation.equals(MongoValidationObservationCodec.outputRelation(binding, parentId, path))) {
+                    throw unreadable();
+                }
+            }
             var side = ValidationRootCheck.Side.valueOf(string(row, "side"));
             if (!reads.contains(side.name() + ":" + string(row, "readId"))) throw unreadable();
             var expectedTable = side == ValidationRootCheck.Side.SOURCE ? relation.source() : mapping.target();

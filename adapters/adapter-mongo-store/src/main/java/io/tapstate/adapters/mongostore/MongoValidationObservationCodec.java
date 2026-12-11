@@ -52,10 +52,43 @@ final class MongoValidationObservationCodec {
     }
 
     private static String relationId(ValidationOperatorBinding binding,String parent,List<String> path) {
-        var matches=binding.relations().stream().filter(relation->Objects.equals(parent,relation.parentId())
+        var relation = outputRelation(binding, parent, path);
+        if (relation == null) throw invalid();
+        return relation.id();
+    }
+
+    /** An array below a flat relation is visible at the containing output level. */
+    static ValidationOperatorBinding.Relation outputRelation(ValidationOperatorBinding binding, String parent, List<String> path) {
+        var exact = binding.relations().stream().filter(relation -> Objects.equals(parent, relation.parentId())
                 && relation.path().equals(path)).toList();
-        if(matches.size()!=1)throw invalid();
-        return matches.getFirst().id();
+        if (!exact.isEmpty()) return exact.size() == 1 ? exact.getFirst() : null;
+
+        var byId = new HashMap<String, ValidationOperatorBinding.Relation>();
+        for (var relation : binding.relations()) byId.put(relation.id(), relation);
+        ValidationOperatorBinding.Relation match = null;
+        for (var relation : binding.relations()) {
+            if (relation.shape() != ValidationOperatorBinding.Shape.ARRAY) continue;
+            var visible = new ArrayList<>(outputPath(relation));
+            boolean flattened = false;
+            String owner = relation.parentId();
+            while (!Objects.equals(parent, owner)) {
+                var enclosing = byId.get(owner);
+                if (enclosing == null) break;
+                if (enclosing.shape() == ValidationOperatorBinding.Shape.FLAT) flattened = true;
+                else if (enclosing.shape() == ValidationOperatorBinding.Shape.OBJECT) visible.addAll(0, outputPath(enclosing));
+                else break;
+                owner = enclosing.parentId();
+            }
+            if (flattened && Objects.equals(parent, owner) && visible.equals(path)) {
+                if (match != null) return null;
+                match = relation;
+            }
+        }
+        return match;
+    }
+
+    private static List<String> outputPath(ValidationOperatorBinding.Relation relation) {
+        return relation.path().stream().flatMap(segment -> Arrays.stream(segment.split("\\.", -1))).toList();
     }
 
     private static Document operand(ValidationRootCheck.Operand operand) {
