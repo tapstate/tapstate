@@ -1152,9 +1152,10 @@ public final class MongoConfigurationDomain implements AutoCloseable {
             var singleton = readSingletonDisplayAfterCache(session, database, page, cacheIds, before);
             if (singleton.isPresent()) return singleton.orElseThrow();
             var mappings = readDisplayMappings(session, database, displayIds(cacheIds));
-            // Unprepared pipelines had no CACHE read. Keep their original mapping and preparation.
+            // Unprepared and retiring pipelines had no CACHE read. Keep their original mapping and preparation.
             before.forEach((id, header) -> {
-                if (header.preparation().phase() != PipelinePreparation.Phase.COMPLETE) {
+                if (header.mapping().phase() == PipelineStateMapping.Phase.RETIRING
+                        || header.preparation().phase() != PipelinePreparation.Phase.COMPLETE) {
                     mappings.put(id, new DisplayMapping(null, header.mapping(), header.preparation(), header.recovering()));
                 }
             });
@@ -1170,6 +1171,7 @@ public final class MongoConfigurationDomain implements AutoCloseable {
         String id = page.getFirst();
         var original = before.get(id);
         if (id == null || id.length() > 4096 || original == null
+                || original.mapping().phase() != PipelineStateMapping.Phase.ACTIVE
                 || original.preparation().phase() != PipelinePreparation.Phase.COMPLETE) return Optional.empty();
         var row = SystemCollections.PIPELINES.on(database).aggregate(session, singletonDisplayStages(id, database)).first();
         if (row == null || !id.equals(row.get("_id"))) return Optional.empty();
@@ -1371,7 +1373,8 @@ public final class MongoConfigurationDomain implements AutoCloseable {
 
     private DisplayMapping displayMapping(String id, Document row) {
         var mapping = MongoPipelineStateMappings.decode(id, row);
-        if (mapping.phase() != PipelineStateMapping.Phase.ACTIVE) return null;
+        if (mapping.phase() != PipelineStateMapping.Phase.ACTIVE
+                && mapping.phase() != PipelineStateMapping.Phase.RETIRING) return null;
         var preparation = MongoPipelinePreparationFacts.decode(id, row, clusterId);
         return new DisplayMapping(row, mapping, preparation, row.containsKey("cacheRecovery"));
     }
@@ -1379,7 +1382,8 @@ public final class MongoConfigurationDomain implements AutoCloseable {
     private record DisplayMapping(Document row, PipelineStateMapping mapping, PipelinePreparation preparation,
             boolean recovering) {
         boolean readableFrom(CacheBusinessScope cache) {
-            if (recovering || preparation.phase() != PipelinePreparation.Phase.COMPLETE) return false;
+            if (mapping.phase() != PipelineStateMapping.Phase.ACTIVE
+                    || recovering || preparation.phase() != PipelinePreparation.Phase.COMPLETE) return false;
             var scope = preparation.scope();
             return cache.clusterId().equals(scope.clusterId()) && cache.bindingVersion() == scope.bindingVersion()
                     && cache.cacheIncarnation().equals(scope.cacheIncarnation());
@@ -1413,6 +1417,9 @@ public final class MongoConfigurationDomain implements AutoCloseable {
             boolean sameGeneration = snapshot.scope().stateGeneration() == mapping.stateGeneration();
             if (snapshot.deleted() || (row == null && !sameGeneration)) {
                 return new PipelineDisplayHeader(mapping, preparation, Optional.empty(), Optional.empty(), recovering);
+            }
+            if (mapping.phase() == PipelineStateMapping.Phase.RETIRING) {
+                return new PipelineDisplayHeader(mapping, preparation, Optional.of(snapshot.desired()), Optional.empty(), recovering);
             }
             var code = sameGeneration
                     ? MongoPipelineIntentStore.startFailure(intent) : Optional.<IoError>empty();

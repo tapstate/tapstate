@@ -23,6 +23,16 @@ public interface ControlTransport {
 
     ControlResponse delete(String path, String expectedContentHash);
 
+    default ControlResponse delete(String path, String expectedContentHash, Map<String, String> extraHeaders) {
+        if (extraHeaders == null || extraHeaders.isEmpty()) {
+            return delete(path, expectedContentHash);
+        }
+        throw new TapstateException(
+                ControlError.MALFORMED_REQUEST,
+                Map.of("reason", "DELETE transport with extra headers is not supported for path: " + path),
+                null);
+    }
+
     default ControlResponse post(String path, Object body, RequestBudget budget) {
         return post(path, body, budget, null);
     }

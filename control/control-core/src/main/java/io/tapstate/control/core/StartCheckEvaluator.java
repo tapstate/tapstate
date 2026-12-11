@@ -2,6 +2,7 @@ package io.tapstate.control.core;
 
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.lifecycle.DesiredState;
+import io.tapstate.core.logging.SecretRedactor;
 import io.tapstate.core.model.PipelineResource;
 
 import java.time.Clock;
@@ -193,7 +194,7 @@ public final class StartCheckEvaluator {
 
     /** A coded failure as a person reads it, for a finding's {@code reason}. */
     String describe(TapstateException coded) {
-        return messages.render(coded.code(), coded.args());
+        return SecretRedactor.redactConnectionDiagnostic(messages.render(coded.code(), coded.args()), List.of());
     }
 
     /**

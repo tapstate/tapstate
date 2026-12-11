@@ -1444,6 +1444,12 @@
     },
     {
       "module": "app",
+      "class": "io.tapstate.app.RestartAfterDurableStopIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: Controlled retained Stop across a real application restart verifies denial during takeover and execution after exact cleanup."
+    },
+    {
+      "module": "app",
       "class": "io.tapstate.app.ResumeSubmissionRecoveryIT",
       "nightly": "feature",
       "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. recoversTheSubmittedJobAfterTheControllerLosesItsReply, aRestartedProducerPublishesItsNewWindowAfterControllerRecovery"
@@ -1597,6 +1603,12 @@
       "class": "io.tapstate.app.AnOnPremSrvViewsConnectionKeepsItsAuthenticationDatabaseIT",
       "nightly": "feature",
       "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. the_original_and_derived_connections_both_authenticate_against_admin"
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.app.HostedMcpLifecycleAndDeleteIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: Extended integration contract for Cloud Hosted MCP workload:write Pipeline lifecycle execution (pipeline_start, pipeline_pause, pipeline_resume, pipeline_stop) and optimistic-concurrency resource deletion (pipeline_draft_delete, pipeline_delete, source_delete), workload:read 403 enforcement, running/reference/version guards, and MongoDB audit attribution. cloudHostedMcpExecutesPipelineLifecycleAndConditionalDeletesUnderWorkloadWriteOnly"
     },
     {
       "module": "e2e",
