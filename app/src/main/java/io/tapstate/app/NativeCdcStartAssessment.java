@@ -63,8 +63,10 @@ final class NativeCdcStartAssessment {
             sources.computeIfAbsent(input.selection().sourceId(), ignored -> new ArrayList<>()).add(input);
         }
         if (sources.isEmpty()) return List.of();
-        var executor = Executors.newVirtualThreadPerTaskExecutor();
         var provenBlocks = new ConcurrentHashMap<String, StartFinding>();
+        // The finally block interrupts outstanding probes. A waiting close would extend the caller's deadline.
+        @SuppressWarnings("java:S2095")
+        var executor = Executors.newVirtualThreadPerTaskExecutor();
         try {
             var pending = new LinkedHashMap<List<StoreBackedDagSource.CdcStartInput>, Future<List<StartFinding>>>();
             var stopWaiting = deadline.minus(REPORT_TIME);

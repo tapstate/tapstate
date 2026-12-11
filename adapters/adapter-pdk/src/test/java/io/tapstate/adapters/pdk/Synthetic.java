@@ -10,7 +10,7 @@ import java.util.Map;
  * write behaviour a test needs; the lifecycle and discovery methods are inert unless the test drives
  * them.
  */
-final class Synthetic {
+public final class Synthetic {
 
     private Synthetic() {
     }
@@ -374,7 +374,7 @@ final class Synthetic {
                 """.formatted(channel));
     }
 
-    static Path cdcCapabilityProbeSource(Path dir, String channel) {
+    public static Path cdcCapabilityProbeSource(Path dir, String channel) {
         return SyntheticJar.compileToJar(dir, "synthetic.CapabilityProbe", """
                 package synthetic;
                 import io.tapdata.pdk.apis.TapConnector;

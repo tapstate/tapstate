@@ -1,11 +1,11 @@
 package io.tapstate.app;
 
-import io.tapstate.control.core.CdcStartEvidence;
 import io.tapstate.control.core.CdcStartEvidence.Decision;
 import io.tapstate.control.core.CdcStartEvidence.PathEvidence;
-import io.tapstate.core.event.CdcEventCapability;
+import io.tapstate.control.core.CdcStartEvidence;
 import io.tapstate.core.event.CdcEventCapability.BeforeImage;
 import io.tapstate.core.event.CdcEventCapability.Emission;
+import io.tapstate.core.event.CdcEventCapability;
 import io.tapstate.core.event.Op;
 import io.tapstate.core.model.Embed;
 import io.tapstate.core.model.EmbedAs;
@@ -17,11 +17,14 @@ import io.tapstate.core.model.Step;
 import io.tapstate.core.model.TransformBody;
 import io.tapstate.runtime.engine.nest.NestTable;
 import io.tapstate.runtime.engine.nest.NestTopology;
-import org.junit.jupiter.api.Test;
-
 import java.util.List;
 import java.util.Map;
 import java.util.function.BiPredicate;
+import java.util.stream.Stream;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -133,6 +136,41 @@ class CdcNestRequirementsTest {
         assertThat(CdcNestRequirements.compile(step, topology, List.of(step), reference -> {
             throw new AssertionError("a passthrough topology has no requirement to resolve");
         }, true, (stream, columns) -> true)).isEmpty();
+    }
+
+    private static Stream<Arguments> upstreamProjections() {
+        return Stream.of(
+                Arguments.of(Map.of("child_id", new FieldRule.Computed("after.original")),
+                        PathEvidence.AVAILABLE, "original"),
+                Arguments.of(Map.of("child_id", new FieldRule.Computed("before.original")),
+                        PathEvidence.UNKNOWN, "child_id"),
+                Arguments.of(Map.of("child_id", new FieldRule.Literal(42)),
+                        PathEvidence.UNKNOWN, "child_id"),
+                Arguments.of(Map.of("child_id", new FieldRule.Drop()),
+                        PathEvidence.MISSING, "child_id"),
+                Arguments.of(Map.of("other", new FieldRule.Rename("child_id")),
+                        PathEvidence.MISSING, "child_id"),
+                Arguments.of(Map.of("unrelated", new FieldRule.Literal("ok")),
+                        PathEvidence.AVAILABLE, "child_id"));
+    }
+
+    @ParameterizedTest
+    @MethodSource("upstreamProjections")
+    void aProjectionCanPreserveRemoveOrObscureTheTrackedKey(Map<String, FieldRule> fields,
+            PathEvidence expected, String sourceKey) {
+        var fixture = nested(true, false);
+        var mapped = Step.inline("projected", FromClause.list(FromRef.literal("children")),
+                new TransformBody.MapProjection(fields), null);
+        var joined = Step.inline("all", FromClause.list(FromRef.literal("projected")), new TransformBody.Union(), null);
+        var step = Step.inline("assembled", FromClause.aliases(Map.of(
+                "root", FromRef.literal("parents"), "child", FromRef.literal("all"))), fixture.step().body(), null);
+        var required = CdcNestRequirements.compile(step, fixture.topology(), List.of(mapped, joined, step),
+                ref -> List.of(((FromRef.Literal) ref).ref()), false, (stream, columns) -> true);
+        assertThat(required).singleElement().satisfies(row -> {
+            assertThat(row.subject().stream()).isEqualTo("children");
+            assertThat(row.subject().pathEvidence()).isEqualTo(expected);
+            assertThat(row.columns()).contains(sourceKey);
+        });
     }
 
     private static List<CdcNestRequirements.Required> compile(Fixture fixture, boolean rootOutputHistory,

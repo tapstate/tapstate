@@ -224,11 +224,85 @@ class CdcCompiledInputsTest {
                         .isEqualTo(CdcStartEvidence.Requirement.OLD_COLUMNS_IF_KEY_MOVES));
     }
 
+    @Test
+    void aTrackedNestRequiresTheSelectedRootKeyOnTheOriginalSourceTable() {
+        stores.artifacts().save(parser.parse("""
+                version: tapstate/v1
+                kind: source
+                id: dimension
+                connector: fixture
+                tables: [categories]
+                """));
+        var inputs = compile("[src, dimension]", """
+                transforms:
+                  - id: assembled
+                    type: nest
+                    from: { root: src.orders, child: dimension.categories }
+                    root:
+                      from: root
+                      key: [id]
+                      trackKeyChanges: true
+                      embed:
+                        - { from: child, on: {category: category}, as: array, path: children, key: [category] }
+                serve:
+                  from: assembled
+                  sync: [{ source: sink, write_mode: upsert }]
+                """);
+        assertThat(inputs).filteredOn(item -> item.requirement().step().equals("assembled")
+                && item.requirement().event() == Op.UPDATE && item.table().equals("orders"))
+                .isNotEmpty().allSatisfy(item -> {
+                    assertThat(item.selection().sourceId()).isEqualTo("src");
+                    assertThat(item.requirement().path()).contains("id");
+                });
+    }
+
+    @Test
+    void aComputedPriorValueIsAnUpdateObligationEvenWhenOtherFieldsUseOnlyTheCurrentRow() {
+        var inputs = compile("""
+                transforms:
+                  - id: projected
+                    type: map
+                    from: orders
+                    fields: { previous: "=before.category", current: "=after.category", renamed: $id }
+                    soft_delete: deleted
+                serve: { from: projected, sync: [{ source: sink }] }
+                """);
+        assertThat(inputs).filteredOn(item -> item.requirement().step().equals("projected"))
+                .anySatisfy(item -> {
+                    assertThat(item.requirement().event()).isEqualTo(Op.UPDATE);
+                    assertThat(item.requirement().path()).isEqualTo("category");
+                }).anySatisfy(item -> {
+                    assertThat(item.requirement().event()).isEqualTo(Op.DELETE);
+                    assertThat(item.requirement().path()).contains("id", "category");
+                });
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void anUnwindNeedsANonNullUniqueColumnToProveFullSourceShape(boolean proven) {
+        var inputs = compile("[{ id: src, srs: false }]", """
+                transforms:
+                  - { id: expanded, from: orders, type: unwind, path: items, include_array_index: ordinal, element_type: string }
+                serve: { from: expanded, sync: [{ source: sink }] }
+                """, proven ? List.of(List.of("category")) : List.of());
+        assertThat(inputs).filteredOn(item -> item.requirement().step().equals("expanded"))
+                .hasSize(2).allSatisfy(item -> {
+                    assertThat(item.table()).isEqualTo("orders");
+                    assertThat(item.requirement().requirement()).isEqualTo(CdcStartEvidence.Requirement.FULL_OLD_ROW);
+                    assertThat(item.requirement().pathEvidence()).isEqualTo(proven
+                            ? CdcStartEvidence.PathEvidence.AVAILABLE : CdcStartEvidence.PathEvidence.SPARSE_UNPROVEN);
+                });
+    }
+
     private List<StoreBackedDagSource.CdcStartInput> compile(String body) {
         return compile("[{ id: src, srs: false }]", body);
     }
 
     private List<StoreBackedDagSource.CdcStartInput> compile(String sources, String body) {
+        return compile(sources, body, List.of());
+    }
+
+    private List<StoreBackedDagSource.CdcStartInput> compile(String sources, String body, List<List<String>> requiredKeys) {
         stores.artifacts().save(parser.parse("""
                 version: tapstate/v1
                 kind: source
@@ -254,7 +328,7 @@ class CdcCompiledInputsTest {
                 List.of("id"), List.of(new SourceIndex(
                         """
                         __t__{"v":2,"key":{"category":1},"name":"category_key","unique":true}""",
-                        List.of("category"), true)));
+                        List.of("category"), true)), null, requiredKeys);
         var reader = new StoreBackedDagSource(stores, NestSettings.defaults(), stores.artifacts());
         var category = new SourceTable("categories",
                 List.of(new SourceField("category", "string", TapstateType.STRING)),
