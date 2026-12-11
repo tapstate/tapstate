@@ -32,6 +32,7 @@
   {"module": "app", "class": "io.tapstate.app.PipelineFirstStatePreparerIT", "method": "contradictoryCacheStateLeavesTheFirstClearUnproven"},
   {"module": "app", "class": "io.tapstate.app.PipelineFirstStatePreparerIT", "method": "aFirstClearReceiptOnlyAdmitsDeletionForItsOriginalStop"},
   {"module": "app", "class": "io.tapstate.app.PipelineFirstStatePreparerIT", "method": "actualStopPortResumesTheSameRebuildAfterTheCacheCommitResponseIsLost"},
+  {"module": "app", "class": "io.tapstate.app.PipelineFirstStatePreparerIT", "method": "deletionAdmissionFencesConsumedRunningIntentAgainstConcurrentRestart"},
   {"module": "app", "class": "io.tapstate.app.ResumeSubmissionRecoveryIT"},
   {"module": "app", "class": "io.tapstate.app.NativeIdlePipelineCostIT", "method": "warmNestObservationPublishesBatchedFactsAndAdvancesAfterCdc"},
   {"module": "app", "class": "io.tapstate.app.NativeValidationApiIT"},

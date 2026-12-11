@@ -153,7 +153,8 @@ final class NativePipelineDeletion implements ArtifactMutationService.PipelineDe
             var successor = requirePurgeSuccessor(scope, handoff);
             requireHash(original.id(),expectedHash);
             if (!preparation.equals(configuration.preparations().read(original.id()).orElseThrow(NativePipelineDeletion::fenced))) throw fenced();
-            if (mapping.phase()==PipelineStateMapping.Phase.ACTIVE) requireRest(scope);
+            var admittedIntent = new java.util.concurrent.atomic.AtomicReference<PipelineIntentSnapshot>();
+            if (mapping.phase()==PipelineStateMapping.Phase.ACTIVE) admittedIntent.set(requireRest(scope).orElse(null));
             Optional<PipelineRetirementRequest.CacheOriginal> isolated=alreadyRetired ? pending.orElseThrow().request().cache()
                     : preparation.phase()==PipelinePreparation.Phase.UNASSIGNED ? Optional.empty()
                     : Optional.of(new PipelineRetirementRequest.CacheOriginal(control.claim(),state(scope).epoch()));
@@ -181,7 +182,10 @@ final class NativePipelineDeletion implements ArtifactMutationService.PipelineDe
                 if (current.stateGeneration()!=scope.stateGeneration()) throw fenced();
                 if (current.phase()==PipelineStateMapping.Phase.ACTIVE) {
                     if (alreadyRetired) throw fenced();
-                    control.requireActive(); requireRest(scope);
+                    control.requireActive();
+                    var observed = requireRest(scope).orElse(null);
+                    if (successor != null && !successor.equals(observed)) throw fenced();
+                    admittedIntent.set(observed);
                 } else if (current.phase()==PipelineStateMapping.Phase.RETIRING && request.operationId().equals(current.operationId())) {
                     var held=lifecycle.pending(scope,request.operationId()).orElseThrow(NativePipelineDeletion::fenced);
                     if (!held.request().equals(request)) throw fenced();
@@ -237,7 +241,7 @@ final class NativePipelineDeletion implements ArtifactMutationService.PipelineDe
             try {
                 if (pending.isPresent()) { if (coordinator.resume(scope,request.operationId(),manifest).isEmpty()) throw fenced(); }
                 else if (firstClear) coordinator.deleteAfterFirstClear(request, manifest, successor, handoff.intent());
-                else coordinator.delete(request,manifest,successor);
+                else coordinator.delete(request, manifest, () -> successor != null ? successor : admittedIntent.get());
             } catch (TapstateException failed) {
                 var current=configuration.artifacts().get(original.id());
                 if (current.isPresent() && !CanonicalHash.of(current.orElseThrow()).equals(expectedHash)) throw conflict(original.id());
@@ -251,7 +255,7 @@ final class NativePipelineDeletion implements ArtifactMutationService.PipelineDe
         return new PipelineIntentScope(business.clusterId(),business.bindingVersion(),business.cacheIncarnation(),mapping.pipelineId(),mapping.stateGeneration());
     }
     private CheckpointDoc state(PipelineIntentScope scope) { return cache.pipelineStates(scope).read(scope.pipelineId()).orElseThrow(NativePipelineDeletion::fenced); }
-    private void requireRest(PipelineIntentScope scope) {
+    private Optional<PipelineIntentSnapshot> requireRest(PipelineIntentScope scope) {
         var preparation = configuration.preparations().read(scope.pipelineId()).orElseThrow(NativePipelineDeletion::fenced);
         CheckpointDoc checkpoint = preparation.phase() == PipelinePreparation.Phase.UNASSIGNED ? null : state(scope);
         var intent = configuration.intents().load(scope.pipelineId()).filter(value -> !value.deleted());
@@ -263,6 +267,7 @@ final class NativePipelineDeletion implements ArtifactMutationService.PipelineDe
             throw new TapstateException(ArtifactError.PIPELINE_NOT_STOPPED,
                     Map.of("id", scope.pipelineId(), "actual", actual.name(), "desired", target.name()), null);
         }
+        return intent;
     }
     private void requireHash(String pipeline, String expected) {
         var current=configuration.artifacts().get(pipeline).orElseThrow(() -> new TapstateException(ArtifactError.NOT_FOUND,Map.of("id",pipeline),null));

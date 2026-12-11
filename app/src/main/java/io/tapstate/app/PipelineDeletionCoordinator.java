@@ -34,25 +34,31 @@ final class PipelineDeletionCoordinator {
         this.validation=Objects.requireNonNull(validation);
     }
     PipelineRetirementResult delete(PipelineRetirementRequest original,Optional<OperatorRunManifest> manifest) {
-        return delete(original, manifest, null);
+        return delete(original, manifest, (PipelineIntentSnapshot) null);
     }
     PipelineRetirementResult delete(PipelineRetirementRequest original,Optional<OperatorRunManifest> manifest,
             PipelineIntentSnapshot expectedIntent) {
-        return delete(original, manifest, expectedIntent, null);
+        return delete(original, manifest, () -> expectedIntent, null);
+    }
+    PipelineRetirementResult delete(PipelineRetirementRequest original,Optional<OperatorRunManifest> manifest,
+            Supplier<PipelineIntentSnapshot> expectedIntent) {
+        return delete(original, manifest, Objects.requireNonNull(expectedIntent), null);
     }
 
     PipelineRetirementResult deleteAfterFirstClear(PipelineRetirementRequest original, Optional<OperatorRunManifest> manifest,
             PipelineIntentSnapshot expectedIntent, PipelineIntentSnapshot clearingStop) {
-        return delete(original, manifest, Objects.requireNonNull(expectedIntent), Objects.requireNonNull(clearingStop));
+        Objects.requireNonNull(expectedIntent);
+        return delete(original, manifest, () -> expectedIntent, Objects.requireNonNull(clearingStop));
     }
 
     private PipelineRetirementResult delete(PipelineRetirementRequest original, Optional<OperatorRunManifest> manifest,
-            PipelineIntentSnapshot expectedIntent, PipelineIntentSnapshot clearingStop) {
+            Supplier<PipelineIntentSnapshot> expectedIntent, PipelineIntentSnapshot clearingStop) {
         activeNode.run();var completed=configuration.completed(original.scope().pipelineId(),original.operationId());
         if(completed.isPresent())return same(original,completed.orElseThrow());
         var retired=isolation.isolate(original,manifest);retired.requireRetired().run();activeNode.run();
-        var preparation = clearingStop != null ? configuration.beginAfterFirstClear(original, expectedIntent, clearingStop)
-                : expectedIntent == null ? configuration.begin(original) : configuration.begin(original, expectedIntent);
+        var admitted = expectedIntent.get();
+        var preparation = clearingStop != null ? configuration.beginAfterFirstClear(original, admitted, clearingStop)
+                : admitted == null ? configuration.begin(original) : configuration.begin(original, admitted);
         return execute(preparation, retired);
     }
     Optional<PipelineRetirementResult> resume(PipelineIntentScope scope,String operationId,Optional<OperatorRunManifest> manifest) {

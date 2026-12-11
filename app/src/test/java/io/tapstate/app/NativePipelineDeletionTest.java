@@ -273,7 +273,7 @@ class NativePipelineDeletionTest {
         when(cache.srs(any(), any()).consumers()).thenReturn(consumers);
         when(ownership.controlAfterPass(scope, false, Duration.ofSeconds(5))).thenReturn(control);
         when(control.claim()).thenReturn(claim);
-        when(lifecycle.begin(any())).thenAnswer(call -> {
+        when(lifecycle.begin(any(), eq(consumedRunning))).thenAnswer(call -> {
             var prep = mock(PipelineRetirementPreparation.class);
             when(prep.request()).thenReturn(call.getArgument(0));
             held.set(prep);
@@ -291,8 +291,62 @@ class NativePipelineDeletionTest {
 
         deletion.prepare(original, hash).run();
 
-        verify(lifecycle).begin(any());
+        verify(lifecycle).begin(any(), eq(consumedRunning));
+        verify(lifecycle, never()).begin(any());
         verify(lifecycle).complete(receipt);
+        verify(control).close();
+    }
+
+    @Test void completedPipelineDeletionFencesConsumedRunningIntentAgainstConcurrentStart() {
+        var configuration = mock(MongoConfigurationDomain.class, RETURNS_DEEP_STUBS);
+        var cache = mock(MongoCacheDomain.class, RETURNS_DEEP_STUBS);
+        var lifecycle = mock(PipelineRetirements.class);
+        var retirement = mock(PipelineCacheRetirements.class);
+        var ownership = mock(PipelineActuationOwnership.class);
+        var control = mock(PipelineActuationOwnership.Control.class);
+        var operators = mock(HazelcastOperatorReadiness.class);
+        var original = new PipelineResource("pipeline", null, List.of(), null, null, null, null, null);
+        String hash = CanonicalHash.of(original);
+        var scope = new PipelineIntentScope("cluster", 1, "cache", "pipeline", 1);
+        var node = new WorkloadClaimFence(
+                new WorkloadClaimKey("cluster", WorkloadClaimType.NODE_SESSION, "node"),
+                new WorkloadOwner("node", "boot"), 1, 0, 1);
+        var claim = new WorkloadClaimFence(
+                new WorkloadClaimKey("cluster", WorkloadClaimType.PIPELINE_ACTUATION, "pipeline"),
+                new WorkloadOwner("node", "boot"), 1, 0, 1);
+        var completed = new io.tapstate.core.lifecycle.CheckpointDoc(
+                "pipeline", io.tapstate.core.lifecycle.StateJson.of(io.tapstate.core.lifecycle.PipelineState.COMPLETED),
+                2L, java.time.Instant.EPOCH);
+        var consumedRunning = new PipelineIntentSnapshot(scope, 1L, new io.tapstate.core.lifecycle.DesiredState(
+                "pipeline", io.tapstate.core.lifecycle.PipelineState.RUNNING, hash));
+        var preparation = new PipelinePreparation(
+                "pipeline", 1, PipelinePreparation.Phase.COMPLETE, scope, UUID.randomUUID().toString(), node);
+
+        when(configuration.artifacts().get("pipeline")).thenReturn(Optional.of(original));
+        when(configuration.pipelineStates().read("pipeline")).thenReturn(Optional.of(
+                new PipelineStateMapping("pipeline", 1, PipelineStateMapping.Phase.ACTIVE, null)));
+        when(configuration.preparations().read("pipeline")).thenReturn(Optional.of(preparation));
+        when(configuration.intents().load("pipeline")).thenReturn(Optional.of(consumedRunning));
+        when(configuration.retirements()).thenReturn(lifecycle);
+        when(cache.pipelineStates(scope).read("pipeline")).thenReturn(Optional.of(completed));
+        when(cache.pipelineRetirements(any(), any())).thenReturn(retirement);
+        when(ownership.controlAfterPass(scope, false, Duration.ofSeconds(5))).thenReturn(control);
+        when(control.claim()).thenReturn(claim);
+        when(lifecycle.begin(any(), eq(consumedRunning)))
+                .thenThrow(new TapstateException(IoError.PIPELINE_INTENT_FENCED, Map.of(), null));
+
+        var deletion = new NativePipelineDeletion(configuration, cache, new CacheBusinessScope("cluster", 1, "cache"),
+                ownership, () -> node, () -> {}, mock(Engine.class), mock(EngineLifecycleActuator.class),
+                operators, mock(HazelcastExecutionPlans.class), mock(ConnectorProvisioner.class));
+
+        assertThatThrownBy(() -> deletion.prepare(original, hash).run())
+                .isInstanceOfSatisfying(TapstateException.class,
+                        failure -> assertThat(failure.code()).isEqualTo(IoError.PIPELINE_INTENT_FENCED));
+
+        verify(lifecycle).begin(any(), eq(consumedRunning));
+        verify(lifecycle, never()).begin(any());
+        verify(retirement, never()).retire(any(), any(), any());
+        verify(lifecycle, never()).complete(any());
         verify(control).close();
     }
 
