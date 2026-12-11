@@ -9,7 +9,7 @@ import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
-from zipfile import ZipFile
+from zipfile import ZIP_DEFLATED, ZipFile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 import actions_delivery
@@ -1082,6 +1082,25 @@ class NotificationTest(unittest.TestCase):
                         actions_watch.send(output, "https://example.invalid")
                     state = catalog.read_json(output / "state.json")
             self.assertEqual("missing-handoff", state["active"]["workflow"]["reason"])
+
+    def test_expanded_performance_report_can_exceed_the_general_artifact_limit(self):
+        _, run, _ = scheduled(21)
+        fixture = {"payload": "x" * actions_watch.ARTIFACT_LIMIT}
+        buffer = BytesIO()
+        with ZipFile(buffer, "w", compression=ZIP_DEFLATED) as zipped:
+            zipped.writestr("report.json", json.dumps(fixture))
+        archive = buffer.getvalue()
+        report = {"id": 10, "name": actions_watch.REPORT_NAME, "expired": False,
+                  "workflow_run": {"id": run["id"], "head_sha": run["head_sha"]},
+                  "size_in_bytes": len(archive), "digest": f"sha256:{sha256(archive).hexdigest()}",
+                  "created_at": run["run_started_at"]}
+        other = {**report, "id": 11, "name": "performance-notification-state"}
+        with patch.object(actions_watch, "api", return_value={"artifacts": [report, other]}), \
+                patch.object(actions_watch.subprocess, "check_output", return_value=archive):
+            self.assertEqual(fixture, actions_watch.artifact(REPOSITORY, run, report["name"], "report.json"))
+            self.assertEqual({}, actions_watch.artifact(REPOSITORY, run, other["name"], "report.json"))
+            with patch.object(actions_watch, "REPORT_MEMBER_LIMIT", actions_watch.ARTIFACT_LIMIT):
+                self.assertEqual({}, actions_watch.artifact(REPOSITORY, run, report["name"], "report.json"))
 
     def test_artifact_bytes_are_bound_to_original_attempt_and_verified_digest(self):
         _, run, _ = scheduled(21)
