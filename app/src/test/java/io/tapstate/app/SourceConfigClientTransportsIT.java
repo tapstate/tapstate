@@ -53,6 +53,7 @@ import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -243,12 +244,30 @@ class SourceConfigClientTransportsIT {
                 McpSession mcp = mcp(fixture, fixture.mint("read"), false)) {
             String id = "draft_source";
             fixture.store.save(PARSER.parse(source(id, "mysql", config("mysql", SECRET))));
+            String mongoId = "draft_mongo_source";
+            fixture.store.save(PARSER.parse(source(mongoId, "mongodb-atlas", config("mongodb-atlas", SECRET))));
             List<Document> artifacts = fixture.snapshot();
             List<Document> audit = fixture.audit();
             List<?> tools = (List<?>) mcp.request("tools/list", Map.of()).get("tools");
             assertThat(tools.stream().map(tool -> String.valueOf(((Map<?, ?>) tool).get("name"))).toList())
-                    .contains("source_draft", "artifact_get", "source_list", "artifact_validate")
-                    .doesNotContain("artifact_apply", "source_create", "source_get", "source_reveal_config");
+                    .contains("source_draft", "artifact_get", "source_list", "source_get", "artifact_validate")
+                    .doesNotContain("artifact_apply", "source_create", "source_reveal_config");
+            Map<?, ?> mysql = mcp.success("source_get", Map.of("id", id),
+                    SourceConfigClientTransportsIT::assertNoSecretValues);
+            assertThat(mysql.get("id")).isEqualTo(id);
+            assertThat(mysql.get("connector")).isEqualTo("mysql");
+            var mysqlConfig = (Map<?, ?>) mysql.get("config");
+            assertThat(mysqlConfig.get("host")).isEqualTo("transport-db.example");
+            assertThat(mysqlConfig.get("username")).isEqualTo("transport-user");
+            assertThat(mysqlConfig.containsKey("password")).isFalse();
+            assertThat(mysql.get("configuredSecrets")).isEqualTo(List.of("password"));
+
+            Map<?, ?> mongo = mcp.success("source_get", Map.of("id", mongoId));
+            assertThat(mongo.get("id")).isEqualTo(mongoId);
+            assertThat(mongo.get("connector")).isEqualTo("mongodb-atlas");
+            assertThat(((Map<?, ?>) mongo.get("config")).get("uri"))
+                    .isEqualTo("mongodb://<redacted>@transport-db.example/rows");
+
             Map<String, Object> draftConfig = config("mysql", CALLER);
             draftConfig.put("username", "caller-owned-user");
             Map<?, ?> draft = mcp.success("source_draft", Map.of(
@@ -279,6 +298,7 @@ class SourceConfigClientTransportsIT {
             assertThat(fixture.snapshot()).isEqualTo(artifacts);
             assertThat(fixture.audit()).isEqualTo(audit);
             encrypted(fixture, id, config("mysql", SECRET));
+            encrypted(fixture, mongoId, config("mongodb-atlas", SECRET));
             safe(logs.text());
         }
     }
@@ -423,7 +443,12 @@ class SourceConfigClientTransportsIT {
     }
 
     private static void safe(String text) {
-        assertThat(text).doesNotContain(SECRET, REPLACEMENT, CALLER, ENV_SECRET, "transport-user");
+        assertNoSecretValues(text);
+        assertThat(text).doesNotContain("transport-user");
+    }
+
+    private static void assertNoSecretValues(String text) {
+        assertThat(text).doesNotContain(SECRET, REPLACEMENT, CALLER, ENV_SECRET);
     }
 
     private static void sameConfig(Map<String, Object> actual, Map<String, Object> expected) {
@@ -701,21 +726,27 @@ class SourceConfigClientTransportsIT {
             }
         }
 
-        Map<?, ?> call(String tool, Map<String, Object> arguments) throws Exception {
+        private Map<?, ?> call(String tool, Map<String, Object> arguments, Consumer<String> assertSafe)
+                throws Exception {
             Map<?, ?> response = request("tools/call", Map.of("name", tool, "arguments", arguments));
-            safe(JSON.writeValueAsString(response));
-            assertThat(JSON.writeValueAsString(response)).doesNotContain(token);
+            String wire = JSON.writeValueAsString(response);
+            assertSafe.accept(wire);
+            assertThat(wire).doesNotContain(token);
             return response;
         }
 
         Map<?, ?> success(String tool, Map<String, Object> arguments) throws Exception {
-            Map<?, ?> response = call(tool, arguments);
+            return success(tool, arguments, SourceConfigClientTransportsIT::safe);
+        }
+
+        Map<?, ?> success(String tool, Map<String, Object> arguments, Consumer<String> assertSafe) throws Exception {
+            Map<?, ?> response = call(tool, arguments, assertSafe);
             assertThat(response.get("isError")).as("MCP tool %s: %s", tool, response).isEqualTo(false);
             return (Map<?, ?>) response.get("structuredContent");
         }
 
         void refused(String tool, Map<String, Object> arguments, String code) throws Exception {
-            Map<?, ?> response = call(tool, arguments);
+            Map<?, ?> response = call(tool, arguments, SourceConfigClientTransportsIT::safe);
             assertThat(response.get("isError")).isEqualTo(true);
             assertThat(((Map<?, ?>) response.get("structuredContent")).get("code")).isEqualTo(code);
         }
