@@ -45,9 +45,7 @@ body:
     id: repro
     attributes:
       label: Steps to reproduce
-      description: List the shortest steps you tried. For CLI issues, include the exact command and a minimal `.tap.yml` if it is relevant.
-    validations:
-      required: true
+      description: List the shortest steps you tried. For CLI issues, include the exact command and a minimal `.tap.yml` if relevant. If unknown, describe what you observed and when.
   - type: textarea
     id: details
     attributes:
