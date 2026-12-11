@@ -30,6 +30,35 @@ import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class EngineRunHandleTest {
+    @Test void checkpointGaugesShareOneCollectionAndRefreshAcrossPublications() {
+        var job = new FakeJob(1, "run-a", JobStatus.RUNNING);
+        var engine = new Fixture(job).engine;
+        job.metrics = () -> {
+            long value = job.metricReads.get();
+            var fields = new java.util.HashMap<String, List<Measurement>>();
+            for (var name : List.of("frontierGap.c", "frontierStalledMillis.c", "nestDeadLettered.n",
+                    "joinRecompute.done.n/r1", "joinRecompute.done.n/r2", "joinRecompute.expected.n/r1",
+                    "aggregateGroups.s")) {
+                fields.put(name, List.of(Measurement.of(name, value, 0, Map.of())));
+            }
+            return JobMetrics.of(fields);
+        };
+        for (int round = 1; round <= 2; round++) {
+            long value = round;
+            var readings = engine.checkpointJobReadings("p");
+            assertThat(job.metricReads.get()).isEqualTo(round);
+            assertThat(readings.gaps()).containsEntry("c", value);
+            assertThat(readings.stalls()).containsEntry("c", value);
+            assertThat(readings.discarded()).containsEntry("n", value);
+            assertThat(readings.rebuildDone()).containsEntry("n", value * 2);
+            assertThat(readings.rebuildExpected()).containsEntry("n", value);
+            assertThat(readings.aggregates()).containsEntry("aggregateGroups.s", value);
+        }
+        job.status.set(JobStatus.COMPLETED);
+        assertThat(engine.checkpointJobReadings("p").gaps()).isEmpty();
+        assertThat(job.metricReads.get()).isEqualTo(2);
+    }
+
     @Test void terminalMetricRetentionIsExplicitAndRequiresAnObservedGraph() {
         var submitted = new FakeJob(3, "run-a", JobStatus.RUNNING);
         var fixture = new Fixture(null);
