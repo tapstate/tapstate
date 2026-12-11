@@ -48,8 +48,16 @@ class BenchmarkRunIT {
     private static final String PIPELINE = "perf_copy";
     private static final String RECORDS = "records";
     private static final String HANDOFF = "copy.live.handoff.standard";
+    private static final String SLOW_TARGET = "copy.live.slow-target.large";
     private static final int HANDOFF_WRITE_HOLD_MILLIS = 30_000;
     private static final String DUMMY = "dummy_orders";
+    private static final java.util.Set<String> PACED_BULK_CASES = java.util.Set.of(
+            SLOW_TARGET, "filter.backlog.basic.standard", "join.backlog.rekey.standard", "join.live.steady-state.standard",
+            "js.backlog.basic.standard", "js.live.basic.standard", "map.live.basic.standard",
+            "nest.backlog.basic.standard", "nest.live.basic.standard", "union.live.basic.standard");
+    private static final java.util.Set<String> LARGE_SOURCE_BATCH_CASES = java.util.Set.of(
+            SLOW_TARGET, "filter.backlog.basic.standard", "js.live.basic.standard",
+            "nest.backlog.basic.standard", "nest.live.basic.standard");
     private static final ObjectMapper JSON = new ObjectMapper();
 
     @Test
@@ -478,17 +486,26 @@ class BenchmarkRunIT {
             var rowCounts = operators == null ? Map.of(RECORDS, number(entry, "rows")) : operators.rows;
             var recipe = WorkloadRecipe.fromCatalog(definition, rowCounts, operators == null ? null : operators.fanout);
             evidence.result.put("effective_input_rows", rowCounts);
-            var generator = new MongoWorkloadGenerator(sourceDb, recipe, text(evidence.request, "run_id"), 32);
+            String caseId = text(definition, "id");
+            boolean pacedBulk = text(entry, "scale").equals("formal") && PACED_BULK_CASES.contains(caseId);
+            int batchSize = pacedBulk && LARGE_SOURCE_BATCH_CASES.contains(caseId) ? 96 : 32;
+            var generator = new MongoWorkloadGenerator(sourceDb, recipe, text(evidence.request, "run_id"), batchSize);
+            if (pacedBulk) generator.enablePacedBulkWrites();
+            if (Boolean.getBoolean("tapstate.benchmarks.cdc-pacing-trace")) {
+                evidence.result.put("source_pacing_trace", generator.pacingTrace());
+            }
             if (baseLengths.isEmpty()) {
                 baseLengths.putAll(generator.calibrateStringLengths());
             }
             var prepared = generator.prepare(baseLengths);
             evidence.result.put("source_data", prepared.preparation());
             var settings = prepared.preparation().source();
-            evidence.result.put("database_conditions", Map.of("mongo_version", settings.mongoVersion(),
+            var databaseConditions = new LinkedHashMap<String, Object>(Map.of("mongo_version", settings.mongoVersion(),
                     "replica_set", settings.replicaSet(), "write_concern", settings.writeConcern(),
                     "pre_images", settings.preImages(), "batch_size", settings.batchSize(),
                     "string_base_lengths", settings.stringBaseLengths()));
+            if (pacedBulk) databaseConditions.put("source_pacing_protocol", MongoWorkloadGenerator.PACED_BULK_PROTOCOL);
+            evidence.result.put("database_conditions", databaseConditions);
             evidence.phase("prepare", preparing);
             var source = sourceDb.getCollection(RECORDS, BsonDocument.class);
             var target = targetDb.getCollection(RECORDS, BsonDocument.class);
@@ -1737,14 +1754,18 @@ class BenchmarkRunIT {
     private static BenchmarkNestLiveLatency.CountBoundary reconcileNestCount(BsonDocument entry, ControlPlane control,
             BenchmarkLatencyProbe probe, BenchmarkNestLiveLatency.Counter initial, String phase) {
         var boundary = new BenchmarkNestLiveLatency.CountBoundary[1];
-        waitFor(entry, "timestamped Nest " + phase + " counter at the confirmed root count", () -> {
-            var counter = BenchmarkNestLiveLatency.counter(control, PIPELINE);
-            var trace = probe.nestTraceBoundary();
-            if (trace == null || trace.rows() == 0 || !counter.matches(initial, trace)) return false;
-            boundary[0] = new BenchmarkNestLiveLatency.CountBoundary(counter, trace);
-            return true;
-        });
-        return boundary[0];
+        try {
+            waitFor(entry, "timestamped Nest " + phase + " counter at the confirmed root count", () -> {
+                var counter = BenchmarkNestLiveLatency.counter(control, PIPELINE);
+                var trace = probe.nestTraceBoundary();
+                boundary[0] = new BenchmarkNestLiveLatency.CountBoundary(counter, trace);
+                return trace != null && trace.rows() > 0 && counter.matches(initial, trace);
+            });
+            return boundary[0];
+        } catch (Limit timeout) {
+            throw new Limit(timeout.getMessage() + ". Initial counter " + initial
+                    + ", last observed boundary " + boundary[0]);
+        }
     }
 
     private static Map<String, Object> nestCounterFacts(BenchmarkNestLiveLatency.Counter counter) {

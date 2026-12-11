@@ -154,6 +154,14 @@ class OnPremMcpModeSwitchTest {
         InProcessMvcControlTransport failingTransport = new InProcessMvcControlTransport(failingServlet, sc);
         assertThat(failingTransport.delete("/api/artifacts/orders?force=false", "a".repeat(64)))
                 .isInstanceOf(ControlResponse.Unreachable.class);
+        Map<String, String> mixedHeaders = new LinkedHashMap<>();
+        mixedHeaders.put("If-Draft-Match", "\"none\"");
+        mixedHeaders.put("X-Null", null);
+        mixedHeaders.put(null, "ignored");
+        assertThat(failingTransport.delete("/api/pipelines/orders", "a".repeat(64), mixedHeaders))
+                .isInstanceOf(ControlResponse.Unreachable.class);
+        assertThat(failingTransport.delete("/api/pipelines/orders", "a".repeat(64), null))
+                .isInstanceOf(ControlResponse.Unreachable.class);
     }
 
     @Test

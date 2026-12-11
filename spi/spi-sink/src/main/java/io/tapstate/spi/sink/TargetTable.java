@@ -16,12 +16,18 @@ import java.util.List;
  * <p>Serializable so a resolved model travels with the sink factory the engine ships onto the DAG.
  */
 public record TargetTable(String name, List<TargetField> fields, List<TargetIndex> indexes,
-        UnwindIdentity unwindIdentity, List<String> matchFields, String matchOriginHash)
+        UnwindIdentity unwindIdentity, List<String> matchFields, String matchOriginHash,
+        boolean uniqueMatchKey, boolean createMatchIndex)
         implements Serializable {
 
     public TargetTable(String name, List<TargetField> fields, List<TargetIndex> indexes,
+            UnwindIdentity unwindIdentity, List<String> matchFields, String matchOriginHash) {
+        this(name, fields, indexes, unwindIdentity, matchFields, matchOriginHash, matchFields != null, false);
+    }
+
+    public TargetTable(String name, List<TargetField> fields, List<TargetIndex> indexes,
             UnwindIdentity unwindIdentity, List<String> matchFields) {
-        this(name, fields, indexes, unwindIdentity, matchFields, null);
+        this(name, fields, indexes, unwindIdentity, matchFields, null, matchFields != null, false);
     }
 
     public TargetTable {
@@ -37,7 +43,14 @@ public record TargetTable(String name, List<TargetField> fields, List<TargetInde
                     || java.util.Set.copyOf(matchFields).size() != matchFields.size()) {
                 throw new IllegalArgumentException("invalid target match fields on " + name);
             }
+        } else {
+            uniqueMatchKey = false;
         }
+    }
+
+    public TargetTable withCreateMatchIndex(boolean createMatchIndex) {
+        return new TargetTable(name, fields, indexes, unwindIdentity, matchFields, matchOriginHash,
+                uniqueMatchKey, createMatchIndex);
     }
 
     public TargetTable(String name, List<TargetField> fields, List<TargetIndex> indexes, UnwindIdentity unwindIdentity) {

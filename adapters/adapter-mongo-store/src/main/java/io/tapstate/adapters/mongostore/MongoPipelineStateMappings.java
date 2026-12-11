@@ -49,12 +49,16 @@ public final class MongoPipelineStateMappings implements PipelineStateMappings {
         Objects.requireNonNull(pipelineId, "pipelineId");
         Objects.requireNonNull(budget, "budget");
         return budget.transaction(client, session -> {
-            var bounded = budget.database(database);
-            Document pipeline = SystemCollections.PIPELINES.on(bounded).find(session,new Document("_id",pipelineId)).first();
-            Document mapping = SystemCollections.OPERATOR_GENERATIONS.on(bounded).find(session,new Document("_id",pipelineId)).first();
-            if (pipeline == null && mapping == null) return Optional.empty();
-            var state = decode(pipelineId,mapping);
-            if ((state.phase() == PipelineStateMapping.Phase.RETIRED) != (pipeline == null)) throw unreadable(pipelineId);
+            // The transaction carries the budget timeout; per-collection timeoutMS inside a transaction is rejected.
+            Document pipeline = pipelines.find(session, new Document("_id", pipelineId)).first();
+            Document mapping = mappings.find(session, new Document("_id", pipelineId)).first();
+            if (pipeline == null && mapping == null) {
+                return Optional.empty();
+            }
+            var state = decode(pipelineId, mapping);
+            if ((state.phase() == PipelineStateMapping.Phase.RETIRED) != (pipeline == null)) {
+                throw unreadable(pipelineId);
+            }
             return Optional.of(state);
         });
     }

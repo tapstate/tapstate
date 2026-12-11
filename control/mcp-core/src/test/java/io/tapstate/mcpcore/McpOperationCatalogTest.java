@@ -25,7 +25,7 @@ class McpOperationCatalogTest {
         List<Operation> writeOps = McpOperationCatalog.remoteOnPremOperations(true);
 
         assertThat(readOps).hasSize(23);
-        assertThat(writeOps).hasSize(34);
+        assertThat(writeOps).hasSize(37);
         assertThat(readOps).allSatisfy(op -> {
             assertThat(op.scope()).isEqualTo(Scope.READ);
             assertThat(op.id()).isNotIn(StorageControlClient.OPERATIONS);
@@ -37,11 +37,14 @@ class McpOperationCatalogTest {
         assertThat(readOps).extracting(McpOperationCatalog::toolName)
                 .contains("source_get", "source_schema", "source_list", "connector_list",
                         "pipeline_preview", "pipeline_status", "data_browser_find")
-                .doesNotContain("source_create", "source_update", "source_discover_schema",
+                .doesNotContain("source_create", "source_update", "source_delete", "source_discover_schema",
+                        "pipeline_delete", "pipeline_draft_delete",
                         "artifact_apply", "storage_status", "token_create");
         assertThat(writeOps).extracting(McpOperationCatalog::toolName)
-                .contains("source_get", "source_create", "source_update", "source_schema",
-                        "source_discover_schema", "artifact_apply", "pipeline_preview", "pipeline_start")
+                .contains("source_get", "source_create", "source_update", "source_delete", "source_schema",
+                        "source_discover_schema", "artifact_apply", "pipeline_preview",
+                        "pipeline_start", "pipeline_stop", "pipeline_pause", "pipeline_resume",
+                        "pipeline_delete", "pipeline_draft_delete")
                 .doesNotContain("storage_status", "configuration_export", "token_create");
     }
 
@@ -73,9 +76,9 @@ class McpOperationCatalogTest {
     }
 
     @Test
-    void cloudWriteExtensionsAreNarrowProbeOperationsOnly() {
+    void cloudWriteExtensionsIncludeProbesLifecycleAndConditionalDeletesOnly() {
         List<Operation> extensions = McpOperationCatalog.cloudWriteExtensions();
-        assertThat(extensions).hasSize(2);
+        assertThat(extensions).hasSize(9);
         assertThat(extensions).allSatisfy(op -> {
             assertThat(op.scope()).isEqualTo(Scope.WRITE);
             assertThat(op.schema()).isNotNull();
@@ -83,7 +86,14 @@ class McpOperationCatalogTest {
         });
         assertThat(extensions).extracting(Operation::id).containsExactlyInAnyOrder(
                 ControlOperations.SOURCE_DISCOVER_SCHEMA.id(),
-                ControlOperations.CONNECTION_TEST.id());
+                ControlOperations.CONNECTION_TEST.id(),
+                ControlOperations.SOURCE_DELETE.id(),
+                ControlOperations.PIPELINE_DELETE.id(),
+                ControlOperations.PIPELINE_DRAFT_DELETE.id(),
+                ControlOperations.PIPELINE_START.id(),
+                ControlOperations.PIPELINE_STOP.id(),
+                ControlOperations.PIPELINE_PAUSE.id(),
+                ControlOperations.PIPELINE_RESUME.id());
     }
 
     @Test
@@ -121,6 +131,14 @@ class McpOperationCatalogTest {
                 .isInstanceOf(ControlResponse.Success.class);
         assertThat(calls).containsExactly("/api/a:LIGHT:null", "/api/b:HEAVY:null");
 
+        assertThat(minimal.delete("/api/sources/orders", "h1", Map.of()))
+                .isInstanceOf(ControlResponse.Success.class);
+        assertThat(minimal.delete("/api/sources/orders", "h1", null))
+                .isInstanceOf(ControlResponse.Success.class);
+        assertThatThrownBy(() -> minimal.delete("/api/pipelines/orders", "h1", Map.of("If-Draft-Match", "\"none\"")))
+                .isInstanceOf(TapstateException.class)
+                .extracting(ex -> ((TapstateException) ex).code())
+                .isEqualTo(ControlError.MALFORMED_REQUEST);
         assertThatThrownBy(() -> minimal.put("/api/sources/orders", Map.of(), RequestBudget.HEAVY, "h1"))
                 .isInstanceOf(TapstateException.class)
                 .extracting(ex -> ((TapstateException) ex).code())

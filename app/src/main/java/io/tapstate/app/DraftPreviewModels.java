@@ -80,7 +80,6 @@ record DraftPreviewModels(List<DraftNodeModels.Item> outputs, Map<String, List<S
         var unmatched = new LinkedHashSet<String>();
         if (sync != null && sync.matchFieldsByTable() != null) unmatched.addAll(sync.matchFieldsByTable().keySet());
         var keys = new LinkedHashMap<String, List<String>>();
-        var selectedTables = new LinkedHashSet<String>();
         for (var row : rows) {
             if (row.phase() != Phase.READY) throw refused("draft output model unavailable: " + row.diagnostic());
             if (!(row.model() instanceof Map<?, ?> model) || !(model.get("fields") instanceof List<?> fields)) {
@@ -98,9 +97,6 @@ record DraftPreviewModels(List<DraftNodeModels.Item> outputs, Map<String, List<S
                 else if (Boolean.TRUE.equals(field.get("primaryKey"))) primary.add(name);
             }
             if (selected != null) {
-                if (!selectedTables.add(row.table())) {
-                    throw MatchFieldsRules.unavailableOutput(row.nodeId(), row.table(), "cross-stream-uniqueness-unproven");
-                }
                 TargetModelResolver.requireMatchedFields(row.nodeId(), row.table(), missing);
                 MatchFieldsRules.validateOutput(row.nodeId(), row.table(), selected, DraftStreamState.matchEvidence(model, selected));
                 keys.put(row.stream(), selected);

@@ -115,22 +115,50 @@ jobs:
         run: |
           mkdir -p "$HOME/.m2/repository" "$RUNNER_TEMP/connector-m2"
           rsync -a --exclude='/io/tapstate/' --exclude='/io/tapdata/' "$HOME/.m2/repository/" "$RUNNER_TEMP/connector-m2/"
+      - name: Load connector branch resolver for a historical source
+        if: env.CONNECTOR_INPUT_MODE == 'upstream' && inputs.source-sha != github.workflow_sha
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .connector-branch-tools
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: /.github/scripts/connector-branch.py
+      - name: Select connector branch for the tested engine
+        if: env.CONNECTOR_INPUT_MODE == 'upstream'
+        id: connector-branch
+        run: |
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          resolver=.github/scripts/connector-branch.py
+          if [ -d .connector-branch-tools ]; then
+            resolver=.connector-branch-tools/$resolver
+          fi
+          branch=$(python3 -B "$resolver" bom/pom.xml)
+          echo "branch=$branch" >> "$GITHUB_OUTPUT"
+      # Both repositories must have the selected branch. A missing ref should fail checkout.
       - name: Read enterprise connector source
         if: env.CONNECTOR_INPUT_MODE == 'upstream'
         uses: actions/checkout@v4
         with:
           repository: tapdata/tapdata-connectors-enterprise
+          ref: refs/heads/${{ steps.connector-branch.outputs.branch }}
           token: ${{ secrets.ENTERPRISE_CONNECTORS_READ_TOKEN }}
           path: .connector-enterprise-source
           persist-credentials: false
       - name: Resolve current upstream source
         if: env.CONNECTOR_INPUT_MODE == 'upstream'
         id: source
+        env:
+          CONNECTOR_BRANCH: ${{ steps.connector-branch.outputs.branch }}
         run: |
-          git clone --depth 1 https://github.com/tapdata/tapdata-connectors.git "$RUNNER_TEMP/connector-source"
+          git clone --depth 1 --branch "$CONNECTOR_BRANCH" https://github.com/tapdata/tapdata-connectors.git "$RUNNER_TEMP/connector-source"
           mv "$GITHUB_WORKSPACE/.connector-enterprise-source" "$RUNNER_TEMP/connector-enterprise-source"
-          echo "enterprise_sha=$(git -C "$RUNNER_TEMP/connector-enterprise-source" rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-          echo "oss_sha=$(git -C "$RUNNER_TEMP/connector-source" rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          test "$(git -C "$RUNNER_TEMP/connector-source" symbolic-ref HEAD)" = "refs/heads/$CONNECTOR_BRANCH"
+          enterprise_sha=$(git -C "$RUNNER_TEMP/connector-enterprise-source" rev-parse HEAD)
+          oss_sha=$(git -C "$RUNNER_TEMP/connector-source" rev-parse HEAD)
+          echo "Connector branch $CONNECTOR_BRANCH (OSS $oss_sha, enterprise $enterprise_sha)"
+          echo "enterprise_sha=$enterprise_sha" >> "$GITHUB_OUTPUT"
+          echo "oss_sha=$oss_sha" >> "$GITHUB_OUTPUT"
       # These are remote dependencies only. prepare always refreshes their snapshot
       # metadata and checks resolved bytes before a cached connector jar is eligible.
       - name: Restore remote PDK dependencies
