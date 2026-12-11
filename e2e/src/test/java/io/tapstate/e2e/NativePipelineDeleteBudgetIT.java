@@ -293,7 +293,20 @@ class NativePipelineDeleteBudgetIT {
             var completedDelete = Await.answered("the completed DELETE request's own Mongo receipt",
                     Duration.ofSeconds(5), () -> Optional.ofNullable(READINGS.poll()));
             requireBudget("completed", completedDelete, PREPARED_MAX_COMMANDS);
+            requireDeleteCommandShape("completed", completedDelete);
             assertThat(control.artifact(pipelineId)).isEmpty();
+
+            String unpreparedId = "unprepared_delete_pipeline";
+            control.apply(Map.of(
+                    sourceId + ".tap.yml", resources.get(sourceId + ".tap.yml"),
+                    targetId + ".tap.yml", resources.get(targetId + ".tap.yml"),
+                    unpreparedId + ".tap.yml", Workspaces.pipelineYaml(unpreparedId, sourceId, targetId, "orders")));
+            control.deleteArtifact(unpreparedId, control.contentHash(unpreparedId));
+            var unpreparedDelete = Await.answered("the unprepared DELETE request's own Mongo receipt",
+                    Duration.ofSeconds(5), () -> Optional.ofNullable(READINGS.poll()));
+            requireBudget("unprepared", unpreparedDelete, UNPREPARED_MAX_COMMANDS);
+            requireDeleteCommandShape("unprepared", unpreparedDelete);
+            assertThat(control.artifact(unpreparedId)).isEmpty();
         } finally { READINGS.clear(); }
     }
     private static void requireBudget(String fixture, Map<String, Object> receipt, int maximum) {
@@ -313,6 +326,8 @@ class NativePipelineDeleteBudgetIT {
         long listIndexes = 0;
         long cacheIdentityWrites = 0;
         long cacheIdentityFailures = 0;
+        long clusterKeyWrites = 0;
+        long clusterKeyFailures = 0;
         for (var group : groups) {
             String command = String.valueOf(group.get("command"));
             String collection = String.valueOf(group.get("collection"));
@@ -324,11 +339,17 @@ class NativePipelineDeleteBudgetIT {
                 if ("update".equals(command) || "findAndModify".equals(command)) cacheIdentityWrites += started;
                 cacheIdentityFailures += failures;
             }
+            if ("cluster_keys".equals(collection)) {
+                if ("update".equals(command) || "findAndModify".equals(command)) clusterKeyWrites += started;
+                clusterKeyFailures += failures;
+            }
         }
         assertThat(listCollections).as("%s listCollections count", fixture).isLessThanOrEqualTo(MAX_LIST_COLLECTIONS);
         assertThat(listIndexes).as("%s listIndexes count", fixture).isLessThanOrEqualTo(MAX_LIST_INDEXES);
         assertThat(cacheIdentityWrites).as("%s cache_identity writes", fixture).isLessThanOrEqualTo(MAX_CACHE_IDENTITY_WRITES);
         assertThat(cacheIdentityFailures).as("%s cache_identity failures", fixture).isZero();
+        assertThat(clusterKeyWrites).as("%s cluster_keys writes", fixture).isZero();
+        assertThat(clusterKeyFailures).as("%s cluster_keys failures", fixture).isZero();
     }
 
 }

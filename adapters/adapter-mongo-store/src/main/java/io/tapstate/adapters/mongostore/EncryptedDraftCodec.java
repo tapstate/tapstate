@@ -132,6 +132,14 @@ final class EncryptedDraftCodec {
         return cipher;
     }
 
+    void verifyKeyForDeletion(ClientSession session) {
+        SourceConfigCipher cipher = ciphers.currentForWrite();
+        if (ciphers.requiresWriteFence()
+                && !ciphers.verifyKeyInTransaction(new SourceConfigWriteScope(session), cipher.activeKeyId())) {
+            throw new TapstateException(StoreError.SOURCE_CONFIG_KEYRING_INVALID, Map.of(), null);
+        }
+    }
+
     private Document decrypt(Document row, String part, long revision) {
         String id = id(row);
         byte[] plaintext;

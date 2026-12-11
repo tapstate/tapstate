@@ -319,6 +319,10 @@ final class MongoCachePipelineRetirements implements PipelineCacheRetirements {
     }
 
     private void verifyCachedStructures(List<SystemCollections> required, MongoStructureProof.Kind proofKind) {
+        if (proofKind == MongoStructureProof.Kind.PIPELINE_RETIREMENT_COMPLETED
+                && structures != null && structures.remaining(MongoStructureProof.Kind.PIPELINE_RETIREMENT_WRITE) > 0) {
+            return;
+        }
         if (proofKind != null && structures != null) {
             structures.require(proofKind, () -> verifyStructures(required, MongoRateHistoryStore.DEFAULT_RETENTION));
             return;

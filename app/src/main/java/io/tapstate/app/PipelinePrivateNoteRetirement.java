@@ -171,6 +171,9 @@ final class PipelinePrivateNoteRetirement {
         }
         operations.requirePending(original);guard.run();
     }
+    private record DeleteRetirementRun(PipelineRetirementPreparation original, PipelineRetirements lifecycle,
+            Runnable guard, Runnable local, List<RequiredNoteRetirement> deferredNoRelease) {}
+
     /** Deletion has its own original lifecycle authority; a cache-only full never enters this path. */
     void delete(PipelineRetirementPreparation original, PipelineRetirements lifecycle, Runnable guard, Runnable local) {
         Objects.requireNonNull(original);
@@ -181,32 +184,47 @@ final class PipelinePrivateNoteRetirement {
         var request = original.request();
         var pending = notes.guardedBy(local).retirements(request.scope(), request.operationId());
         if (pending.isEmpty()) return;
-        var deferredNoRelease = new java.util.ArrayList<RequiredNoteRetirement>();
+        var run = new DeleteRetirementRun(original, lifecycle, guard, local, new java.util.ArrayList<>());
         boolean checkedReceiptAfterList = false;
         for (var retirement : pending) {
             if (retirement.completed()) continue;
-            var origin = retirement.origin();
-            if (origin.isPresent() && release.mayHaveExternalRelease(origin.orElseThrow())) {
-                if (!checkedReceiptAfterList) {
-                    guard.run();
-                    checkedReceiptAfterList = true;
-                }
-                lifecycle.requirePending(original);
-                releaseExternal(request.scope().clusterId(), retirement, origin.orElseThrow(), local);
-                guard.run();
-                retirement.completeAfterVerifiedRelease();
-            } else {
-                deferredNoRelease.add(retirement);
-            }
+            checkedReceiptAfterList = handlePendingRetirement(run, retirement, checkedReceiptAfterList);
         }
-        if (deferredNoRelease.isEmpty()) return;
+        completeDeferredRetirements(run, checkedReceiptAfterList);
+    }
+
+    private boolean handlePendingRetirement(DeleteRetirementRun run, RequiredNoteRetirement retirement,
+            boolean checkedReceiptAfterList) {
+        var origin = retirement.origin();
+        if (origin.isEmpty() || !release.mayHaveExternalRelease(origin.orElseThrow())) {
+            run.deferredNoRelease().add(retirement);
+            return checkedReceiptAfterList;
+        }
         if (!checkedReceiptAfterList) {
-            guard.run();
+            run.guard().run();
         }
-        if (deferredNoRelease.size() == 1) {
-            deferredNoRelease.getFirst().completeAfterVerifiedRelease();
+        run.lifecycle().requirePending(run.original());
+        var currentOrigin = origin.orElseThrow();
+        releaseExternal(run.original().request().scope().clusterId(), retirement, currentOrigin, run.local());
+        if (!release.mayHaveExternalRelease(currentOrigin)) {
+            run.deferredNoRelease().add(retirement);
+            return true;
+        }
+        run.guard().run();
+        retirement.completeAfterVerifiedRelease();
+        return true;
+    }
+
+    private void completeDeferredRetirements(DeleteRetirementRun run, boolean checkedReceiptAfterList) {
+        var deferred = run.deferredNoRelease();
+        if (deferred.isEmpty()) return;
+        if (!checkedReceiptAfterList) {
+            run.guard().run();
+        }
+        if (deferred.size() == 1) {
+            deferred.getFirst().completeAfterVerifiedRelease();
         } else {
-            notes.guardedBy(local).completeRetirements(deferredNoRelease);
+            notes.guardedBy(run.local()).completeRetirements(deferred);
         }
     }
 

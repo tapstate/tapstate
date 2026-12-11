@@ -1030,8 +1030,9 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
                     ReleaseExternalFunction release = connector.functions().getReleaseExternalFunction();
                     recordReleaseCapability(connectorId, reference, release != null);
                     if (verifyPrivateSlot || release != null) {
-                        runConnectorRelease(connectorId, reference, settings, config, connectorScopes,
-                                releaseScopes, connector, release, verifyPrivateSlot, named);
+                        var releaseContext = new ConnectorReleaseContext(
+                                connectorId, reference, settings, config, connectorScopes, releaseScopes);
+                        runConnectorRelease(releaseContext, connector, release, verifyPrivateSlot, named);
                     }
                 } finally {
                     connector.stopQuietly();
@@ -1084,9 +1085,11 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
         }
     }
 
-    private static void runConnectorRelease(String connectorId, ConnectorRef reference, Map<String, Object> settings,
-            CaptureConfig config, ConnectorNoteScopes connectorScopes, ConnectorNoteScopes releaseScopes,
-            PdkConnector connector, ReleaseExternalFunction release, boolean verifyPrivateSlot,
+    private record ConnectorReleaseContext(String connectorId, ConnectorRef reference, Map<String, Object> settings,
+            CaptureConfig config, ConnectorNoteScopes connectorScopes, ConnectorNoteScopes releaseScopes) {}
+
+    private static void runConnectorRelease(ConnectorReleaseContext context, PdkConnector connector,
+            ReleaseExternalFunction release, boolean verifyPrivateSlot,
             AtomicReference<List<String>> named) throws Throwable {
         Object savedSlot = verifyPrivateSlot ? connector.context().getStateMap().get("tapdata_pg_slot") : null;
         if (verifyPrivateSlot && (!(savedSlot instanceof String slot) || slot.isBlank())) {
@@ -1096,15 +1099,16 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
         named.set(names);
         if (release != null) {
             LOG.info("connector {} is letting go of what it set up on its source to read changes ({})",
-                    connectorId, names.isEmpty() ? "nothing its notes name" : String.join(", ", names));
+                    context.connectorId(), names.isEmpty() ? "nothing its notes name" : String.join(", ", names));
             connector.underLoader(() -> {
-                if (releaseScopes != null) releaseScopes.requireActive();
+                if (context.releaseScopes() != null) context.releaseScopes().requireActive();
                 release.release(connector.context());
                 return null;
             });
         }
         if (verifyPrivateSlot) {
-            verifyPrivateSlotAbsent(connectorId, reference, settings, config, connectorScopes, (String) savedSlot);
+            verifyPrivateSlotAbsent(context.connectorId(), context.reference(), context.settings(),
+                    context.config(), context.connectorScopes(), (String) savedSlot);
         }
     }
 

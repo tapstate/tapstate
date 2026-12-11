@@ -1572,6 +1572,67 @@ class MongoRequiredNoteStoreIT {
         });
     }
 
+    @Test
+    void batchPrivateRetirementSkipsClusterKeyWriteFenceAndRefusesMissingKey() {
+        withNotes(f -> {
+            f.pipelineGeneration("p1", 1);
+            var firstOwner = new RequiredNoteOwner(1, "pdk.state.p1.capture.src", RequiredNoteOwner.Kind.PIPELINE, "p1", 1);
+            var secondOwner = new RequiredNoteOwner(1, "pdk.state.p1.sync.tgt", RequiredNoteOwner.Kind.PIPELINE, "p1", 1);
+            var first = f.initialize(firstOwner);
+            var second = f.initialize(secondOwner);
+            f.notes.compareAndSet(first, "slot", 0, bytes("one"), false);
+            f.notes.compareAndSet(second, "slot", 0, bytes("two"), false);
+            var scope = new io.tapstate.spi.store.PipelineIntentScope("cluster-a", 1, "cache", "p1", 1);
+            var request = new io.tapstate.spi.store.PipelineRetirementRequest(
+                    "batch-op", scope, "a".repeat(64), java.util.Optional.empty());
+            var tokens = List.of(first, second);
+            var fact = new MongoPipelineRetirementFacts.Fact(request, MongoPipelineRetirementFacts.notesHash(tokens),
+                    tokens.size(), "RETIRING", java.util.Optional.empty(), java.util.Optional.empty());
+            SystemCollections.OPERATOR_GENERATIONS.on(f.database).updateOne(new Document("_id", "p1"),
+                    new Document("$set", new Document("phase", "RETIRING").append("operationId", "batch-op")
+                            .append("cachePreparation", new Document("phase", "UNASSIGNED"))
+                            .append("retirement", MongoPipelineRetirementFacts.encode(fact))));
+
+            long fenceBefore = SystemCollections.CLUSTER_KEYS.on(f.database).find().first().getLong("sourceWriteFence");
+            var handles = f.notes.retirements(scope, "batch-op");
+            assertThat(handles).hasSize(2);
+            f.notes.completeRetirements(handles);
+
+            assertThat(handles).allSatisfy(handle -> assertThat(handle.completed()).isTrue());
+            assertThat(scopeMetadata(f, first).getLong("generation")).isEqualTo(2);
+            assertThat(scopeMetadata(f, second).getLong("generation")).isEqualTo(2);
+            assertThat(SystemCollections.PDK_NOTES.on(f.database).countDocuments()).isZero();
+            assertThat(SystemCollections.PDK_NOTE_ORIGINS.on(f.database).countDocuments()).isZero();
+            assertThat(SystemCollections.CLUSTER_KEYS.on(f.database).find().first().getLong("sourceWriteFence"))
+                    .isEqualTo(fenceBefore);
+
+            var prep = new io.tapstate.spi.store.PipelineRetirementPreparation() {
+                @Override public io.tapstate.spi.store.PipelineRetirementRequest request() { return request; }
+                @Override public String privateScopesHash() { return MongoPipelineRetirementFacts.notesHash(tokens); }
+                @Override public int privateScopesCount() { return tokens.size(); }
+                @Override public io.tapstate.spi.store.PipelinePreparation previousPreparation() { return null; }
+                @Override public java.util.Optional<io.tapstate.spi.store.PipelineRetiredState> predecessor() { return java.util.Optional.empty(); }
+            };
+            var mongoNotes = new MongoRequiredNoteStore(f.admin, f.database, f.cipher());
+            try (var session = f.admin.startSession()) {
+                session.withTransaction(() -> {
+                    mongoNotes.requireRetiredScopes(session, prep, tokens);
+                    return null;
+                });
+            }
+
+            f.pipelineGeneration("p2", 1);
+            var missingKeyScope = f.initialize(pipeline("p2", 1));
+            retireMapping(f, "p2", "missing-key-op");
+            var missingKeyRetirement = f.notes.retirement(missingKeyScope, "missing-key-op");
+            SystemCollections.CLUSTER_KEYS.on(f.database).deleteMany(new Document());
+            assertThatThrownBy(missingKeyRetirement::completeAfterVerifiedRelease)
+                    .isInstanceOfSatisfying(TapstateException.class,
+                            error -> assertThat(error.code()).isEqualTo(StoreError.SOURCE_CONFIG_KEYRING_INVALID));
+            assertThat(scopeMetadata(f, missingKeyScope).getLong("generation")).isEqualTo(1);
+        });
+    }
+
     private static void retireMapping(Fixture f,String pipeline,String operation) {
         SystemCollections.OPERATOR_GENERATIONS.on(f.database).updateOne(new Document("_id",pipeline),
                 new Document("$set",new Document("phase","REBUILDING").append("operationId",operation)));

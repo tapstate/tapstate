@@ -2680,6 +2680,14 @@ public final class MongoConfigurationDomain implements AutoCloseable {
             return true;
         }
 
+        @Override
+        public boolean verifyKeyInTransaction(SourceConfigWriteScope scope, String keyId) {
+            if (!cipher.activeKeyId().equals(keyId)) throw invalidKey();
+            var observed = decode(keys.find(scope.session(), new Document("_id", CLUSTER_ROW_ID)).first());
+            if (!keyId.equals(observed.activeKeyId())) throw invalidKey();
+            return true;
+        }
+
         private boolean fenceWrite(SourceConfigWriteScope scope,String keyId,Document checkedKey) {
             SourceConfigCipher observed = decode(checkedKey);
             if (!cipher.activeKeyId().equals(keyId) || !keyId.equals(observed.activeKeyId())) throw invalidKey();

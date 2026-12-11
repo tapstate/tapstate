@@ -221,38 +221,41 @@ final class MongoValidationPreparations {
         return StoreIo.call(() -> {
             active.run();
             try (var session = client.startSession()) {
-                return session.withTransaction(() -> {
-                    active.run();
-                    var schema = SystemCollections.SCHEMA_MIGRATIONS.on(database)
-                            .find(session, new Document("_id", "config")).first();
-                    var request = original.request();
-                    String pipeline = request.scope().pipelineId();
-                    if (!MongoValidationSchema.configurationDeclaresValidation(schema)) {
-                        var row = mapping(session, pipeline);
-                        var fact = MongoPipelineRetirementFacts.read(row);
-                        if (!"RETIRING".equals(row.get("phase")) || !request.equals(fact.request())) throw fenced();
-                        return true;
-                    }
-                    var marker = MongoValidationSchema.readyConfiguration(schema);
-                    if (!clusterId.equals(MongoValidationSchema.scope(marker).clusterId())) throw unreadable();
-                    var row = mapping(session, pipeline);
-                    var fact = MongoPipelineRetirementFacts.read(row);
-                    if (!"RETIRING".equals(row.get("phase")) || !request.equals(fact.request())) throw fenced();
-                    var current = state(row, pipeline);
-                    if (current.closingOperationId() == null) throw fenced();
-                    var tasks = SystemCollections.VALIDATION_TASKS.on(database);
-                    if (current.phase() == Phase.CLOSED) {
-                        return tasks.find(session, unfinishedReports(clusterId, pipeline)).limit(1).first() == null;
-                    }
-                    if (current.subject() != null) return false;
-                    if (tasks.find(session, unfinishedReports(clusterId, pipeline)).limit(1).first() != null) return false;
-                    var next = current.change(Phase.CLOSED, null, current.closingOperationId(), current.previous());
-                    replace(session, row, next);
-                    active.run();
-                    return true;
-                }, TRANSACTION);
+                return session.withTransaction(() -> fastRetireUnissuedInTransaction(session, original), TRANSACTION);
             }
         });
+    }
+
+    private boolean fastRetireUnissuedInTransaction(ClientSession session,
+            io.tapstate.spi.store.PipelineRetirementPreparation original) {
+        active.run();
+        var schema = SystemCollections.SCHEMA_MIGRATIONS.on(database)
+                .find(session, new Document("_id", "config")).first();
+        var request = original.request();
+        var row = requireRetiringMappingRow(session, request);
+        if (!MongoValidationSchema.configurationDeclaresValidation(schema)) {
+            return true;
+        }
+        var marker = MongoValidationSchema.readyConfiguration(schema);
+        if (!clusterId.equals(MongoValidationSchema.scope(marker).clusterId())) throw unreadable();
+        String pipeline = request.scope().pipelineId();
+        var current = state(row, pipeline);
+        if (current.closingOperationId() == null) throw fenced();
+        boolean hasUnfinished = SystemCollections.VALIDATION_TASKS.on(database)
+                .find(session, unfinishedReports(clusterId, pipeline)).limit(1).first() != null;
+        if (current.phase() == Phase.CLOSED) return !hasUnfinished;
+        if (current.subject() != null || hasUnfinished) return false;
+        var next = current.change(Phase.CLOSED, null, current.closingOperationId(), current.previous());
+        replace(session, row, next);
+        active.run();
+        return true;
+    }
+
+    private Document requireRetiringMappingRow(ClientSession session, io.tapstate.spi.store.PipelineRetirementRequest request) {
+        var row = mapping(session, request.scope().pipelineId());
+        var fact = MongoPipelineRetirementFacts.read(row);
+        if (!"RETIRING".equals(row.get("phase")) || !request.equals(fact.request())) throw fenced();
+        return row;
     }
 
     Closing forRetirement(io.tapstate.spi.store.PipelineRetirementPreparation original) {

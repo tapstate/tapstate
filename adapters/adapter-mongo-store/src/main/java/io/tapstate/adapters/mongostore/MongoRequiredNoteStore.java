@@ -1292,7 +1292,7 @@ public final class MongoRequiredNoteStore implements RequiredNoteStore {
 
     private void completePrivateBatch(List<PreloadedRetirementHandle> handles) {
         transactionWithInspection(session -> {
-            cipherForWrite(session);
+            verifyKeyForRetirement(session);
             var firstFixed = handles.getFirst().retirement();
             var firstOwner = firstFixed.scope().owner();
             Document cluster = identity.find(session, new Document("_id", "cluster")).first();
@@ -1329,7 +1329,7 @@ public final class MongoRequiredNoteStore implements RequiredNoteStore {
     /** The completed result is checked before trying to reuse the now-retired private token. */
     private RequiredNoteScope completePrivate(Retirement fixed) {
         return transactionWithInspection(session -> {
-            cipherForWrite(session);
+            verifyKeyForRetirement(session);
             var owner = fixed.scope().owner();
             Document cluster = identity.find(session, new Document("_id", "cluster")).first();
             Document operator = operators.find(session, new Document("_id", owner.ownerId())).first();
@@ -1696,6 +1696,14 @@ public final class MongoRequiredNoteStore implements RequiredNoteStore {
             throw new TapstateException(StoreError.SOURCE_CONFIG_KEYRING_INVALID, Map.of(), null);
         }
         return cipher;
+    }
+
+    private void verifyKeyForRetirement(ClientSession session) {
+        SourceConfigCipher cipher = ciphers.currentForWrite();
+        if (ciphers.requiresWriteFence()
+                && !ciphers.verifyKeyInTransaction(new SourceConfigWriteScope(session), cipher.activeKeyId())) {
+            throw new TapstateException(StoreError.SOURCE_CONFIG_KEYRING_INVALID, Map.of(), null);
+        }
     }
 
     private static RequiredNoteScope scopeOf(RequiredNoteOwner owner, Document document) {

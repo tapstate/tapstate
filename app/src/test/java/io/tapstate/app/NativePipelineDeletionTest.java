@@ -311,7 +311,11 @@ class NativePipelineDeletionTest {
         }
     }
 
-    @Test void completedPipelineWithConsumedRunningIntentDeletesWithoutStopping() {
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.EnumSource(value = io.tapstate.core.lifecycle.PipelineState.class,
+            names = {"COMPLETED", "FAILED"})
+    void terminalPipelineWithConsumedRunningIntentDeletesWithoutStopping(
+            io.tapstate.core.lifecycle.PipelineState terminalState) {
         var configuration = mock(MongoConfigurationDomain.class, RETURNS_DEEP_STUBS);
         var cache = mock(MongoCacheDomain.class, RETURNS_DEEP_STUBS);
         var lifecycle = mock(PipelineRetirements.class);
@@ -330,8 +334,8 @@ class NativePipelineDeletionTest {
         var claim = new WorkloadClaimFence(
                 new WorkloadClaimKey("cluster", WorkloadClaimType.PIPELINE_ACTUATION, "pipeline"),
                 new WorkloadOwner("node", "boot"), 1, 0, 1);
-        var completed = new io.tapstate.core.lifecycle.CheckpointDoc(
-                "pipeline", io.tapstate.core.lifecycle.StateJson.of(io.tapstate.core.lifecycle.PipelineState.COMPLETED),
+        var terminal = new io.tapstate.core.lifecycle.CheckpointDoc(
+                "pipeline", io.tapstate.core.lifecycle.StateJson.of(terminalState),
                 2L, java.time.Instant.EPOCH);
         var consumedRunning = new PipelineIntentSnapshot(scope, 1L, new io.tapstate.core.lifecycle.DesiredState(
                 "pipeline", io.tapstate.core.lifecycle.PipelineState.RUNNING, hash));
@@ -351,7 +355,7 @@ class NativePipelineDeletionTest {
             ((Runnable) call.getArgument(3)).run();
             return true;
         });
-        when(cache.pipelineStates(scope).read("pipeline")).thenReturn(Optional.of(completed));
+        when(cache.pipelineStates(scope).read("pipeline")).thenReturn(Optional.of(terminal));
         when(cache.pipelineRetirements(any(), any())).thenReturn(retirement);
         when(cache.srs(any(), any()).consumers()).thenReturn(consumers);
         when(ownership.controlAfterPass(scope, false, Duration.ofSeconds(5))).thenReturn(control);
