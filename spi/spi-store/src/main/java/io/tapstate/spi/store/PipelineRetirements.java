@@ -6,7 +6,7 @@ import java.util.Optional;
 public interface PipelineRetirements {
     PipelineRetirements guardedBy(Runnable requireActive);
     PipelineRetirementPreparation begin(PipelineRetirementRequest original);
-    /** Begins only while the exact stopped successor intent remains current in the CONFIG transaction. */
+    /** Begins only while the exact resting intent (a non-purging stop or consumed run) remains current in the CONFIG transaction. */
     default PipelineRetirementPreparation begin(PipelineRetirementRequest original, PipelineIntentSnapshot expectedIntent) {
         throw new UnsupportedOperationException("the retirement store must support exact intent admission");
     }
