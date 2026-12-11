@@ -320,6 +320,10 @@ final class NativeValidationRuns implements AutoCloseable {
         return actor==null||actor.pendingPublications.get()==0;
     }
 
+    static long rootPublicationBytes(long checkBytes) {
+        return Math.addExact(64L*1024, Math.multiplyExact(6L, checkBytes));
+    }
+
     private static final class RootPublication {
         private final Actor actor;
         private final io.tapstate.runtime.engine.validation.ValidationLocalBudget.Reservation payload;
@@ -329,7 +333,7 @@ final class NativeValidationRuns implements AutoCloseable {
         RootPublication(Actor actor,ValidationResultStore.RootWrite write) {
             this.actor=actor;this.write=write;
             // Encoder work is separate from the scan/model plan. This is logical admission, not an RSS measurement.
-            long bytes=Math.addExact(64L*1024,Math.multiplyExact(6L,write.check().accountedBytes()));
+            long bytes=rootPublicationBytes(write.check().accountedBytes());
             payload=actor.allocation.budget().reserve(new io.tapstate.runtime.engine.validation.ValidationLocalBudget.Amount(bytes,0,0,0));
             actor.pendingPublications.incrementAndGet();
         }

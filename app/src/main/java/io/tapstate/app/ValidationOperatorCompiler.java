@@ -80,22 +80,22 @@ final class ValidationOperatorCompiler {
                 var model=scope.operatorModel(draft.source());
                 if(model==null || model.model().model().primaryKey().isEmpty())return null;
                 physicalFields=model.model().model().primaryKey();
-                var projected=new ArrayList<>(physicalFields);
                 for(var step:output.routes().getFirst().steps()){
                     if(step.body() instanceof TransformBody.Unwind unwind){
                         var locator=io.tapstate.core.dsl.UnwindWriteKeys.elementLocator(unwind);
-                        if(locator==null || projected.contains(locator))return null;
-                        projected.add(locator);
+                        if(locator==null)return null;
                         if(unwind.elementKey()==null)derived.put(locator,step.id());
                     }
                     if(step.body() instanceof TransformBody.MapProjection map && map.fields().values().stream()
                             .anyMatch(rule->rule instanceof FieldRule.Computed computed && !computed.celExpr().matches(
                                     "after[.][a-zA-Z_][a-zA-Z_0-9]*( *([-+*/] *[0-9]+|[-*/] *after[.][a-zA-Z_][a-zA-Z_0-9]*))?")))return null;
                 }
-                var writeKey=output.sync().matchFieldsForTable(draft.target().table()).orElse(projected);
-                if(confirmed!=null && (!confirmed.fields().stream().map(ValidationTaskCompiler.Pair::target).toList().equals(writeKey)
-                        || !confirmed.fields().stream().map(ValidationTaskCompiler.Pair::source).toList().equals(writeKey)))return null;
-                try(var ignored=new ValidationReplay(output,physicalFields,draft.source().table(),scope::require)){scope.require();}
+                try (var replayProgram = new ValidationReplay(output, physicalFields, draft.source().table(), scope::require)) {
+                    var writeKey = replayProgram.outputFields();
+                    if (confirmed != null && (!confirmed.fields().stream().map(ValidationTaskCompiler.Pair::target).toList().equals(writeKey)
+                            || !confirmed.fields().stream().map(ValidationTaskCompiler.Pair::source).toList().equals(writeKey))) return null;
+                    scope.require();
+                }
             }
             boolean preservesRoots = aggregate==null && !replay && output.steps().values().stream().noneMatch(step -> step.body() instanceof TransformBody.Filter);
             if(union)preservesRoots=output.sync().writeMode()==WriteMode.APPEND;

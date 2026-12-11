@@ -174,8 +174,17 @@ public final class PdkValidationReads {
             String table, Binding expected, List<ValidationKeyBinding.Component> keys, boolean fullColumns,
             Runnable requireCurrent, ExecutorService query, ExecutorService decode, int capacity,
             ValidationValues.Limits rowLimits,int nativeFieldLimit) {
-        return scan(connection, artifact, configurationHash, table, expected, keys,
-                fullColumns ? Columns.ALL : Columns.KEYS, requireCurrent, query, decode, capacity, rowLimits, nativeFieldLimit, true);
+        return scan(connection, artifact, configurationHash, table, expected, keys, fullColumns,
+                requireCurrent, query, decode, capacity, rowLimits, nativeFieldLimit, false);
+    }
+
+    /** Recheck the saved complete model while still requesting only the columns needed for a key comparison. */
+    public static ValidationReadHandle scan(ConnectionConfig connection, ConnectorRef artifact, String configurationHash,
+            String table, Binding expected, List<ValidationKeyBinding.Component> keys, boolean fullColumns,
+            Runnable requireCurrent, ExecutorService query, ExecutorService decode, int capacity,
+            ValidationValues.Limits rowLimits, int nativeFieldLimit, boolean completeModel) {
+        return scan(connection, artifact, configurationHash, table, expected, keys, fullColumns ? Columns.ALL : Columns.KEYS,
+                requireCurrent, query, decode, capacity, rowLimits, nativeFieldLimit, true, completeModel);
     }
 
     /** Include the native document identity without treating it as a homogeneous business key or sort column. */
@@ -200,6 +209,14 @@ public final class PdkValidationReads {
             String table, Binding expected, List<ValidationKeyBinding.Component> keys, Columns columns,
             Runnable requireCurrent, ExecutorService query, ExecutorService decode, int capacity,
             ValidationValues.Limits rowLimits, int nativeFieldLimit, boolean requireTextModel) {
+        return scan(connection, artifact, configurationHash, table, expected, keys, columns,
+                requireCurrent, query, decode, capacity, rowLimits, nativeFieldLimit, requireTextModel, false);
+    }
+
+    private static ValidationReadHandle scan(ConnectionConfig connection, ConnectorRef artifact, String configurationHash,
+            String table, Binding expected, List<ValidationKeyBinding.Component> keys, Columns columns,
+            Runnable requireCurrent, ExecutorService query, ExecutorService decode, int capacity,
+            ValidationValues.Limits rowLimits, int nativeFieldLimit, boolean requireTextModel, boolean completeModel) {
         if(nativeFieldLimit<1||nativeFieldLimit>POSTGRES_NATIVE_FIELDS)throw new IllegalArgumentException("invalid native field bound");
         inputs(connection,artifact,configurationHash); var confirmed=List.copyOf(keys); var fields=fields(confirmed);
         List<String> projection = switch (columns) {
@@ -208,7 +225,7 @@ public final class PdkValidationReads {
             case TARGET_IDENTITY -> targetIdentityFields(artifact, fields);
         };
         return deferred(table,query,decode,submit->PdkValidationSession.scan(connection.connectorId(),artifact,connection.settings(),expected.codecBinding(),
-                new PdkValidationSession.Scan(table,fields,projection,Math.min(capacity,64)),
+                new PdkValidationSession.Scan(table,fields,projection,Math.min(capacity,64),completeModel),
                 (model,codecs)->decoder(model,codecs,artifact,configurationHash,expected,confirmed,rowLimits,requireTextModel),
                 requireCurrent,submit,decode,capacity,rowLimits,nativeFieldLimit));
     }

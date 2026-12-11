@@ -74,7 +74,11 @@ final class PdkValidationSession {
     }
 
     /** Empty projection reads the complete row; a nonempty projection lists literal physical fields. */
-    record Scan(String table, List<String> ascendingKeys, List<String> projection, int batchSize) implements Request {
+    record Scan(String table, List<String> ascendingKeys, List<String> projection, int batchSize,
+                boolean completeModel) implements Request {
+        Scan(String table, List<String> ascendingKeys, List<String> projection, int batchSize) {
+            this(table, ascendingKeys, projection, batchSize, false);
+        }
         Scan(String table, List<String> ascendingKeys, int batchSize) {
             this(table, ascendingKeys, List.of(), batchSize);
         }
@@ -319,16 +323,18 @@ final class PdkValidationSession {
                     return decoded;
                 };
                 checkAlive(opened);
-                if(paged&&(model.getNameFieldMap()==null||model.getNameFieldMap().size()>maxNativeFields))
+                var fields = scan.projection().isEmpty() ? model.getNameFieldMap().values()
+                        : scan.projection().stream().map(model.getNameFieldMap()::get).toList();
+                if(paged&&fields.size()>maxNativeFields)
                     throw new TapstateException(ValidationError.VALUE_LIMIT_EXCEEDED,Map.of("limit","validation.nativeFields"),null);
                 if (scan instanceof Metadata) return null;
-                if(paged)for(var field:model.getNameFieldMap().values()){
+                if(paged)for(var field:fields){
                     var type=PdkTypeMapping.resolve(field.getTapType()).type();
                     if(type==io.tapstate.core.common.TapstateType.ARRAY||type==io.tapstate.core.common.TapstateType.MAP)
                         throw new TapstateException(ValidationError.RULE_UNSUPPORTED,Map.of("node",connectorId,"field",field.getName(),
                                 "rule","native-nested-codec-expansion-unproven"),null);
                 }
-                if(paged)for(var field:model.getNameFieldMap().values())
+                if(paged)for(var field:fields)
                     if(PdkTypeMapping.resolve(field.getTapType()).type()==io.tapstate.core.common.TapstateType.UNKNOWN)
                         throw new TapstateException(ValidationError.RULE_UNSUPPORTED,Map.of("node",connectorId,"field",field.getName(),"rule","field-model-unknown"),null);
                 if(paged&&scan.ascendingKeys().isEmpty())throw new TapstateException(ConnectorError.CAPABILITY_MISSING,
@@ -493,7 +499,7 @@ final class PdkValidationSession {
         if (!model.getNameFieldMap().keySet().containsAll(scan.ascendingKeys())
                 || !model.getNameFieldMap().keySet().containsAll(scan.matchFields())
                 || !model.getNameFieldMap().keySet().containsAll(scan.projection())) throw protocol();
-        if (!scan.projection().isEmpty()) {
+        if (!scan.projection().isEmpty() && !(scan instanceof Scan request && request.completeModel())) {
             var required = new LinkedHashMap<String, io.tapdata.entity.schema.TapField>();
             for (String field : scan.projection()) required.put(field, model.getNameFieldMap().get(field));
             // Unused fields must not participate in type/codec admission for a key-only read.

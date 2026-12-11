@@ -20,6 +20,7 @@ final class ValidationReplay implements AutoCloseable {
     private final List<AutoCloseable> resources=new ArrayList<>();
     private final String source;
     private final List<String> parentFields;
+    private final List<String> projectedParentFields;
     private final List<String> outputFields;
     private final boolean append;
     private final Runnable guard;
@@ -38,8 +39,11 @@ final class ValidationReplay implements AutoCloseable {
         append=output.sync().writeMode()==WriteMode.APPEND;
         this.guard=guard;
         var keys=new ArrayList<>(primary);
+        var steps = output.routes().getFirst().steps();
+        boolean expansion = steps.stream().anyMatch(step -> step.body() instanceof TransformBody.Unwind);
+        boolean unwound = false;
         try {
-            for(var step:output.routes().getFirst().steps()) {
+            for(var step:steps) {
                 var body=step.body();
                 if(body instanceof TransformBody.Js js) {
                     var script=new ValidationScript(js.script(),guard,WINDOW,256);
@@ -49,11 +53,17 @@ final class ValidationReplay implements AutoCloseable {
                 }
                 TransformPort port=switch(body){
                     case TransformBody.Unwind unwind -> {
+                        String locator = UnwindWriteKeys.elementLocator(unwind);
+                        if (locator == null || keys.contains(locator)) throw identity();
                         var spec=UnwindSpec.from(unwind,keys);
-                        keys.add(UnwindWriteKeys.elementLocator(unwind));
+                        keys.add(locator);
+                        unwound = true;
                         yield StatelessTransforms.unwind(spec);
                     }
-                    case TransformBody.MapProjection map -> StatelessTransforms.map(MapSpec.from(map));
+                    case TransformBody.MapProjection map -> {
+                        if (expansion && !unwound && !append) renameKeys(keys, map);
+                        yield StatelessTransforms.map(MapSpec.from(map));
+                    }
                     case TransformBody.Filter filter -> StatelessTransforms.filter(filter.expr());
                     default -> throw new TapstateException(ValidationError.FULL_REPLAY_UNAVAILABLE,Map.of("node",step.id()),null);
                 };
@@ -61,8 +71,29 @@ final class ValidationReplay implements AutoCloseable {
                 operations.add(new Operation(body,port::transform));
             }
             outputFields=output.sync().matchFieldsForTable(io.tapstate.core.model.TableRename.apply(source,output.sync().rename())).orElse(List.copyOf(keys));
-            if(!append && (outputFields.size()<primary.size() || !outputFields.subList(0,primary.size()).equals(primary)))throw identity();
+            projectedParentFields = List.copyOf(keys.subList(0, primary.size()));
+            if(!append && (outputFields.size()<primary.size() || !outputFields.subList(0,primary.size()).equals(projectedParentFields)))
+                throw identity();
         }catch(RuntimeException|Error failed){close();throw failed;}
+    }
+
+    List<String> outputFields() {
+        return outputFields;
+    }
+
+    private static void renameKeys(List<String> keys, TransformBody.MapProjection map) {
+        var renamed = new ArrayList<String>(keys.size());
+        for (String key : keys) {
+            var destinations = map.outputFields().entrySet().stream()
+                    .filter(entry -> entry.getValue() instanceof FieldRule.Rename rename && rename.sourceField().equals(key))
+                    .map(Map.Entry::getKey).toList();
+            if (destinations.size() > 1) throw identity();
+            String destination = destinations.isEmpty() ? key : destinations.getFirst();
+            if (renamed.contains(destination)) throw identity();
+            renamed.add(destination);
+        }
+        keys.clear();
+        keys.addAll(renamed);
     }
 
     List<ValidationValues.Row> apply(ValidationValues.Row row) {
@@ -100,8 +131,12 @@ final class ValidationReplay implements AutoCloseable {
         for(var event:batch) {
             var output=ValidationValues.ownRow(restore(event.after(),carriers),ROW);
             if(!append) {
-                for(var field:parentFields) if(!row.fields().containsKey(field) || !Objects.equals(row.fields().get(field),output.fields().get(field)))
-                    throw identity();
+                for (int i = 0; i < parentFields.size(); i++) {
+                    String original = parentFields.get(i);
+                    String projected = projectedParentFields.get(i);
+                    if (!row.fields().containsKey(original) || !output.fields().containsKey(projected)
+                            || !Objects.equals(row.fields().get(original), output.fields().get(projected))) throw identity();
+                }
                 var key=outputFields.stream().map(name->plainValue(output.fields().get(name))).toList();
                 if(key.stream().anyMatch(Objects::isNull) || !seen.add(key))throw identity();
             }

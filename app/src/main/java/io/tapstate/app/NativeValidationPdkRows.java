@@ -25,6 +25,7 @@ final class NativeValidationPdkRows implements NativeValidationFullJob.Plan {
     private static final System.Logger LOG=System.getLogger(NativeValidationPdkRows.class.getName());
     private static final ValidationValues.Limits ROW=new ValidationValues.Limits(64L*1024,8192,32);
     private static final long LOCAL_SORT_ROW_THRESHOLD = 10_000_000;
+    private static final long DERIVED_CHECK_BYTES = 256L*1024;
     static final long POSTGRES_RESULT_BYTES=PdkValidationReads.POSTGRES_RESULT_BYTES;
     private static final long METADATA_BYTES=16L*1024*1024+PdkValidationReads.decodingWorkBytes(ROW)+2*ROW.bytes();
     private final NativeValidationOwnerReservations.Reservation original;
@@ -153,8 +154,9 @@ final class NativeValidationPdkRows implements NativeValidationFullJob.Plan {
         var read=admit(METADATA_BYTES, side(source));PdkValidationReads.MetadataRead handle=null;
         try{
             var resource=resource(side);var connection=connection(side,resource);
+            boolean completeModel = full() || declared.mapping().operator() != null;
             handle=PdkValidationReads.inspect(connection,artifact(resource),CanonicalHash.of(resource),side.table(),
-                    (full() || source && declared.mapping().operator()!=null || trees.containsKey(declared.mapping().mappingId()))?List.of():fields,keySelection.deferred()?PdkValidationReads.ModelScope.STRUCTURAL:
+                    completeModel ? List.of() : fields, keySelection.deferred()?PdkValidationReads.ModelScope.STRUCTURAL:
                     PdkValidationReads.ModelScope.forSavedVersion(side.modelVersion()),
                     ()->{require();guard.run();},original.resources().queryExecutor(),
                     original.resources().decodeExecutor(),ROW);
@@ -174,7 +176,9 @@ final class NativeValidationPdkRows implements NativeValidationFullJob.Plan {
                 throw invalid("savedModelChanged");
             }
             if(source)ValidationDirectMappings.requireSourceTable(declared,observed.model());
+            boolean keyOnlyTarget = !full() && !source && !trees.containsKey(declared.mapping().mappingId());
             for(var field:observed.model().fields()){
+                if (keyOnlyTarget && !fields.contains(field.name())) continue;
                 if(field.type()==io.tapstate.core.common.TapstateType.UNKNOWN)throw unsupported(side.nodeId(),side.table()+"/"+field.name(),"field-model-unknown");
                 if(PdkValidationReads.boundedPostgresPages(artifact(resource))&&(field.type()==io.tapstate.core.common.TapstateType.ARRAY||field.type()==io.tapstate.core.common.TapstateType.MAP))
                     throw unsupported(side.nodeId(),side.table()+"/"+field.name(),"native-nested-codec-expansion-unproven");
@@ -260,7 +264,7 @@ final class NativeValidationPdkRows implements NativeValidationFullJob.Plan {
             var query=original.resources().queryExecutor();var decode=original.resources().decodeExecutor();
             Runnable active=()->{require();guard.run();};
             raw=PdkValidationReads.scan(connection,artifact,CanonicalHash.of(resource),side.table(),observed.binding(),keys,full() || source && mapping.operator()!=null || trees.containsKey(mapping.mappingId()),active,query,decode,2,ROW,
-                    postgres(artifact)?nativeFields:PdkValidationReads.POSTGRES_NATIVE_FIELDS);
+                    postgres(artifact)?nativeFields:PdkValidationReads.POSTGRES_NATIVE_FIELDS, mapping.operator() != null);
             var handle=raw;read.attach(handle::close,handle.workersExited(),handle.rowsReleased(),PdkValidationReads.cleanupCompleted(handle));read.opened();require();guard.run();
             return new ValidationReadHandle(){
                 @Override public Optional<Row> next(){
@@ -353,7 +357,7 @@ final class NativeValidationPdkRows implements NativeValidationFullJob.Plan {
             if(tree!=null)return tree.check(observation,ordered,original.spec().method(),clock,()->{require();guard.run();},
                     (relation,key)->relation(relation,key,guard),generated);
             if(replays.containsKey(mapping.mappingId()) || saved.aggregates.containsKey(mapping.mappingId()))return ValidationOperatorScan.check(observation,original.spec().method(),ordered,
-                    new ValidationRootCheck.Limits(256L*1024,256,256,8,2),
+                    new ValidationRootCheck.Limits(DERIVED_CHECK_BYTES,256,256,8,2),
                     source->new ValidationRootReader.Source(new ValidationRelationReader.Evaluation(ValidationRelationRows.Disposition.INCLUDED,
                             source.sampleValues(), Optional.ofNullable(source.key().physical())),List.of()),()->{require();guard.run();},(pair,result)->{
                         result.comparisonRule(mapping.operator().rules().getLast().stepId());
@@ -414,7 +418,12 @@ final class NativeValidationPdkRows implements NativeValidationFullJob.Plan {
     }
 
     private void growPaired(long pairedBytes){
-        var envelope=original.resources().budget().envelope();long needed=Math.addExact(16L*1024*1024+sortBytes,pairedBytes);
+        var envelope=original.resources().budget().envelope();
+        // The plan, the derived-row window, executor slots and one publication coexist with the readers.
+        boolean derivedRows = trees.isEmpty() && (!replays.isEmpty() || !saved.aggregates.isEmpty());
+        long overhead = derivedRows ? 18L*1024*1024 + envelope.workers()*ValidationMemberResources.EXECUTOR_TASK_BYTES
+                + NativeValidationRuns.rootPublicationBytes(DERIVED_CHECK_BYTES) : 16L*1024*1024;
+        long needed=Math.addExact(overhead+sortBytes,pairedBytes);
         if(needed>envelope.bytes())original.resources().growTo(new ValidationLocalBudget.Amount(needed,envelope.workers(),envelope.connections(),envelope.reads()),1);
     }
     static long rowReadBytes(ConnectorRef artifact){return rowReadBytes(artifact,PdkValidationReads.POSTGRES_NATIVE_FIELDS);}
