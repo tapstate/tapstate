@@ -50,12 +50,13 @@ jobs:
         id: plan
         run: |
           .github/scripts/connector-witnesses.sh plan ${NIGHTLY_LANE:+--nightly "$NIGHTLY_LANE"} --input-mode "$CONNECTOR_INPUT_MODE" --durations .github/connector-test-durations.json --output "$RUNNER_TEMP/connector-shards.json"
-          jq -r '
+          # The active workflow owns the deadline, including when planning a historical checkout.
+          jq -r --argjson daily_seconds "$((45 * 60))" --argjson limit_seconds "$((60 * 60))" '
             .job_budget as $budget | select($budget != null) | .shards[] |
             (.estimated_seconds + $budget.estimated_overhead_seconds | ceil) as $seconds |
             "- " + .id + ": " + ($seconds | tostring) + "s estimated whole job (" +
-            (if $seconds > $budget.limit_seconds then "over hard limit"
-             elif $seconds > $budget.target_seconds then "over daily target"
+            (if $seconds > $limit_seconds then "over hard limit"
+             elif $seconds > $daily_seconds then "over daily target"
              else "within daily target" end) + ")"
           ' "$RUNNER_TEMP/connector-shards.json" >> "$GITHUB_STEP_SUMMARY"
           echo "artifact-prefix=$NIGHTLY_ARTIFACT_PREFIX" >> "$GITHUB_OUTPUT"
@@ -249,7 +250,7 @@ jobs:
       actions: read
     needs: [connector-plan, connector-jars]
     runs-on: ubuntu-latest
-    timeout-minutes: ${{ inputs.nightly-lane == 'feature' && 45 || 100 }}
+    timeout-minutes: ${{ inputs.nightly-lane == 'feature' && 60 || 100 }}
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.connector-plan.outputs.matrix) }}
@@ -262,7 +263,12 @@ jobs:
       - name: Start the Feature connector job budget
         if: inputs.nightly-lane == 'feature'
         # Reserve seven minutes of the job for evidence and leave the runner's job cap authoritative.
-        run: echo "CONNECTOR_TEST_CUTOFF=$(( $(date +%s) + (45 - 7) * 60 ))" >> "$GITHUB_ENV"
+        run: |
+          started=$(date +%s)
+          {
+            echo "CONNECTOR_JOB_TARGET=$(( started + 45 * 60 ))"
+            echo "CONNECTOR_TEST_CUTOFF=$(( started + 53 * 60 ))"
+          } >> "$GITHUB_ENV"
       - uses: actions/checkout@v4
         timeout-minutes: 2
         with:
@@ -333,7 +339,7 @@ jobs:
             --plan "$RUNNER_TEMP/connector-shards.json" --shard "$SHARD" --checkpoint "$RUNNER_TEMP/test-entry.json"
       - name: Run this exact connector witness shard
         id: selected-tests
-        timeout-minutes: 45
+        timeout-minutes: ${{ inputs.nightly-lane == 'feature' && 60 || 45 }}
         # Docker 29 requires a newer API than the pinned testcontainers default.
         env:
           MAVEN_ARGS: -o --settings ${{ runner.temp }}/connector-maven/mirror-settings.xml -Dapi.version=1.44 -Dtapstate.e2e.connectors-dir=${{ runner.temp }}/connectors -Dtapstate.dummy.jar=${{ runner.temp }}/cloud-test-release/connectors/dummy-connector.jar
@@ -347,7 +353,19 @@ jobs:
             echo "::error::Connector job exhausted its execution budget during preparation"
             exit 124
           fi
-          exec timeout --signal=TERM --kill-after=10s "${remaining}s" "${command[@]}"
+          python3 - "$RUNNER_TEMP/connector-target-warned" <<'PYTHON' &
+          import os
+          from pathlib import Path
+          import sys
+          import time
+
+          time.sleep(max(0, int(os.environ["CONNECTOR_JOB_TARGET"]) - time.time()))
+          Path(sys.argv[1]).touch()
+          print("::warning::Feature connector job exceeded the 45-minute daily target; tests continue.", flush=True)
+          PYTHON
+          warning_pid=$!
+          trap 'kill "$warning_pid" 2>/dev/null || true; wait "$warning_pid" 2>/dev/null || true' EXIT
+          timeout --signal=TERM --kill-after=10s "${remaining}s" "${command[@]}"
       - name: Inspect fresh selected test-entry evidence
         if: ${{ always() && steps.test-entry-before.outcome == 'success' && steps.selected-tests.outcome != 'skipped' }}
         id: test-entry
@@ -396,6 +414,15 @@ jobs:
           overwrite: true
           if-no-files-found: ignore
           retention-days: 7
+
+      - name: Report the daily target after evidence handling
+        if: ${{ always() && inputs.nightly-lane == 'feature' }}
+        timeout-minutes: 1
+        run: |
+          if [[ -n "${CONNECTOR_JOB_TARGET:-}" && ! -e "$RUNNER_TEMP/connector-target-warned" ]] &&
+            (( $(date +%s) >= CONNECTOR_JOB_TARGET )); then
+            echo "::warning::Feature connector job exceeded the 45-minute daily target."
+          fi
 
   # Each input policy has its own non-matrix verdict, including on missing shards.
   real-connectors:

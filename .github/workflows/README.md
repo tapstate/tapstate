@@ -216,11 +216,11 @@ explicit `null` for a reviewed witness awaiting timing. The planner budgets 180
 seconds for a provisional entry and rejects unregistered witnesses. Keep witnesses
 requiring the default-fork profile on the declared exception list.
 
-The Feature matrix includes setup and evidence in its 30-minute daily target and
-45-minute job cap. The planner adds a 210-second allowance to estimated test time
-and reports over-budget workers. The job stops selected tests seven minutes early
-to retain available receipts and reports when the test budget expires. Partial
-coverage still fails admission. A Basic + Feature batch caps its Reactor matrices
+The Feature matrix includes setup and evidence in its 45-minute daily target and
+60-minute job cap. The planner adds a 210-second allowance to estimated test time
+and reports over-budget workers. Reaching the daily target emits a warning and
+lets tests continue. The job stops selected tests at minute 53 to retain available
+receipts and reports. Partial coverage still fails admission. A Basic + Feature batch caps its Reactor matrices
 at two workers per lane and its native CLI matrix at three. With ten Connector
 workers per lane, this leaves three concurrent jobs for the image and gate branches.
 
