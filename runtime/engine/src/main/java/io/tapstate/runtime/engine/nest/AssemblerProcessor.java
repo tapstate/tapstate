@@ -81,6 +81,10 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
      */
     private final Map<String, NestStore<Map<String, Object>>> referenced;
     private Map<String, NestBinding.ReplicaLookup> replicaLookups = Map.of();
+    private NestBinding.ReplicaSnapshotRows replicaSnapshotRows;
+    private Set<Integer> coveredSnapshotOrdinals = Set.of();
+    private final Map<Integer, Watermark> coveredSnapshotBounds = new LinkedHashMap<>();
+    private Watermark replicaRootSnapshotBound;
     private final NestStore<RootAssembly> store;
     private final RootStateBatch rootBatch;
     private final boolean batchDeepSnapshots;
@@ -472,7 +476,8 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
         forgetDeletionsReplayCannotReach();
         // Only after the documents above have gone out, for the usual reason: a bound offered ahead of what is
         // queued behind it would say it had left.
-        return !forgetHandOversThatHaveLanded() || bounds == null || bounds.release(this::tryEmit);
+        return (!forgetHandOversThatHaveLanded() || bounds == null || bounds.release(this::tryEmit))
+                && releaseReplicaSnapshotBounds();
     }
 
     /**
@@ -689,6 +694,15 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
         return this;
     }
 
+    AssemblerProcessor withReplicaSnapshotRows(NestBinding.ReplicaSnapshotRows snapshotRows) {
+        if (snapshotRows != null && !sending.foldingAllowed()) {
+            throw new IllegalArgumentException("append needs its private snapshot rows");
+        }
+        replicaSnapshotRows = snapshotRows;
+        coveredSnapshotOrdinals = snapshotRows == null ? Set.of() : Set.copyOf(snapshotRows.coveredOrdinals());
+        return this;
+    }
+
     AssemblerProcessor withRootHandoverTransport(com.hazelcast.core.HazelcastInstance originalMember) {
         member = originalMember;
         return this;
@@ -745,6 +759,18 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
                     continue;
                 }
                 if (rootBatch != null && rootBatch.pending() && !flush()) return;
+                if (replicaSnapshotRows != null && edge.pathId().isEmpty()
+                        && !edge.carriesDepartures() && !edge.carriesTouches()
+                        && item instanceof Envelope event && event.op() == io.tapstate.core.event.Op.READ) {
+                    if (!touched.isEmpty()) {
+                        settle(touched);
+                        touched.clear();
+                        if (!flush()) return;
+                    }
+                    processReplicaSnapshotWave(edge, inbox);
+                    if (!flush()) return;
+                    continue;
+                }
                 if (guardedTouchReadAhead && prefetchedRoots.isEmpty()) {
                     guardedTouchReadAhead = prefetchGuardedTouches(inbox, touched);
                 }
@@ -1217,11 +1243,15 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
     }
 
     private Map<Object, Envelope> nextSnapshotRoots(Inbox inbox) {
+        return nextSnapshotRoots(inbox, RootWrites.KEYS);
+    }
+
+    private Map<Object, Envelope> nextSnapshotRoots(Inbox inbox, int limit) {
         Map<Object, Envelope> rows = new LinkedHashMap<>();
         long bytes = 0;
         for (Object item : inbox) {
             if (!(item instanceof Envelope event) || event.op() != io.tapstate.core.event.Op.READ
-                    || rows.size() == RootWrites.KEYS) return rows;
+                    || rows.size() == limit) return rows;
             Object key = NestKeys.stateKeyOf(NestKeys.rowOf(event), vertex.partitionKey(), vertex.mapName(), event.src(), "root identity");
             if (rows.containsKey(key)) return rows;
             long weight = PayloadBytes.of(event);
@@ -1230,6 +1260,33 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
             bytes += weight;
         }
         return rows;
+    }
+
+    /** Apply each child in cursor order and settle its complete root as one state replacement. */
+    private void processReplicaSnapshotWave(NestInbound rootEdge, Inbox inbox) {
+        var roots = nextSnapshotRoots(inbox);
+        var observed = replicaSnapshotRows.read(List.copyOf(roots.values()));
+        while (observed.isEmpty()) {
+            if (roots.size() == 1) throw new IllegalStateException("replica reader did not diagnose an oversized root");
+            roots = nextSnapshotRoots(inbox, roots.size() / 2);
+            observed = replicaSnapshotRows.read(List.copyOf(roots.values()));
+        }
+        var children = new ArrayList<NestBinding.SnapshotChild>();
+        for (var child : observed.orElseThrow()) {
+            var edge = vertex.inbound().get(child.inboundOrdinal());
+            if (edge.pathId().isEmpty() || edge.isCascade() || edge.carriesDepartures() || edge.carriesTouches()) {
+                throw new IllegalStateException("replica snapshot row requires a direct child edge");
+            }
+            var row = child.row();
+            var key = NestKeys.stateKeyOf(NestKeys.rowOf(row), edge.keyFields(), vertex.mapName(), row.src(), "parent link");
+            // Store equality can be broader than NEST's typed routing equality.
+            if (roots.containsKey(key)) children.add(child);
+        }
+        var wave = new LinkedHashMap<Object, Touched>();
+        roots.values().forEach(event -> handle(rootEdge, event, wave));
+        children.forEach(child -> handle(vertex.inbound().get(child.inboundOrdinal()), child.row(), wave));
+        settle(wave, false, false, null, true);
+        removeAcknowledgedSnapshotRows(inbox, roots.values());
     }
 
     /** Distinct first snapshot roots may share I/O without merging any version of one key. */
@@ -1342,7 +1399,34 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
         if (bounds == null) {
             return true;
         }
-        return bounds.advance(ordinal, watermark, this::tryEmit);
+        if (!coveredSnapshotOrdinals.isEmpty()
+                && io.tapstate.runtime.engine.FrontierOrders.unpack(watermark.timestamp()).seq() == SourceOrder.SNAPSHOT_SEQ) {
+            if (coveredSnapshotOrdinals.contains(ordinal)) {
+                coveredSnapshotBounds.put(ordinal, watermark);
+                return releaseReplicaSnapshotBounds();
+            }
+            var edge = vertex.inbound().get(ordinal);
+            if (edge.pathId().isEmpty() && !edge.carriesDepartures() && !edge.carriesTouches()) {
+                replicaRootSnapshotBound = watermark;
+            }
+        }
+        return bounds.advance(ordinal, watermark, this::tryEmit) && releaseReplicaSnapshotBounds();
+    }
+
+    /** An empty child handoff covers the root outputs only once the root bound can leave this assembler. */
+    private boolean releaseReplicaSnapshotBounds() {
+        if (coveredSnapshotBounds.isEmpty() || replicaRootSnapshotBound == null) return true;
+        var root = replicaRootSnapshotBound;
+        if (!bounds.release(this::tryEmit)) return false;
+        if (!bounds.hasPassed(snapshotAxes.chainOn(root.key()),
+                io.tapstate.runtime.engine.FrontierOrders.unpack(root.timestamp()))) return true;
+        var pending = coveredSnapshotBounds.entrySet().iterator();
+        while (pending.hasNext()) {
+            var child = pending.next();
+            if (!bounds.advance(child.getKey(), child.getValue(), this::tryEmit)) return false;
+            pending.remove();
+        }
+        return true;
     }
 
     private void observeLookupSnapshots(int ordinal, Watermark watermark) {

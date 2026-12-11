@@ -1876,8 +1876,10 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         Function<SrsSnapshotPreparation, CapturePort> prepareSnapshot =
                 preparation -> {
                     source.snapshotEpoch = preparation.request().snapshotEpoch();
-                    source.readTables = Set.copyOf(preparation.stillOwed());
-                    return snapshotReplay(session, source, observedPort(
+                    var covered = session.bindings.replicaCoveredTables(source.id);
+                    source.readTables = preparation.stillOwed().stream().filter(table -> !covered.contains(table))
+                            .collect(java.util.stream.Collectors.toUnmodifiableSet());
+                    CapturePort port = snapshotReplay(session, source, observedPort(
                             source.identity,notes,
                             fixedConfig,
                             source.prepared.captureId()+":snapshot:"+session.original.pipelineId()+":"+session.original.scope().stateGeneration(),
@@ -1890,6 +1892,10 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
                                 preparation.prepare(request, seam, actual, comparison);
                             },
                             null, session.openingFailure::set));
+                    if (covered.isEmpty()) return port;
+                    if (!(port instanceof io.tapstate.adapters.pdk.PdkCapturePort pdk)
+                            || !preparation.tables().containsAll(covered)) throw refused();
+                    return pdk.withReplicaCoveredSnapshotTables(covered);
                 };
         var retained = source.retainedSnapshot;
         source.retainedSnapshot = null;

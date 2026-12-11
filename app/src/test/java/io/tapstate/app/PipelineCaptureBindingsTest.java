@@ -38,6 +38,33 @@ class PipelineCaptureBindingsTest {
         assertThatThrownBy(() -> new PipelineCaptureBindings(ORIGINAL,Map.of("left",other),false)).isInstanceOf(TapstateException.class);
     }
 
+    @Test void aCoveredChildRequiresTheOriginalCaptureIdentityAndFullLoadFloor() {
+        var context = new SrsConsumerContext(new SrsConsumerKey("physical-chain", "flow", "left"), 7);
+        var member = new SrsConsumerMembership(context, 1, false, Set.of("orders", "items"), CLAIM);
+        var run = SrsConsumerRun.of(SCOPE, member);
+        var logged = Map.of("left", new PipelineCaptureBindings.LoggedSource(
+                run, 11, Map.of("orders", 4L, "items", 13L), "canonical", "prepared-capture"));
+        var prepared = new PipelineCaptureBindings(ORIGINAL, logged, Map.of(), Map.of(), true, null, Set.of(),
+                Map.of("root", List.of(coveredChild(run, "prepared-capture", 13, 11))));
+        assertThat(prepared.nestSnapshots()).containsOnlyKeys("root");
+        assertThat(prepared.replicaCoveredTables("left")).containsExactly("items");
+        assertThat(prepared.replicaCoveredTables("other")).isEmpty();
+        for (var changed : List.of(coveredChild(run, "other-capture", 13, 11),
+                coveredChild(run, "prepared-capture", 14, 11), coveredChild(run, "prepared-capture", 13, 12))) {
+            assertThatThrownBy(() -> new PipelineCaptureBindings(ORIGINAL, logged, Map.of(), Map.of(), true,
+                    null, Set.of(), Map.of("root", List.of(changed))))
+                    .isInstanceOfSatisfying(TapstateException.class,
+                            failure -> assertThat(failure.code()).isEqualTo(IoError.PIPELINE_INTENT_FENCED));
+        }
+    }
+
+    private static ScopedNestReplicaLookups.SnapshotInput coveredChild(
+            SrsConsumerRun run, String capture, long floor, long epoch) {
+        return new ScopedNestReplicaLookups.SnapshotInput(new ScopedNestReplicaLookups.Input(
+                run, "source", capture, "sales", "", "items", floor, 1, List.of("id"), "source_id"),
+                1, "items", 2, epoch, 100, 10000);
+    }
+
     @Test void oneBoundedPipelineCannotMixOrdersOrBorrowSharedConsumerAuthority() {
         assertThatThrownBy(() -> new PipelineCaptureBindings(ORIGINAL,Map.of(),Map.of(),Map.of("left",bounded(11),"right",bounded(12)),true)).isInstanceOf(TapstateException.class);
         var membership=new SrsConsumerMembership(new SrsConsumerContext(new SrsConsumerKey("same-chain","flow","left"),7),1,false,Set.of("orders"),CLAIM);

@@ -3707,7 +3707,9 @@ final class StoreBackedDagSource implements DagSource {
 
     private NestBinding.ReplicaLookups nestReplicaLookups(Map<String, NestBinding.CompiledStep> nests,
             Map<String, Step.Inline> steps, PipelineCaptureBindings capture, Map<String, SourceVertex> sources, Function<FromRef, List<String>> upstream) {
-        if (capture == null || nests.isEmpty() || !(storePort instanceof ThreeLayerStorePort nativeStore)) {
+        if (capture == null) return NestBinding.ReplicaLookups.NONE;
+        if (nests.isEmpty() || !(storePort instanceof ThreeLayerStorePort nativeStore)) {
+            if (!capture.nestSnapshots().isEmpty()) throw invalidNestSnapshot();
             return NestBinding.ReplicaLookups.NONE;
         }
         record Candidate(SrsReplicaSettingsStore.Identity id, SourceVertex source,
@@ -3730,8 +3732,10 @@ final class StoreBackedDagSource implements DagSource {
                 candidates.put(lookup.mapName(), new Candidate(identity, vertex, logged));
             }
         }
-        if (candidates.isEmpty()) return NestBinding.ReplicaLookups.NONE;
-        var settings = nativeStore.replicaSettings(candidates.values().stream().map(Candidate::id).distinct().toList());
+        if (candidates.isEmpty() && capture.nestSnapshots().isEmpty()) return NestBinding.ReplicaLookups.NONE;
+        requireNestSnapshotChildren(nests, steps, capture, sources, upstream);
+        var settings = candidates.isEmpty() ? Map.<SrsReplicaSettingsStore.Identity, SrsReplicaSettingsStore.Settings>of()
+                : nativeStore.replicaSettings(candidates.values().stream().map(Candidate::id).distinct().toList());
         Map<String, ScopedNestReplicaLookups.Input> inputs = new LinkedHashMap<>();
         candidates.forEach((namespace, candidate) -> {
             var identity = candidate.id();
@@ -3747,7 +3751,51 @@ final class StoreBackedDagSource implements DagSource {
                     identity.database(), identity.schema(), identity.table(), floor, config.keyVersion(),
                     config.rowKey().fields(), NativeSrsReplicaCoordinator.replicaSourceIdField(model)));
         });
-        return new ScopedNestReplicaLookups(inputs);
+        return new ScopedNestReplicaLookups(inputs, capture.nestSnapshots());
+    }
+
+    private static void requireNestSnapshotChildren(Map<String, NestBinding.CompiledStep> nests,
+            Map<String, Step.Inline> steps, PipelineCaptureBindings capture, Map<String, SourceVertex> sources,
+            Function<FromRef, List<String>> upstream) {
+        var expected = new HashSet<>(capture.nestSnapshots().keySet());
+        for (var entry : nests.entrySet()) {
+            var topology = entry.getValue().topology();
+            if (!topology.foldingAllowed() || topology.isPassthrough()) continue;
+            var children = capture.nestSnapshots().get(topology.assembler().name());
+            if (children == null) continue;
+            expected.remove(topology.assembler().name());
+            var step = steps.get(entry.getKey());
+            var from = (FromClause.Aliases) step.from();
+            var root = ((TransformBody.Nest) step.body()).root();
+            var rootSource = directNestSource(from, root.from(), upstream, sources);
+            if (rootSource == null) throw invalidNestSnapshot();
+            for (var child : children) {
+                var edges = topology.assembler().inbound();
+                int ordinal = child.inboundOrdinal();
+                if (ordinal < 0 || ordinal >= edges.size()) throw invalidNestSnapshot();
+                var edge = edges.get(ordinal);
+                if (edge.pathId().size() != 1 || edge.isCascade() || edge.carriesDepartures() || edge.carriesTouches()) {
+                    throw invalidNestSnapshot();
+                }
+                var source = directNestSource(from, edge.alias(), upstream, sources);
+                if (source == null || !source.sourceId().equals(child.replica().run().sourceId())
+                        || !source.sourceId().equals(rootSource.sourceId())
+                        || !source.table().equals(child.replica().table()) || !source.stream().equals(child.stream())) {
+                    throw invalidNestSnapshot();
+                }
+            }
+        }
+        if (!expected.isEmpty()) throw invalidNestSnapshot();
+    }
+
+    private static SourceVertex directNestSource(FromClause.Aliases from, String alias,
+            Function<FromRef, List<String>> upstream, Map<String, SourceVertex> sources) {
+        var producers = upstream.apply(from.aliases().get(alias));
+        return producers.size() == 1 ? sources.get(producers.getFirst()) : null;
+    }
+
+    private static TapstateException invalidNestSnapshot() {
+        return new TapstateException(IoError.PIPELINE_INTENT_FENCED, Map.of(), null);
     }
 
     private Map<String, Long> sourceEpochs(

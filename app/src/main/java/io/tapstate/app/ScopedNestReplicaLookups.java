@@ -2,10 +2,13 @@ package io.tapstate.app;
 
 import com.hazelcast.core.HazelcastInstance;
 import io.tapstate.core.common.TapstateException;
+import io.tapstate.core.event.ChainPosition;
 import io.tapstate.core.event.Envelope;
+import io.tapstate.core.event.SourceOrder;
 import io.tapstate.core.event.PayloadBytes;
 import io.tapstate.runtime.engine.nest.NestBinding;
 import io.tapstate.runtime.engine.nest.NestLookup;
+import io.tapstate.runtime.engine.nest.NestVertex;
 import io.tapstate.runtime.srs.SrsReplicaLookup;
 import io.tapstate.runtime.srs.SrsReplicaRows;
 import io.tapstate.spi.store.CacheBusinessScope;
@@ -15,12 +18,16 @@ import io.tapstate.spi.store.SrsReplicaControl;
 import io.tapstate.spi.store.SrsReplicaControlStore;
 import io.tapstate.spi.store.SrsReplicaId;
 import java.io.Serializable;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
 
 /** Reads each selected lookup row from the table and replica key bound to the original consumer. */
-record ScopedNestReplicaLookups(Map<String, Input> inputs) implements NestBinding.ReplicaLookups {
+record ScopedNestReplicaLookups(Map<String, Input> inputs, Map<String, List<SnapshotInput>> snapshots)
+        implements NestBinding.ReplicaLookups {
     static final String STORES = "tapstate.nest-replica-lookup-stores";
     private static final int KEYS_PER_QUERY = 16;
     private static final long WAIT_MILLIS = 100;
@@ -44,19 +51,101 @@ record ScopedNestReplicaLookups(Map<String, Input> inputs) implements NestBindin
         }
     }
 
+    /** Bound by the full-load preparation to one child in the same captured source as the root. */
+    record SnapshotInput(Input replica, int inboundOrdinal, String stream, long generation, long epoch,
+            int maxRows, long maxBsonBytes) implements Serializable {
+        SnapshotInput {
+            if (generation < 1 || epoch < 1 || maxRows < 1 || maxBsonBytes < 1) {
+                throw new IllegalArgumentException("invalid replica snapshot binding");
+            }
+        }
+    }
+
+    ScopedNestReplicaLookups(Map<String, Input> inputs) {
+        this(inputs, Map.of());
+    }
+
     ScopedNestReplicaLookups {
         inputs = Map.copyOf(inputs);
+        var prepared = new LinkedHashMap<String, List<SnapshotInput>>();
+        snapshots.forEach((step, bindings) -> prepared.put(step, List.copyOf(bindings)));
+        snapshots = Map.copyOf(prepared);
     }
 
     @Override
     public NestBinding.ReplicaLookup bind(HazelcastInstance member, NestLookup lookup) {
         var input = inputs.get(lookup.mapName());
-        if (input == null) return null;
+        return input == null ? null : open(member, input, lookup, 0);
+    }
+
+    @Override
+    public NestBinding.ReplicaSnapshotRows bindSnapshot(HazelcastInstance member, NestVertex root) {
+        var selected = snapshots.get(root.name());
+        if (selected == null) return null;
+        var reads = selected.stream().map(child -> new SnapshotRead(child, root.partitionKey(),
+                root.inbound().get(child.inboundOrdinal()).keyFields(),
+                open(member, child.replica(), null, child.generation()))).toList();
+        return new SnapshotReads(reads);
+    }
+
+    @Override
+    public Set<String> coveredSnapshotStreams() {
+        return snapshots.values().stream().flatMap(List::stream).map(SnapshotInput::stream)
+                .collect(java.util.stream.Collectors.toUnmodifiableSet());
+    }
+
+    private record SnapshotReads(List<SnapshotRead> reads) implements NestBinding.ReplicaSnapshotRows {
+        @Override
+        public Optional<List<NestBinding.SnapshotChild>> read(List<Envelope> roots) {
+            var children = new ArrayList<NestBinding.SnapshotChild>();
+            long budget = reads.stream().mapToLong(read -> read.child().maxBsonBytes()).min().orElseThrow();
+            for (var read : reads) {
+                budget = read.read(roots, children, budget);
+                if (budget < 0) return Optional.empty();
+            }
+            return Optional.of(List.copyOf(children));
+        }
+
+        @Override
+        public Set<Integer> coveredOrdinals() {
+            return reads.stream().map(read -> read.child().inboundOrdinal())
+                    .collect(java.util.stream.Collectors.toUnmodifiableSet());
+        }
+    }
+
+    private static Read open(HazelcastInstance member, Input input, NestLookup relation, long generation) {
         var active = ScopedSrsConsumerAccess.bind(member, input.run()).requireActive();
         if (!(member.getUserContext().get(STORES) instanceof OpenStores views)) {
             throw ScopedSrsConsumerAccess.refused(input.run());
         }
-        return new Read(input, lookup, views.open(input.run().cacheScope(), active), active);
+        return new Read(input, relation, views.open(input.run().cacheScope(), active), active, generation);
+    }
+
+    private record SnapshotRead(SnapshotInput child, List<String> rootKey, List<String> association, Read reader) {
+        long read(List<Envelope> roots, List<NestBinding.SnapshotChild> children, long budget) {
+            var predicates = roots.stream().map(this::predicate).distinct().toList();
+            var batch = reader.matching(predicates, association, child.maxRows(), Math.max(1, budget));
+            long retained = batch.rows().stream().mapToLong(PayloadBytes::ofRow).sum();
+            if (batch.budgetExceeded() || retained > budget) {
+                if (roots.size() > 1) return -1;
+                throw new TapstateException(IoError.DOCUMENT_TOO_LARGE,
+                        Map.of("id", String.valueOf(predicate(roots.getFirst()))), null);
+            }
+            var first = roots.getFirst();
+            var position = new ChainPosition(SourceOrder.snapshotRow(child.epoch()), first.position().token());
+            for (var row : batch.rows()) {
+                var envelope = Envelope.read(first.ts(), child.stream(), row, null)
+                        .withPositions(Map.of(child.stream(), position));
+                children.add(new NestBinding.SnapshotChild(child.inboundOrdinal(), envelope));
+            }
+            return budget - retained;
+        }
+
+        private Map<String, Object> predicate(Envelope root) {
+            Map<String, Object> key = new LinkedHashMap<>();
+            for (int i = 0; i < rootKey.size(); i++) key.put(association.get(i), root.after().get(rootKey.get(i)));
+            return key;
+        }
     }
 
     private static final class Read implements NestBinding.ReplicaLookup {
@@ -69,7 +158,8 @@ record ScopedNestReplicaLookups(Map<String, Input> inputs) implements NestBindin
         private long applied = Long.MIN_VALUE;
         private SrsReplicaLookup lookup;
 
-        Read(Input input, NestLookup relation, Stores stores, Runnable active) {
+        Read(Input input, NestLookup relation, Stores stores, Runnable active, long generation) {
+            this.generation = generation;
             this.input = input;
             this.relation = relation;
             this.stores = stores;
@@ -131,6 +221,14 @@ record ScopedNestReplicaLookups(Map<String, Input> inputs) implements NestBindin
                 }
                 pause();
             }
+        }
+
+        synchronized io.tapstate.spi.store.SrsReplicaLookup.Batch matching(List<Map<String, Object>> predicates,
+                List<String> association, int maxRows, long maxBsonBytes) {
+            ready(input.floor());
+            return lookup.matchingWithin(id, generation, input.keyVersion(), input.floor(),
+                            association, predicates, maxRows, maxBsonBytes)
+                    .orElseThrow(() -> unavailable(null));
         }
 
         private boolean sameGeneration(SrsReplicaControl control) {

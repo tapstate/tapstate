@@ -51,6 +51,28 @@ public record NestBinding(
     public interface ReplicaLookups extends Serializable {
         ReplicaLookups NONE = (member, lookup) -> null;
         ReplicaLookup bind(HazelcastInstance member, NestLookup lookup);
+
+        default ReplicaSnapshotRows bindSnapshot(HazelcastInstance member, NestVertex root) {
+            return null;
+        }
+
+        default Set<String> coveredSnapshotStreams() { return Set.of(); }
+    }
+
+    /** Returns child READs in replica cursor order after proving every requested relation available. */
+    @FunctionalInterface
+    public interface ReplicaSnapshotRows {
+        /** Empty asks the assembler to retry with fewer roots, before it writes any state. */
+        Optional<List<SnapshotChild>> read(List<Envelope> roots);
+
+        default Set<Integer> coveredOrdinals() { return Set.of(); }
+    }
+
+    public record SnapshotChild(int inboundOrdinal, Envelope row) {
+        public SnapshotChild {
+            Objects.requireNonNull(row, "row");
+            if (row.op() != io.tapstate.core.event.Op.READ) throw new IllegalArgumentException("expected snapshot row");
+        }
     }
 
     /** NEST supplies its selected rows and retains ownership of selection and tombstones. */

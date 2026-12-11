@@ -637,6 +637,7 @@ public final class NestDag {
         private final List<NestLookup> lookups;
         private final NestBinding.ReplicaLookups replicas;
         private transient Map<String, NestBinding.ReplicaLookup> readers;
+        private transient NestBinding.ReplicaSnapshotRows snapshotRows;
         private final boolean settleMissingReferencesOnComplete;
         private final Map<String, LookupSnapshot> lookupSnapshots;
         private final List<NestBinding.OutputTarget> outputs;
@@ -682,6 +683,7 @@ public final class NestDag {
             boundDeadLetter = deadLetter.bind(context.hazelcastInstance());
             readers = new LinkedHashMap<>();
             if (spec.isAssembler()) {
+                if (sending.foldingAllowed()) snapshotRows = replicas.bindSnapshot(member, spec);
                 for (NestLookup lookup : lookups) {
                     var reader = replicas.bind(member, lookup);
                     if (reader != null) readers.put(lookup.mapName(), reader);
@@ -698,7 +700,8 @@ public final class NestDag {
                                 axes, chainsByOrdinal, floor, settings, clock, sending,
                                 bound.forParking(spec), boundDeadLetter, referenced(),
                                 settleMissingReferencesOnComplete, lookupSnapshots).withOutputTargets(outputs)
-                                .withOutputStages(stages).withReplicaLookups(readers).withRootHandoverTransport(member)
+                                .withOutputStages(stages).withReplicaLookups(readers)
+                                .withReplicaSnapshotRows(snapshotRows).withRootHandoverTransport(member)
                         : new ResolverProcessor(spec, bound.forResolver(spec), boundDeadLetter, axes,
                                 chainsByOrdinal, floor, clock, settings, bound.forParking(spec)));
             }
