@@ -1647,9 +1647,28 @@ class MongoRequiredNoteStoreIT {
                             .append("retirement", MongoPipelineRetirementFacts.encode(p2Fact))));
             var p2Handles = f.notes.retirements(p2Intent, "p2-op");
             assertThat(p2Handles).hasSize(1);
-            // Mixed pipeline batch falls back cleanly to per-handle completion.
-            f.notes.completeRetirements(List.of(guardedHandles.getFirst(), p2Handles.getFirst()));
+            // Duplicate handles in one batch reuse the newly committed receipt instead of failing on stale metadata.
+            f.notes.completeRetirements(List.of(p2Handles.getFirst(), p2Handles.getFirst()));
+            assertThat(p2Handles.getFirst().completed()).isTrue();
             assertThat(scopeMetadata(f, p2Scope).getLong("generation")).isEqualTo(2);
+
+            f.pipelineGeneration("p4", 1);
+            var p4Scope = f.initialize(pipeline("p4", 1));
+            var p4Intent = new io.tapstate.spi.store.PipelineIntentScope("cluster-a", 1, "cache", "p4", 1);
+            var p4Request = new io.tapstate.spi.store.PipelineRetirementRequest(
+                    "p4-op", p4Intent, "c".repeat(64), java.util.Optional.empty());
+            var p4Fact = new MongoPipelineRetirementFacts.Fact(p4Request,
+                    MongoPipelineRetirementFacts.notesHash(List.of(p4Scope)), 1, "RETIRING",
+                    java.util.Optional.empty(), java.util.Optional.empty());
+            SystemCollections.OPERATOR_GENERATIONS.on(f.database).updateOne(new Document("_id", "p4"),
+                    new Document("$set", new Document("phase", "RETIRING").append("operationId", "p4-op")
+                            .append("cachePreparation", new Document("phase", "UNASSIGNED"))
+                            .append("retirement", MongoPipelineRetirementFacts.encode(p4Fact))));
+            var p4Handles = f.notes.retirements(p4Intent, "p4-op");
+            assertThat(p4Handles).hasSize(1);
+            // Mixed pipeline batch falls back cleanly to per-handle completion.
+            f.notes.completeRetirements(List.of(guardedHandles.getFirst(), p4Handles.getFirst()));
+            assertThat(scopeMetadata(f, p4Scope).getLong("generation")).isEqualTo(2);
 
             f.pipelineGeneration("p3", 1);
             var missingKeyScope = f.initialize(pipeline("p3", 1));

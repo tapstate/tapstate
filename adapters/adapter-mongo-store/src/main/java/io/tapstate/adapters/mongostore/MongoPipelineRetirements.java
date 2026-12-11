@@ -277,8 +277,14 @@ final class MongoPipelineRetirements implements PipelineRetirements {
     }
     private Document mapping(ClientSession session,String id){return SystemCollections.OPERATOR_GENERATIONS.on(database).find(session,new Document("_id",id)).first();}
     private Pending requireHandle(PipelineRetirementPreparation original) {
-        if(!(original instanceof Pending pending) || pending.owner.client!=client || !pending.owner.database.getName().equals(database.getName()) || !pending.owner.cluster.equals(cluster))throw fenced();
-        return pending;
+        if (!belongsTo(original, client, database, cluster)) throw fenced();
+        return (Pending) original;
+    }
+    static boolean belongsTo(PipelineRetirementPreparation original, MongoClient client, MongoDatabase database, String cluster) {
+        return original instanceof Pending pending
+                && pending.owner.client == client
+                && pending.owner.database.getName().equals(database.getName())
+                && pending.owner.cluster.equals(cluster);
     }
     static void requireOriginalPending(PipelineRetirementPreparation original) {
         if(!(original instanceof Pending pending))throw fenced();pending.owner.requirePending(pending);

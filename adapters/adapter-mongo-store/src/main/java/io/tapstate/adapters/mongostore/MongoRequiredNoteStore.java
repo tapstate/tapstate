@@ -28,9 +28,11 @@ import org.bson.types.MinKey;
 import java.util.Base64;
 import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.function.Function;
 
 /** Configuration-only note CAS, clear generations and persistent shared-carry barriers. */
@@ -1343,16 +1345,18 @@ public final class MongoRequiredNoteStore implements RequiredNoteStore {
         var firstOwner = firstFixed.scope().owner();
         Document cluster = identity.find(session, new Document("_id", "cluster")).first();
         Document operator = operators.find(session, new Document("_id", firstOwner.ownerId())).first();
-        var ids = new ArrayList<Document>(handles.size());
+        var uniqueIds = new LinkedHashSet<Document>(handles.size());
         for (var handle : handles) {
-            ids.add(scopeId(handle.retirement().scope().owner()));
+            uniqueIds.add(scopeId(handle.retirement().scope().owner()));
         }
-        var metadataById = loadScopesByIds(session, ids);
+        var metadataById = loadScopesByIds(session, new ArrayList<>(uniqueIds));
+        var mutated = new HashSet<Document>();
         boolean fencedOwner = false;
         boolean verifiedKey = false;
         for (var handle : handles) {
             var fixed = handle.retirement();
-            Document metadata = metadataById.get(scopeId(fixed.scope().owner()));
+            Document id = scopeId(fixed.scope().owner());
+            Document metadata = loadBatchMetadata(session, metadataById, mutated, fixed, id);
             checkRetiringOwner(session, fixed, false, cluster, operator);
             if (retiredResult(fixed, metadata) != null) continue;
             if (!verifiedKey) {
@@ -1365,8 +1369,16 @@ public final class MongoRequiredNoteStore implements RequiredNoteStore {
                 fencedOwner = true;
             }
             retireScopeDocumentInTransaction(session, fixed, metadata);
+            mutated.add(id);
         }
         requireBatchHandlesActive(handles);
+    }
+
+    private Document loadBatchMetadata(ClientSession session, Map<Document, Document> metadataById,
+            Set<Document> mutated, Retirement fixed, Document id) {
+        return mutated.contains(id)
+                ? scopes.find(session, byScope(fixed.scope().owner())).first()
+                : metadataById.get(id);
     }
 
     private static void requireBatchHandlesActive(List<PreloadedRetirementHandle> handles) {

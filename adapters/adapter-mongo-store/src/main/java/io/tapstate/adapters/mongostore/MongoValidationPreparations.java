@@ -218,6 +218,7 @@ final class MongoValidationPreparations {
     /** Collapses unissued validation retirement (no subject and no unfinished tasks) into one CONFIG transaction. */
     boolean tryFastRetireUnissued(io.tapstate.spi.store.PipelineRetirementPreparation original) {
         MongoPipelineRetirements.requireOriginalActive(original);
+        if (!MongoPipelineRetirements.belongsTo(original, client, database, clusterId)) return false;
         return StoreIo.call(() -> {
             active.run();
             try (var session = client.startSession()) {
@@ -231,10 +232,10 @@ final class MongoValidationPreparations {
         active.run();
         var schema = SystemCollections.SCHEMA_MIGRATIONS.on(database)
                 .find(session, new Document("_id", "config")).first();
-        var row = MongoPipelineRetirements.requireOriginalPendingInTransaction(session, original);
         if (!MongoValidationSchema.configurationDeclaresValidation(schema)) {
-            return true;
+            return false;
         }
+        var row = MongoPipelineRetirements.requireOriginalPendingInTransaction(session, original);
         String pipeline = original.request().scope().pipelineId();
         if (pipeline == null || pipeline.isBlank() || pipeline.length() > 512) throw fenced();
         var marker = MongoValidationSchema.readyConfiguration(schema);
