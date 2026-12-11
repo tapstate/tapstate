@@ -145,6 +145,8 @@
   {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoCachePipelineRebuildsIT", "method": "cacheRebuildAndRetirementClaimIdentityBeforeAuthWritesAndKeepCatalogOutsideTransactions"},
   {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoCachePipelineRebuildsIT", "method": "racingCacheRebuildAndRefusalRollBackProvisionalClaimAdmissionFence"},
   {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoCachePipelineRebuildsIT", "method": "retirementResumesAcrossIndependentClientsWithoutReissuingOrAdvancingItsResult"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoCachePipelineRebuildsIT", "method": "disabledValidationAllowsLongIdUnpreparedRetirementAndDraftTombstoneSkipsKeyWriteFence"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoValidationSchemaIT", "method": "unusedValidationRetirementNeedsNoCacheViewAndSameIdRecreationGetsANewGeneration"},
   {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoSrsConsumerStoreIT", "method": "rebuildPreflightRequiresOnlyAConsumerDetachedAndKeepsBUnchanged"},
   {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoSrsConsumerStoreIT", "method": "rebuildPreflightCannotIgnoreAnOrphanOffsetEvenWithoutAnAMembership"},
   {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoSrsConsumerStoreIT", "method": "rebuildPreflightCannotInterpretMissingCollectionOrUnclosedCountsAsNoAConsumer"},

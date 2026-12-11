@@ -1612,6 +1612,33 @@ class MongoCachePipelineRebuildsIT {
         });
     }
 
+    @Test void disabledValidationAllowsLongIdUnpreparedRetirementAndDraftTombstoneSkipsKeyWriteFence() {
+        withFixture(f -> {
+            String longId = "p".repeat(513);
+            var pipeline = new DslParser().parse("version: tapstate/v1\nkind: pipeline\nid: " + longId + "\nsource: []\n");
+            f.configuration.artifacts().create(pipeline);
+            var scope = new PipelineIntentScope(f.business.clusterId(), 1, f.business.cacheIncarnation(), longId, 1);
+            var request = new PipelineRetirementRequest("delete-long-unprepared", scope,
+                    CanonicalHash.of(pipeline), java.util.Optional.empty());
+            var pending = f.configuration.retirements().begin(request);
+            assertThat(f.configuration.retireValidation(pending, null, null, ACTIVE)).isTrue();
+            var receipt = f.domain.pipelineRetirements(f.business, ACTIVE).retire(pending, f.node);
+            assertThat(receipt.retiredState()).isEmpty();
+            f.configuration.retirements().complete(receipt);
+            assertThat(f.configuration.artifacts().get(longId)).isEmpty();
+
+            var now = java.time.Instant.parse("2026-04-01T00:00:00Z");
+            var draft = new PipelineDraft("draft_tombstone", 1, 1, PipelineDraft.Mode.DAG, "draft_tombstone", "",
+                    new PipelineDraft.Graph(List.of(), List.of(), new PipelineDraft.Viewport(0, 0, 1)),
+                    null, null, null, null, now, now, "author");
+            assertThat(f.configuration.drafts().create(draft)).isEqualTo(PipelineDraftMutation.CREATED);
+            long fenceBefore = SystemCollections.CLUSTER_KEYS.on(f.config).find().first().getLong("sourceWriteFence");
+            assertThat(f.configuration.drafts().delete("draft_tombstone", 1)).isEqualTo(PipelineDraftMutation.DELETED);
+            assertThat(SystemCollections.CLUSTER_KEYS.on(f.config).find().first().getLong("sourceWriteFence"))
+                    .isEqualTo(fenceBefore);
+        });
+    }
+
     @Test void retirementResumesAcrossIndependentClientsWithoutReissuingOrAdvancingItsResult() {
         withFixture(f -> {
             var pipeline=f.configuration.artifacts().get("flow").orElseThrow();
