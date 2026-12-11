@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Resolve the reviewed repository commits for an older-line patch."""
+"""Resolve the reviewed repository commits for a maintenance patch."""
 
 import json
 import os
@@ -51,8 +51,8 @@ def maintenance_branch(repo, tag, token):
     if base not in versions:
         raise ValueError(f"{repo}: {tag} is not a published release")
     latest = max(versions)
-    if base[0] != latest[0] or base[:2] >= latest[:2]:
-        raise ValueError(f"{tag} must be on an older minor line of the current major")
+    if base[0] != latest[0]:
+        raise ValueError(f"{tag} must be on a minor line of the current major")
     newest = max(item for item in versions if item[:2] == base[:2])
     if newest != base:
         raise ValueError(f"{tag} is stale; use v{'.'.join(map(str, newest))}")
@@ -141,6 +141,7 @@ def main():
                 raise ValueError("maintenance sources or version changed after the release pin")
             return
         print(f"version={release_version}")
+        print(f"source_branch={entries['source'][1]}")
         for key, (repo, ref, sha) in entries.items():
             output = "sha" if key == "source" else f"{key}_sha"
             print(f"{output}={sha}")

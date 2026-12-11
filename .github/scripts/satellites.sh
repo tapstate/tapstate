@@ -119,7 +119,7 @@ for repo in $repos; do
     if [ -n "$pinned" ] && ! [[ "$pinned" =~ ^[0-9a-f]{40}$ ]]; then
         die "$repo has an invalid pinned SHA"
     fi
-    if [ "$plan" = 0 ] && [ "${OLDER_RELEASE:-false}" = true ] && [ -z "$pinned" ] &&
+    if [ "$plan" = 0 ] && [ "${REQUIRE_PINNED_SHA:-false}" = true ] && [ -z "$pinned" ] &&
         { [ "$verb" = branch ] || [ "$verb" = release ]; }; then
         die "$repo is missing a selected maintenance SHA"
     fi
@@ -173,8 +173,8 @@ for repo in $repos; do
                 continue
             fi
             latest=()
-            if [ "${OLDER_RELEASE:-false}" = true ]; then
-                latest+=(--latest=false)
+            if [ -n "${RELEASE_IS_LATEST:-}" ]; then
+                latest+=("--latest=$RELEASE_IS_LATEST")
             fi
             if gh release create "$tag" --repo "$repo" --target "$sha" --title "$tag" "${latest[@]}" \
                  --notes "This repository is released alongside tapstate $tag. What changed, and everything else worth reading, is in the tapstate release: $notes_url" \

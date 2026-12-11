@@ -1,7 +1,7 @@
 # Making a release from a pinned commit with optional pre-publication checks.
 #
-# For the latest line, the dispatch supplies the bump and the main commit. For an older patch, a
-# published tag selects the corresponding maintenance branch and the patch bump. The workflow
+# For a mainline release, the dispatch supplies the bump and the main commit. A maintenance
+# patch uses a published tag to select the corresponding protected branch. The workflow
 # derives the version and freezes every source before building.
 #
 # One dispatch, two halves, with a person in the middle:
@@ -38,12 +38,12 @@ on:
   workflow_dispatch:
     inputs:
       bump:
-        description: "Version bump on the latest line. A maintenance tag always selects a patch."
+        description: "Version bump for a mainline release. A maintenance tag always selects a patch."
         type: choice
         options: [minor, patch, major]
         required: false
       maintenance-tag:
-        description: "Published base tag for an older patch (for example v0.9.1). Leave blank for the latest line."
+        description: "Published base tag for a maintenance patch (for example v0.9.0). Leave blank for a mainline release."
         type: string
         required: false
       check-main-ci:
@@ -68,10 +68,8 @@ concurrency:
 
 jobs:
   version:
-    # The pin, and the whole of the freeze. Merging to the default branch stops when this is
-    # dispatched and may resume the moment this job goes green. That it is a job and not a step is the
-    # point: a person watching the run sees it finish, rather than having to find one step inside a
-    # long-running one to know the freeze is over.
+    # The pin makes the source immutable for all later jobs. Mainline merging may resume when
+    # this job completes. Maintenance refs stay steady until the Nightly source check reads them.
     #
     # Everything here is a read plus four ref creations -- the selected commit, the version its
     # ancestry implies, the documentation follow-ups for the range, and whether the token reaches
@@ -79,8 +77,7 @@ jobs:
     #
     # An attempt is atomic. What this pins is what the attempt releases or throws away; no branch
     # outlives the attempt that made it, and nothing is carried by hand from one attempt to the next.
-    # A fix for a failed attempt goes to the default branch, and the next attempt picks it up by
-    # starting from there.
+    # A fresh attempt picks up reviewed fixes from the selected source branch.
     name: pin (the freeze lasts exactly this long)
     runs-on: ubuntu-latest
     permissions:
@@ -92,6 +89,7 @@ jobs:
       is_latest: ${{ steps.next.outputs.is_latest }}
       release_sonar: ${{ steps.sonar-profile.outputs.enabled }}
       sha: ${{ steps.sha.outputs.sha }}
+      source_branch: ${{ steps.sha.outputs.source_branch }}
       web_sha: ${{ steps.web-pin.outputs.sha }}
       skills_sha: ${{ steps.satellite-pins.outputs.skills_sha }}
       own_pin: ${{ steps.own-pin.outputs.created }}
@@ -128,6 +126,7 @@ jobs:
             echo "bump=patch" >> "$GITHUB_OUTPUT"
           else
             echo "sha=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+            echo "source_branch=$DEFAULT_BRANCH" >> "$GITHUB_OUTPUT"
             echo "bump=$BUMP" >> "$GITHUB_OUTPUT"
           fi
       - uses: actions/checkout@v4
@@ -147,8 +146,7 @@ jobs:
           result="$(../release-tooling/.github/scripts/next-version.sh "$BUMP" HEAD)"
           if [ -n "$MAINTENANCE_TAG" ] && {
             ! grep -Fxq "base=$MAINTENANCE_TAG" <<< "$result" ||
-            ! grep -Fxq "version=$EXPECTED_VERSION" <<< "$result" ||
-            ! grep -Fxq "is_latest=false" <<< "$result"
+            ! grep -Fxq "version=$EXPECTED_VERSION" <<< "$result"
           }; then
             echo "::error::The maintained candidate does not resolve to the requested patch and base."
             exit 1
@@ -265,7 +263,7 @@ jobs:
           GH_TOKEN: ${{ secrets.RELEASE_SATELLITE_TOKEN }}
           PINNED_WEB_SHA: ${{ steps.sha.outputs.web_sha }}
           PINNED_SKILLS_SHA: ${{ steps.sha.outputs.skills_sha }}
-          OLDER_RELEASE: ${{ inputs.maintenance-tag != '' }}
+          REQUIRE_PINNED_SHA: ${{ inputs.maintenance-tag != '' }}
         run: |
           set -euo pipefail
           bash .github/scripts/satellites.sh branch "${{ steps.next.outputs.version }}" \
@@ -305,16 +303,21 @@ jobs:
       - name: say what this run is about to make
         run: |
           {
-            echo "### Releasing ${{ steps.next.outputs.tag }} -- start merging again"
+            echo "### Pinned release ${{ steps.next.outputs.tag }}"
             echo
+            echo "* source branch: \`${{ steps.sha.outputs.source_branch }}\`"
             echo "* commit: \`${{ steps.sha.outputs.sha }}\`"
             echo "* newest line: ${{ steps.next.outputs.is_latest }} (decides whether the floating \`latest\` marker moves here)"
             echo
-            echo "The freeze is over: the default branch is free to carry on, and nothing merged from here is in this release."
-            echo "The expensive half runs next, against \`ws/release-${{ steps.next.outputs.version }}\`, and the default branch is not part of it."
+            if [ "${{ inputs.maintenance-tag != '' }}" = true ]; then
+              echo "Keep the selected maintenance branches steady until Nightly validates the pinned sources."
+            else
+              echo "The pin is complete. Merging to the default branch can resume."
+            fi
+            echo "The remaining jobs use the sources pinned for \`ws/release-${{ steps.next.outputs.version }}\`."
             echo
             echo "If this attempt does not publish, its release pins and draft are retired; dev validation artifacts remain."
-            echo "A fix goes to the default branch, and the next attempt starts from there."
+            echo "Land reviewed fixes on the source branch before a fresh dispatch."
           } >> "$GITHUB_STEP_SUMMARY"
 
   nightly:
@@ -423,7 +426,9 @@ jobs:
             echo
             echo "| | gate | where it was decided |"
             echo "|---|---|---|"
-            if [ "${{ inputs.check-main-ci }}" = true ] || [ "${{ inputs.maintenance-tag != '' }}" = true ]; then
+            if [ "${{ inputs.maintenance-tag != '' }}" = true ]; then
+              echo "| 1 | required maintenance CI green on the pinned source | \`version\` |"
+            elif [ "${{ inputs.check-main-ci }}" = true ]; then
               echo "| 1 | required main CI green on the pinned source | \`version\` |"
             else
               echo "| 1 | required main CI | skipped by dispatch input |"
@@ -441,7 +446,7 @@ jobs:
 
   cloud-dev:
     # Reuse the dev build, but never resolve a second version or a moving source ref.
-    # The version job already checked that the selected product commit belongs to main's history.
+    # The version job already pinned the product and Web commits.
     # The draft waits for the applicable release gates and checks distribution completeness.
     needs: [version, draft]
     if: >-
@@ -770,7 +775,8 @@ jobs:
           GH_TOKEN: ${{ secrets.RELEASE_SATELLITE_TOKEN }}
           PINNED_WEB_SHA: ${{ needs.version.outputs.web_sha }}
           PINNED_SKILLS_SHA: ${{ needs.version.outputs.skills_sha }}
-          OLDER_RELEASE: ${{ inputs.maintenance-tag != '' }}
+          REQUIRE_PINNED_SHA: ${{ inputs.maintenance-tag != '' }}
+          RELEASE_IS_LATEST: ${{ needs.version.outputs.is_latest }}
         run: |
           .github/scripts/satellites.sh release "${{ needs.version.outputs.version }}" \
             --notes-url "${{ github.server_url }}/${{ github.repository }}/releases/tag/${{ needs.version.outputs.tag }}" \
@@ -885,7 +891,7 @@ jobs:
           RELEASE_VERSION: ${{ needs.version.outputs.version }}
           RELEASE_TAG: ${{ needs.version.outputs.tag }}
           RELEASE_SHA: ${{ needs.version.outputs.sha }}
-          RELEASE_BRANCH: ${{ github.event.repository.default_branch }}
+          RELEASE_BRANCH: ${{ needs.version.outputs.source_branch }}
           CLOUD_IMAGE: ${{ steps.image.outputs.image }}
           CLOUD_IMAGE_TAG: ${{ steps.image.outputs.tag }}
           CLOUD_IMAGE_DIGEST: ${{ needs.release-images.outputs.cloud_digest }}

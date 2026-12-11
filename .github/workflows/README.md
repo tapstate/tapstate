@@ -365,16 +365,20 @@ policy of that environment must allow the selected Tapstate ref.
 
 ## Maintenance releases
 
-Dispatch **Release** from `main`. Leave **Maintenance tag** empty for the latest
-release line and select the bump. To patch an older minor line of the current
-major, enter its latest published tag, starting at `v0.9.0`. For example, after
-`v0.10.0` ships, selecting `v0.9.1` releases `v0.9.2` from `maintenance/0.9`.
+Prepare the maintenance branch first. After the reviewed backports have landed
+and the required checks pass on the exact branch head, dispatch **Release** from
+`main` with **Maintenance tag** set to the latest published tag of that minor.
+The supported range starts at `v0.9.0` and includes the current minor of the
+current major. For example, with `v0.9.0` as Latest, selecting `v0.9.0` releases
+`v0.9.1` from `maintenance/0.9` and makes it Latest. If `v0.10.0` has shipped,
+a patch to `maintenance/0.9` preserves `v0.10.0` as Latest. A mainline release
+leaves **Maintenance tag** empty and selects the bump.
 
 - The release maintainer creates the Tapstate maintenance branch from the
   selected tag. Create the same branch in Web or Skills only when that
   repository has a reviewed backport. Use each repository's own matching tag
-  as its base. Release pins the branch head or the base tag in an unchanged
-  companion.
+  as its base. Review and merge the backports by PR. Release pins the branch
+  head or the base tag in an unchanged companion.
 - Before creating the maintenance branch, apply the lifecycle ruleset and the
   separate PR approval, code owner, required CI, and force-push ruleset. Use a
   required check that also runs on the exact maintenance-branch commit. If a
@@ -384,8 +388,9 @@ major, enter its latest published tag, starting at `v0.9.0`. For example, after
   maintenance CI triggers. In Tapstate that PR carries the protected maintenance
   trigger exception in the CI budget check, the installer selection guard, and
   removal of the legacy CI tag trigger.
-- Read the resolved references and SHAs in the Release summary before
-  approving. After all release tags and artifacts are verified, the release
+- Keep the selected maintenance branch heads steady until Nightly validates
+  the pinned inputs. Read the resolved references and SHAs in the Release
+  summary before approving. After all release tags and artifacts are verified, the release
   maintainer can delete the maintenance branches. The next patch starts from
   the newly published tags.
 
