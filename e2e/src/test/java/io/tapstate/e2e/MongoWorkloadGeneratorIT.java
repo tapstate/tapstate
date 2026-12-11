@@ -8,6 +8,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.mongodb.client.MongoClients;
 import com.mongodb.client.MongoCollection;
 import com.mongodb.client.MongoDatabase;
@@ -413,6 +414,33 @@ class MongoWorkloadGeneratorIT {
             System.out.printf("%s, batch %d: %.2f acknowledgements/s after resume, %d seed writes%n",
                     id, batchSize, actualRate, initialWrites.get());
         });
+    }
+
+    @Test
+    void pacedBacklogTraceSeparatesResumeFromBulkPreparation() throws Exception {
+        String property = "tapstate.benchmarks.cdc-pacing-trace";
+        String previous = System.setProperty(property, "true");
+        try {
+            withSource(source -> {
+                String id = "js.backlog.basic.standard";
+                var clock = new AtomicLong();
+                var generator = new MongoWorkloadGenerator(source, WorkloadRecipe.fromCatalog(definition(id),
+                        Map.of("records", 80), null), id, 32, clock::get, clock::addAndGet);
+                generator.enablePacedBulkWrites();
+                var prepared = generator.prepare(generator.calibrateStringLengths());
+                long resumeNanos = TimeUnit.MILLISECONDS.toNanos(100);
+                var result = prepared.pacedBacklog(new LiveWindow(100, Duration.ofMillis(20), Duration.ofMillis(100)),
+                        null, () -> clock.addAndGet(resumeNanos));
+                assertTrue(result.batch().complete(), result::toString);
+                var trace = new ObjectMapper().valueToTree(generator.pacingTrace().getFirst());
+                var scoring = trace.path("seconds").get(1);
+                assertEquals(resumeNanos, scoring.path("resume_nanos").longValue());
+                assertEquals(0L, scoring.path("preparation_nanos").longValue());
+            });
+        } finally {
+            if (previous == null) System.clearProperty(property);
+            else System.setProperty(property, previous);
+        }
     }
 
     @Test

@@ -86,8 +86,11 @@ def reconcile(manifest, summaries, baseline=None, *, baseline_status=None, batch
             observed = {**row, "runner": runner_identity(
                 row, batch_conditions.get(case_batches[key[0]], {}), snapshot=row.get("mode") == "snapshot")}
         outcome = observed or row
-        failures = memory_failures(outcome, baseline, manifest["environment"])
-        checks = source_memory_checks(outcome, baseline, manifest["environment"])
+        diagnostic = "source_pacing_trace" in row or any(
+            "source_pacing_trace" in arm for arm in arms_for(row).values())
+        observation_baseline = None if diagnostic else baseline
+        failures = memory_failures(outcome, observation_baseline, manifest["environment"])
+        checks = source_memory_checks(outcome, observation_baseline, manifest["environment"])
         if checks:
             row["memory_budget_checks"] = checks
             failures.extend({**check, "reason": "memory-budget-exceeded"}
@@ -102,7 +105,8 @@ def reconcile(manifest, summaries, baseline=None, *, baseline_status=None, batch
         pressure.evaluate(row, entry, pressure_limits, manifest["environment"])
         if observed is not None and observed["status"] != row["status"]:
             observed["status"] = row["status"]
-        comparison = compare(observed, baseline, manifest["environment"])
+        comparison = ({"status": "baseline-unavailable", "reason": "diagnostic-run"} if diagnostic
+                      else compare(observed, observation_baseline, manifest["environment"]))
         if comparison["status"] == "baseline-not-supplied" and baseline_status:
             reason = baseline_status.get("reason")
             if reason and reason != "baseline-not-supplied":

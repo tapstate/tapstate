@@ -73,7 +73,7 @@ def check_memory_calibration(candidate, measurement, source, calibration):
     updates = source.get("approved_snapshot_memory_limits", [])
     if not updates:
         return
-    require(calibration and calibration["identity"] == measurement["identity"]
+    require(calibration and not calibration["errors"] and calibration["identity"] == measurement["identity"]
             and calibration["environment"] == measurement["environment"]
             and calibration["github_attempt"] != measurement["github_attempt"]
             and not calibration.get("workflow", {}).get("cdc_pacing_trace"),
@@ -274,9 +274,9 @@ def main():
             run = github("tapstate/tapstate", f"actions/runs/{attempt['run_id']}/attempts/{attempt['attempt']}")
             require(run["head_branch"] == "main" and run["head_sha"] == source["sha"]
                     and run["run_attempt"] == attempt["attempt"] and run["status"] == "completed"
-                    and run["event"] == "workflow_dispatch"
+                    and run["conclusion"] == "success" and run["event"] == "workflow_dispatch"
                     and run["path"].partition("@")[0] == ".github/workflows/pipeline-performance.yml",
-                    "Use a completed standalone main run for the memory calibration.")
+                    "Use a successful standalone main run for the memory calibration.")
         candidate_version(remote["previous"], candidate, measurement, source, calibration=calibration)
         result = readback(candidate, payload, remote["existing"], args.data_commit, remote["receipt"], source["cases"]) if args.pr else {
             "previous": remote["receipt"], "version": candidate["version"],

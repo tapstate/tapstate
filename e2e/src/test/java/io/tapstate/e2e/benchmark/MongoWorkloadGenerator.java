@@ -577,7 +577,7 @@ public final class MongoWorkloadGenerator {
                     boolean written = submitted > 0 && state.error == null;
                     late = written && writtenAt > deadline;
                     if (trace != null) trace.record(false, entered, due, woke, now, writtenAt,
-                            scoreStart, next, batchSize * interval, sampleNanos, 0, state,
+                            scoreStart, next, batchSize * interval, sampleNanos, resumeNanos, state,
                             submitted > 0, written, false);
                     if (!written || late || Thread.currentThread().isInterrupted()) break pacing;
                     sent += submitted;

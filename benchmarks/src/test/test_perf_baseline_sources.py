@@ -341,6 +341,13 @@ class BaselineSourcesTest(unittest.TestCase):
         self.assertEqual("within-budget", under["memory_budget_checks"][0]["status"])
         self.assertEqual(410000 * 1024, under["memory_budget_checks"][0]["observed"])
         self.assertNotIn("memory_failures", under)
+
+        traced = {**row, "source_pacing_trace": []}
+        diagnostic = report.reconcile(manifest, [{**summary, "results": [traced]}], accepted,
+                                      batch_conditions={0: runner})["results"][0]
+        self.assertEqual("completed", diagnostic["status"])
+        self.assertEqual({"status": "baseline-unavailable", "reason": "diagnostic-run"}, diagnostic["comparisons"])
+        self.assertNotIn("memory_budget_checks", diagnostic)
         excluded_row = {**row, "paired_source_comparable": False}
         excluded = report.reconcile(manifest, [{**summary, "results": [excluded_row]}], accepted,
                                     batch_conditions={0: runner})["results"][0]
