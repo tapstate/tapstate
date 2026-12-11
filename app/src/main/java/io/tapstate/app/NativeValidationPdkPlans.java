@@ -209,7 +209,7 @@ final class NativeValidationPdkPlans implements NativeValidationFullJob.Factory 
             long bytes=NativeValidationPdkRows.rowReadBytes(artifact);
             var envelope=allocation.budget().envelope();
             long related = join == null && nest == null ? 0
-                    : artifacts.values().stream().mapToLong(NativeValidationPdkRows::rowReadBytes).max().orElse(0);
+                    : NativeValidationPdkRows.relationReadBytes(sourceMapping.operator().relations(), artifacts);
             long rootScratch = nest == null ? 0 : ValidationNestedProgram.COUNT_SCRATCH_BYTES;
             long required = Math.addExact(bytes, 12L * 1024 * 1024 + related + rootScratch);
             if(required>envelope.bytes())allocation.growTo(new ValidationLocalBudget.Amount(required,

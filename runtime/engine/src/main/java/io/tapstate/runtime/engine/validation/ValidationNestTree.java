@@ -299,61 +299,92 @@ public final class ValidationNestTree {
             if (dependency.scope().equals(affected.scope())) {
                 return starts(dependency.fieldPath(), affected.fieldPath()) || starts(affected.fieldPath(), dependency.fieldPath());
             }
-            if (dependency.scope().ancestors().isEmpty() && !affected.scope().ancestors().isEmpty()) {
-                return starts(affected.scope().ancestors().getFirst().fieldPath(), dependency.fieldPath());
-            }
-            return false;
+            var dependencyAncestors = dependency.scope().ancestors();
+            var affectedAncestors = affected.scope().ancestors();
+            int depth = dependencyAncestors.size();
+            return affectedAncestors.size() > depth && starts(affectedAncestors, dependencyAncestors)
+                    && starts(affectedAncestors.get(depth).fieldPath(), dependency.fieldPath());
         }
 
         ValidationPredicate.Result filter(Node node, ValidationNestFilter filter) {
             budget.reserve(4L * limits.row().bytes());
             var fields = new LinkedHashMap<String, Object>();
-            var unavailable = new ArrayList<List<Object>>();
-            long projectionBytes = 192 + 96L * filter.parentFields().size();
-            for (String name : filter.parentFields()) {
-                if (filter.childFields().containsKey(name)) continue;
-                if (!known(node.view, name)) unavailable.add(List.of(name));
-                else if (node.view.row().fields().containsKey(name)) fields.put(name, node.view.row().fields().get(name));
+            var unavailable = new LinkedHashSet<List<Object>>();
+            long projectionBytes = 192 + 128L * filter.parentFields().stream().mapToInt(List::size).sum();
+            if (projectionBytes > limits.row().bytes()) throw limit("filterProjection");
+            for (var path : filter.parentFields()) {
+                if (path.size() == 1 && filter.childFields().containsKey(path.getFirst())) continue;
+                filterField(node, path, fields, unavailable, List.of());
             }
             for (var expected : filter.childFields().entrySet()) {
                 String name = expected.getKey();
                 var branch = node.children.stream().filter(candidate -> path(candidate.relation).equals(List.of(name)))
                         .findFirst().orElse(null);
                 if (!known(node.view, name)) {
-                    unavailable.add(List.of(name));
+                    filterUnavailable(unavailable, List.of(name));
                 } else if (branch == null) {
                     if (node.view.row().fields().get(name) instanceof List<?> knownEmpty && knownEmpty.isEmpty()) fields.put(name, List.of());
-                    else unavailable.add(List.of(name));
+                    else filterUnavailable(unavailable, List.of(name));
                 } else if (filter.sizedArrays().contains(name)
                         && branch.array.groups().stream().anyMatch(ValidationNestArrayMembers.SourceGroup::conflict)) {
-                    unavailable.add(List.of(name));
+                    filterUnavailable(unavailable, List.of(name));
                 } else {
                     var members = new ArrayList<Map<String, Object>>();
+                    long memberBytes = 192 + 128L * expected.getValue().stream().mapToInt(List::size).sum();
                     for (var group : branch.array.groups()) {
                         authorized.run();
                         budget.operations(1L + expected.getValue().size());
-                        projectionBytes += 192 + 128L * expected.getValue().size();
+                        projectionBytes += memberBytes;
                         if (projectionBytes > limits.row().bytes()) throw limit("filterProjection");
                         if (group.conflict()) {
-                            unavailable.add(List.of(name, members.size()));
+                            filterUnavailable(unavailable, List.of(name, members.size()));
                             members.add(Map.of());
                             continue;
                         }
                         var member = group.samples().getFirst();
                         var child = branch.members.get(member);
                         var projected = new LinkedHashMap<String, Object>();
-                        for (String field : expected.getValue()) {
-                            if (!known(child.view, field)) unavailable.add(List.of(name, members.size(), field));
-                            else if (child.view.row().fields().containsKey(field))
-                                projected.put(field, child.view.row().fields().get(field));
-                        }
+                        var prefix = List.<Object>of(name, members.size());
+                        for (var path : expected.getValue()) filterField(child, path, projected, unavailable, prefix);
                         members.add(projected);
                     }
                     fields.put(name, members);
                 }
             }
             budget.operations(100_000L * filter.predicates().size());
-            return filter.evaluate(ValidationValues.ownRow(fields, limits.row()), unavailable, authorized);
+            return filter.evaluate(ValidationValues.ownRow(fields, limits.row()), List.copyOf(unavailable), authorized);
+        }
+
+        void filterField(Node node, List<String> field, Map<String, Object> projected,
+                Set<List<Object>> unavailable, List<Object> prefix) {
+            budget.operations(1L + field.size() + node.children.size() + node.view.unavailablePaths().size());
+            var mask = node.view.unavailablePaths().stream().filter(path -> !path.isEmpty() && starts(field, path)).findFirst();
+            if (!known(node.view, field.getFirst()) || mask.isPresent()) {
+                var dependency = new ArrayList<>(prefix);
+                dependency.addAll(mask.orElseGet(() -> List.of(field.getFirst())));
+                filterUnavailable(unavailable, dependency);
+                return;
+            }
+            if (field.size() == 1) {
+                String name = field.getFirst();
+                if (node.view.row().fields().containsKey(name)) projected.put(name, node.view.row().fields().get(name));
+                return;
+            }
+            for (var branch : node.children) {
+                if (branch.child == null) continue;
+                var object = path(branch.relation);
+                if (field.size() <= object.size() || !starts(field, object)) continue;
+                var childView = prefixes(projected, field.subList(0, object.size() + 1));
+                var childPrefix = new ArrayList<>(prefix);
+                childPrefix.addAll(object);
+                filterField(branch.child, field.subList(object.size(), field.size()), childView, unavailable, childPrefix);
+                return;
+            }
+        }
+
+        void filterUnavailable(Set<List<Object>> unavailable, List<Object> path) {
+            if (unavailable.size() == 256 && !unavailable.contains(path)) throw limit("filterProjection");
+            unavailable.add(path);
         }
 
         ValidationRootReader.Query query(ValidationRootReader.Query query, boolean original) {
@@ -483,10 +514,7 @@ public final class ValidationNestTree {
                     if (branch == null || branch.array == null || branch.array.groups().stream().anyMatch(group -> group.conflict())) {
                         blockRollupFields(scope, relation, contribution);
                     } else {
-                        var elements = new ArrayList<RollupElement>();
-                        for (var member : branch.members.keySet())
-                            addRollupElement(elements, member.elementKey(), member.original(), contribution);
-                        projected.put(owner, fold(contribution, elements));
+                        projected.put(owner, foldArray(scope, branch, contribution));
                     }
                 }
                 if (branch == null) continue;
@@ -617,7 +645,7 @@ public final class ValidationNestTree {
                 blockRollupFields(scope, relation, contribution);
                 return Map.of();
             }
-            return fold(contribution, elements);
+            return fold(contribution.rollups(), elements);
         }
 
         ValidationNestRelationRead.Result readContribution(ValidationNestScope scope, ValidationStaticMap.Projection input,
@@ -662,6 +690,31 @@ public final class ValidationNestTree {
             for (String field : contribution.fields()) propagate(scope, path(relation), List.of(field));
         }
 
+        Map<String, Object> foldArray(ValidationNestScope parent, Branch branch, Contribution contribution) {
+            var elements = new ArrayList<RollupElement>();
+            var blocked = new HashSet<String>();
+            for (var member : branch.members.entrySet()) {
+                var child = member.getValue();
+                for (var spec : contribution.rollups()) {
+                    var output = parent.location(List.of(spec.field()));
+                    if (blockRollupInput(child, spec.argument(), output)) blocked.add(spec.field());
+                    if (blockRollupInput(child, spec.filter(), output)) blocked.add(spec.field());
+                    for (String order : spec.by()) if (blockRollupInput(child, order, output)) blocked.add(spec.field());
+                }
+                addRollupElement(elements, member.getKey().elementKey(), child.view.row(), contribution);
+            }
+            return fold(contribution.rollups().stream().filter(spec -> !blocked.contains(spec.field())).toList(), elements);
+        }
+
+        boolean blockRollupInput(Node child, String expression, Location output) {
+            if (expression == null) return false;
+            // Full preflight binds each rollup expression to one known field.
+            String field = expression.substring("after.".length());
+            if (known(child.view, field)) return false;
+            propagate(child.scope.location(List.of(field)), output);
+            return true;
+        }
+
         void addRollupElement(List<RollupElement> elements, ValidationKey key, ValidationValues.Row row, Contribution contribution) {
             authorized.run();
             if (elements.size() == limits.elements()) throw limit("rollupElements");
@@ -676,10 +729,10 @@ public final class ValidationNestTree {
             elements.add(new RollupElement(key.parts().stream().map(ValidationKey.Part::value).toList(), values, Set.of()));
         }
 
-        Map<String, Object> fold(Contribution contribution, List<RollupElement> elements) {
+        Map<String, Object> fold(List<RollupSpec> rollups, List<RollupElement> elements) {
             authorized.run();
-            budget.reserve(1024L + 128L * elements.size() + (long) limits.row().bytes() * contribution.rollups().size());
-            var result = RollupFold.apply(contribution.rollups(), elements, "validation root");
+            budget.reserve(1024L + 128L * elements.size() + (long) limits.row().bytes() * rollups.size());
+            var result = RollupFold.apply(rollups, elements, "validation root");
             authorized.run();
             return result;
         }
@@ -864,12 +917,17 @@ public final class ValidationNestTree {
             throw invalid("unknownWithoutCause");
         }
         void propagate(ValidationNestScope scope, List<String> from, List<String> to) {
-            var full = scope.location(from); boolean found = false;
+            propagate(scope.location(from), scope.location(to));
+        }
+        void propagate(Location from, Location to) {
+            boolean found = false;
             budget.reserve(128L + 64L * issues.size());
             for (var value : new ArrayList<>(issues.values())) for (var at : value.affected()) {
-                budget.operations(1L + ValidationKey.MAX_KEY_BYTES + 1024L * (at.fieldPath().size() + full.fieldPath().size()));
-                if (at.scope().equals(full.scope()) && (starts(at.fieldPath(), full.fieldPath()) || starts(full.fieldPath(), at.fieldPath()))) {
-                    issue(new ValidationRootReader.SourceIssue(value.finding(), value.sample(), List.of(scope.location(to)))); found = true; break;
+                budget.operations(1L + ValidationKey.MAX_KEY_BYTES + 1024L * (at.fieldPath().size() + from.fieldPath().size()));
+                if (affects(from, at)) {
+                    issue(new ValidationRootReader.SourceIssue(value.finding(), value.sample(), List.of(to)));
+                    found = true;
+                    break;
                 }
             }
             if (!found) throw invalid("unknownWithoutCause");

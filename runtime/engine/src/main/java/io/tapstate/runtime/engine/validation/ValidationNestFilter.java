@@ -2,6 +2,7 @@ package io.tapstate.runtime.engine.validation;
 
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.dsl.ValidationPredicateCompiler;
+import io.tapstate.core.model.EmbedAs;
 import io.tapstate.core.model.Step;
 import io.tapstate.core.model.TransformBody;
 import io.tapstate.core.validation.ValidationError;
@@ -14,14 +15,15 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.BiPredicate;
 
-/** Fields needed by finite predicates over the parent and its complete immediate array. */
-public record ValidationNestFilter(List<ValidationPredicate> predicates, Set<String> parentFields,
-                                   Map<String, Set<String>> childFields, Set<String> sizedArrays) {
+/** Fields needed by finite predicates over the parent, its arrays and declared object paths. */
+public record ValidationNestFilter(List<ValidationPredicate> predicates, Set<List<String>> parentFields,
+                                   Map<String, Set<List<String>>> childFields, Set<String> sizedArrays) {
     public ValidationNestFilter {
         predicates = List.copyOf(predicates);
         parentFields = Set.copyOf(parentFields);
-        var arrays = new LinkedHashMap<String, Set<String>>();
+        var arrays = new LinkedHashMap<String, Set<List<String>>>();
         childFields.forEach((name, fields) -> arrays.put(name, Set.copyOf(fields)));
         childFields = Map.copyOf(arrays);
         sizedArrays = Set.copyOf(sizedArrays);
@@ -29,8 +31,8 @@ public record ValidationNestFilter(List<ValidationPredicate> predicates, Set<Str
 
     public static ValidationNestFilter compile(List<Step.Inline> steps, ValidationPredicate.Limits limits) {
         var programs = new ArrayList<ValidationPredicate>();
-        var parent = new LinkedHashSet<String>();
-        var children = new LinkedHashMap<String, Set<String>>();
+        var parent = new LinkedHashSet<List<String>>();
+        var children = new LinkedHashMap<String, Set<List<String>>>();
         var sizes = new LinkedHashSet<String>();
         for (var step : steps) {
             var filter = (TransformBody.Filter) step.body();
@@ -41,9 +43,35 @@ public record ValidationNestFilter(List<ValidationPredicate> predicates, Set<Str
         return new ValidationNestFilter(programs, parent, children, sizes);
     }
 
-    public boolean accepts(List<String> parent, List<String> members) {
-        return parentFields.stream().allMatch(name -> parent.contains(name) || childFields.containsKey(name))
-                && childFields.values().stream().allMatch(members::containsAll);
+    public boolean accepts(ValidationNestRelations.Plan plan, BiPredicate<String, String> physicalField) {
+        for (var path : parentFields) {
+            if (path.size() == 1 && childFields.containsKey(path.getFirst())) continue;
+            if (!containsField(plan.rootAlias(), plan.children(), path, physicalField)) return false;
+        }
+        for (var array : childFields.entrySet()) {
+            var relation = plan.children().stream().filter(child -> child.shape() == EmbedAs.ARRAY
+                    && child.outputPath().orElseThrow().equals(array.getKey())).findFirst().orElse(null);
+            if (relation == null || array.getValue().stream().anyMatch(path ->
+                    !containsField(relation.alias(), relation.children(), path, physicalField))) return false;
+        }
+        return true;
+    }
+
+    private static boolean containsField(String alias, List<ValidationNestRelations.Relation> relations,
+            List<String> path, BiPredicate<String, String> physicalField) {
+        if (path.size() == 1) {
+            String field = path.getFirst();
+            return physicalField.test(alias, field) && relations.stream().noneMatch(relation -> relation.outputPath()
+                    .filter(output -> output.equals(field) || output.startsWith(field + ".")).isPresent());
+        }
+        for (var relation : relations) {
+            if (relation.shape() != EmbedAs.OBJECT) continue;
+            var prefix = List.of(relation.outputPath().orElseThrow().split("\\.", -1));
+            if (path.size() > prefix.size() && path.subList(0, prefix.size()).equals(prefix)) {
+                return containsField(relation.alias(), relation.children(), path.subList(prefix.size(), path.size()), physicalField);
+            }
+        }
+        return false;
     }
 
     public ValidationPredicate.Result evaluate(ValidationValues.Row row, List<List<Object>> unavailable, Runnable guard) {
@@ -56,7 +84,7 @@ public record ValidationNestFilter(List<ValidationPredicate> predicates, Set<Str
     }
 
     private static void collect(String step, ValidationPredicate.Expr expression, Map<Integer, String> aliases,
-            Set<String> parent, Map<String, Set<String>> children, Set<String> sizes) {
+            Set<List<String>> parent, Map<String, Set<List<String>>> children, Set<String> sizes) {
         switch (expression) {
             case ValidationPredicate.Field field -> field(step, field.binding(), field.path(), aliases, parent, children);
             case ValidationPredicate.Present present -> field(step, present.binding(), present.path(), aliases, parent, children);
@@ -91,13 +119,12 @@ public record ValidationNestFilter(List<ValidationPredicate> predicates, Set<Str
     }
 
     private static void field(String step, int binding, List<String> path, Map<Integer, String> aliases,
-            Set<String> parent, Map<String, Set<String>> children) {
-        if (path.size() != 1) throw unsupported(step);
-        if (binding < 0) parent.add(path.getFirst());
+            Set<List<String>> parent, Map<String, Set<List<String>>> children) {
+        if (binding < 0) parent.add(path);
         else {
             String array = aliases.get(binding);
             if (array == null) throw unsupported(step);
-            children.get(array).add(path.getFirst());
+            children.get(array).add(path);
         }
     }
 

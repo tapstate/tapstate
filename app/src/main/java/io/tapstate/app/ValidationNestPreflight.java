@@ -112,12 +112,8 @@ final class ValidationNestPreflight {
         if (!declaration.filters().isEmpty()) {
             try {
                 var program = ValidationNestFilter.compile(declaration.filters(), ValidationOperatorProgram.LIMITS.predicate());
-                var children = plan.children();
-                if (children.size() != 1 || children.getFirst().shape() != EmbedAs.ARRAY
-                        || !children.getFirst().children().isEmpty()
-                        || !program.childFields().keySet().equals(java.util.Set.of(children.getFirst().outputPath().orElseThrow()))
-                        || !program.accepts(root.fields().stream().map(field -> field.name()).toList(),
-                                models.get(children.getFirst().alias()).fields().stream().map(field -> field.name()).toList())) {
+                if (!program.accepts(plan, (alias, name) ->
+                        models.get(alias).fields().stream().anyMatch(field -> field.name().equals(name)))) {
                     findings.add(unverified(node, "nest.filterFields"));
                 }
             } catch (TapstateException unsupported) {
@@ -142,6 +138,7 @@ final class ValidationNestPreflight {
             var steps = new ArrayList<>(parent);
             steps.add(child.treeSegment());
             var path = List.copyOf(steps);
+            contributions(child.embed(), path, models, method, result);
             var model = models.get(child.from());
             if (child.as() == EmbedAs.FLAT) {
                 var fields = model.fields().stream().map(field -> field.name()).toList();
@@ -152,13 +149,22 @@ final class ValidationNestPreflight {
                 var names = List.copyOf(child.rollupFields().keySet());
                 if (method != ValidationMethod.FULL_COLUMN) {
                     result.put(path, new ValidationNestTree.Contribution(names, List.of()));
-                    contributions(child.embed(), path, models, method, result);
                     continue;
                 }
                 var types = new LinkedHashMap<String, ValueType>();
                 model.fields().forEach(field -> types.put(field.name(), field.numericType() != null
                         && field.type() == io.tapstate.core.common.TapstateType.DECIMAL
                         ? ValueType.decimal(field.numericType().scale()) : ValueType.of(field.type())));
+                if (child.embed() != null) {
+                    for (var nested : child.embed()) {
+                        var nestedPath = new ArrayList<>(path);
+                        nestedPath.add(nested.treeSegment());
+                        var contribution = result.get(nestedPath);
+                        if (contribution != null) for (var spec : contribution.rollups()) {
+                            types.put(spec.field(), spec.resultType());
+                        }
+                    }
+                }
                 var scope = RollupScope.ofColumns(types, true);
                 var specs = new ArrayList<RollupSpec>();
                 for (var item : child.rollupFields().entrySet()) {
@@ -176,7 +182,6 @@ final class ValidationNestPreflight {
                 }
                 result.put(path, new ValidationNestTree.Contribution(names, specs));
             }
-            contributions(child.embed(), path, models, method, result);
         }
     }
 

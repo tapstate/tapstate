@@ -92,12 +92,7 @@ final class NativeValidationPdkRows implements NativeValidationFullJob.Plan {
             long branches=0;
             for(var branch:op.branches())branches=Math.addExact(branches,rowReadBytes(artifacts.get(branch.table().sourceId())));
             peak=Math.max(peak,branches);
-            var depths=new HashMap<String,Long>();
-            for(var relation:op.relations()){
-                long amount=Math.addExact(relation.parentId()==null?0:depths.get(relation.parentId()),rowReadBytes(artifacts.get(relation.source().sourceId())));
-                depths.put(relation.id(),amount);
-                peak=Math.max(peak,amount);
-            }
+            peak = Math.max(peak, relationReadBytes(op.relations(), artifacts));
         }
         growPaired(pairedBytes+peak+(trees.isEmpty()?0:16L*1024*1024));
     }
@@ -402,6 +397,18 @@ final class NativeValidationPdkRows implements NativeValidationFullJob.Plan {
             return ValidationRootReader.readOrderedDirect(observation, original.spec().method(), ordered, limits, active, content);
         }catch(RuntimeException failed){throw tableFailure(failed, ValidationTableFailure.Side.PAIR);}
         finally{consumers.decrementAndGet();releaseWorking();}
+    }
+
+    static long relationReadBytes(List<ValidationOperatorBinding.Relation> relations, Map<String, ConnectorRef> artifacts) {
+        long peak = 0;
+        var depths = new HashMap<String, Long>();
+        for (var relation : relations) {
+            long parent = relation.parentId() == null ? 0 : depths.get(relation.parentId());
+            long bytes = Math.addExact(parent, rowReadBytes(artifacts.get(relation.source().sourceId())));
+            depths.put(relation.id(), bytes);
+            peak = Math.max(peak, bytes);
+        }
+        return peak;
     }
 
     private void growPaired(long pairedBytes){

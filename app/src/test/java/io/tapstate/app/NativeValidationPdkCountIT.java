@@ -240,9 +240,23 @@ class NativeValidationPdkCountIT {
         verifyOperators(ValidationMethod.UNIQUE_KEY, true, null, NestFault.FILTER_DUPLICATE_MEMBER);
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.EnumSource(value = ValidationMethod.class, names = {"COUNT", "UNIQUE_KEY", "FULL_COLUMN"})
+    @Timeout(180)
+    void isolatedNestFilterReadsObjectFieldsWithinArrayMembers(ValidationMethod method) throws Exception {
+        verifyOperators(method, true, null, NestFault.FILTER_MEMBER_OBJECT);
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.EnumSource(value = ValidationMethod.class, names = {"COUNT", "UNIQUE_KEY", "FULL_COLUMN"})
+    @Timeout(180)
+    void isolatedNestRollupsUseTheirDescendantTotals(ValidationMethod method) throws Exception {
+        verifyOperators(method, true, null, NestFault.DESCENDANT_ROLLUP);
+    }
+
     private enum NestFault {
-        NONE, MISSING_MEMBER_KEY, WRONG_PARENT, ROLLUP, ARRAY_ROLLUP, FLAT, ROLLUP_OVERFLOW,
-        FILTER, FILTER_MISSING_MEMBER_VALUE, FILTER_DUPLICATE_MEMBER, FLAT_NESTED, FLAT_NESTED_MISSING_KEY, FLAT_NESTED_OBJECT
+        NONE, MISSING_MEMBER_KEY, WRONG_PARENT, ROLLUP, ARRAY_ROLLUP, DESCENDANT_ROLLUP, FLAT, ROLLUP_OVERFLOW,
+        FILTER, FILTER_MEMBER_OBJECT, FILTER_MISSING_MEMBER_VALUE, FILTER_DUPLICATE_MEMBER, FLAT_NESTED, FLAT_NESTED_MISSING_KEY, FLAT_NESTED_OBJECT
     }
 
     private static void verifyOperators(ValidationMethod method, boolean nested, String join) throws Exception {
@@ -256,16 +270,21 @@ class NativeValidationPdkCountIT {
         boolean flatObject = nestFault == NestFault.FLAT_NESTED_OBJECT;
         boolean flatNested = nestFault == NestFault.FLAT_NESTED || flatMissingKey || flatObject;
         boolean flat = nestFault == NestFault.FLAT || flatNested;
-        boolean arrayRollup = nestFault == NestFault.ARRAY_ROLLUP;
+        boolean descendantRollup = nestFault == NestFault.DESCENDANT_ROLLUP;
+        boolean arrayRollup = nestFault == NestFault.ARRAY_ROLLUP || descendantRollup;
         boolean overflow = nestFault == NestFault.ROLLUP_OVERFLOW;
         boolean filterMissingValue = nestFault == NestFault.FILTER_MISSING_MEMBER_VALUE;
         boolean filterDuplicate = nestFault == NestFault.FILTER_DUPLICATE_MEMBER;
-        boolean nestFilter = nestFault == NestFault.FILTER || filterMissingValue || filterDuplicate;
+        boolean filterMemberObject = nestFault == NestFault.FILTER_MEMBER_OBJECT;
+        boolean nestFilter = nestFault == NestFault.FILTER || filterMemberObject || filterMissingValue || filterDuplicate;
         boolean rollup = arrayRollup || nestFault == NestFault.ROLLUP || overflow;
         var firstItems = List.of(new Document("_id", 11L).append("order_id", 101L)
                         .append("amount", overflow ? Long.MAX_VALUE : 2L),
                 new Document("_id", 12L).append("order_id", 101L).append("amount", 3L));
         var secondItems = List.of(new Document("_id", 13L).append("order_id", 102L).append("amount", 7L));
+        var rollupParts = descendantRollup ? List.of(new Document("_id", 51L).append("item_id", 11L).append("amount", 2L),
+                new Document("_id", 52L).append("item_id", 11L).append("amount", 3L),
+                new Document("_id", 53L).append("item_id", 13L).append("amount", 7L)) : List.<Document>of();
         boolean expand="EXPAND".equals(join);
         boolean left="LEFT".equals(join);
         boolean fullUnion = "UNION_FULL".equals(join);
@@ -308,6 +327,11 @@ class NativeValidationPdkCountIT {
                         new Document("_id", 12L).append("order_id", 101L).append("amount", 2L).append("slot", 11L),
                         new Document("_id", 13L).append("order_id", 102L).append("amount", 1L).append("slot", 13L),
                         new Document("_id", 14L).append("order_id", 103L).append("amount", 7L).append("slot", 14L)));
+                if (filterMemberObject) f.raw.getDatabase(sourceDb).getCollection("parts").insertMany(List.of(
+                        new Document("_id", 111L).append("item_id", 11L).append("score", 5L),
+                        new Document("_id", 112L).append("item_id", 12L).append("score", 2L),
+                        new Document("_id", 113L).append("item_id", 13L).append("score", 1L),
+                        new Document("_id", 114L).append("item_id", 14L).append("score", 7L)));
                 if (filterDuplicate) f.raw.getDatabase(sourceDb).getCollection("items")
                         .insertOne(new Document("_id", 16L).append("order_id", 101L).append("amount", 1L).append("slot", 11L));
                 if (filterMissingValue) f.raw.getDatabase(sourceDb).getCollection("items")
@@ -329,6 +353,7 @@ class NativeValidationPdkCountIT {
                 var items = f.raw.getDatabase(sourceDb).getCollection("items");
                 items.insertMany(firstItems);
                 items.insertMany(secondItems);
+                if (descendantRollup) f.raw.getDatabase(sourceDb).getCollection("parts").insertMany(rollupParts);
             } else if (nested) {
                 var db=f.raw.getDatabase(sourceDb);
                 sourceRows.insertOne(new Document("_id",102L));
@@ -354,12 +379,17 @@ class NativeValidationPdkCountIT {
                 f.raw.getDatabase(database).getCollection("orders").insertMany(List.of(
                         new Document("_id",1L).append("price",999L),new Document("_id",2L).append("price",null)));
             } else if (nestFilter) {
+                var first = new Document("_id", 11L).append("order_id", 101L).append("amount", 1L).append("slot", 12L);
+                var second = new Document("_id", 12L).append("order_id", 101L).append("amount", 2L).append("slot", 11L);
+                var extra = new Document("_id", 13L).append("order_id", 102L).append("amount", 1L).append("slot", 13L);
+                if (filterMemberObject) {
+                    first.append("detail", new Document("_id", 111L).append("item_id", 11L).append("score", 5L));
+                    second.append("detail", new Document("_id", 112L).append("item_id", 12L).append("score", 2L));
+                    extra.append("detail", new Document("_id", 113L).append("item_id", 13L).append("score", 1L));
+                }
                 f.raw.getDatabase(database).getCollection("orders").insertMany(List.of(
-                        new Document("_id", 101L).append("items", List.of(
-                                new Document("_id", 12L).append("order_id", 101L).append("amount", 2L).append("slot", 11L),
-                                new Document("_id", 11L).append("order_id", 101L).append("amount", 1L).append("slot", 12L))),
-                        new Document("_id", 102L).append("items", List.of(
-                                new Document("_id", 13L).append("order_id", 102L).append("amount", 1L).append("slot", 13L)))));
+                        new Document("_id", 101L).append("items", List.of(second, first)),
+                        new Document("_id", 102L).append("items", List.of(extra))));
             } else if (flat) {
                 var order = new Document("_id", 102L).append("order_id", 102L).append("amount", flatNested ? 349L : 999L);
                 var blocked = new Document("_id", 103L).append("order_id", 103L).append("amount", 99L);
@@ -380,7 +410,12 @@ class NativeValidationPdkCountIT {
                 var first = new Document("_id", 101L).append("n", 2L).append("total", 5L);
                 var second = new Document("_id", 102L).append("n", 1L).append("total", 8L);
                 var empty = new Document("_id", 103L).append("n", 0L).append("total", null);
-                if (arrayRollup) {
+                if (descendantRollup) {
+                    first.append("items", List.of(new Document(firstItems.getLast()).append("line_total", 0L).append("parts", List.of()),
+                            new Document(firstItems.getFirst()).append("line_total", 5L).append("parts", rollupParts.subList(0, 2).reversed())));
+                    second.append("items", List.of(new Document(secondItems.getFirst()).append("line_total", 7L).append("parts", List.of(rollupParts.getLast()))));
+                    empty.append("items", List.of());
+                } else if (arrayRollup) {
                     first.append("items", firstItems.reversed());
                     second.append("items", secondItems);
                     empty.append("items", List.of());
@@ -461,14 +496,16 @@ class NativeValidationPdkCountIT {
                     transforms:
                       - id: assembled
                         type: nest
-                        from: { o: input.orders, i: input.items }
+                        from: { o: input.orders, i: input.items%s }
                         root:
                           from: o
                           key: [_id]
                           embed: [{ from: i, key: [_id], on: { order_id: _id }, as: array, path: items%s }]
-                      - { id: selected, from: assembled, type: filter, expr: 'after.items.exists(item, item.amount >= 5)' }
+                      - { id: selected, from: assembled, type: filter, expr: 'after.items.exists(item, item.%s >= 5)' }
                     serve: { from: selected, sync: [{ id: out, source: dest }] }
-                    """.formatted(filterDuplicate ? ", arrayKey: [slot]" : "") : flatNested ? """
+                    """.formatted(filterMemberObject ? ", p: input.parts" : "", filterDuplicate ? ", arrayKey: [slot]"
+                            : filterMemberObject ? ", embed: [{ from: p, key: [_id], on: { item_id: _id }, as: object, path: detail }]" : "",
+                            filterMemberObject ? "detail.score" : "amount") : flatNested ? """
                     version: tapstate/v1
                     kind: pipeline
                     id: flow
@@ -510,7 +547,7 @@ class NativeValidationPdkCountIT {
                     transforms:
                       - id: assembled
                         type: nest
-                        from: { o: input.orders, i: input.items }
+                        from: { o: input.orders, i: input.items%s }
                         root:
                           from: o
                           key: [_id]
@@ -519,9 +556,10 @@ class NativeValidationPdkCountIT {
                               key: [_id]
                               on: { order_id: _id }
                               %s
-                              rollup: { n: { count: true }, total: { sum: $amount, type: int64 } }
+                              rollup: { n: { count: true }, total: { sum: $%s, type: int64 } }%s
                     serve: { from: assembled, sync: [{ id: out, source: dest }] }
-                    """.formatted(arrayRollup ? "as: array\n          path: items\n          arrayKey: [_id]" : "as: rollup") : nested ? """
+                    """.formatted(descendantRollup ? ", p: input.parts" : "", arrayRollup ? "as: array\n          path: items\n          arrayKey: [_id]" : "as: rollup", descendantRollup ? "line_total" : "amount",
+                            descendantRollup ? "\n          embed: [{ from: p, key: [_id], on: { item_id: _id }, as: array, path: parts, rollup: { line_total: { sum: $amount, type: int64, default: 0 } } }]" : "") : nested ? """
                     version: tapstate/v1
                     kind: pipeline
                     id: flow
@@ -615,12 +653,18 @@ class NativeValidationPdkCountIT {
                     var binding = comparison.mappings().getFirst().operator();
                     assertThat(binding.source().strategy()).isEqualTo(ValidationOperatorBinding.Strategy.ORDERED_SCAN);
                     assertThat(binding.target().strategy()).isEqualTo(ValidationOperatorBinding.Strategy.NATIVE_COUNT);
+                    if (filterMemberObject)
+                        assertThat(NativeValidationOwnerReservations.executionBudget(new ValidationRunSpec(comparison, ValidationMode.FULL, method), 1).reads()).isEqualTo(3);
                 }
-                if (flat || rollup) {
+                if (flat || rollup && !count) {
                     var expected = flat ? ValidationOperatorBinding.Shape.FLAT
                             : arrayRollup ? ValidationOperatorBinding.Shape.ARRAY : ValidationOperatorBinding.Shape.GROUP;
                     var relations = comparison.mappings().getFirst().operator().relations();
-                    if (flatNested) {
+                    if (descendantRollup && !count) {
+                        assertThat(relations).extracting(ValidationOperatorBinding.Relation::shape)
+                                .containsExactly(ValidationOperatorBinding.Shape.ARRAY, ValidationOperatorBinding.Shape.ARRAY);
+                        assertThat(relations.getLast().parentId()).isEqualTo(relations.getFirst().id());
+                    } else if (flatNested) {
                         assertThat(relations).extracting(ValidationOperatorBinding.Relation::shape)
                                 .containsExactly(ValidationOperatorBinding.Shape.FLAT,
                                         flatObject ? ValidationOperatorBinding.Shape.OBJECT : ValidationOperatorBinding.Shape.ARRAY);
@@ -638,8 +682,9 @@ class NativeValidationPdkCountIT {
                 var start=new ValidationReportAdmission.Start(f.task,2,1,request.command().toString(),identity);
                 var reservation=f.owners.take(start);
                 if (nestFilter && count) {
-                    assertThat(reservation.dataEnvelope.connections()).isEqualTo(2);
-                    assertThat(reservation.dataEnvelope.reads()).isEqualTo(2);
+                    int expectedReaders = filterMemberObject ? 3 : 2;
+                    assertThat(reservation.dataEnvelope.connections()).isEqualTo(expectedReaders);
+                    assertThat(reservation.dataEnvelope.reads()).isEqualTo(expectedReaders);
                 }
                 var access=reservation.access();
                 runs.start(start,new NativeValidationFullJob(reservation,registry,f.member,f.process,runs,
@@ -667,12 +712,13 @@ class NativeValidationPdkCountIT {
                 if (count) {
                 assertThat(report.rootCount()).isZero();
                 assertThat(report.counts()).singleElement().satisfies(check -> {
-                    assertThat(check.sourceCount()).isEqualTo(nestFilter ? 2 : union || expand ? 3 : nested || join!=null?1:3);
-                    assertThat(check.targetCount()).isEqualTo(!nestFilter && (nested || replay) ? 1 : 2);
+                    assertThat(check.sourceCount()).isEqualTo(nestFilter ? 2 : union || expand || descendantRollup ? 3 : nested || join!=null?1:3);
+                    assertThat(check.targetCount()).isEqualTo(descendantRollup ? 3 : !nestFilter && (nested || replay) ? 1 : 2);
                 });
                 if (nestFilter) {
                     assertThat(businessReads(f, sourceDb, "orders")).isPositive();
                     assertThat(businessReads(f, sourceDb, "items")).isGreaterThanOrEqualTo(4);
+                    if (filterMemberObject) assertThat(businessReads(f, sourceDb, "parts")).isGreaterThanOrEqualTo(4);
                     assertThat(businessReads(f, database, "orders")).isPositive();
                 }
                 } else {
@@ -784,6 +830,8 @@ class NativeValidationPdkCountIT {
                                 assertThat(comparisonValue.get("target", Document.class).toJson()).contains("999");
                             } else if (nestFilter) {
                                 assertThat(difference).isEqualTo(root(differences, "orders", 101));
+                                assertThat(comparisonValue.get("source", Document.class).toJson()).contains("5");
+                                assertThat(comparisonValue.get("target", Document.class).toJson()).contains("1");
                                 var location = comparisonValue.get("finding", Document.class).get("location", Document.class);
                                 assertThat(location.getList("fieldPath", String.class)).containsExactly("amount");
                                 assertThat(location.get("scope", Document.class).getList("ancestors", Document.class))
@@ -829,6 +877,7 @@ class NativeValidationPdkCountIT {
             assertThat(f.member.getJet().getJobs()).isEmpty();
             assertThat(businessReads(f, source, "orders")).isZero();
             assertThat(businessReads(f, source, "items")).isZero();
+            assertThat(businessReads(f, source, "parts")).isZero();
             assertThat(businessReads(f, target, "orders")).isZero();
         }
         return f.resources.reserve(new ValidationLocalBudget.Amount(0, 0, 0, spare), 0);
