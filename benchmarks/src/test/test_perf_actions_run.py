@@ -58,12 +58,40 @@ class ActionsRunTest(unittest.TestCase):
         basic['event']='workflow_dispatch'
         self.assertEqual(actions_health.observations(now,[root],[],{},[basic])[0]['status'],'missing-basic')
 
+    def test_performance_lineage_uses_the_retry_enabled_read_and_keeps_404_semantics(self):
+        chain = actions_run.nightly_chain
+        repo = "example/repo"
+        suffix = "actions/runs/111/attempts/1"
+        url = f"https://api.github.com/repos/{repo}/{suffix}"
+        missing = HTTPError(url, 404, "Not found", None, None)
+        with patch.dict(os.environ, {"PERFORMANCE_GITHUB_READ_RETRY": "true"}), \
+                patch.object(baseline, "get_bytes", side_effect=[b'{"id":111}', missing]) as fetch, \
+                patch.object(chain.subprocess, "check_output", side_effect=AssertionError("One-shot read")):
+            self.assertEqual({"id": 111}, chain.api(repo, suffix))
+            with self.assertRaises(subprocess.CalledProcessError) as raised:
+                chain.api(repo, suffix)
+        self.assertTrue(chain.has_http_status(raised.exception, 404))
+        self.assertEqual([url, url], [call.args[0] for call in fetch.call_args_list])
+
     def test_run_inventory_reads_all_pages(self):
         page=[{'id':n} for n in range(100)]
         with patch.object(actions_watch,'api',side_effect=[{'workflow_runs':page},{'workflow_runs':[{'id':100}]}]) as query:
             runs=actions_watch.workflow_runs('o/r','workflows/test.yml/runs?per_page=100')
         self.assertEqual(len(runs),101)
         self.assertTrue(query.call_args.args[1].endswith('&page=2'))
+
+    def test_performance_registration_waits_for_ref_visibility_without_repeating_the_write(self):
+        control = actions_run.nightly_batch_control
+        name = control.PERFORMANCE_ALERTS + "/registered/111/1"
+        source_sha = "a" * 40
+        value = {"nightly": 12, "date": "2026-12-10"}
+        with patch.object(control.chain, "write_api", side_effect=[{"sha": "b" * 40}, {}]) as write, \
+                patch.object(control, "record", side_effect=[None, None, (value, source_sha)]) as read, \
+                patch.object(control, "sleep", create=True) as delay:
+            self.assertEqual((value, source_sha), control.publish("example/repo", name, value, source_sha))
+        self.assertEqual(2, write.call_count)
+        self.assertEqual(3, read.call_count)
+        self.assertEqual([1, 3], [call.args[0] for call in delay.call_args_list])
 
     def test_manual_inputs_map_to_the_shared_selector(self):
         self.assertEqual([], actions_run.selection("all"))
@@ -209,6 +237,62 @@ class ActionsRunTest(unittest.TestCase):
             text = actions_report.summary(result, "tapstate/tapstate")
             self.assertIn("copy.backlog.fixed-iud.standard@2", text)
             self.assertIn("--name performance-report-1", text)
+
+    def test_compact_batch_inputs_keep_raw_artifact_links(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            attempt = {"run_id": 111, "attempt": 1}
+            case_id = "nest.backlog.basic.standard"
+            case = {"id": case_id, "case_version": 2, "group": "nest", "mode": "backlog",
+                    "tags": [], "spec": "specs/nest-basic.json"}
+            identity = {"code_sha": "current"}
+            manifest = {"github_attempt": attempt, "identity": identity, "selected_ids": [case_id],
+                        "unallocated": [], "environment": "runner",
+                        "batches": [{"index": 0, "entries": [{"case": case, "repeats": 1}]}]}
+            manifest["manifest_sha256"] = catalog.digest(manifest)
+            runner.write_json(root / "run.json", {"github_attempt": attempt, "scope": "ids"})
+            runner.write_json(root / "manifest.json", manifest)
+            folder = root / "performance-report-batch-1-0"
+            raw_path = f"run/{case_id}/1/result.json"
+            (folder / "run").mkdir(parents=True)
+            row = {"run_id": "fixture", "case_id": case_id, "case_version": 2,
+                   "repeat": 1, "status": "failed", "reason": "retained per-repeat evidence"}
+            runner.write_json(folder / "run" / "report-summary.json", {
+                "raw_result_paths": [raw_path],
+                "identity": identity, "manifest_sha256": manifest["manifest_sha256"],
+                "batch": 0, "github_attempt": attempt, "process_exit": 0,
+                "run_id": "fixture", "results": [row],
+            })
+            result = actions_report.collect(root, root, attempt, {"prepare": "success", "measure": "failure"},
+                                            artifact_index={"performance-batch-1-0": {"id": 333}})
+            self.assertEqual([], result["errors"])
+            self.assertEqual(row["reason"], result["results"][0]["reason"])
+            self.assertEqual({"artifact": "performance-batch-1-0", "artifact_id": 333, "result_path": raw_path},
+                             result["results"][0]["evidence"])
+
+    def test_scheduled_report_requires_primary_comparisons_and_keeps_output_on_failure(self):
+        case = "filter.snapshot.basic.standard"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name, scheduled, complete, expected in (
+                    ("manual", False, False, 0), ("scheduled-gap", True, False, 1),
+                    ("scheduled-complete", True, True, 0)):
+                with self.subTest(name=name):
+                    output = root / name
+                    evidence = {"errors": [], "workflow": {"timing": {"nightly": {"run_id": 10}} if scheduled else {}},
+                                "results": [{"case_id": case, "status": "completed", "scale": "formal"}],
+                                "case_verdicts": {case: {}},
+                                "snapshot_coverage": {case: {"complete": complete}}}
+                    arguments = ["actions_report.py", "--inputs", str(root), "--artifacts", str(root),
+                                 "--output", str(output), "--defer-summary"]
+                    with patch.object(sys, "argv", arguments), patch.dict(os.environ, {
+                        "GITHUB_RUN_ID": "111", "GITHUB_RUN_ATTEMPT": "1", "GITHUB_REPOSITORY": "example/repo",
+                        "PERFORMANCE_JOB_RESULTS": '{"prepare":"success","measure":"success"}',
+                    }), patch.object(actions_report, "collect", return_value=evidence), \
+                            patch.object(actions_report, "summary", return_value="Report"):
+                        self.assertEqual(expected, actions_report.main())
+                    self.assertTrue((output / "report.json").is_file())
+                    self.assertTrue((output / "report.md").is_file())
 
     def test_missing_batch_evidence_keeps_distinct_upload_and_execution_failures(self):
         with tempfile.TemporaryDirectory() as directory:

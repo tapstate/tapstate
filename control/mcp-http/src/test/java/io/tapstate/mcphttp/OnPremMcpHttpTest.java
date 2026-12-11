@@ -51,6 +51,8 @@ class OnPremMcpHttpTest {
     private static final AtomicReference<Scope> LAST_BOUND_SCOPE = new AtomicReference<>();
     private static final AtomicReference<String> LAST_PATH = new AtomicReference<>();
     private static final AtomicReference<Object> LAST_BODY = new AtomicReference<>();
+    private static final AtomicReference<String> LAST_IF_MATCH = new AtomicReference<>();
+    private static final AtomicReference<Map<String, String>> LAST_EXTRA_HEADERS = new AtomicReference<>();
     private static final AtomicInteger PUT_COUNT = new AtomicInteger();
     private static final AtomicReference<CountDownLatch> CALL_ENTERED = new AtomicReference<>();
     private static final AtomicReference<CountDownLatch> CALL_RELEASE = new AtomicReference<>();
@@ -82,6 +84,8 @@ class OnPremMcpHttpTest {
         LAST_BOUND_SCOPE.set(null);
         LAST_PATH.set(null);
         LAST_BODY.set(null);
+        LAST_IF_MATCH.set(null);
+        LAST_EXTRA_HEADERS.set(null);
         PUT_COUNT.set(0);
         CALL_ENTERED.set(null);
         CALL_RELEASE.set(null);
@@ -126,18 +130,21 @@ class OnPremMcpHttpTest {
         assertThat(readTools).hasSize(23)
                 .contains("source_get", "source_schema", "source_list", "connector_list",
                         "pipeline_preview", "pipeline_status", "data_browser_find")
-                .doesNotContain("source_create", "source_update", "source_discover_schema",
+                .doesNotContain("source_create", "source_update", "source_delete", "source_discover_schema",
+                        "pipeline_delete", "pipeline_draft_delete",
                         "artifact_apply", "pipeline_start", "storage_status", "token_create");
 
-        // Write token lists 34 remote-safe read + write tools.
+        // Write token lists 37 remote-safe read + write tools.
         HttpResponse<String> writeList = post(
                 "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/list\"}",
                 WRITE_TOKEN, "2025-11-25", "application/json");
         assertThat(writeList.statusCode()).isEqualTo(200);
         List<String> writeTools = toolNames(writeList);
-        assertThat(writeTools).hasSize(34)
-                .contains("source_get", "source_create", "source_update", "source_schema",
-                        "source_discover_schema", "artifact_apply", "pipeline_preview", "pipeline_start")
+        assertThat(writeTools).hasSize(37)
+                .contains("source_get", "source_create", "source_update", "source_delete", "source_schema",
+                        "source_discover_schema", "artifact_apply", "pipeline_preview",
+                        "pipeline_start", "pipeline_stop", "pipeline_pause", "pipeline_resume",
+                        "pipeline_delete", "pipeline_draft_delete")
                 .doesNotContain("storage_status", "configuration_export", "token_create");
 
         // Admin token is clamped to WRITE and never sees admin or storage tools.
@@ -160,13 +167,57 @@ class OnPremMcpHttpTest {
         assertThat(LAST_PATH.get()).isEqualTo("/api/sources/orders/schema");
         assertThat(LAST_BOUND_SCOPE.get()).isEqualTo(Scope.READ);
 
-        // Read token calling write tool gets 403 insufficient_scope.
-        HttpResponse<String> forbiddenWrite = post(
-                "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"source_discover_schema\",\"arguments\":{\"id\":\"orders\"}}}",
-                READ_TOKEN, "2025-11-25", "application/json");
-        assertThat(forbiddenWrite.statusCode()).isEqualTo(403);
-        assertThat(forbiddenWrite.headers().firstValue("WWW-Authenticate"))
-                .contains("Bearer error=\"insufficient_scope\", scope=\"write\"");
+        // Read token calling write tools (including delete tools) gets 403 insufficient_scope.
+        for (String writeTool : List.of("source_discover_schema", "source_delete", "pipeline_delete", "pipeline_draft_delete")) {
+            HttpResponse<String> forbiddenWrite = post(
+                    "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\""
+                            + writeTool + "\",\"arguments\":{}}}",
+                    READ_TOKEN, "2025-11-25", "application/json");
+            assertThat(forbiddenWrite.statusCode()).as(writeTool).isEqualTo(403);
+            assertThat(forbiddenWrite.headers().firstValue("WWW-Authenticate"))
+                    .contains("Bearer error=\"insufficient_scope\", scope=\"write\"");
+        }
+
+        // Write token calling source_delete, pipeline_delete (with & without draft), and pipeline_draft_delete.
+        HttpResponse<String> srcDel = post(
+                "{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"tools/call\",\"params\":{\"name\":\"source_delete\","
+                        + "\"arguments\":{\"id\":\"orders\",\"expectedContentHash\":\"hash-1\"}}}",
+                WRITE_TOKEN, "2025-11-25", "application/json");
+        assertThat(srcDel.statusCode()).isEqualTo(200);
+        assertThat(json.readTree(srcDel.body()).path("result").path("structuredContent").path("deleted").asBoolean())
+                .isTrue();
+        assertThat(LAST_PATH.get()).isEqualTo("/api/sources/orders");
+        assertThat(LAST_IF_MATCH.get()).isEqualTo("hash-1");
+
+        HttpResponse<String> pipeDelNoDraft = post(
+                "{\"jsonrpc\":\"2.0\",\"id\":22,\"method\":\"tools/call\",\"params\":{\"name\":\"pipeline_delete\","
+                        + "\"arguments\":{\"id\":\"orders\",\"expectedContentHash\":\"hash-1\"}}}",
+                WRITE_TOKEN, "2025-11-25", "application/json");
+        assertThat(pipeDelNoDraft.statusCode()).isEqualTo(200);
+        assertThat(json.readTree(pipeDelNoDraft.body()).path("result").path("structuredContent")
+                .path("draftDeleted").asBoolean()).isFalse();
+        assertThat(LAST_PATH.get()).isEqualTo("/api/pipelines/orders");
+        assertThat(LAST_IF_MATCH.get()).isEqualTo("hash-1");
+        assertThat(LAST_EXTRA_HEADERS.get()).containsEntry("If-Draft-Match", "\"none\"");
+
+        HttpResponse<String> pipeDelWithDraft = post(
+                "{\"jsonrpc\":\"2.0\",\"id\":23,\"method\":\"tools/call\",\"params\":{\"name\":\"pipeline_delete\","
+                        + "\"arguments\":{\"id\":\"orders\",\"expectedContentHash\":\"hash-1\",\"expectedDraftRevision\":2}}}",
+                WRITE_TOKEN, "2025-11-25", "application/json");
+        assertThat(pipeDelWithDraft.statusCode()).isEqualTo(200);
+        assertThat(json.readTree(pipeDelWithDraft.body()).path("result").path("structuredContent")
+                .path("draftDeleted").asBoolean()).isTrue();
+        assertThat(LAST_EXTRA_HEADERS.get()).containsEntry("If-Draft-Match", "\"2\"");
+
+        HttpResponse<String> draftDel = post(
+                "{\"jsonrpc\":\"2.0\",\"id\":24,\"method\":\"tools/call\",\"params\":{\"name\":\"pipeline_draft_delete\","
+                        + "\"arguments\":{\"pipelineId\":\"orders\",\"expectedRevision\":3}}}",
+                WRITE_TOKEN, "2025-11-25", "application/json");
+        assertThat(draftDel.statusCode()).isEqualTo(200);
+        assertThat(json.readTree(draftDel.body()).path("result").path("structuredContent").path("kind").asString())
+                .isEqualTo("pipeline-draft");
+        assertThat(LAST_PATH.get()).isEqualTo("/api/pipelines/orders/draft");
+        assertThat(LAST_IF_MATCH.get()).isEqualTo("3");
 
         // Admin token calling write tool executes with clamped WRITE scope.
         HttpResponse<String> adminDiscover = post(
@@ -581,7 +632,15 @@ class OnPremMcpHttpTest {
 
                 @Override
                 public ControlResponse delete(String path, String expectedContentHash) {
-                    return handle(path, null);
+                    return delete(path, expectedContentHash, Map.of());
+                }
+
+                @Override
+                public ControlResponse delete(String path, String expectedContentHash, Map<String, String> extraHeaders) {
+                    LAST_IF_MATCH.set(expectedContentHash);
+                    LAST_EXTRA_HEADERS.set(extraHeaders == null ? Map.of() : Map.copyOf(extraHeaders));
+                    handle(path, null);
+                    return new ControlResponse.Success(204, null);
                 }
 
                 @Override

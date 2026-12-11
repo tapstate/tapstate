@@ -32,13 +32,19 @@ class OnPremMcpCatalogTest {
         });
 
         assertThat(tools.operations(false)).hasSize(23);
-        assertThat(tools.operations(true)).hasSize(34);
+        assertThat(tools.operations(true)).hasSize(37);
         assertThat(tools.supports("source_get")).isTrue();
         assertThat(tools.requiresWrite("source_get")).isFalse();
         assertThat(tools.supports("source_create")).isTrue();
         assertThat(tools.requiresWrite("source_create")).isTrue();
         assertThat(tools.supports("source_update")).isTrue();
         assertThat(tools.requiresWrite("source_update")).isTrue();
+        assertThat(tools.supports("source_delete")).isTrue();
+        assertThat(tools.requiresWrite("source_delete")).isTrue();
+        assertThat(tools.supports("pipeline_delete")).isTrue();
+        assertThat(tools.requiresWrite("pipeline_delete")).isTrue();
+        assertThat(tools.supports("pipeline_draft_delete")).isTrue();
+        assertThat(tools.requiresWrite("pipeline_draft_delete")).isTrue();
         assertThat(tools.supports("source_schema")).isTrue();
         assertThat(tools.requiresWrite("source_schema")).isFalse();
         assertThat(tools.supports("pipeline_preview")).isTrue();

@@ -746,7 +746,8 @@ final class ThreeLayerStorePort implements StorePort {
         var scopes = new ArrayList<PipelineIntentScope>();
         for (var entry : headers.entrySet()) {
             var header = entry.getValue();
-            if (includeIntents && header.recovering()) continue;
+            if (header.mapping().phase() != PipelineStateMapping.Phase.ACTIVE
+                    || (includeIntents && header.recovering())) continue;
             if (header.preparation().phase() == PipelinePreparation.Phase.COMPLETE) {
                 var scope = activeScope(entry.getKey(), header.mapping());
                 if (scope.equals(header.preparation().scope())) scopes.add(scope);
@@ -759,6 +760,12 @@ final class ThreeLayerStorePort implements StorePort {
             Map<String, MongoConfigurationDomain.PipelineDisplayHeader> headers, boolean includeIntents,
             Map<String, PipelineCatalogState> result) {
         headers.forEach((id, header) -> {
+            if (header.mapping().phase() == PipelineStateMapping.Phase.RETIRING) {
+                result.put(id, new PipelineCatalogState(Optional.empty(), header.desired(),
+                        header.intentFailure(), false, io.tapstate.core.lifecycle.PipelineState.STOPPED, null,
+                        false, null, true));
+                return;
+            }
             if (includeIntents && header.recovering()) return;
             if (header.preparation().phase() != PipelinePreparation.Phase.COMPLETE) {
                 result.put(id, new PipelineCatalogState(startFailure(id, header), header.desired(),

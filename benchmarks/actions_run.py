@@ -158,6 +158,8 @@ def prepare(args, event_name, event, attempt, run):
     inputs = (event.get("inputs") or {}) if upstream is None else {}
     scope = inputs.get("mode", "all")
     run_record = {"github_attempt": attempt, "scope": scope, "timing": timing}
+    if inputs.get("cdc_pacing_trace") in (True, "true"):
+        run_record["cdc_pacing_trace"] = True
     runner.write_json(output / "run.json", run_record)
     flags = selection(scope, inputs.get("group", ""), inputs.get("filters", ""), inputs.get("case_ids", ""))
     if upstream is not None:

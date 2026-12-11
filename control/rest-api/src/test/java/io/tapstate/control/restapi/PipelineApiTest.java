@@ -1685,8 +1685,15 @@ class PipelineApiTest {
                 projectedPipelineVerbs.add(verb.value());
                 var operation = registry.resolve(verb.value());
                 if (!cliExposed.contains(verb.value())) {
-                    assertThat(operation.exposure()).as(verb.value())
-                            .containsOnlyKeys(io.tapstate.control.core.Frontend.REST);
+                    if ("pipeline.delete".equals(verb.value())) {
+                        assertThat(operation.exposure()).as(verb.value())
+                                .containsOnlyKeys(
+                                        io.tapstate.control.core.Frontend.REST,
+                                        io.tapstate.control.core.Frontend.MCP);
+                    } else {
+                        assertThat(operation.exposure()).as(verb.value())
+                                .containsOnlyKeys(io.tapstate.control.core.Frontend.REST);
+                    }
                 }
             }
         });

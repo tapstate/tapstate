@@ -27,8 +27,8 @@ class McpToolCatalogTest {
             "data_browser_collections", "data_browser_find", "data_browser_stats");
 
     private static final List<String> WRITE_TOOLS = List.of(
-            "storage_test", "storage_setup_commit", "storage_setup_activate", "storage_recovery_plan", "storage_recovery_confirm", "configuration_export", "configuration_import_preflight", "configuration_import_commit", "source_create", "source_update", "source_discover_schema", "artifact_apply", "artifact_delete", "connection_test", "connection_discover_schema",
-            "pipeline_start", "pipeline_stop", "pipeline_pause", "pipeline_resume");
+            "storage_test", "storage_setup_commit", "storage_setup_activate", "storage_recovery_plan", "storage_recovery_confirm", "configuration_export", "configuration_import_preflight", "configuration_import_commit", "source_create", "source_update", "source_delete", "source_discover_schema", "artifact_apply", "artifact_delete", "connection_test", "connection_discover_schema",
+            "pipeline_delete", "pipeline_draft_delete", "pipeline_start", "pipeline_stop", "pipeline_pause", "pipeline_resume");
 
     /**
      * The read that supplies the removal's precondition has to be reachable without write access.
@@ -152,9 +152,9 @@ class McpToolCatalogTest {
     @Test
     void theDestructiveToolIsAbsentFromAReadOnlySession() {
         assertThat(McpToolCatalog.operations(false).stream().map(McpToolCatalog::toolName))
-                .doesNotContain("artifact_delete");
+                .doesNotContain("artifact_delete", "source_delete", "pipeline_delete", "pipeline_draft_delete");
         assertThat(McpToolCatalog.operations(true).stream().map(McpToolCatalog::toolName))
-                .contains("artifact_delete");
+                .contains("artifact_delete", "source_delete", "pipeline_delete", "pipeline_draft_delete");
     }
 
     /**
