@@ -42,7 +42,7 @@ final class MongoStartAdmissionSchema {
                 .find(session, new Document("_id", "config")).first());
     }
 
-    private static boolean enabled(Document schema) {
+    static boolean enabled(Document schema) {
         return baseVersion(schema) != schema.getInteger("installedVersion");
     }
 

@@ -24,11 +24,14 @@ import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 
 /** Exact capability evidence on the normal registration, discovery and startup paths. */
 @TapConnectorClass("cdc-capability-spec.json")
 public final class CdcCapabilityConnector implements TapConnector {
+    private final CountDownLatch stopped = new CountDownLatch(1);
     private volatile boolean running;
     private boolean heldReader;
     @Override
@@ -39,7 +42,8 @@ public final class CdcCapabilityConnector implements TapConnector {
             var capabilityFile = file(context, "capabilityFile");
             if (capabilityFile != null && Files.exists(capabilityFile)) mode = Files.readString(capabilityFile).strip();
             if ("TIMEOUT".equals(mode)) {
-                java.util.concurrent.TimeUnit.SECONDS.sleep(8);
+                // Keep the probe pending until the host cancels it or closes this connector.
+                if (!stopped.await(30, TimeUnit.SECONDS)) throw new AssertionError("timeout probe was not closed");
                 return new CdcEventCapabilitiesResult(1, Map.of(), Map.of());
             }
             var before = CdcBeforeImage.valueOf(mode);
@@ -110,6 +114,7 @@ public final class CdcCapabilityConnector implements TapConnector {
     @Override public void stop(TapConnectionContext context) {
         if (heldReader) System.setProperty(key(context) + ".teardown", "stopped");
         running = false;
+        stopped.countDown();
     }
 
     @Override

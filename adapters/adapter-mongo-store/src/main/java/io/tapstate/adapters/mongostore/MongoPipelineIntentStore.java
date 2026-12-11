@@ -762,7 +762,8 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
             // Read the original CACHE generation before committing the guarded CONFIG intent.
             verifyRetainedSources.run();
             ConfigurationVersion.advanceStart(session, versions, database, version.orElseThrow(), schema.orElse(null), snapshot);
-            writeIntent(session, scope, expected, desired, null, current.orElseThrow(), generation, true, analytics);
+            writeIntent(session, scope, expected, desired, null, current.orElseThrow(), generation, true, analytics,
+                    MongoStartAdmissionSchema.enabled(schema.orElse(null)));
             return MongoConfigurationDomain.RetainedStart.SAVED;
         });
     }
@@ -1158,7 +1159,8 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
                     && preparationPhase(scope, generation) == PipelinePreparation.Phase.COMPLETE) {
                 bindings.configurationArtifacts().requireClearingDependencies(session, artifact);
             }
-            writeIntent(session, scope, revision, desired, pending, current, generation, explicitStart, analytics);
+            writeIntent(session, scope, revision, desired, pending, current, generation, explicitStart, analytics,
+                    explicitStart && MongoStartAdmissionSchema.enabled(session, database));
             return ClearingStopWrite.SAVED;
         });
     }
@@ -1219,14 +1221,15 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
     }
 
     private void writeIntent(ClientSession session, PipelineIntentScope scope, long revision, DesiredState desired,
-            PipelinePreparationInputs pending, Document current, Document generation, boolean explicitStart, RunAnalytics analytics) {
+            PipelinePreparationInputs pending, Document current, Document generation, boolean explicitStart,
+            RunAnalytics analytics, boolean recordStartAdmission) {
         requireNoStopPermit(current);
         Document replacement = header(scope, revision + 1, desired == null);
         if (desired != null) replacement.append("targetState", desired.targetState().name()).append("revision", desired.revision())
                 .append("purgeState", desired.purgeState()).append("assemblyRevision", desired.assemblyRevision())
                 .append("reassemble", desired.reassemble()).append("rebuiltAtStateEpoch", desired.rebuiltAtStateEpoch());
         if (pending != null) replacement.append(PREPARATION, MongoPipelineSourcePreparations.encode(pending));
-        if (explicitStart && MongoStartAdmissionSchema.enabled(session, database)) {
+        if (recordStartAdmission) {
             replacement.append(MongoStartAdmission.FIELD, MongoStartAdmission.encode(StartAdmission.WAITING));
         }
         var attempt = nextRunAttempt(desired, current, generation, analytics);
