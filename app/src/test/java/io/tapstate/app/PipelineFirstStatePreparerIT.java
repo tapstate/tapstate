@@ -1197,9 +1197,14 @@ class PipelineFirstStatePreparerIT {
         });
     }
 
-    @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.ValueSource(strings={"unchanged","concurrent-start","pending-restart"})
-    void deletionAdmissionFencesConsumedRunningIntentAgainstConcurrentRestart(String mode) {
+    @Test
+    void deletionAdmissionFencesConsumedRunningIntentAgainstConcurrentRestart() {
+        for (String mode : List.of("unchanged", "concurrent-start", "pending-restart")) {
+            assertConsumedRunningAdmission(mode);
+        }
+    }
+
+    private void assertConsumedRunningAdmission(String mode) {
         withFixture(f -> {
             f.preparer(f.configuration,f.cache).prepare(f.scope);
             var run=f.cache.workloadClaims(f.business()).readPipeline(f.scope).orElseThrow().claim();
