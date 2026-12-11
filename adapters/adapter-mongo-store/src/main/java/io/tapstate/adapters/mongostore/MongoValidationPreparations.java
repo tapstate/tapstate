@@ -248,9 +248,14 @@ final class MongoValidationPreparations {
 
     static void beginRetirement(com.mongodb.client.ClientSession session, MongoDatabase database, String cluster,
             io.tapstate.spi.store.PipelineRetirementRequest original, UUID closingOperation) {
+        beginRetirement(session, database, cluster, original, closingOperation, null);
+    }
+
+    static void beginRetirement(com.mongodb.client.ClientSession session, MongoDatabase database, String cluster,
+            io.tapstate.spi.store.PipelineRetirementRequest original, UUID closingOperation, Document existingRow) {
         if (!validationEnabled(session, database, cluster)) return;
         var rows = SystemCollections.OPERATOR_GENERATIONS.on(database);
-        var row = rows.find(session, new Document("_id", original.scope().pipelineId())).first();
+        var row = existingRow != null ? existingRow : rows.find(session, new Document("_id", original.scope().pipelineId())).first();
         if (row == null || !(row.get("validationPreparation") instanceof Document value)) throw unreadable();
         var held = decode(value, cluster, original.scope().pipelineId());
         if (held.phase() == Phase.CLOSED) return;
@@ -262,8 +267,14 @@ final class MongoValidationPreparations {
     }
 
     static void requireRetired(com.mongodb.client.ClientSession session, MongoDatabase database, String cluster, String pipeline) {
+        requireRetired(session, database, cluster, pipeline, null);
+    }
+
+    static void requireRetired(com.mongodb.client.ClientSession session, MongoDatabase database, String cluster, String pipeline,
+            Document existingRow) {
         if (!validationEnabled(session, database, cluster)) return;
-        var row = SystemCollections.OPERATOR_GENERATIONS.on(database).find(session, new Document("_id", pipeline)).first();
+        var row = existingRow != null ? existingRow
+                : SystemCollections.OPERATOR_GENERATIONS.on(database).find(session, new Document("_id", pipeline)).first();
         if (row == null || !(row.get("validationPreparation") instanceof Document value) || decode(value, cluster, pipeline).phase() != Phase.CLOSED) throw fenced();
         if (SystemCollections.VALIDATION_TASKS.on(database).find(session, unfinishedReports(cluster, pipeline)).limit(1).first() != null) throw fenced();
     }

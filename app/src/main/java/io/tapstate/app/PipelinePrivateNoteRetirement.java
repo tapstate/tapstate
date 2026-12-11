@@ -170,8 +170,10 @@ final class PipelinePrivateNoteRetirement {
     /** Deletion has its own original lifecycle authority; a cache-only full never enters this path. */
     void delete(PipelineRetirementPreparation original,PipelineRetirements lifecycle,Runnable guard,Runnable local) {
         Objects.requireNonNull(original);Objects.requireNonNull(lifecycle);Objects.requireNonNull(guard);Objects.requireNonNull(local);
-        guard.run();lifecycle.requirePending(original);var request=original.request();
-        for(var retirement:notes.guardedBy(local).retirements(request.scope(),request.operationId())) {
+        guard.run();var request=original.request();
+        var pending=notes.guardedBy(local).retirements(request.scope(),request.operationId());
+        if(pending.isEmpty())return;
+        for(var retirement:pending) {
             lifecycle.requirePending(original);releaseOne(request.scope().clusterId(),retirement,guard,local);
         }
         lifecycle.requirePending(original);guard.run();

@@ -1420,6 +1420,42 @@ public final class MongoConfigurationDomain implements AutoCloseable {
         }
     }
 
+    /** Combined CONFIG snapshot for native deletion checks to avoid opening separate read transactions. */
+    public record PipelineDeletionSnapshot(
+            PipelineStateMapping mapping,
+            PipelinePreparation preparation,
+            Optional<PipelineIntentSnapshot> intent,
+            Optional<io.tapstate.core.model.Resource> artifact) {}
+
+    public PipelineDeletionSnapshot pipelineDeletionSnapshot(String pipelineId, boolean includeArtifact) {
+        Objects.requireNonNull(pipelineId, "pipelineId");
+        requireOpen();
+        return StoreIo.call(() -> {
+            var options = TransactionOptions.builder().readConcern(ReadConcern.SNAPSHOT)
+                    .writeConcern(WriteConcern.MAJORITY.withJournal(true)).build();
+            try (var session = connection.client().startSession()) {
+                return session.withTransaction(() -> {
+                    requireOpen();
+                    var db = connection.database();
+                    var pipelineRow = SystemCollections.PIPELINES.on(db).find(session, new Document("_id", pipelineId)).first();
+                    var mappingRow = SystemCollections.OPERATOR_GENERATIONS.on(db).find(session, new Document("_id", pipelineId)).first();
+                    if (pipelineRow == null && mappingRow == null) return null;
+                    var mapping = MongoPipelineStateMappings.decode(pipelineId, mappingRow);
+                    if ((mapping.phase() == PipelineStateMapping.Phase.RETIRED) != (pipelineRow == null)) {
+                        throw MongoPipelinePreparationFacts.unreadable(pipelineId);
+                    }
+                    var preparation = MongoPipelinePreparationFacts.decode(pipelineId, mappingRow, clusterId);
+                    var intentStore = new MongoPipelineIntentStore(connection.client(), db, clusterId, bindings);
+                    var intent = intentStore.loadInTransaction(session, pipelineId);
+                    var artifact = includeArtifact
+                            ? artifacts.getPipelineInTransaction(session, pipelineId)
+                            : Optional.<io.tapstate.core.model.Resource>empty();
+                    return new PipelineDeletionSnapshot(mapping, preparation, intent, artifact);
+                }, options);
+            }
+        });
+    }
+
     public PipelineStateMappings pipelineStates() {
         return pipelineStates;
     }
@@ -2472,13 +2508,13 @@ public final class MongoConfigurationDomain implements AutoCloseable {
     /** Bounded metadata retirement for an original native deletion. No production preparation or business IO. */
     public boolean retireValidation(io.tapstate.spi.store.PipelineRetirementPreparation original, MongoCacheDomain cache,
             io.tapstate.spi.store.WorkloadClaimFence node, Runnable local) {
-        Objects.requireNonNull(local).run(); requireOpen(); MongoPipelineRetirements.requireOriginalPending(original);
+        Objects.requireNonNull(local).run(); requireOpen();
         boolean enabled = StoreIo.call(() -> {
             var schema = SystemCollections.SCHEMA_MIGRATIONS.on(connection.database()).find(new Document("_id", "config")).first();
             if (!MongoValidationSchema.configurationHasValidation(connection.database(), schema)) return false;
             MongoValidationSchema.requireReady(connection.database(), true); return true;
         });
-        if (!enabled) return true;
+        if (!enabled) { MongoPipelineRetirements.requireOriginalPending(original); return true; }
         var preparation = validationPreparations().guardedBy(local); var closing = preparation.forRetirement(original);
         if (!preparation.closeReports(closing, 20)) return false;
         preparation.requireReportsClosed(closing); var state = closing.requireCurrent();

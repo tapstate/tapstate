@@ -283,17 +283,7 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
 
     /** Reads one pipeline and checks sibling artifact collections for cross-kind ID collisions in one snapshot query. */
     Optional<Resource> getPipelineInTransaction(ClientSession session, String id) {
-        if (!MongoBindingReadFacts.supported(client)) return getInTransaction(session, id);
-        var ids = List.of(id);
-        var stages = MongoStartConfigRead.root();
-        MongoStartConfigRead.addArtifacts(stages, ids);
-        var captured = MongoStartConfigRead.snapshot(database, session, stages);
-        var rows = MongoStartConfigRead.artifacts(captured, ids);
-        if (rows.isEmpty()) return getInTransaction(session, id);
-        var found = rows.orElseThrow();
-        if (found.isEmpty()) return Optional.empty();
-        if (found.size() != 1) return getInTransaction(session, id);
-        return Optional.of(decode(found.getFirst()));
+        return Optional.ofNullable(findForRead(session, id)).map(this::decode);
     }
 
     /** Materialize Pipeline and physical Source definitions under their published identities in one transaction. */

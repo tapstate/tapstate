@@ -1213,17 +1213,28 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
     }
 
     void requirePermitFreeIntent(ClientSession session, String pipelineId, PipelineIntentSnapshot expected) {
-        var row = intents.find(session, new Document("_id", pipelineId)).first();
-        requireNoStopPermit(row);
-        if (expected != null && (row == null || !expected.equals(decodeCurrent(session, row)))) throw fenced();
+        requirePermitFreeIntent(session, pipelineId, expected, null);
     }
 
-    void retire(ClientSession session,PipelineIntentScope original) {
-        var held=loadInTransaction(session,original.pipelineId());if(held.isEmpty())return;
-        var prior=held.orElseThrow();if(!prior.scope().equals(original) || prior.intentRevision()>=Long.MAX_VALUE-1)throw fenced();
-        if(prior.deleted())return;
-        if(intents.replaceOne(session,withoutStopPermit(original.pipelineId(), prior.intentRevision()),
-                header(original,prior.intentRevision()+1,true)).getMatchedCount()!=1)throw fenced();
+    void requirePermitFreeIntent(ClientSession session, String pipelineId, PipelineIntentSnapshot expected,
+            CachePreparation checkedCache) {
+        var row = intents.find(session, new Document("_id", pipelineId)).first();
+        requireNoStopPermit(row);
+        if (expected != null && (row == null || !expected.equals(decodeCurrent(session, row, checkedCache)))) throw fenced();
+    }
+
+    void retire(ClientSession session, PipelineIntentScope original) {
+        retire(session, original, null);
+    }
+
+    void retire(ClientSession session, PipelineIntentScope original, CachePreparation checkedCache) {
+        var held = loadInTransaction(session, original.pipelineId(), checkedCache);
+        if (held.isEmpty()) return;
+        var prior = held.orElseThrow();
+        if (!prior.scope().equals(original) || prior.intentRevision() >= Long.MAX_VALUE - 1) throw fenced();
+        if (prior.deleted()) return;
+        if (intents.replaceOne(session, withoutStopPermit(original.pipelineId(), prior.intentRevision()),
+                header(original, prior.intentRevision() + 1, true)).getMatchedCount() != 1) throw fenced();
     }
 
     /** Only the original controlled rebuild transaction may re-scope and consume an already carried-out command. */
@@ -1268,7 +1279,7 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
     }
 
     private boolean matchesCurrentCache(ClientSession session, PipelineIntentScope expected) {
-        return bindings.cachePreparationForTransaction(session).filter(value -> sameCache(value, expected)).isPresent();
+        return bindings.admittedCachePreparation(session).filter(value -> sameCache(value, expected)).isPresent();
     }
     private static boolean sameCache(io.tapstate.spi.store.CachePreparation preparation, PipelineIntentScope expected) {
         var current = preparation.businessScope();
