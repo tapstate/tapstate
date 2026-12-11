@@ -111,10 +111,10 @@ public final class ValidationNestTree {
     private final RootStages rootStages;
 
     /** Root relationship stages share one physical root. A map applies only to final root values. */
-    public record RootStages(int firstChildren, Optional<ValidationStaticMap> outputMap) {
+    public record RootStages(int firstChildren, Optional<ValidationStaticMap> outputMap, long prefixBytes) {
         public RootStages {
             Objects.requireNonNull(outputMap, "outputMap");
-            if (firstChildren < 0) throw invalid("rootStages");
+            if (firstChildren < 0 || prefixBytes < 0) throw invalid("rootStages");
         }
     }
 
@@ -127,7 +127,7 @@ public final class ValidationNestTree {
     public ValidationNestTree(ValidationNestObjectProjection.Scope scope, ValidationNestRelations.Plan plan,
             ValidationNestObjectProjection.RootKeys rootKeys, Map<List<String>, Binding> bindings, Limits limits,
             Set<String> containers, BiPredicate<String, String> compatible, Optional<ValidationFieldCheck.GeneratedId> generatedId) {
-        this(scope, plan, rootKeys, bindings, limits, containers, compatible, generatedId, Map.of(), Optional.empty(), new RollupFold.Validation(), new RootStages(0, Optional.empty()));
+        this(scope, plan, rootKeys, bindings, limits, containers, compatible, generatedId, Map.of(), Optional.empty(), new RollupFold.Validation(), new RootStages(0, Optional.empty(), 0));
     }
 
     public static ValidationNestTree forFull(ValidationNestObjectProjection.Scope scope, ValidationNestRelations.Plan plan,
@@ -144,7 +144,7 @@ public final class ValidationNestTree {
         var rollups = new RollupFold.Validation();
         contributions.values().forEach(contribution -> contribution.rollups().forEach(rollups::prepare));
         return forFull(scope, plan, rootKeys, bindings, limits, containers, compatible, generatedId, contributions, filter,
-                rollups, new RootStages(0, Optional.empty()));
+                rollups, new RootStages(0, Optional.empty(), 0));
     }
 
     public static ValidationNestTree forFull(ValidationNestObjectProjection.Scope scope, ValidationNestRelations.Plan plan,
@@ -214,7 +214,7 @@ public final class ValidationNestTree {
             var nodes = new IdentityHashMap<ValidationValues.Row, Node>();
             return ValidationRootReader.read(root, method, session.query(sourceQuery, true), session.query(targetQuery, false),
                     new ValidationRelationRows.Limits(limits.bytes(), limits.row()), limits.result(), clock, requireAuthorized, raw -> {
-                        session.budget.row(root); session.budget.reserve(raw.accountedBytes());
+                        session.budget.row(root); session.budget.reserve(raw.accountedBytes() + rootStages.prefixBytes());
                         var classified = session.classify(rootRule, new ValidationNestScope(root), sourceQuery.readId(), raw);
                         if (classified.source().row().disposition() != ValidationRelationRows.Disposition.INCLUDED) return classified.source();
                         var physical = classified.source().row().physical().orElseThrow(() -> invalid("rootPhysicalIdentity"));
@@ -251,10 +251,13 @@ public final class ValidationNestTree {
         var session = new Session(root, sourceReadId, clock, guard, ValidationMethod.COUNT);
         try {
             session.budget.row(root);
-            session.budget.reserve(raw.accountedBytes());
+            session.budget.reserve(raw.accountedBytes() + rootStages.prefixBytes());
             var scope = new ValidationNestScope(root);
             var classified = session.classify(source, scope, sourceReadId, raw);
             var physical = classified.source().row().physical().orElseThrow(() -> invalid("rootPhysicalIdentity"));
+            if (classified.source().row().disposition() == ValidationRelationRows.Disposition.EXCLUDED) return false;
+            if (classified.source().row().disposition() == ValidationRelationRows.Disposition.INDETERMINATE)
+                throw new TapstateException(ValidationError.READ_FAILED, Map.of("table", physical.table()), null);
             var node = session.rootNode(scope, new SampledSide(physical, raw, sourceReadId), classified.projection());
             return switch (session.source(node, filter).row().disposition()) {
                 case INCLUDED -> true;

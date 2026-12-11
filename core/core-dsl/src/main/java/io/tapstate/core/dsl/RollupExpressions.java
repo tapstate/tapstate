@@ -8,6 +8,8 @@ import dev.cel.common.CelValidationException;
 import dev.cel.common.CelValidationResult;
 import dev.cel.common.ast.CelExpr;
 import dev.cel.common.navigation.CelNavigableAst;
+import dev.cel.common.navigation.CelNavigableExpr;
+import dev.cel.common.ast.CelConstant;
 import dev.cel.common.types.CelType;
 import dev.cel.common.types.CelTypeProvider;
 import dev.cel.common.types.ListType;
@@ -129,7 +131,10 @@ public final class RollupExpressions {
                     : scope.referenceObjects().containsKey(path.getFirst())
                             ? scope.referenceObjects().get(path.getFirst()).columns().get(path.getLast()) : null;
             boolean bare = node.expr().equals(ast.getExpr()) && path.size() == 1 && !node.expr().select().testOnly();
-            if (type == null || !bare && !type.numeric() && type.type() != TapstateType.BOOLEAN) throw validationUnsupported(field);
+            boolean text = textEquality(node);
+            if (type == null || text && type.type() != TapstateType.STRING
+                    || !text && !bare && !type.numeric() && type.type() != TapstateType.BOOLEAN)
+                throw validationUnsupported(field);
             paths.add(path);
         }
         return Set.copyOf(paths);
@@ -149,6 +154,7 @@ public final class RollupExpressions {
             boolean valid = switch (node.getKind()) {
                 case CONSTANT -> switch (expr.constant().getKind()) {
                     case INT64_VALUE, UINT64_VALUE, DOUBLE_VALUE, BOOLEAN_VALUE, NULL_VALUE -> true;
+                    case STRING_VALUE -> textEquality(node);
                     default -> false;
                 };
                 case IDENT -> expr.ident().name().equals(ROW) && node.parent()
@@ -170,11 +176,22 @@ public final class RollupExpressions {
                 Map.of("node", field, "field", field, "rule", "nest.rollupExpression"), null);
     }
 
-    static List<List<String>> validationValuePaths(CelAbstractSyntaxTree ast) {
+    private static boolean textEquality(CelNavigableExpr node) {
+        var parent = node.parent().filter(value -> value.getKind() == CelExpr.ExprKind.Kind.CALL);
+        if (parent.isEmpty()) return false;
+        var comparison = parent.orElseThrow().expr().call();
+        return (comparison.function().equals("_==_") || comparison.function().equals("_!=_"))
+                && comparison.args().stream().anyMatch(arg -> arg.getKind() == CelExpr.ExprKind.Kind.CONSTANT
+                        && arg.constant().getKind() == CelConstant.Kind.STRING_VALUE);
+    }
+
+    record ValidationValue(List<String> path, boolean text) {}
+
+    static List<ValidationValue> validationValuePaths(CelAbstractSyntaxTree ast) {
         return CelNavigableAst.fromAst(ast).getRoot().allNodes()
                 .filter(node -> node.getKind() == CelExpr.ExprKind.Kind.SELECT && !node.expr().select().testOnly()
                         && node.parent().filter(parent -> parent.getKind() == CelExpr.ExprKind.Kind.SELECT).isEmpty())
-                .map(node -> readPath(node.expr())).distinct().toList();
+                .map(node -> new ValidationValue(readPath(node.expr()), textEquality(node))).distinct().toList();
     }
 
     static TapstateException validationLimit() {

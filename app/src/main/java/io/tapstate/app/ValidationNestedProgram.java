@@ -22,6 +22,7 @@ final class ValidationNestedProgram {
     private final ValidationTaskSpec.Mapping mapping;
     private final ValidationStaticMap identity;
     private final Optional<ValidationNestFilter> filter;
+    private final Optional<ValidationLinearRules> prefix;
     private final RollupFold.Validation rollups;
     private final ValidationNestTree.RootStages rootStages;
     private final Map<List<String>, ValidationNestTree.Contribution> contributions;
@@ -42,8 +43,12 @@ final class ValidationNestedProgram {
         }
         var declaration = ValidationNestPreflight.declare(saved.mapping(mapping.mappingId()),mapping,saved.artifacts())
                 .orElseThrow(ValidationNestedProgram::invalid);
+        prefix = declaration.prefix().isEmpty() ? Optional.empty()
+                : Optional.of(ValidationLinearRules.compile(mapping.outputId(), declaration.prefix(), ValidationOperatorProgram.LIMITS));
+        long prefixBytes = prefix.map(program -> program.retainedBytes() + 5L * ROW.bytes()).orElse(0L);
         rootStages = new ValidationNestTree.RootStages(declaration.firstStageChildren(),
-                declaration.outputMap().map(step -> ValidationStaticMap.compile(step.id(), (TransformBody.MapProjection) step.body(), ROW)));
+                declaration.outputMap().map(step -> ValidationStaticMap.compile(step.id(), (TransformBody.MapProjection) step.body(), ROW)),
+                prefixBytes);
         filter = declaration.filters().isEmpty() ? Optional.empty()
                 : Optional.of(ValidationNestFilter.compile(declaration.filters(), ValidationOperatorProgram.LIMITS.predicate()));
         var metadata = new HashMap<String,ValidationNestRelations.Metadata>();
@@ -77,7 +82,7 @@ final class ValidationNestedProgram {
         var source = key(mapping.operator().source().physicalKey());
         var target = key(mapping.operator().target().physicalKey());
         var tree = tree(root.run(), source, open, generated);
-        return tree.readOrdered(root, pair, method, clock, guard, (context,raw) -> row(mapping.source(), source, raw),
+        return tree.readOrdered(root, pair, method, clock, guard, (context, raw) -> rootRow(context, source, raw, guard),
                 raw -> new ValidationRootReader.Target(raw, physical(mapping.target(), target, raw)));
     }
 
@@ -90,7 +95,7 @@ final class ValidationNestedProgram {
             var observation = new ValidationObservation(run,
                     new ValidationRoot(mapping.mappingId(), mapping.outputId(), physical.actualKey(), List.of()), 1);
             return tree.countParticipation(observation, sourceReadId, raw, clock, guard,
-                    (context,parent) -> row(mapping.source(), source, parent)) ? 1 : 0;
+                    (context, parent) -> rootRow(context, source, parent, guard)) ? 1 : 0;
         };
     }
 
@@ -124,6 +129,17 @@ final class ValidationNestedProgram {
                     (context,raw)->row(relation.source(),physical,raw),array,flatKey));
             bind(child.children(),bindings,open);
         }
+    }
+
+    private ValidationNestTree.Row rootRow(ValidationNestTree.Context context, ValidationKeyBinding binding,
+            ValidationValues.Row raw, Runnable guard) {
+        if (prefix.isEmpty()) return row(mapping.source(), binding, raw);
+        var identity = new ValidationLinearRules.Identity(context.root().run(), mapping.mappingId(), mapping.outputId(), binding, binding);
+        var classified = prefix.orElseThrow().classify(raw, physical(mapping.source(), binding, raw),
+                context.root(), identity, guard);
+        var projected = this.identity.apply(classified.row().working(), List.of());
+        var side = new ValidationRelationReader.Evaluation(classified.row().disposition(), projected.row(), classified.row().physical());
+        return new ValidationNestTree.Row(new ValidationRootReader.Source(side, classified.uncertainty(), classified.evidence()), projected);
     }
 
     private ValidationNestTree.Row row(ValidationTaskSpec.Table table,ValidationKeyBinding binding,ValidationValues.Row raw) {

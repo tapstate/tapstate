@@ -86,7 +86,7 @@ final class ValidationSelectedDeclarations {
     }
     private static void requireOutputRoot(ValidationDeclarations.Inspection output, Choice choice, ArtifactStore artifacts) {
         var route = nestRoute(output);
-        var step = route.isEmpty() ? singleOperator(output).orElse(null) : route.getFirst();
+        var step = route.isEmpty() ? singleOperator(output).orElse(null) : route.get(nestStart(route));
         if (step == null) return;
         String alias;
         if (step.body() instanceof TransformBody.Nest nest) {
@@ -98,7 +98,9 @@ final class ValidationSelectedDeclarations {
                 return;
             }
         } else return;
-        var root = physicalAliases(output, step, route.isEmpty() ? List.of(step) : route, artifacts).map(tables -> tables.get(alias)).orElse(null);
+        var inputs = route.isEmpty() ? physicalAliases(output, step, List.of(step), artifacts)
+                : nestPhysicalAliases(output, step, route, artifacts);
+        var root = inputs.map(tables -> tables.get(alias)).orElse(null);
         if (root != null && (!root.sourceId().equals(choice.sourceId()) || !root.table().equals(choice.table())))
             throw invalid("sourceTableScope");
     }
@@ -107,17 +109,49 @@ final class ValidationSelectedDeclarations {
         if (output.view() != null || !output.pending().isEmpty()) return List.of();
         var steps = output.routes().stream().map(ValidationDeclarations.Route::steps)
                 .max(Comparator.comparingInt(List::size)).orElse(List.of());
-        if (steps.isEmpty() || !(steps.getFirst().body() instanceof TransformBody.Nest)
-                || steps.size() != output.steps().size()) return List.of();
-        boolean chained = steps.size() > 1 && steps.get(1).body() instanceof TransformBody.Nest;
-        if (steps.getLast().body() instanceof TransformBody.MapProjection map
-                && map.fields().values().stream().anyMatch(FieldRule.Computed.class::isInstance)) return List.of();
-        int end = steps.getLast().body() instanceof TransformBody.MapProjection ? steps.size() - 1 : steps.size();
-        if (steps.subList(chained ? 2 : 1, end).stream().anyMatch(step -> !(step.body() instanceof TransformBody.Filter)))
+        int start = nestStart(steps);
+        if (start < 0 || steps.size() != output.steps().size()) return List.of();
+        if (steps.subList(0, start).stream().anyMatch(step -> !staticMap(step) && !(step.body() instanceof TransformBody.Filter)))
             return List.of();
-        if (output.routes().stream().anyMatch(route -> !steps.equals(route.steps())
-                && !(chained && steps.subList(1, steps.size()).equals(route.steps())))) return List.of();
+        boolean chained = steps.size() > start + 1 && steps.get(start + 1).body() instanceof TransformBody.Nest;
+        if (chained && start != 0) return List.of();
+        int end = steps.getLast().body() instanceof TransformBody.MapProjection ? steps.size() - 1 : steps.size();
+        if (end < steps.size() && !staticMap(steps.getLast())) return List.of();
+        if (steps.subList(start + (chained ? 2 : 1), end).stream().anyMatch(step -> !(step.body() instanceof TransformBody.Filter)))
+            return List.of();
+        var childRoute = steps.subList(chained ? 1 : start, steps.size());
+        if (output.routes().stream().anyMatch(route -> !steps.equals(route.steps()) && !childRoute.equals(route.steps())))
+            return List.of();
         return steps;
+    }
+
+    static int nestStart(List<Step.Inline> steps) {
+        for (int i = 0; i < steps.size(); i++) if (steps.get(i).body() instanceof TransformBody.Nest) return i;
+        return -1;
+    }
+
+    private static boolean staticMap(Step.Inline step) {
+        return step.body() instanceof TransformBody.MapProjection map && map.softDelete() == null
+                && map.fields().values().stream().noneMatch(FieldRule.Computed.class::isInstance);
+    }
+
+    static Optional<Map<String, ValidationTaskSpec.Table>> nestPhysicalAliases(ValidationDeclarations.Inspection output,
+            Step.Inline nest, List<Step.Inline> route, ArtifactStore artifacts) {
+        int start = nestStart(route);
+        if (start == 0) return physicalAliases(output, nest, route, artifacts);
+        if (!(nest.from() instanceof FromClause.Aliases aliases)) return Optional.empty();
+        String root = ((TransformBody.Nest) nest.body()).root().from();
+        if (!FromRef.literal(route.get(start - 1).id()).equals(aliases.aliases().get(root))) return Optional.empty();
+        var physicalRoots = output.routes().stream().filter(candidate -> candidate.steps().equals(route)).distinct().toList();
+        if (physicalRoots.size() != 1) return Optional.empty();
+        var rootTable = physicalAliases(output, Map.of(root, physicalRoots.getFirst().selector()), route, artifacts);
+        var childAliases = new LinkedHashMap<>(aliases.aliases());
+        childAliases.remove(root);
+        var related = physicalAliases(output, childAliases, route.subList(start, route.size()), artifacts);
+        if (rootTable.isEmpty() || related.isEmpty()) return Optional.empty();
+        var inputs = new LinkedHashMap<>(rootTable.orElseThrow());
+        inputs.putAll(related.orElseThrow());
+        return Optional.of(inputs);
     }
 
     static Optional<Step.Inline> singleOperator(ValidationDeclarations.Inspection output) {

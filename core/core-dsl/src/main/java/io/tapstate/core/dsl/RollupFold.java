@@ -65,7 +65,7 @@ public final class RollupFold {
     public static final class Validation {
         private static final int MAX_PROGRAMS = 128;
         private record Expression(String text, boolean predicate) {}
-        private record Prepared(CelRuntime.Program program, List<List<String>> inputs) {}
+        private record Prepared(CelRuntime.Program program, List<RollupExpressions.ValidationValue> inputs) {}
         private final Map<Expression, Prepared> programs = new HashMap<>();
 
         public static void requireProgramLimit(Stream<RollupSpec> specs) {
@@ -104,7 +104,7 @@ public final class RollupFold {
                 operations.accept(64);
                 String column = bareColumn(expr);
                 var value = column != null && !predicate ? row.get(column)
-                        : evaluateBounded(spec, expr, predicate, row, name);
+                        : evaluateBounded(spec, expr, predicate, row, name, operations);
                 authorized.run();
                 return value;
             }, authorized);
@@ -112,14 +112,18 @@ public final class RollupFold {
             return result;
         }
 
-        private Object evaluateBounded(RollupSpec spec, String expression, boolean predicate, Map<String, Object> row, String root) {
+        private Object evaluateBounded(RollupSpec spec, String expression, boolean predicate, Map<String, Object> row,
+                String root, LongConsumer operations) {
             var prepared = programs.get(new Expression(expression, predicate));
             for (var input : prepared.inputs()) {
-                Object value = row.get(input.getFirst());
-                if (input.size() == 2) value = value instanceof Map<?, ?> nested ? nested.get(input.getLast()) : null;
-                if (value != null && !(value instanceof Number) && !(value instanceof Boolean)) {
+                Object value = row.get(input.path().getFirst());
+                if (input.path().size() == 2) value = value instanceof Map<?, ?> nested ? nested.get(input.path().getLast()) : null;
+                if (value == null) continue;
+                if (input.text() && value instanceof String text) {
+                    operations.accept(1L + text.length());
+                } else if (input.text() || !(value instanceof Number) && !(value instanceof Boolean)) {
                     throw new TapstateException(RollupError.EVALUATION_FAILED, Map.of("field", spec.field(), "root", root,
-                            "expression", expression, "reason", "validation expression requires a numeric or boolean value"), null);
+                            "expression", expression, "reason", "validation expression input has an incompatible type"), null);
                 }
             }
             return evaluateProgram(prepared.program(), spec, expression, row, root);

@@ -91,7 +91,6 @@ public final class ValidationLinearRules {
         if (!declarations.pending().isEmpty() || declarations.routes().size() != 1)
             throw unsupported(declarations.output().id(), "from", "linear.single-resolved-route-required");
         List<Step.Inline> steps = declarations.routes().getFirst().steps();
-        if (steps.size() > limits.maxSteps()) throw limit("steps");
         var restrictions = ValidationStaticRestrictions.inspect(declarations, ValidationStaticRestrictions.Limits.defaults());
         for (var reason : restrictions.reasons()) {
             if (reason.kind() == ValidationStaticRestrictions.Kind.UNSUPPORTED) {
@@ -104,7 +103,12 @@ public final class ValidationLinearRules {
                 throw unsupported(reason.node(), reason.fieldPath().getLast(), rule);
             }
         }
-        long bytes = 256L + 2L * declarations.output().id().length();
+        return compile(declarations.output().id(), steps, limits);
+    }
+
+    static ValidationLinearRules compile(String output, List<Step.Inline> steps, Limits limits) {
+        if (steps.size() > limits.maxSteps()) throw limit("steps");
+        long bytes = 256L + 2L * output.length();
         if (bytes > limits.programBytes()) throw limit("programBytes");
         var operations = new ArrayList<Operation>();
         for (Step.Inline step : steps) {
@@ -127,7 +131,7 @@ public final class ValidationLinearRules {
             bytes += operationBytes;
             operations.add(operation);
         }
-        return new ValidationLinearRules(operations, limits, bytes, declarations.output().id());
+        return new ValidationLinearRules(operations, limits, bytes, output);
     }
 
     public long retainedBytes() { return retainedBytes; }

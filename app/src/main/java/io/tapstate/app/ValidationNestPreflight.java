@@ -42,7 +42,8 @@ import java.util.Set;
 /** Resolves plain physical Nest inputs and checks each source-side relationship independently. */
 final class ValidationNestPreflight {
     record Declaration(Step.Inline step, NestRoot root, Map<String, ValidationTaskSpec.Table> inputs,
-                       List<Step.Inline> filters, Optional<Step.Inline> outputMap, int firstStageChildren) {}
+                       List<Step.Inline> prefix, List<Step.Inline> filters, Optional<Step.Inline> outputMap,
+                       int firstStageChildren) {}
 
     record Inspection(ValidationRelationEvidence evidence, Map<List<String>, ValidationNestTree.Contribution> contributions) {}
 
@@ -56,17 +57,19 @@ final class ValidationNestPreflight {
             ValidationTaskSpec.Mapping mapping, ArtifactStore artifacts) {
         var route = ValidationSelectedDeclarations.nestRoute(output);
         if (route.isEmpty()) return Optional.empty();
-        var step = route.getFirst();
+        int start = ValidationSelectedDeclarations.nestStart(route);
+        var step = route.get(start);
         var root = ((TransformBody.Nest) step.body()).root();
-        var resolved = ValidationSelectedDeclarations.physicalAliases(output, step, route, artifacts);
+        var resolved = ValidationSelectedDeclarations.nestPhysicalAliases(output, step, route, artifacts);
         if (resolved.isEmpty()) return Optional.empty();
         var inputs = new LinkedHashMap<>(resolved.orElseThrow());
         var physicalRoot = inputs.get(root.from());
         if (physicalRoot == null || !physicalRoot.sourceId().equals(mapping.source().sourceId())
                 || !physicalRoot.table().equals(mapping.source().table())) return Optional.empty();
         int firstStageChildren = 0;
-        if (route.size() > 1 && route.get(1).body() instanceof TransformBody.Nest next) {
-            var second = route.get(1);
+        int tail = start + 1;
+        if (route.size() > tail && route.get(tail).body() instanceof TransformBody.Nest next) {
+            var second = route.get(tail++);
             if (!(second.from() instanceof FromClause.Aliases aliases)
                     || !FromRef.literal(step.id()).equals(aliases.aliases().get(next.root().from()))
                     || root.key() == null || root.key().isEmpty() || !root.key().equals(next.root().key())
@@ -77,7 +80,7 @@ final class ValidationNestPreflight {
             if (!physicalChildren(next.root().embed(), nextAliases.keySet())
                     || next.root().embed().stream().anyMatch(child -> !rootKey.equals(Set.copyOf(child.on().values()))))
                 return Optional.empty();
-            var nextInputs = ValidationSelectedDeclarations.physicalAliases(output, nextAliases, route.subList(1, route.size()), artifacts);
+            var nextInputs = ValidationSelectedDeclarations.physicalAliases(output, nextAliases, route.subList(start + 1, route.size()), artifacts);
             if (nextInputs.isEmpty() || !java.util.Collections.disjoint(inputs.keySet(), nextAliases.keySet())) return Optional.empty();
             inputs.putAll(nextInputs.orElseThrow());
             firstStageChildren = root.embed().size();
@@ -85,9 +88,9 @@ final class ValidationNestPreflight {
             children.addAll(next.root().embed());
             root = new NestRoot(root.from(), root.key(), root.mode(), root.trackKeyChanges(), children);
         }
-        var filters = route.stream().filter(member -> member.body() instanceof TransformBody.Filter).toList();
+        var filters = route.subList(tail, route.size()).stream().filter(member -> member.body() instanceof TransformBody.Filter).toList();
         var outputMap = Optional.of(route.getLast()).filter(member -> member.body() instanceof TransformBody.MapProjection);
-        return Optional.of(new Declaration(step, root, java.util.Collections.unmodifiableMap(inputs), filters, outputMap, firstStageChildren));
+        return Optional.of(new Declaration(step, root, java.util.Collections.unmodifiableMap(inputs), route.subList(0, start), filters, outputMap, firstStageChildren));
     }
 
     private static boolean supportsStage(NestRoot root) {
@@ -152,6 +155,8 @@ final class ValidationNestPreflight {
         var relations = new ArrayList<ValidationEvaluation.Relation>();
         var root = models.get(plan.rootAlias());
         if (plan.rootKey().isEmpty() || !hasIdentity(root, plan.rootKey().orElseThrow())) findings.add(unverified(node, "root.key"));
+        if (!declaration.prefix().isEmpty() && !supportsPrefix(node, declaration.prefix(), plan))
+            findings.add(unverified(node, "nest.rootProjection"));
         for (var relation : plan.children()) inspectRelation(node, relation, declaration.inputs(), observed, models, keys, relations, findings);
         if (!declaration.filters().isEmpty()) {
             try {
@@ -176,6 +181,28 @@ final class ValidationNestPreflight {
                 && !supportsOutputMap(declaration.outputMap().orElseThrow(), plan, root, contributions))
             findings.add(unverified(declaration.outputMap().orElseThrow().id(), "nest.outputMap"));
         return new Inspection(new ValidationRelationEvidence(relations, findings), Map.copyOf(contributions));
+    }
+
+    private static boolean supportsPrefix(String output, List<Step.Inline> prefix, ValidationNestRelations.Plan plan) {
+        if (plan.rootKey().isEmpty()) return false;
+        var required = new LinkedHashSet<>(plan.rootKey().orElseThrow());
+        for (var relation : plan.children()) {
+            relation.join().forEach(pair -> required.add(pair.parent()));
+            relation.outputPath().ifPresent(path -> required.add(path.split("\\.", -1)[0]));
+        }
+        for (var step : prefix) {
+            if (!(step.body() instanceof TransformBody.MapProjection map)) continue;
+            if (map.fields().keySet().stream().anyMatch(required::contains)
+                    || map.fields().values().stream().anyMatch(rule -> rule instanceof FieldRule.Rename rename
+                    && required.contains(rename.sourceField()))) return false;
+        }
+        try {
+            ValidationLinearRules.compile(output, prefix, ValidationOperatorProgram.LIMITS);
+            return true;
+        } catch (TapstateException unsupported) {
+            if (unsupported.code() != ValidationError.RULE_UNSUPPORTED) throw unsupported;
+            return false;
+        }
     }
 
     private static boolean supportsOutputMap(Step.Inline step, ValidationNestRelations.Plan plan, SourceTable root,
