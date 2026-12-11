@@ -1197,6 +1197,41 @@ class PipelineFirstStatePreparerIT {
         });
     }
 
+    @Test
+    void deletionAdmissionFencesConsumedRunningIntentAgainstConcurrentRestart() {
+        for (String mode : List.of("unchanged", "concurrent-start", "pending-restart")) {
+            assertConsumedRunningAdmission(mode);
+        }
+    }
+
+    private void assertConsumedRunningAdmission(String mode) {
+        withFixture(f -> {
+            f.preparer(f.configuration,f.cache).prepare(f.scope);
+            var run=f.cache.workloadClaims(f.business()).readPipeline(f.scope).orElseThrow().claim();
+            var pipeline=f.configuration.artifacts().get("flow").orElseThrow();
+            var hash=CanonicalHash.of(pipeline);
+            var consumed=f.configuration.intents().load("flow").orElseThrow();
+            assertThat(consumed.desired().targetState()).isEqualTo(PipelineState.RUNNING);
+            var request=new io.tapstate.spi.store.PipelineRetirementRequest("consumed-running-delete",f.scope,hash,
+                    Optional.of(new io.tapstate.spi.store.PipelineRetirementRequest.CacheOriginal(WorkloadClaimFence.from(run),2L)));
+            if (mode.equals("unchanged")) {
+                assertThat(f.configuration.retirements().begin(request,consumed).request()).isEqualTo(request);
+                assertThat(f.configuration.pipelineStates().read("flow").orElseThrow().phase())
+                        .isEqualTo(io.tapstate.spi.store.PipelineStateMapping.Phase.RETIRING);
+                return;
+            }
+            assertThat(f.configuration.intents().compareAndSet(f.scope,consumed.intentRevision(),
+                    new DesiredState("flow",PipelineState.RUNNING,hash,false,hash,true,2L))).isTrue();
+            var pendingRestart=f.configuration.intents().load("flow").orElseThrow();
+            var supplied=mode.equals("concurrent-start") ? consumed : pendingRestart;
+            assertCode(() -> f.configuration.retirements().begin(request,supplied),IoError.PIPELINE_INTENT_FENCED);
+            assertThat(f.configuration.artifacts().get("flow")).contains(pipeline);
+            assertThat(f.configuration.pipelineStates().read("flow").orElseThrow().phase())
+                    .isEqualTo(io.tapstate.spi.store.PipelineStateMapping.Phase.ACTIVE);
+            assertThat(f.configuration.intents().load("flow")).contains(pendingRestart);
+        });
+    }
+
     @Test void anExpiredNodeRejectsTheActualCacheReceiptBeforeConnectorRelease() {
         withFixture(f -> {
             f.preparer(f.configuration,f.cache).prepare(f.scope);
