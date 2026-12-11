@@ -230,6 +230,16 @@ class NativeBusinessCandidateLifecycleIT {
         assertThat(rows.getFirst().get("command",Document.class).get("u",Document.class))
                 .as("the no-op positive control was not evicted from the profiler")
                 .isEqualTo(new Document("$set",new Document("keyId",current.get("keyId"))));
+        var fenceField = "$sourceWriteFence";
+        var fenceType = new Document("$type", fenceField);
+        var boundedFence = new Document("$or", List.of(
+                new Document("$eq", List.of(fenceType, "missing")),
+                new Document("$and", List.of(
+                        new Document("$in", List.of(fenceType, List.of("int", "long"))),
+                        new Document("$gte", List.of(fenceField, 0L)),
+                        new Document("$lt", List.of(fenceField, Long.MAX_VALUE))))));
+        var expectedQuery = new Document("_id", current.get("_id"))
+                .append("keyId", current.get("keyId")).append("$expr", boundedFence);
         for(var row:rows.subList(before,rows.size())) {
             var command = row.get("command", Document.class);
             boolean findAndModify = "command".equals(row.getString("op"));
@@ -240,7 +250,8 @@ class NativeBusinessCandidateLifecycleIT {
                 assertThat(row.getString("op")).isEqualTo("update");
             }
             assertThat(command.get(findAndModify ? "query" : "q", Document.class))
-                    .isEqualTo(new Document("_id", current.get("_id")).append("keyId", current.get("keyId")));
+                    .as("the current cluster key and its bounded source write fence")
+                    .isEqualTo(expectedQuery);
             assertThat(command.get(findAndModify ? "update" : "u", Document.class))
                     .isEqualTo(new Document("$inc", new Document("sourceWriteFence", 1L)));
             assertThat(command.getBoolean("multi",false)).isFalse();assertThat(command.getBoolean("upsert",false)).isFalse();

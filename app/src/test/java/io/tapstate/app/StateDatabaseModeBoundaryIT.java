@@ -24,8 +24,12 @@ import io.tapstate.core.model.PipelineResource;
 import io.tapstate.core.model.canonical.CanonicalHash;
 import io.tapstate.core.lifecycle.DesiredState;
 import io.tapstate.core.lifecycle.PipelineState;
+import io.tapstate.core.lifecycle.StateJson;
 import io.tapstate.spi.store.StorageBinding;
 import io.tapstate.spi.store.PipelineIntentScope;
+import io.tapstate.spi.store.PipelineIntentSnapshot;
+import io.tapstate.spi.store.PipelineIntentStore;
+import io.tapstate.spi.store.StateStore.StopReservations;
 import io.tapstate.spi.store.WorkloadClaimFence;
 import java.time.Duration;
 import io.tapstate.spi.store.ArtifactStore;
@@ -46,7 +50,10 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
+import java.util.function.Supplier;
 
+import static org.awaitility.Awaitility.await;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -65,6 +72,7 @@ class StateDatabaseModeBoundaryIT {
     Path work;
     private ConfigurableApplicationContext context;
     private NativeAppStorage storage;
+    private boolean restarting;
 
     @AfterEach
     void stop() {
@@ -135,6 +143,7 @@ class StateDatabaseModeBoundaryIT {
                         .countDocuments()).as("no operator state in %s", database).isZero();
             }
         }
+        restarting = true;
         context.close();
         context = null;
         start(mode, deploymentDatabase);
@@ -182,8 +191,11 @@ class StateDatabaseModeBoundaryIT {
         var cluster = child.getBean(ClusterProperties.class);
         boolean cloud = root.mode() == StorageBinding.Mode.CLOUD;
         var takeoverBudget = cluster.pipelineClaimTtl(cloud).plus(cluster.pipelineClaimRenewInterval(cloud)).plusSeconds(5);
-        org.awaitility.Awaitility.await().atMost(takeoverBudget).until(() -> ownership.permit(scope).granted());
-        var permit = ownership.permit(scope);
+        await().atMost(takeoverBudget).until(() -> ownership.permit(scope).granted());
+        var permit = restarting
+                ? awaitRestartPermit(ownership, configuration.intents(), intent, takeoverBudget,
+                        () -> ((StopReservations) bound.cache().pipelineStates(scope)).readStop(OWNER))
+                : ownership.permit(scope);
         var execution = ownership.beginExecution(scope, WorkloadClaimFence.from(permit.claim()));
         assertThat(execution.allowed()).isTrue();
         var claim = execution.claimFence();
@@ -206,6 +218,23 @@ class StateDatabaseModeBoundaryIT {
         var assembler = new NestVertex(List.of(), NEST_STEP, binding.mapName(), nest.root().key(), List.of(), List.of());
         var store = NestBinding.onMap(manifest).forStep(OWNER, NEST_STEP).bind(member).forAssembler(assembler);
         return new RoutedNest(binding, store);
+    }
+
+    static PipelineActuationOwnership.Permit awaitRestartPermit(PipelineActuationOwnership ownership,
+            PipelineIntentStore intents, PipelineIntentSnapshot stopped, Duration budget,
+            Supplier<StopReservations.Reading> readStop) {
+        var scope = stopped.scope();
+        assertThat(stopped.desired().targetState()).isEqualTo(PipelineState.STOPPED);
+        return await().alias("durable STOP cleanup and replacement claim").atMost(budget).until(() -> {
+            // A missing reservation at NEW is also possible before the Stop worker starts.
+            var reading = readStop.get();
+            if (reading.reservation() != null || StateJson.parse(reading.checkpoint().stateJson()) != PipelineState.STOPPED) {
+                return null;
+            }
+            assertThat(intents.loadForActuation(scope.pipelineId())).contains(stopped);
+            var currentPermit = ownership.permit(scope);
+            return currentPermit.granted() ? currentPermit : null;
+        }, Objects::nonNull);
     }
 
     private void start(CloudRuntimeSettings.Mode mode, String deploymentDatabase) {
