@@ -13,4 +13,23 @@ public interface SrsReplicaLookup {
      */
     Optional<List<Map<String, Object>>> matching(SrsReplicaId id, long generation, long keyVersion,
             long requiredSequence, List<String> indexFields, List<Map<String, Object>> equalities);
+
+    /** Reads a complete batch in cursor order within the caller's row and BSON byte budgets. */
+    interface Bounded extends SrsReplicaLookup {
+        /**
+         * Empty means unreadable. An exceeded budget returns no rows; callers may retry with fewer
+         * predicates. Rows and their order come from a single snapshot of the replica. The byte
+         * budget counts returned BSON, excluding the driver's wire buffer and decoded objects.
+         */
+        Optional<Batch> matchingWithin(SrsReplicaId id, long generation, long keyVersion,
+                long requiredSequence, List<String> indexFields, List<Map<String, Object>> equalities,
+                int maxRows, long maxBsonBytes);
+    }
+
+    record Batch(List<Map<String, Object>> rows, boolean budgetExceeded) {
+        public Batch {
+            rows = List.copyOf(rows);
+            if (budgetExceeded && !rows.isEmpty()) throw new IllegalArgumentException("partial replica batch");
+        }
+    }
 }

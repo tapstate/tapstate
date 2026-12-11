@@ -50,8 +50,28 @@ public final class SrsReplicaLookup {
 
     public Optional<List<Map<String, Object>>> matching(SrsReplicaId id, long generation, long keyVersion,
             long requiredSequence, List<String> indexFields, List<Map<String, Object>> equalities) {
-        var physicalIndex = indexFields.stream().map(rows::lookupField).toList();
-        var physicalKeys = equalities.stream().map(equality -> {
+        return store.matching(id, generation, keyVersion, requiredSequence, physicalIndex(indexFields), physicalKeys(equalities))
+                .map(matches -> matches.stream().map(rows::restore).toList());
+    }
+
+    public Optional<io.tapstate.spi.store.SrsReplicaLookup.Batch> matchingWithin(SrsReplicaId id,
+            long generation, long keyVersion, long requiredSequence, List<String> indexFields,
+            List<Map<String, Object>> equalities, int maxRows, long maxBsonBytes) {
+        if (!(store instanceof io.tapstate.spi.store.SrsReplicaLookup.Bounded bounded)) {
+            throw new IllegalStateException("replica store does not support bounded matching");
+        }
+        return bounded.matchingWithin(id, generation, keyVersion, requiredSequence,
+                        physicalIndex(indexFields), physicalKeys(equalities), maxRows, maxBsonBytes)
+                .map(batch -> new io.tapstate.spi.store.SrsReplicaLookup.Batch(
+                        batch.rows().stream().map(rows::restore).toList(), batch.budgetExceeded()));
+    }
+
+    private List<String> physicalIndex(List<String> indexFields) {
+        return indexFields.stream().map(rows::lookupField).toList();
+    }
+
+    private List<Map<String, Object>> physicalKeys(List<Map<String, Object>> equalities) {
+        return equalities.stream().map(equality -> {
             Map<String, Object> projected = new LinkedHashMap<>();
             equality.forEach((name, value) -> {
                 String field = rows.lookupField(name);
@@ -60,7 +80,5 @@ public final class SrsReplicaLookup {
             });
             return projected;
         }).toList();
-        return store.matching(id, generation, keyVersion, requiredSequence, physicalIndex, physicalKeys)
-                .map(matches -> matches.stream().map(rows::restore).toList());
     }
 }
