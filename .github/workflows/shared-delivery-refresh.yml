@@ -13,14 +13,12 @@ jobs:
     if: >-
       github.event.issue.pull_request != null &&
       github.event.issue.state == 'open' &&
-      (github.event.action != 'created' ||
-       contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association)) &&
       (startsWith(github.event.comment.body, '<!-- tapstate-shared-') ||
        startsWith(github.event.changes.body.from, '<!-- tapstate-shared-'))
     concurrency:
       group: shared-delivery-refresh-${{ github.event.issue.number }}
     runs-on: ubuntu-latest
-    timeout-minutes: 4
+    timeout-minutes: 7
     steps:
       - name: Re-run the required check on the current pull request
         shell: bash
@@ -40,15 +38,16 @@ jobs:
           }
           if ! is_record "$COMMENT" && ! is_record "$OLD_COMMENT"; then exit 0; fi
           repo="repos/$GITHUB_REPOSITORY"
-          # A former maintainer can still edit or delete their own earlier receipt.
-          if [[ "$ACTION" == created ]]; then
-            permission=$(gh api "$repo/collaborators/$SENDER/permission" --jq .permission)
-            case "$permission" in admin|maintain|write) ;; *) exit 0 ;; esac
-          fi
           pr=$(gh api "$repo/pulls/$PR_NUMBER")
           if ! jq -e --arg repo "$GITHUB_REPOSITORY" \
             '.state == "open" and .base.ref == "main" and .head.repo.full_name == $repo' <<<"$pr" >/dev/null; then
             exit 0
+          fi
+          # The author can declare intent without granting approval. Former maintainers
+          # can still edit or delete the record they previously signed.
+          if [[ "$ACTION" == created && "$SENDER" != "$(jq -er .user.login <<<"$pr")" ]]; then
+            permission=$(gh api "$repo/collaborators/$SENDER/permission" --jq .permission)
+            case "$permission" in admin|maintain|write) ;; *) exit 0 ;; esac
           fi
           head=$(jq -er .head.sha <<<"$pr")
           run=$(gh api -X GET "$repo/actions/workflows/docs-impact.yml/runs" \
@@ -62,6 +61,15 @@ jobs:
             echo "The required check has no run for this candidate yet. Its first run reads the live receipts."
             exit 0
           fi
-          timeout 90s gh run watch "$run" --repo "$GITHUB_REPOSITORY" --interval 3
-          [[ "$(gh api "$repo/pulls/$PR_NUMBER" --jq .head.sha)" == "$head" ]] || exit 0
-          gh api -X POST "$repo/actions/runs/$run/rerun" --silent
+          # The rerun API only accepts completed runs. Bound rechecking separately
+          # from the job timeout so a stuck run leaves an actionable failure.
+          for ((attempt=1; attempt<=60; attempt++)); do
+            [[ "$(gh api "$repo/pulls/$PR_NUMBER" --jq .head.sha)" == "$head" ]] || exit 0
+            if [[ "$(gh api "$repo/actions/runs/$run" --jq .status)" == completed ]]; then
+              gh api -X POST "$repo/actions/runs/$run/rerun" --silent
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "::error::The required check is still running. Re-run this refresh job after it completes."
+          exit 1

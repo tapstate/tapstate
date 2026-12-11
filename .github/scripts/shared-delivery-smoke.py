@@ -117,6 +117,13 @@ class SharedDelivery(unittest.TestCase):
         with patch.object(self, "comments", return_value=[]):
             self.check()
 
+    def test_edited_record_needs_its_marker_withdrawn(self):
+        comments = self.comments()
+        edited = dict(comments[0], updated_at="2026-01-01T00:00:05Z")
+        with patch.object(self, "comments", return_value=[edited, *comments[1:]]), \
+             self.assertRaisesRegex(gate.Refusal, "Remove the record marker"):
+            self.check()
+
     def test_untrusted_evidence_does_not_pass(self):
         comments = self.comments()
         comments[1]["user"]["login"] = "reader"

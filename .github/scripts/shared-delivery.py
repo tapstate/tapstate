@@ -70,7 +70,7 @@ def collect(pr, comments, permission):
         issued = comment["created_at"]
         require(re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", issued)
                 and issued == comment["updated_at"] and type(comment["id"]) is int and comment["id"] > 0,
-                "Shared delivery records are append-only. Publish a new comment instead of editing.")
+                "Shared delivery records are append-only. Remove the record marker from the edited comment and publish a new record.")
         groups[marker[1]].append((issued, comment["id"], fields))
     for rows in groups.values():
         rows.sort(key=lambda row: row[:2])
