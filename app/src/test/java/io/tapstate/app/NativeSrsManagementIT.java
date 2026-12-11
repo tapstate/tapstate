@@ -484,10 +484,8 @@ class NativeSrsManagementIT {
             await().atMost(BOUND).untilAsserted(() ->
                     assertThat(management.source("input").orElseThrow().logState())
                             .isEqualTo(io.tapstate.spi.store.SrsManagementViews.LogState.RUNNING));
-            management.sources(0, 200); // Warm the same validated checkpoint shared by all page rows.
-
-            var small = observeSources(management, 1);
-            var full = observeSources(management, 200);
+            var small = observeColdSourcePage(fixture, 1, () -> observeSources(management, 1));
+            var full = observeColdSourcePage(fixture, 1, () -> observeSources(management, 200));
             assertThat(full.started()).as("a larger page avoids one enrichment per Source")
                     .isLessThanOrEqualTo(small.started() + 12);
         });
@@ -511,14 +509,8 @@ class NativeSrsManagementIT {
             }
             fixture.port().artifacts().saveAll(sources);
             observeSourceHttpPage(fixture.http(), 6); // Wait for every capture to publish a checkpoint.
-            var checkpointRows = SystemCollections.SRS_CHAINS.on(fixture.cache());
-            var withCheckpoint = new Document("checkpoint", new Document("$type", "object"));
-            assertThat(checkpointRows.updateMany(withCheckpoint, new Document("$currentDate",
-                    new Document("checkpointAt", true))).getMatchedCount()).isEqualTo(6);
-            var small = observeSourceHttpPage(fixture.http(), 1);
-            assertThat(checkpointRows.updateMany(withCheckpoint, new Document("$currentDate",
-                    new Document("checkpointAt", true))).getMatchedCount()).isEqualTo(6);
-            var full = observeSourceHttpPage(fixture.http(), 6);
+            var small = observeColdSourcePage(fixture, 6, () -> observeSourceHttpPage(fixture.http(), 1));
+            var full = observeColdSourcePage(fixture, 6, () -> observeSourceHttpPage(fixture.http(), 6));
             assertThat(full.collectionCommands().getOrDefault("find:workload_claims", 0))
                     .as("scope and lease proofs do not add claim finds per capture").isZero();
             assertThat(small.collectionCommands()).containsEntry("aggregate:srs_chains", 1);
@@ -526,6 +518,18 @@ class NativeSrsManagementIT {
             assertThat(full.started()).as("cold page overhead remains bounded as distinct captures are added")
                     .isLessThanOrEqualTo(small.started() + 8);
         });
+    }
+
+    private static CloudReadCommandProbe.Observation observeColdSourcePage(Fixture fixture, int captures,
+            java.util.function.Supplier<CloudReadCommandProbe.Observation> read) {
+        var chains = SystemCollections.SRS_CHAINS.on(fixture.cache());
+        var checkpoint = new Document("checkpoint", new Document("$type", "object"));
+        // Change only the proof fingerprint. Retry if background maintenance verified it before the page read.
+        return await().atMost(Duration.ofSeconds(5)).until(() -> {
+            assertThat(chains.updateMany(checkpoint, new Document("$currentDate", new Document("checkpointAt", true)))
+                    .getMatchedCount()).isEqualTo(captures);
+            return read.get();
+        }, observed -> observed.collectionCommands().containsKey("aggregate:srs_chains"));
     }
 
     private CloudReadCommandProbe.Observation observeSourceHttpPage(RestClient http, int limit) {
