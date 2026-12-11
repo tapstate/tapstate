@@ -40,15 +40,42 @@ class AlertManagementIT {
         });
     }
     @Test void everyBuiltinSeverityAndAuthorizedOverrideUsesTheCatalogInBothDeployments(){
-        var expected=Map.of("pipeline.failed","MAJOR","pipeline.observation-stale","WARNING","source.connection-failed","MAJOR",
-                "cluster.storage-unavailable","CRITICAL", CacheRtt.TYPE, "WARNING",
-                "cluster.config-structure-drift","MAJOR","cluster.cache-structure-drift","MAJOR");
-        for(boolean cloud:List.of(false,true))AlertEvaluationHostIT.withFixture(false,cloud,f->{
-            var service=service(f);var types=(List<?>)call(service,"catalog",Map.of()).get("types");
-            assertThat(types).hasSize(7);
-            for(Object value:types){var type=object(value);String id=text(type,"id");
-                assertThat(type).containsEntry("severity",expected.get(id));
-                var form=map("name",id,"typeId",id,"resourceKinds",type.get("resourceKinds"),"allResources",true,"resources",List.of(),"parameters",Map.of(),"enabled",true);
+        var expected = Map.of(
+                "pipeline.failed", "MAJOR",
+                "pipeline.observation-stale", "WARNING",
+                "source.connection-failed", "MAJOR",
+                "cluster.storage-unavailable", "CRITICAL",
+                "cluster.cache-rtt-high", "WARNING",
+                "cluster.config-structure-drift", "MAJOR",
+                "cluster.cache-structure-drift", "MAJOR",
+                "cluster.engine-unavailable", "MAJOR",
+                "validation.failed", "MAJOR",
+                "validation.succeeded", "INDETERMINATE");
+        for (boolean cloud : List.of(false, true)) AlertEvaluationHostIT.withFixture(false, cloud, f -> {
+            var service = service(f);
+            var catalog = call(service, "catalog", Map.of());
+            assertThat(catalog).containsEntry("deployment", cloud ? "CLOUD_MANAGED" : "ON_PREM");
+            var types = ((List<?>) catalog.get("types")).stream().map(AlertHttpModel::object).toList();
+            assertThat(types.stream().map(type -> text(type, "id")))
+                    .containsExactlyInAnyOrderElementsOf(expected.keySet());
+            for (var type : types) {
+                String id = text(type, "id");
+                assertThat(type).containsEntry("severity", expected.get(id));
+                var form = map("name", id, "typeId", id, "resourceKinds", type.get("resourceKinds"),
+                        "allResources", true, "resources", List.of(), "parameters", Map.of(), "enabled", true);
+                if ("validation.succeeded".equals(id)) {
+                    assertThat(type).containsEntry("kind", "EVENT").containsEntry("enabledByDefault", false)
+                            .containsEntry("resourceKinds", List.of("validation-task"))
+                            .containsEntry("parameters", List.of()).containsEntry("recovery", null);
+                    form.put("severity", "MINOR");
+                    assertThatThrownBy(() -> call(service, "rule-preview", map("form", form, "sample", "BAD")))
+                            .isInstanceOf(TapstateException.class);
+                    assertThatThrownBy(() -> call(service, "configuration.save",
+                            map("kind", "RULE", "id", "severity-" + id, "etag", "0", "form", form)))
+                            .isInstanceOf(TapstateException.class);
+                    continue;
+                }
+                assertThat(type).containsEntry("kind", "STATEFUL").containsEntry("enabledByDefault", true);
                 assertThat(call(service,"rule-preview",map("form",form,"sample","BAD"))).containsEntry("severity",expected.get(id));
                 form.put("severity","MINOR");
                 assertThat(call(service,"rule-preview",map("form",form,"sample","BAD"))).containsEntry("severity","MINOR");
