@@ -205,7 +205,7 @@ class PipelineOutcomeReceiptsTest {
                     "error_code", timeout, "error_category", "timeout", "failure_stage", "source_read",
                     "operation_id", attempt.operationId().toString(), "attempt_id", attempt.attemptId().toString(),
                     "retry_count", 0, "duration_ms", 3000L));
-            verify(sender).task(eq("task_run_start"), eq(attempt), eq(attempt.startedAt()), payload.capture(), any());
+            verify(sender).task(eq("pipeline_run_start"), eq(attempt), eq(attempt.startedAt()), payload.capture(), any());
             assertThat(payload.getValue().get()).containsExactlyInAnyOrderEntriesOf(Map.of(
                     "operation_id", attempt.operationId().toString(), "attempt_id", attempt.attemptId().toString(),
                     "retry_count", 0));
@@ -239,8 +239,8 @@ class PipelineOutcomeReceiptsTest {
         receipts.start(scope, retry, () -> CloudProductOutcomes.taskAttempt(retry, Map.of(), null));
         receipts.start(scope, retry, Map::of);
         ArgumentCaptor<Supplier<Map<String, Object>>> parameters = ArgumentCaptor.captor();
-        verify(sender).task(eq("task_run_start"), eq(first), eq(first.startedAt()), any(), any());
-        verify(sender).task(eq("task_run_start"), eq(retry), eq(retry.startedAt()), parameters.capture(), any());
+        verify(sender).task(eq("pipeline_run_start"), eq(first), eq(first.startedAt()), any(), any());
+        verify(sender).task(eq("pipeline_run_start"), eq(retry), eq(retry.startedAt()), parameters.capture(), any());
         assertThat(parameters.getValue().get()).containsAllEntriesOf(Map.of(
                 "source_type", "mongodb", "connector_type", "mongodb-atlas", "pipeline_type", "view",
                 "retry_count", 1, "operation_id", first.operationId().toString()));
@@ -321,11 +321,11 @@ class PipelineOutcomeReceiptsTest {
         receipts.retain(java.util.Set.of("orders"));
         assertThat(delivered).filteredOn(value -> first.attemptId().toString().equals(value.get("attempt_id")))
                 .hasSize(2).allSatisfy(value -> assertThat(value).containsEntry("retry_count", 0));
-        verify(sender, times(2)).task(eq("task_run_start"), eq(first), eq(at), any(), any());
+        verify(sender, times(2)).task(eq("pipeline_run_start"), eq(first), eq(at), any(), any());
         verify(sender, times(2)).task(eq("task_run_failed"), eq(first), eq(at), any(), any());
         now.set(at.plusSeconds(60));
         receipts.retain(java.util.Set.of("orders"));
-        verify(sender, times(2)).task(eq("task_run_start"), eq(first), eq(at), any(), any());
+        verify(sender, times(2)).task(eq("pipeline_run_start"), eq(first), eq(at), any(), any());
         verify(sender, times(2)).task(eq("task_run_failed"), eq(first), eq(at), any(), any());
     }
 

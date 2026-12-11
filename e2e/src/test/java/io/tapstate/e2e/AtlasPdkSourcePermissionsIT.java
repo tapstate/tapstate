@@ -192,7 +192,7 @@ class AtlasPdkSourcePermissionsIT {
                     Await.until("replacement replays the original checkpoint key and time exactly once", TIMEOUT,
                             () -> runtime.replayedRejectedRun() && expected.stream().allMatch(name -> runtime.productEventCount(name) == 1),
                             () -> expected.stream().map(name -> name + "=" + runtime.productEventCount(name)).toList().toString());
-                    var starts = runtime.productPayloads("task_run_start");
+                    var starts = runtime.productPayloads("pipeline_run_start");
                     assertThat(starts).as("both accepted Starts have their own attempt").hasSize(2);
                     var first = runtime.productPayloads("task_run_failed").getFirst();
                     var retry = runtime.productPayloads("task_run_success").getFirst();
