@@ -213,8 +213,9 @@ class MongoSrsCdcCapabilitiesTest {
     }
 
     @ParameterizedTest
-    @ValueSource(longs = {12L, Long.MAX_VALUE})
-    void replacingRowsFreezesTheDeclarationAndNeverWrapsTheRightHandRange(long last) {
+    @ValueSource(booleans = {false, true})
+    void replacingRowsFreezesTheDeclarationAndNeverWrapsTheRightHandRange(boolean atLimit) {
+        long last = atLimit ? Long.MAX_VALUE : 12L;
         var session = mock(ClientSession.class);
         store.append(session, RING, 2, FENCE, 7, last, false);
         var update = ArgumentCaptor.<List<? extends Bson>>captor();

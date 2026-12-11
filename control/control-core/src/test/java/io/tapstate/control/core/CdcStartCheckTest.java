@@ -7,33 +7,31 @@ import java.time.Duration;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicReference;
-import java.util.stream.Stream;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.Arguments;
-import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
 
 class CdcStartCheckTest {
-    private static Stream<Arguments> outputs() {
-        String sink = "serve: {from: orders, sync: [{source: warehouse%s}]}";
-        return Stream.of(
-                Arguments.of("settings: {read_mode: snapshot_only}\n" + sink.formatted(""), false),
-                Arguments.of(sink.formatted(", write_mode: append"), false),
-                Arguments.of(sink.formatted(", write_mode: upsert"), true),
-                Arguments.of(sink.formatted(""), true),
-                Arguments.of("settings: {read_mode: cdc_only}\nserve: {use: saved_output, from: orders}", true),
-                Arguments.of("transforms: [{id: mapped, from: orders, type: filter, expr: \"after.id == 'x'\"}]\n"
-                        + sink.formatted(", write_mode: append"), true),
-                Arguments.of("view: {id: selected, from: orders, primary_key: id}", true),
-                Arguments.of("", false));
-    }
-
     @ParameterizedTest
-    @MethodSource("outputs")
-    void selectsOnlyPipelinesWhoseOutcomeCanDependOnTheOldImage(String output, boolean applicable) {
+    @CsvSource({"snapshot,false", "append,false", "upsert,true", "default,true",
+            "reference,true", "filter,true", "view,true", "empty,false"})
+    void selectsOnlyPipelinesWhoseOutcomeCanDependOnTheOldImage(String scenario, boolean applicable) {
+        String sink = "serve: {from: orders, sync: [{source: warehouse%s}]}";
+        String output = switch (scenario) {
+            case "snapshot" -> "settings: {read_mode: snapshot_only}\n" + sink.formatted("");
+            case "append" -> sink.formatted(", write_mode: append");
+            case "upsert" -> sink.formatted(", write_mode: upsert");
+            case "default" -> sink.formatted("");
+            case "reference" -> "settings: {read_mode: cdc_only}\nserve: {use: saved_output, from: orders}";
+            case "filter" -> "transforms: [{id: mapped, from: orders, type: filter, expr: \"after.id == 'x'\"}]\n"
+                    + sink.formatted(", write_mode: append");
+            case "view" -> "view: {id: selected, from: orders, primary_key: id}";
+            case "empty" -> "";
+            default -> throw new AssertionError(scenario);
+        };
         var definition = (PipelineResource) new DslParser().parse(
                 "version: tapstate/v1\nkind: pipeline\nid: candidate\nsource: [input]\n" + output + "\n");
         assertThat(new CdcStartCheck().mayApply(definition)).isEqualTo(applicable);

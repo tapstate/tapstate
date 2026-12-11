@@ -20,11 +20,9 @@ import io.tapstate.runtime.engine.nest.NestTopology;
 import java.util.List;
 import java.util.Map;
 import java.util.function.BiPredicate;
-import java.util.stream.Stream;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.Arguments;
-import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -138,26 +136,20 @@ class CdcNestRequirementsTest {
         }, true, (stream, columns) -> true)).isEmpty();
     }
 
-    private static Stream<Arguments> upstreamProjections() {
-        return Stream.of(
-                Arguments.of(Map.of("child_id", new FieldRule.Computed("after.original")),
-                        PathEvidence.AVAILABLE, "original"),
-                Arguments.of(Map.of("child_id", new FieldRule.Computed("before.original")),
-                        PathEvidence.UNKNOWN, "child_id"),
-                Arguments.of(Map.of("child_id", new FieldRule.Literal(42)),
-                        PathEvidence.UNKNOWN, "child_id"),
-                Arguments.of(Map.of("child_id", new FieldRule.Drop()),
-                        PathEvidence.MISSING, "child_id"),
-                Arguments.of(Map.of("other", new FieldRule.Rename("child_id")),
-                        PathEvidence.MISSING, "child_id"),
-                Arguments.of(Map.of("unrelated", new FieldRule.Literal("ok")),
-                        PathEvidence.AVAILABLE, "child_id"));
-    }
-
     @ParameterizedTest
-    @MethodSource("upstreamProjections")
-    void aProjectionCanPreserveRemoveOrObscureTheTrackedKey(Map<String, FieldRule> fields,
+    @CsvSource({"current, AVAILABLE, original", "old, UNKNOWN, child_id", "literal, UNKNOWN, child_id",
+            "drop, MISSING, child_id", "renamed-away, MISSING, child_id", "unrelated, AVAILABLE, child_id"})
+    void aProjectionCanPreserveRemoveOrObscureTheTrackedKey(String projection,
             PathEvidence expected, String sourceKey) {
+        Map<String, FieldRule> fields = switch (projection) {
+            case "current" -> Map.of("child_id", new FieldRule.Computed("after.original"));
+            case "old" -> Map.of("child_id", new FieldRule.Computed("before.original"));
+            case "literal" -> Map.of("child_id", new FieldRule.Literal(42));
+            case "drop" -> Map.of("child_id", new FieldRule.Drop());
+            case "renamed-away" -> Map.of("other", new FieldRule.Rename("child_id"));
+            case "unrelated" -> Map.of("unrelated", new FieldRule.Literal("ok"));
+            default -> throw new AssertionError(projection);
+        };
         var fixture = nested(true, false);
         var mapped = Step.inline("projected", FromClause.list(FromRef.literal("children")),
                 new TransformBody.MapProjection(fields), null);
