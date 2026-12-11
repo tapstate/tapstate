@@ -31,9 +31,7 @@ body:
     id: repro
     attributes:
       label: Steps to reproduce
-      description: Include the page or operation you started from and the shortest steps you tried. For an intermittent problem, include a recent time and time zone.
-    validations:
-      required: true
+      description: Include the page or operation and steps you tried. For an intermittent problem, include a recent time and time zone. If unknown, describe what you observed.
   - type: input
     id: cluster-version
     attributes:
