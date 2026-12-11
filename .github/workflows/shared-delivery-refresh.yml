@@ -1,0 +1,67 @@
+name: Refresh shared delivery check
+
+on:
+  issue_comment:
+    types: [created, edited, deleted]
+
+permissions:
+  actions: write
+  pull-requests: read
+
+jobs:
+  refresh:
+    if: >-
+      github.event.issue.pull_request != null &&
+      github.event.issue.state == 'open' &&
+      (github.event.action != 'created' ||
+       contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association)) &&
+      (startsWith(github.event.comment.body, '<!-- tapstate-shared-') ||
+       startsWith(github.event.changes.body.from, '<!-- tapstate-shared-'))
+    concurrency:
+      group: shared-delivery-refresh-${{ github.event.issue.number }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - name: Re-run the required check on the current pull request
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.issue.number }}
+          ACTION: ${{ github.event.action }}
+          SENDER: ${{ github.event.sender.login }}
+          COMMENT: ${{ github.event.comment.body }}
+          OLD_COMMENT: ${{ github.event.changes.body.from }}
+        run: |
+          is_record() {
+            case "${1%%$'\n'*}" in
+              '<!-- tapstate-shared-scope '*|'<!-- tapstate-shared-verification '*|'<!-- tapstate-shared-ready '*) return 0 ;;
+              *) return 1 ;;
+            esac
+          }
+          if ! is_record "$COMMENT" && ! is_record "$OLD_COMMENT"; then exit 0; fi
+          repo="repos/$GITHUB_REPOSITORY"
+          # A former maintainer can still edit or delete their own earlier receipt.
+          if [[ "$ACTION" == created ]]; then
+            permission=$(gh api "$repo/collaborators/$SENDER/permission" --jq .permission)
+            case "$permission" in admin|maintain|write) ;; *) exit 0 ;; esac
+          fi
+          pr=$(gh api "$repo/pulls/$PR_NUMBER")
+          if ! jq -e --arg repo "$GITHUB_REPOSITORY" \
+            '.state == "open" and .base.ref == "main" and .head.repo.full_name == $repo' <<<"$pr" >/dev/null; then
+            exit 0
+          fi
+          head=$(jq -er .head.sha <<<"$pr")
+          run=$(gh api -X GET "$repo/actions/workflows/docs-impact.yml/runs" \
+            -f event=pull_request -f head_sha="$head" -F per_page=100 |
+            jq -er --argjson pr "$pr" --arg repo "$GITHUB_REPOSITORY" '
+              [.workflow_runs[] | select(.head_branch == $pr.head.ref and .head_repository.full_name == $repo
+                                         and .created_at >= $pr.created_at
+                                         and ([.pull_requests[].number] | length == 0 or index($pr.number) != null))]
+              | max_by(.run_number) | .id // "none"')
+          if [[ "$run" == none ]]; then
+            echo "The required check has no run for this candidate yet. Its first run reads the live receipts."
+            exit 0
+          fi
+          timeout 90s gh run watch "$run" --repo "$GITHUB_REPOSITORY" --interval 3
+          [[ "$(gh api "$repo/pulls/$PR_NUMBER" --jq .head.sha)" == "$head" ]] || exit 0
+          gh api -X POST "$repo/actions/runs/$run/rerun" --silent
