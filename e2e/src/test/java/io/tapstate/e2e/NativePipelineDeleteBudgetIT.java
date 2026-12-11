@@ -42,10 +42,10 @@ import static org.assertj.core.api.Assertions.assertThat;
 @RequiresDocker
 class NativePipelineDeleteBudgetIT {
     // One-table fixture budgets include authentication, lazy schema checks, and transaction completion.
-    private static final int PREPARED_MAX_COMMANDS = 1200;
-    private static final int UNPREPARED_MAX_COMMANDS = 1000;
-    private static final int MAX_LIST_COLLECTIONS = 16;
-    private static final int MAX_LIST_INDEXES = 60;
+    private static final int PREPARED_MAX_COMMANDS = 700;
+    private static final int UNPREPARED_MAX_COMMANDS = 600;
+    private static final int MAX_LIST_COLLECTIONS = 12;
+    private static final int MAX_LIST_INDEXES = 48;
     private static final int MAX_CACHE_IDENTITY_WRITES = 2;
     private static final ConcurrentLinkedQueue<Map<String, Object>> READINGS = new ConcurrentLinkedQueue<>();
 
@@ -125,10 +125,8 @@ class NativePipelineDeleteBudgetIT {
                                     new Document("$inc", new Document("authWriteFence", 1L)),
                                     new FindOneAndUpdateOptions().maxTime(1500, TimeUnit.MILLISECONDS));
                             if (writes.incrementAndGet() == 1) started.countDown();
-                            Thread.sleep(5);
+                            Thread.yield();
                         }
-                    } catch (InterruptedException interrupted) {
-                        Thread.currentThread().interrupt();
                     } catch (Throwable failure) {
                         writerFailure.compareAndSet(null, failure);
                         started.countDown();

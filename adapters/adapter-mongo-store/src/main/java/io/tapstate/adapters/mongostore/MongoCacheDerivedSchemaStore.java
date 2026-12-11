@@ -21,6 +21,7 @@ import java.util.Set;
 /** Per-step history and pin retained by one original Pipeline state generation and execution claim. */
 final class MongoCacheDerivedSchemaStore implements DerivedSchemaStore {
     private static final com.mongodb.client.model.Collation EXACT_KEYS = com.mongodb.client.model.Collation.builder().locale("simple").build();
+    private static final String SCOPE = "scope";
     private final MongoCachePipelineAccess access;
     private final MongoCollection<Document> rows;
 
@@ -216,7 +217,7 @@ final class MongoCacheDerivedSchemaStore implements DerivedSchemaStore {
         access.requirePipeline(Objects.requireNonNull(pipelineId, "pipelineId"));
         access.metadataTransaction(SystemCollections.CACHE_DERIVED_SCHEMAS, true, session -> {
             var filter = new Document("_id", new Document("$gte", pipelineId + '.').append("$lt", pipelineId + '/'))
-                    .append("scope", MongoPipelinePreparationFacts.scope(access.scope));
+                    .append(SCOPE, MongoPipelinePreparationFacts.scope(access.scope));
             rows.deleteMany(session, filter); return null;
         });
     }
@@ -226,13 +227,13 @@ final class MongoCacheDerivedSchemaStore implements DerivedSchemaStore {
         boolean found = false;
         var expectedScope = MongoPipelinePreparationFacts.scope(access.scope);
         for (Document row : rows.find(session, pipelineRows())) {
-            if (!(row.get("_id") instanceof String id) || !expectedScope.equals(row.get("scope"))) throw unreadable();
+            if (!(row.get("_id") instanceof String id) || !expectedScope.equals(row.get(SCOPE))) throw unreadable();
             Stored stored = decode(id, row);
             if (stored == null || unprepared && stored.pin() != null) throw unreadable();
             requireIntactHistory(stored);
             found = true;
         }
-        if (found) rows.deleteMany(session, pipelineRows().append("scope", expectedScope));
+        if (found) rows.deleteMany(session, pipelineRows().append(SCOPE, expectedScope));
     }
     void requireAbsentInTransaction(ClientSession session) {
         if (rows.find(session, pipelineRows()).limit(1).first() != null) throw unreadable();
@@ -251,12 +252,12 @@ final class MongoCacheDerivedSchemaStore implements DerivedSchemaStore {
     private Stored decode(String key, Document row) {
         if (row == null) return null;
         try {
-            if (!(row.get("scope") instanceof Document scope)) throw unreadable();
+            if (!(row.get(SCOPE) instanceof Document scope)) throw unreadable();
             var decoded = MongoPipelinePreparationFacts.scope(scope);
             if (!access.scope.pipelineId().equals(decoded.pipelineId())) throw unreadable();
             if (!access.scope.equals(decoded)) return null;
-            if (!key.equals(row.get("_id")) || !(row.keySet().equals(Set.of("_id", "scope", "versions"))
-                    || row.keySet().equals(Set.of("_id", "scope", "versions", "pin"))) || !(row.get("versions") instanceof List<?> raw) || raw.isEmpty()) throw unreadable();
+            if (!key.equals(row.get("_id")) || !(row.keySet().equals(Set.of("_id", SCOPE, "versions"))
+                    || row.keySet().equals(Set.of("_id", SCOPE, "versions", "pin"))) || !(row.get("versions") instanceof List<?> raw) || raw.isEmpty()) throw unreadable();
             var versions = new ArrayList<DerivedSchema>();
             for (Object item : raw) {
                 if (!(item instanceof Document entry) || !Long.valueOf(versions.size()).equals(entry.get("version"))) throw unreadable();
@@ -284,7 +285,7 @@ final class MongoCacheDerivedSchemaStore implements DerivedSchemaStore {
 
     private Document document(String key, List<DerivedSchema> versions, Long pin) {
         var encoded = new ArrayList<Document>(); for (var version : versions) encoded.add(MongoDerivedSchemaStore.toDocument(version));
-        var row = new Document("_id", key).append("scope", MongoPipelinePreparationFacts.scope(access.scope)).append("versions", encoded);
+        var row = new Document("_id", key).append(SCOPE, MongoPipelinePreparationFacts.scope(access.scope)).append("versions", encoded);
         if (pin != null) row.append("pin", pin);
         return row;
     }

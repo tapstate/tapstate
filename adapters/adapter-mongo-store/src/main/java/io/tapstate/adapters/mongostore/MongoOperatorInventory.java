@@ -17,7 +17,14 @@ import java.util.UUID;
 
 /** Exact operator locations and first-shape facts retained separately from state and shape payloads. */
 final class MongoOperatorInventory {
-    private static final Set<String> FIELDS = Set.of("_id", "formatVersion", "preparationId", "revision", "databases", "shapes", "placements");
+    private static final String PREPARATION_ID = "preparationId";
+    private static final String SHAPES = "shapes";
+    private static final String PLACEMENTS = "placements";
+    private static final String RETIREMENT = "retirement";
+    private static final String DATABASE_FIELD = "database";
+    private static final String OPERATION_ID = "operationId";
+    private static final String STEP_ID = "stepId";
+    private static final Set<String> FIELDS = Set.of("_id", "formatVersion", PREPARATION_ID, "revision", "databases", SHAPES, PLACEMENTS);
     private MongoOperatorInventory() {}
 
     /** Only the original checkpoint seed transaction may allocate a missing inventory root. */
@@ -35,7 +42,7 @@ final class MongoOperatorInventory {
             throw new IllegalArgumentException("invalid preparation identity or transaction");
         var table = SystemCollections.CACHE_OPERATOR_CLEANUP.on(database);
         table.insertOne(session, new Document("_id", MongoPipelinePreparationFacts.scope(scope)).append("formatVersion", 1)
-                .append("preparationId", preparationId).append("revision", 0L).append("databases", List.of()).append("shapes", List.of()).append("placements", List.of()));
+                .append(PREPARATION_ID, preparationId).append("revision", 0L).append("databases", List.of()).append(SHAPES, List.of()).append(PLACEMENTS, List.of()));
     }
 
     static void requireInitial(ClientSession session, MongoDatabase database, PipelineIntentScope scope, String preparationId) {
@@ -48,8 +55,8 @@ final class MongoOperatorInventory {
             new MongoCacheMetadataStructure(database, MongoRateHistoryStore.DEFAULT_RETENTION).verifyFacet(SystemCollections.CACHE_OPERATOR_CLEANUP);
         }
         Document root = require(session, database, scope);
-        if (!preparationId.equals(root.get("preparationId")) || !Long.valueOf(0).equals(root.get("revision"))
-                || !root.getList("databases", Document.class).isEmpty() || !root.getList("shapes", Document.class).isEmpty() || !root.getList("placements", Document.class).isEmpty())
+        if (!preparationId.equals(root.get(PREPARATION_ID)) || !Long.valueOf(0).equals(root.get("revision"))
+                || !root.getList("databases", Document.class).isEmpty() || !root.getList(SHAPES, Document.class).isEmpty() || !root.getList(PLACEMENTS, Document.class).isEmpty())
             throw MongoCachePipelinePreparations.rebuild(scope);
     }
 
@@ -74,50 +81,86 @@ final class MongoOperatorInventory {
     private static Document decode(ClientSession session, MongoDatabase database, PipelineIntentScope scope, Document root,
                                    boolean current, boolean requireCurrentPreparation, Document claimRow) {
         try {
-            Set<String> expected = new HashSet<>(FIELDS);
-            if (!current) expected.add("retirement");
-            if (current && root != null && root.containsKey("retirement")) throw MongoCachePipelineAccess.claimFenced();
-            if (current && root != null && root.containsKey(MongoLocalNestWrites.FIELD)) {
-                if (!MongoLocalNestWrites.valid(root.get(MongoLocalNestWrites.FIELD), scope)) throw unreadable(scope);
-                expected.add(MongoLocalNestWrites.FIELD);
-            }
+            Set<String> expected = expectedFields(root, scope, current);
             if (root == null || !root.keySet().equals(expected) || !MongoPipelinePreparationFacts.scope(scope).equals(root.get("_id"))
                     || !Integer.valueOf(1).equals(root.get("formatVersion")) || !(root.get("revision") instanceof Long revision)
-                    || revision < 0 || revision == Long.MAX_VALUE || !(root.get("preparationId") instanceof String preparationId)
+                    || revision < 0 || revision == Long.MAX_VALUE || !(root.get(PREPARATION_ID) instanceof String preparationId)
                     || !UUID.fromString(preparationId).toString().equals(preparationId)) throw unreadable(scope);
             var databases = documents(root, "databases", scope);
-            var shapes = documents(root, "shapes", scope); var placements = documents(root, "placements", scope);
+            var shapes = documents(root, SHAPES, scope);
+            var placements = documents(root, PLACEMENTS, scope);
             if (revision != (long) databases.size() + shapes.size() + placements.size()) throw unreadable(scope);
             if (requireCurrentPreparation) {
-                Document claim = claimRow;
-                if (claim == null) {
-                    var key = new io.tapstate.spi.store.WorkloadClaimKey(scope.clusterId(), io.tapstate.spi.store.WorkloadClaimType.PIPELINE_ACTUATION, scope.pipelineId());
-                    claim = SystemCollections.CACHE_WORKLOAD_CLAIMS.on(database).find(session, new Document("_id", MongoWorkloadClaimStore.id(key))).first();
-                }
-                if (claim == null || !(claim.get("pipelinePreparation") instanceof Document preparation)
-                        || !preparationId.equals(preparation.get("preparationId"))) throw unreadable(scope);
+                requireCurrentPreparation(session, database, scope, preparationId, claimRow);
             }
-            Set<String> databaseNames = new HashSet<>();
-            for (Document prepared : databases) {
-                if (!prepared.keySet().equals(Set.of("database", "operationId")) || !(prepared.get("database") instanceof String name)
-                        || name.isBlank() || name.equals(database.getName()) || !databaseNames.add(name)
-                        || !(prepared.get("operationId") instanceof String operation) || !UUID.fromString(operation).toString().equals(operation)) throw unreadable(scope);
-            }
-            Set<Document> unique = new HashSet<>(); Set<String> steps = new HashSet<>();
-            for (Document shape : shapes) {
-                if (!shape.keySet().equals(Set.of("database", "stepId")) || !(shape.get("database") instanceof String db) || db.isBlank()
-                        || (!db.equals(database.getName()) && !databaseNames.contains(db)) || !(shape.get("stepId") instanceof String step) || OperatorStateText.decode(step).isBlank() || !unique.add(shape) || !steps.add(step)) throw unreadable(scope);
-            }
-            unique.clear();
-            for (Document location : placements) {
-                OperatorPlacement decoded = placement(scope, location);
-                if (!location.equals(location(decoded)) || !unique.add(location)) throw unreadable(scope);
-                if (!decoded.database().equals(database.getName()) && (decoded.resource() != OperatorPlacement.Resource.NEST_STATE
-                        || !databaseNames.contains(decoded.database()))) throw unreadable(scope);
-                if (decoded.resource() == OperatorPlacement.Resource.NEST_STATE && !shapes.contains(shape(decoded.database(), decoded.stepId()))) throw unreadable(scope);
-            }
+            Set<String> databaseNames = validateDatabases(databases, database, scope);
+            validateShapes(shapes, databaseNames, database, scope);
+            validatePlacements(placements, shapes, databaseNames, database, scope);
             return root;
         } catch (IllegalArgumentException | ClassCastException | NullPointerException invalid) { throw unreadable(scope); }
+    }
+
+    private static Set<String> expectedFields(Document root, PipelineIntentScope scope, boolean current) {
+        Set<String> expected = new HashSet<>(FIELDS);
+        if (!current) {
+            expected.add(RETIREMENT);
+            return expected;
+        }
+        if (root != null && root.containsKey(RETIREMENT)) throw MongoCachePipelineAccess.claimFenced();
+        if (root != null && root.containsKey(MongoLocalNestWrites.FIELD)) {
+            if (!MongoLocalNestWrites.valid(root.get(MongoLocalNestWrites.FIELD), scope)) throw unreadable(scope);
+            expected.add(MongoLocalNestWrites.FIELD);
+        }
+        return expected;
+    }
+
+    private static void requireCurrentPreparation(ClientSession session, MongoDatabase database,
+            PipelineIntentScope scope, String preparationId, Document claimRow) {
+        Document claim = claimRow;
+        if (claim == null) {
+            var key = new io.tapstate.spi.store.WorkloadClaimKey(scope.clusterId(),
+                    io.tapstate.spi.store.WorkloadClaimType.PIPELINE_ACTUATION, scope.pipelineId());
+            claim = SystemCollections.CACHE_WORKLOAD_CLAIMS.on(database)
+                    .find(session, new Document("_id", MongoWorkloadClaimStore.id(key))).first();
+        }
+        if (claim == null || !(claim.get("pipelinePreparation") instanceof Document preparation)
+                || !preparationId.equals(preparation.get(PREPARATION_ID))) throw unreadable(scope);
+    }
+
+    private static Set<String> validateDatabases(List<Document> databases, MongoDatabase database, PipelineIntentScope scope) {
+        Set<String> databaseNames = new HashSet<>();
+        for (Document prepared : databases) {
+            if (!prepared.keySet().equals(Set.of(DATABASE_FIELD, OPERATION_ID)) || !(prepared.get(DATABASE_FIELD) instanceof String name)
+                    || name.isBlank() || name.equals(database.getName()) || !databaseNames.add(name)
+                    || !(prepared.get(OPERATION_ID) instanceof String operation)
+                    || !UUID.fromString(operation).toString().equals(operation)) throw unreadable(scope);
+        }
+        return databaseNames;
+    }
+
+    private static void validateShapes(List<Document> shapes, Set<String> databaseNames,
+            MongoDatabase database, PipelineIntentScope scope) {
+        Set<Document> unique = new HashSet<>();
+        Set<String> steps = new HashSet<>();
+        for (Document shape : shapes) {
+            if (!shape.keySet().equals(Set.of(DATABASE_FIELD, STEP_ID)) || !(shape.get(DATABASE_FIELD) instanceof String db) || db.isBlank()
+                    || (!db.equals(database.getName()) && !databaseNames.contains(db))
+                    || !(shape.get(STEP_ID) instanceof String step) || OperatorStateText.decode(step).isBlank()
+                    || !unique.add(shape) || !steps.add(step)) throw unreadable(scope);
+        }
+    }
+
+    private static void validatePlacements(List<Document> placements, List<Document> shapes, Set<String> databaseNames,
+            MongoDatabase database, PipelineIntentScope scope) {
+        Set<Document> unique = new HashSet<>();
+        for (Document location : placements) {
+            OperatorPlacement decoded = placement(scope, location);
+            if (!location.equals(location(decoded)) || !unique.add(location)) throw unreadable(scope);
+            if (!decoded.database().equals(database.getName()) && (decoded.resource() != OperatorPlacement.Resource.NEST_STATE
+                    || !databaseNames.contains(decoded.database()))) throw unreadable(scope);
+            if (decoded.resource() == OperatorPlacement.Resource.NEST_STATE
+                    && !shapes.contains(shape(decoded.database(), decoded.stepId()))) throw unreadable(scope);
+        }
     }
 
     /** Frozen old locations remain verifiable after the canonical claim points to its successor. */
@@ -127,13 +170,13 @@ final class MongoOperatorInventory {
 
     static void retire(ClientSession session, MongoDatabase database, io.tapstate.spi.store.PipelineRebuildPreparation original, Document claimRow) {
         var scope = original.request().originalScope(); Document root = require(session, database, scope, claimRow);
-        if (!original.previousPreparationId().equals(root.get("preparationId"))) throw unreadable(scope);
+        if (!original.previousPreparationId().equals(root.get(PREPARATION_ID))) throw unreadable(scope);
         Document marker = retirement(original); marker.append("contentHash", frozenHash(root, marker));
         MongoLocalNestWrites.revoke(session, database, scope, root);
         if (SystemCollections.CACHE_OPERATOR_CLEANUP.on(database).updateOne(session,
-                new Document("_id", root.get("_id")).append("preparationId", root.get("preparationId"))
-                        .append("revision", root.get("revision")).append("retirement", new Document("$exists", false)),
-                new Document("$set", new Document("retirement", marker))).getMatchedCount() != 1)
+                new Document("_id", root.get("_id")).append(PREPARATION_ID, root.get(PREPARATION_ID))
+                        .append("revision", root.get("revision")).append(RETIREMENT, new Document("$exists", false)),
+                new Document("$set", new Document(RETIREMENT, marker))).getMatchedCount() != 1)
             throw new IllegalStateException("operator inventory changed inside its retirement transaction");
     }
 
@@ -151,7 +194,7 @@ final class MongoOperatorInventory {
                 new Document("_id", MongoPipelinePreparationFacts.scope(scope))).first();
         decode(session, database, scope, root, false);
         var expected = retirement(original); expected.append("contentHash", frozenHash(root, expected));
-        if (!original.previousPreparationId().equals(root.get("preparationId")) || !expected.equals(root.get("retirement"))) throw unreadable(scope);
+        if (!original.previousPreparationId().equals(root.get(PREPARATION_ID)) || !expected.equals(root.get(RETIREMENT))) throw unreadable(scope);
         return root;
     }
 
@@ -163,25 +206,25 @@ final class MongoOperatorInventory {
     static String retireDeletion(ClientSession session,MongoDatabase database,io.tapstate.spi.store.PipelineRetirementPreparation original,
             io.tapstate.spi.store.WorkloadClaimFence retired,long epoch,long writeFence,Document claimRow) {
         var scope=original.request().scope();var root=require(session,database,scope,claimRow);
-        if(!original.previousPreparation().preparationId().equals(root.get("preparationId")))throw unreadable(scope);
-        var marker=new Document("phase","RETIRED").append("purpose","DELETE").append("operationId",original.request().operationId())
+        if(!original.previousPreparation().preparationId().equals(root.get(PREPARATION_ID)))throw unreadable(scope);
+        var marker=new Document("phase","RETIRED").append("purpose","DELETE").append(OPERATION_ID,original.request().operationId())
                 .append("definitionHash",original.request().definitionHash()).append("privateScopesHash",original.privateScopesHash())
                 .append("privateScopesCount",original.privateScopesCount()).append("claim",WorkloadClaimDocuments.stored(retired))
                 .append("checkpointEpoch",epoch).append("runtimeWriteFence",writeFence);
         String hash=frozenHash(root,marker);marker.append("contentHash",hash);
         MongoLocalNestWrites.revoke(session, database, scope, root);
         if(SystemCollections.CACHE_OPERATOR_CLEANUP.on(database).updateOne(session,new Document("_id",root.get("_id"))
-                        .append("preparationId",root.get("preparationId")).append("revision",root.get("revision")).append("retirement",new Document("$exists",false)),
-                new Document("$set",new Document("retirement",marker))).getMatchedCount()!=1)throw unreadable(scope);
+                        .append(PREPARATION_ID,root.get(PREPARATION_ID)).append("revision",root.get("revision")).append(RETIREMENT,new Document("$exists",false)),
+                new Document("$set",new Document(RETIREMENT,marker))).getMatchedCount()!=1)throw unreadable(scope);
         return hash;
     }
     static Document requireDeleted(ClientSession session,MongoDatabase database,io.tapstate.spi.store.PipelineRetiredState original) {
         var root=SystemCollections.CACHE_OPERATOR_CLEANUP.on(database).find(session,new Document("_id",MongoPipelinePreparationFacts.scope(original.scope()))).first();
         decode(session,database,original.scope(),root,false);
-        if(!original.preparationId().equals(root.get("preparationId")) || !(root.get("retirement") instanceof Document marker)
-                || !marker.keySet().equals(Set.of("phase","purpose","operationId","definitionHash","privateScopesHash","privateScopesCount","claim","checkpointEpoch","runtimeWriteFence","contentHash")))throw unreadable(original.scope());
+        if(!original.preparationId().equals(root.get(PREPARATION_ID)) || !(root.get(RETIREMENT) instanceof Document marker)
+                || !marker.keySet().equals(Set.of("phase","purpose",OPERATION_ID,"definitionHash","privateScopesHash","privateScopesCount","claim","checkpointEpoch","runtimeWriteFence","contentHash")))throw unreadable(original.scope());
         var payload=new Document(marker);payload.remove("contentHash");
-        if(!"RETIRED".equals(marker.get("phase")) || !"DELETE".equals(marker.get("purpose")) || !original.operationId().equals(marker.get("operationId"))
+        if(!"RETIRED".equals(marker.get("phase")) || !"DELETE".equals(marker.get("purpose")) || !original.operationId().equals(marker.get(OPERATION_ID))
                 || !WorkloadClaimDocuments.stored(original.claim()).equals(marker.get("claim")) || !Long.valueOf(original.epoch()).equals(marker.get("checkpointEpoch"))
                 || !Long.valueOf(original.writeFence()).equals(marker.get("runtimeWriteFence")) || !original.inventoryHash().equals(marker.get("contentHash"))
                 || !original.inventoryHash().equals(frozenHash(root,payload)))throw unreadable(original.scope());
@@ -191,29 +234,29 @@ final class MongoOperatorInventory {
     static io.tapstate.spi.store.RetiredPipelinePayloads.Original frozen(ClientSession session,MongoDatabase database,PipelineIntentScope scope,Document root) {
         decode(session,database,scope,root,false);
         try {
-            var marker=root.get("retirement",Document.class);var payload=new Document(marker);payload.remove("contentHash");
-            if(!"RETIRED".equals(marker.get("phase")) || !(marker.get("operationId") instanceof String operation) || operation.isBlank()
+            var marker=root.get(RETIREMENT,Document.class);var payload=new Document(marker);payload.remove("contentHash");
+            if(!"RETIRED".equals(marker.get("phase")) || !(marker.get(OPERATION_ID) instanceof String operation) || operation.isBlank()
                     || !(marker.get("contentHash") instanceof String hash) || !hash.equals(frozenHash(root,payload)))throw unreadable(scope);
             if(marker.containsKey("purpose")) {
                 var retired=new io.tapstate.spi.store.PipelineRetiredState(scope,operation,WorkloadClaimDocuments.readPipeline(marker.get("claim",Document.class)),
-                        marker.getLong("checkpointEpoch"),marker.getLong("runtimeWriteFence"),root.getString("preparationId"),hash);
+                        marker.getLong("checkpointEpoch"),marker.getLong("runtimeWriteFence"),root.getString(PREPARATION_ID),hash);
                 requireDeleted(session,database,retired);
                 if(!(marker.get("definitionHash") instanceof String definition) || !definition.matches("[a-f0-9]{64}")
                         || !(marker.get("privateScopesHash") instanceof String notes) || !notes.matches("[a-f0-9]{64}")
                         || !(marker.get("privateScopesCount") instanceof Integer count) || count<0)throw unreadable(scope);
             } else {
-                if(!marker.keySet().equals(Set.of("phase","operationId","confirmationHash","targetScope","targetPreparationId","contentHash"))
+                if(!marker.keySet().equals(Set.of("phase",OPERATION_ID,"confirmationHash","targetScope","targetPreparationId","contentHash"))
                         || !(marker.get("confirmationHash") instanceof String confirmation) || !confirmation.matches("[a-f0-9]{64}"))throw unreadable(scope);
                 var target=MongoPipelinePreparationFacts.scope(marker.get("targetScope",Document.class));
                 if(!MongoPipelineRetirementFacts.sameBusiness(scope,target) || !scope.pipelineId().equals(target.pipelineId()) || scope.stateGeneration()>=Long.MAX_VALUE-1
                         || target.stateGeneration()!=scope.stateGeneration()+1 || !UUID.fromString(marker.getString("targetPreparationId")).toString().equals(marker.get("targetPreparationId")))throw unreadable(scope);
             }
-            return new io.tapstate.spi.store.RetiredPipelinePayloads.Original(scope,operation,root.getString("preparationId"),hash);
+            return new io.tapstate.spi.store.RetiredPipelinePayloads.Original(scope,operation,root.getString(PREPARATION_ID),hash);
         } catch(IllegalArgumentException|NullPointerException|ClassCastException invalid){throw unreadable(scope);}
     }
 
     private static Document retirement(io.tapstate.spi.store.PipelineRebuildPreparation original) {
-        return new Document("phase", "RETIRED").append("operationId", original.request().operationId())
+        return new Document("phase", "RETIRED").append(OPERATION_ID, original.request().operationId())
                 .append("confirmationHash", original.confirmationHash())
                 .append("targetScope", MongoPipelinePreparationFacts.scope(original.request().targetScope()))
                 .append("targetPreparationId", original.preparationId());
@@ -221,9 +264,9 @@ final class MongoOperatorInventory {
 
     private static String frozenHash(Document root, Document marker) {
         return io.tapstate.core.model.canonical.CanonicalHash.ofText(io.tapstate.core.common.JsonWriter.write(
-                new Document("scope", root.get("_id")).append("preparationId", root.get("preparationId"))
-                        .append("revision", root.get("revision")).append("databases", root.get("databases")).append("shapes", root.get("shapes"))
-                        .append("placements", root.get("placements")).append("retirement", marker)));
+                new Document("scope", root.get("_id")).append(PREPARATION_ID, root.get(PREPARATION_ID))
+                        .append("revision", root.get("revision")).append("databases", root.get("databases")).append(SHAPES, root.get(SHAPES))
+                        .append(PLACEMENTS, root.get(PLACEMENTS)).append(RETIREMENT, marker)));
     }
 
     static Set<String> registeredDatabases(ClientSession session, MongoDatabase database,
@@ -235,10 +278,10 @@ final class MongoOperatorInventory {
             while (rows.hasNext()) {
                 var row = rows.next();
                 var owner = MongoPipelinePreparationFacts.scope(row.get("_id", Document.class));
-                decode(session, database, owner, row, !row.containsKey("retirement"), false);
+                decode(session, database, owner, row, !row.containsKey(RETIREMENT), false);
                 for (var entry : row.getList("databases", Document.class)) {
-                    var name = entry.getString("database");
-                    var operation = entry.getString("operationId");
+                    var name = entry.getString(DATABASE_FIELD);
+                    var operation = entry.getString(OPERATION_ID);
                     var previous = registered.putIfAbsent(name, operation);
                     if (previous != null && !previous.equals(operation)) throw unreadable(owner);
                 }
@@ -258,10 +301,10 @@ final class MongoOperatorInventory {
                 PipelineIntentScope owner;
                 try { owner = MongoPipelinePreparationFacts.scope(row.get("_id", Document.class)); }
                 catch (RuntimeException invalid) { throw new TapstateException(IoError.DOCUMENT_UNREADABLE, Map.of("id", "operator", "field", "operator-inventory"), null); }
-                decode(session, database, owner, row, !row.containsKey("retirement"), false);
+                decode(session, database, owner, row, !row.containsKey(RETIREMENT), false);
                 for (Document held : row.getList("databases", Document.class)) {
-                    if (!target.equals(held.get("database"))) continue;
-                    String operation = held.getString("operationId");
+                    if (!target.equals(held.get(DATABASE_FIELD))) continue;
+                    String operation = held.getString(OPERATION_ID);
                     if (original != null && !original.equals(operation)) throw unreadable(owner);
                     original = operation;
                 }
@@ -271,16 +314,16 @@ final class MongoOperatorInventory {
     }
 
     static void requireDatabase(Document root, String target, String operationId, PipelineIntentScope scope) {
-        var wanted = new Document("database", target).append("operationId", operationId);
+        var wanted = new Document(DATABASE_FIELD, target).append(OPERATION_ID, operationId);
         if (!root.getList("databases", Document.class).contains(wanted)) throw unreadable(scope);
     }
 
     static void rememberDatabase(ClientSession session, MongoDatabase database, PipelineIntentScope scope,
                                  Document root, String target, String operationId) {
-        var wanted = new Document("database", target).append("operationId", operationId);
+        var wanted = new Document(DATABASE_FIELD, target).append(OPERATION_ID, operationId);
         var prepared = new ArrayList<>(root.getList("databases", Document.class));
         for (Document held : prepared) {
-            if (target.equals(held.get("database"))) {
+            if (target.equals(held.get(DATABASE_FIELD))) {
                 if (!wanted.equals(held)) throw unreadable(scope);
                 return;
             }
@@ -288,52 +331,52 @@ final class MongoOperatorInventory {
         prepared.add(wanted); update(session, database, scope, root, "databases", prepared);
     }
 
-    static boolean knowsShape(Document root, String database, String step) { return root.getList("shapes", Document.class).contains(shape(database, step)); }
+    static boolean knowsShape(Document root, String database, String step) { return root.getList(SHAPES, Document.class).contains(shape(database, step)); }
 
     static void requireShapeDatabase(Document root, String database, String step) {
         String encoded = OperatorStateText.encode(step);
-        for (Document shape : root.getList("shapes", Document.class)) {
-            if (encoded.equals(shape.get("stepId")) && !database.equals(shape.get("database"))) throw MongoCachePipelineAccess.fenced();
+        for (Document shape : root.getList(SHAPES, Document.class)) {
+            if (encoded.equals(shape.get(STEP_ID)) && !database.equals(shape.get(DATABASE_FIELD))) throw MongoCachePipelineAccess.fenced();
         }
     }
 
     static void rememberShape(ClientSession session, MongoDatabase database, PipelineIntentScope scope, Document root, String targetDatabase, String step) {
         requireShapeDatabase(root, targetDatabase, step);
         var wanted = shape(targetDatabase, step);
-        if (root.getList("shapes", Document.class).contains(wanted)) throw unreadable(scope);
-        var shapes = new ArrayList<>(root.getList("shapes", Document.class)); shapes.add(wanted);
-        update(session, database, scope, root, "shapes", shapes);
+        if (root.getList(SHAPES, Document.class).contains(wanted)) throw unreadable(scope);
+        var shapes = new ArrayList<>(root.getList(SHAPES, Document.class)); shapes.add(wanted);
+        update(session, database, scope, root, SHAPES, shapes);
     }
 
-    static boolean knowsPlacement(Document root, OperatorPlacement placement) { return root.getList("placements", Document.class).contains(location(placement)); }
+    static boolean knowsPlacement(Document root, OperatorPlacement placement) { return root.getList(PLACEMENTS, Document.class).contains(location(placement)); }
 
     static void rememberPlacement(ClientSession session, MongoDatabase database, Document root, OperatorPlacement placement) {
         Document wanted = location(placement);
-        if (root.getList("placements", Document.class).contains(wanted)) return;
-        var locations = new ArrayList<>(root.getList("placements", Document.class)); locations.add(wanted);
-        update(session, database, placement.scope(), root, "placements", locations);
+        if (root.getList(PLACEMENTS, Document.class).contains(wanted)) return;
+        var locations = new ArrayList<>(root.getList(PLACEMENTS, Document.class)); locations.add(wanted);
+        update(session, database, placement.scope(), root, PLACEMENTS, locations);
     }
 
     private static void update(ClientSession session, MongoDatabase database, PipelineIntentScope scope, Document root, String field, List<Document> values) {
         long revision = root.getLong("revision"); if (revision == Long.MAX_VALUE - 1) throw unreadable(scope);
         if (SystemCollections.CACHE_OPERATOR_CLEANUP.on(database).updateOne(session,
-                new Document("_id", MongoPipelinePreparationFacts.scope(scope)).append("preparationId", root.get("preparationId")).append("revision", revision),
+                new Document("_id", MongoPipelinePreparationFacts.scope(scope)).append(PREPARATION_ID, root.get(PREPARATION_ID)).append("revision", revision),
                 new Document("$set", new Document(field, values)).append("$inc", new Document("revision", 1L))).getMatchedCount() != 1)
             throw new IllegalStateException("operator inventory changed within its transaction snapshot");
     }
 
     static Document location(OperatorPlacement placement) {
-        return new Document("database", placement.database()).append("resource", placement.resource().name())
-                .append("stepId", OperatorStateText.encode(placement.stepId())).append("pathId", OperatorStateText.encode(placement.pathId()))
+        return new Document(DATABASE_FIELD, placement.database()).append("resource", placement.resource().name())
+                .append(STEP_ID, OperatorStateText.encode(placement.stepId())).append("pathId", OperatorStateText.encode(placement.pathId()))
                 .append("namespace", OperatorStateText.encode(placement.namespace()));
     }
 
     static OperatorPlacement placement(PipelineIntentScope scope, Document location) {
-        if (!location.keySet().equals(Set.of("database", "resource", "stepId", "pathId", "namespace"))) throw unreadable(scope);
-        return new OperatorPlacement(scope, location.getString("database"), OperatorPlacement.Resource.valueOf(location.getString("resource")),
-                OperatorStateText.decode(location.getString("stepId")), OperatorStateText.decode(location.getString("pathId")), OperatorStateText.decode(location.getString("namespace")));
+        if (!location.keySet().equals(Set.of(DATABASE_FIELD, "resource", STEP_ID, "pathId", "namespace"))) throw unreadable(scope);
+        return new OperatorPlacement(scope, location.getString(DATABASE_FIELD), OperatorPlacement.Resource.valueOf(location.getString("resource")),
+                OperatorStateText.decode(location.getString(STEP_ID)), OperatorStateText.decode(location.getString("pathId")), OperatorStateText.decode(location.getString("namespace")));
     }
-    private static Document shape(String database, String step) { return new Document("database", database).append("stepId", OperatorStateText.encode(step)); }
+    private static Document shape(String database, String step) { return new Document(DATABASE_FIELD, database).append(STEP_ID, OperatorStateText.encode(step)); }
     private static List<Document> documents(Document root, String field, PipelineIntentScope scope) {
         if (!(root.get(field) instanceof List<?> values) || values.stream().anyMatch(value -> !(value instanceof Document))) throw unreadable(scope);
         return root.getList(field, Document.class);

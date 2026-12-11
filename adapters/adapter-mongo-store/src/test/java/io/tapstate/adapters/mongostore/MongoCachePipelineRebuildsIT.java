@@ -2522,7 +2522,19 @@ class MongoCachePipelineRebuildsIT {
                     new DesiredState("flow", PipelineState.STOPPED, CanonicalHash.of(pipeline), false))).isTrue();
             var request = new PipelineRetirementRequest("delete-display", f.scope,
                     CanonicalHash.of(pipeline), java.util.Optional.of(new PipelineRetirementRequest.CacheOriginal(f.advance("flow"), 0)));
+            assertThat(f.configuration.pipelineDeletionSnapshot("missing-pipeline", true)).isNull();
+            var activeSnap = f.configuration.pipelineDeletionSnapshot("flow", true);
+            assertThat(activeSnap).isNotNull();
+            assertThat(activeSnap.mapping().phase()).isEqualTo(PipelineStateMapping.Phase.ACTIVE);
+            assertThat(activeSnap.preparation().phase()).isEqualTo(PipelinePreparation.Phase.COMPLETE);
+            assertThat(activeSnap.intent()).isPresent();
+            assertThat(activeSnap.artifact()).contains(pipeline);
+            assertThat(f.configuration.pipelineDeletionSnapshot("flow", false).artifact()).isEmpty();
             f.configuration.retirements().begin(request);
+            var retiringSnap = f.configuration.pipelineDeletionSnapshot("flow", true);
+            assertThat(retiringSnap).isNotNull();
+            assertThat(retiringSnap.mapping().phase()).isEqualTo(PipelineStateMapping.Phase.RETIRING);
+            assertThat(retiringSnap.artifact()).contains(pipeline);
 
             var solo = f.configuration.pipelineDisplayHeadersBeforeCache(List.of("flow"), f.business);
             assertThat(solo).containsKey("flow");

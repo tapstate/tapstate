@@ -1446,9 +1446,9 @@ public final class MongoConfigurationDomain implements AutoCloseable {
                     }
                     var preparation = MongoPipelinePreparationFacts.decode(pipelineId, mappingRow, clusterId);
                     var intentStore = new MongoPipelineIntentStore(connection.client(), db, clusterId, bindings);
-                    var intent = intentStore.loadInTransaction(session, pipelineId);
+                    var intent = intentStore.loadForSnapshotInTransaction(session, pipelineId);
                     var artifact = includeArtifact
-                            ? artifacts.getPipelineInTransaction(session, pipelineId)
+                            ? artifacts.getPipelineInTransaction(session, pipelineId, pipelineRow)
                             : Optional.<io.tapstate.core.model.Resource>empty();
                     return new PipelineDeletionSnapshot(mapping, preparation, intent, artifact);
                 }, options);

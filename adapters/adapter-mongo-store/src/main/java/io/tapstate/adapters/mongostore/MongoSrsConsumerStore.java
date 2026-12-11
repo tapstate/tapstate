@@ -560,24 +560,42 @@ public final class MongoSrsConsumerStore implements SrsConsumerStore {
         };
     }
     @Override public List<SrsConsumerMembership> forPipeline(io.tapstate.spi.store.PipelineIntentScope original) {
-        Objects.requireNonNull(original,"original");
-        if(!scope.equals(new CacheBusinessScope(original.clusterId(),original.bindingVersion(),original.cacheIncarnation())))throw MongoCacheBusinessIdentity.businessFenced();
+        Objects.requireNonNull(original, "original");
+        if (!scope.equals(new CacheBusinessScope(original.clusterId(), original.bindingVersion(), original.cacheIncarnation())))
+            throw MongoCacheBusinessIdentity.businessFenced();
         return transaction(session -> {
-            var result=new ArrayList<SrsConsumerMembership>();var names=new java.util.TreeSet<String>();
-            for(var row:SystemCollections.SRS_CONSUMERS.on(database).find(session,new Document("pipelineId",original.pipelineId())
-                    .append("_id.cacheIncarnation",scope.cacheIncarnation())))names.add(records.membership(row).context().key().miningChainId());
-            // A missing scoped relation cannot hide a quarantined root's complete control receipt.
-            for(var row:SystemCollections.SRS_CHAINS.on(database).find(session,new Document("recoveryControl",new Document("$exists",true)))
-                    .projection(new Document("_id",1))) {
-                if(!(row.get("_id") instanceof String name) || name.isBlank())throw unreadableStructure();
-                names.add(name);
-            }
-            for(String name:names)for(var member:administrativeMembersView(session,name).members().values())if(member.context().key().pipelineId().equals(original.pipelineId())) {
-                if(member.context().stateGeneration()>original.stateGeneration())throw MongoCachePipelinePreparations.rebuild(original);
-                if(member.context().stateGeneration()==original.stateGeneration())result.add(member);
+            var result = new ArrayList<SrsConsumerMembership>();
+            for (String name : candidateChainsForPipeline(session, original.pipelineId())) {
+                collectPipelineMembers(session, original, name, result);
             }
             return List.copyOf(result);
         });
+    }
+
+    private Set<String> candidateChainsForPipeline(ClientSession session, String pipelineId) {
+        var names = new java.util.TreeSet<String>();
+        for (var row : SystemCollections.SRS_CONSUMERS.on(database).find(session,
+                new Document("pipelineId", pipelineId).append("_id.cacheIncarnation", scope.cacheIncarnation()))) {
+            names.add(records.membership(row).context().key().miningChainId());
+        }
+        // A missing scoped relation cannot hide a quarantined root's complete control receipt.
+        for (var row : SystemCollections.SRS_CHAINS.on(database)
+                .find(session, new Document("recoveryControl", new Document("$exists", true)))
+                .projection(new Document("_id", 1))) {
+            if (!(row.get("_id") instanceof String name) || name.isBlank()) throw unreadableStructure();
+            names.add(name);
+        }
+        return names;
+    }
+
+    private void collectPipelineMembers(ClientSession session, io.tapstate.spi.store.PipelineIntentScope original,
+            String chainName, List<SrsConsumerMembership> result) {
+        for (var member : administrativeMembersView(session, chainName).members().values()) {
+            if (!member.context().key().pipelineId().equals(original.pipelineId())) continue;
+            if (member.context().stateGeneration() > original.stateGeneration())
+                throw MongoCachePipelinePreparations.rebuild(original);
+            if (member.context().stateGeneration() == original.stateGeneration()) result.add(member);
+        }
     }
 
     @Override public Optional<PlanningProgress> startLoadProgress(PipelineIntentScope original, String chain, Set<String> sourceIds) {

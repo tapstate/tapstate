@@ -58,6 +58,7 @@ final class MongoCachePipelineRebuilds implements PipelineCacheRebuilds {
     }
     private static final String PIPELINE_SCOPE = "pipelineScope";
     private static final String SCOPE = "scope";
+    private static final String ID_SCOPE = "_id.scope";
     private static final String OWNER_NODE_ID = "ownerNodeId";
     private static final String OWNER_BOOT_ID = "ownerBootId";
     private static final String CLAIM_GENERATION = "claimGeneration";
@@ -118,7 +119,7 @@ final class MongoCachePipelineRebuilds implements PipelineCacheRebuilds {
                     var expected=originalDirectChannels(session,original);
                     var observed=new java.util.HashSet<DirectChannelContext>();var sources=new java.util.HashSet<String>();
                     for(var value:SystemCollections.DIRECT_CHANNEL_OFFSETS.on(database).find(session,
-                            new Document("_id.scope",MongoPipelinePreparationFacts.scope(old)))) {
+                            new Document(ID_SCOPE,MongoPipelinePreparationFacts.scope(old)))) {
                         var context=MongoDirectChannelRecords.progress(value).context();
                         if(!context.scope().equals(old) || !observed.add(context) || !sources.add(context.sourceId()))throw rebuild(old);
                     }
@@ -382,14 +383,14 @@ final class MongoCachePipelineRebuilds implements PipelineCacheRebuilds {
         var checks = new java.util.LinkedHashMap<String, Document>();
         for (var table : COLD) checks.put(table.collectionName(), new Document("_id.placement.scope", encoded));
         checks.put(SystemCollections.CACHE_SINK_PREPARATIONS.collectionName(), MongoSinkPreparationStore.scopeFilter(target));
-        checks.put(SystemCollections.CACHE_NEST_SHAPES.collectionName(), new Document("_id.scope", encoded));
+        checks.put(SystemCollections.CACHE_NEST_SHAPES.collectionName(), new Document(ID_SCOPE, encoded));
         checks.put(SystemCollections.CACHE_DERIVED_SCHEMAS.collectionName(), new Document(SCOPE, encoded));
         checks.put(SystemCollections.CACHE_PIPELINE_RATE_HISTORY.collectionName(), new Document(SCOPE, encoded));
         checks.put(SystemCollections.CACHE_OPERATOR_CLEANUP.collectionName(), new Document("_id", encoded));
-        checks.put(SystemCollections.DIRECT_CHANNEL_OFFSETS.collectionName(), new Document("_id.scope", encoded));
+        checks.put(SystemCollections.DIRECT_CHANNEL_OFFSETS.collectionName(), new Document(ID_SCOPE, encoded));
         checks.put(SystemCollections.DIRECT_BATCHES.collectionName(), new Document("_id.channel.scope", encoded));
         checks.put(SystemCollections.CACHE_SNAPSHOT_ORDERS.collectionName(), new Document("_id", encoded));
-        checks.put(SystemCollections.CACHE_SNAPSHOT_COUNTS.collectionName(), new Document("_id.scope", encoded));
+        checks.put(SystemCollections.CACHE_SNAPSHOT_COUNTS.collectionName(), new Document(ID_SCOPE, encoded));
         var stages = new java.util.ArrayList<Document>();
         stages.add(new Document("$match", new Document("_id", "cluster")));
         stages.add(new Document("$project", new Document("_id", 1)));
@@ -408,7 +409,7 @@ final class MongoCachePipelineRebuilds implements PipelineCacheRebuilds {
         var encoded = MongoPipelinePreparationFacts.scope(target);
         for (var table : COLD) absent(session, table, new Document("_id.placement.scope", encoded), target);
         MongoSinkPreparationStore.requireEmpty(session, database, target);
-        absent(session, SystemCollections.CACHE_NEST_SHAPES, new Document("_id.scope", encoded), target);
+        absent(session, SystemCollections.CACHE_NEST_SHAPES, new Document(ID_SCOPE, encoded), target);
         absent(session, SystemCollections.CACHE_DERIVED_SCHEMAS, new Document(SCOPE, encoded), target);
         absent(session, SystemCollections.CACHE_PIPELINE_RATE_HISTORY, new Document(SCOPE, encoded), target);
     }

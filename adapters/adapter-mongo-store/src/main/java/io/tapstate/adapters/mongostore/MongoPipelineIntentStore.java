@@ -97,11 +97,15 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
     }
     Optional<PipelineIntentSnapshot> loadForSnapshot(String pipelineId) {
         requireId(pipelineId);
-        return transaction(session -> loadRetainedInTransaction(session, pipelineId).map(snapshot -> {
+        return transaction(session -> loadForSnapshotInTransaction(session, pipelineId));
+    }
+
+    Optional<PipelineIntentSnapshot> loadForSnapshotInTransaction(ClientSession session, String pipelineId) {
+        return loadRetainedInTransaction(session, pipelineId).map(snapshot -> {
             if (bindings.snapshotCachePreparation(session).filter(cache -> sameCache(cache, snapshot.scope())).isEmpty())
                 throw unreadable();
             return snapshot;
-        }));
+        });
     }
 
     Optional<PipelineIntentSnapshot> loadInTransaction(ClientSession session, String pipelineId) {
@@ -1279,7 +1283,7 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
     }
 
     private boolean matchesCurrentCache(ClientSession session, PipelineIntentScope expected) {
-        return bindings.admittedCachePreparation(session).filter(value -> sameCache(value, expected)).isPresent();
+        return bindings.cachePreparationForTransaction(session).filter(value -> sameCache(value, expected)).isPresent();
     }
     private static boolean sameCache(io.tapstate.spi.store.CachePreparation preparation, PipelineIntentScope expected) {
         var current = preparation.businessScope();

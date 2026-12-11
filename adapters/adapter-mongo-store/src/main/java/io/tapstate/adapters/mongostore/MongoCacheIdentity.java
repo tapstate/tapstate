@@ -25,6 +25,14 @@ final class MongoCacheIdentity {
     static final int AUTH_VERSION = 1;
     static final String PREPARING = "PREPARING";
     static final String READY = "READY";
+    private static final String AUTH_PHASE = "authPhase";
+    private static final String AUTH_PREPARATION_ID = "authPreparationId";
+    private static final String AUTH_WRITE_FENCE = "authWriteFence";
+    private static final String CLUSTER_ID = "cluster";
+    private static final String OPERATION_ID = "operationId";
+    private static final String EPOCH_FIELD = "epoch";
+    private static final String IDENTITY_FIELD = "identity";
+    private static final String SCHEMA_FIELD = "schema";
     private static final TransactionOptions TRANSACTION = TransactionOptions.builder()
             .readConcern(ReadConcern.SNAPSHOT).writeConcern(WriteConcern.MAJORITY.withJournal(true)).build();
     private static final TransactionOptions PREPARATION = TransactionOptions.builder()
@@ -138,7 +146,7 @@ final class MongoCacheIdentity {
 
     private static Document requireValidationOperation(Document row, io.tapstate.spi.store.CacheBusinessScope scope, String operation) {
         var marker = MongoValidationSchema.cacheMarker(row);
-        if (!operation.equals(marker.get("operationId")) || !scope.equals(MongoValidationSchema.scope(marker)) || marker.getLong("initializedPipelines") != 0)
+        if (!operation.equals(marker.get(OPERATION_ID)) || !scope.equals(MongoValidationSchema.scope(marker)) || marker.getLong("initializedPipelines") != 0)
             throw refused();
         return marker;
     }
@@ -161,8 +169,8 @@ final class MongoCacheIdentity {
 
     void requireReady(ClientSession session) {
         Document row = requireIdentity(session);
-        if (!READY.equals(row.get("authPhase"))) throw fenced();
-        requireSchema(session, READY, AUTH_VERSION, row.getString("authPreparationId"));
+        if (!READY.equals(row.get(AUTH_PHASE))) throw fenced();
+        requireSchema(session, READY, AUTH_VERSION, row.getString(AUTH_PREPARATION_ID));
     }
 
     void requireRequestReady(MongoReadBudget budget) {
@@ -174,22 +182,22 @@ final class MongoCacheIdentity {
             budget.requireRemaining();
             var selected = budget.database(database).withReadConcern(ReadConcern.SNAPSHOT);
             var row = SystemCollections.CACHE_IDENTITY.on(selected).aggregate(java.util.List.of(
-                    new Document("$match", new Document("_id", "cluster")),
-                    new Document("$project", new Document("identity", "$$ROOT")),
+                    new Document("$match", new Document("_id", CLUSTER_ID)),
+                    new Document("$project", new Document(IDENTITY_FIELD, "$$ROOT")),
                     new Document("$lookup", new Document("from", schemas.getNamespace().getCollectionName())
                             .append("pipeline", java.util.List.of(new Document("$match", new Document("_id", "auth")),
                                     new Document("$limit", 2)))
-                            .append("as", "schema")))).first();
+                            .append("as", SCHEMA_FIELD)))).first();
             if (row != null) {
-                var records = row.getList("schema", Document.class);
-                if (!"cluster".equals(row.get("identity", Document.class).get("_id"))
+                var records = row.getList(SCHEMA_FIELD, Document.class);
+                if (!CLUSTER_ID.equals(row.get(IDENTITY_FIELD, Document.class).get("_id"))
                         || records.size() > 1 || (!records.isEmpty() && !"auth".equals(records.getFirst().get("_id")))) {
                     transaction(budget, session -> { requireReady(session); return null; });
                     return;
                 }
             }
-            var markers = row == null ? java.util.List.<Document>of() : row.getList("schema", Document.class);
-            requireRequestReady(row == null ? null : row.get("identity", Document.class),
+            var markers = row == null ? java.util.List.<Document>of() : row.getList(SCHEMA_FIELD, Document.class);
+            requireRequestReady(row == null ? null : row.get(IDENTITY_FIELD, Document.class),
                     markers.isEmpty() ? null : markers.getFirst());
             budget.requireRemaining();
         });
@@ -198,18 +206,18 @@ final class MongoCacheIdentity {
     /** Validates pre-loaded identity and auth schema documents inside a read-only request snapshot. */
     void requireRequestReady(Document identityRow, Document schemaRow) {
         Document admitted = checkedIdentity(identityRow);
-        if (!READY.equals(admitted.get("authPhase"))) throw fenced();
-        requireSchema(schemaRow, READY, AUTH_VERSION, admitted.getString("authPreparationId"));
+        if (!READY.equals(admitted.get(AUTH_PHASE))) throw fenced();
+        requireSchema(schemaRow, READY, AUTH_VERSION, admitted.getString(AUTH_PREPARATION_ID));
     }
 
     /** Every security-changing request competes with generation publication on this same cache document. */
     void fence(ClientSession session) {
         Document row = requireIdentity(session);
-        if (!READY.equals(row.get("authPhase"))) throw fenced();
-        requireSchema(session, READY, AUTH_VERSION, row.getString("authPreparationId"));
-        long counter = row.getLong("authWriteFence");
-        if (identity.updateOne(session, scopeFilter(expected).append("authPhase", READY).append("authWriteFence", counter),
-                new Document("$inc", new Document("authWriteFence", 1L))).getMatchedCount() != 1) {
+        if (!READY.equals(row.get(AUTH_PHASE))) throw fenced();
+        requireSchema(session, READY, AUTH_VERSION, row.getString(AUTH_PREPARATION_ID));
+        long counter = row.getLong(AUTH_WRITE_FENCE);
+        if (identity.updateOne(session, scopeFilter(expected).append(AUTH_PHASE, READY).append(AUTH_WRITE_FENCE, counter),
+                new Document("$inc", new Document(AUTH_WRITE_FENCE, 1L))).getMatchedCount() != 1) {
             throw new IllegalStateException("cache authentication identity changed within its transaction snapshot");
         }
     }
@@ -230,22 +238,22 @@ final class MongoCacheIdentity {
                 try {
                     rawTransaction(session -> {
                         requireActive.run();
-                        Document row = identity.find(session, new Document("_id", "cluster")).first();
+                        Document row = identity.find(session, new Document("_id", CLUSTER_ID)).first();
                         if (row != null) {
                             row = requireIdentity(session);
-                            if (!operationId.equals(row.get("authPreparationId"))) throw refused();
-                            String phase = row.getString("authPhase");
+                            if (!operationId.equals(row.get(AUTH_PREPARATION_ID))) throw refused();
+                            String phase = row.getString(AUTH_PHASE);
                             requireSchema(session, phase, READY.equals(phase) ? AUTH_VERSION : 0, operationId);
                             if (businessBirth && (!PREPARING.equals(row.get("businessPhase")) || !operationId.equals(row.get("businessPreparationId")))) throw refused();
                         } else {
                             if (!emptyTarget || schemas.find(session).limit(1).first() != null) throw refused();
                             Document initial = scopeFilter(expected).append("layoutId", MongoConfigurationDomain.LAYOUT)
-                                    .append("authPhase", PREPARING).append("authPreparationId", operationId)
-                                    .append("authWriteFence", 0L).append("businessPhase", businessBirth ? PREPARING : "ABSENT");
+                                    .append(AUTH_PHASE, PREPARING).append(AUTH_PREPARATION_ID, operationId)
+                                    .append(AUTH_WRITE_FENCE, 0L).append("businessPhase", businessBirth ? PREPARING : "ABSENT");
                             if (businessBirth) initial.append("businessPreparationId", operationId);
                             identity.insertOne(session, initial);
                             schemas.insertOne(session, new Document("_id", "auth").append("installedVersion", 0)
-                                    .append("epoch", 1L).append("operationId", operationId).append("phase", PREPARING));
+                                    .append(EPOCH_FIELD, 1L).append(OPERATION_ID, operationId).append("phase", PREPARING));
                         }
                         requireActive.run();
                         return null;
@@ -265,22 +273,22 @@ final class MongoCacheIdentity {
                 session.withTransaction(() -> {
                     requireActive.run();
                     Document row = requireIdentity(session);
-                    if (!operationId.equals(row.get("authPreparationId"))) throw refused();
-                    if (READY.equals(row.get("authPhase"))) {
+                    if (!operationId.equals(row.get(AUTH_PREPARATION_ID))) throw refused();
+                    if (READY.equals(row.get(AUTH_PHASE))) {
                         requireSchema(session, READY, AUTH_VERSION, operationId);
                         requireActive.run();
                         return null;
                     }
                     requireSchema(session, PREPARING, 0, operationId);
-                    if (identity.updateOne(session, scopeFilter(expected).append("authPhase", PREPARING)
-                                    .append("authPreparationId", operationId).append("authWriteFence", row.getLong("authWriteFence")),
-                            new Document("$inc", new Document("authWriteFence", 1L))).getMatchedCount() != 1) throw refused();
+                    if (identity.updateOne(session, scopeFilter(expected).append(AUTH_PHASE, PREPARING)
+                                    .append(AUTH_PREPARATION_ID, operationId).append(AUTH_WRITE_FENCE, row.getLong(AUTH_WRITE_FENCE)),
+                            new Document("$inc", new Document(AUTH_WRITE_FENCE, 1L))).getMatchedCount() != 1) throw refused();
                     prepare.accept(session);
-                    if (identity.updateOne(session, scopeFilter(expected).append("authPhase", PREPARING)
-                                    .append("authPreparationId", operationId), new Document("$set", new Document("authPhase", READY)))
+                    if (identity.updateOne(session, scopeFilter(expected).append(AUTH_PHASE, PREPARING)
+                                    .append(AUTH_PREPARATION_ID, operationId), new Document("$set", new Document(AUTH_PHASE, READY)))
                             .getMatchedCount() != 1) throw refused();
-                    if (schemas.updateOne(session, new Document("_id", "auth").append("installedVersion", 0).append("epoch", 1L)
-                                    .append("operationId", operationId).append("phase", PREPARING),
+                    if (schemas.updateOne(session, new Document("_id", "auth").append("installedVersion", 0).append(EPOCH_FIELD, 1L)
+                                    .append(OPERATION_ID, operationId).append("phase", PREPARING),
                             new Document("$set", new Document("installedVersion", AUTH_VERSION).append("phase", READY)))
                             .getMatchedCount() != 1) throw refused();
                     requireActive.run();
@@ -297,23 +305,23 @@ final class MongoCacheIdentity {
         var next = new CacheAuthScope(expected.clusterId(), expected.bindingVersion(), expected.mode(), expected.cacheIncarnation(), nextGeneration);
         return transaction(session -> {
             requireActive.run();
-            Document stored = identity.find(session, new Document("_id", "cluster")).first();
+            Document stored = identity.find(session, new Document("_id", CLUSTER_ID)).first();
             if (matches(stored, next)) {
                 new MongoCacheIdentity(client, identityDatabase(), next).requireReady(session);
-                if (!operationId.equals(stored.get("authPreparationId"))) throw refused();
+                if (!operationId.equals(stored.get(AUTH_PREPARATION_ID))) throw refused();
                 requireActive.run();
                 return next;
             }
             Document original = requireIdentity(session);
-            if (!READY.equals(original.get("authPhase"))) throw fenced();
-            requireSchema(session, READY, AUTH_VERSION, original.getString("authPreparationId"));
-            if (identity.updateOne(session, scopeFilter(expected).append("authPhase", READY)
-                            .append("authWriteFence", original.getLong("authWriteFence")),
-                    new Document("$set", new Document("authGeneration", nextGeneration).append("authPreparationId", operationId))
-                            .append("$inc", new Document("authWriteFence", 1L))).getMatchedCount() != 1) throw refused();
+            if (!READY.equals(original.get(AUTH_PHASE))) throw fenced();
+            requireSchema(session, READY, AUTH_VERSION, original.getString(AUTH_PREPARATION_ID));
+            if (identity.updateOne(session, scopeFilter(expected).append(AUTH_PHASE, READY)
+                            .append(AUTH_WRITE_FENCE, original.getLong(AUTH_WRITE_FENCE)),
+                    new Document("$set", new Document("authGeneration", nextGeneration).append(AUTH_PREPARATION_ID, operationId))
+                            .append("$inc", new Document(AUTH_WRITE_FENCE, 1L))).getMatchedCount() != 1) throw refused();
             if (schemas.updateOne(session, new Document("_id", "auth").append("installedVersion", AUTH_VERSION).append("phase", READY)
-                            .append("operationId", original.get("authPreparationId")).append("epoch", 1L),
-                    new Document("$set", new Document("operationId", operationId))).getMatchedCount() != 1) throw refused();
+                            .append(OPERATION_ID, original.get(AUTH_PREPARATION_ID)).append(EPOCH_FIELD, 1L),
+                    new Document("$set", new Document(OPERATION_ID, operationId))).getMatchedCount() != 1) throw refused();
             requireActive.run();
             return next;
         });
@@ -345,15 +353,15 @@ final class MongoCacheIdentity {
     }
 
     private Document requireIdentity(ClientSession session) {
-        Document row = identity.find(session, new Document("_id", "cluster")).first();
+        Document row = identity.find(session, new Document("_id", CLUSTER_ID)).first();
         return checkedIdentity(row);
     }
     private Document checkedIdentity(Document row) {
         if (row == null || !matches(row, expected)) throw fenced();
         if (!MongoConfigurationDomain.LAYOUT.equals(row.get("layoutId"))
-                || !(row.get("authWriteFence") instanceof Long counter) || counter < 0 || counter == Long.MAX_VALUE
-                || !(row.get("authPreparationId") instanceof String operation) || operation.isBlank()
-                || !(row.get("authPhase") instanceof String phase) || !Set.of(PREPARING, READY).contains(phase)
+                || !(row.get(AUTH_WRITE_FENCE) instanceof Long counter) || counter < 0 || counter == Long.MAX_VALUE
+                || !(row.get(AUTH_PREPARATION_ID) instanceof String operation) || operation.isBlank()
+                || !(row.get(AUTH_PHASE) instanceof String phase) || !Set.of(PREPARING, READY).contains(phase)
                 || !(row.get("businessPhase") instanceof String business) || !Set.of("ABSENT", PREPARING, READY, "RETIRED").contains(business)) {
             throw unreadable();
         }
@@ -367,8 +375,8 @@ final class MongoCacheIdentity {
         if (row == null || !(row.get("installedVersion") instanceof Integer version)) throw unreadable();
         if (version > AUTH_VERSION) throw new TapstateException(MigrationError.DATA_NEWER_THAN_BINARY,
                 Map.of("installed", String.valueOf(version), "supported", String.valueOf(AUTH_VERSION)), null);
-        if (version != installed || !phase.equals(row.get("phase")) || !Long.valueOf(1).equals(row.get("epoch"))
-                || !operationId.equals(row.get("operationId"))) throw unreadable();
+        if (version != installed || !phase.equals(row.get("phase")) || !Long.valueOf(1).equals(row.get(EPOCH_FIELD))
+                || !operationId.equals(row.get(OPERATION_ID))) throw unreadable();
     }
     private static boolean matches(Document row, CacheAuthScope scope) {
         return row != null && scope.clusterId().equals(row.get("clusterId")) && Long.valueOf(scope.bindingVersion()).equals(row.get("bindingVersion"))
@@ -376,7 +384,7 @@ final class MongoCacheIdentity {
                 && Long.valueOf(scope.authGeneration()).equals(row.get("authGeneration"));
     }
     private static Document scopeFilter(CacheAuthScope scope) {
-        return new Document("_id", "cluster").append("clusterId", scope.clusterId()).append("bindingVersion", scope.bindingVersion())
+        return new Document("_id", CLUSTER_ID).append("clusterId", scope.clusterId()).append("bindingVersion", scope.bindingVersion())
                 .append("mode", scope.mode().name()).append("cacheIncarnation", scope.cacheIncarnation()).append("authGeneration", scope.authGeneration());
     }
     private static void requireText(String value) {
@@ -385,6 +393,6 @@ final class MongoCacheIdentity {
     static TapstateException fenced() { return new TapstateException(IoError.CACHE_AUTH_FENCED, Map.of(), null); }
     private static TapstateException refused() { return new TapstateException(StoreError.INITIALIZATION_REFUSED, Map.of(), null); }
     private static TapstateException unreadable() {
-        return new TapstateException(IoError.DOCUMENT_UNREADABLE, Map.of("id", "cache-auth", "field", "identity"), null);
+        return new TapstateException(IoError.DOCUMENT_UNREADABLE, Map.of("id", "cache-auth", "field", IDENTITY_FIELD), null);
     }
 }
