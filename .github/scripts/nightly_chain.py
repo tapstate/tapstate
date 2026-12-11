@@ -1,8 +1,10 @@
 """Validate daily lineage independently of test artifacts and test conclusions."""
 from datetime import timedelta, timezone
 import json
+import os
 import re
 import subprocess
+from urllib.error import HTTPError
 
 FEATURE = '.github/workflows/nightly-feature-test.yml'
 BASIC = '.github/workflows/nightly-basic-test.yml'
@@ -12,8 +14,16 @@ BASIC_TITLE = re.compile(r'Full Nightly Basic Test @ ([0-9a-f]{40}) \| Feature (
 
 
 def api(repository, suffix):
-    return json.loads(subprocess.check_output(
-        ['gh', 'api', f'repos/{repository}/{suffix}'], text=True, stderr=subprocess.PIPE, timeout=30))
+    path = f'repos/{repository}/{suffix}'
+    command = ['gh', 'api', path]
+    if os.environ.get('PERFORMANCE_GITHUB_READ_RETRY') == 'true':
+        from baseline import get_bytes
+
+        try:
+            return json.loads(get_bytes(f'https://api.github.com/{path}'))
+        except HTTPError as error:
+            raise subprocess.CalledProcessError(error.code, command, stderr=f'GitHub API (HTTP {error.code})') from error
+    return json.loads(subprocess.check_output(command, text=True, stderr=subprocess.PIPE, timeout=30))
 
 
 def write_api(repository, suffix, payload):

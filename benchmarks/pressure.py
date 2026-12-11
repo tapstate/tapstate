@@ -84,7 +84,7 @@ def checks(row, entry, limits, environment):
             result.append({"arm": name, "status": "incomplete-window", "reference_matched": False})
             continue
         windows = arm.get("pressure_windows", [])
-        limit = limits.get(key(row, arm, name))
+        limit = None if "source_pacing_trace" in arm else limits.get(key(row, arm, name))
         if limit and limit["conditions"] != conditions(row, arm, environment):
             limit = None
         if [w.get("phase") for w in windows] != [phase for _, phase in expected]:
@@ -172,6 +172,8 @@ def reference_groups(report, *, followup=False):
                          or any(check["status"] == "regression" for check in row.get("pressure_checks", []))):
             continue
         for name, arm in row.get("paired_arms", {"single": row}).items():
+            if "source_pacing_trace" in arm:
+                raise ValueError("A source pacing trace is diagnostic and cannot calibrate CDC pressure references")
             if not arm.get("pressure_windows"):
                 continue
             qualified = [c for c in row.get("pressure_checks", []) if c["arm"] == name]
