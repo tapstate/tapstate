@@ -2391,16 +2391,19 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         }
     }
 
+    private boolean awaitingStartupOpener(Owner owner) {
+        if (owner.opener != null || owner.ended.get()) return false;
+        for (var original : owner.sessions) {
+            var session = sessions.get(original);
+            if (session != null && session.starting && !session.ended.get() && session.failure.get() == null) return true;
+        }
+        return false;
+    }
+
     private void scheduleMaintenance(Owner owner) {
         if (ownerOperations.isShutdown() || owner.stopping) return;
         // A multi-source start can release the monitor while closing an earlier source's mismatched tail.
-        // Let that start bind this owner's opener before maintenance tries to open its reader.
-        if (owner.opener == null && !owner.ended.get()) {
-            for (var original : owner.sessions) {
-                var session = sessions.get(original);
-                if (session != null && session.starting && !session.ended.get() && session.failure.get() == null) return;
-            }
-        }
+        if (awaitingStartupOpener(owner)) return;
         var physical = owner.physical;
         var current = owner.controlStores;
         if (owner.ended.get() || owner.drainingReports() || owner.retry.waiting() || current == null

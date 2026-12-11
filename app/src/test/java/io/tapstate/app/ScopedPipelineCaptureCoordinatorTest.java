@@ -2095,6 +2095,28 @@ class ScopedPipelineCaptureCoordinatorTest {
         }
     }
 
+    @Test void maintenanceReleasesAnUnboundClaimWhileFailedStartupCleanupIsPending() throws Exception {
+        try (var f = new Fixture(ReadMode.SNAPSHOT_AND_CDC)) {
+            var held = ownedShared(f, false, ignored -> {}, () -> {});
+            var opening = new IllegalStateException("shared history unavailable");
+            var cleanup = new IllegalStateException("cleanup interrupted before detaching the session");
+            doThrow(opening).when(f.configuration).inspectSharedHistory(eq(held.preparation()),
+                    anyString(), anyString(), anyString(), anyString());
+            doThrow(cleanup).doNothing().when(f.boundedLoads).forget(ORIGINAL);
+
+            assertThatThrownBy(() -> held.run().startCapture("flow", f.snapshot(), f.models()))
+                    .isSameAs(opening).hasSuppressedException(cleanup);
+            assertThat(held.run().isCapturing("flow")).isTrue();
+            org.springframework.test.util.ReflectionTestUtils.invokeMethod(f.coordinator, "maintenanceTick");
+            awaitOwnerOperations(f);
+            verify(f.ownership).release(held.claim());
+
+            held.run().stopCapture("flow", false);
+            assertThat(held.run().isCapturing("flow")).isFalse();
+            verify(f.ownership, times(1)).release(held.claim());
+        }
+    }
+
     private static ExecutionFence retainForPeer(Fixture f, OwnedShared held, PipelineState state) {
         var peer = new PipelineIntentScope("cluster", 1, "cache", "peer", 11);
         var claim = new WorkloadClaimFence(new WorkloadClaimKey("cluster", WorkloadClaimType.PIPELINE_ACTUATION, "peer"),
