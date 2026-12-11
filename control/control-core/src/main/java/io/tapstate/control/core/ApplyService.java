@@ -17,9 +17,11 @@ import io.tapstate.core.dsl.TargetConnectorRules;
 import io.tapstate.core.dsl.Workspace;
 import io.tapstate.core.dsl.WriteKeyRules;
 import io.tapstate.core.model.PipelineResource;
+import io.tapstate.core.model.ReadMode;
 import io.tapstate.core.model.Resource;
 import io.tapstate.core.model.ServeBlock;
 import io.tapstate.core.model.ServeResource;
+import io.tapstate.core.model.Settings;
 import io.tapstate.core.model.SourceMode;
 import io.tapstate.core.model.SourceRef;
 import io.tapstate.core.model.SourceResource;
@@ -906,8 +908,9 @@ public final class ApplyService {
     public Resource prepareTyped(Resource resource) {
         Objects.requireNonNull(resource, "resource");
         if (resource instanceof PipelineResource pipeline) {
-            return planResourcesAndWorkspace(List.of(pipeline), Map.of(), ValidationScope.ONLINE_SOURCE,
-                    capturePublicationReads(pipeline)).plan().artifacts().getFirst().resource();
+            var reads = capturePublicationReads(pipeline);
+            return planResourcesAndWorkspace(List.of(withDraftReadMode(pipeline, reads)), Map.of(),
+                    ValidationScope.ONLINE_SOURCE, reads).plan().artifacts().getFirst().resource();
         }
         return planResources(List.of(resource), Map.of(), ValidationScope.ONLINE_SOURCE)
                 .artifacts().getFirst().resource();
@@ -937,7 +940,8 @@ public final class ApplyService {
         Objects.requireNonNull(resource, "resource");
         var reads = capturePublicationReads(resource);
         var previous = Optional.ofNullable(reads.previous());
-        var planned = planResourcesAndWorkspace(List.of(resource), Map.of(), ValidationScope.ONLINE_SOURCE, reads);
+        var planned = planResourcesAndWorkspace(List.of(withDraftReadMode(resource, reads)), Map.of(),
+                ValidationScope.ONLINE_SOURCE, reads);
         var plan = planned.plan();
         var prepared = plan.artifacts().getFirst();
         if (live != null && prepared.resource() instanceof PipelineResource replacement) {
@@ -955,6 +959,26 @@ public final class ApplyService {
         definitions.put(attributed.id(), attributed);
         return new DraftPublicationPlan(publishedPlan,
                 new SchemaDerivation.PublishedInputs(definitions, reads.models(), reads.managedSource()));
+    }
+
+    private static Resource withDraftReadMode(Resource resource, PublicationReads reads) {
+        if (!(resource instanceof PipelineResource pipeline) || pipeline.settings() != null
+                || pipeline.sources().isEmpty()) {
+            return resource;
+        }
+        var snapshotSources = new java.util.HashSet<String>();
+        for (Resource dependency : reads.inventory().resources()) {
+            if (dependency instanceof SourceResource source && source.mode() == SourceMode.SNAPSHOT) {
+                snapshotSources.add(source.id());
+            }
+        }
+        if (!snapshotSources.containsAll(pipeline.sourceIds())) {
+            return pipeline;
+        }
+        // A snapshot source has no tail. Persist the bounded execution mode in the draft artifact.
+        return new PipelineResource(pipeline.id(), pipeline.metadata(), pipeline.sources(), pipeline.transforms(),
+                pipeline.view(), pipeline.serve(), new Settings(null, null, null, null, ReadMode.SNAPSHOT_ONLY, null),
+                pipeline.experimental());
     }
 
     /** Preview and publication validate the same captured dependency closure. */
