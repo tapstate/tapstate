@@ -85,6 +85,9 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
     private Set<Integer> coveredSnapshotOrdinals = Set.of();
     private final Map<Integer, Watermark> coveredSnapshotBounds = new LinkedHashMap<>();
     private Watermark replicaRootSnapshotBound;
+    private Watermark heldReplicaRootBound;
+    private boolean replicaSnapshotGroupReady;
+    private long releasedReplicaSnapshotEpoch;
     private final NestStore<RootAssembly> store;
     private final RootStateBatch rootBatch;
     private final boolean batchDeepSnapshots;
@@ -476,7 +479,7 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
         forgetDeletionsReplayCannotReach();
         // Only after the documents above have gone out, for the usual reason: a bound offered ahead of what is
         // queued behind it would say it had left.
-        return (!forgetHandOversThatHaveLanded() || bounds == null || bounds.release(this::tryEmit))
+        return (!forgetHandOversThatHaveLanded() || bounds == null || bounds.release(this::offerBound))
                 && releaseReplicaSnapshotBounds();
     }
 
@@ -1399,8 +1402,9 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
         if (bounds == null) {
             return true;
         }
-        if (!coveredSnapshotOrdinals.isEmpty()
-                && io.tapstate.runtime.engine.FrontierOrders.unpack(watermark.timestamp()).seq() == SourceOrder.SNAPSHOT_SEQ) {
+        SourceOrder order = io.tapstate.runtime.engine.FrontierOrders.unpack(watermark.timestamp());
+        if (!coveredSnapshotOrdinals.isEmpty() && order.seq() == SourceOrder.SNAPSHOT_SEQ
+                && order.epoch() > releasedReplicaSnapshotEpoch) {
             if (coveredSnapshotOrdinals.contains(ordinal)) {
                 coveredSnapshotBounds.put(ordinal, watermark);
                 return releaseReplicaSnapshotBounds();
@@ -1410,22 +1414,40 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
                 replicaRootSnapshotBound = watermark;
             }
         }
-        return bounds.advance(ordinal, watermark, this::tryEmit) && releaseReplicaSnapshotBounds();
+        return bounds.advance(ordinal, watermark, this::offerBound) && releaseReplicaSnapshotBounds();
     }
 
-    /** An empty child handoff covers the root outputs only once the root bound can leave this assembler. */
+    private boolean offerBound(Watermark watermark) {
+        if (replicaRootSnapshotBound != null && watermark.key() == replicaRootSnapshotBound.key()
+                && watermark.timestamp() == replicaRootSnapshotBound.timestamp()) {
+            heldReplicaRootBound = watermark;
+            return true;
+        }
+        return tryEmit(watermark);
+    }
+
+    /** Keep the root owed if a stop occurs between durable acknowledgements of the covered tables. */
     private boolean releaseReplicaSnapshotBounds() {
-        if (coveredSnapshotBounds.isEmpty() || replicaRootSnapshotBound == null) return true;
-        var root = replicaRootSnapshotBound;
-        if (!bounds.release(this::tryEmit)) return false;
-        if (!bounds.hasPassed(snapshotAxes.chainOn(root.key()),
-                io.tapstate.runtime.engine.FrontierOrders.unpack(root.timestamp()))) return true;
+        if (replicaRootSnapshotBound == null) return true;
+        if (!bounds.release(this::offerBound)) return false;
+        if (heldReplicaRootBound == null) return true;
+        if (!replicaSnapshotGroupReady) {
+            if (!coveredSnapshotBounds.keySet().containsAll(coveredSnapshotOrdinals)) return true;
+            replicaSnapshotGroupReady = true;
+        }
         var pending = coveredSnapshotBounds.entrySet().iterator();
         while (pending.hasNext()) {
             var child = pending.next();
-            if (!bounds.advance(child.getKey(), child.getValue(), this::tryEmit)) return false;
+            if (!bounds.advance(child.getKey(), child.getValue(), this::offerBound)) return false;
+            if (!bounds.hasPassed(snapshotAxes.chainOn(child.getValue().key()),
+                    io.tapstate.runtime.engine.FrontierOrders.unpack(child.getValue().timestamp()))) return true;
             pending.remove();
         }
+        if (!tryEmit(heldReplicaRootBound)) return false;
+        releasedReplicaSnapshotEpoch = io.tapstate.runtime.engine.FrontierOrders.unpack(heldReplicaRootBound.timestamp()).epoch();
+        heldReplicaRootBound = null;
+        replicaRootSnapshotBound = null;
+        replicaSnapshotGroupReady = false;
         return true;
     }
 
@@ -1487,7 +1509,7 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
             return false;
         }
         snapshotWaiters = null;
-        return bounds == null || bounds.release(this::tryEmit);
+        return bounds == null || bounds.release(this::offerBound);
     }
 
     /**
@@ -2368,7 +2390,7 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
         flushingCompletedReferenceBatch = false;
         // Flush each bounded batch before taking in another. The last send can clear a window's hold
         // without going through sendFolded, so release its bound here too, retrying a refused offer.
-        return settledMissingReferencesOnComplete && (bounds == null || bounds.release(this::tryEmit));
+        return settledMissingReferencesOnComplete && (bounds == null || bounds.release(this::offerBound));
     }
 
     private void waitForReference(Object key, long ts, RootAssembly assembly,
@@ -2416,7 +2438,7 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
         writes.flush();
         if (!flush()) return false;
         // A bound follows the actual output; queued documents must never be overtaken.
-        return !letGo || bounds == null || bounds.release(this::tryEmit);
+        return !letGo || bounds == null || bounds.release(this::offerBound);
     }
 
     private boolean sendWindow(Map.Entry<Object, Window> entry, Iterator<Map.Entry<Object, Window>> open,

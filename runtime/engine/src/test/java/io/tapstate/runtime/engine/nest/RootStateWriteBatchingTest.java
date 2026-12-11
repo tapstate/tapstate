@@ -768,8 +768,8 @@ class RootStateWriteBatchingTest {
     }
 
     @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
-    void aCoveredChildSnapshotBoundWaitsForTheRootBound(boolean empty) throws Exception {
+    @org.junit.jupiter.params.provider.CsvSource({"false,true", "true,true", "false,false", "true,false"})
+    void aCoveredChildSnapshotBoundWaitsForTheRootBound(boolean empty, boolean childArrivesFirst) throws Exception {
         Fixture f = new Fixture(ARRAY_TREE, NestSendPolicy.within(0), 1,
                 new RecordingStore(), true, NestClock.SYSTEM);
         f.assembler.withReplicaSnapshotRows(new NestBinding.ReplicaSnapshotRows() {
@@ -781,8 +781,10 @@ class RootStateWriteBatchingTest {
         var snapshot = io.tapstate.core.event.SourceOrder.snapshotRow(1);
         var rootBound = new Watermark(FrontierOrders.pack("order", snapshot), f.axes.axisOf("order"));
         var childBound = new Watermark(FrontierOrders.pack("item", snapshot), f.axes.axisOf("item"));
-        assertThat(f.assembler.tryProcessWatermark(1, childBound)).isTrue();
-        assertThat(f.drainRaw()).isEmpty();
+        if (childArrivesFirst) {
+            assertThat(f.assembler.tryProcessWatermark(1, childBound)).isTrue();
+            assertThat(f.drainRaw()).isEmpty();
+        }
         if (!empty) {
             var rows = new TestInbox();
             rows.add(Envelope.read(0, "order", row("order_id", 0, "cust_ref", "C1"), null).withOrder(snapshot));
@@ -796,7 +798,16 @@ class RootStateWriteBatchingTest {
             items.addAll(f.drainRaw());
         }
         assertThat(accepted).isTrue();
-        assertThat(items).endsWith(rootBound, childBound).hasSize(empty ? 2 : 3);
+        if (!childArrivesFirst) {
+            assertThat(items).noneMatch(Watermark.class::isInstance);
+            accepted = false;
+            for (int attempt = 0; attempt < 4 && !accepted; attempt++) {
+                accepted = f.assembler.tryProcessWatermark(1, childBound);
+                items.addAll(f.drainRaw());
+            }
+            assertThat(accepted).isTrue();
+        }
+        assertThat(items).endsWith(childBound, rootBound).hasSize(empty ? 2 : 3);
         if (!empty) assertThat(items.getFirst()).isInstanceOf(Envelope.class);
     }
 
