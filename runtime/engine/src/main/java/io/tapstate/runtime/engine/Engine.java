@@ -12,6 +12,7 @@ import com.hazelcast.jet.core.metrics.Measurement;
 import com.hazelcast.jet.core.metrics.MetricNames;
 import com.hazelcast.jet.core.metrics.MetricTags;
 import io.tapstate.core.common.TapstateException;
+import io.tapstate.core.lifecycle.CheckpointJobReadings;
 import io.tapstate.core.lifecycle.PipelineNodeMetrics;
 import io.tapstate.core.lifecycle.CdcDeliveryTotals;
 import io.tapstate.core.lifecycle.HistogramBounds;
@@ -874,8 +875,12 @@ public final class Engine {
      * namespace are two pieces of work, so their readings add.
      */
     private Map<String, Long> byNamespace(String pipelineId, Function<String, String> subjectOf) {
+        return sumByNamespace(byChain(pipelineId, subjectOf));
+    }
+
+    private static Map<String, Long> sumByNamespace(Map<String, Long> subjects) {
         Map<String, Long> perNamespace = new HashMap<>();
-        byChain(pipelineId, subjectOf).forEach((subject, reading) ->
+        subjects.forEach((subject, reading) ->
                 perNamespace.merge(JoinRecomputeMetricNames.namespaceOf(subject), reading, Long::sum));
         return perNamespace;
     }
@@ -1283,6 +1288,18 @@ public final class Engine {
     private Map<String, Long> byChain(String pipelineId, Function<String, String> chainOf) {
         Job job = liveJob(pipelineId);
         return job == null ? Map.of() : highestIn(job.getMetrics(), chainOf);
+    }
+
+    public CheckpointJobReadings checkpointJobReadings(String pipelineId) {
+        Job job = liveJob(pipelineId);
+        if (job == null) return new CheckpointJobReadings(Map.of(), Map.of(), Map.of(), Map.of(), Map.of(), Map.of());
+        JobMetrics collected = job.getMetrics();
+        return new CheckpointJobReadings(highestIn(collected, FrontierMetricNames::chainOf),
+                highestIn(collected, FrontierMetricNames::stalledChainOf),
+                highestIn(collected, NestDeadLetterMetricNames::namespaceOf),
+                sumByNamespace(highestIn(collected, JoinRecomputeMetricNames::doneSubjectOf)),
+                sumByNamespace(highestIn(collected, JoinRecomputeMetricNames::expectedSubjectOf)),
+                highestIn(collected, AggregateMetricNames::readingOf));
     }
 
     /**

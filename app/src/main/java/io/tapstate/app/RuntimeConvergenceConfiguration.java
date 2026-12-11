@@ -129,6 +129,7 @@ class RuntimeConvergenceConfiguration {
                         Instant.now()),
                 (id, at) -> captureCoordinator.measurements(id, executionPlans.current(List.of(id)).get(id), at),
                 Clock.systemUTC()).withAggregateReadings(engine::aggregateReadings)
+                .withCheckpointJobReadings(engine::checkpointJobReadings)
                 .withOrdinaryResumeSample((scope, state, checkpoint, at) ->
                         ordinaryResumeSample(engine, scope, state, checkpoint, at))
                 .withResumeSample((scope, binding, at) -> {

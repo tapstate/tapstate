@@ -133,6 +133,26 @@ class EveryMetricMeasuredReachesTheStoredViewTest {
     }
 
     @Test
+    void eachRunningPublicationUsesItsOwnOperatorReadings() {
+        state.create("orders", PipelineState.RUNNING.name(), AT);
+        var calls = new java.util.concurrent.atomic.AtomicInteger();
+        var publisher = everythingWired().withCheckpointJobReadings(id -> {
+            long version = calls.incrementAndGet();
+            return new io.tapstate.core.lifecycle.CheckpointJobReadings(Map.of("chain", version),
+                    Map.of("chain", version), Map.of(), Map.of(), Map.of(), Map.of("aggregateGroups.region", version));
+        });
+        for (long version = 1; version <= 2; version++) {
+            publisher.publish("orders");
+            var observed = observations.read("orders").orElseThrow();
+            assertThat(calls.get()).isEqualTo((int) version);
+            assertThat(observed.metrics()).containsEntry("aggregateGroups.region", version);
+            var frontier = observed.facts().stream().filter(f -> f.name().equals("tapstate.pipeline.frontier.gap"))
+                    .findFirst().orElseThrow();
+            assertThat(frontier.points().getFirst().value()).isEqualTo(version);
+        }
+    }
+
+    @Test
     @DisplayName("what an aggregate step reports reaches the stored view under its step, and nothing is invented for a step that reported nothing")
     void anAggregateStepsReadingsReachTheStoredView() {
         state.create("orders", PipelineState.RUNNING.name(), AT);

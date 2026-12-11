@@ -4,6 +4,7 @@ import io.tapstate.core.event.Op;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.spi.store.IoError;
 import io.tapstate.spi.store.PipelineIntentScope;
+import io.tapstate.core.lifecycle.CheckpointJobReadings;
 import io.tapstate.core.lifecycle.CheckpointDoc;
 import io.tapstate.core.lifecycle.CaptureReading;
 import io.tapstate.core.lifecycle.CdcDeliveryTotals;
@@ -466,6 +467,7 @@ public final class ObservationPublisher {
     private final Function<String, SnapshotReading> runSnapshots;
     private final Function<String, InitialLoad> initialLoads;
     private final java.util.function.BiFunction<String, Instant, CaptureMeasurements> captureMeasurements;
+    private volatile Function<String, CheckpointJobReadings> checkpointJobReadings;
     private final AtomicReference<Function<String, Map<String, Long>>> aggregateReadings =
             new AtomicReference<>(id -> Map.of());
     private final Function<String, Map<String, Long>> frontierGaps;
@@ -908,6 +910,11 @@ public final class ObservationPublisher {
         return this;
     }
 
+    public ObservationPublisher withCheckpointJobReadings(Function<String, CheckpointJobReadings> readings) {
+        checkpointJobReadings = Objects.requireNonNull(readings, "readings");
+        return this;
+    }
+
     public ObservationPublisher withAggregateReadings(Function<String, Map<String, Long>> readings) {
         this.aggregateReadings.set(Objects.requireNonNull(readings, "readings"));
         return this;
@@ -1096,8 +1103,10 @@ public final class ObservationPublisher {
                 // Share each measurement between the observation and its alert watches. A second read
                 // could describe a different pass, especially while a failed execution is being released.
                 readings = nestStateReadings.apply(pipelineId);
-                gaps = frontierGaps.apply(pipelineId);
-                pinned = frontierStalls.apply(pipelineId);
+                var source = checkpointJobReadings;
+                var operators = actual == PipelineState.RUNNING && source != null ? source.apply(pipelineId) : null;
+                gaps = operators == null ? frontierGaps.apply(pipelineId) : operators.gaps();
+                pinned = operators == null ? frontierStalls.apply(pipelineId) : operators.stalls();
                 CaptureMeasurements measuredCapture = capture == null && captureMeasurements != null
                         ? Objects.requireNonNull(captureMeasurements.apply(pipelineId, at), "capture measurements") : null;
                 SnapshotReading loaded = capture != null ? capture.loaded()
@@ -1111,8 +1120,9 @@ public final class ObservationPublisher {
                 var nativeDelivery = movement.nativeDelivery();
                 var movementFacts = movement.facts();
                 List<MetricFact> measured = new ArrayList<>(facts(pipelineId, actual, at, readings, gaps, pinned,
-                        nestDeadLetters.apply(pipelineId), joinRecomputeDone.apply(pipelineId),
-                        joinRecomputeExpected.apply(pipelineId), loaded, readThisRun, movementFacts));
+                        operators == null ? nestDeadLetters.apply(pipelineId) : operators.discarded(),
+                        operators == null ? joinRecomputeDone.apply(pipelineId) : operators.rebuildDone(),
+                        operators == null ? joinRecomputeExpected.apply(pipelineId) : operators.rebuildExpected(), loaded, readThisRun, movementFacts));
                 boolean unavailable = state != null && state.unavailable();
                 if (unavailable)
                     measured.removeIf(fact -> switch (fact.name()) {
@@ -1120,7 +1130,8 @@ public final class ObservationPublisher {
                                 CdcDeliveryTotals.COUNT_METRIC, CdcDeliveryTotals.TOTAL_MILLIS_METRIC -> true;
                         default -> false;
                     });
-                measured.addAll(aggregateFacts(pipelineId, at, aggregateReadings.get().apply(pipelineId)));
+                measured.addAll(aggregateFacts(pipelineId, at,
+                        operators == null ? aggregateReadings.get().apply(pipelineId) : operators.aggregates()));
                 published = new Observation(pipelineId, actual,
                         FlatMetricProjection.of(measured, FLAT_REDUCTIONS).metrics(),
                         loaded.byTable(), capture != null ? capture.positions()
