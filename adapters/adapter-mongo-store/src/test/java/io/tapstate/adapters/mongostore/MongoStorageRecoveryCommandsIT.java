@@ -248,7 +248,12 @@ class MongoStorageRecoveryCommandsIT {
                         .isInstanceOf(TapstateException.class);
 
                 SystemCollections.CACHE_CLUSTER_RECOVERY_QUEUE.on(cacheDb).drop();
+                // A retained CACHE may predate optional CDC evidence; a prepared one includes it in the inventory.
+                var evidence = SystemCollections.SRS_CDC_CAPABILITIES;
+                if (retirementReplyWasLost) evidence.on(cacheDb).drop();
                 var verified = config.inspectClusterHistoryReset(original, cache, selection, active);
+                assertThat(verified.historyReset().namespaces().get(cacheDb.getName()).contains(evidence.collectionName()))
+                        .isEqualTo(!retirementReplyWasLost);
                 assertThat(verified.affectedPipelineIds()).containsExactly("a");
                 assertThat(verified.definitionHashes()).containsOnlyKeys("a", "source", "views");
                 var commands = config.recoveryCommands();

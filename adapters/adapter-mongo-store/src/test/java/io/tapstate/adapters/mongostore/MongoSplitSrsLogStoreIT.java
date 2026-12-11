@@ -339,6 +339,40 @@ class MongoSplitSrsLogStoreIT {
     }
 
     @Test
+    void openingACaptureWithoutOptionalStorageKeepsTheLogAndSkipsCatalogCommands() {
+        withCapabilityCache(f -> {
+            SystemCollections.SRS_CDC_CAPABILITIES.on(f.database()).drop();
+            f.commands().clear();
+            f.log().declareCdcCapabilities(RING, 7, f.fence(), fullEvidence());
+            var record = capabilityRecord(1, f.fence());
+            f.log().store(RING, 0, record);
+            assertThat(f.log().load(RING, 0)).contains(record);
+            assertThat(f.commands()).noneMatch(command -> command.containsKey("listCollections")
+                    || command.containsKey("listIndexes") || command.containsKey("createIndexes") || command.containsKey("create"));
+            assertThat(f.database().listCollectionNames()).doesNotContain(SystemCollections.SRS_CDC_CAPABILITIES.collectionName());
+            assertThat(f.log().cdcCapabilityRanges(RING, 0, 0)).isEmpty();
+            assertThat(f.log().activeCdcCapabilities(RING, 7)).isEmpty();
+        });
+    }
+
+    @Test
+    void preparingARetainedCacheIsIdempotentAndEnablesOnlyLaterCoverage() {
+        withCapabilityCache(f -> {
+            var table = SystemCollections.SRS_CDC_CAPABILITIES;
+            table.on(f.database()).drop();
+            f.log().store(RING, 0, capabilityRecord(1, f.fence()));
+            var structure = new MongoCacheMetadataStructure(f.database(), java.time.Duration.ofDays(15));
+            structure.prepareSrsCapabilityStorage(f.client(), CAPABILITY_SCOPE, () -> {});
+            f.commands().clear();
+            structure.prepareSrsCapabilityStorage(f.client(), CAPABILITY_SCOPE, () -> {});
+            assertThat(f.commands()).noneMatch(command -> command.containsKey("create") || command.containsKey("createIndexes"));
+            f.log().declareCdcCapabilities(RING, 7, f.fence(), fullEvidence());
+            f.log().store(RING, 1, capabilityRecord(2, f.fence()));
+            assertThat(f.log().cdcCapabilityRanges(RING, 0, 1)).containsExactly(coverage(1, 1, f.fence(), fullEvidence()));
+        });
+    }
+
+    @Test
     void declaredCoverageSurvivesRestartAndIntersectsTheDurableTrimBoundary() {
         withCapabilityCache(f -> {
             f.log().declareCdcCapabilities(RING, 7, f.fence(), fullEvidence());
@@ -426,6 +460,7 @@ class MongoSplitSrsLogStoreIT {
         withCapabilityCache(f -> {
             f.log().store(RING, 0, capabilityRecord(1, f.fence()));
             var table = SystemCollections.SRS_CDC_CAPABILITIES;
+            table.on(f.database()).drop();
             f.database().createCollection(table.collectionName(), new com.mongodb.client.model.CreateCollectionOptions()
                     .collation(com.mongodb.client.model.Collation.builder().locale("en")
                             .collationStrength(com.mongodb.client.model.CollationStrength.SECONDARY).build()));
@@ -582,7 +617,8 @@ class MongoSplitSrsLogStoreIT {
         var receipts = new MongoStructureFailureScope.CommandObserver();
         var listener = new com.mongodb.event.CommandListener() {
             @Override public void commandStarted(com.mongodb.event.CommandStartedEvent event) {
-                if (event.getCommand().containsKey("txnNumber") || event.getCommandName().equals("find")) {
+                if (event.getCommand().containsKey("txnNumber") || List.of("find", "listCollections", "listIndexes",
+                        "createIndexes", "create").contains(event.getCommandName())) {
                     commands.add(event.getCommand().clone());
                 }
             }
@@ -596,7 +632,7 @@ class MongoSplitSrsLogStoreIT {
                 try (var session = client.startSession()) {
                     for (var table : List.of(SystemCollections.CACHE_IDENTITY, SystemCollections.CACHE_SCHEMA_MIGRATIONS,
                             SystemCollections.SRS_CHAINS, SystemCollections.SRS_MODELS, SystemCollections.SRS_MODEL_CONTEXTS,
-                            SystemCollections.SRS_EVENTS, SystemCollections.SRS_LOG_BOUNDS, SystemCollections.CACHE_WORKLOAD_CLAIMS,
+                            SystemCollections.SRS_EVENTS, SystemCollections.SRS_LOG_BOUNDS, SystemCollections.SRS_CDC_CAPABILITIES, SystemCollections.CACHE_WORKLOAD_CLAIMS,
                             SystemCollections.SRS_CONSUMERS, SystemCollections.CACHE_SRS_CONSUMER_OFFSETS)) {
                         table.prepareCollectionOn(database, session);
                         for (var index : table.indexes()) IndexEnsure.createInTransaction(session, table.on(database), index);

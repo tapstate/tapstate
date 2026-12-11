@@ -373,6 +373,26 @@ class CdcStartAdmissionIT {
         }
     }
 
+    @Test
+    void joiningARetainedCachePreparesEvidenceBeforeAnyCaptureStarts() throws Exception {
+        try (var storage = PreparedNativeStore.create(); var client = MongoClients.create(storage.cacheUri())) {
+            var database = client.getDatabase(storage.cacheDatabase());
+            var table = SystemCollections.SRS_CDC_CAPABILITIES;
+            assertThat(table.on(database).listIndexes()).anyMatch(index ->
+                    table.indexes().getFirst().indexName().equals(index.getString("name")));
+            table.on(database).drop();
+            try (var server = InProcessServer.startPrepared(storage, List.of())) {
+                storage.loginAndAwaitBusiness(new ControlPlane(server.baseUrl()));
+                Await.until("the retained CACHE evidence index to be prepared", Duration.ofSeconds(40),
+                        () -> database.listCollectionNames().into(new ArrayList<>()).contains(table.collectionName())
+                                && table.on(database).listIndexes().into(new ArrayList<>()).stream().anyMatch(index ->
+                                table.indexes().getFirst().indexName().equals(index.getString("name"))),
+                        () -> database.listCollectionNames().into(new ArrayList<>()).toString());
+                assertThat(table.on(database).countDocuments()).isZero();
+            }
+        }
+    }
+
     @ParameterizedTest
     @ValueSource(strings = {"NONE", "PARTIAL", "FULL"})
     void aFreshEarliestReaderUsesTheServingSrsWritersOwnEvidence(String before, @TempDir Path directory) throws Exception {

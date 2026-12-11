@@ -54,6 +54,26 @@ class CdcCompiledInputsTest {
     }
 
     @Test
+    void unwindBlocksMissingBeforeOnUpdatesThatAnOperationFilterForwards() {
+        String unwind = "  - { id: expanded, type: unwind, from: %s, path: items, include_array_index: ordinal, element_type: string }\n";
+        String sink = "serve: { from: expanded, sync: [{ source: sink }] }\n";
+        var direct = compile("transforms:\n" + unwind.formatted("orders") + sink);
+        var filtered = compile("""
+                transforms:
+                  - { id: selected, type: filter, from: orders, expr: "op == 'u'" }
+                """ + unwind.formatted("selected") + sink);
+        var missing = new CdcEventCapability(CdcEventCapability.Emission.SUPPORTED, CdcEventCapability.BeforeImage.NONE);
+        for (var route : List.of(direct, filtered)) {
+            assertThat(route).filteredOn(input -> input.requirement().step().equals("expanded")
+                    && input.requirement().event() == Op.UPDATE).singleElement().satisfies(input ->
+                    assertThat(CdcStartEvidence.evaluate(input.requirement().requirement(), input.requirement().pathEvidence(),
+                            false, CdcEventCapability.Emission.UNKNOWN, missing)).isEqualTo(CdcStartEvidence.Decision.BLOCK));
+        }
+        assertThat(filtered).noneMatch(input -> input.requirement().step().equals("expanded")
+                && input.requirement().event() == Op.DELETE);
+    }
+
+    @Test
     void anUnprovenPredicateCannotTurnMissingImagesIntoAHardRefusal() {
         var subjects = compile("""
                 transforms:

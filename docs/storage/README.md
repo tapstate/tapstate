@@ -83,6 +83,13 @@ After storage setup, choose **MongoDB Atlas** when adding an Atlas data source. 
 checks and capture path handle Atlas-specific service restrictions. Give the ordinary Source
 its own ID; the default application target keeps its system-managed identity.
 
+### Optional shared SRS evidence
+
+A node joining a retained CACHE prepares the optional `srs_cdc_capabilities` collection and its range index in the background.
+The CACHE account needs permission to create collections and indexes for this upgrade. Fresh CACHE initialization prepares both.
+Until preparation succeeds, a reader can continue with unknown capability coverage when its previous grant is absent or safely disabled.
+A later reader can record newly covered intervals. Preparation does not reconstruct evidence for earlier events.
+
 ## Install OP and create its first administrator
 
 Use the same OS account for the installation command and server. Keep the installation directory

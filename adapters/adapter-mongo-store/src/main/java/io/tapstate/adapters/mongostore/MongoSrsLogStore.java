@@ -292,17 +292,6 @@ public final class MongoSrsLogStore implements SrsLogStore {
         if (epoch < 1 || fence.key().type() != WorkloadClaimType.CAPTURE) {
             throw new IllegalArgumentException("CDC capabilities require an assigned capture epoch and fence");
         }
-        if (!evidence.isEmpty() && !capabilities.prepared()) {
-            transaction(fence, session -> {
-                models.requireCapabilityWriter(session, ring, fence, epoch);
-                return null;
-            });
-            if (!capabilities.prepare()) {
-                disableEvidence(new EvidenceReader(fence, epoch), new TapstateException(IoError.STORE_UNAVAILABLE,
-                        Map.of("detail", "cannot prepare CDC capability evidence"), null));
-                return;
-            }
-        }
         try {
             transaction(fence, session -> {
                 models.requireCapabilityWriter(session, ring, fence, epoch);

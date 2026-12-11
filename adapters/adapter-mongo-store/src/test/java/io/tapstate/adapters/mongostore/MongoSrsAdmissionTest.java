@@ -101,29 +101,26 @@ class MongoSrsAdmissionTest {
     @ValueSource(booleans = {true, false})
     void aReopenedReaderUsesItsCurrentFenceAndBoundaryEvenWhenItsProbeIsUnknown(boolean known) {
         var declaration = known ? EVIDENCE : Map.<Op,CdcEventCapability>of();
-        when(capabilities.prepare()).thenReturn(true);
         store.declareCdcCapabilities(RING, 2, FENCE, declaration);
-        verify(models, times(known ? 2 : 1)).requireCapabilityWriter(session, RING, FENCE, 2);
+        verify(models).requireCapabilityWriter(session, RING, FENCE, 2);
         verify(capabilities).declare(session, RING, 2, FENCE, 20, declaration);
-        verify(capabilities, times(known ? 1 : 0)).prepare();
         assertThatIllegalArgumentException().isThrownBy(() -> store.declareCdcCapabilities(RING, 0, FENCE, declaration));
     }
 
     @ParameterizedTest
     @ValueSource(booleans = {true, false})
-    void failedPreparationMustDisableTheExistingGrantBeforeAWriterCanContinue(boolean disabled) {
-        when(capabilities.prepare()).thenReturn(false);
+    void aFailedDeclarationMustDisableTheExistingGrantBeforeAWriterCanContinue(boolean disabled) {
+        doThrow(new MongoException("evidence unavailable")).when(capabilities).declare(session, RING, 2, FENCE, 20, EVIDENCE);
         when(capabilities.disable(FENCE, 2)).thenReturn(disabled);
         if (disabled) store.declareCdcCapabilities(RING, 2, FENCE, EVIDENCE);
         else assertThatThrownBy(() -> store.declareCdcCapabilities(RING, 2, FENCE, EVIDENCE))
                 .isInstanceOfSatisfying(TapstateException.class, e -> assertThat(e.code()).isEqualTo(IoError.STORE_UNAVAILABLE));
         verify(capabilities).disable(FENCE, 2);
-        verify(capabilities, never()).declare(any(), any(), anyLong(), any(), anyLong(), any());
+        verify(models).requireCapabilityWriter(session, RING, FENCE, 2);
     }
 
     @Test
     void aRejectedDeclarationFreezesTheReaderBeforeAnyLaterAppend() {
-        when(capabilities.prepared()).thenReturn(true);
         doThrow(new MongoException("declaration rejected")).when(capabilities).declare(session, RING, 2, FENCE, 20, EVIDENCE);
         when(capabilities.disable(FENCE, 2)).thenReturn(true);
         store.declareCdcCapabilities(RING, 2, FENCE, EVIDENCE);

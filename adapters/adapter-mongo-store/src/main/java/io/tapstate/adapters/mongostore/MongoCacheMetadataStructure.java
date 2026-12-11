@@ -66,7 +66,34 @@ final class MongoCacheMetadataStructure {
     void prepareBusinessInTransaction(ClientSession session, Runnable requireActive) {
         var tables = new java.util.ArrayList<>(BUSINESS_TABLES);
         tables.add(SystemCollections.CACHE_PIPELINE_RUN_PROGRESS);
+        tables.add(SystemCollections.SRS_CDC_CAPABILITIES);
         prepareInTransaction(session, requireActive, tables);
+    }
+
+    void prepareSrsCapabilityStorage(com.mongodb.client.MongoClient client,
+            io.tapstate.spi.store.CacheBusinessScope scope, Runnable active) {
+        var table = SystemCollections.SRS_CDC_CAPABILITIES;
+        var namespaces = MongoStructureInspection.namespaces(List.of(table), List.of(table), retention);
+        var differences = MongoStructureInspection.inspect(database, namespaces, new MongoReadBudget(Duration.ofSeconds(20)));
+        if (differences.isEmpty()) return;
+        var problem = differences.getFirst().problem();
+        boolean create = problem == MongoStructureInspection.Problem.COLLECTION_MISSING;
+        if (differences.size() != 1 || !(create || problem == MongoStructureInspection.Problem.INDEX_MISSING
+                && table.indexes().getFirst().indexName().equals(differences.getFirst().index())
+                && !differences.getFirst().requiresSupport())) throw unreadable(table.collectionName());
+        StoreIo.run(() -> {
+            try (var session = client.startSession()) {
+                session.withTransaction(() -> {
+                    active.run();
+                    new MongoCacheBusinessIdentity(database, scope).admitMetadataWrite(session);
+                    if (create) table.prepareCollectionOn(database, session);
+                    IndexEnsure.createInTransaction(session, table.indexTargetOn(database), table.indexes().getFirst());
+                    active.run();
+                    return null;
+                }, com.mongodb.TransactionOptions.builder().readConcern(com.mongodb.ReadConcern.LOCAL)
+                        .writeConcern(com.mongodb.WriteConcern.MAJORITY.withJournal(true)).build());
+            }
+        });
     }
 
     void prepareClusterHistoryInTransaction(ClientSession session, Runnable requireActive) {

@@ -26,6 +26,7 @@ import java.util.Set;
 /** Supplemental evidence for a physical ring, independent of checkpoint and recovery authority. */
 final class MongoSrsCdcCapabilities {
     private static final int FORMAT = 1;
+    private static final String RANGE_INDEX = SystemCollections.SRS_CDC_CAPABILITIES.indexes().getFirst().indexName();
     private static final Collation EXACT = Collation.builder().locale("simple").build();
     private static final int MAX_FRAGMENTS = 128;
     private static final String THROUGH = "through";
@@ -33,45 +34,13 @@ final class MongoSrsCdcCapabilities {
     private static final String ENABLED = "enabled";
     private static final String CAPABILITIES = "capabilities";
     private static final String FORMAT_VERSION = "formatVersion";
-    private final MongoDatabase database;
     private final MongoCollection<Document> collection;
-    private final MongoCollection<Document> schemaHandle;
     private final CacheBusinessScope scope;
-    private volatile boolean prepared;
 
     MongoSrsCdcCapabilities(MongoDatabase database, CacheBusinessScope scope) {
         this.scope = scope;
-        this.database = database;
-        schemaHandle = SystemCollections.SRS_CDC_CAPABILITIES.on(database);
-        collection = schemaHandle.withReadConcern(ReadConcern.MAJORITY)
+        collection = SystemCollections.SRS_CDC_CAPABILITIES.on(database).withReadConcern(ReadConcern.MAJORITY)
                 .withWriteConcern(WriteConcern.MAJORITY.withJournal(true));
-    }
-
-    boolean prepared() { return prepared; }
-
-    synchronized boolean prepare() {
-        if (!prepared) {
-            try {
-                var table = SystemCollections.SRS_CDC_CAPABILITIES;
-                for (var description : MongoCollectionMetadata.matching(database, List.of(table.collectionName()))) {
-                    if (!"collection".equals(description.get("type"))) return false;
-                    var options = description.get("options", Document.class);
-                    if (options != null && (Boolean.TRUE.equals(options.get("capped")) || options.containsKey("timeseries")
-                            || options.get("collation") instanceof Document collation && !"simple".equals(collation.get("locale")))) {
-                        return false;
-                    }
-                }
-                for (var index : table.indexes()) {
-                    var existing = IndexEnsure.existing(schemaHandle, index);
-                    if (existing == null) IndexEnsure.createIfAbsent(schemaHandle, index);
-                    else if (!index.keyDocument().equals(existing.get("key")) || existing.containsKey("collation")) return false;
-                }
-                prepared = true;
-            } catch (MongoException unavailable) {
-                return false;
-            }
-        }
-        return true;
     }
 
     void declare(ClientSession session, String ring, long epoch, WorkloadClaimFence fence,
@@ -94,8 +63,18 @@ final class MongoSrsCdcCapabilities {
                 .append(RANGES, choose(isExisting, "$" + RANGES, List.of()))
                 .append(CAPABILITIES, choose(isExisting, "$" + CAPABILITIES, new Document("$literal", encoded)));
         var filter = new Document("_id", id);
-        collection.updateOne(session, filter, List.of(new Document("$set", initialized)),
-                new UpdateOptions().collation(EXACT).upsert(!encoded.isEmpty()));
+        var options = new UpdateOptions().collation(EXACT);
+        if (!encoded.isEmpty()) {
+            // A hinted upsert cannot implicitly provision missing evidence storage. Pin the two index
+            // prefixes to this ring. Closed bounds keep the dotted paths out of Mongo's upsert seed,
+            // which already contains the complete, field-order-sensitive embedded _id.
+            for (String field : List.of("cacheIncarnation", "ring")) {
+                var value = id.getString(field);
+                filter.append("_id." + field, new Document("$gte", value).append("$lte", value));
+            }
+            options.upsert(true).hintString(RANGE_INDEX);
+        }
+        collection.updateOne(session, filter, List.of(new Document("$set", initialized)), options);
     }
 
     void append(ClientSession session, String ring, long epoch, WorkloadClaimFence fence, long first, long last,
@@ -161,7 +140,7 @@ final class MongoSrsCdcCapabilities {
                 .append(RANGES, new Document("$elemMatch", new Document("last", new Document("$gte", first))
                         .append("first", new Document("$lte", last))));
         var result = new ArrayList<SrsCdcCapabilityRange>();
-        try (var rows = collection.find(filter).collation(EXACT).hintString("srs_capability_range").iterator()) {
+        try (var rows = collection.find(filter).collation(EXACT).hintString(RANGE_INDEX).iterator()) {
             while (rows.hasNext()) decode(rows.next(), ring, first, last, result);
         } catch (MongoException unavailable) {
             // Previously returned evidence is still valid; the unread suffix has no proof.
@@ -214,7 +193,7 @@ final class MongoSrsCdcCapabilities {
         var filter = ringKey(ring).append("_id.epoch", epoch).append(THROUGH, through)
                 .append(FORMAT_VERSION, FORMAT).append(ENABLED, true);
         var result = new ArrayList<Active>();
-        for (var row : collection.find(session, filter).collation(EXACT).hintString("srs_capability_range").limit(2)) {
+        for (var row : collection.find(session, filter).collation(EXACT).hintString(RANGE_INDEX).limit(2)) {
             if (!(row.get("_id") instanceof Document key) || !ring.equals(key.get("ring"))
                     || !scope.cacheIncarnation().equals(key.get("cacheIncarnation"))
                     || !(key.get("fence") instanceof Document stored)

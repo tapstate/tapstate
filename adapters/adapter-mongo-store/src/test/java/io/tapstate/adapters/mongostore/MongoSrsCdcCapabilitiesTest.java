@@ -138,7 +138,7 @@ class MongoSrsCdcCapabilitiesTest {
 
     @ParameterizedTest
     @ValueSource(strings = {"view", "capped", "timeseries", "collation", "wrong-index", "collated-index", "healthy"})
-    void preparingEvidenceChecksTheExistingNamespaceBeforeAcceptingDeclarations(String layout) {
+    void managedInspectionRecognizesIncompatibleEvidenceStorage(String layout) {
         var table = SystemCollections.SRS_CDC_CAPABILITIES;
         var index = table.indexes().getFirst();
         var options = switch (layout) {
@@ -149,33 +149,31 @@ class MongoSrsCdcCapabilitiesTest {
         };
         var description = new Document("name", table.collectionName())
                 .append("type", layout.equals("view") ? "view" : "collection").append("options", options);
-        var metadata = mock(ListCollectionsIterable.class);
+        var metadata = mock(ListCollectionsIterable.class, RETURNS_SELF);
+        when(db.withTimeout(anyLong(), any())).thenReturn(db);
+        when(db.getName()).thenReturn("cache");
         when(db.listCollections()).thenReturn(metadata);
         when(metadata.iterator()).thenReturn(cursor);
         returnRows(List.of(description));
         var declared = new Document("name", index.indexName()).append("key",
                 layout.equals("wrong-index") ? new Document("other", 1) : index.keyDocument());
         if (layout.equals("collated-index")) declared.append("collation", new Document("locale", "en"));
-        var indexes = mock(ListIndexesIterable.class);
+        var indexes = mock(ListIndexesIterable.class, RETURNS_SELF);
         when(collection.listIndexes()).thenReturn(indexes);
-        var indexCursor = mock(MongoCursor.class);
-        when(indexes.iterator()).thenReturn(indexCursor);
-        when(indexCursor.hasNext()).thenReturn(true, false);
-        when(indexCursor.next()).thenReturn(declared);
-        boolean usable = layout.equals("healthy");
-        assertThat(store.prepare()).isEqualTo(usable);
-        assertThat(store.prepared()).isEqualTo(usable);
-        if (usable) {
-            assertThat(store.prepare()).isTrue();
-            verify(db).listCollections();
-        }
+        when(indexes.into(any())).thenReturn(new java.util.ArrayList<>(
+                List.of(new Document("name", "_id_").append("key", new Document("_id", 1)), declared)));
+        var namespaces = MongoStructureInspection.namespaces(List.of(table), List.of(), java.time.Duration.ofDays(15));
+        var differences = MongoStructureInspection.inspect(db, namespaces, new MongoReadBudget(java.time.Duration.ofSeconds(20)));
+        assertThat(differences.isEmpty()).isEqualTo(layout.equals("healthy"));
     }
 
     @Test
-    void aMetadataReadFailureLeavesPreparationRetryable() {
+    void evidenceDeclarationDoesNotReadCatalogMetadata() {
+        var session = mock(ClientSession.class);
         when(db.listCollections()).thenThrow(new MongoException("metadata unavailable"));
-        assertThat(store.prepare()).isFalse();
-        assertThat(store.prepared()).isFalse();
+        store.declare(session, RING, 2, FENCE, 19, Map.of(Op.UPDATE, FULL));
+        verify(db, never()).listCollections();
+        verify(collection, never()).listIndexes();
     }
 
     @ParameterizedTest
@@ -187,7 +185,13 @@ class MongoSrsCdcCapabilitiesTest {
         var pipeline = ArgumentCaptor.<List<? extends Bson>>captor();
         var options = ArgumentCaptor.forClass(UpdateOptions.class);
         var id = row().get("_id", Document.class);
-        verify(collection).updateOne(eq(session), eq(new Document("_id", id)), pipeline.capture(), options.capture());
+        var expectedFilter = new Document("_id", id);
+        if (knownUpdate) {
+            expectedFilter.append("_id.cacheIncarnation", new Document("$gte", "cache").append("$lte", "cache"))
+                    .append("_id.ring", new Document("$gte", RING).append("$lte", RING));
+        }
+        verify(collection).updateOne(eq(session), eq(expectedFilter), pipeline.capture(), options.capture());
+        assertThat(options.getValue().getHintString()).isEqualTo(knownUpdate ? "srs_capability_range" : null);
         assertThat(options.getValue().isUpsert()).isEqualTo(knownUpdate);
         assertThat(options.getValue().getCollation()).isEqualTo(Collation.builder().locale("simple").build());
         var update = ((Document) pipeline.getValue().getFirst()).get("$set", Document.class);

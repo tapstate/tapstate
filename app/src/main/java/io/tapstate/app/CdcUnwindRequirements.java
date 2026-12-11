@@ -1,7 +1,11 @@
 package io.tapstate.app;
 
+import dev.cel.common.navigation.CelNavigableAst;
+import io.tapstate.adapters.transform.StatelessTransforms;
 import io.tapstate.control.core.CdcStartEvidence.PathEvidence;
 import io.tapstate.control.core.CdcStartEvidence.Requirement;
+import io.tapstate.core.dsl.RowExpressions;
+import io.tapstate.core.event.Envelope;
 import io.tapstate.core.event.Op;
 import io.tapstate.core.model.FromClause;
 import io.tapstate.core.model.FromRef;
@@ -11,17 +15,24 @@ import io.tapstate.core.model.TransformBody;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.EnumSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.function.BiPredicate;
 import java.util.function.Function;
 
 /** Derives old-row requirements from the same resolved producer graph that supplies the sinks. */
 final class CdcUnwindRequirements {
+    private static final List<Op> OLD_ROW_EVENTS = List.of(Op.UPDATE, Op.DELETE);
+    private static final Set<String> OP_TESTS = Set.of("_==_", "_!=_", "_&&_", "_||_", "!_", "@in");
+
     private CdcUnwindRequirements() {}
+
+    private record SourceEvent(String stream, Op event) {}
 
     record Subject(String stream, String step, Op event, String path, Requirement requirement,
                    PathEvidence pathEvidence) {}
@@ -52,37 +63,67 @@ final class CdcUnwindRequirements {
             inputs.put(producer, selected);
             pending.addAll(selected);
         }
+        var graph = new ProducerGraph(byId, inputs, new LinkedHashMap<>());
         var result = new ArrayList<Subject>();
         for (var entry : byId.entrySet()) {
             if (!reachable.contains(entry.getKey()) || !(entry.getValue() instanceof Step.Inline inline)
                     || !(inline.body() instanceof TransformBody.Unwind unwind)) continue;
-            var sources = new LinkedHashMap<String, Boolean>();
+            var sources = new LinkedHashMap<SourceEvent, Boolean>();
             for (String producer : inputs.get(inline.id())) {
-                collectSources(producer, true, byId, inputs, new LinkedHashSet<>(), sources);
+                graph.collectSources(producer, EnumSet.copyOf(OLD_ROW_EVENTS), true, new LinkedHashSet<>(), sources);
             }
-            sources.forEach((stream, unchanged) -> {
-                PathEvidence path = !unchanged ? PathEvidence.UNKNOWN : fullShapeProven.test(stream, inline)
+            sources.forEach((source, unchanged) -> {
+                PathEvidence path = PathEvidence.UNKNOWN;
+                if (unchanged) path = fullShapeProven.test(source.stream(), inline)
                         ? PathEvidence.AVAILABLE : PathEvidence.SPARSE_UNPROVEN;
-                for (Op event : List.of(Op.UPDATE, Op.DELETE)) {
-                    result.add(new Subject(stream, inline.id(), event, unwind.path(), Requirement.FULL_OLD_ROW, path));
-                }
+                result.add(new Subject(source.stream(), inline.id(), source.event(), unwind.path(), Requirement.FULL_OLD_ROW, path));
             });
         }
         return List.copyOf(result);
     }
 
-    private static void collectSources(String producer, boolean unchanged, Map<String, Step> steps,
-            Map<String, List<String>> inputs, Set<String> visiting, Map<String, Boolean> sources) {
-        Step step = steps.get(producer);
-        if (step == null) {
-            sources.merge(producer, unchanged, Boolean::logicalAnd);
-            return;
+    /** Only operation comparisons and boolean combinations can be decided without a source row. */
+    private static Optional<Set<Op>> operationSelection(String expr) {
+        var root = CelNavigableAst.fromAst(RowExpressions.predicateAst(expr)).getRoot();
+        boolean operationOnly = root.allNodes().allMatch(node -> switch (node.getKind()) {
+            case IDENT -> "op".equals(node.expr().ident().name());
+            case CONSTANT, LIST -> true;
+            case CALL -> OP_TESTS.contains(node.expr().call().function());
+            default -> false;
+        });
+        if (!operationOnly) return Optional.empty();
+        var selected = EnumSet.noneOf(Op.class);
+        try (var filter = StatelessTransforms.filter(expr)) {
+            for (Op event : OLD_ROW_EVENTS) {
+                var envelope = new Envelope(event, 0, "", null, null, null);
+                if (!filter.transform(envelope).isEmpty()) selected.add(event);
+            }
         }
-        if (!visiting.add(producer)) throw new IllegalStateException("compiled CDC producer graph contains a cycle");
-        boolean preservesRows = step instanceof Step.Inline inline && inline.body() instanceof TransformBody.Union;
-        for (String upstream : inputs.get(producer)) {
-            collectSources(upstream, unchanged && preservesRows, steps, inputs, visiting, sources);
+        return Optional.of(selected);
+    }
+
+    private record ProducerGraph(Map<String, Step> steps, Map<String, List<String>> inputs,
+                                 Map<String, Optional<Set<Op>>> filterEvents) {
+        void collectSources(String producer, Set<Op> events, boolean unchanged, Set<String> visiting,
+                Map<SourceEvent, Boolean> sources) {
+            Step step = steps.get(producer);
+            if (step == null) {
+                for (Op event : events) sources.merge(new SourceEvent(producer, event), unchanged, Boolean::logicalAnd);
+                return;
+            }
+            if (!visiting.add(producer)) throw new IllegalStateException("compiled CDC producer graph contains a cycle");
+            Optional<Set<Op>> selection = step instanceof Step.Inline inline && inline.body() instanceof TransformBody.Filter filter
+                    ? filterEvents.computeIfAbsent(filter.expr(), CdcUnwindRequirements::operationSelection) : Optional.empty();
+            boolean preservesRows = selection.isPresent() || step instanceof Step.Inline inline && inline.body() instanceof TransformBody.Union;
+            // An opaque transform can turn one operation into another, so both source events remain possible.
+            var upstreamEvents = preservesRows ? EnumSet.copyOf(events) : EnumSet.copyOf(OLD_ROW_EVENTS);
+            if (unchanged) selection.ifPresent(upstreamEvents::retainAll);
+            if (!upstreamEvents.isEmpty()) {
+                for (String upstream : inputs.get(producer)) {
+                    collectSources(upstream, upstreamEvents, unchanged && preservesRows, visiting, sources);
+                }
+            }
+            visiting.remove(producer);
         }
-        visiting.remove(producer);
     }
 }

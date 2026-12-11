@@ -178,7 +178,8 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
                                 budget -> cache.inspectStructure(auth, budget))),
                 observation -> alertRuntime.get().structureInspection(resource, this::requireAlertHost, observation.observedAt(),
                         observation.domain(), observation.differences(), observation.complete()));
-        storageInspection.start();
+        storageInspection.start(() -> cache.prepareSrsCapabilityStorage(original.preparation().businessScope(),
+                original::requireBusiness));
     }
 
     private boolean inspectionOwner(HazelcastInstance member, ClusterMembershipGate membership) {

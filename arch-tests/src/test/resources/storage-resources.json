@@ -88,7 +88,7 @@
     },
     "srs-cdc-capabilities": {
       "goal": "Retain verified CDC event support and before-image coverage across restart for the original CACHE. Missing or unreadable evidence leaves its range unknown and never confers recovery authority.",
-      "entry": "The original shared SRS reader declares resolved capability evidence before streaming. A bounded read intersects evidence only with its already verified physical log range.",
+      "entry": "New CACHE initialization and background preparation after a member attaches to a retained CACHE provision the optional namespace and range index. The original shared SRS reader declares resolved capability evidence before streaming. A bounded read intersects evidence only with its already verified physical log range.",
       "prerequisites": [
         "The exact CACHE scope, physical ring, committed capture epoch and complete writer fence match the existing shared SRS controls.",
         "The collection is optional and has no minimum business schema version. A previous host may use the same CACHE without creating this collection or contributing evidence."
@@ -3500,7 +3500,7 @@
     {
       "id": "mongo.cache.srs_cdc_capabilities",
       "resourceVersion": 1,
-      "proposalVersion": 2,
+      "proposalVersion": 3,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",

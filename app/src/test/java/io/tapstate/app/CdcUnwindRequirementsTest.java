@@ -59,6 +59,24 @@ class CdcUnwindRequirementsTest {
     }
 
     @Test
+    void operationSelectionExcludesUnreachableEventsAndKeepsRowPredicatesUnproven() {
+        for (String expr : List.of("'d' != op && op in ['u', 'd']", "op == 'i'", "after.region == 'west'")) {
+            var filter = inline("selected", new TransformBody.Filter(expr), "orders");
+            var requirements = CdcUnwindRequirements.compile(List.of(filter, unwind("expand", "selected")), Set.of("expand"),
+                    resolver(Map.of("orders", List.of("orders"), "selected", List.of("selected"))), (stream, step) -> false);
+            switch (expr) {
+                case "'d' != op && op in ['u', 'd']" -> assertThat(requirements).singleElement().satisfies(subject -> {
+                    assertThat(subject.event()).isEqualTo(Op.UPDATE);
+                    assertThat(decision(subject, BeforeImage.NONE)).isEqualTo(Decision.BLOCK);
+                });
+                case "op == 'i'" -> assertThat(requirements).isEmpty();
+                default -> assertThat(requirements).hasSize(2).allSatisfy(subject ->
+                        assertThat(decision(subject, BeforeImage.NONE)).isEqualTo(Decision.WARN));
+            }
+        }
+    }
+
+    @Test
     void anOpaqueTransformCannotProveAConflictingSourceCapabilityAppliesToItsOutput() {
         var opaque = inline("rewrite", new TransformBody.Js("return event;"), "selected");
         var unwind = unwind("expand", "rewrite");
