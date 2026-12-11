@@ -259,8 +259,20 @@ class NativeValidationPdkCountIT {
         verifyOperators(ValidationMethod.FULL_COLUMN, true, null, NestFault.REFERENCE_ROLLUP);
     }
 
+    @Test @Timeout(180)
+    void isolatedNestWithStaticMapKeepsMemberPaths() throws Exception {
+        verifyOperators(ValidationMethod.FULL_COLUMN, true, null, NestFault.NEST_MAP);
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.EnumSource(value = ValidationMethod.class, names = {"COUNT", "UNIQUE_KEY", "FULL_COLUMN"})
+    @Timeout(180)
+    void isolatedTwoNestsAndStaticMapUseCurrentRowsFromBothStages(ValidationMethod method) throws Exception {
+        verifyOperators(method, true, null, NestFault.TWO_NESTS_MAP);
+    }
+
     private enum NestFault {
-        NONE, MISSING_MEMBER_KEY, WRONG_PARENT, ROLLUP, ARRAY_ROLLUP, DESCENDANT_ROLLUP, REFERENCE_ROLLUP, FLAT, ROLLUP_OVERFLOW,
+        NONE, MISSING_MEMBER_KEY, WRONG_PARENT, NEST_MAP, TWO_NESTS_MAP, ROLLUP, ARRAY_ROLLUP, DESCENDANT_ROLLUP, REFERENCE_ROLLUP, FLAT, ROLLUP_OVERFLOW,
         FILTER, FILTER_MEMBER_OBJECT, FILTER_MISSING_MEMBER_VALUE, FILTER_DUPLICATE_MEMBER, FLAT_NESTED, FLAT_NESTED_MISSING_KEY, FLAT_NESTED_OBJECT
     }
 
@@ -271,6 +283,8 @@ class NativeValidationPdkCountIT {
     private static void verifyOperators(ValidationMethod method, boolean nested, String join, NestFault nestFault) throws Exception {
         boolean missingKey = nestFault == NestFault.MISSING_MEMBER_KEY;
         boolean wrongParent = nestFault == NestFault.WRONG_PARENT;
+        boolean twoNests = nestFault == NestFault.TWO_NESTS_MAP;
+        boolean nestMap = nestFault == NestFault.NEST_MAP || twoNests;
         boolean flatMissingKey = nestFault == NestFault.FLAT_NESTED_MISSING_KEY;
         boolean flatObject = nestFault == NestFault.FLAT_NESTED_OBJECT;
         boolean flatNested = nestFault == NestFault.FLAT_NESTED || flatMissingKey || flatObject;
@@ -376,12 +390,16 @@ class NativeValidationPdkCountIT {
                 }
             } else if (nested) {
                 var db=f.raw.getDatabase(sourceDb);
-                sourceRows.insertOne(new Document("_id",102L));
+                var root = new Document("_id", 102L);
+                if (nestMap) root.append("amount", 349L);
+                sourceRows.insertOne(root);
                 db.getCollection("items").insertMany(List.of(new Document("_id",11L).append("order_id",102L),
                         new Document("_id",12L).append("order_id",102L)));
                 db.getCollection("parts").insertMany(List.of(new Document("_id",501L).append("item_id",11L).append("amount",349L),
                         new Document("_id",502L).append("item_id",12L).append("amount",22L)));
-                db.getCollection("tags").insertOne(new Document("_id",77L).append("order_id",102L));
+                var tag = new Document("_id", 77L).append("order_id", 102L);
+                if (twoNests) tag.append("fee", 20L);
+                db.getCollection("tags").insertOne(tag);
             } else sourceRows.insertMany(java.util.stream.LongStream.rangeClosed(1,350)
                     .mapToObj(id -> new Document("_id", id).append("amount",id)).toList());
             var database = "linear_" + f.suffix;
@@ -468,8 +486,12 @@ class NativeValidationPdkCountIT {
                     items.getFirst().put("parts", List.of(existing, misplaced));
                     items.getLast().put("parts", List.of());
                 }
-                f.raw.getDatabase(database).getCollection("orders").insertOne(new Document("_id",102L).append("items",items)
-                        .append("tags",List.of(new Document("_id",77L).append("order_id",102L))));
+                var root = new Document("_id", 102L).append("items", items);
+                var tag = new Document("_id", 77L).append("order_id", 102L);
+                if (twoNests) tag.append("fee", 25L);
+                root.append(twoNests ? "shipments" : "tags", List.of(tag));
+                if (nestMap) root.append("total", 999L);
+                f.raw.getDatabase(database).getCollection("orders").insertOne(root);
             } else f.raw.getDatabase(database).getCollection("orders").insertMany(List.of(
                     new Document("_id", 349L).append("price", 999L), new Document("_id", 351L).append("price", 351L)));
             var pipeline = (PipelineResource) new io.tapstate.core.dsl.DslParser().parse(expand ? """
@@ -605,7 +627,7 @@ class NativeValidationPdkCountIT {
                     transforms:
                       - id: assembled
                         type: nest
-                        from: { o: input.orders, i: input.items, p: input.parts, t: input.tags }
+                        from: { o: input.orders, i: input.items, p: input.parts%s }
                         root:
                           from: o
                           key: [_id]
@@ -618,9 +640,19 @@ class NativeValidationPdkCountIT {
                               arrayKey: [_id]
                               embed:
                                 - { from: p, key: [_id], on: { item_id: _id }, as: array, path: parts, arrayKey: [_id] }
-                            - { from: t, key: [_id], on: { order_id: _id }, as: array, path: tags, arrayKey: [_id] }
-                    serve: { from: assembled, sync: [{ id: out, source: dest }] }
-                    """ : """
+                    %s%sserve: { from: %s, sync: [{ id: out, source: dest }] }
+                    """.formatted(twoNests ? "" : ", t: input.tags", twoNests ? """
+                      - id: shipped
+                        type: nest
+                        from: { document: assembled, t: input.tags }
+                        root:
+                          from: document
+                          key: [_id]
+                          embed: [{ from: t, key: [_id], on: { order_id: _id }, as: array, path: shipments, arrayKey: [_id] }]
+                    """ : "        - { from: t, key: [_id], on: { order_id: _id }, as: array, path: tags, arrayKey: [_id] }\n",
+                            nestMap ? "  - { id: priced, from: " + (twoNests ? "shipped" : "assembled")
+                                    + ", type: map, fields: { total: $amount } }\n" : "",
+                            nestMap ? "priced" : "assembled") : """
                     version: tapstate/v1
                     kind: pipeline
                     id: flow
@@ -856,7 +888,14 @@ class NativeValidationPdkCountIT {
                         if (payload.get("counts",Document.class).containsKey("TARGET_VALUE")) {
                             sawValue=true;
                             var comparisonValue = payload.getList("operands",Document.class).getFirst();
-                            if (flatObject) {
+                            if (nestMap) {
+                                assertThat(difference).isEqualTo(root(differences, "orders", 102));
+                                var operands = payload.getList("operands", Document.class);
+                                assertThat(operands).hasSize(twoNests ? 3 : 2);
+                                assertComposedValue(operands, "total", List.of(), List.of(), "349", "999");
+                                assertComposedValue(operands, "amount", List.of("items", "parts"), List.of("11", "501"), "349", "999");
+                                if (twoNests) assertComposedValue(operands, "fee", List.of("shipments"), List.of("77"), "20", "25");
+                            } else if (flatObject) {
                                 assertThat(difference).isEqualTo(root(differences, "orders", 102));
                                 var location = comparisonValue.get("finding", Document.class).get("location", Document.class);
                                 assertThat(location.getList("fieldPath", String.class)).containsExactly("package", "amount");
@@ -934,6 +973,22 @@ class NativeValidationPdkCountIT {
         return f.raw.getDatabase(database).getCollection("system.profile").countDocuments(new Document("$or", List.of(
                 new Document("command.find", table), new Document("command.aggregate", table), new Document("command.count", table),
                 new Document("ns", database + "." + table).append("op", "getmore"))));
+    }
+
+    private static void assertComposedValue(List<Document> operands, String field, List<String> paths,
+            List<String> keys, String source, String target) {
+        assertThat(operands.stream().filter(operand -> operand.getEmbedded(
+                List.of("finding", "location", "fieldPath"), List.class).equals(List.of(field))).toList())
+                .singleElement().satisfies(operand -> {
+                    var ancestors = operand.getEmbedded(List.of("finding", "location", "scope"), Document.class)
+                            .getList("ancestors", Document.class);
+                    assertThat(ancestors).extracting(member -> member.getList("fieldPath", String.class).getFirst())
+                            .containsExactlyElementsOf(paths);
+                    assertThat(ancestors).extracting(member -> member.getList("key", Document.class).getFirst()
+                                    .getEmbedded(List.of("value", "unscaled"), String.class)).containsExactlyElementsOf(keys);
+                    assertThat(operand.get("source", Document.class).toJson()).contains(source);
+                    assertThat(operand.get("target", Document.class).toJson()).contains(target);
+                });
     }
 
     private static void assertNestMemberFinding(Document finding, String kind, String item) {

@@ -27,7 +27,12 @@ final class ValidationOperatorProgram {
         var nest = ValidationSelectedDeclarations.nestRoute(output);
         if (!nest.isEmpty()) {
             return nest.stream().map(step -> new ValidationOperatorBinding.Rule(step.id(), step.body().type(),
-                    step == nest.getFirst() ? "nest-v1" : "nest-filter-v1",
+                    switch (step.body()) {
+                        case TransformBody.Nest ignored -> "nest-v1";
+                        case TransformBody.Filter ignored -> "nest-filter-v1";
+                        case TransformBody.MapProjection ignored -> "nest-map-v1";
+                        default -> throw invalid("nestRule");
+                    },
                     CanonicalHash.ofText(definition + "/" + step.id()))).toList();
         }
         if (!output.pending().isEmpty() || output.routes().size() != 1) throw invalid("route");
@@ -77,7 +82,8 @@ final class ValidationOperatorProgram {
                     if (ref==null || !ref.contentHash().equals(relation.artifactHash())) throw invalid("relationArtifact");
                 }
                 var nest = ValidationSelectedDeclarations.nestRoute(output);
-                if (nest.size() == 1 && saved.original().task().settings().full().method() == ValidationMethod.COUNT
+                if (!nest.isEmpty() && nest.stream().noneMatch(step -> step.body() instanceof TransformBody.Filter)
+                        && saved.original().task().settings().full().method() == ValidationMethod.COUNT
                         && binding.source().strategy() != NATIVE_COUNT) throw invalid("nestCount");
                 continue;
             }

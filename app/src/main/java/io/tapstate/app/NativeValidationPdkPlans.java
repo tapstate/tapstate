@@ -86,7 +86,7 @@ final class NativeValidationPdkPlans implements NativeValidationFullJob.Factory 
                 int selected=index;var id=declarations.get(index).mapping().mappingId();
                 var mapping=declarations.get(index).mapping();
                 var output=saved.mapping(id);
-                if (ValidationSelectedDeclarations.nestRoute(output).size() > 1) nests.put(id, new ValidationNestedProgram(saved, mapping));
+                if (ValidationSelectedDeclarations.nestRoute(output).stream().anyMatch(step -> step.body() instanceof io.tapstate.core.model.TransformBody.Filter)) nests.put(id, new ValidationNestedProgram(saved, mapping));
                 if(ValidationReplay.needed(output))replays.put(id,new ValidationReplay(output,
                         mapping.operator().source().physicalKey().stream().map(field->field.path().getFirst()).toList(),mapping.source().table(),this::require));
                 compiled.add(new ValidationCountScan.Mapping(id,guard->read(selected,true,guard),guard->read(selected,false,guard)));

@@ -23,6 +23,7 @@ final class ValidationNestedProgram {
     private final ValidationStaticMap identity;
     private final Optional<ValidationNestFilter> filter;
     private final RollupFold.Validation rollups;
+    private final ValidationNestTree.RootStages rootStages;
     private final Map<List<String>, ValidationNestTree.Contribution> contributions;
     private final Map<List<String>,ValidationOperatorBinding.Relation> paths = new HashMap<>();
 
@@ -41,10 +42,12 @@ final class ValidationNestedProgram {
         }
         var declaration = ValidationNestPreflight.declare(saved.mapping(mapping.mappingId()),mapping,saved.artifacts())
                 .orElseThrow(ValidationNestedProgram::invalid);
+        rootStages = new ValidationNestTree.RootStages(declaration.firstStageChildren(),
+                declaration.outputMap().map(step -> ValidationStaticMap.compile(step.id(), (TransformBody.MapProjection) step.body(), ROW)));
         filter = declaration.filters().isEmpty() ? Optional.empty()
                 : Optional.of(ValidationNestFilter.compile(declaration.filters(), ValidationOperatorProgram.LIMITS.predicate()));
         var metadata = new HashMap<String,ValidationNestRelations.Metadata>();
-        metadata.put(declaration.nest().root().from(),metadata(mapping.operator().source().physicalKey()));
+        metadata.put(declaration.root().from(),metadata(mapping.operator().source().physicalKey()));
         var prefixes = new HashMap<String,List<String>>();
         for (var relation : mapping.operator().relations()) {
             var table = relation.source();
@@ -60,7 +63,7 @@ final class ValidationNestedProgram {
             prefixes.put(relation.id(),List.copyOf(path));
             if (paths.put(List.copyOf(path),relation)!=null) throw invalid();
         }
-        plan = ValidationNestRelations.compileFull(declaration.step().id(),declaration.nest().root(),declaration.inputs().keySet(),
+        plan = ValidationNestRelations.compileFull(declaration.step().id(),declaration.root(),declaration.inputs().keySet(),
                 metadata,new ValidationNestRelations.Limits(64,32,512*1024));
         identity = ValidationStaticMap.compile(plan.node(),new TransformBody.MapProjection(Map.of()),ROW);
     }
@@ -100,7 +103,7 @@ final class ValidationNestedProgram {
                 plan,new ValidationNestObjectProjection.RootKeys(source,source),bindings,
                 new ValidationNestTree.Limits(ROW, COUNT_SCRATCH_BYTES, 64L*1024*1024,100000,256,4096,32,4096,
                         new ValidationRootCheck.Limits(256L*1024,256,256,256,8)), Set.of("object","json","array"),
-                String::equals, generated, contributions, filter, rollups);
+                String::equals, generated, contributions, filter, rollups, rootStages);
     }
 
     private void bind(List<ValidationNestRelations.Relation> children, Map<List<String>,ValidationNestTree.Binding> bindings, Open open) {

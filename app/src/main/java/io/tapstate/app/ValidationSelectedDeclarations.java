@@ -104,12 +104,19 @@ final class ValidationSelectedDeclarations {
     }
 
     static List<Step.Inline> nestRoute(ValidationDeclarations.Inspection output) {
-        if (output.view() != null || !output.pending().isEmpty() || output.routes().isEmpty()) return List.of();
-        var steps = output.routes().getFirst().steps();
+        if (output.view() != null || !output.pending().isEmpty()) return List.of();
+        var steps = output.routes().stream().map(ValidationDeclarations.Route::steps)
+                .max(Comparator.comparingInt(List::size)).orElse(List.of());
         if (steps.isEmpty() || !(steps.getFirst().body() instanceof TransformBody.Nest)
-                || steps.size() != output.steps().size()
-                || steps.stream().skip(1).anyMatch(step -> !(step.body() instanceof TransformBody.Filter))
-                || output.routes().stream().anyMatch(route -> !steps.equals(route.steps()))) return List.of();
+                || steps.size() != output.steps().size()) return List.of();
+        boolean chained = steps.size() > 1 && steps.get(1).body() instanceof TransformBody.Nest;
+        if (steps.getLast().body() instanceof TransformBody.MapProjection map
+                && map.fields().values().stream().anyMatch(FieldRule.Computed.class::isInstance)) return List.of();
+        int end = steps.getLast().body() instanceof TransformBody.MapProjection ? steps.size() - 1 : steps.size();
+        if (steps.subList(chained ? 2 : 1, end).stream().anyMatch(step -> !(step.body() instanceof TransformBody.Filter)))
+            return List.of();
+        if (output.routes().stream().anyMatch(route -> !steps.equals(route.steps())
+                && !(chained && steps.subList(1, steps.size()).equals(route.steps())))) return List.of();
         return steps;
     }
 
@@ -124,10 +131,15 @@ final class ValidationSelectedDeclarations {
 
     static Optional<Map<String,ValidationTaskSpec.Table>> physicalAliases(ValidationDeclarations.Inspection output,
             Step.Inline step, List<Step.Inline> steps, ArtifactStore artifacts) {
-        if(!(step.from() instanceof FromClause.Aliases aliases))return Optional.empty();
-        if(aliases.aliases().size()>io.tapstate.core.validation.ValidationOperatorBinding.MAX_RELATIONS+1)throw limit();
+        if (!(step.from() instanceof FromClause.Aliases aliases)) return Optional.empty();
+        return physicalAliases(output, aliases.aliases(), steps, artifacts);
+    }
+
+    static Optional<Map<String, ValidationTaskSpec.Table>> physicalAliases(ValidationDeclarations.Inspection output,
+            Map<String, FromRef> aliases, List<Step.Inline> steps, ArtifactStore artifacts) {
+        if (aliases.size() > io.tapstate.core.validation.ValidationOperatorBinding.MAX_RELATIONS + 1) throw limit();
         var inputs=new LinkedHashMap<String,ValidationTaskSpec.Table>();
-        for(var entry:aliases.aliases().entrySet()){
+        for(var entry:aliases.entrySet()){
             var routes=output.routes().stream()
                     .filter(route->route.selector().equals(entry.getValue())&&route.steps().equals(steps)).distinct().toList();
             if(routes.size()!=1||routes.getFirst().table()==null)return Optional.empty();

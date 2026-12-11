@@ -108,6 +108,15 @@ public final class ValidationNestTree {
     private final Set<List<String>> flatObjects = new HashSet<>();
     private final Optional<ValidationNestFilter> filter;
     private final RollupFold.Validation rollups;
+    private final RootStages rootStages;
+
+    /** Root relationship stages share one physical root. A map applies only to final root values. */
+    public record RootStages(int firstChildren, Optional<ValidationStaticMap> outputMap) {
+        public RootStages {
+            Objects.requireNonNull(outputMap, "outputMap");
+            if (firstChildren < 0) throw invalid("rootStages");
+        }
+    }
 
     public ValidationNestTree(ValidationNestObjectProjection.Scope scope, ValidationNestRelations.Plan plan,
             ValidationNestObjectProjection.RootKeys rootKeys, Map<List<String>, Binding> bindings, Limits limits,
@@ -118,7 +127,7 @@ public final class ValidationNestTree {
     public ValidationNestTree(ValidationNestObjectProjection.Scope scope, ValidationNestRelations.Plan plan,
             ValidationNestObjectProjection.RootKeys rootKeys, Map<List<String>, Binding> bindings, Limits limits,
             Set<String> containers, BiPredicate<String, String> compatible, Optional<ValidationFieldCheck.GeneratedId> generatedId) {
-        this(scope, plan, rootKeys, bindings, limits, containers, compatible, generatedId, Map.of(), Optional.empty(), new RollupFold.Validation());
+        this(scope, plan, rootKeys, bindings, limits, containers, compatible, generatedId, Map.of(), Optional.empty(), new RollupFold.Validation(), new RootStages(0, Optional.empty()));
     }
 
     public static ValidationNestTree forFull(ValidationNestObjectProjection.Scope scope, ValidationNestRelations.Plan plan,
@@ -134,22 +143,28 @@ public final class ValidationNestTree {
             Map<List<String>, Contribution> contributions, Optional<ValidationNestFilter> filter) {
         var rollups = new RollupFold.Validation();
         contributions.values().forEach(contribution -> contribution.rollups().forEach(rollups::prepare));
-        return forFull(scope, plan, rootKeys, bindings, limits, containers, compatible, generatedId, contributions, filter, rollups);
+        return forFull(scope, plan, rootKeys, bindings, limits, containers, compatible, generatedId, contributions, filter,
+                rollups, new RootStages(0, Optional.empty()));
     }
 
     public static ValidationNestTree forFull(ValidationNestObjectProjection.Scope scope, ValidationNestRelations.Plan plan,
             ValidationNestObjectProjection.RootKeys rootKeys, Map<List<String>, Binding> bindings, Limits limits,
             Set<String> containers, BiPredicate<String, String> compatible, Optional<ValidationFieldCheck.GeneratedId> generatedId,
-            Map<List<String>, Contribution> contributions, Optional<ValidationNestFilter> filter, RollupFold.Validation rollups) {
+            Map<List<String>, Contribution> contributions, Optional<ValidationNestFilter> filter, RollupFold.Validation rollups,
+            RootStages rootStages) {
         return new ValidationNestTree(scope, plan, rootKeys, bindings, limits, containers, compatible, generatedId,
-                Map.copyOf(contributions), filter, rollups);
+                Map.copyOf(contributions), filter, rollups, rootStages);
     }
 
     private ValidationNestTree(ValidationNestObjectProjection.Scope scope, ValidationNestRelations.Plan plan,
             ValidationNestObjectProjection.RootKeys rootKeys, Map<List<String>, Binding> bindings, Limits limits,
             Set<String> containers, BiPredicate<String, String> compatible, Optional<ValidationFieldCheck.GeneratedId> generatedId,
-            Map<List<String>, Contribution> contributions, Optional<ValidationNestFilter> filter, RollupFold.Validation rollups) {
+            Map<List<String>, Contribution> contributions, Optional<ValidationNestFilter> filter, RollupFold.Validation rollups,
+            RootStages rootStages) {
         this.rollups = Objects.requireNonNull(rollups, "rollups");
+        this.rootStages = rootStages;
+        if (rootStages.firstChildren() > 0 && rootStages.firstChildren() >= plan.children().size())
+            throw invalid("rootStages");
         this.filter = Objects.requireNonNull(filter);
         this.contributions = contributions;
         this.generatedId = Objects.requireNonNull(generatedId, "generatedId");
@@ -208,8 +223,8 @@ public final class ValidationNestTree {
                                 || !bound(rootKeys.physical().read(raw)).equals(physical.actualKey())
                                 || !bound(rootKeys.original().read(raw)).equals(root.root().rootKey())
                                 || !bound(rootKeys.projected().read(classified.projection().row())).equals(root.root().rootKey())) throw invalid("rootIdentity");
-                        var node = session.node(new ValidationNestScope(root), new SampledSide(physical, raw, sourceQuery.readId()),
-                                classified.projection(), plan.children(), 1);
+                        var node = session.rootNode(new ValidationNestScope(root), new SampledSide(physical, raw, sourceQuery.readId()),
+                                classified.projection());
                         session.budget.reserve(128); nodes.put(raw, node);
                         return session.source(node, filter);
                     }, raw -> {
@@ -240,7 +255,7 @@ public final class ValidationNestTree {
             var scope = new ValidationNestScope(root);
             var classified = session.classify(source, scope, sourceReadId, raw);
             var physical = classified.source().row().physical().orElseThrow(() -> invalid("rootPhysicalIdentity"));
-            var node = session.node(scope, new SampledSide(physical, raw, sourceReadId), classified.projection(), plan.children(), 1);
+            var node = session.rootNode(scope, new SampledSide(physical, raw, sourceReadId), classified.projection());
             return switch (session.source(node, filter).row().disposition()) {
                 case INCLUDED -> true;
                 case EXCLUDED -> false;
@@ -460,6 +475,18 @@ public final class ValidationNestTree {
             budget.reserve(128L + 1088L * path.size());
             return new Location(to.observation().root(), path);
         }
+        Node rootNode(ValidationNestScope scope, SampledSide original, ValidationStaticMap.Projection input) {
+            var children = plan.children();
+            int split = rootStages.firstChildren();
+            if (split == 0) return node(scope, original, input, children, 1);
+            var first = node(scope, original, input, children.subList(0, split), 1);
+            var next = node(scope, original, first.view, children.subList(split, children.size()), 1);
+            budget.reserve(256L + 128L * (first.children.size() + next.children.size()));
+            var branches = new ArrayList<>(first.children);
+            branches.addAll(next.children);
+            return new Node(scope, original, next.view, List.copyOf(branches), List.of(), Set.of());
+        }
+
         Node node(ValidationNestScope scope, SampledSide original, ValidationStaticMap.Projection input,
                   List<ValidationNestRelations.Relation> relations, int depth) {
             authorized.run(); budget.depth(depth); budget.reserve(256L + input.accountedBytes());
@@ -883,6 +910,13 @@ public final class ValidationNestTree {
         void check(Node node, ValidationValues.Row target, ValidationCheckEvent.Side physical, Builder result) {
             authorized.run(); budget.requireScope(node.scope.observation());
             budget.reserve(target.accountedBytes() + 256L * node.children.size());
+            boolean atRoot = node.scope.observation().root().ancestors().isEmpty() && node.scope.objectPath().isEmpty();
+            var expected = node.view;
+            if (atRoot && result.method() == ValidationMethod.FULL_COLUMN && rootStages.outputMap().isPresent()) {
+                var outputMap = rootStages.outputMap().orElseThrow();
+                budget.reserve(outputMap.executionReservationBytes(expected.row()));
+                expected = outputMap.applyPartial(expected.row(), expected.unavailablePaths(), expected.definedFields());
+            }
             var checked = new ArrayList<ValidationNestCheckedSubtree>();
             if (result.method() == ValidationMethod.UNIQUE_KEY) {
                 for (var flat : node.flatChecks) checkFlatKey(node, flat, target, result);
@@ -891,7 +925,7 @@ public final class ValidationNestTree {
                 budget.operations(limits.checkOperations());
                 if (branch.array != null) {
                     var keys = branch.binding.arrayKeys().orElseThrow();
-                    var proof = ValidationNestArrayFieldCheck.check(node.scope, path(branch.relation), node.view.row(), physical, target,
+                    var proof = ValidationNestArrayFieldCheck.check(node.scope, path(branch.relation), expected.row(), physical, target,
                             keys.targetElement(), keys.targetRow(), containers, new ValidationNestTargetArray.Limits(limits.row(), limits.elements(), limits.checkOperations()),
                             budget.targetMembers(branch.array), result, group -> {
                                 var source = group.sourceSamples().getFirst(); var child = branch.members.get(source);
@@ -902,7 +936,7 @@ public final class ValidationNestTree {
                 } else {
                     // Reserve a conservative parent-sized copy before ObjectCheck owns the child view.
                     budget.row(node.scope.observation()); budget.reserve(target.accountedBytes());
-                    checked.add(ValidationNestObjectFieldCheck.check(node.scope, path(branch.relation), node.view.row(), branch.object,
+                    checked.add(ValidationNestObjectFieldCheck.check(node.scope, path(branch.relation), expected.row(), branch.object,
                             physical, target, containers, new ValidationValueComparison.TraversalLimits(limits.row(), limits.checkOperations()), result,
                             (source, childTarget) -> {
                                 if (branch.child == null || branch.child.view.row() != source.working()) throw invalid("objectNode");
@@ -912,9 +946,12 @@ public final class ValidationNestTree {
             }
             budget.operations(limits.checkOperations());
             var sourceSample = Optional.of(node.original).filter(sample -> !unkeyedReads.contains(sample.readId()));
-            if (result.method() == ValidationMethod.FULL_COLUMN) ValidationFieldCheck.checkComposed(node.scope, node.view.row(), target, sourceSample, Optional.empty(),
-                    node.scope.observation().root().ancestors().isEmpty() && node.scope.objectPath().isEmpty() ? generatedId : Optional.empty(), compatible,
-                    new ValidationValueComparison.TraversalLimits(limits.row(), limits.checkOperations()), node.view.unavailablePaths(), node.view.definedFields(), checked, result);
+            if (result.method() == ValidationMethod.FULL_COLUMN) {
+                ValidationFieldCheck.checkComposed(node.scope, expected.row(), target, sourceSample, Optional.empty(),
+                        atRoot ? generatedId : Optional.empty(), compatible,
+                        new ValidationValueComparison.TraversalLimits(limits.row(), limits.checkOperations()),
+                        expected.unavailablePaths(), expected.definedFields(), checked, result);
+            }
             authorized.run();
         }
         void checkFlatKey(Node node, FlatCheck flat, ValidationValues.Row target, Builder result) {
