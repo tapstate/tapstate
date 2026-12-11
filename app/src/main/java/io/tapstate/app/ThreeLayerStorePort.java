@@ -447,7 +447,7 @@ final class ThreeLayerStorePort implements StorePort {
             saveUncaptured(desired, PipelineIntentStore.RunAnalytics.NONE);
         }
         @Override public void saveExplicitStart(DesiredState desired) {
-            saveExplicitStart(desired, null);
+            saveUncaptured(desired, startAnalytics(Optional.empty(), null));
         }
         @Override public void saveExplicitStart(DesiredState desired, String analyticsUserId) {
             saveUncaptured(desired, startAnalytics(Optional.empty(), analyticsUserId));

@@ -89,7 +89,8 @@ class SingleWritePathRulesTest {
         int targetArguments = call.getTarget().getRawParameterTypes().size();
         String origin = call.getOrigin().getName();
         if (owner.isEquivalentTo(DesiredStore.class) && origin.equals("saveExplicitStart")) {
-            return originArguments == 1 && call.getName().equals("save") && targetArguments == 1;
+            return targetArguments == 1 && (originArguments == 1 && call.getName().equals("save")
+                    || originArguments == 2 && call.getName().equals("saveExplicitStart"));
         }
         if (!origin.equals("saveStart")) {
             return false;

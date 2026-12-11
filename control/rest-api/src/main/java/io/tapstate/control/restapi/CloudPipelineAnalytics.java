@@ -48,6 +48,10 @@ public final class CloudPipelineAnalytics {
         };
     }
 
+    static String userId(HttpServletRequest request) {
+        return userId(request, AuthenticatedCaller.principal());
+    }
+
     static String userId(HttpServletRequest request, TapstatePrincipal principal) {
         if (principal.credentialType() != CredentialType.CLOUD_SESSION
                 || !CLOUD_USER.matcher(principal.subject()).matches()
