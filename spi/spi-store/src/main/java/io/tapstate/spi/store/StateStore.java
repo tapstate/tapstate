@@ -39,6 +39,9 @@ public interface StateStore {
         return read(pipelineId);
     }
 
+    /** Whether an otherwise shared node can still depend on this Source's log during execution. */
+    default boolean mayReadSharedSource(String pipelineId, String sourceId) { return true; }
+
     /**
      * Seeds a pipeline's first checkpoint, at epoch 0, before any compare-and-swap has run.
      * Insert-only: it must not overwrite an existing checkpoint (which would reset the fencing

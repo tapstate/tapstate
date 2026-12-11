@@ -87,6 +87,11 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
 
     private static final Logger LOG = LoggerFactory.getLogger(PdkCapturePort.class);
 
+    /** This source artifact is verified to supply a position on a quiet resumed stream. */
+    public static boolean supportsPositionedResume(String connector, String artifactHash) {
+        return MongoUpdateEvidence.originalArtifact(connector, artifactHash);
+    }
+
     private static final int BATCH_SIZE = 1000;
     private static final int SAMPLE_SIZE = 10;
     private static final long SHUTDOWN_JOIN_MILLIS = 2000;
@@ -1730,7 +1735,8 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
         List<Envelope> decoded = new ArrayList<>(Math.min(events.size(), BATCH_SIZE));
         for (TapEvent event : events) {
             if (!(event instanceof ControlEvent)) {
-                decoded.add(TapEventCodec.decodeChange(event, connector.conversions(), declaredTypes(declared, event)));
+                var change = TapEventCodec.decodeChange(event, connector.conversions(), declaredTypes(declared, event));
+                decoded.add(connector.sharedMongoUpdateEvidence() ? MongoUpdateEvidence.attach(event, change) : change);
             }
         }
         listener.onBatch(decoded, position(connector, offset));

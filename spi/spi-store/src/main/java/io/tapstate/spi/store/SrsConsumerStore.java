@@ -113,11 +113,18 @@ public interface SrsConsumerStore {
     /** Complete topology, checkpoint and current progress from one original storage snapshot. */
     default Optional<ControlSnapshot> controlSnapshot(String chain){throw new UnsupportedOperationException();}
 
-    record RetentionConsumer(SrsConsumerMembership membership, Map<String, Long> ringDoneThrough) {
+    /** Authored Pipeline and saved Source hashes fixed by the attached execution's retained preparation. */
+    record RetainedSource(String pipelineHash, String sourceHash) {}
+
+    record RetentionConsumer(SrsConsumerMembership membership, Map<String, Long> ringDoneThrough, RetainedSource source) {
+        public RetentionConsumer(SrsConsumerMembership membership, Map<String, Long> ringDoneThrough) {
+            this(membership, ringDoneThrough, null);
+        }
         public RetentionConsumer { ringDoneThrough = Map.copyOf(ringDoneThrough); }
     }
 
-    record RetentionSnapshot(SrsChainState chain, List<RetentionConsumer> consumers) {
+    record RetentionSnapshot(SrsChainState chain, List<RetentionConsumer> consumers, SrsRetentionPolicy policy) {
+        public RetentionSnapshot(SrsChainState chain, List<RetentionConsumer> consumers) { this(chain, consumers, null); }
         public RetentionSnapshot { consumers = List.copyOf(consumers); }
     }
 
@@ -297,6 +304,22 @@ public interface SrsConsumerStore {
 
     Optional<SrsConsumerMembership> attach(SrsConsumerContext context, long expectedRevision, Set<String> tables,
                                           WorkloadClaimFence originalPipelineFence);
+
+    /** Supplies the saved Source binding proved during preparation of the original execution. */
+    default Optional<SrsConsumerMembership> attach(SrsConsumerContext context, long expectedRevision, Set<String> tables,
+            WorkloadClaimFence fence, SourceBindingIdentity sourceIdentity) {
+        return attach(context, expectedRevision, tables, fence);
+    }
+
+    default Optional<SrsConsumerMembership> attachForStartup(SrsConsumerContext context, Set<String> tables,
+            WorkloadClaimFence fence, SourceBindingIdentity sourceIdentity) {
+        return attachForStartup(context, tables, fence);
+    }
+
+    default Optional<StartupAttachment> attachAndPrepareForStartup(SrsConsumerContext context, Set<String> tables,
+            WorkloadClaimFence fence, SourceBindingIdentity sourceIdentity) {
+        return attachAndPrepareForStartup(context, tables, fence);
+    }
 
     /** A confirmed original rebuild may detach its retired consumer under the current node session. */
     default Optional<SrsConsumerMembership> detachForRebuild(PipelineRebuildPreparation original,SrsConsumerMembership membership,

@@ -3,9 +3,9 @@
   "status": "review_only",
   "rules_revision": "2026-12-03-r1",
   "baseline": {
-    "commit": "e181c2ebe4595f75da5f77e1e46f7bf9894d515a",
+    "commit": "30131cad4cd5180fe12bd8db6aacf2098cfa9832",
     "policy_path": ".github/ci-test-classification.json",
-    "policy_sha256": "102c698262682e0eca2ca4684a7457574de1cf642b34e04b5be282517336f49f",
+    "policy_sha256": "a3d8ec079dddec39ef2411c1b45ea0514800669f6a43fc57e247c417a916dc6d",
     "rules_revision": "2026-12-02"
   },
   "assignment_sources": {

@@ -35,7 +35,8 @@ class SrsCaptureWriterTest {
         config.setProperty("hazelcast.operation.thread.count", "2"); config.setProperty("hazelcast.operation.generic.thread.count", "2");
         config.getNetworkConfig().getInterfaces().setEnabled(true).addInterface("127.0.0.1");
         config.getNetworkConfig().getJoin().getAutoDetectionConfig().setEnabled(false);
-        config.getNetworkConfig().getJoin().getMulticastConfig().setEnabled(false); config.getJetConfig().setEnabled(false);
+        config.getNetworkConfig().getJoin().getMulticastConfig().setEnabled(false);
+        config.getJetConfig().setEnabled(true).setCooperativeThreadCount(2);
         config.getSerializationConfig().addSerializerConfig(new SerializerConfig().setTypeClass(SrsItem.class).setImplementation(new SrsItemSerializer()));
         config.addRingBufferConfig(new RingbufferConfig("srs.*").setCapacity(2).setBackupCount(0).setInMemoryFormat(InMemoryFormat.OBJECT)
                 .setRingbufferStoreConfig(new RingbufferStoreConfig().setEnabled(true).setFactoryImplementation(new SrsLogRingbufferStoreFactory(SHARED_LOG))));
@@ -160,6 +161,21 @@ class SrsCaptureWriterTest {
                     .satisfies(error -> code(error, IoError.CACHE_BUSINESS_FENCED));
         }
     }
+
+    @Test void aMissingSourceTimeRejectsTheWholeBatchBeforeAnyTableIsAppended() {
+        var f = new Fixture();
+        var writer = f.writer();
+        var callback = new AtomicReference<CaptureListener>();
+        try (var source = writer.start(f.port(writer, callback, true), f.config(), CaptureStart.present(), new CaptureHealth())) {
+            var failure = catchThrowableOfType(TapstateException.class, () -> callback.get().onBatch(List.of(
+                    Envelope.insert(1, "orders", Map.of("id", 1), null),
+                    Envelope.delete(0, "quiet", Map.of("id", 2), null)), Optional.of(new SourcePosition("rejected"))));
+            assertThat(failure.code()).isEqualTo(CaptureError.SRS_EVENT_TIME_UNAVAILABLE);
+            assertThat(failure.args()).containsEntry("chain", f.opened.miningChainId()).containsEntry("table", "quiet");
+            assertThat(f.log.rows).isEmpty();
+            assertThat(f.saved).singleElement().satisfies(point -> assertThat(point.position().token()).isEqualTo("seam"));
+        }
+    }
     @Test void batchedCheckpointFlushKeepsTheLatestTokenAndAllConfirmedTables() {
         var f = new Fixture();
         var writer = f.writer(true);
@@ -195,6 +211,90 @@ class SrsCaptureWriterTest {
         }
     }
 
+    @Test void indexRetryDoesNotHoldLogAppendsOrTheCoveringSourceCheckpoint() {
+        var f = new Fixture();
+        var indexed = new ArrayList<String>();
+        var fail = new AtomicBoolean(true);
+        var index = new SrsBatchCheckpointStore() {
+            @Override public void index(String chain, WorkloadClaimFence fence, List<SrsCaptureCheckpoint> batches,
+                    SrsCaptureCheckpoint coveredBy, Instant committedAt) {
+                assertThat(f.saved).contains(coveredBy);
+                if (fail.getAndSet(false)) throw new IllegalStateException("index temporarily unavailable");
+                batches.forEach(batch -> indexed.add(batch.position().token()));
+            }
+            @Override public Optional<Map<String, Long>> exact(String chain, String captureId, String token, Set<String> tables) {
+                throw new AssertionError();
+            }
+        };
+        var writer = f.writer(true, index);
+        var callback = new AtomicReference<CaptureListener>();
+        try (var source = writer.start(f.port(writer, callback, true), f.config(), CaptureStart.present(), new CaptureHealth())) {
+            assertThatThrownBy(writer::indexCommitted).isInstanceOf(IllegalStateException.class);
+            callback.get().onBatch(List.of(Envelope.insert(1, "orders", Map.of("id", 1), null)), Optional.of(new SourcePosition("first")));
+            callback.get().onBatch(List.of(Envelope.insert(2, "quiet", Map.of("id", 2), null)), Optional.of(new SourcePosition("second")));
+            assertThat(f.log.largestSequence(f.ring("orders"))).isZero();
+            assertThat(f.log.largestSequence(f.ring("quiet"))).isZero();
+            writer.flushCheckpoint();
+            assertThat(f.saved.getLast().position().token()).isEqualTo("second");
+            assertThat(indexed).isEmpty();
+            writer.indexCommitted();
+            writer.indexCommitted();
+            writer.indexCommitted();
+            assertThat(indexed).containsExactly("seam", "first", "second");
+        }
+    }
+
+    @Test void aPhysicalLogReadBackAfterLostSubmissionHasOneNamedJobAndItsOriginalWriter() {
+        var f = new Fixture();
+        f.actual.keySet().forEach(name -> SHARED_LOG.stores.put(f.ring(name), f.log));
+        var callback = new AtomicReference<CaptureListener>();
+        var lost = new AtomicBoolean();
+        var submittingMember = dropFirstSubmissionResponse(member, lost);
+        try (var unit = new NativeSrsCaptureRunUnit(SCOPE, new SrsStores(f.chains, f.models, SHARED_LOG, unusedConsumers), member)) {
+            var job = SrsLogJob.submit(submittingMember, f.chain, () -> unit.startTail(SCOPE, f.opened, FENCE, f.config(),
+                    CaptureStart.present(), writer -> f.port(writer, callback, true), () -> {}));
+            try {
+                job.opened();
+                assertThat(lost).isTrue();
+                assertThat(member.getJet().getJob(job.job().getName()).getId()).isEqualTo(job.job().getId());
+                assertThatThrownBy(() -> SrsLogJob.submit(member, f.chain, () -> {
+                    throw new AssertionError("duplicate log opened");
+                })).isInstanceOf(TapstateException.class);
+                callback.get().onBatch(List.of(Envelope.insert(42, "orders", Map.of("id", 1), null)),
+                        Optional.of(new SourcePosition("log-batch")));
+                job.opened().finishCheckpointing();
+                assertThat(f.saved.getLast().position().token()).isEqualTo("log-batch");
+                assertThat(f.log.load(f.ring("orders"), 0)).isPresent();
+            } finally {
+                job.stop();
+            }
+            assertThat(job.job().getFuture().isDone()).isTrue();
+        }
+    }
+
+    private static HazelcastInstance dropFirstSubmissionResponse(HazelcastInstance member, AtomicBoolean lost) {
+        var jet = member.getJet();
+        var dropping = java.lang.reflect.Proxy.newProxyInstance(jet.getClass().getClassLoader(),
+                new Class<?>[]{com.hazelcast.jet.JetService.class}, (proxy, method, args) -> {
+                    Object result = invoke(jet, method, args);
+                    if ("newJobIfAbsent".equals(method.getName()) && lost.compareAndSet(false, true)) {
+                        throw new IllegalStateException("the test discarded the successful submission response");
+                    }
+                    return result;
+                });
+        return (HazelcastInstance) java.lang.reflect.Proxy.newProxyInstance(member.getClass().getClassLoader(),
+                new Class<?>[]{HazelcastInstance.class}, (proxy, method, args) -> "getJet".equals(method.getName())
+                        ? dropping : invoke(member, method, args));
+    }
+
+    private static Object invoke(Object target, java.lang.reflect.Method method, Object[] args) throws Throwable {
+        try {
+            return method.invoke(target, args);
+        } catch (java.lang.reflect.InvocationTargetException failure) {
+            throw failure.getCause();
+        }
+    }
+
     @Test void checkpointConflictNeverAdoptsAnotherRevisionOrLetsTheCallbackContinue() {
         var f = new Fixture(); var writer = f.writer(); var callback = new AtomicReference<CaptureListener>();
         try (var source = writer.start(f.port(writer, callback, true), f.config(), CaptureStart.present(), new CaptureHealth())) {
@@ -210,7 +310,7 @@ class SrsCaptureWriterTest {
         var f = new Fixture(); var writer = f.writer(); var callback = new AtomicReference<CaptureListener>();
         try (var source = writer.start(f.port(writer, callback, true), f.config(), CaptureStart.present(), new CaptureHealth())) {
             f.log.afterBatch = writer::close;
-            var rows = java.util.stream.IntStream.range(0, 5).mapToObj(id -> Envelope.insert(id, "orders", Map.of("id", id), null)).toList();
+            var rows = java.util.stream.IntStream.range(0, 5).mapToObj(id -> Envelope.insert(id + 1L, "orders", Map.of("id", id), null)).toList();
             assertThatThrownBy(() -> callback.get().onBatch(rows, Optional.empty()))
                     .satisfies(error -> code(error, IoError.CACHE_BUSINESS_FENCED));
             assertThat(f.log.rows.get(f.ring("orders"))).hasSize(2);
@@ -571,8 +671,11 @@ class SrsCaptureWriterTest {
         String ring(String table) { return SrsRingbuffer.ringName(chain, table); }
         SrsCaptureWriter writer() { return writer(false); }
         SrsCaptureWriter writer(boolean batchCheckpoints) {
+            return writer(batchCheckpoints, SrsBatchCheckpointStore.NONE);
+        }
+        SrsCaptureWriter writer(boolean batchCheckpoints, SrsBatchCheckpointStore index) {
             for (String name : actual.keySet()) SHARED_LOG.stores.put(ring(name), log);
-            return new SrsCaptureWriter(SCOPE, opened, FENCE, new SrsStores(chains, models, SHARED_LOG, unusedConsumers), member, () -> {
+            return new SrsCaptureWriter(SCOPE, opened, FENCE, new SrsStores(chains, models, SHARED_LOG, unusedConsumers, index), member, () -> {
                 if (!active.get()) throw new TapstateException(IoError.CACHE_BUSINESS_FENCED, Map.of(), null);
             }, false, batchCheckpoints);
         }

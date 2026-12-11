@@ -632,10 +632,12 @@ public final class TapEventCodec {
         return origin == null ? Map.of() : Map.of(DDL_ORIGIN, String.valueOf(origin));
     }
 
-    /** The source reference time, falling back to the event time, or {@code 0} when neither is set. */
+    /** The positive source reference time, falling back to the positive event time. */
     private static long ts(TapBaseEvent event) {
-        Long time = sourceTime(event);
-        return time != null ? time : 0L;
+        Long reference = event.getReferenceTime();
+        if (reference != null && reference > 0) return reference;
+        Long time = event.getTime();
+        return time != null && time > 0 ? time : 0L;
     }
 
     /** Source time before any envelope default is applied. */

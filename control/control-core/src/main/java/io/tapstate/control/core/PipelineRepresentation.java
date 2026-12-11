@@ -79,7 +79,7 @@ public final class PipelineRepresentation {
             var source = sourceSummaries.get(index);
             var ref = pipeline.sources().get(index);
             summaries.add(new PipelineSourceSummary(source.id(), source.metadata(), source.connector(),
-                    source.resolved(), ref.nodeConfig(), ref.alias()));
+                    source.resolved(), ref.nodeConfig(), ref.alias(), readMode(ref)));
         }
         return new PipelineView(
                 pipeline.id(),
@@ -130,7 +130,7 @@ public final class PipelineRepresentation {
             Object value = values.get(index);
             String path = "sources[" + index + "]";
             if (value instanceof PipelineSourceSummary summary) {
-                sources.add(SourceRef.of(summary.id(), null, summary.nodeConfig(), summary.alias()));
+                sources.add(SourceRef.of(summary.id(), summary.srs(), summary.nodeConfig(), summary.alias()));
             } else if (value instanceof Map<?, ?>) {
                 Map<String, Object> fields = object(value, path);
                 String id = requiredText(fields, "id", path);
@@ -138,18 +138,33 @@ public final class PipelineRepresentation {
                 Map<String, Object> nodeConfig = fields.containsKey("nodeConfig")
                         ? copyJson(object(fields.get("nodeConfig"), path + ".nodeConfig"))
                         : previousNodeConfig(previous, id, alias);
-                sources.add(SourceRef.of(id, null, nodeConfig, alias));
+                Object mode = fields.get("srs");
+                if (mode != null && !(mode instanceof Boolean)) {
+                    throw new IllegalArgumentException(path + ".srs must be a boolean");
+                }
+                var held = previousRef(previous, id, alias);
+                sources.add(SourceRef.of(id, fields.containsKey("srs") ? (Boolean) mode : readMode(held), nodeConfig, alias));
             } else {
                 String id = requiredString(value, path);
-                sources.add(SourceRef.of(id, null, previousNodeConfig(previous, id, null)));
+                var held = previousRef(previous, id, null);
+                sources.add(SourceRef.of(id, readMode(held), previousNodeConfig(previous, id, null)));
             }
         }
         return List.copyOf(sources);
     }
 
     private static Map<String, Object> previousNodeConfig(Map<String, SourceRef> previous, String id, String alias) {
+        SourceRef held = previousRef(previous, id, alias);
+        return held == null ? Map.of() : held.nodeConfig();
+    }
+
+    private static SourceRef previousRef(Map<String, SourceRef> previous, String id, String alias) {
         SourceRef held = previous.get(alias == null ? id : alias);
-        return held != null && held.id().equals(id) ? held.nodeConfig() : Map.of();
+        return held != null && held.id().equals(id) ? held : null;
+    }
+
+    private static Boolean readMode(SourceRef ref) {
+        return ref instanceof SourceRef.Spec spec ? spec.srs() : null;
     }
 
     private static List<Step> transforms(List<Map<String, Object>> values) {

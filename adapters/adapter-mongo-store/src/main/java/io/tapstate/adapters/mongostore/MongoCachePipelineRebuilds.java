@@ -126,7 +126,8 @@ final class MongoCachePipelineRebuilds implements PipelineCacheRebuilds {
         var state=new MongoCachePipelineAccess(client,database,old,null,() -> active(original),retention).state(session);
         requirePriorMarker(row,old,original.previousPreparationId(),state);
         if(state.getLong(EPOCH)!=request.originalStateEpoch())throw rebuild(old);
-        return MongoPipelineSourcePreparations.retained(session,database,old).directChannels().stream()
+        return java.util.stream.Stream.concat(MongoPipelineSourcePreparations.retained(session,database,old).directChannels().stream(),
+                        MongoSrsRouteHandoffs.archived(row,old).values().stream())
                 .map(DirectChannelPreparation::context).collect(java.util.stream.Collectors.toSet());
     }
 

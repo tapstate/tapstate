@@ -317,8 +317,8 @@ final class StoreBackedDagSource implements DagSource {
     private StartPreparation prepareCapturedStart(ReadOnlyArtifactSnapshot snapshot,String pipelineId,String defaultDatabase,
             io.tapstate.spi.store.DerivedSchemaStore records, PipelineConvergencePass pass,
             java.util.function.BiConsumer<Set<String>, Map<String, String>> connectorInputs) {
-        PipelineResource pipeline = PipelineInlining.inline(StoredArtifacts.requirePipeline(snapshot,pipelineId),snapshot);
-        var sources = pipeline.sourceIds().stream().distinct().map(id -> StoredArtifacts.requireSource(snapshot,id)).toList();
+        PipelineResource authored = PipelineInlining.inline(StoredArtifacts.requirePipeline(snapshot,pipelineId),snapshot);
+        var sources = authored.sourceIds().stream().distinct().map(id -> StoredArtifacts.requireSource(snapshot,id)).toList();
         var schemas = pass != null && storePort instanceof ThreeLayerStorePort nativeStore
                 ? nativeStore.startSchemas() : storePort.schemas();
         SourceModelSnapshot models = SourceModelSnapshot.capture(pipelineId, sources, schemas);
@@ -326,6 +326,7 @@ final class StoreBackedDagSource implements DagSource {
                 ? new CapturedStartGuard.Inspection(Map.of(), models)
                 : capturedStartGuard.inspect(pass, snapshot, models);
         models = inspection.models();
+        PipelineResource pipeline = models.effective(authored);
         StoreBackedDagSource captured = new StoreBackedDagSource(
                 storePort, sinkWriterBinder, nestSettings, storeReachability, sourcePlacement, snapshot,
                 requireMarkedStore, members, parallelismBudget, records, models::modelForBinding, boundedLoads, CapturedStartGuard.NONE, initialReceipts);
@@ -3660,14 +3661,30 @@ final class StoreBackedDagSource implements DagSource {
                 : bindNestOutputs(operators.coordinates().compiledNests(), verified, pipeline, sourceIdByTable,
                         ref -> upstreams(ref, sourceKeyByTable, sourceKeysById, sourceVertices, stepIds),
                         operatorKeys, captureBindings != null && !snapshotOnly);
+        // Bind the plain Copy sink once to know its actual original artifact and target keys before
+        // selecting the source projection. All other graphs use the regular source and sink bindings.
+        SyncElement plainCopy = scopedSources != null && !scopedSources.isEmpty()
+                && readModeOf(pipeline) == ReadMode.SNAPSHOT_AND_CDC
+                && (pipeline.transforms() == null || pipeline.transforms().isEmpty())
+                && pipeline.view() == null
+                && pipeline.serve() instanceof ServeBlock.Inline serve
+                && serve.sync() != null && serve.sync().size() == 1 && serve.sync().getFirst().rename() == null
+                ? serve.sync().getFirst() : null;
+        var boundCopy = plainCopy == null ? null : sinkWriter(pipeline, plainCopy, targets, serveStreams,
+                sourceIdByTable, freshFullLoad, fence, targetPreparations, targetGuard, verified);
+        var pdk = boundCopy instanceof PdkSinkWriterFactory factory ? factory : null;
+        String copyDeltaKey = pdk == null ? null : pdk.verifiedCopyDeltaKey();
+        var copyWriter = copyDeltaKey == null ? boundCopy : pdk.proveCopyRouting(copyDeltaKey);
         return new DagBindings(
                 key -> sourceVertex(sourceVertices.get(key), operatorKeys.getOrDefault(key, Set.of()),
                         axes, snapshotOnly, snapshotEpoch, freshStart,
-                        progress.get(sourceVertices.get(key).stream()).kind() == ConsumerProgressKind.DIRECT_SOURCE,captureBindings, sourceEpochs.get(sourceVertices.get(key).stream())),
+                        progress.get(sourceVertices.get(key).stream()).kind() == ConsumerProgressKind.DIRECT_SOURCE,
+                        captureBindings, sourceEpochs.get(sourceVertices.get(key).stream()),
+                        copyDeltaKey != null && scopedSources.containsKey(sourceVertices.get(key).stream()) ? copyDeltaKey : null),
                 step -> transformBinding(step, stepsById, sourceVertices, sourceKeyByTable, sourceKeysById, stepIds),
-                element -> FencedSinkWriterFactory.heldTo(
-                        sinkWriter(pipeline, element, targets, serveStreams, sourceIdByTable, freshFullLoad, fence,
-                                targetPreparations, targetGuard, verified), fence),
+                element -> FencedSinkWriterFactory.heldTo(element.equals(plainCopy) ? copyWriter
+                        : sinkWriter(pipeline, element, targets, serveStreams, sourceIdByTable, freshFullLoad,
+                                fence, targetPreparations, targetGuard, verified), fence),
                 ref -> upstreams(ref, sourceKeyByTable, sourceKeysById, sourceVertices, stepIds),
                 sourceKeysById::get,
                 view -> FencedSinkWriterFactory.heldTo(
@@ -5180,7 +5197,7 @@ final class StoreBackedDagSource implements DagSource {
      */
     private ProcessorMetaSupplier sourceVertex(
             SourceVertex vertex, Set<String> operatorKeys, ChainAxes axes, boolean snapshotOnly, long snapshotEpoch, StartFrom freshStart,
-            boolean direct,PipelineCaptureBindings captureBindings, long sourceEpoch) {
+            boolean direct,PipelineCaptureBindings captureBindings, long sourceEpoch, String copyDeltaKey) {
         if (vertex == null) {
             throw new IllegalStateException("source vertex binding is missing");
         }
@@ -5215,7 +5232,7 @@ final class StoreBackedDagSource implements DagSource {
             return SrsSourceProcessor.metaSupplier(captureBindings.bufferKey(vertex.sourceId()),vertex.resolution().ringName(vertex.table()),vertex.stream(),freshStart,
                     source.recoveryAfter().get(vertex.table()),source.snapshotEpoch(),new ScopedSrsReadCursorPublisherFactory(source.run(),vertex.table()),
                     order -> new Watermark(FrontierOrders.pack(chain,order),axis),sourcePlacement,
-                    readBatchOf(StoredArtifacts.requireSource(artifacts(),vertex.artifactId())), guard);
+                    readBatchOf(StoredArtifacts.requireSource(artifacts(),vertex.artifactId())), guard, copyDeltaKey);
         }
         if (snapshotOnly) {
             return SrsSourceProcessor.snapshotOnlyMetaSupplier(

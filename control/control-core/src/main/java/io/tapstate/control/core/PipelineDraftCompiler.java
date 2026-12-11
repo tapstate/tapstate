@@ -103,7 +103,7 @@ public final class PipelineDraftCompiler {
         requiredText(selected.table(), "relation table");
         var configs = new LinkedHashMap<>(wizard.sourceNodeConfigs());
         configs.keySet().retainAll(sources.keySet());
-        var binding = sourceBindings(sources, unionSources, configs, Map.of()).get(relationId);
+        var binding = sourceBindings(sources, unionSources, configs, Map.of(), Map.of()).get(relationId);
         var steps = new ArrayList<Step>();
         var branchSourceIds = new LinkedHashSet<String>();
         checkModelDepth(selected.transforms().size());
@@ -187,7 +187,7 @@ public final class PipelineDraftCompiler {
             addUnionSources(input.transforms(), unionSources);
         }
         addUnionSources(wizard.transforms(), unionSources);
-        var bindings = sourceBindings(inputSources, unionSources, wizard.sourceNodeConfigs(), Map.of());
+        var bindings = sourceBindings(inputSources, unionSources, wizard.sourceNodeConfigs(), Map.of(), Map.of());
 
         WizardBranches branches = new WizardBranches(
                 new LinkedHashMap<>(), new ArrayList<>(), new LinkedHashMap<>(), new LinkedHashMap<>());
@@ -569,7 +569,8 @@ public final class PipelineDraftCompiler {
     }
 
     private static Map<String, SourceRef> sourceBindings(Map<String, String> nodes, Set<String> otherSources,
-            Map<String, Map<String, Object>> configs, Map<String, String> existingAliases) {
+            Map<String, Map<String, Object>> configs, Map<String, String> existingAliases,
+            Map<String, Boolean> readModes) {
         if (!nodes.keySet().containsAll(configs.keySet())) {
             throw new IllegalArgumentException("sourceNodeConfigs must reference input nodes");
         }
@@ -578,7 +579,7 @@ public final class PipelineDraftCompiler {
         Set<String> occupied = new HashSet<>(otherSources);
         nodes.forEach((node, source) -> {
             if (!existingAliases.containsKey(node)
-                    && !requiresSourceAlias(source, uses, otherSources, configs.getOrDefault(node, Map.of()))) {
+                    && !requiresSourceAlias(source, uses, otherSources, configs.getOrDefault(node, Map.of()), readModes.get(node))) {
                 occupied.add(source);
             }
         });
@@ -590,18 +591,18 @@ public final class PipelineDraftCompiler {
         nodes.forEach((node, source) -> {
             String alias = existingAliases.get(node);
             var config = configs.getOrDefault(node, Map.of());
-            if (alias == null && requiresSourceAlias(source, uses, otherSources, config)) {
+            if (alias == null && requiresSourceAlias(source, uses, otherSources, config, readModes.get(node))) {
                 alias = "input_" + io.tapstate.core.model.canonical.CanonicalHash.ofText(node);
                 while (!occupied.add(alias)) alias += "_";
             }
-            result.put(node, SourceRef.of(source, null, config, alias));
+            result.put(node, SourceRef.of(source, readModes.get(node), config, alias));
         });
         return result;
     }
 
     private static boolean requiresSourceAlias(String source, Map<String, Long> uses, Set<String> otherSources,
-            Map<String, Object> config) {
-        return !config.isEmpty() && (uses.get(source) > 1 || otherSources.contains(source));
+            Map<String, Object> config, Boolean srs) {
+        return (srs != null || !config.isEmpty()) && (uses.get(source) > 1 || otherSources.contains(source));
     }
 
     private static List<SourceRef> sourceRefs(Map<String, SourceRef> bindings, Set<String> otherSources) {
@@ -689,6 +690,21 @@ public final class PipelineDraftCompiler {
         return value;
     }
 
+    static Map<String, SourceRef> graphSourceBindings(PipelineDraft.Graph graph) {
+        Map<String, String> inputSources = new LinkedHashMap<>();
+        Map<String, String> existingAliases = new LinkedHashMap<>();
+        Map<String, Boolean> readModes = new LinkedHashMap<>();
+        for (PipelineDraft.Node node : graph.nodes()) {
+            if ("source".equals(node.type()) && node.sourceId() != null && !node.sourceId().isBlank()) {
+                inputSources.put(node.id(), node.sourceId());
+                String alias = optionalText(node.metadata(), "sourceAlias");
+                if (alias != null) existingAliases.put(node.id(), alias);
+                if (node.metadata().get("sourceSrs") instanceof Boolean mode) readModes.put(node.id(), mode);
+            }
+        }
+        return sourceBindings(inputSources, Set.of(), graph.sourceNodeConfigs(), existingAliases, readModes);
+    }
+
     private record GraphInputs(Map<String, PipelineDraft.Node> nodes, Map<String, List<String>> inputs,
             Map<String, SourceRef> bindings, Map<String, String> aliasesBySource, Map<String, String> stepNodes) {}
 
@@ -706,20 +722,13 @@ public final class PipelineDraftCompiler {
         PipelineDraft.Graph graph = Objects.requireNonNull(draft.graph(), "graph payload");
         String error = graphSizeError(graph);
         if (error != null) throw new IllegalArgumentException(error);
-        Map<String, String> inputSources = new LinkedHashMap<>();
-        Map<String, String> existingAliases = new LinkedHashMap<>();
         Map<String, PipelineDraft.Node> nodes = new LinkedHashMap<>();
         for (PipelineDraft.Node node : graph.nodes()) {
             if (nodes.put(node.id(), node) != null) {
                 throw new IllegalArgumentException("duplicate graph node: " + node.id());
             }
-            if ("source".equals(node.type()) && node.sourceId() != null && !node.sourceId().isBlank()) {
-                inputSources.put(node.id(), node.sourceId());
-                String alias = optionalText(node.metadata(), "sourceAlias");
-                if (alias != null) existingAliases.put(node.id(), alias);
-            }
         }
-        var bindings = sourceBindings(inputSources, Set.of(), graph.sourceNodeConfigs(), existingAliases);
+        var bindings = graphSourceBindings(graph);
         return indexGraphInputs(graph, requireCompleteEdges, nodes, bindings);
     }
 

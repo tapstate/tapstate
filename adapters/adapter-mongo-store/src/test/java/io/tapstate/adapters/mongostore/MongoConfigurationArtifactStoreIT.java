@@ -6,11 +6,16 @@ import com.mongodb.client.MongoDatabase;
 import com.mongodb.client.model.IndexOptions;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.dsl.DslParser;
+import io.tapstate.core.lifecycle.DesiredState;
+import io.tapstate.core.lifecycle.PipelineState;
 import io.tapstate.core.model.Resource;
 import io.tapstate.core.model.canonical.CanonicalHash;
 import io.tapstate.spi.store.ArtifactMutation;
 import io.tapstate.spi.store.ArtifactWrite;
 import io.tapstate.spi.store.IoError;
+import io.tapstate.spi.store.PipelineDraft;
+import io.tapstate.spi.store.PipelineDraftMutation;
+import io.tapstate.spi.store.PipelineIntentScope;
 import io.tapstate.spi.store.PipelineLayout;
 import io.tapstate.testsupport.RequiresDocker;
 import org.bson.Document;
@@ -26,6 +31,7 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.Base64;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -1240,6 +1246,203 @@ class MongoConfigurationArtifactStoreIT {
             assertThat(domain.artifacts().get("src")).isEmpty();
             assertThat(SystemCollections.PDK_NOTE_SCOPES.on(database).countDocuments()).isZero();
             assertThat(revision(database)).isEqualTo(before);
+        });
+    }
+
+    @Test
+    void aRunningSharedReaderFencesSourceOffButARunningDirectReaderAllowsIt() {
+        withBound((domain, database) -> {
+            String source = """
+                    version: tapstate/v1
+                    kind: source
+                    id: src
+                    connector: mongodb
+                    mode: cdc
+                    tables: [orders]
+                    srs: { enabled: true }
+                    """;
+            String pipeline = """
+                    version: tapstate/v1
+                    kind: pipeline
+                    id: flow
+                    source: [{ id: src, srs: true }]
+                    """;
+            var enabled = PARSER.parse(source);
+            var disabled = PARSER.parse(source.replace("enabled: true", "enabled: false"));
+            var shared = PARSER.parse(pipeline);
+            var direct = PARSER.parse(pipeline.replace("srs: true", "srs: false"));
+            domain.artifacts().saveAll(List.of(enabled, shared));
+            domain.prepareSrsReplicaSettings();
+            var cache = domain.bindings().cachePreparation().orElseThrow().businessScope();
+            var scope = new PipelineIntentScope(cache.clusterId(), cache.bindingVersion(), cache.cacheIncarnation(), "flow", 1);
+            String sharedHash = CanonicalHash.of(shared);
+            assertThat(domain.intents().compareAndSet(scope, 0, new DesiredState("flow", PipelineState.RUNNING, sharedHash))).isTrue();
+            long before = revision(database);
+            String enabledHash = CanonicalHash.of(enabled);
+            assertThatThrownBy(() -> domain.artifacts().replace("src", enabledHash, disabled))
+                    .isInstanceOfSatisfying(TapstateException.class, rejected -> {
+                        assertThat(rejected.code()).isEqualTo(IoError.SRS_LOG_HAS_RUNNING_CONSUMERS);
+                        assertThat(rejected.args()).containsEntry("pipelines", List.of("flow"));
+                    });
+            assertThat(domain.artifacts().get("src")).hasValueSatisfying(saved ->
+                    assertThat(((io.tapstate.core.model.SourceResource) saved).srsEnabled()).isTrue());
+            assertThat(revision(database)).isEqualTo(before);
+
+            assertThat(domain.intents().compareAndSet(scope, 1, new DesiredState("flow", PipelineState.PAUSED, sharedHash))).isTrue();
+            assertThat(domain.artifacts().replace("flow", sharedHash, direct)).isEqualTo(ArtifactMutation.REPLACED);
+            assertThat(domain.intents().compareAndSet(scope, 2, new DesiredState("flow", PipelineState.RUNNING,
+                    CanonicalHash.of(direct)))).isTrue();
+            assertThat(domain.artifacts().replace("src", enabledHash, disabled)).isEqualTo(ArtifactMutation.REPLACED);
+            assertThat(domain.artifacts().get("src")).hasValueSatisfying(saved ->
+                    assertThat(((io.tapstate.core.model.SourceResource) saved).srsEnabled()).isFalse());
+        });
+    }
+
+    @Test
+    void routeWritesLoseToStartFromAnotherConfigurationClient() {
+        routeWritesLoseToAStartOrResumeFromAnotherConfigurationClient(PipelineState.STOPPED);
+    }
+
+    @Test
+    void routeWritesLoseToResumeFromAnotherConfigurationClient() {
+        routeWritesLoseToAStartOrResumeFromAnotherConfigurationClient(PipelineState.PAUSED);
+    }
+
+    private void routeWritesLoseToAStartOrResumeFromAnotherConfigurationClient(PipelineState quiescent) {
+        withBound((domain, database) -> {
+            String pipeline = "flow";
+            var source = PARSER.parse("""
+                    version: tapstate/v1
+                    kind: source
+                    id: src
+                    connector: mongodb
+                    mode: cdc
+                    tables: [orders]
+                    srs: { enabled: true }
+                    """);
+            String sharedYaml = """
+                    version: tapstate/v1
+                    kind: pipeline
+                    id: flow
+                    source: [{ id: src, srs: true }]
+                    """;
+            var shared = PARSER.parse(sharedYaml);
+            var direct = PARSER.parse(sharedYaml.replace("srs: true", "srs: false"));
+            domain.artifacts().saveAll(List.of(source, shared));
+            String originalHash = CanonicalHash.of(shared);
+            var cache = domain.bindings().cachePreparation().orElseThrow().businessScope();
+            var scope = new PipelineIntentScope(cache.clusterId(), cache.bindingVersion(), cache.cacheIncarnation(), pipeline, 1);
+            assertThat(domain.intents().compareAndSet(scope, 0, new DesiredState(pipeline, quiescent, originalHash))).isTrue();
+            var now = Instant.parse("2026-12-05T00:00:00Z");
+            var draft = new PipelineDraft(pipeline, 1, 1, PipelineDraft.Mode.DAG, "Flow", null,
+                    new PipelineDraft.Graph(List.of(), List.of(), new PipelineDraft.Viewport(0, 0, 1)),
+                    null, originalHash, null, null, now, now, "author");
+            assertThat(domain.drafts().create(draft)).isEqualTo(PipelineDraftMutation.CREATED);
+            var apply = ArtifactWrite.replaceOnly(direct, originalHash);
+            var publish = new PipelineDraft.Publication(pipeline, draft.revision(), originalHash, direct,
+                    CanonicalHash.of(direct), now, "author");
+            assertThat(domain.intents().load(pipeline).orElseThrow().desired().targetState()).isEqualTo(quiescent);
+
+            var running = new DesiredState(pipeline, PipelineState.RUNNING, originalHash);
+            try (var other = MongoConfigurationDomain.open(settings(configurationUri(database)), "cluster-a")) {
+                boolean committed = quiescent == PipelineState.STOPPED
+                        ? other.intents().compareAndSetExplicitStart(scope, 1, running)
+                        : other.intents().compareAndSet(scope, 1, running);
+                assertThat(committed).isTrue();
+            }
+            long acceptedRevision = revision(database);
+            assertThatThrownBy(() -> domain.artifacts().writeAll(List.of(apply)))
+                    .isInstanceOfSatisfying(TapstateException.class,
+                            refused -> assertThat(refused.code()).isEqualTo(IoError.PIPELINE_INTENT_FENCED));
+            assertThatThrownBy(() -> domain.drafts().publish(publish))
+                    .isInstanceOfSatisfying(TapstateException.class,
+                            refused -> assertThat(refused.code()).isEqualTo(IoError.PIPELINE_INTENT_FENCED));
+            assertThat(domain.artifacts().get(pipeline)).contains(shared);
+            assertThat(domain.drafts().get(pipeline)).contains(draft);
+            assertThat(domain.intents().load(pipeline).orElseThrow().desired()).isEqualTo(running);
+            assertThat(revision(database)).isEqualTo(acceptedRevision);
+        });
+    }
+
+    @Test
+    void publishingADependentFencesAStaleReplicaKeyEdit() {
+        publishedReplicaDependentAndRowKeyChangeUseTheSameConfigurationRevision(true);
+    }
+
+    @Test
+    void editingTheReplicaKeyFencesAStaleDependencyRevision() {
+        publishedReplicaDependentAndRowKeyChangeUseTheSameConfigurationRevision(false);
+    }
+
+    private void publishedReplicaDependentAndRowKeyChangeUseTheSameConfigurationRevision(boolean publishFirst) {
+        withBound((domain, database) -> {
+            var input = PARSER.parse("""
+                    version: tapstate/v1
+                    kind: source
+                    id: src
+                    connector: mongodb
+                    mode: cdc
+                    tables: [orders]
+                    srs: {enabled: true}
+                    """);
+            var dependent = (io.tapstate.core.model.PipelineResource) PARSER.parse("""
+                    version: tapstate/v1
+                    kind: pipeline
+                    id: replica_dependent
+                    source: [{id: src, srs: true}]
+                    settings: {read_mode: snapshot_and_cdc}
+                    transforms:
+                      - id: totals
+                        from: [orders]
+                        type: aggregate
+                        key: [oid]
+                        groupBy: {name: $name}
+                        fields:
+                          event_count: {count: true}
+                    serve: {from: totals, sync: [{source: views, write_mode: append}]}
+                    """);
+            assertThat(domain.artifacts().create(input)).isEqualTo(ArtifactMutation.CREATED);
+            domain.prepareSrsReplicaSettings();
+            var settings = domain.srsReplicaSettings();
+            var identity = new io.tapstate.spi.store.SrsReplicaSettingsStore.Identity("src", "capture", "sales", "", "orders");
+            var oldKey = new io.tapstate.spi.store.SrsReplicaSettingsStore.RowKey(
+                    io.tapstate.spi.store.SrsReplicaSettingsStore.KeyKind.DISCOVERED, List.of("_id"));
+            var newKey = new io.tapstate.spi.store.SrsReplicaSettingsStore.RowKey(
+                    io.tapstate.spi.store.SrsReplicaSettingsStore.KeyKind.SELECTED, List.of("oid", "name"));
+            var original = settings.compareAndSave(identity, settings.configurationRevision(), true, oldKey).orElseThrow();
+            long readRevision = settings.configurationRevision();
+            var rows = SystemCollections.SRS_REPLICA_SETTINGS.on(database);
+            var before = rows.find().first();
+
+            try (var publisher = MongoConfigurationDomain.open(settings(configurationUri(database)), "cluster-a")) {
+                var observedSettings = publisher.srsReplicaSettings();
+                assertThat(observedSettings.configurationRevision()).isEqualTo(readRevision);
+                assertThat(observedSettings.get(identity)).contains(original);
+                assertThat(publisher.artifacts().get(dependent.id())).isEmpty();
+                if (publishFirst) {
+                    assertThat(publisher.artifacts().create(dependent)).isEqualTo(ArtifactMutation.CREATED);
+                    assertThat(settings.configurationRevision()).isEqualTo(readRevision + 1);
+                    assertThat(settings.compareAndSave(identity, readRevision, true, newKey)).isEmpty();
+                    assertThat(settings.configurationRevision()).isEqualTo(readRevision + 1);
+                    assertThat(observedSettings.get(identity)).contains(original);
+                    assertThat(rows.find().first()).isEqualTo(before);
+                } else {
+                    var accepted = settings.compareAndSave(identity, readRevision, true, newKey).orElseThrow();
+                    assertThat(accepted.keyVersion()).isEqualTo(original.keyVersion() + 1);
+                    assertThat(accepted.rowKey()).isEqualTo(newKey);
+                    assertThat(observedSettings.configurationRevision()).isEqualTo(readRevision + 1);
+                    assertThat(observedSettings.get(identity)).contains(accepted);
+                    assertThat(publisher.artifacts().create(dependent)).isEqualTo(ArtifactMutation.CREATED);
+                    assertThat(settings.configurationRevision()).isEqualTo(readRevision + 2);
+                    assertThat(observedSettings.get(identity)).contains(accepted);
+                }
+
+                var saved = (io.tapstate.core.model.PipelineResource) publisher.artifacts().get(dependent.id()).orElseThrow();
+                var savedInput = publisher.artifacts().get(input.id()).orElseThrow();
+                assertThat(io.tapstate.core.dsl.SharedReplicaInputs.resolve(saved, Map.of(input.id(), savedInput)))
+                        .containsExactly(new io.tapstate.core.dsl.SharedReplicaInputs.Dependency("src", "orders", "aggregate"));
+                assertThat(rows.countDocuments()).isOne();
+            }
         });
     }
 

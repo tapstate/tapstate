@@ -115,9 +115,13 @@ final class Wiring {
     }
 
     Set<Upstream> reaching(FromClause from) {
+        return attributed(reachingBindings(from));
+    }
+
+    Set<Upstream> reachingBindings(FromClause from) {
         Set<Upstream> reached = new LinkedHashSet<>();
         collect(from, reached, new HashSet<>(), null, List.of());
-        return attributed(reached);
+        return reached;
     }
 
     /** One source-table path, with its transforms in the order rows encounter them. */

@@ -31,6 +31,55 @@ final class MongoCaptureStatePreparations implements CaptureStatePreparations {
         Objects.requireNonNull(scope,"scope");if(capture==null || capture.isBlank())throw new IllegalArgumentException("blank capture identity");
         return transaction(session -> {requireScope(session,scope);return Optional.ofNullable(SystemCollections.CAPTURE_PREPARATIONS.on(database).find(session,new Document("_id",MongoCapturePreparationFacts.id(scope,capture))).first()).map(MongoCapturePreparationFacts::available);});
     }
+    @Override public Optional<CapturePreparation> readForSource(CacheBusinessScope scope, String sourceId, String captureId) {
+        return transaction(session -> {
+            requireScope(session, scope);
+            var source = artifacts.getInTransaction(session, sourceId).filter(SourceResource.class::isInstance)
+                    .map(SourceResource.class::cast).orElse(null);
+            if (source == null) return Optional.empty();
+            var row = SystemCollections.CAPTURE_PREPARATIONS.on(database)
+                    .find(session, new Document("_id", MongoCapturePreparationFacts.id(scope, captureId))).first();
+            return Optional.ofNullable(forSource(source, row));
+        });
+    }
+
+    @Override public Map<String, CapturePreparation> readForSources(CacheBusinessScope scope, Map<String, String> captureBySource) {
+        if (captureBySource.isEmpty()) return Map.of();
+        return transaction(session -> {
+            requireScope(session, scope);
+            var result = new HashMap<String, CapturePreparation>();
+            var sourceIds = List.copyOf(captureBySource.keySet());
+            for (int offset = 0; offset < sourceIds.size(); offset += 128) {
+                var page = Set.copyOf(sourceIds.subList(offset, Math.min(offset + 128, sourceIds.size())));
+                var sources = artifacts.preparationInputsInTransaction(session, page);
+                var ids = page.stream().map(captureBySource::get).distinct()
+                        .map(capture -> MongoCapturePreparationFacts.id(scope, capture)).toList();
+                var rows = new HashMap<Document, Document>();
+                for (var row : SystemCollections.CAPTURE_PREPARATIONS.on(database)
+                        .find(session, new Document("_id", new Document("$in", ids)))) {
+                    rows.put(row.get("_id", Document.class), row);
+                }
+                sources.forEach((id, resource) -> {
+                    if (resource instanceof SourceResource source) {
+                        var capture = forSource(source, rows.get(MongoCapturePreparationFacts.id(scope, captureBySource.get(id))));
+                        if (capture != null) result.put(id, capture);
+                    }
+                });
+            }
+            return Map.copyOf(result);
+        });
+    }
+
+    private static CapturePreparation forSource(SourceResource source, Document row) {
+        if (row == null) return null;
+        var capture = MongoCapturePreparationFacts.available(row);
+        var canonical = PipelineSourceConfig.chain(SourceRef.bare(source.id()), source);
+        var artifactHash = MongoCapturePreparationFacts.artifactHash(row);
+        var versioned = artifactHash == null ? canonical : SourceCaptureIdentity.versionedSharedChain(canonical, artifactHash, null);
+        return capture.mode() == CapturePreparation.Mode.SHARED_SRS && capture.canonicalChainId().equals(versioned)
+                && capture.sourceIdentityHash().equals(SourceCaptureIdentity.physical(source.connector(), source.config())) ? capture : null;
+    }
+
     @Override public Optional<RequiredNoteOrigin> inspectSharedOrigin(CacheBusinessScope scope,String sourceId,String sourceHash) {
         return inspectSharedOrigin(scope,sourceId,sourceHash,null,null);
     }
@@ -118,6 +167,57 @@ final class MongoCaptureStatePreparations implements CaptureStatePreparations {
                 .orElseGet(() -> issueFirstCreate(request));
     }
 
+    @Override public CaptureCreationResult issueForSource(CacheBusinessScope scope, String sourceId, String sourceHash,
+            String artifactHash, WorkloadClaimFence originalNode) {
+        if (!cluster.equals(scope.clusterId()) || !cluster.equals(originalNode.key().clusterId())
+                || originalNode.key().type() != WorkloadClaimType.NODE_SESSION
+                || artifactHash == null || !artifactHash.matches("[a-f0-9]{64}")) throw fenced();
+        String operation = UUID.randomUUID().toString();
+        var issued = transaction(session -> {
+            var connection = bindings.readForTransaction(session).loaded().orElseThrow(MongoCaptureStatePreparations::fenced);
+            if (!scope.equals(connection.cachePreparation().businessScope())) throw fenced();
+            var source = artifacts.getInTransaction(session, sourceId).filter(SourceResource.class::isInstance)
+                    .map(SourceResource.class::cast).orElseThrow(MongoCaptureStatePreparations::fenced);
+            if (!source.srsEnabled() || source.mode() != null && source.mode() != SourceMode.CDC
+                    || !CanonicalHash.of(source).equals(sourceHash)) throw fenced();
+            var chain = PipelineSourceConfig.chain(SourceRef.bare(source.id()), source);
+            var artifactChain = SourceCaptureIdentity.versionedSharedChain(chain, artifactHash, null);
+            var identity = SourceCaptureIdentity.physical(source.connector(), source.config());
+            var preparations = SystemCollections.CAPTURE_PREPARATIONS.on(database);
+            for (String candidate : List.of(chain, artifactChain)) {
+                var capture = SourceCaptureIdentity.sharedCapture(candidate);
+                var found = preparations.find(session, new Document("_id", MongoCapturePreparationFacts.id(scope, capture))).first();
+                if (found == null) continue;
+                var retained = MongoCapturePreparationFacts.available(found);
+                String expectedArtifact = candidate.equals(chain) ? null : artifactHash;
+                if (retained.mode() != CapturePreparation.Mode.SHARED_SRS
+                        || !retained.canonicalChainId().equals(candidate) || !retained.sourceIdentityHash().equals(identity)
+                        || !Objects.equals(expectedArtifact, MongoCapturePreparationFacts.artifactHash(found))) throw fenced();
+                return new Issuance(retained, false, null, null, false);
+            }
+            String captureId = SourceCaptureIdentity.sharedCapture(chain);
+            var prior = preparations.find(session, new Document("_id.clusterId", scope.clusterId())
+                    .append("_id.bindingVersion", scope.bindingVersion()).append("_id.capture", OperatorStateText.encode(captureId))).first();
+            if (prior != null) {
+                var previous = MongoCapturePreparationFacts.decode(prior);
+                if (previous.mode() != CapturePreparation.Mode.SHARED_SRS || !previous.canonicalChainId().equals(chain)
+                        || !previous.sourceIdentityHash().equals(identity)
+                        || MongoCapturePreparationFacts.artifactHash(prior) != null) throw fenced();
+            }
+            ConfigurationVersion.advance(session, SystemCollections.CONFIGURATION_VERSION.on(database), client);
+            artifacts.configurationNotes().reserveSharedCapture(session, new RequiredNoteOwner(scope.bindingVersion(),
+                    "pdk.chain." + chain, RequiredNoteOwner.Kind.CHAIN, chain, 0), prior != null);
+            var preparation = new CapturePreparation(scope, CapturePreparation.Mode.SHARED_SRS, chain, captureId, identity, operation);
+            // A new Source log uses the unchanged shared coordinate. The artifact is pinned by the shared note origin.
+            preparations.insertOne(session, MongoCapturePreparationFacts.row(preparation));
+            return new Issuance(preparation, true, MongoStorageBindingStore.targetFingerprint(connection.binding().cache()),
+                    source.srs() == null ? null : source.srs().retention(), prior == null);
+        });
+        return issued.won() ? new CaptureCreationResult.Issued(new Creation(issued.preparation(), null, originalNode,
+                issued.targetFingerprint(), issued.retention(), issued.newSharedHistory(), active))
+                : new CaptureCreationResult.AlreadyIssued(issued.preparation());
+    }
+
     private record CreationScope(StorageBinding binding, Document mapping) {}
 
     private CreationScope creationScope(ClientSession session, PipelineIntentScope pipeline, CacheBusinessScope scope) {
@@ -146,7 +246,7 @@ final class MongoCaptureStatePreparations implements CaptureStatePreparations {
             var state=MongoPipelineStateMappings.decode(request.pipeline().pipelineId(),mapping);
             if(state.phase()!=PipelineStateMapping.Phase.ACTIVE || state.stateGeneration()!=request.pipeline().stateGeneration())throw fenced();
             var verified = new MongoPipelineStatePreparations(client,database,cluster,bindings,artifacts,active)
-                    .verifiedInputs(session,request.pipeline(),request.inputs());
+                    .verifiedInputs(session, request.pipeline(), request.inputs(), directBindings(mapping, request.pipeline()));
             var pipeline = verified.pipeline();
             var reference = pipeline.sourceReference(request.sourceId());
             var source = verified.sources().get(reference.id());
@@ -217,6 +317,15 @@ final class MongoCaptureStatePreparations implements CaptureStatePreparations {
             return new Issuance(preparation,true,MongoStorageBindingStore.targetFingerprint(creation.binding().cache()),source.srs()==null?null:source.srs().retention(),newSharedHistory);
         });
         active.run();return issued.won()?new CaptureCreationResult.Issued(new Creation(issued.preparation(),request,issued.targetFingerprint(),issued.retention(),issued.newSharedHistory(),active)):new CaptureCreationResult.AlreadyIssued(issued.preparation());
+    }
+
+    private static Set<String> directBindings(Document mapping, PipelineIntentScope scope) {
+        var bindings = MongoPipelineStateMappings.connectorBindings(mapping).orElse(null);
+        if (bindings == null || !scope.equals(bindings.scope())) return Set.of();
+        var handoff = bindings.handoff();
+        var selected = handoff == null || handoff.phase() == ConnectorRunBindings.Phase.REQUESTED ? bindings.effective() : handoff.candidates();
+        return selected.stream().filter(value -> value.purpose() == PipelineNode.Purpose.CAPTURE && value.chainId() == null)
+                .map(ConnectorRunBindings.Binding::nodeId).collect(java.util.stream.Collectors.toUnmodifiableSet());
     }
     private record CapturedHistory(SourceRef reference, SourceResource source, Document capture, List<Document> prior,
             Document snapshot) {}
@@ -297,7 +406,7 @@ final class MongoCaptureStatePreparations implements CaptureStatePreparations {
             if (captured.orElseThrow().get(request.pipeline().pipelineId()) instanceof PipelineResource candidatePipeline
                     && !captured.orElseThrow().keySet().containsAll(candidatePipeline.sourceIds())) return Optional.empty();
             var verified = MongoPipelineStatePreparations.verifiedInputs(request.pipeline(), request.inputs(),
-                    captured.orElseThrow(), captured.orElseThrow()::get);
+                    captured.orElseThrow(), captured.orElseThrow()::get, directBindings(mapping.orElseThrow(), request.pipeline()));
             var pipeline = verified.pipeline();
             var reference = pipeline.sourceReference(request.sourceId());
             var source = verified.sources().get(reference.id());
@@ -457,8 +566,12 @@ final class MongoCaptureStatePreparations implements CaptureStatePreparations {
     private record Issuance(CapturePreparation preparation,boolean won,String targetFingerprint,String retention,boolean newSharedHistory){}
     private static final class Creation implements FirstCaptureCreation {
         private final CapturePreparation preparation;private final CapturePreparationRequest request;private final String targetFingerprint;private final String retention;private final boolean newSharedHistory;private final Runnable active;private final AtomicBoolean consumed=new AtomicBoolean();
-        Creation(CapturePreparation preparation,CapturePreparationRequest request,String targetFingerprint,String retention,boolean newSharedHistory,Runnable active){this.preparation=preparation;this.request=request;this.targetFingerprint=targetFingerprint;this.retention=retention;this.newSharedHistory=newSharedHistory;this.active=active;}
+        private final WorkloadClaimFence originalNode;
+        Creation(CapturePreparation preparation,CapturePreparationRequest request,String targetFingerprint,String retention,boolean newSharedHistory,Runnable active){this(preparation, request, request.originalNode(), targetFingerprint, retention, newSharedHistory, active);}
+        Creation(CapturePreparation preparation,CapturePreparationRequest request,WorkloadClaimFence originalNode,String targetFingerprint,String retention,boolean newSharedHistory,Runnable active){this.preparation=preparation;this.request=request;this.originalNode=originalNode;this.targetFingerprint=targetFingerprint;this.retention=retention;this.newSharedHistory=newSharedHistory;this.active=active;}
         public CapturePreparation preparation(){return preparation;}public CapturePreparationRequest request(){return request;}public String retention(){return retention;}
+        @Override public boolean sourceOwned() { return request == null; }
+        @Override public WorkloadClaimFence originalNode() { return originalNode; }
         @Override public boolean newSharedHistory() { return newSharedHistory; }
         public void consume(){if(!consumed.compareAndSet(false,true))throw fenced();active.run();}public void requireActive(){active.run();}
         @Override public String toString(){return "FirstCaptureCreation[redacted]";}

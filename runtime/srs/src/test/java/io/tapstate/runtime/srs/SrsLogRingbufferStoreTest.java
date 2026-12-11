@@ -320,9 +320,60 @@ class SrsLogRingbufferStoreTest {
             assertThat(out).containsExactly("High", "Medium");
 
             log.trim(RING, 1L);
-            assertGap(() -> SrsRingReader.resumingAfter(ring, 0L,
+            assertExpired(() -> SrsRingReader.resumingAfter(ring, 0L,
                             new ChainPosition(new SourceOrder(4L, 0L), "low"), seq -> { }, RING, log),
-                    1L, "trimmed");
+                    1L);
+        });
+    }
+
+    @Test
+    void queriesTheDurableBoundaryOncePerNonemptyHotBatch() {
+        RecordingLog log = new RecordingLog();
+        withMember(log, member -> {
+            SrsRingbuffer ring = new SrsRingbuffer(member.getRingbuffer(RING));
+            ring.appendAll(List.of(change("first", "Low", 4L), change("second", "High", 4L),
+                    change("third", "Medium", 4L), change("fourth", "High", 4L)));
+            SrsRingReader reader = SrsRingReader.from(ring, StartFrom.earliest(), ignored -> { }, null, RING, log);
+            List<Long> delivered = new ArrayList<>();
+
+            assertThat(reader.fill((item, sequence) -> delivered.add(sequence), 0)).isZero();
+            assertThat(log.trimmedThroughCalls).isZero();
+            assertThat(reader.fill((item, sequence) -> delivered.add(sequence), 1)).isOne();
+            assertThat(log.trimmedThroughCalls).isOne();
+            assertThat(reader.fill((item, sequence) -> delivered.add(sequence), 3)).isEqualTo(3);
+            assertThat(log.trimmedThroughCalls).isEqualTo(2);
+            assertThat(reader.fill((item, sequence) -> delivered.add(sequence), 3)).isZero();
+            assertThat(log.trimmedThroughCalls).isEqualTo(2);
+            assertThat(log.readBatchCalls).isZero();
+            assertThat(delivered).containsExactly(0L, 1L, 2L, 3L);
+        });
+    }
+
+    @Test
+    void runningHotReaderStopsBeforeDeliveringARecordTrimmedFromTheDurableLog() {
+        RecordingLog log = new RecordingLog();
+        withMember(log, member -> {
+            SrsRingbuffer ring = new SrsRingbuffer(member.getRingbuffer(RING));
+            ring.appendAll(List.of(change("first", "Low", 4L), change("second", "High", 4L),
+                    change("third", "Medium", 4L)));
+            List<Long> delivered = new ArrayList<>();
+            List<Long> published = new ArrayList<>();
+            SrsRingReader reader = SrsRingReader.from(ring, StartFrom.earliest(), published::add, null, RING, log);
+
+            assertThat(reader.fill((change, sequence) -> delivered.add(sequence), 1)).isEqualTo(1);
+            log.trim(RING, 1L);
+            assertThat(log.load(RING, 1L)).isEmpty();
+            assertThat(ring.readOne(1L).srcPos().token()).isEqualTo("second");
+
+            assertExpired(() -> reader.fill((change, sequence) -> delivered.add(sequence), 2), 1L);
+            assertThat(reader.nextReadSequence()).isEqualTo(1L);
+            assertThat(delivered).containsExactly(0L);
+            assertThat(published).containsExactly(0L);
+
+            SrsRingReader unaffected = SrsRingReader.from(ring, StartFrom.earliest(), ignored -> { }, null, RING, log);
+            List<Long> retained = new ArrayList<>();
+            assertThat(unaffected.fill((change, sequence) -> retained.add(sequence), 2)).isEqualTo(1);
+            assertThat(retained).containsExactly(2L);
         });
     }
 
@@ -353,9 +404,29 @@ class SrsLogRingbufferStoreTest {
             ring.appendAll(List.of(change("low", "Low", 4L), change("high", "High", 4L)));
             log.trimOnNextBatch = 1L;
             List<Long> published = new ArrayList<>();
-            assertGap(() -> SrsRingReader.resumingAfter(ring, 0L,
-                    new ChainPosition(new SourceOrder(4L, 0L), "low"), published::add, RING, log), 1L, "trimmed");
+            assertExpired(() -> SrsRingReader.resumingAfter(ring, 0L,
+                    new ChainPosition(new SourceOrder(4L, 0L), "low"), published::add, RING, log), 1L);
             assertThat(published).isEmpty();
+        });
+    }
+
+    @Test
+    void timeStartUsesRetiredEvidenceEvenWhenTheLogIsEmpty() {
+        RecordingLog log = new RecordingLog();
+        withMember(log, member -> {
+            SrsRingbuffer ring = new SrsRingbuffer(member.getRingbuffer(RING));
+            ring.appendAll(List.of(change("first", "Low", 4L), change("second", "High", 4L)));
+            log.trim(RING, 1L);
+            log.reportedBounds = new SrsLogBounds(1, 1, 200L, true);
+            assertThatThrownBy(() -> SrsRingReader.from(ring, StartFrom.at(java.time.Instant.ofEpochMilli(200)),
+                    ignored -> { }, null, RING, log)).isInstanceOfSatisfying(TapstateException.class,
+                    fault -> assertThat(fault.code()).isEqualTo(CaptureError.SRS_TIME_START_TRIMMED));
+            assertThat(SrsRingReader.from(ring, StartFrom.at(java.time.Instant.ofEpochMilli(201)),
+                    ignored -> { }, null, RING, log).nextReadSequence()).isEqualTo(2L);
+            log.reportedBounds = new SrsLogBounds(1, 1);
+            assertThatThrownBy(() -> SrsRingReader.from(ring, StartFrom.at(java.time.Instant.ofEpochMilli(201)),
+                    ignored -> { }, null, RING, log)).isInstanceOfSatisfying(TapstateException.class,
+                    fault -> assertThat(fault.code()).isEqualTo(CaptureError.SRS_TIME_START_UNPROVEN));
         });
     }
 
@@ -475,6 +546,14 @@ class SrsLogRingbufferStoreTest {
         });
     }
 
+    private static void assertExpired(Runnable operation, long sequence) {
+        assertThatThrownBy(operation::run).isInstanceOfSatisfying(TapstateException.class, fault -> {
+            assertThat(fault.code()).isEqualTo(CaptureError.SRS_RESUME_WINDOW_EXPIRED);
+            assertThat(fault.args()).containsEntry("ring", RING).containsEntry("sequence", sequence)
+                    .containsEntry("trimmedThrough", sequence);
+        });
+    }
+
     private static void assertGap(Runnable operation, long sequence, String reason) {
         assertThatThrownBy(operation::run).isInstanceOfSatisfying(TapstateException.class, fault -> {
             assertThat(fault.code()).isEqualTo(CaptureError.RECOVERY_LOG_GAP);
@@ -591,7 +670,9 @@ class SrsLogRingbufferStoreTest {
         private int storeCalls;
         private int storeAllCalls;
         private volatile int readBatchCalls;
+        private int trimmedThroughCalls;
         private Long trimOnNextBatch;
+        private SrsLogBounds reportedBounds;
 
         @Override
         public void store(String ring, long seq, SrsLogRecord record) {
@@ -625,7 +706,14 @@ class SrsLogRingbufferStoreTest {
 
         @Override
         public SrsLogBounds bounds(String ring) {
+            if (reportedBounds != null) return reportedBounds;
             return new SrsLogBounds(largestSequence(ring), trimmed.getOrDefault(ring, -1L));
+        }
+
+        @Override
+        public long trimmedThrough(String ring) {
+            trimmedThroughCalls++;
+            return bounds(ring).trimmedThrough();
         }
 
         @Override

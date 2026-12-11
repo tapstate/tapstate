@@ -26,5 +26,9 @@
   "TS0220007": {
     "message": "Source '{id}' cannot change srs.enabled while these pipelines are still reading it: {pipelines}.",
     "solution": "Stop those pipelines, then change srs.enabled. Pausing is not enough: a paused pipeline has only suspended its engine, and its capture is still reading the source."
+  },
+  "TS0220008": {
+    "message": "Source `{id}` still has enabled SRS replicas for {tables}.",
+    "solution": "Disable the listed table replicas before turning off shared logs."
   }
 }

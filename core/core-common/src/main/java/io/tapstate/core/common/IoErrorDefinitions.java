@@ -114,6 +114,42 @@ public final class IoErrorDefinitions {
 
     public static final ProductErrorDefinition SHARED_CDC_START_CHECKPOINT_UNPROVEN =
             DEFINITIONS.define(49, Severity.ERROR, Set.of("chain"));
+    public static final ProductErrorDefinition SRS_TO_DIRECT_UNPROVEN =
+            DEFINITIONS.define(68, Severity.ERROR, Set.of(PIPELINE, "source", "reason"));
+    public static final ProductErrorDefinition DIRECT_TO_SRS_WINDOW_EXPIRED =
+            DEFINITIONS.define(69, Severity.ERROR, Set.of(PIPELINE, "source", "table", "sequence", "firstRetained"));
+    public static final ProductErrorDefinition SRS_REPLICA_IN_USE =
+            DEFINITIONS.define(52, Severity.ERROR, Set.of("source", "table", "pipelines"));
+    public static final ProductErrorDefinition SRS_LOG_HAS_RUNNING_CONSUMERS =
+            DEFINITIONS.define(53, Severity.ERROR, Set.of("source", "pipelines"));
+    public static final ProductErrorDefinition SRS_REPLICA_IMAGE_UNPROVEN =
+            DEFINITIONS.define(54, Severity.ERROR, Set.of("source", "table"));
+    public static final ProductErrorDefinition SRS_REPLICA_KEY_REQUIRED =
+            DEFINITIONS.define(55, Severity.ERROR, Set.of("source", "table"));
+    public static final ProductErrorDefinition SRS_SOURCE_LOG_DISABLED =
+            DEFINITIONS.define(56, Severity.ERROR, Set.of(PIPELINE, "source"));
+    public static final ProductErrorDefinition SRS_REPLICA_EVENT_UNPROVEN =
+            DEFINITIONS.define(57, Severity.ERROR, Set.of("source", "table", "sequence", "reason"));
+    public static final ProductErrorDefinition SRS_TO_DIRECT_SOURCE_WINDOW_EXPIRED =
+            DEFINITIONS.define(58, Severity.ERROR, Set.of(PIPELINE, "source", "node"));
+    public static final ProductErrorDefinition DIRECT_SOURCE_WINDOW_EXPIRED =
+            DEFINITIONS.define(59, Severity.ERROR, Set.of(PIPELINE, "source", "node"));
+    public static final ProductErrorDefinition SRS_REPLICA_UPDATE_KEY_UNPROVEN =
+            DEFINITIONS.define(60, Severity.ERROR, Set.of("source", "table", "sequence", "fields"));
+    public static final ProductErrorDefinition SRS_REPLICA_UPDATE_OLD_KEY_MISSING =
+            DEFINITIONS.define(61, Severity.ERROR, Set.of("source", "table", "sequence", "fields"));
+    public static final ProductErrorDefinition SRS_REPLICA_DELETE_KEY_MISSING =
+            DEFINITIONS.define(62, Severity.ERROR, Set.of("source", "table", "sequence", "fields"));
+    public static final ProductErrorDefinition SRS_REPLICA_INSERT_AFTER_INCOMPLETE =
+            DEFINITIONS.define(63, Severity.ERROR, Set.of("source", "table", "sequence", "fields"));
+    public static final ProductErrorDefinition SRS_REPLICA_UPDATE_AFTER_INCOMPLETE =
+            DEFINITIONS.define(64, Severity.ERROR, Set.of("source", "table", "sequence", "fields"));
+    public static final ProductErrorDefinition SRS_REPLICA_DELTA_SEMANTICS_UNPROVEN =
+            DEFINITIONS.define(65, Severity.ERROR, Set.of("source", "table", "sequence", "fields"));
+    public static final ProductErrorDefinition SRS_REPLICA_PREDECESSOR_UNAVAILABLE =
+            DEFINITIONS.define(66, Severity.ERROR, Set.of("source", "table", "sequence", "fields"));
+    public static final ProductErrorDefinition DIRECT_TO_SRS_UNPROVEN =
+            DEFINITIONS.define(67, Severity.ERROR, Set.of(PIPELINE, "source", "reason"));
 
     public static final ProductErrorDefinition SYNC_MATCH_CHANGE_UNVERIFIED =
             DEFINITIONS.define(50, Severity.ERROR, Set.of(PIPELINE, "node", "table"));

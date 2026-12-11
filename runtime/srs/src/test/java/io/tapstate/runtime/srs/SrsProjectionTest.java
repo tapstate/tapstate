@@ -17,6 +17,29 @@ import org.junit.jupiter.api.Test;
  */
 class SrsProjectionTest {
 
+    @Test
+    void exactCopyUsesOnlyVerifiedAssignmentsAndRemovalsDespiteAnAheadLookupImage() {
+        var raw = new java.util.LinkedHashMap<String, Object>();
+        raw.put("_id", 7);
+        raw.put("nullable", null);
+        raw.put("retired", "later value");
+        raw.put("untouched", "leave the target value alone");
+        var row = new Envelope(Op.UPDATE, 100L, "orders", null, raw, null)
+                .withOrder(new SourceOrder(1L, 5L))
+                .withRowDelta(new io.tapstate.core.event.RowDelta("_id", java.util.List.of("nullable"),
+                        java.util.List.of("retired", "nested.retired")));
+
+        var projected = SrsProjection.copyWithVerifiedRemovals(row, "_id");
+        assertThat(projected.before()).containsOnlyKeys("_id").containsEntry("_id", 7);
+        assertThat(projected.after()).containsOnlyKeys("_id", "nullable")
+                .containsEntry("_id", 7).containsEntry("nullable", null);
+        assertThat(projected.removed()).containsExactly("retired", "nested.retired");
+        assertThat(projected.positions()).isEqualTo(row.positions());
+        assertThat(SrsProjection.copyWithVerifiedRemovals(row, "another_key")).isSameAs(row);
+        assertThat(SrsProjection.copyWithVerifiedRemovals(row.withRowDelta(null), "_id").after())
+                .isEqualTo(row.after());
+    }
+
     private static SrsItem insert(String token, Map<String, Object> after) {
         return new SrsItem(new SourcePosition(token), Op.INSERT, 100L, null, after, 0L);
     }

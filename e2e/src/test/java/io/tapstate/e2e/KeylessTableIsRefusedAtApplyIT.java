@@ -3,6 +3,8 @@ package io.tapstate.e2e;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
 
+import io.tapstate.core.lifecycle.LifecycleVerb;
+import io.tapstate.core.lifecycle.PipelineState;
 import io.tapstate.testsupport.DockerGate;
 import java.sql.Connection;
 import java.sql.DriverManager;
@@ -10,11 +12,15 @@ import java.sql.Statement;
 import com.mongodb.client.MongoClients;
 import io.tapstate.adapters.mongostore.SystemCollections;
 import io.tapstate.core.common.JsonReader;
+import java.sql.Timestamp;
 import java.time.Duration;
-import java.util.List;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
-import org.bson.Document;
+import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.regex.Pattern;
+import org.bson.Document;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.DisplayName;
@@ -160,6 +166,122 @@ class KeylessTableIsRefusedAtApplyIT {
                     .as("a report is what comes back - not a stack trace laundered into a message")
                     .doesNotContain("NullPointerException");
         }
+    }
+
+
+    @Test
+    void aRequiredReplicaStartsOnlyAfterARowKeyIsSaved() throws Exception {
+        SharedMySql.grantReplication(mysql);
+        Duration wait = Duration.ofSeconds(60);
+        String pipeline = "key_selection_aggregate";
+        String targetDatabase = "srs_manual_key_" + java.util.UUID.randomUUID().toString().substring(0, 8);
+        String targetUri = SharedMongo.replicaSetUrl(targetDatabase);
+        try (var storage = PreparedNativeStore.create();
+                var server = Tiers.REAL_PROCESS.launch(storage);
+                var output = MongoClients.create(targetUri)) {
+            var control = NumericSource.connected(server, storage);
+            var config = NumericSource.config(mysql);
+            var definitions = workspace(config, targetUri, KEYLESS, "");
+            definitions.put("pipeline.tap.yml", """
+                    version: tapstate/v1
+                    kind: pipeline
+                    id: %s
+                    source: [{ id: %s, srs: true }]
+                    settings: { read_mode: snapshot_and_cdc }
+                    transforms:
+                      - id: totals
+                        from: [%s]
+                        type: aggregate
+                        key: [seq]
+                        groupBy: { payload: $payload }
+                        fields:
+                          event_count: { count: true }
+                    serve:
+                      from: totals
+                      sync: [{ source: %s, write_mode: append, on_full_load: clear }]
+                    """.formatted(pipeline, SOURCE_ID, KEYLESS, TARGET_ID));
+            control.discoverSchema(SOURCE_ID, "mysql", config);
+            control.apply(definitions);
+            control.lifecycle(pipeline, LifecycleVerb.START);
+            var failure = Await.answered("startup to require a row key before building a replica", wait,
+                    () -> control.failure(pipeline));
+            assertThat(failure.code()).isEqualTo("TS0480055");
+            assertThat(failure.params()).containsEntry("source", SOURCE_ID).containsEntry("table", KEYLESS);
+            String capture = (String) control.srsDetails(SOURCE_ID, "").get("capture");
+            String suffix = "/replicas/" + KEYLESS + "?capture=" + capture;
+            var excluded = control.srsDetails(SOURCE_ID, suffix);
+            assertThat(excluded).containsEntry("state", "EXCLUDED").containsEntry("collection", null);
+            var target = output.getDatabase(targetDatabase).getCollection("totals");
+            assertThat(target.countDocuments()).isZero();
+            control.stop(pipeline, false);
+            Await.until("the refused startup intent to stop", wait,
+                    () -> control.state(pipeline).filter(PipelineState.STOPPED::equals).isPresent(),
+                    () -> control.state(pipeline) + " " + control.failure(pipeline));
+
+            assertManualReplicaUsesOnlyTheSnapshot(control, suffix, wait);
+            control.lifecycle(pipeline, LifecycleVerb.START);
+            Await.until("the same dependent to run with its saved row key", wait, () -> {
+                var result = target.find(new Document("payload", "a")).first();
+                var count = result == null ? null : result.get("event_count");
+                return count instanceof Number rows && rows.longValue() == 1
+                        && "READY".equals(control.srsDetails(SOURCE_ID, suffix).get("state"));
+            }, () -> control.failure(pipeline) + " " + control.srsDetails(SOURCE_ID, suffix));
+        }
+    }
+
+    private static void assertManualReplicaUsesOnlyTheSnapshot(ControlPlane control, String suffix, Duration wait)
+            throws Exception {
+        String table = "(?:" + Pattern.quote(mysql.getDatabaseName().toLowerCase(Locale.ROOT)) + "\\.)?" + KEYLESS;
+        var readsTable = Pattern.compile("\\b(?:from|join)\\s+" + table + "\\b");
+        List<String> reads = new ArrayList<>();
+        try (var root = DriverManager.getConnection(mysql.getJdbcUrl(), "root", mysql.getPassword());
+                var observer = root.createStatement()) {
+            try (var indexes = observer.executeQuery("SHOW INDEX FROM " + KEYLESS)) {
+                assertThat(indexes.next()).as("the test table has no unique or primary-key index").isFalse();
+            }
+            Timestamp start;
+            try (var clock = observer.executeQuery("SELECT NOW(6), @@GLOBAL.general_log")) {
+                assertThat(clock.next()).isTrue();
+                assertThat(clock.getBoolean(2)).as("the disposable fixture starts with the general log off").isFalse();
+                start = clock.getTimestamp(1);
+            }
+            observer.execute("SET @previous_log_output = @@GLOBAL.log_output");
+            observer.execute("SET GLOBAL log_output = 'TABLE'");
+            try {
+                observer.execute("SET GLOBAL general_log = ON");
+                var configured = control.sourceResponse("PUT", "/api/sources/" + SOURCE_ID + "/srs" + suffix,
+                        Map.of("enabled", true, "rowKey", Map.of("kind", "SELECTED", "fields", List.of("seq"))), null);
+                assertThat(configured.statusCode()).as(configured.body()).isEqualTo(200);
+                var ready = Await.answered("the selected-key replica to finish its own source scan", wait, () -> {
+                    var view = control.srsDetails(SOURCE_ID, suffix);
+                    return "READY".equals(view.get("state")) ? java.util.Optional.of(view) : java.util.Optional.empty();
+                });
+                assertThat(ready).containsEntry("rowKey", Map.of("kind", "SELECTED", "fields", List.of("seq")));
+            } finally {
+                observer.execute("SET GLOBAL general_log = OFF");
+                observer.execute("SET GLOBAL log_output = @previous_log_output");
+            }
+
+            try (var entries = root.prepareStatement("""
+                    SELECT CONVERT(argument USING utf8mb4) FROM mysql.general_log
+                    WHERE event_time >= ? AND thread_id <> CONNECTION_ID() AND command_type IN ('Query', 'Execute')
+                    """)) {
+                entries.setTimestamp(1, start);
+                try (var rows = entries.executeQuery()) {
+                    while (rows.next()) {
+                        String sql = rows.getString(1).toLowerCase(Locale.ROOT).replace("`", "").replace("\"", "")
+                                .replaceAll("\\s+", " ").replaceAll("\\s*,\\s*", ",").strip();
+                        if ((sql.startsWith("select ") || sql.startsWith("with ")) && readsTable.matcher(sql).find()) {
+                            reads.add(sql);
+                        }
+                    }
+                }
+            }
+        }
+        assertThat(reads).as("only the pinned MySQL connector's row scan before the business job starts")
+                .singleElement().satisfies(sql ->
+                        assertThat(sql).matches("select (?:payload,seq|seq,payload) from " + table + ";?"));
+        System.out.printf("MySQL selected-key replica snapshot reads: %s%n", reads);
     }
 
     @Test

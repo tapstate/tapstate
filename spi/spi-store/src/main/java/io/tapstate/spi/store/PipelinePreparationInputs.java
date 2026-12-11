@@ -45,6 +45,14 @@ public record PipelinePreparationInputs(String pipelineHash,Map<String,String> s
         }
         return new PipelinePreparationInputs(CanonicalHash.of(pipeline),hashes,selections,direct);
     }
+
+    public static PipelineResource withDirectRoutes(PipelineResource pipeline, Set<String> bindings) {
+        if (bindings.isEmpty()) return pipeline;
+        var references = pipeline.sources().stream().map(ref -> bindings.contains(ref.binding())
+                ? SourceRef.of(ref.id(), false, ref.nodeConfig(), ref.alias()) : ref).toList();
+        return new PipelineResource(pipeline.id(), pipeline.metadata(), references, pipeline.transforms(), pipeline.view(),
+                pipeline.serve(), pipeline.settings(), pipeline.experimental());
+    }
     /** Source artifact hashes by resource ID, independent of the capture bindings that use them. */
     public Map<String, String> sourceArtifactHashes(PipelineResource pipeline) {
         var hashes = new HashMap<String, String>();

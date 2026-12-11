@@ -1,13 +1,15 @@
 package io.tapstate.archtests;
 
+import io.tapstate.adapters.mongostore.StoreError;
 import io.tapstate.control.core.SourceError;
 import io.tapstate.core.common.ProductErrorModule;
 import io.tapstate.core.common.SourceErrorDefinitions;
+import io.tapstate.core.common.TapstateErrorCode;
 import io.tapstate.messages.MessageCatalog;
 import io.tapstate.messages.SourceDiagnosticCatalog;
 import org.junit.jupiter.api.Test;
 
-import java.util.Arrays;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
@@ -20,7 +22,9 @@ class SourceDiagnosticDefinitionGatesTest {
     void everySourceOwnerRetainsItsParameterMeaningAndReadableTranslations() {
         assertThat(ProductErrorModule.SOURCE.number()).isEqualTo("022");
         var definitions = SourceErrorDefinitions.registered();
-        assertThat(Arrays.stream(SourceError.values()).map(SourceError::code).toList())
+        var owners = new ArrayList<TapstateErrorCode>(List.of(SourceError.values()));
+        owners.add(StoreError.SRS_HAS_ENABLED_REPLICAS);
+        assertThat(owners.stream().map(TapstateErrorCode::code).toList())
                 .doesNotHaveDuplicates().containsExactlyInAnyOrderElementsOf(
                         definitions.stream().map(definition -> definition.code()).toList());
         var historical = List.of("source.not-found", "source.already-exists", "source.id-mismatch",
@@ -35,7 +39,7 @@ class SourceDiagnosticDefinitionGatesTest {
             assertThat(SourceDiagnosticCatalog.bundled().resolve(historical.get(i), args, List.of(), Locale.ENGLISH)).isEmpty();
         }
         for (var definition : definitions) {
-            var owner = Arrays.stream(SourceError.values()).filter(code -> code.code().equals(definition.code()))
+            var owner = owners.stream().filter(code -> code.code().equals(definition.code()))
                     .findFirst().orElseThrow();
             assertThat(owner.severity()).isEqualTo(definition.severity());
             assertThat(owner.placeholders()).isEqualTo(definition.parameters());

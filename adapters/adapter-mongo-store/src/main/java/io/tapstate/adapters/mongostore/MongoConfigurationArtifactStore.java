@@ -700,9 +700,16 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
         if (!"pipeline".equals(resource.kind())) stateMappings.requireNoRetainedIdentity(session, resource.id());
         if (observed != null) {
             requireUnmanaged(observed);
+            if ("source".equals(observed.getString("kind")) && resource instanceof SourceResource replacement
+                    && (!replacement.srsEnabled() || replacement.mode() == io.tapstate.core.model.SourceMode.SNAPSHOT)
+                    && decode(observed) instanceof SourceResource before && before.srsEnabled()) {
+                MongoSrsReplicaSettingsStore.refuseSourceShutdown(session, database, resource.id());
+                refuseLiveSharedReaders(session, resource.id());
+            }
             if ("pipeline".equals(observed.getString("kind"))) {
                 pipelineMapping = stateMappings.requireActiveRow(session, resource.id());
                 if (!"pipeline".equals(resource.kind())) stateMappings.refuseRemoval(session, resource.id());
+                else requireSourceRouteEditStillAllowed(session, (PipelineResource) decode(observed), (PipelineResource) resource);
             }
         }
         if ("pipeline".equals(resource.kind()) && (observed == null || !"pipeline".equals(observed.getString("kind")))) {
@@ -725,6 +732,59 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
         collection(resource.kind()).replaceOne(session, new Document("_id", resource.id()), encoded,
                 new ReplaceOptions().upsert(true));
         return pipelineMapping;
+    }
+
+    private void refuseLiveSharedReaders(ClientSession session, String source) {
+        var running = new ArrayList<String>();
+        var filter = new Document("targetState", PipelineState.RUNNING.name()).append("deleted", false);
+        for (var intent : SystemCollections.PIPELINE_INTENTS.on(database).find(session, filter)
+                .projection(new Document("_id", 1))) {
+            var id = intent.getString("_id");
+            var stored = collection("pipeline").find(session, new Document("_id", id)).first();
+            if (stored != null && decode(stored) instanceof PipelineResource pipeline
+                    && (pipeline.settings() == null || pipeline.settings().readMode() != io.tapstate.core.model.ReadMode.SNAPSHOT_ONLY)
+                    && hasSharedReader(session, pipeline, source)) {
+                running.add(id);
+                if (running.size() == 32) break;
+            }
+        }
+        if (!running.isEmpty()) throw new TapstateException(IoError.SRS_LOG_HAS_RUNNING_CONSUMERS,
+                Map.of("source", source, "pipelines", running), null);
+    }
+
+    private boolean hasSharedReader(ClientSession session, PipelineResource pipeline, String source) {
+        var selected = pipeline.sources().stream().filter(ref -> source.equals(ref.id()))
+                .filter(ref -> !(ref instanceof io.tapstate.core.model.SourceRef.Spec spec && Boolean.FALSE.equals(spec.srs()))).toList();
+        if (selected.isEmpty()) return false;
+        var mapping = SystemCollections.OPERATOR_GENERATIONS.on(database).find(session, new Document("_id", pipeline.id())).first();
+        var bindings = mapping == null ? null : MongoPipelineStateMappings.connectorBindings(mapping).orElse(null);
+        if (bindings == null || bindings.handoff() != null
+                && bindings.handoff().phase() != io.tapstate.spi.store.ConnectorRunBindings.Phase.PUBLISHED) return true;
+        return selected.stream().anyMatch(ref -> bindings.find(ref.binding(), io.tapstate.core.model.PipelineNode.Purpose.CAPTURE)
+                .filter(binding -> binding.chainId() == null).isEmpty());
+    }
+
+    boolean mayReadSharedSource(String pipelineId, String sourceId) {
+        return readSnapshot(session -> getInTransaction(session, pipelineId)
+                .filter(PipelineResource.class::isInstance).map(PipelineResource.class::cast)
+                .map(pipeline -> hasSharedReader(session, pipeline, sourceId)).orElse(true));
+    }
+
+    private void requireSourceRouteEditStillAllowed(ClientSession session, PipelineResource before, PipelineResource after) {
+        var previous = new HashMap<String, Boolean>();
+        for (var ref : before.sources()) if (ref instanceof io.tapstate.core.model.SourceRef.Spec spec && spec.srs() != null) {
+            previous.put(ref.binding(), spec.srs());
+        }
+        boolean changesRoute = after.sources().stream().anyMatch(ref -> ref instanceof io.tapstate.core.model.SourceRef.Spec spec
+                && spec.srs() != null && previous.containsKey(ref.binding()) && !spec.srs().equals(previous.get(ref.binding())));
+        if (!changesRoute) return;
+        // Start and Resume reserve the same CONFIG write revision before publishing their intent.
+        var intent = SystemCollections.PIPELINE_INTENTS.on(database).find(session, new Document("_id", after.id()))
+                .projection(new Document("targetState", 1).append("deleted", 1)).first();
+        if (intent != null && !Boolean.TRUE.equals(intent.get("deleted"))
+                && PipelineState.RUNNING.name().equals(intent.get("targetState"))) {
+            throw new TapstateException(IoError.PIPELINE_INTENT_FENCED, Map.of(), null);
+        }
     }
 
     private <T> T transaction(java.util.function.Function<ClientSession, T> body,

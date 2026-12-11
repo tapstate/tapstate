@@ -10,6 +10,7 @@ import io.tapstate.spi.sink.OnFullLoad;
 import io.tapstate.spi.store.KeyedStateStore;
 import io.tapdata.pdk.apis.functions.ConnectorFunctions;
 import io.tapstate.spi.sink.SinkWriter;
+import io.tapstate.spi.sink.SinkWriteNotApplied;
 import io.tapstate.spi.sink.TargetField;
 import io.tapstate.spi.sink.TargetTable;
 import io.tapdata.pdk.apis.functions.connector.target.CreateIndexFunction;
@@ -237,6 +238,13 @@ final class PdkSinkWriter implements SinkWriter {
     /** The connector this writer drives, and the state scope it was opened under. */
     PdkConnector connector() {
         return connector;
+    }
+
+    private boolean replicaWriteEvidence;
+
+    PdkSinkWriter withReplicaWriteEvidence() {
+        replicaWriteEvidence = connector.verifiedMongoArtifact();
+        return this;
     }
 
     private io.tapstate.spi.capture.SourceOperationObserver operationObserver=io.tapstate.spi.capture.SourceOperationObserver.NONE;
@@ -521,7 +529,7 @@ final class PdkSinkWriter implements SinkWriter {
         long acknowledgedRows = 0;
         for (BatchOp op : plan) {
             WriteResult step = switch (op) {
-                case WriteChunk chunk -> writeChunk(chunk);
+                case WriteChunk chunk -> writeChunk(chunk, replicaWriteEvidence && plan.size() == 1);
                 case MoveOp move -> executeUniqueKeyMove(move);
             };
             written += step.written();
@@ -615,7 +623,7 @@ final class PdkSinkWriter implements SinkWriter {
                             "unique match_fields key move cannot delete occupied destination when source row is absent");
                 }
             }
-            WriteResult partial = writeChunk(preFlush);
+            WriteResult partial = writeChunk(preFlush, false);
             if (partial.acknowledgedRows() != preFlush.logicalRows()) {
                 throw identityCheckFailed(target,
                         "prior batch writes were not acknowledged before key move lookup");
@@ -674,7 +682,7 @@ final class PdkSinkWriter implements SinkWriter {
             connector.requireActive();
             begin.begin(connector.context());
             try {
-                WriteResult partial = writeChunk(moveChunk);
+                WriteResult partial = writeChunk(moveChunk, false);
                 if (partial.acknowledgedRows() != 1L) {
                     throw identityCheckFailed(target,
                             "unique match_fields key move was not acknowledged by target");
@@ -692,7 +700,7 @@ final class PdkSinkWriter implements SinkWriter {
             }
         }
         try {
-            WriteResult partial = writeChunk(moveChunk);
+            WriteResult partial = writeChunk(moveChunk, false);
             if (partial.acknowledgedRows() != 1L) {
                 throw identityCheckFailed(target,
                         "unique match_fields key move was not acknowledged by target");
@@ -872,7 +880,7 @@ final class PdkSinkWriter implements SinkWriter {
         if (identity != null && documentIdentity(identity)) MongoIdentityKeys.verifyEncoded(connector.conversions(), identity, row, encoded);
     }
 
-    private WriteResult writeChunk(WriteChunk chunk) throws Throwable {
+    private WriteResult writeChunk(WriteChunk chunk, boolean allowNegativeReceipt) throws Throwable {
         List<TapRecordEvent> rows = chunk.rows();
         TargetTable target = chunk.target();
         TapTable table = chunk.table();
@@ -891,6 +899,10 @@ final class PdkSinkWriter implements SinkWriter {
             if (outcome.failure != null) throw outcome.failure;
         } catch (Throwable failure) {
             operation(table.getId(), failure);
+            if (allowNegativeReceipt && rows.size() == 1 && !outcome.reported
+                    && MongoNoWriteEvidence.isSettledRejection(rows.getFirst(), failure)) {
+                throw new SinkWriteNotApplied(writeFailed(connector.connectorId(), failure));
+            }
             throw failure;
         }
         operation(table.getId(), null);

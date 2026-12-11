@@ -1,0 +1,284 @@
+package io.tapstate.runtime.srs;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+import io.tapstate.core.event.Bytes;
+import io.tapstate.core.event.ChainPosition;
+import io.tapstate.core.event.Envelope;
+import io.tapstate.core.event.Op;
+import io.tapstate.core.event.SourceOrder;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import org.junit.jupiter.api.Test;
+
+class SrsReplicaRowsTest {
+    private static final String TARGET = "sr_qv3bsrsk6rsugs376vboz5pfpm";
+    private static final String ID = "_id";
+    private static final String PRESERVED = "source_id";
+    private static final long GENERATION = 3;
+    private static final long SEQUENCE = 18;
+
+    @Test
+    void lookupOfTheEscapedSourceIdentityUsesItsPhysicalField() {
+        SrsReplicaRows rows = new SrsReplicaRows(TARGET, List.of("order"), ID, PRESERVED);
+        var source = Map.<String, Object>of(ID, "source-id", "order", 7);
+        var physical = rows.snapshot(Envelope.read(42, "orders", source, null)).after();
+        io.tapstate.spi.store.SrsReplicaLookup store = (id, generation, keyVersion, required, index, equalities) -> {
+            assertThat(index).containsExactly(PRESERVED);
+            assertThat(equalities).containsExactly(Map.of(PRESERVED, "source-id"));
+            return java.util.Optional.of(List.of(physical));
+        };
+        var id = new io.tapstate.spi.store.SrsReplicaId(new io.tapstate.spi.store.CacheBusinessScope("site", 1, "cache"),
+                "source", "capture", "sales", "", "orders");
+        assertThat(new SrsReplicaLookup(store, rows).matching(id, 1, 1, -1, List.of(ID), List.of(Map.of(ID, "source-id"))))
+                .contains(List.of(source));
+    }
+
+    @Test
+    void aStableKeyChangeRetainsAnOrderedUpdateEnvelope() {
+        SrsReplicaRows rows = new SrsReplicaRows(TARGET, List.of(ID), ID, PRESERVED);
+        var before = Map.<String, Object>of(ID, 7, "amount", 1);
+        var after = Map.<String, Object>of(ID, 7, "amount", 2);
+        var updated = rows.replay(new Envelope(Op.UPDATE, 42, "orders", before, after, null),
+                SrsReplicaRows.Evidence.complete(GENERATION, SEQUENCE));
+        assertThat(updated).extracting(Envelope::op).containsExactly(Op.UPDATE);
+        assertThat(updated.getFirst().before()).containsExactlyEntriesOf(Map.of(ID, 7));
+        assertThat(updated.getFirst().after()).isEqualTo(after);
+    }
+
+    @Test
+    void selectedKeyMoveUsesTheExactAssignmentsAndPreservesTheConfirmedRow() {
+        var rows = keyed("order");
+        var original = Map.<String, Object>of(ID, "source", "order", 7, "name", "keep",
+                "nested", Map.of("retired", true, "keep", 4));
+        var delta = new io.tapstate.core.event.RowDelta(ID, List.of("order"), List.of("nested.retired"));
+        var event = Envelope.update(42, "orders", Map.of("order", 7),
+                Map.of(ID, "source", "order", 8, "name", "later-lookup-value"), null);
+        var previous = rows.snapshot(Envelope.read(40, "orders", original, null)).after();
+        var keys = rows.selectedDeltaKeys(event, delta);
+        assertThat(keys).isEqualTo(new SrsReplicaRows.SelectedDeltaKeys(7, 8));
+        var writes = rows.replaySelectedDelta(event, delta, keys, previous, false, GENERATION, SEQUENCE);
+        assertThat(writes).extracting(Envelope::op).containsExactly(Op.DELETE, Op.INSERT);
+        assertThat(writes.getFirst().before()).containsEntry(ID, 7);
+        assertThat(rows.restore(writes.getLast().after())).containsExactlyInAnyOrderEntriesOf(
+                Map.of(ID, "source", "order", 8, "name", "keep", "nested", Map.of("keep", 4)));
+        assertThatThrownBy(() -> rows.replaySelectedDelta(event, delta, keys, previous, true, GENERATION, SEQUENCE))
+                .isInstanceOfSatisfying(SrsReplicaRows.Failure.class,
+                        failure -> assertThat(failure.reason()).isEqualTo(SrsReplicaRows.Reason.PREDECESSOR_UNAVAILABLE));
+        var differentSource = Map.<String, Object>of(ID, 7, PRESERVED, "different-source");
+        assertThatThrownBy(() -> rows.replaySelectedDelta(event, delta, keys, differentSource, false, GENERATION, SEQUENCE))
+                .isInstanceOfSatisfying(SrsReplicaRows.Failure.class,
+                        failure -> assertThat(failure.reason()).isEqualTo(SrsReplicaRows.Reason.PREDECESSOR_UNAVAILABLE));
+    }
+
+    @Test
+    void selectedKeyDeltaCreatesProvedObjectsAndPreservesExplicitNull() {
+        var rows = keyed("order");
+        var original = Map.<String, Object>of(ID, "source", "order", 7, "stable", "keep");
+        var after = new LinkedHashMap<String, Object>();
+        after.put(ID, "source");
+        after.put("address.postcode", null);
+        var event = Envelope.update(42, "orders", Map.of("order", 7), after, null);
+        var delta = new io.tapstate.core.event.RowDelta(ID, List.of("address.postcode"), List.of("missing.field", "unused"));
+        var previous = rows.snapshot(Envelope.read(40, "orders", original, null)).after();
+        var keys = rows.selectedDeltaKeys(event, delta);
+        assertThat(keys).isEqualTo(new SrsReplicaRows.SelectedDeltaKeys(7, 7));
+        var changes = rows.replaySelectedDelta(event, delta, keys, previous, true, GENERATION, SEQUENCE);
+        assertThat(changes).extracting(Envelope::op).containsExactly(Op.UPDATE);
+        var restored = rows.restore(changes.getFirst().after());
+        assertThat(restored).containsAllEntriesOf(original).doesNotContainKeys("missing", "unused");
+        assertThat(((Map<?, ?>) restored.get("address")).containsKey("postcode")).isTrue();
+        assertThat(((Map<?, ?>) restored.get("address")).get("postcode")).isNull();
+    }
+
+    @Test
+    void selectedKeyReplayRefusesAmbiguousDottedOrMissingAssignments() {
+        var rows = keyed("order");
+        var delta = new io.tapstate.core.event.RowDelta(ID, List.of("address.postcode"), List.of());
+        var event = Envelope.update(42, "orders", Map.of("order", 7), Map.of(ID, "source", "address.postcode", "200000"), null);
+        var keys = rows.selectedDeltaKeys(event, delta);
+        for (var incompatible : List.of(Map.<String, Object>of(ID, "source", "order", 7, "address", List.of("array")),
+                Map.<String, Object>of(ID, "source", "order", 7, "address.postcode", "literal"))) {
+            var previous = rows.snapshot(Envelope.read(40, "orders", incompatible, null)).after();
+            assertFailure(() -> rows.replaySelectedDelta(event, delta, keys, previous, false, GENERATION, SEQUENCE),
+                    SrsReplicaRows.Reason.DELTA_SEMANTICS_UNPROVEN);
+        }
+        var before = rows.snapshot(Envelope.read(40, "orders", Map.of(ID, "source", "order", 7), null)).after();
+        var absent = Envelope.update(42, "orders", Map.of("order", 7), Map.of(ID, "source"), null);
+        assertFailure(() -> rows.replaySelectedDelta(absent, delta, keys, before, false, GENERATION, SEQUENCE),
+                SrsReplicaRows.Reason.UPDATE_AFTER_INCOMPLETE);
+        assertFailure(() -> rows.replaySelectedDelta(event, delta, keys, null, false, GENERATION, SEQUENCE),
+                SrsReplicaRows.Reason.PREDECESSOR_UNAVAILABLE);
+    }
+
+    @Test
+    void aNativeIdentityStaysUnderItsOriginalField() {
+        SrsReplicaRows rows = new SrsReplicaRows(TARGET, List.of(ID), ID, PRESERVED);
+        Envelope source = Envelope.read(42, "orders", Map.of(ID, 7L, "amount", 10), null);
+        Envelope target = rows.snapshot(source);
+        assertThat(target.op()).isEqualTo(Op.INSERT);
+        assertThat(target.src()).isEqualTo(TARGET);
+        assertThat(target.after()).containsExactlyInAnyOrderEntriesOf(source.after());
+        assertThat(rows.restore(target.after())).isEqualTo(source.after());
+    }
+
+    @Test
+    void alternateAndCompositeKeysPreserveTheCustomerIdentityAndColumnOrder() {
+        SrsReplicaRows alternate = keyed("order");
+        Map<String, Object> source = Map.of(ID, "mongo-row", "order", 7, "amount", 10);
+        Envelope write = alternate.snapshot(Envelope.read(1, "orders", source, null));
+        assertThat(write.after()).containsEntry(ID, 7).containsEntry(PRESERVED, "mongo-row");
+        assertThat(alternate.restore(write.after())).isEqualTo(source);
+        assertThat(source).containsEntry(ID, "mongo-row").doesNotContainKey(PRESERVED);
+
+        SrsReplicaRows composite = new SrsReplicaRows(TARGET, List.of("second", "first"), ID, PRESERVED);
+        Envelope compound = composite.snapshot(Envelope.read(1, "orders", Map.of("first", 1, "second", 2L), null));
+        assertThat(compound.after().get(ID)).isEqualTo(ordered("second", 2L, "first", 1));
+        assertThat(((Map<?, ?>) compound.after().get(ID)).keySet().toArray()).containsExactly("second", "first");
+        assertThat(composite.keyFields()).containsExactly("second", "first");
+    }
+
+    @Test
+    void keylessSnapshotAndReplayShareTheSameFullDigest() {
+        SrsReplicaRows rows = new SrsReplicaRows(TARGET, List.of(), ID, PRESERVED);
+        Map<String, Object> row = Map.of("value", "same");
+        Envelope snapshot = rows.snapshot(Envelope.read(2, "orders", row, null));
+        Envelope insert = rows.replay(Envelope.insert(3, "orders", row, null), complete()).getFirst();
+        assertThat(snapshot.after().get(ID)).isEqualTo(new Bytes((byte) 0, RowKeyV1.digest(row)));
+        assertThat(insert.after()).isEqualTo(snapshot.after());
+        assertThat(rows.restore(insert.after())).isEqualTo(row);
+        Envelope deleted = rows.replay(Envelope.delete(4, "orders", row, null), complete()).getFirst();
+        assertThat(deleted.before()).containsEntry(ID, snapshot.after().get(ID));
+    }
+
+    @Test
+    void keyMovesDeleteTheOldIdentityBeforeUpsertingTheNewOne() {
+        SrsReplicaRows rows = keyed("order");
+        Envelope event = Envelope.update(8, "orders", Map.of("order", 7, "amount", 10),
+                Map.of("order", 8, "amount", 20), null)
+                .withPosition(new ChainPosition(new SourceOrder(2, 11), "original-token"));
+        List<Envelope> writes = rows.replay(event, complete());
+        assertThat(writes).extracting(Envelope::op).containsExactly(Op.DELETE, Op.INSERT);
+        assertThat(writes.getFirst().before()).containsOnlyKeys(ID).containsEntry(ID, 7);
+        assertThat(writes.getLast().after()).containsEntry(ID, 8).containsEntry("amount", 20);
+        assertThat(writes).allSatisfy(write -> {
+            assertThat(write.positions()).isEqualTo(event.positions());
+            assertThat(write.ts()).isEqualTo(8);
+            assertThat(write.src()).isEqualTo(TARGET);
+        });
+    }
+
+    @Test
+    void aStableKeyNeedsOneUpsertAndACompleteImageCanRemoveAnOmittedField() {
+        SrsReplicaRows rows = keyed("order");
+        Envelope event = Envelope.update(8, "orders", Map.of("order", 7, "retired", true),
+                Map.of("order", 7L, "amount", 20), null);
+        List<Envelope> writes = rows.replay(event, complete());
+        assertThat(writes).hasSize(1);
+        assertThat(writes.getFirst().after()).containsEntry(ID, 7L).doesNotContainKey("retired");
+        assertThat(writes.getFirst().removed()).containsExactly("retired");
+    }
+
+    @Test
+    void anAssignmentDeltaRequiresTheSameGenerationAndExactPredecessor() {
+        SrsReplicaRows rows = keyed("order");
+        Map<String, Object> previous = Map.of("order", 7, "untouched", "keep", "nested", Map.of("old", 1));
+        Map<String, Object> patch = new LinkedHashMap<>();
+        patch.put("order", 7);
+        patch.put("nullable", null);
+        patch.put("nested", Map.of("new", 2));
+        var predecessor = new SrsReplicaRows.Predecessor(GENERATION, SEQUENCE - 1, previous);
+        var proof = delta(predecessor);
+        Envelope write = rows.replay(Envelope.update(8, "orders", null, patch, null), proof).getFirst();
+        assertThat(write.after()).containsEntry("untouched", "keep").containsEntry("nullable", null)
+                .containsEntry("nested", Map.of("new", 2));
+        assertThat(write.removed()).isEmpty();
+        var completeBefore = new SrsReplicaRows.Evidence(GENERATION, SEQUENCE, SrsReplicaRows.Image.COMPLETE,
+                SrsReplicaRows.Image.ASSIGNMENTS, SrsReplicaRows.KeyChange.UNCHANGED, null);
+        assertThat(rows.replay(Envelope.update(8, "orders", previous, patch, null), completeBefore).getFirst().after())
+                .isEqualTo(write.after());
+        assertFailure(() -> rows.replay(Envelope.update(8, "orders", null, patch, null), delta(null)),
+                SrsReplicaRows.Reason.PREDECESSOR_UNAVAILABLE);
+        assertFailure(() -> rows.replay(Envelope.update(8, "orders", null, patch, null),
+                delta(new SrsReplicaRows.Predecessor(GENERATION - 1, SEQUENCE - 1, previous))),
+                SrsReplicaRows.Reason.PREDECESSOR_UNAVAILABLE);
+        assertFailure(() -> rows.replay(Envelope.update(8, "orders", null, patch, null),
+                delta(new SrsReplicaRows.Predecessor(GENERATION, SEQUENCE - 2, previous))),
+                SrsReplicaRows.Reason.PREDECESSOR_UNAVAILABLE);
+        assertFailure(() -> rows.replay(Envelope.update(8, "orders", null, patch, null),
+                delta(new SrsReplicaRows.Predecessor(GENERATION, SEQUENCE - 1, Map.of("order", 99)))),
+                SrsReplicaRows.Reason.PREDECESSOR_UNAVAILABLE);
+    }
+
+    @Test
+    void unknownChangesAndUnprovedImagesRefuseBeforeProducingWrites() {
+        SrsReplicaRows rows = keyed("order");
+        Envelope absentBefore = Envelope.update(8, "orders", null, Map.of("order", 7), null);
+        assertFailure(() -> rows.replay(absentBefore, complete()), SrsReplicaRows.Reason.UPDATE_KEY_UNPROVEN);
+        var stable = new SrsReplicaRows.Evidence(GENERATION, SEQUENCE, SrsReplicaRows.Image.UNKNOWN,
+                SrsReplicaRows.Image.COMPLETE, SrsReplicaRows.KeyChange.UNCHANGED, null);
+        assertThat(rows.replay(absentBefore, stable)).hasSize(1);
+        var changed = new SrsReplicaRows.Evidence(GENERATION, SEQUENCE, SrsReplicaRows.Image.UNKNOWN,
+                SrsReplicaRows.Image.COMPLETE, SrsReplicaRows.KeyChange.CHANGED, null);
+        assertFailure(() -> rows.replay(absentBefore, changed), SrsReplicaRows.Reason.UPDATE_OLD_KEY_MISSING);
+        assertFailure(() -> rows.replay(Envelope.delete(8, "orders", Map.of("amount", 1), null), complete()),
+                SrsReplicaRows.Reason.DELETE_KEY_MISSING);
+        var unknown = new SrsReplicaRows.Evidence(GENERATION, SEQUENCE, SrsReplicaRows.Image.COMPLETE,
+                SrsReplicaRows.Image.UNKNOWN, SrsReplicaRows.KeyChange.UNCHANGED, null);
+        assertFailure(() -> rows.replay(Envelope.update(8, "orders", Map.of("order", 7), Map.of("order", 7), null), unknown),
+                SrsReplicaRows.Reason.DELTA_SEMANTICS_UNPROVEN);
+        assertFailure(() -> rows.replay(absentBefore.withRemoved(Set.of("old")), stable),
+                SrsReplicaRows.Reason.DELTA_SEMANTICS_UNPROVEN);
+    }
+
+    @Test
+    void keylessChangesRequireBothCompleteImagesAndPreserveTheEventWhenKeysMatch() {
+        SrsReplicaRows rows = new SrsReplicaRows(TARGET, List.of(), ID, PRESERVED);
+        Envelope same = Envelope.update(1, "orders", Map.of("n", 1), Map.of("n", 1L), null);
+        assertThat(rows.replay(same, complete())).hasSize(1);
+        Envelope moved = Envelope.update(1, "orders", Map.of("n", 1), Map.of("n", 2), null);
+        assertThat(rows.replay(moved, complete())).extracting(Envelope::op).containsExactly(Op.DELETE, Op.INSERT);
+        var missing = new SrsReplicaRows.Evidence(GENERATION, SEQUENCE, SrsReplicaRows.Image.UNKNOWN,
+                SrsReplicaRows.Image.COMPLETE, SrsReplicaRows.KeyChange.UNKNOWN, null);
+        assertFailure(() -> rows.replay(same, missing), SrsReplicaRows.Reason.KEYLESS_BEFORE_INCOMPLETE);
+    }
+
+    @Test
+    void projectionCollisionAndUnsupportedValuesAreExplicitFailures() {
+        SrsReplicaRows rows = keyed("order");
+        assertFailure(() -> rows.snapshot(Envelope.read(1, "orders", Map.of("order", 7, PRESERVED, 2), null)),
+                SrsReplicaRows.Reason.FIELD_COLLISION);
+        assertFailure(() -> rows.snapshot(Envelope.read(1, "orders", Map.of("order", new Object()), null)),
+                SrsReplicaRows.Reason.VALUE_UNSUPPORTED);
+        assertFailure(() -> rows.replay(Envelope.ddl(1, "orders", Map.of()), complete()),
+                SrsReplicaRows.Reason.EVENT_UNSUPPORTED);
+    }
+
+    private static SrsReplicaRows keyed(String key) {
+        return new SrsReplicaRows(TARGET, List.of(key), ID, PRESERVED);
+    }
+
+    private static SrsReplicaRows.Evidence complete() {
+        return SrsReplicaRows.Evidence.complete(GENERATION, SEQUENCE);
+    }
+
+    private static SrsReplicaRows.Evidence delta(SrsReplicaRows.Predecessor predecessor) {
+        return new SrsReplicaRows.Evidence(GENERATION, SEQUENCE, SrsReplicaRows.Image.UNKNOWN,
+                SrsReplicaRows.Image.ASSIGNMENTS, SrsReplicaRows.KeyChange.UNCHANGED, predecessor);
+    }
+
+    private static Map<String, Object> ordered(String first, Object one, String second, Object two) {
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put(first, one);
+        result.put(second, two);
+        return result;
+    }
+
+    private static void assertFailure(Runnable run, SrsReplicaRows.Reason reason) {
+        assertThatThrownBy(run::run).isInstanceOfSatisfying(SrsReplicaRows.Failure.class,
+                failure -> assertThat(failure.reason()).isEqualTo(reason));
+    }
+}

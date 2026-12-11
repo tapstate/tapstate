@@ -320,6 +320,16 @@ public final class MongoConfigurationDomain implements AutoCloseable {
     public int schemaVersion() { requireOpen(); return installedSchemaVersion; }
     public boolean durableStopCompletionEnabled() { return schemaVersion() == MongoStopReservation.CONFIG_VERSION; }
 
+    public io.tapstate.spi.store.SrsReplicaSettingsStore srsReplicaSettings() {
+        requireOpen();
+        return new MongoSrsReplicaSettingsStore(connection.client(), connection.database(), this::requireOpen, artifacts);
+    }
+
+    public void prepareSrsReplicaSettings() {
+        requireOpen();
+        new MongoSrsReplicaSettingsStore(connection.client(), connection.database(), this::requireOpen, artifacts).prepare();
+    }
+
     /** Catalog-only inspection. On-demand collections are inspected when present, not treated as missing. */
     public java.util.List<MongoStructureInspection.Difference> inspectStructure(MongoReadBudget budget) {
         requireOpen();
@@ -334,6 +344,9 @@ public final class MongoConfigurationDomain implements AutoCloseable {
                 .find(new Document("_id", "config")).first());
         var skipped = java.util.EnumSet.noneOf(SystemCollections.class);
         if (schema != null) {
+            if (Integer.valueOf(1).equals(schema.get(MongoSrsReplicaSettingsStore.SCHEMA_FIELD))) {
+                required.add(SystemCollections.SRS_REPLICA_SETTINGS);
+            }
             var installed = MongoFirstClearingStopSchema.componentVersion(schema);
             if (Integer.valueOf(2).equals(installed) && !schema.containsKey("validation")
                     || Integer.valueOf(MongoValidationSchema.COMPOSED_CONFIGURATION_VERSION).equals(installed))
@@ -974,6 +987,11 @@ public final class MongoConfigurationDomain implements AutoCloseable {
 
     public ArtifactStore artifacts() {
         return artifacts;
+    }
+
+    public boolean mayReadSharedSource(String pipeline, String source) {
+        requireOpen();
+        return artifacts.mayReadSharedSource(pipeline, source);
     }
 
     public CatalogStore catalog() {

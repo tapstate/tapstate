@@ -3,13 +3,14 @@ package io.tapstate.control.restapi;
 import io.tapstate.control.core.SchemaDiscoveryService;
 import io.tapstate.control.core.SchemaReport;
 import io.tapstate.control.core.SourceSchemaQueryService;
+import io.tapstate.control.core.SourceLogQueryService;
+import io.tapstate.control.core.SourceLogViews;
 import io.tapstate.control.core.SourceInput;
 import io.tapstate.control.core.SourceError;
 import io.tapstate.control.core.SourceProjectionService;
 import io.tapstate.control.core.SourceView;
 import io.tapstate.core.common.TapstateException;
 import org.springframework.beans.factory.ObjectProvider;
-import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
@@ -35,20 +36,18 @@ class SourceController {
 
     private final SourceProjectionService sources;
     private final SourceSchemaQueryService schemas;
+    private final ObjectProvider<SourceLogQueryService> sharedLogs;
     private final ObjectProvider<SchemaDiscoveryService> discovery;
 
-    SourceController(SourceProjectionService sources, SourceSchemaQueryService schemas) {
-        this(sources, schemas, null);
-    }
-
-    @Autowired
     SourceController(
             SourceProjectionService sources,
             SourceSchemaQueryService schemas,
+            ObjectProvider<SourceLogQueryService> sharedLogs,
             ObjectProvider<SchemaDiscoveryService> discovery) {
         this.sources = Objects.requireNonNull(sources, "sources");
         this.schemas = Objects.requireNonNull(schemas, "schemas");
-        this.discovery = discovery;
+        this.sharedLogs = Objects.requireNonNull(sharedLogs, "sharedLogs");
+        this.discovery = Objects.requireNonNull(discovery, "discovery");
     }
 
     @Verb("source.create")
@@ -86,10 +85,73 @@ class SourceController {
     @Verb("source.discover-schema")
     @PostMapping("/sources/{id}:discover-schema")
     SchemaReport discoverSchema(@PathVariable("id") String id) {
-        if (discovery == null) {
-            throw new IllegalStateException("SchemaDiscoveryService is unavailable");
-        }
         return discovery.getObject().discoverSource(id, AuthenticatedCaller.subject());
+    }
+
+    @Verb("source.schema")
+    @GetMapping("/sources/{id}/srs/logs/{table}")
+    ResponseEntity<SourceLogViews.Details> logDetails(@PathVariable("id") String id,
+            @PathVariable("table") String table, @RequestParam("capture") String capture,
+            @RequestParam(name = "days", defaultValue = "7") int days) {
+        var queries = sharedLogs.getIfAvailable();
+        return queries == null ? ResponseEntity.notFound().build() : ResponseEntity.of(queries.detail(id, capture, table, days));
+    }
+
+    @Verb("source.list")
+    @GetMapping("/srs/sources")
+    java.util.List<SourceLogViews.Source> sharedSources(
+            @RequestParam(name = "limit", required = false) Integer limit,
+            @RequestParam(name = "offset", required = false) Integer offset) {
+        var page = ListWindow.window(limit, offset);
+        var queries = sharedLogs.getIfAvailable();
+        return queries == null ? java.util.List.of() : queries.sources(page.offset(), page.limit());
+    }
+
+    @Verb("source.get")
+    @GetMapping("/sources/{id}/srs")
+    ResponseEntity<SourceLogViews.Source> sharedSource(@PathVariable("id") String id) {
+        var queries = sharedLogs.getIfAvailable();
+        return queries == null ? ResponseEntity.notFound().build() : ResponseEntity.of(queries.source(id));
+    }
+
+    @Verb("source.schema")
+    @GetMapping("/sources/{id}/srs/tables")
+    java.util.List<SourceLogViews.Table> sharedTables(@PathVariable("id") String id,
+            @RequestParam("capture") String capture, @RequestParam(name = "limit", required = false) Integer limit,
+            @RequestParam(name = "offset", required = false) Integer offset) {
+        var page = ListWindow.window(limit, offset);
+        var queries = sharedLogs.getIfAvailable();
+        return queries == null ? java.util.List.of() : queries.tables(id, capture, page.offset(), page.limit());
+    }
+
+    @Verb("source.schema")
+    @GetMapping("/sources/{id}/srs/replicas/{table}")
+    ResponseEntity<SourceLogViews.Replica> replica(@PathVariable("id") String id,
+            @PathVariable("table") String table, @RequestParam("capture") String capture) {
+        var queries = sharedLogs.getIfAvailable();
+        return queries == null ? ResponseEntity.notFound().build() : ResponseEntity.of(queries.replica(id, capture, table));
+    }
+
+    record ReplicaEdit(boolean enabled, SourceLogViews.RowKey rowKey, Long expectedKeyVersion) {}
+
+    @Verb("source.update")
+    @PutMapping("/sources/{id}/srs/replicas/{table}")
+    ResponseEntity<SourceLogViews.Replica> updateReplica(@PathVariable("id") String id,
+            @PathVariable("table") String table, @RequestParam("capture") String capture, @RequestBody ReplicaEdit edit) {
+        var queries = sharedLogs.getIfAvailable();
+        return queries == null ? ResponseEntity.notFound().build()
+                : ResponseEntity.of(queries.updateReplica(id, capture, table, edit.enabled(), edit.rowKey(), edit.expectedKeyVersion()));
+    }
+
+    record ReplicaRebuild(long expectedKeyVersion, long expectedGeneration, long configurationRevision) {}
+
+    @Verb("source.update")
+    @PostMapping("/sources/{id}/srs/replicas/{table}/rebuild")
+    ResponseEntity<SourceLogViews.Replica> rebuildReplica(@PathVariable("id") String id,
+            @PathVariable("table") String table, @RequestParam("capture") String capture, @RequestBody ReplicaRebuild request) {
+        var queries = sharedLogs.getIfAvailable();
+        return queries == null ? ResponseEntity.notFound().build() : ResponseEntity.of(queries.rebuildReplica(id,
+                capture, table, request.expectedKeyVersion(), request.expectedGeneration(), request.configurationRevision()));
     }
 
     @Verb("source.update")

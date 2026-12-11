@@ -1,5 +1,6 @@
 package io.tapstate.control.core;
 
+import io.tapstate.core.model.PipelineResource;
 import io.tapstate.spi.store.PipelineDraft;
 
 import java.time.Instant;
@@ -29,15 +30,20 @@ final class PipelineDraftEdits {
      * revision advanced; {@code draft} itself when any change cannot be carried. A draft whose published
      * revision is the one changed here stays marked as published, now at the new definition.
      */
-    static PipelineDraft carry(PipelineDraft draft, List<StartAction.Change> changes, String fromHash,
+    static PipelineDraft carry(PipelineDraft draft, PipelineResource definition, List<StartAction.Change> changes, String fromHash,
             String toHash, Instant at, String principal) {
         Objects.requireNonNull(draft, "draft");
         PipelineDraft.Graph graph = draft.graph();
         PipelineDraft.Wizard wizard = draft.wizard();
         for (StartAction.Change change : changes) {
-            if (!"on_full_load".equals(change.field())) {
-                return draft;
+            if ("srs".equals(change.field())) {
+                if (graph == null) return draft;
+                var source = definition.sourceReference(change.element());
+                graph = sourceReadMode(graph, source.binding(), source.id(), Boolean.parseBoolean(change.to()));
+                if (graph == null) return draft;
+                continue;
             }
+            if (!"on_full_load".equals(change.field())) return draft;
             if (graph != null) {
                 PipelineDraft.Graph changed = onFullLoad(graph, change.element(), change.to());
                 if (changed == null) {
@@ -60,6 +66,25 @@ final class PipelineDraftEdits {
                 publishedHere ? Long.valueOf(revision) : draft.publishedDraftRevision(),
                 publishedHere ? toHash : draft.publishedArtifactHash(),
                 draft.createdAt(), at, principal);
+    }
+
+    private static PipelineDraft.Graph sourceReadMode(PipelineDraft.Graph graph, String binding, String sourceId, boolean shared) {
+        var bindings = PipelineDraftCompiler.graphSourceBindings(graph);
+        var matching = bindings.entrySet().stream().filter(entry -> binding.equals(entry.getValue().binding())
+                && sourceId.equals(entry.getValue().id())).toList();
+        if (matching.size() != 1) return null;
+        var selected = matching.getFirst();
+        List<PipelineDraft.Node> nodes = graph.nodes().stream().map(node -> {
+            if (!node.id().equals(selected.getKey())) return node;
+            var metadata = new LinkedHashMap<>(node.metadata());
+            metadata.put("sourceSrs", shared);
+            if (selected.getValue().alias() != null) metadata.put("sourceAlias", binding);
+            return new PipelineDraft.Node(node.id(), node.type(), node.sourceId(), node.table(), node.config(), metadata);
+        }).toList();
+        var updated = new PipelineDraft.Graph(nodes, graph.edges(), graph.viewport(), graph.sourceNodeConfigs());
+        // A mode change must keep the same source binding, even after draft recompilation.
+        var updatedBinding = PipelineDraftCompiler.graphSourceBindings(updated).get(selected.getKey());
+        return binding.equals(updatedBinding.binding()) ? updated : null;
     }
 
     /** The graph with the policy set on the target or view node publishing {@code element}; null if none does. */

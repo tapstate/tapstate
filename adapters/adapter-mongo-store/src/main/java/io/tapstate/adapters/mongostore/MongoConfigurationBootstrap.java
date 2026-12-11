@@ -102,6 +102,7 @@ public final class MongoConfigurationBootstrap {
                             SystemCollections.CONFIG_AI_PROVIDER_SETTINGS.prepareCollectionOn(database, session);
                             SystemCollections.CONFIG_RETRY_SETTINGS.prepareCollectionOn(database, session);
                             SystemCollections.PIPELINE_KEY_MOVE_WINDOWS.prepareCollectionOn(database, session);
+                            SystemCollections.SRS_REPLICA_SETTINGS.prepareCollectionOn(database, session);
                             SystemCollections.CAPTURE_PREPARATIONS.prepareCollectionOn(database,session);
                             for(var index:SystemCollections.CAPTURE_PREPARATIONS.indexes())
                                 IndexEnsure.createInTransaction(session,SystemCollections.CAPTURE_PREPARATIONS.on(database),index);
@@ -122,6 +123,7 @@ public final class MongoConfigurationBootstrap {
                                     MongoFirstClearingStopSchema.enablement(clusterId, 2, MongoStopReservation.CONFIG_VERSION)
                                             .append("_id", "config").append(MongoValidationSchema.AI_ONLY, true)
                                             .append(MongoKeyMoveWindowStore.INSTALL_VERSION, 1)
+                                            .append(MongoSrsReplicaSettingsStore.SCHEMA_FIELD, 1)
                                             .append(MongoAlertStorageSchema.FIELD, MongoAlertStorageSchema.initialMarker(
                                                     clusterId, SourceConfigCipher.fingerprint(key), operationId))
                                             .append(MongoSourceIdentitySchema.FIELD, MongoSourceIdentitySchema.initial(

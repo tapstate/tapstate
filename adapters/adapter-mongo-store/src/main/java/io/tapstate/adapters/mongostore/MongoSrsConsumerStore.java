@@ -14,6 +14,7 @@ import io.tapstate.spi.store.SourcePositionEdits;
 import io.tapstate.spi.store.SourceResumeOverride;
 import io.tapstate.spi.store.PipelineIntentScope;
 import io.tapstate.spi.store.ConsumerOffset;
+import io.tapstate.spi.store.ConsumerProgressKind;
 import io.tapstate.spi.store.IoError;
 import io.tapstate.spi.store.SrsChainState;
 import io.tapstate.spi.store.DirectChannelProgress;
@@ -21,6 +22,7 @@ import io.tapstate.spi.store.SrsCaptureCheckpoint;
 import io.tapstate.spi.store.SinkPreparationStore;
 import io.tapstate.spi.store.SrsLogBounds;
 import io.tapstate.spi.store.SrsChainStore;
+import io.tapstate.spi.store.SourceBindingIdentity;
 import io.tapstate.spi.store.SrsConsumerContext;
 import io.tapstate.spi.store.SrsConsumerProgress;
 import io.tapstate.spi.store.SrsSnapshotPin;
@@ -62,6 +64,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BiFunction;
 import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 import java.util.function.Supplier;
@@ -830,7 +833,7 @@ public final class MongoSrsConsumerStore implements SrsConsumerStore {
 
     @Override public boolean supportsControlSnapshot(){return true;}
     @Override public Optional<ControlSnapshot> controlSnapshot(String chain) {
-        return readControlSnapshot(chain, view -> {
+        return readControlSnapshot(chain, false, (session, view) -> {
             var active = activeConsumers(view);
             var cursors = active.stream().map(member -> view.cursors().get(member.context().key().consumerId()).value()).toList();
             return new ControlSnapshot(new SrsConsumerTopology(scope, chain, view.state().consumerRevision(), active),
@@ -839,13 +842,46 @@ public final class MongoSrsConsumerStore implements SrsConsumerStore {
     }
 
     @Override public Optional<RetentionSnapshot> retentionSnapshot(String chain) {
-        return readControlSnapshot(chain, true, view -> {
-            var consumers = activeConsumers(view).stream()
-                    .map(member -> new RetentionConsumer(member,
-                            view.cursors().get(member.context().key().consumerId()).ringDoneThrough()))
-                    .toList();
-            return new RetentionSnapshot(view.state(), consumers);
+        return readControlSnapshot(chain, true, (session, view) -> {
+            var members = activeConsumers(view);
+            var claims = SystemCollections.CACHE_WORKLOAD_CLAIMS.on(database);
+            var retained = new HashMap<Document, Document>();
+            var ids = members.stream().filter(member -> member.sourceIdentity() == null)
+                    .map(member -> MongoWorkloadClaimStore.id(member.commandFence().key())).distinct().toList();
+            if (!ids.isEmpty()) {
+                var projection = MongoValidationMetadata.claimProjection("pipelineScope", "pipelinePreparation", "pipelineSources");
+                for (var row : claims.find(session, new Document("_id", new Document("$in", ids))).projection(projection)) {
+                    retained.put(row.get("_id", Document.class), row);
+                }
+            }
+            var reader = new MongoWorkloadClaimStore(claims).inStrictSession(session);
+            var consumers = members.stream().map(member -> new RetentionConsumer(member,
+                    view.cursors().get(member.context().key().consumerId()).ringDoneThrough(),
+                    member.sourceIdentity() == null
+                            ? retainedSource(member, retained.get(MongoWorkloadClaimStore.id(member.commandFence().key())), reader)
+                            : null)).toList();
+            return new RetentionSnapshot(view.state(), consumers, MongoSrsChainStore.readRetentionPolicy(view.root()).orElse(null));
         });
+    }
+
+    private RetainedSource retainedSource(SrsConsumerMembership member, Document claim, MongoWorkloadClaimStore reader) {
+        if (claim == null) return null;
+        try {
+            var original = member.commandFence();
+            var current = WorkloadClaimFence.from(reader.decodeStored(claim));
+            if (original.executionGeneration() != current.executionGeneration()
+                    || !MongoPositionFences.retained(original, current)) return null;
+            var retained = MongoCacheWorkloadClaimStore.preparedScope(claim, original.key(), scope);
+            if (retained.stateGeneration() != member.context().stateGeneration()) return null;
+            var inputs = MongoPipelineSourcePreparations.retained(claim, retained);
+            String binding = member.context().key().sourceId();
+            var sourceHash = inputs.sourceHashes().get(binding);
+            if (sourceHash == null || !inputs.selectedTables().get(binding).containsAll(member.tables())) return null;
+            return new RetainedSource(inputs.pipelineHash(), sourceHash);
+        } catch (TapstateException unproved) {
+            // Keep the confirmed floors available even if this consumer cannot prove a Source policy.
+            return null;
+        }
     }
 
     private static List<SrsConsumerMembership> activeConsumers(View view) {
@@ -853,11 +889,7 @@ public final class MongoSrsConsumerStore implements SrsConsumerStore {
                 .sorted(Comparator.comparing(member -> member.context().key().consumerId())).toList();
     }
 
-    private <T> Optional<T> readControlSnapshot(String chain, Function<View, T> project) {
-        return readControlSnapshot(chain, false, project);
-    }
-
-    private <T> Optional<T> readControlSnapshot(String chain, boolean retention, Function<View, T> project) {
+    private <T> Optional<T> readControlSnapshot(String chain, boolean retention, BiFunction<ClientSession, View, T> project) {
         requireChainName(chain);
         return readSnapshot(
                 session -> Optional.ofNullable(controlView(session, chain))
@@ -866,7 +898,7 @@ public final class MongoSrsConsumerStore implements SrsConsumerStore {
                         .map(view -> Optional.of(projectControlSnapshot(session, chain, view, retention, project))));
     }
 
-    private <T> T projectControlSnapshot(ClientSession session, String chain, View view, boolean retention, Function<View, T> project) {
+    private <T> T projectControlSnapshot(ClientSession session, String chain, View view, boolean retention, BiFunction<ClientSession, View, T> project) {
         var root = view.root();
         var models=new java.util.HashSet<SrsModelKey>();
         for(var member:view.members().values())if(!member.detached()
@@ -884,7 +916,7 @@ public final class MongoSrsConsumerStore implements SrsConsumerStore {
             if(!models.isEmpty())new MongoSrsModelStore(client,database,scope,requireActive,requireStructure).requireSnapshotReferences(session,models);
             chains.rememberReferences(session,root,fingerprint,check);
         }
-        return project.apply(view);
+        return project.apply(session, view);
     }
 
     private record BatchedRelations(Document root, List<Document> members, List<Document> offsets) {}
@@ -1135,7 +1167,8 @@ public final class MongoSrsConsumerStore implements SrsConsumerStore {
                 requireReplacementClaim(member.commandFence(), pipeline);
                 if (member.revision() >= Long.MAX_VALUE - 1 || state.consumerRevision() >= Long.MAX_VALUE - 1)
                     throw unavailable(state.miningChainId());
-                var next = new SrsConsumerMembership(candidate, member.revision() + 1, false, member.tables(), pipeline);
+                var next = new SrsConsumerMembership(candidate, member.revision() + 1, false, member.tables(),
+                        pipeline, member.sourceIdentity());
                 var progress = held.cursor();
                 var cursor = records.cursor(next, progress.value(), progress.revision(), progress.snapshot(),
                         progress.writerRun(), progress.ringDoneThrough());
@@ -1153,7 +1186,8 @@ public final class MongoSrsConsumerStore implements SrsConsumerStore {
             long floor = chains.state(session, prior.root()).epoch();
             if (floor >= Long.MAX_VALUE - 2) throw unavailable(state.miningChainId());
             var request = new SourceResumeOverride(token, floor, preparedAt);
-            var member = new SrsConsumerMembership(candidate, 1, false, prior.member().tables(), pipeline);
+            var member = new SrsConsumerMembership(candidate, 1, false, prior.member().tables(), pipeline,
+                    prior.member().sourceIdentity());
             var cursor = records.initial(candidate.key(), member.tables());
             SystemCollections.SRS_CONSUMERS.on(database).insertOne(session, records.membership(member));
             SystemCollections.CACHE_SRS_CONSUMER_OFFSETS.on(database).insertOne(session, records.cursor(member, cursor, 0));
@@ -2192,7 +2226,7 @@ public final class MongoSrsConsumerStore implements SrsConsumerStore {
                 if (member.revision() != before.membershipRevision()
                         || !member.commandFence().equals(before.writerRun().commandFence())) throw fenced();
                 requireRetainedLog(session, view.state(), checkpoints.get(key.miningChainId()), before);
-                attachInSnapshot(session, context, tables, command, view, member, member.revision());
+                attachInSnapshot(session, context, tables, command, view, member, member.revision(), member.sourceIdentity());
             }
             if (!channels.isEmpty()) {
                 boolean directReplay = new MongoDirectChannelStore(client, database, scope, requireActive)
@@ -2227,6 +2261,11 @@ public final class MongoSrsConsumerStore implements SrsConsumerStore {
     }
 
     @Override public Optional<SrsConsumerMembership> attach(SrsConsumerContext context, long expectedRevision, Set<String> tables, WorkloadClaimFence fence) {
+        return attach(context, expectedRevision, tables, fence, null);
+    }
+
+    @Override public Optional<SrsConsumerMembership> attach(SrsConsumerContext context, long expectedRevision, Set<String> tables,
+            WorkloadClaimFence fence, SourceBindingIdentity sourceIdentity) {
         Objects.requireNonNull(context, "context"); requireRevision(expectedRevision); Set<String> selected = Set.copyOf(Objects.requireNonNull(tables, "tables"));
         if (selected.isEmpty() || selected.stream().anyMatch(String::isBlank)) throw new IllegalArgumentException("an attached consumer requires tables");
         String chain = context.key().miningChainId();
@@ -2235,22 +2274,36 @@ public final class MongoSrsConsumerStore implements SrsConsumerStore {
             if (replayed(held, context, expectedRevision, false, selected, fence)) return Optional.of(held);
             long revision = held == null ? 0 : held.revision();
             if (revision != expectedRevision) return Optional.empty();
-            return Optional.of(attachInSnapshot(session, context, selected, fence, view, held, revision).member());
+            if (sourceIdentity != null && sameAttachment(held, context, selected, fence)) {
+                return Optional.of(held.sourceIdentity() == null
+                        ? attachSourceProof(session, view, held, sourceIdentity).member() : held);
+            }
+            return Optional.of(attachInSnapshot(session, context, selected, fence, view, held, revision, sourceIdentity).member());
         }));
     }
 
     @Override public Optional<SrsConsumerMembership> attachForStartup(SrsConsumerContext context, Set<String> tables,
             WorkloadClaimFence fence) {
-        return attachForStartup(context, tables, fence, false).map(StartupAttachment::member);
+        return attachForStartup(context, tables, fence, null);
+    }
+
+    @Override public Optional<SrsConsumerMembership> attachForStartup(SrsConsumerContext context, Set<String> tables,
+            WorkloadClaimFence fence, SourceBindingIdentity sourceIdentity) {
+        return attachForStartup(context, tables, fence, sourceIdentity, false).map(StartupAttachment::member);
     }
 
     @Override public Optional<StartupAttachment> attachAndPrepareForStartup(SrsConsumerContext context, Set<String> tables,
             WorkloadClaimFence fence) {
-        return attachForStartup(context, tables, fence, true);
+        return attachAndPrepareForStartup(context, tables, fence, null);
+    }
+
+    @Override public Optional<StartupAttachment> attachAndPrepareForStartup(SrsConsumerContext context, Set<String> tables,
+            WorkloadClaimFence fence, SourceBindingIdentity sourceIdentity) {
+        return attachForStartup(context, tables, fence, sourceIdentity, true);
     }
 
     private Optional<StartupAttachment> attachForStartup(SrsConsumerContext context, Set<String> tables,
-            WorkloadClaimFence fence, boolean prepare) {
+            WorkloadClaimFence fence, SourceBindingIdentity sourceIdentity, boolean prepare) {
         Objects.requireNonNull(context, "context");
         var selected = Set.copyOf(tables);
         if (selected.isEmpty() || selected.stream().anyMatch(String::isBlank))
@@ -2264,8 +2317,9 @@ public final class MongoSrsConsumerStore implements SrsConsumerStore {
             var held = view.members().get(context.key().consumerId());
             long revision = held == null ? 0 : held.revision();
             long first = expected.compareAndExchange(-1, revision);
-            if (first == -1 && held != null && !held.detached() && held.context().equals(context)
-                    && held.tables().equals(selected) && held.commandFence().equals(fence))
+            boolean upgrade = needsSourceProof(held, context, selected, fence, sourceIdentity);
+            if ((first == -1 || first == revision && sourceIdentity != null)
+                    && sameAttachment(held, context, selected, fence) && !upgrade)
                 return Optional.of(startupAttachment(session, captured, unchangedAttachment(view, held), prepare));
             // Renew the snapshot on callback retry without adopting a newer membership revision.
             boolean replay = first >= 0 && replayed(held, context, first, false, selected, fence);
@@ -2279,12 +2333,75 @@ public final class MongoSrsConsumerStore implements SrsConsumerStore {
             }
             pipeline.proveConsumerClaim(session, true);
             pipeline.updateState(session, state, new Document(), false);
-            var attached = replay ? unchangedAttachment(view, held) : attachInSnapshot(session, context, selected, fence, view, held, revision);
+            if (upgrade) return Optional.of(startupAttachment(session, captured,
+                    attachSourceProof(session, view, held, sourceIdentity), prepare));
+            var attached = replay ? unchangedAttachment(view, held)
+                    : attachInSnapshot(session, context, selected, fence, view, held, revision, sourceIdentity);
             return Optional.of(startupAttachment(session, captured, attached, prepare));
         }));
     }
 
+    private static boolean sameAttachment(SrsConsumerMembership member, SrsConsumerContext context,
+            Set<String> tables, WorkloadClaimFence fence) {
+        return member != null && !member.detached() && member.context().equals(context)
+                && member.tables().equals(tables) && member.commandFence().equals(fence);
+    }
+
+    private static boolean needsSourceProof(SrsConsumerMembership member, SrsConsumerContext context,
+            Set<String> tables, WorkloadClaimFence fence, SourceBindingIdentity sourceIdentity) {
+        return sourceIdentity != null && sameAttachment(member, context, tables, fence) && member.sourceIdentity() == null;
+    }
+
+    private AttachedSnapshot attachSourceProof(ClientSession session, View view, SrsConsumerMembership original,
+            SourceBindingIdentity sourceIdentity) {
+        var next = new SrsConsumerMembership(original.context(), original.revision(), false, original.tables(),
+                original.commandFence(), sourceIdentity);
+        writeMember(session, original, next);
+        return new AttachedSnapshot(next, view.root(),
+                view.cursors().get(original.context().key().consumerId()));
+    }
+
     private record AttachedSnapshot(SrsConsumerMembership member, Document root, MongoSrsConsumerRecords.Cursor cursor) {}
+
+    SrsConsumerProgress handoffProgress(ClientSession session, PipelineIntentScope pipeline, String source,
+            WorkloadClaimFence nextExecution) {
+        var filter = new Document("_id.cacheIncarnation", scope.cacheIncarnation())
+                .append("pipelineId", pipeline.pipelineId()).append("sourceId", source)
+                .append("stateGeneration", pipeline.stateGeneration()).append("detached", false);
+        var rows = SystemCollections.SRS_CONSUMERS.on(database).find(session, filter).limit(2).into(new ArrayList<>());
+        if (rows.size() != 1) throw MongoSrsRouteHandoffs.unproven(pipeline, source, false, "shared progress is missing or ambiguous");
+        var member = records.membership(rows.getFirst());
+        if (member.commandFence().executionGeneration() >= nextExecution.executionGeneration())
+            throw MongoSrsRouteHandoffs.unproven(pipeline, source, false, "shared reader has not been fenced by its replacement");
+        var held = requireOwn(session, member.context());
+        var cursor = held.cursor();
+        return new SrsConsumerProgress(member.context(), member.revision(), cursor.revision(), cursor.value(),
+                cursor.snapshot(), cursor.writerRun(), cursor.ringDoneThrough());
+    }
+
+    void adoptDirectCheckpoint(ClientSession session, SrsConsumerContext context, WorkloadClaimFence execution,
+            io.tapstate.core.event.ChainPosition point, Map<String, Long> sequences, SrsSnapshotPin completedSnapshot) {
+        var view = view(session, context.key().miningChainId());
+        var held = view.members().get(context.key().consumerId());
+        long revision = held == null ? 0 : held.revision();
+        if (revision >= Long.MAX_VALUE - 1 || held != null && !held.context().equals(context))
+            throw unavailable(context.key().miningChainId());
+        var previous = held == null || held.detached() ? null : view.cursors().get(context.key().consumerId());
+        if (previous != null && previous.ringDoneThrough().entrySet().stream()
+                .anyMatch(entry -> sequences.getOrDefault(entry.getKey(), -1L) < entry.getValue()))
+            throw unavailable(context.key().miningChainId());
+        validateSnapshot(session, context, completedSnapshot);
+        var next = new SrsConsumerMembership(context, revision + 1, false, sequences.keySet(), execution);
+        var cursor = new ConsumerOffset(context.key().consumerId(), sequences, point,
+                completedSnapshot == null ? List.of() : sequences.keySet().stream().sorted().toList(),
+                completedSnapshot == null ? null : point.token(),
+                completedSnapshot == null ? 0 : completedSnapshot.snapshotEpoch(), Map.of(), ConsumerProgressKind.SRS);
+        Document row = records.cursor(next, cursor, previous == null ? 0 : previous.revision() + 1,
+                completedSnapshot, null, sequences);
+        writeMember(session, held, next);
+        writeAttachedCursor(session, held, previous, row);
+        changeRoot(session, view, previous == null ? 1 : 0);
+    }
 
     private static AttachedSnapshot unchangedAttachment(View view, SrsConsumerMembership member) {
         return new AttachedSnapshot(member, view.root(), view.cursors().get(member.context().key().consumerId()));
@@ -2312,11 +2429,11 @@ public final class MongoSrsConsumerStore implements SrsConsumerStore {
     }
 
     private AttachedSnapshot attachInSnapshot(ClientSession session, SrsConsumerContext context, Set<String> selected,
-            WorkloadClaimFence fence, View view, SrsConsumerMembership held, long revision) {
+            WorkloadClaimFence fence, View view, SrsConsumerMembership held, long revision, SourceBindingIdentity sourceIdentity) {
         String chain = context.key().miningChainId();
         if (revision >= Long.MAX_VALUE - 1 || (held != null && (held.context().stateGeneration() > context.stateGeneration()
                 || (!held.detached() && !held.context().equals(context))))) throw unavailable(chain);
-        var next = new SrsConsumerMembership(context, revision + 1, false, selected, fence);
+        var next = new SrsConsumerMembership(context, revision + 1, false, selected, fence, sourceIdentity);
         var previousCursor = held == null || held.detached() ? null : view.cursors().get(context.key().consumerId());
         ConsumerOffset cursor = previousCursor == null ? records.initial(context.key(), selected) : records.include(previousCursor.value(), selected);
         var done = previousCursor == null ? Map.<String, Long>of()
@@ -2509,7 +2626,8 @@ public final class MongoSrsConsumerStore implements SrsConsumerStore {
             SystemCollections.SRS_CONSUMERS.on(database).insertOne(session,row);
         }
         else if (SystemCollections.SRS_CONSUMERS.on(database).replaceOne(session,
-                new Document("_id", records.id(before.context().key())).append("revision", before.revision()), row).getMatchedCount() != 1) {
+                new Document("_id", records.id(before.context().key())).append("revision", before.revision())
+                        .append("formatVersion", before.sourceIdentity() == null ? 1 : 2), row).getMatchedCount() != 1) {
             throw unavailable(next.context().key().miningChainId());
         }
     }

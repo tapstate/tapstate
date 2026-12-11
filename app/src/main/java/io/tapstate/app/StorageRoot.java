@@ -545,6 +545,9 @@ final class StorageRoot implements AutoCloseable {
         }
         try {
             runtime.requireConfiguration().requireValidationHandoffOnAdmission();
+            runtime.requireConfiguration().prepareSrsReplicaSettings();
+            original.cache().prepareSrsLogManagement(original.preparation().businessScope(), original::requireActive);
+            original.cache().prepareSrsReplicaControls(original.preparation().businessScope(), original::requireActive);
             if (awaitInitialReadiness || initialSourceTestPending) runtime.startInitialBusiness(original, assembly);
             else runtime.startBusiness(original, assembly);
             if (tracked) {

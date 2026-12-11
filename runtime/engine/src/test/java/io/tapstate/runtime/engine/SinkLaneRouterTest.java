@@ -56,6 +56,17 @@ class SinkLaneRouterTest {
     }
 
     @Test
+    void keyOnlyUpdatesRequireThePhysicalTargetToHaveNoSecondaryUniqueKeys() {
+        var primary = new TargetKeyConstraints(List.of(List.of("id")), true, false, Map.of());
+        var secondary = new TargetKeyConstraints(List.of(List.of("id"), List.of("externalCode")),
+                true, false, Map.of());
+        assertThat(new SinkLaneClaims("sync", "orders", TARGET, primary).routesByKeyOnly("id")).isTrue();
+        assertThat(new SinkLaneClaims("sync", "orders", TARGET, primary).routesByKeyOnly("externalCode")).isFalse();
+        assertThat(new SinkLaneClaims("sync", "orders", TARGET, secondary).routesByKeyOnly("id")).isFalse();
+        assertThat(new SinkLaneClaims("sync", "orders", TARGET, TargetKeyConstraints.unknown()).routesByKeyOnly("id")).isFalse();
+    }
+
+    @Test
     void selectedMatchFieldsRequireOneCompletePhysicalUniqueKeyAtPreparation() {
         var key = List.of("tenant", "order_no");
         var target = new SinkTarget("archive_orders", key, true);

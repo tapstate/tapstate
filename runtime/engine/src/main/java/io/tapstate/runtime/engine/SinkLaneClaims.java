@@ -69,6 +69,11 @@ final class SinkLaneClaims implements java.io.Serializable {
         secondary = List.copyOf(keys);
     }
 
+    boolean routesByKeyOnly(String key) {
+        var columns = List.of(key);
+        return target.keyColumns().equals(columns) && constraints.uniqueKeys().equals(List.of(columns));
+    }
+
     static Map<String, SinkLaneClaims> prepare(String node, Map<String, SinkTarget> targets,
             Map<String, TargetKeyConstraints> evidence) {
         return prepare(node, targets, evidence, Set.of());

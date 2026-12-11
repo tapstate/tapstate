@@ -2,6 +2,7 @@ package io.tapstate.app;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.awaitility.Awaitility.await;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -13,10 +14,12 @@ import com.hazelcast.config.SerializerConfig;
 import com.hazelcast.core.Hazelcast;
 import com.hazelcast.core.HazelcastInstance;
 import com.hazelcast.function.SupplierEx;
+import com.hazelcast.instance.impl.HazelcastInstanceProxy;
 import com.hazelcast.jet.Job;
 import com.hazelcast.jet.core.DAG;
 import com.hazelcast.jet.core.ProcessorMetaSupplier;
 import com.hazelcast.jet.core.Watermark;
+import com.hazelcast.jet.impl.JetServiceBackend;
 import io.tapstate.core.common.TapstateType;
 import io.tapstate.core.event.ChainPosition;
 import io.tapstate.core.event.ConvertedValue;
@@ -113,6 +116,16 @@ class SourceKeyMovePreflightTest {
         // Both members share the test probes. A late write must not signal the next case.
         job.cancel();
         completion.handle((result, failure) -> null).get(20, TimeUnit.SECONDS);
+    }
+
+    private static boolean executionStarted(HazelcastInstance member, long jobId) {
+        var node = ((HazelcastInstanceProxy) member).getOriginal().node.getNodeEngine();
+        JetServiceBackend jet = node.getService(JetServiceBackend.SERVICE_NAME);
+        return jet.getJobExecutionService().getExecutionContexts().stream().anyMatch(context -> {
+            if (context.jobId() != jobId) return false;
+            var execution = context.getExecutionFuture();
+            return execution != null && !execution.isDone();
+        });
     }
 
     @AfterAll static void stop() {
@@ -847,16 +860,20 @@ class SourceKeyMovePreflightTest {
         var pipeline = new PipelineResource("flow", null, List.of(SourceRef.bare("input")), List.of(filter), null,
                 new ServeBlock.Inline(null, FromClause.list(FromRef.literal("visible")),
                         List.of(new SyncElement("selected", "other_target", null, null, null)), null, null), null, null);
-        var source = fixture.source(List.of("id"), List.of(change));
+        var source = fixture.feed("input", "orders", List.of("id"), null);
         var keys = List.of("tenant", "id");
         var constraints = new TargetKeyConstraints(List.of(keys), true, false,
                 Map.of("tenant", TapstateType.STRING, "id", TapstateType.INT64), true);
-        var bindings = new DagBindings(key -> source, step -> StoreBackedDagSource.transformPort(step, List.of()),
+        var bindings = new DagBindings(key -> source.supplier(), step -> StoreBackedDagSource.transformPort(step, List.of()),
                 element -> new TargetFactory(constraints, true), ref -> List.of(((FromRef.Literal) ref).ref()));
         var shape = new ExecutionShape(2, Map.of(), Map.of(), Map.of("serve.selected",
                 Map.of("orders", new SinkTarget("orders", keys, true))));
         var job = first.getJet().newJob(PipelineDagBuilder.build(pipeline, bindings, null, null, shape));
         try {
+            // The rejection can end the job immediately. Let both members begin before delivering it.
+            await().pollInterval(10, TimeUnit.MILLISECONDS).atMost(10, TimeUnit.SECONDS)
+                    .until(() -> executionStarted(first, job.getId()) && executionStarted(second, job.getId()));
+            source.append(List.of(change));
             var outcome = CompletableFuture.anyOf(job.getFuture(), targetWrite);
             assertThatThrownBy(() -> outcome.get(20, TimeUnit.SECONDS))
                     .hasStackTraceContaining("visible")

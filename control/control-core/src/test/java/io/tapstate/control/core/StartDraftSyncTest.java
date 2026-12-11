@@ -1,6 +1,7 @@
 package io.tapstate.control.core;
 
 import io.tapstate.core.model.OnFullLoad;
+import io.tapstate.core.model.SourceRef;
 import io.tapstate.core.model.Resource;
 import io.tapstate.core.model.ServeBlock;
 import io.tapstate.core.model.canonical.CanonicalHash;
@@ -75,6 +76,44 @@ class StartDraftSyncTest {
         assertThat(drafts.get("pl")).contains(behind);
         assertThat(((ServeBlock.Inline) bench.stored("pl").serve()).sync().getFirst().onFullLoad())
                 .isEqualTo(OnFullLoad.CLEAR);
+    }
+
+    @Test
+    void aSourceModeEditUpdatesThePausedDefinitionAndRetainsUnpublishedDraftEdits() {
+        String before = publish(draft(1));
+        var held = drafts.get("pl").orElseThrow();
+        var editing = new PipelineDraft(held.pipelineId(), held.schemaVersion(), 2, held.mode(), held.name(),
+                "unpublished change", held.graph(), held.wizard(), held.baseArtifactHash(),
+                held.publishedDraftRevision(), held.publishedArtifactHash(), held.createdAt(), T0, "alice");
+        drafts.byId.put("pl", editing);
+        var artifacts = new ArtifactQueryService(bench.artifacts);
+        var representation = new PipelineRepresentation();
+        var views = new PipelineViewService(artifacts, representation);
+        var writer = new DraftSyncingDefinitionWriter(bench.apply, drafts, bench.auditGate, StartChecksBench.CLOCK);
+        var projection = new PipelineProjectionService(bench.apply, artifacts, representation, views, writer);
+        var prior = views.get("pl");
+        var ref = prior.sources().getFirst();
+        var direct = SourceRef.of(ref.id(), false, ref.nodeConfig(), ref.alias());
+        var typedSource = new LinkedHashMap<String, Object>();
+        typedSource.put("id", ref.id());
+        typedSource.put("alias", ref.alias());
+        typedSource.put("nodeConfig", ref.nodeConfig());
+        typedSource.put("srs", false);
+        var request = new PipelineInput(prior.id(), prior.metadata(), List.of(typedSource),
+                prior.transforms() == null ? List.of() : prior.transforms(), prior.view(), prior.serve(),
+                prior.settings(), prior.experimental());
+        var updated = projection.replace("alice", "pl", before, request);
+        String changed = updated.contentHash();
+        assertThat(updated.sources().getFirst().srs()).isFalse();
+
+        var synced = drafts.get("pl").orElseThrow();
+        assertThat(bench.stored("pl").sources()).containsExactly(direct);
+        assertThat(synced.revision()).isEqualTo(3);
+        assertThat(synced.description()).isEqualTo("unpublished change");
+        assertThat(synced.baseArtifactHash()).isEqualTo(changed);
+        assertThat(synced.publishedDraftRevision()).isEqualTo(1L);
+        assertThat(compiler.compile(synced).sources()).containsExactly(direct);
+        assertThat(bench.desiredById).isEmpty();
     }
 
     @Test

@@ -228,7 +228,7 @@ public final class PipelineLifecycleService {
             var checkpoint = retryingClear ? Optional.<CheckpointDoc>empty() : actualCheckpoint.apply(pipelineId);
             return new ObservedIntent(prior, checkpoint, null, clearing, retryingClear);
         }
-        if (verb == LifecycleVerb.PAUSE || verb == LifecycleVerb.STOP) {
+        if (verb == LifecycleVerb.PAUSE || verb == LifecycleVerb.RESUME || verb == LifecycleVerb.STOP) {
             var retained = desired.readForRetainedTransition(pipelineId);
             return new ObservedIntent(retained.desired(), actualCheckpoint.apply(pipelineId), retained, null, false);
         }
@@ -307,6 +307,10 @@ public final class PipelineLifecycleService {
         if (isRunVerb(verb) && !runRevision.equals(latest) && !reassemble) {
             throw new TapstateException(
                     LifecycleError.INCOMPATIBLE_REVISION, Map.of("requested", runRevision, "latest", latest), null);
+        }
+        if (verb == LifecycleVerb.RESUME && observed.retained() != null
+                && observed.checkpoint().filter(value -> StateJson.parse(value.stateJson()) == PipelineState.PAUSED).isPresent()) {
+            reassemble |= desired.reassemblePausedSourceRoutes((PipelineResource) latestArtifact.resource(), observed.retained());
         }
         // Having decided to re-assemble, the intent runs at the definition it will be built from.
         String revision = reassemble ? latest : runRevision;

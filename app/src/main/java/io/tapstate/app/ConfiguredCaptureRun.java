@@ -21,10 +21,11 @@ record ConfiguredCaptureRun(ExecutionFence original, PipelineNode node, Required
     }
 
     ConfiguredCaptureRun {
-        Objects.requireNonNull(original,"original"); Objects.requireNonNull(node,"node"); Objects.requireNonNull(primary,"primary"); Objects.requireNonNull(global,"global");
-        if (original.scope()==null || !original.pipelineId().equals(node.pipelineId())
-                || !global.owner().ownerId().equals(original.scope().clusterId())
-                || global.owner().bindingVersion()!=original.scope().bindingVersion()
+        Objects.requireNonNull(node,"node"); Objects.requireNonNull(primary,"primary"); Objects.requireNonNull(global,"global");
+        if (original == null && primary.owner().kind() != RequiredNoteOwner.Kind.CHAIN
+                || original != null && (original.scope()==null || !original.pipelineId().equals(node.pipelineId())
+                    || !global.owner().ownerId().equals(original.scope().clusterId())
+                    || global.owner().bindingVersion()!=original.scope().bindingVersion())
                 || primary.owner().kind()==RequiredNoteOwner.Kind.PIPELINE && !ConfiguredSinkRun.privateOwnerMatches(
                         primary.owner(), original, node, PipelineNode.Purpose.CAPTURE)
                 || connectorId==null || connectorId.isBlank() || artifactHash==null || !artifactHash.matches("[a-f0-9]{64}")
@@ -93,6 +94,33 @@ record ConfiguredCaptureRun(ExecutionFence original, PipelineNode node, Required
                 artifact.contentHash(), startup ? artifact : null);
     }
 
+    static ConfiguredCaptureRun prepareSource(CacheBusinessScope scope, CaptureConfig config, RequiredNoteStore notes,
+            ConnectorProvisioner provisioner, ConnectorRef selected, Runnable guard) {
+        return provisioner.withArtifactRetention(() -> {
+            var fixed = notes.guardedBy(guard);
+            String chain = config.sharedNotes().sharedBy();
+            var shared = new RequiredNoteOwner(scope.bindingVersion(), "pdk.chain." + chain,
+                    RequiredNoteOwner.Kind.CHAIN, chain, 0);
+            var global = new RequiredNoteOwner(scope.bindingVersion(), "pdk.global-state",
+                    RequiredNoteOwner.Kind.GLOBAL, scope.clusterId(), 0);
+            var captured = fixed.openCaptureScopes(shared, global);
+            var primary = captured.primary();
+            var retained = fixed.originIfPresent(primary).orElse(null);
+            if (retained != null) {
+                if (!matches(retained, config, retained.artifactHash())) throw unavailable();
+                var exact = provisioner.resolveRetained(fixed, primary, retained);
+                return new ConfiguredCaptureRun(null, config.node(), primary, captured.global(), config.connectorId(),
+                        exact.contentHash());
+            }
+            var expected = ConnectorNoteOrigin.capturePipeline(config.connectorId(), selected, config.settings(), config.nodeConfig());
+            provisioner.retain(selected);
+            if (!expected.equals(fixed.prepareSharedOrigin(primary, expected))) throw unavailable();
+            provisioner.markBound(fixed, primary, expected);
+            return new ConfiguredCaptureRun(null, config.node(), primary, captured.global(), config.connectorId(),
+                    selected.contentHash(), selected);
+        });
+    }
+
     static ConfiguredCaptureRun prepareBound(ExecutionFence original, CaptureConfig config, RequiredNoteStore notes,
             ConnectorProvisioner provisioner, Runnable guard, ConnectorRunBindings.Binding binding,
             ConnectorRunBindings.Binding previous, boolean sharedStartup) {
@@ -146,14 +174,15 @@ record ConfiguredCaptureRun(ExecutionFence original, PipelineNode node, Required
         String primaryName = config.sharedNotes() == null
                 ? RequiredNoteOwner.namespace(node, PipelineNode.Purpose.CAPTURE) : primary.owner().namespace();
         var captured=Map.of(primaryName,primary,global.owner().namespace(),global);
+        long generation = original == null ? 0 : original.scope().stateGeneration();
         java.util.function.Function<String, RequiredNoteScope> opener = namespace -> {
             var token = captured.get(namespace);
             if (token == null) throw unavailable();
             return token;
         };
         var scopes = startupArtifact == null
-                ? ConnectorNoteScopes.forBoundRun(notes, primaryName, primary, global, requireRun, original.scope().stateGeneration())
-                : ConnectorNoteScopes.forCapture(notes, opener, requireRun, true, original.scope().stateGeneration());
+                ? ConnectorNoteScopes.forBoundRun(notes, primaryName, primary, global, requireRun, generation)
+                : ConnectorNoteScopes.forCapture(notes, opener, requireRun, true, generation);
         var openingArtifact = new java.util.concurrent.atomic.AtomicReference<>(startupArtifact);
         ConnectorProvisioner exact=id -> {
             requireRun.run(); if (!connectorId.equals(id)) throw unavailable();

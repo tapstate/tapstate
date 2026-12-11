@@ -76,6 +76,11 @@ public final class PdkSinkPort implements SinkPort {
     }
 
     /** For the drives that keep nothing: no store, so nothing a connector writes is filed anywhere. */
+    /** The unchanged key of a target artifact verified to apply exact field removals. */
+    public static String verifiedFieldRemovalKey(String connector, String artifactHash) {
+        return MongoUpdateEvidence.removalWriteKey(connector, artifactHash);
+    }
+
     public PdkSinkPort(ConnectorProvisioner provisioner) {
         this(provisioner, null);
     }
@@ -144,6 +149,10 @@ public final class PdkSinkPort implements SinkPort {
      * sink on this member share one, started by the first of them and stopped by the last.
      */
     public SinkWriter openPrepared(SinkConfig config, Map<String, TargetTable> targets) {
+        return preparedWriter(config, targets);
+    }
+
+    private PdkSinkWriter preparedWriter(SinkConfig config, Map<String, TargetTable> targets) {
         requireInputs(config);requireActive();
         requireDeferredSupport(config, targets);
         if(preparations!=null) {
@@ -174,6 +183,11 @@ public final class PdkSinkPort implements SinkPort {
             letGo.run();
             throw t;
         }
+    }
+
+    /** Replica writers may settle an intent with a proven negative connector receipt. */
+    public SinkWriter openPreparedReplica(SinkConfig config, Map<String, TargetTable> targets) {
+        return preparedWriter(config, targets).withReplicaWriteEvidence();
     }
 
     /** A writer over {@code connector}, which the writers of its sink share; closing it runs {@code letGo}. */
@@ -351,6 +365,11 @@ public final class PdkSinkPort implements SinkPort {
     /** Reads each physical catalog once and checks equality against each stream's own model. */
     public Map<String, TargetKeyConstraints> inspectTargetConstraints(
             SinkConfig config, Map<String, TargetTable> targets) {
+        return inspectTargetConstraints(config, targets, null);
+    }
+
+    public Map<String, TargetKeyConstraints> inspectTargetConstraints(
+            SinkConfig config, Map<String, TargetTable> targets, String exactCopyKey) {
         requireInputs(config);
         requireActive();
         var ref = provisioner.resolve(config.connectorId());
@@ -373,6 +392,17 @@ public final class PdkSinkPort implements SinkPort {
                     } catch (Exception unavailable) {
                         // Unsupported server catalogs provide no proof to the ordering protocol.
                         inspected = TargetKeyConstraints.unknown();
+                    }
+                    if (inspected.uniqueKeys().isEmpty() && exactCopyKey != null
+                            && exactCopyKey.equals(verifiedFieldRemovalKey(config.connectorId(), ref.contentHash()))) {
+                        try {
+                            inspected = PdkSinkKeyConstraints.inspectPrimaryOnly(connector, target, exactCopyKey);
+                        } catch (InterruptedException interrupted) {
+                            Thread.currentThread().interrupt();
+                            throw interrupted;
+                        } catch (Exception unavailable) {
+                            inspected = TargetKeyConstraints.unknown();
+                        }
                     }
                     connector.requireActive();
                     byStream.put(entry.getKey(), inspected);
@@ -417,7 +447,7 @@ public final class PdkSinkPort implements SinkPort {
         }
     }
 
-    private SinkWriter open(SinkConfig config, ConnectorRef ref, Map<String, TargetTable> targets,
+    private PdkSinkWriter open(SinkConfig config, ConnectorRef ref, Map<String, TargetTable> targets,
             boolean preparedAhead, ConfiguredDrive drive) {
         PdkConnector connector = PdkConnector.open(config.connectorId(), ref, config.settings(), config.node(),
                 stateStore, null, drive.scopes(), purpose);

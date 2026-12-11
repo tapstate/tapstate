@@ -21,16 +21,30 @@ public final class RetainedDirectCaptures implements AutoCloseable {
     private final Map<String, Reader> readers = new LinkedHashMap<>();
     private boolean ready;
     private volatile boolean released;
-    private TapstateException failure;
+    private final java.util.function.BiFunction<String, FailureFact, RuntimeException> openingFailure;
+    private RuntimeException failure;
 
     public RetainedDirectCaptures(Map<String, DirectChannelProgress> stopped) {
+        this(stopped, null);
+    }
+
+    /** These starts are established read-only and must match the durable opening on release. */
+    public static RetainedDirectCaptures forVerifiedStarts(Map<String, DirectChannelProgress> starts,
+            java.util.function.BiFunction<String, FailureFact, RuntimeException> failure) {
+        return new RetainedDirectCaptures(starts, Objects.requireNonNull(failure));
+    }
+
+    private RetainedDirectCaptures(Map<String, DirectChannelProgress> stopped,
+            java.util.function.BiFunction<String, FailureFact, RuntimeException> openingFailure) {
         this.stopped = new LinkedHashMap<>(stopped);
+        this.openingFailure = openingFailure;
         if (stopped.isEmpty()) throw new IllegalArgumentException("a retained opening needs a private source");
         var scope = stopped.values().iterator().next().context().scope();
         stopped.forEach((source, state) -> {
             if (!source.equals(state.context().sourceId()) || !scope.equals(state.context().scope())
-                    || state.current() == null || state.current().anchor() == null || state.current().pendingCount() != 0
-                    || state.retained() != null || state.resumeOverride() != null || state.pendingStartAt() != null
+                    || state.current() == null || state.current().pendingCount() != 0
+                    || openingFailure == null && (state.current().anchor() == null || state.retained() != null)
+                    || state.resumeOverride() != null || state.pendingStartAt() != null
                     || state.resumeToken() == null) throw unproven(state);
         });
     }
@@ -63,10 +77,15 @@ public final class RetainedDirectCaptures implements AutoCloseable {
             if (reader == null) throw abort(entry.getValue());
             while (!reader.positioned) {
                 if (remaining <= 0) {
-                    failure = new TapstateException(CaptureError.RETAINED_READER_TIMEOUT,
+                    var timeoutFailure = new TapstateException(CaptureError.RETAINED_READER_TIMEOUT,
                             Map.of("pipeline", reader.state.context().scope().pipelineId(), "source", entry.getKey(),
                                     "seconds", timeout.toSeconds()), null);
-                    notifyAll();
+                    if (openingFailure == null) {
+                        failure = timeoutFailure;
+                        notifyAll();
+                    } else {
+                        failOpening(reader.state, new FailureFact(timeoutFailure));
+                    }
                     throw failure;
                 }
                 try {
@@ -87,16 +106,27 @@ public final class RetainedDirectCaptures implements AutoCloseable {
         requireOpen();
         var reader = readers.get(next.context().sourceId());
         if (!ready || reader == null || reader.port != port || !reader.config.equals(config)
-                || !reader.start.equals(start) || !reader.state.context().equals(next.context())
-                || next.epoch() != reader.state.epoch() + 1 || next.revision() != reader.state.revision() + 1
-                || !reader.state.cursor().equals(next.cursor()) || next.retained() != null
-                || next.resumeOverride() != null || next.pendingStartAt() != null || next.current().anchor() != null
+                || !reader.start.equals(start) || !matchesOpening(reader.state, next)
                 || reader.target != null || !(listener instanceof CaptureStartedListener target)) throw abort(next);
         reader.target = target;
         return reader;
     }
 
+    private boolean matchesOpening(DirectChannelProgress previous, DirectChannelProgress next) {
+        if (openingFailure != null) return previous.equals(next);
+        return previous.context().equals(next.context())
+                && next.epoch() == previous.epoch() + 1 && next.revision() == previous.revision() + 1
+                && previous.cursor().equals(next.cursor()) && next.retained() == null
+                && next.resumeOverride() == null && next.pendingStartAt() == null && next.current().anchor() == null;
+    }
+
     boolean released() { return released; }
+
+    /** A retry episode can arrive before the adapter publishes any listener failure. */
+    public synchronized void interruptOpening(String source, FailureFact fact) {
+        var reader = readers.get(source);
+        if (!released && reader != null) failOpening(reader.state, fact);
+    }
 
     /** The caller has already committed the entire verified selection. */
     public void release() {
@@ -146,7 +176,16 @@ public final class RetainedDirectCaptures implements AutoCloseable {
                 Map.of("pipeline", state.context().scope().pipelineId(), "source", state.context().sourceId()), null);
     }
 
-    private synchronized TapstateException abort(DirectChannelProgress state) {
+    private synchronized void failOpening(DirectChannelProgress state, FailureFact fact) {
+        if (openingFailure == null) {
+            abort(state);
+            return;
+        }
+        if (failure == null) failure = Objects.requireNonNull(openingFailure.apply(state.context().sourceId(), fact));
+        notifyAll();
+    }
+
+    private synchronized RuntimeException abort(DirectChannelProgress state) {
         if (failure == null) failure = unproven(state);
         notifyAll();
         return failure;
@@ -224,7 +263,7 @@ public final class RetainedDirectCaptures implements AutoCloseable {
 
         @Override public void onError(Throwable error, Map<String, Object> diagnostic) {
             synchronized (RetainedDirectCaptures.this) {
-                if (!released) { abort(state); return; }
+                if (!released) { failOpening(state, new FailureFact(error, diagnostic)); return; }
             }
             target.onError(error, diagnostic);
         }
@@ -232,7 +271,7 @@ public final class RetainedDirectCaptures implements AutoCloseable {
         @Override public void onError(Throwable error) { onError(error, Map.of()); }
         @Override public void onFailure(FailureFact fact) {
             synchronized (RetainedDirectCaptures.this) {
-                if (!released) { abort(state); return; }
+                if (!released) { failOpening(state, fact); return; }
             }
             target.onFailure(fact);
         }

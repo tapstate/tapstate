@@ -1264,6 +1264,12 @@
     },
     {
       "module": "app",
+      "class": "io.tapstate.app.NativeSrsManagementIT",
+      "nightly": "feature",
+      "reason": "F-COLLAB: Exercises original MongoDB replica rebuild and paused route handoff across the App, CACHE and connector boundaries."
+    },
+    {
+      "module": "app",
       "class": "io.tapstate.app.NativeNodeLifecycleIT",
       "nightly": "feature",
       "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. anOrderlyShutdownLeavesLegacyRetirementHistoryUnchangedAcrossReopen, aFailedBusinessOwnerDoesNotMarkLegacyExpectationAsAnOrderlyStop"
@@ -2070,7 +2076,7 @@
       "module": "e2e",
       "class": "io.tapstate.e2e.ASrsSwitchWhilePausedCarriesOnFromTheRecordedPositionIT",
       "nightly": "feature",
-      "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. turningTheBufferOffWhileHeldIsRefusedAndKeepsWhatTheHeldRunRecorded"
+      "reason": "R-FEATURE: Verifies a retained SRS-to-direct handoff at a real MongoDB target acknowledgement, including an eligible paused pipeline after Source log shutdown."
     },
     {
       "module": "e2e",
@@ -4175,6 +4181,90 @@
       "class": "io.tapstate.e2e.WizardUnionInputValidationIT",
       "nightly": "feature",
       "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. aSavedWizardWithAPaddedUnionInputCannotBePreviewedOrPublished, aRootUnionCannotReuseARelatedBranchInputWhenPreviewedOrPublished"
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.SrsExpandedBatchRecoveryIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: A mixed delete and update recover at the same atomic source boundary when a table is added."
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.SrsExpansionCapacityIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: Matched-load and saturation probes exercise expansion, restart and timeout with the original MongoDB connector."
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.SrsExpansionRecoveryIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: Partial progress can be rolled back before publication and resumed from a durable token after publication."
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.SrsInterruptedReplicaScanIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: After a partial scan, the same replica mapping is reused and restarts safely."
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.SrsKeyedReplicaCostIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: The opt-in workload measures keyed snapshot and CDC cost using the unchanged source connector."
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.SrsLogJobRecoveryIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: Mixed capture batches preserve durable source ordering through a crash and concurrent startup."
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.SrsPublishedCaptureUpgradeIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: A published predecessor upgrades without replacing the existing log chain and durable readers."
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.SrsReaderWindowCostIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: The opt-in read-path workload compares original-connector hot and cold replay window checks."
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.SrsReplicaCatchUpRecoveryIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: Replica recovery preserves the durable replay boundary, image semantics and mapping."
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.SrsReplicaHandoffRecoveryIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: The grouped replica Job recovers one mapped table on both sides of a durable handoff."
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.SrsReplicaJobTopologyIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: Initial admission uses one replica Copy Job for the relevant tables."
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.SrsReplicaOpRecoveryIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: Real CACHE loss and restart exercise replica ownership, retained collection recovery and CONFIG key preservation."
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.SrsReplicaRuntimeQualificationIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: The original connector verifies replica qualification, operators, preimages and field assignment/removal."
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.SrsSourceShutdownRecoveryIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: Saved Source shutdown and retained peers, trimming, and a cleared generation's first shared Start preserve durable progress."
     }
   ]
 }

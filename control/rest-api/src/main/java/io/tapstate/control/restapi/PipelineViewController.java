@@ -33,10 +33,18 @@ class PipelineViewController {
     PipelineList list(
             @RequestParam(name = "limit", required = false) Integer limit,
             @RequestParam(name = "offset", required = false) Integer offset,
+            @RequestParam(name = "replicaSource", required = false) String replicaSource,
+            @RequestParam(name = "replicaCapture", required = false) String replicaCapture,
+            @RequestParam(name = "replicaTable", required = false) String replicaTable,
             HttpServletRequest request) {
         ListWindow.Window window = ListWindow.window(limit, offset);
-        return PipelineList.of(catalog.list(window.offset(), window.limit()), messages,
-                ApiExceptionHandler.localeFor(request));
+        boolean filtered = replicaSource != null || replicaCapture != null || replicaTable != null;
+        if (filtered && (replicaSource == null || replicaCapture == null || replicaTable == null
+                || replicaSource.isBlank() || replicaCapture.isBlank() || replicaTable.isBlank()))
+            throw MalformedRequest.rejecting("replicaSource, replicaCapture and replicaTable are required together", null);
+        var items = filtered ? catalog.listForReplica(window.offset(), window.limit(), replicaSource, replicaCapture, replicaTable)
+                : catalog.list(window.offset(), window.limit());
+        return PipelineList.of(items, messages, ApiExceptionHandler.localeFor(request));
     }
 
     @Verb("pipeline.list")

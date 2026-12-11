@@ -242,6 +242,15 @@ class MongoStorageRecoveryCommandsIT {
                 config.bindings().complete(SETUP);
                 new Fixture(config, configDb, settings).prepareAdministrator();
                 config.artifacts().saveAll(List.of(SOURCE, pipeline("a")));
+                var replicaSettings = config.srsReplicaSettings();
+                var replica = new SrsReplicaSettingsStore.Identity(SOURCE.id(), "capture", "source_db", "", "orders");
+                var settingsBefore = replicaSettings.compareAndSave(replica, replicaSettings.configurationRevision(), true,
+                        new SrsReplicaSettingsStore.RowKey(SrsReplicaSettingsStore.KeyKind.SELECTED, List.of("id"))).orElseThrow();
+                var srsCollections = List.of(SystemCollections.SRS_REPLICA_CONTROL,
+                        SystemCollections.SRS_LOG_DAILY, SystemCollections.SRS_BATCH_CHECKPOINTS);
+                for (var collection : srsCollections) {
+                    collection.on(cacheDb).insertOne(new Document("_id", "old-history"));
+                }
                 config.prepareClusterRecoveryStorage(original, cache, active);
                 var selection = new Selection(Extent.CLUSTER_HISTORY_RESET, Set.of());
                 assertThatThrownBy(() -> config.inspectClusterHistoryReset(original, cache, selection, active))
@@ -251,6 +260,8 @@ class MongoStorageRecoveryCommandsIT {
                 var verified = config.inspectClusterHistoryReset(original, cache, selection, active);
                 assertThat(verified.affectedPipelineIds()).containsExactly("a");
                 assertThat(verified.definitionHashes()).containsOnlyKeys("a", "source", "views");
+                assertThat(verified.historyReset().namespaces().get(cacheDb.getName()))
+                        .containsAll(srsCollections.stream().map(SystemCollections::collectionName).toList());
                 var commands = config.recoveryCommands();
                 var plan = commands.plan(original.authScope(), verified, null, null);
                 assertThat(config.pendingClusterHistoryReset()).isEmpty();
@@ -275,6 +286,10 @@ class MongoStorageRecoveryCommandsIT {
                 assertThat(replacement.authScope().authGeneration()).isEqualTo(original.authScope().authGeneration() + 1);
                 assertThat(replacement.authScope().cacheIncarnation()).isNotEqualTo(original.authScope().cacheIncarnation());
                 config.verifyStoppedRecoveryPreflight(replacement, cache, active);
+                assertThat(replicaSettings.get(replica)).contains(settingsBefore);
+                for (var collection : srsCollections) {
+                    assertThat(collection.on(cacheDb).countDocuments()).isZero();
+                }
                 assertThat(config.pendingClusterHistoryReset()).isEmpty();
                 assertThat(config.intents().load("a")).isEmpty();
                 assertThatThrownBy(() -> cache.loadAuthScope(original.authScope())).isInstanceOf(TapstateException.class);

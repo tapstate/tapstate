@@ -2,7 +2,10 @@ package io.tapstate.runtime.srs;
 
 import io.tapstate.core.event.ChainPosition;
 import io.tapstate.core.event.Envelope;
+import io.tapstate.core.event.Op;
 import io.tapstate.core.event.SourceOrder;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.Map;
 
 /**
@@ -35,5 +38,18 @@ final class SrsProjection {
     static Envelope toEnvelope(SrsItem item, String src, SourceOrder order) {
         return new Envelope(item.op(), item.ts(), src, item.before(), item.after(), null,
                 Map.of(src, new ChainPosition(order, item.srcPos() == null ? null : item.srcPos().token())));
+    }
+
+    static Envelope copyWithVerifiedRemovals(Envelope row, String writeKey) {
+        var delta = row.rowDelta();
+        if (delta == null || row.op() != Op.UPDATE || !delta.stableKey().equals(writeKey)
+                || delta.removals().isEmpty() || row.after() == null || row.after().get(writeKey) == null
+                || !row.after().keySet().containsAll(delta.assignments())) return row;
+        var key = row.after().get(writeKey);
+        var after = new LinkedHashMap<String, Object>();
+        after.put(writeKey, key);
+        for (String field : delta.assignments()) after.put(field, row.after().get(field));
+        return new Envelope(row.op(), row.ts(), row.src(), Map.of(writeKey, key), after,
+                row.schema(), row.positions(), new LinkedHashSet<>(delta.removals()));
     }
 }

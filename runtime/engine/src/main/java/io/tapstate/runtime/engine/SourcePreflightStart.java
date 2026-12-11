@@ -163,6 +163,11 @@ final class SourcePreflightStart implements ProcessorMetaSupplier {
             }
             return moves;
         }
+
+        @Override public boolean permitsKeyOnlyUpdate(String stream, String key) {
+            return targets.stream().map(target -> target.get(stream)).filter(Objects::nonNull)
+                    .allMatch(claims -> claims.routesByKeyOnly(key));
+        }
     }
 
     private static final class Checked implements ProcessorSupplier {

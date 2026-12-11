@@ -14,6 +14,46 @@ public interface SrsChainStore {
     /** Loads the chain and its exact checkpoint models without synthesizing schema history. */
     Optional<SrsChainState> load(String miningChainId);
 
+    record Status(String captureId, boolean checkpointed, boolean trimOnly) {}
+
+    /** Status of just the named capture chains for one Source summary page. */
+    default java.util.Map<String, Status> statuses(Set<String> chains) {
+        var results = new java.util.HashMap<String, Status>();
+        for (String chain : chains) {
+            load(chain).ifPresent(state -> results.put(chain, new Status(state.captureId(), state.checkpoint() != null,
+                    retentionPolicy(chain).filter(SrsRetentionPolicy::trimOnly).isPresent())));
+        }
+        return java.util.Map.copyOf(results);
+    }
+
+    default boolean serves(String chain, String captureId, String table) {
+        return load(chain).filter(state -> captureId.equals(state.captureId()))
+                .map(state -> state.servingTables().contains(table)).orElse(false);
+    }
+
+    /** Returns the published subset of the requested page for status display. */
+    default Set<String> servingTables(String chain, String captureId, Set<String> candidates) {
+        return load(chain).filter(state -> captureId.equals(state.captureId()))
+                .map(state -> state.servingTables().stream().filter(candidates::contains)
+                        .collect(java.util.stream.Collectors.toUnmodifiableSet())).orElse(Set.of());
+    }
+
+    default Optional<SrsRetentionPolicy> retentionPolicy(String chain) { return Optional.empty(); }
+
+    record TrimOnlyChain(String chain, String captureId, SrsRetentionPolicy policy) {}
+    record TrimOnlyPage(java.util.List<TrimOnlyChain> chains, String nextChain) {
+        public TrimOnlyPage { chains = java.util.List.copyOf(chains); }
+    }
+
+    /** Reads one page of authorized stopped chains without loading their model or log payloads. */
+    default TrimOnlyPage trimOnlyChains(String afterChain, int limit) { return new TrimOnlyPage(java.util.List.of(), null); }
+
+    /** A policy mutation competes with pruning on the same physical chain control record. */
+    default Optional<SrsRetentionPolicy> setRetentionPolicy(String chain, long expectedRevision,
+            java.util.Map<String, Integer> effectiveDays, boolean trimOnly, WorkloadClaimFence fence) {
+        throw new UnsupportedOperationException("SRS retention policy is not supported");
+    }
+
     /** The named capture opened this epoch and durably accepted a CDC position in it. */
     default boolean hasAcceptedPosition(String miningChainId, WorkloadClaimFence originalCaptureFence) { return false; }
 
@@ -35,6 +75,10 @@ public interface SrsChainStore {
     default Optional<SrsChainState> openServingEpoch(String chain, long expectedEpoch, Set<String> tables, WorkloadClaimFence fence) {
         throw new UnsupportedOperationException("combined Capture epoch opening is not supported");
     }
+
+    /** Restores the old subscription after the replacement reader exits before publishing a new table. */
+    default Optional<SrsChainState> rollbackUnpublishedExpansion(SrsChainState previous, SrsChainState attempted,
+            WorkloadClaimFence fence) { return Optional.empty(); }
 
     default Optional<SrsChainState> publishServingTablesAndGet(String chain, long epoch, Set<String> tables, WorkloadClaimFence fence) {
         throw new UnsupportedOperationException("Capture serving-state receipt is not supported");

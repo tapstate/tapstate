@@ -60,6 +60,9 @@ public interface DesiredStore {
         return readForStart(pipelineId);
     }
 
+    /** A saved Source change can require reassembling a paused consumer without editing its Pipeline. */
+    default boolean reassemblePausedSourceRoutes(io.tapstate.core.model.PipelineResource pipeline, StartIntent original) { return false; }
+
     /** Writes against the observed intent, or returns false if the store only supports a plain upsert. */
     default boolean commitRetainedTransition(DesiredState desired, StartIntent original) {
         return false;

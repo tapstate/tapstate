@@ -53,9 +53,35 @@ public interface SrsLogStore {
         return new SrsLogBounds(largestSequence(ring), -1L);
     }
 
+    /** Refreshes the durable trim boundary before serving a non-empty hot batch. */
+    default long trimmedThrough(String ring) { return bounds(ring).trimmedThrough(); }
+
     /** A same-snapshot batch for ordinary, already published rings; an empty result requests the exact path. */
     default Optional<Map<String, SrsLogBounds>> publishedBounds(String chain, java.util.Set<String> rings) {
         return Optional.empty();
+    }
+
+    /** The available append counts for a UTC date range, including zero only for proved coverage. */
+    default Map<java.time.LocalDate, Long> dailyCounts(String ring, java.time.LocalDate start, java.time.LocalDate end) {
+        return Map.of();
+    }
+
+    default Optional<SrsLogDetails> details(String ring, int days) { return Optional.empty(); }
+
+    /** One page of newest durable event timestamps, omitting empty or unknown rings. */
+    default Map<String, Long> lastDurableTimes(java.util.Set<String> rings) { return Map.of(); }
+
+    /** Establishes append accounting for an admitted table even when no source rows have arrived. */
+    default void openDailyCoverage(String ring, WorkloadClaimFence originalCaptureFence) {
+    }
+
+    /** Day-bucket retention is independent of the consumer and event-time bounds. */
+    default void pruneDailyCounts(String ring, WorkloadClaimFence originalCaptureFence) {
+    }
+
+    /** Applies one bounded expiry pass using the current effective revision on the physical chain. */
+    default void trimExpired(String chain, String ring, String table, long policyRevision, java.time.Instant now,
+            WorkloadClaimFence originalCaptureFence) {
     }
 
     /**

@@ -126,6 +126,12 @@ public interface StorePort {
      */
     SrsLogStore srsLog();
 
+    default SrsManagementViews srsManagement() { return SrsManagementViews.UNAVAILABLE; }
+
+    default java.util.Optional<SrsLogDetails> srsLogDetails(String sourceId, String captureId, String table, int days) {
+        return java.util.Optional.empty();
+    }
+
     /**
      * The side record of the columns a pipeline step works out for itself, keyed by pipeline and step.
      * Kept beside the artifact rather than inside it: a derived value inside the canonical bytes would

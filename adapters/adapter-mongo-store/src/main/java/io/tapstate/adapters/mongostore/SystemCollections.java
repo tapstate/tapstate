@@ -320,6 +320,14 @@ public enum SystemCollections {
             new IndexSpec(List.of("authorityId","clusterId","phase","nodeId","bootId"), false, "alert_query_node_lifecycle")),
     CONFIG_AI_PROVIDER_SETTINGS("ai_provider_settings", Database.CONFIG, MongoConfigurationAiProviderSettingsStore.class, Strategy.MIGRATED, 2),
     CONFIG_RETRY_SETTINGS("retry_settings", Database.CONFIG, MongoRetrySettingsStore.class, Strategy.MIGRATED, 1),
+    SRS_REPLICA_CONTROL("srs_replica_control", Database.CACHE, MongoSrsReplicaControlStore.class, Strategy.MIGRATED, 1,
+            new IndexSpec(List.of("collection"), true, "srs_replica_control_collection"),
+            new IndexSpec(List.of("_id.cacheIncarnation", "replayAnchor.chain", "replayAnchor.table"), false,
+                    "srs_replica_control_replay")),
+    SRS_LOG_DAILY("srs_log_daily", Database.CACHE, MongoSrsLogStore.class, Strategy.MIGRATED, 1),
+    SRS_BATCH_CHECKPOINTS("srs_batch_checkpoints", Database.CACHE, MongoSrsBatchCheckpointStore.class, Strategy.MIGRATED, 1,
+            new IndexSpec(List.of("captureId", "tokenHash"), false, MongoSrsBatchCheckpointStore.TOKEN_INDEX)),
+    SRS_REPLICA_SETTINGS("srs_replica_settings", Database.CONFIG, MongoSrsReplicaSettingsStore.class, Strategy.MIGRATED, 1),
     VALIDATION_SUCCESS_HANDOFFS("validation_success_handoffs", Database.CONFIG,
             MongoValidationSuccessHandoffStore.class, Strategy.MIGRATED, 2,
             new IndexSpec(List.of("phase", "_id"), false, MongoValidationSuccessHandoffStore.SCAN_INDEX));
@@ -406,6 +414,15 @@ public enum SystemCollections {
 
     /** The GridFS suffixes, in the order the driver creates them. */
     private static final List<String> GRIDFS_SUFFIXES = List.of(".files", ".chunks");
+    public static final String SRS_REPLICA_ROWS_RESOURCE_ID = "mongo.cache.srs_replica_rows";
+    public static final String SRS_REPLICA_ROWS_NAMESPACE = "sr_*";
+
+    static MongoCollection<Document> replicaRowsOn(MongoDatabase database, io.tapstate.spi.store.SrsReplicaControl mapping) {
+        if (!io.tapstate.spi.store.SrsReplicaId.isShortName(mapping.collection())) {
+            throw new IllegalArgumentException("replica collection is outside its registered namespace");
+        }
+        return database.getCollection(mapping.collection());
+    }
 
     private final String collectionName;
     private final Database database;

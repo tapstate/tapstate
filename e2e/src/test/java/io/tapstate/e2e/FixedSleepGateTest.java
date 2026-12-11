@@ -32,11 +32,10 @@ import static org.assertj.core.api.Assertions.assertThat;
  * including one more in an allowlisted file - fails this gate and must either become a bounded wait
  * on an observable condition, or argue its way onto the allowlist in review, visibly.
  *
- * <p>One entry is admitted knowingly and is not a poll interval: the throttle witness spaces its quiet
- * phase's changes apart by a fixed gap, to produce the input the case is about rather than to wait for
- * an outcome. The gate counts per file and that file's three call sites share one helper, so admitting
- * the two polls admits the gap with them. It is named here rather than left to look like a poll: a
- * stimulus whose duration has to exceed a collection window is still a duration nothing checks.
+ * <p>Two entries pace test input. SourceTrafficPacing uses absolute deadlines to generate traffic at
+ * a specified offered rate. The throttle witness spaces its quiet
+ * phase's changes apart by a fixed gap. Its polls and input pacing share one call site. Neither
+ * pacing use waits for a product outcome.
  *
  * <p>This scan found a sleep the day it was written that a plain text search over the same tree had
  * just missed, so the two are not interchangeable: the gate reads every source itself.
@@ -98,7 +97,8 @@ class FixedSleepGateTest {
             entry("test/java/io/tapstate/e2e/NestResolvesFourLevelDeepIT.java", 1L),
             entry("test/java/io/tapstate/e2e/NestRootFanoutLimitFailsTheJobIT.java", 1L),
             entry("test/java/io/tapstate/e2e/NestTrackingRefusesASourceWithoutBeforeImagesIT.java", 1L),
-            // Two polls and one fixed gap that is not one - see the class comment.
+            // Bounded waits for scheduled test input, independent of product readiness.
+            entry("test/java/io/tapstate/e2e/SourceTrafficPacing.java", 1L),
             entry("test/java/io/tapstate/e2e/NestThrottleCoalescesHotRootIT.java", 1L),
             // The read face's own: two harness primitives - a wait on what a CLI process has printed,
             // and a wait on what a follow has delivered - and one bounded read per witness class. Each
@@ -135,9 +135,8 @@ class FixedSleepGateTest {
     @Test
     void everyFixedSleepInThisModuleIsANamedPollPrimitive() {
         assertThat(sleepsUnder(Path.of("src")))
-                .as("every Thread.sleep in the e2e module must be a named poll primitive inside a "
-                        + "bounded condition loop; a new one is a settle - wait on an observable "
-                        + "condition instead")
+                .as("every sleep in the e2e module must be an inventory entry for a bounded condition "
+                        + "loop or test input pacing")
                 .containsExactlyInAnyOrderEntriesOf(POLL_PRIMITIVES);
     }
 

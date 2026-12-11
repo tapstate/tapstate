@@ -35,6 +35,7 @@ public final class PipelineCatalogService {
     private final PipelineObservationQueryService observations;
     private final java.util.function.Predicate<String> recoveryRequired;
     private final java.util.function.Function<List<String>, Map<String, PipelineCatalogState>> batch;
+    private final java.util.function.Supplier<io.tapstate.spi.store.SrsManagementViews> replicas;
 
     public PipelineCatalogService(
             ArtifactQueryService artifacts,
@@ -45,18 +46,22 @@ public final class PipelineCatalogService {
     }
     public PipelineCatalogService(ArtifactQueryService artifacts,PipelineDraftService drafts,DesiredStore desired,
             PipelineObservationQueryService observations,java.util.function.Predicate<String> recoveryRequired) {
-        this(artifacts, drafts, desired, observations, recoveryRequired, ids -> Map.of());
+        this(artifacts, drafts, desired, observations, recoveryRequired, ids -> Map.of(),
+                () -> io.tapstate.spi.store.SrsManagementViews.UNAVAILABLE);
     }
 
     public PipelineCatalogService(ArtifactQueryService artifacts, PipelineDraftService drafts,
             PipelineObservationQueryService observations, StorePort store) {
-        this(artifacts, drafts, store.desired(), observations, store::pipelineRecoveryRequired, store::pipelineCatalogStates);
+        this(artifacts, drafts, store.desired(), observations, store::pipelineRecoveryRequired, store::pipelineCatalogStates,
+                store::srsManagement);
     }
 
     private PipelineCatalogService(ArtifactQueryService artifacts, PipelineDraftService drafts, DesiredStore desired,
             PipelineObservationQueryService observations, java.util.function.Predicate<String> recoveryRequired,
-            java.util.function.Function<List<String>, Map<String, PipelineCatalogState>> batch) {
+            java.util.function.Function<List<String>, Map<String, PipelineCatalogState>> batch,
+            java.util.function.Supplier<io.tapstate.spi.store.SrsManagementViews> replicas) {
         this.batch = batch;
+        this.replicas = replicas;
         this.recoveryRequired=Objects.requireNonNull(recoveryRequired);
         this.artifacts = Objects.requireNonNull(artifacts, "artifacts");
         this.drafts = Objects.requireNonNull(drafts, "drafts");
@@ -89,6 +94,14 @@ public final class PipelineCatalogService {
 
     /** Returns only the requested catalog window; per-pipeline status reads happen after this slice. */
     public List<PipelineCatalogItem> list(int offset, int limit) {
+        return list(offset, limit, null);
+    }
+
+    public List<PipelineCatalogItem> listForReplica(int offset, int limit, String source, String capture, String table) {
+        return list(offset, limit, replicas.get().dependents(source, capture, table));
+    }
+
+    private List<PipelineCatalogItem> list(int offset, int limit, java.util.Set<String> replicaDependents) {
         if (offset < 0 || limit < 1) {
             throw new IllegalArgumentException("pipeline catalog offset must be non-negative and limit positive");
         }
@@ -107,6 +120,7 @@ public final class PipelineCatalogService {
 
         TreeSet<String> ids = new TreeSet<>(artifactById.keySet());
         ids.addAll(draftById.keySet());
+        if (replicaDependents != null) ids.retainAll(replicaDependents);
         if (offset >= ids.size()) return List.of();
         int end = (int) Math.min((long) ids.size(), (long) offset + limit);
         List<String> pageIds = new ArrayList<>(ids).subList(offset, end);

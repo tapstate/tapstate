@@ -277,6 +277,26 @@ final class PdkSinkKeyConstraints {
         return null;
     }
 
+    static TargetKeyConstraints inspectPrimaryOnly(PdkConnector connector, TargetTable target, String key)
+            throws Throwable {
+        var rows = PdkIdentityIndexes.execute(connector, "aggregate", Map.of("collection", target.name(),
+                "pipeline", List.of(Map.of("$indexStats", Map.of()))));
+        return observedPrimaryOnly(rows, key);
+    }
+
+    static TargetKeyConstraints observedPrimaryOnly(List<? extends Map<?, ?>> rows, String key) {
+        if (rows.size() != 1 || !(rows.getFirst().get("spec") instanceof Map<?, ?> spec)
+                || !(spec.get("key") instanceof Map<?, ?> fields) || fields.size() != 1
+                || !"_id_".equals(spec.get("name")) || !"_id_".equals(rows.getFirst().get("name"))
+                || !(fields.get(key) instanceof Number order) || order.doubleValue() != 1
+                || spec.containsKey("partialFilterExpression") || Boolean.TRUE.equals(spec.get("sparse"))
+                || Boolean.TRUE.equals(spec.get("prepareUnique")) || Boolean.FALSE.equals(spec.get("unique"))) {
+            return TargetKeyConstraints.unknown();
+        }
+        // The physical key set is known. This catalog does not attest to scalar equality semantics.
+        return new TargetKeyConstraints(List.of(List.of(key)), false, false, Map.of());
+    }
+
     static TargetKeyConstraints mongo(List<? extends Map<?, ?>> rows, TargetTable target) {
         if (rows.size() != 1 || !(rows.getFirst().get("metadata") instanceof Map<?, ?> metadata)
                 || !(metadata.get("options") instanceof Map<?, ?> options)
