@@ -2521,8 +2521,9 @@ public final class MongoConfigurationDomain implements AutoCloseable {
     public boolean retireValidation(io.tapstate.spi.store.PipelineRetirementPreparation original, MongoCacheDomain cache,
             io.tapstate.spi.store.WorkloadClaimFence node, Runnable local) {
         Objects.requireNonNull(local).run(); requireOpen();
-        var preparation = validationPreparations().guardedBy(local);
-        if (preparation.tryFastRetireUnissued(original)) {
+        var fast = new MongoValidationPreparations(connection.client(), connection.database(), clusterId,
+                bindings, artifacts, () -> { requireOpen(); local.run(); });
+        if (fast.tryFastRetireUnissued(original)) {
             return true;
         }
         boolean enabled = StoreIo.call(() -> {
@@ -2531,6 +2532,7 @@ public final class MongoConfigurationDomain implements AutoCloseable {
             MongoValidationSchema.requireReady(connection.database(), true); return true;
         });
         if (!enabled) { MongoPipelineRetirements.requireOriginalPending(original); return true; }
+        var preparation = validationPreparations().guardedBy(local);
         var closing = preparation.forRetirement(original);
         if (!preparation.closeReports(closing, 20)) return false;
         preparation.requireReportsClosed(closing); var state = closing.requireCurrent();
