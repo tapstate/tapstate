@@ -277,11 +277,17 @@ final class CloudProductOutcomes implements AutoCloseable {
         params.put("operation_id", attempt.operationId().toString());
         params.put("attempt_id", attempt.attemptId().toString());
         params.put("retry_count", attempt.retryCount());
+        if (attempt.analyticsUserId() != null) params.put("analytics_user_id", attempt.analyticsUserId());
         if (failureAt != null) {
             params.put("duration_ms", failureAt.isBefore(attempt.startedAt()) ? 0L
                     : Duration.between(attempt.startedAt(), failureAt).toMillis());
         }
         return Map.copyOf(params);
+    }
+
+    void browserAction(String event, String analyticsUserId) {
+        submit(event, UUID.randomUUID().toString(), clock.instant(),
+                Map.of("analytics_user_id", analyticsUserId), null);
     }
 
     void task(String event, PipelineRunAttempt attempt, Instant at,

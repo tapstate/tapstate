@@ -98,6 +98,7 @@ import io.tapstate.control.core.SourceProjectionService;
 import io.tapstate.control.core.TokenSecrets;
 import io.tapstate.control.core.TokenService;
 import io.tapstate.control.core.TokenSigner;
+import io.tapstate.control.restapi.CloudPipelineAnalytics;
 import io.tapstate.control.restapi.ControlHttpFace;
 import io.tapstate.core.catalog.TapstateCatalog;
 import io.tapstate.core.logging.LogSink;
@@ -147,6 +148,7 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Import;
 import org.springframework.lang.Nullable;
+import org.springframework.web.servlet.handler.MappedInterceptor;
 
 import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
@@ -984,6 +986,12 @@ class ControlPlaneConfiguration {
         // editor's next publish neither undoes the answer nor is refused for being based on the old one.
         return new PipelineStartService(lifecycle, evaluator,
                 new DraftSyncingDefinitionWriter(applyService, storePort.drafts(), auditGate, clock));
+    }
+
+    @Bean
+    MappedInterceptor cloudBrowserAnalyticsActions(ObjectProvider<CloudProductOutcomes> outcomes) {
+        return new MappedInterceptor(new String[]{"/api/**"}, CloudPipelineAnalytics.actions(
+                (event, userId) -> outcomes.ifAvailable(sender -> sender.browserAction(event, userId))));
     }
 
     @Bean

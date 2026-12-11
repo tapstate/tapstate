@@ -11,6 +11,7 @@ import io.tapstate.control.core.StartCheckReport;
 import io.tapstate.control.core.StartIntent;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.lifecycle.DesiredState;
+import jakarta.servlet.http.HttpServletRequest;
 import java.util.Locale;
 import java.util.Map;
 import org.springframework.http.HttpHeaders;
@@ -88,9 +89,11 @@ class PipelineController {
     @PostMapping("/pipelines/{id}:start")
     PipelineStartResponse start(@PathVariable("id") String id,
             @RequestHeader(name = HttpHeaders.IF_MATCH, required = false) String ifMatch,
-            @RequestBody(required = false) PipelineStartRequest request) {
-        return PipelineStartResponse.of(starts.start(AuthenticatedCaller.subject(), id,
-                PipelineStartRequest.decisionsOf(request), ifMatch == null ? null : expectedHash(id, ifMatch)));
+            @RequestBody(required = false) PipelineStartRequest request, HttpServletRequest http) {
+        var principal = AuthenticatedCaller.principal();
+        String analyticsUserId = CloudPipelineAnalytics.userId(http, principal);
+        return PipelineStartResponse.of(starts.start(principal.subject(), id, PipelineStartRequest.decisionsOf(request),
+                ifMatch == null ? null : expectedHash(id, ifMatch), analyticsUserId));
     }
 
     @Verb("pipeline.start-checks")

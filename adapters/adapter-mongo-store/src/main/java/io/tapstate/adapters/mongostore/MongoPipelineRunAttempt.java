@@ -17,7 +17,7 @@ final class MongoPipelineRunAttempt {
     private MongoPipelineRunAttempt() {}
 
     static Document document(PipelineRunAttempt attempt) {
-        return new Document("operationId", attempt.operationId().toString())
+        var document = new Document("operationId", attempt.operationId().toString())
                 .append("attemptId", attempt.attemptId().toString())
                 .append("retryCount", attempt.retryCount())
                 .append("startedAt", attempt.startedAt().toEpochMilli())
@@ -25,6 +25,8 @@ final class MongoPipelineRunAttempt {
                 .append("sourceType", attempt.dimensions().sourceType())
                 .append("connectorType", attempt.dimensions().connectorType())
                 .append("pipelineType", attempt.dimensions().pipelineType());
+        if (attempt.analyticsUserId() != null) document.append("analyticsUserId", attempt.analyticsUserId());
+        return document;
     }
 
     static Document mapping(PipelineRunAttempt attempt, long generation, long revision) {
@@ -61,7 +63,8 @@ final class MongoPipelineRunAttempt {
             return new PipelineRunAttempt(operationId, attemptId, attempt.getInteger("retryCount"),
                     Instant.ofEpochMilli(startedAt), attempt.getBoolean("stoppedAfterFailure"),
                     new PipelineRunAttempt.Dimensions(category(attempt.get("sourceType")), category(attempt.get("connectorType")),
-                            category(attempt.get("pipelineType"))));
+                            category(attempt.get("pipelineType"))),
+                    attempt.get("analyticsUserId") instanceof String userId ? userId : null);
         } catch (IllegalArgumentException | NullPointerException | ClassCastException malformed) {
             return null;
         }

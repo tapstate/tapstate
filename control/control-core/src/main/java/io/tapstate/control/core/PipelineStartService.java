@@ -66,6 +66,11 @@ public final class PipelineStartService {
      */
     public StartOutcome start(String principal, String pipelineId, List<StartDecision> decisions,
             String expectedContentHash) {
+        return start(principal, pipelineId, decisions, expectedContentHash, null);
+    }
+
+    public StartOutcome start(String principal, String pipelineId, List<StartDecision> decisions,
+            String expectedContentHash, String analyticsUserId) {
         Objects.requireNonNull(principal, "principal");
         Objects.requireNonNull(pipelineId, "pipelineId");
         List<StartDecision> answers = decisions == null ? List.of() : List.copyOf(decisions);
@@ -119,7 +124,8 @@ public final class PipelineStartService {
         StartCheckReport report = evaluator.report(started, taken.answered());
         DesiredState desired;
         try {
-            desired = lifecycle.start(principal, pipelineId, started.contentHash(), auditDetail(report, applied), startable, started.plan());
+            desired = lifecycle.start(principal, pipelineId, started.contentHash(), auditDetail(report, applied),
+                    startable, started.plan(), analyticsUserId);
         } catch (TapstateException refused) {
             if (applied.stream().anyMatch(each -> each.contentHash() != null)) {
                 throw new StartRefusal(refused.code(), refused.args(), null, applied, refused);
