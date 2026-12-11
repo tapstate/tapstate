@@ -39,7 +39,14 @@ final class MongoOperatorInventory {
     }
 
     static void requireInitial(ClientSession session, MongoDatabase database, PipelineIntentScope scope, String preparationId) {
-        new MongoCacheMetadataStructure(database, MongoRateHistoryStore.DEFAULT_RETENTION).verifyFacet(SystemCollections.CACHE_OPERATOR_CLEANUP);
+        requireInitial(session, database, scope, preparationId, true);
+    }
+
+    static void requireInitial(ClientSession session, MongoDatabase database, PipelineIntentScope scope, String preparationId,
+            boolean verifyStructure) {
+        if (verifyStructure) {
+            new MongoCacheMetadataStructure(database, MongoRateHistoryStore.DEFAULT_RETENTION).verifyFacet(SystemCollections.CACHE_OPERATOR_CLEANUP);
+        }
         Document root = require(session, database, scope);
         if (!preparationId.equals(root.get("preparationId")) || !Long.valueOf(0).equals(root.get("revision"))
                 || !root.getList("databases", Document.class).isEmpty() || !root.getList("shapes", Document.class).isEmpty() || !root.getList("placements", Document.class).isEmpty())
@@ -115,8 +122,15 @@ final class MongoOperatorInventory {
     }
 
     static Document requireRetired(ClientSession session, MongoDatabase database, io.tapstate.spi.store.PipelineRebuildPreparation original) {
+        return requireRetired(session, database, original, true);
+    }
+
+    static Document requireRetired(ClientSession session, MongoDatabase database, io.tapstate.spi.store.PipelineRebuildPreparation original,
+            boolean verifyStructure) {
         var scope = original.request().originalScope();
-        new MongoCacheMetadataStructure(database, MongoRateHistoryStore.DEFAULT_RETENTION).verifyFacet(SystemCollections.CACHE_OPERATOR_CLEANUP);
+        if (verifyStructure) {
+            new MongoCacheMetadataStructure(database, MongoRateHistoryStore.DEFAULT_RETENTION).verifyFacet(SystemCollections.CACHE_OPERATOR_CLEANUP);
+        }
         Document root = SystemCollections.CACHE_OPERATOR_CLEANUP.on(database).find(session,
                 new Document("_id", MongoPipelinePreparationFacts.scope(scope))).first();
         decode(session, database, scope, root, false);

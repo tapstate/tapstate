@@ -185,28 +185,40 @@ final class NativePipelineDeletion implements ArtifactMutationService.PipelineDe
                 } else if (current.phase()==PipelineStateMapping.Phase.RETIRING && request.operationId().equals(current.operationId())) {
                     var held=lifecycle.pending(scope,request.operationId()).orElseThrow(NativePipelineDeletion::fenced);
                     if (!held.request().equals(request)) throw fenced();
-                    // Empty original history never has a CACHE receipt. The actual retirement still proves
-                    // the live node and absence of unexpected history in its own CACHE transaction.
-                    if (held.request().cache().isEmpty() || retirement.completed(held,node.get()).isEmpty()) {
-                        control.requireActive(); requireRest(scope);
+                    // Empty original history never has a CACHE receipt. On a normal deletion before CACHE
+                    // retirement runs, prove the held local actuation lease first and only probe CACHE
+                    // completion when resuming an already-retired deletion or after lease loss.
+                    if (held.request().cache().isEmpty()) {
+                        control.requireActive(); requireRest(scope, held.previousPreparation());
+                    } else if (alreadyRetired) {
+                        if (retirement.completed(held, node.get()).isEmpty()) {
+                            control.requireActive(); requireRest(scope, held.previousPreparation());
+                        }
+                    } else {
+                        try {
+                            control.requireActive(); requireRest(scope, held.previousPreparation());
+                        } catch (TapstateException lost) {
+                            if (retirement.completed(held, node.get()).isEmpty()) throw lost;
+                        }
                     }
                 } else throw fenced();
             };
             var coordinator=new PipelineDeletionCoordinator(lifecycle,retirement,consumers,notes,node,active,(fixed, ignored) -> {
                 if (!fixed.equals(request)) throw fenced(); proof.run();
+                Runnable local = () -> { active.run(); control.requireHeld(); };
                 if (captured.isPresent()) {
                     var run=captured.orElseThrow(); run.cancel(); proof.run();
                     if (!run.awaitTerminal(Duration.ofSeconds(30))) throw new TapstateException(EngineError.JOB_STILL_ENDING,
                             Map.of("pipeline",scope.pipelineId(),"seconds",30),null);
                 }
-                proof.run(); var retained=operators.isolate(scope,ceiling,proof);
+                proof.run(); var retained=operators.isolate(scope,ceiling,local);
                 var all=new LinkedHashSet<OperatorRunManifest>(retained); manifest.ifPresent(all::add);
                 for (var fixedManifest:all) {
                     proof.run(); if (alreadyRetired) operators.releaseRetiredHot(fixedManifest); else operators.releaseHot(fixedManifest);
                 }
                 for (var fixedManifest:all) {
                     var execution=(ExecutionFence)fixedManifest.executionIdentity();
-                    plans.forRun(execution,proof).forget(scope.pipelineId());
+                    plans.forRun(execution,local).forget(scope.pipelineId());
                 }
                 java.util.function.Consumer<Runnable> verifyRuntime = check -> {
                     check.run();
@@ -218,9 +230,8 @@ final class NativePipelineDeletion implements ArtifactMutationService.PipelineDe
                                 || !observed.orElseThrow().operatorManifest().equals(known.orElseThrow().operatorManifest())
                                 || observed.orElseThrow().isCarryingAJob()) throw fenced();
                     }
-                    operators.requireRetired(scope,ceiling,check); check.run();
+                    operators.requireRetired(scope,ceiling,local); local.run();
                 };
-                Runnable local = () -> { active.run(); control.requireHeld(); };
                 Runnable retired = () -> verifyRuntime.accept(proof);
                 return new PipelineDeletionCoordinator.Isolated(isolated, retired, local, receipt -> {
                     if (isolated.isEmpty()) {
@@ -229,7 +240,6 @@ final class NativePipelineDeletion implements ArtifactMutationService.PipelineDe
                     }
                     if (!request.equals(receipt.preparation().request())) throw fenced();
                     verifyRuntime.accept(local);
-                    lifecycle.requirePending(receipt.preparation());
                     cache.requireCurrentPipelineRetirement(receipt, node.get());
                     local.run();
                 });
@@ -252,8 +262,14 @@ final class NativePipelineDeletion implements ArtifactMutationService.PipelineDe
     }
     private CheckpointDoc state(PipelineIntentScope scope) { return cache.pipelineStates(scope).read(scope.pipelineId()).orElseThrow(NativePipelineDeletion::fenced); }
     private void requireRest(PipelineIntentScope scope) {
-        var preparation=configuration.preparations().read(scope.pipelineId()).orElseThrow(NativePipelineDeletion::fenced);
-        var actual=preparation.phase()==PipelinePreparation.Phase.UNASSIGNED ? PipelineState.NEW : StateJson.parse(state(scope).stateJson());
+        var preparation = configuration.preparations().read(scope.pipelineId()).orElseThrow(NativePipelineDeletion::fenced);
+        requireRest(scope, preparation);
+    }
+
+    private void requireRest(PipelineIntentScope scope, PipelinePreparation preparation) {
+        var resolved = preparation != null ? preparation
+                : configuration.preparations().read(scope.pipelineId()).orElseThrow(NativePipelineDeletion::fenced);
+        var actual=resolved.phase()==PipelinePreparation.Phase.UNASSIGNED ? PipelineState.NEW : StateJson.parse(state(scope).stateJson());
         var intent=configuration.intents().load(scope.pipelineId()).filter(value -> !value.deleted());
         if (intent.isPresent() && !intent.orElseThrow().scope().equals(scope)) throw fenced();
         var desired=intent.map(value -> value.desired().targetState()).orElse(PipelineState.NEW);

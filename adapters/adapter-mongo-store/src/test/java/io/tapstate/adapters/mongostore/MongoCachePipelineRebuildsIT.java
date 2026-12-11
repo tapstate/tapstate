@@ -2540,6 +2540,193 @@ class MongoCachePipelineRebuildsIT {
         });
     }
 
+    @Test void cacheRebuildAndRetirementClaimIdentityBeforeAuthWritesAndKeepCatalogOutsideTransactions() {
+        withFixture(f -> {
+            var pending = f.pending(0);
+            var inTransaction = new java.util.concurrent.atomic.AtomicBoolean();
+            var injectAuthWrite = new java.util.concurrent.atomic.AtomicBoolean(true);
+            var identityWrites = new AtomicInteger();
+            var identityFailures = new AtomicInteger();
+            var inTxCatalog = new AtomicInteger();
+            var cacheListener = new com.mongodb.event.CommandListener() {
+                @Override public void commandStarted(com.mongodb.event.CommandStartedEvent event) {
+                    var name = event.getCommandName();
+                    var cmd = event.getCommand();
+                    if (cmd.getBoolean("startTransaction", org.bson.BsonBoolean.FALSE).getValue()) {
+                        inTransaction.set(true);
+                    }
+                    if ((name.equals("listCollections") || name.equals("listIndexes")) && inTransaction.get()) {
+                        inTxCatalog.incrementAndGet();
+                    }
+                    if ((name.equals("findAndModify") || name.equals("update"))
+                            && cmd.getString(name).getValue().equals("cache_identity")) {
+                        int count = identityWrites.incrementAndGet();
+                        if (count == 1 && injectAuthWrite.compareAndSet(true, false)) {
+                            // Simulate an independent Cloud auth_verify advancing authWriteFence on cache_identity.
+                            f.cache.getCollection("cache_identity").updateOne(new Document("_id", "cluster"),
+                                    new Document("$inc", new Document("authWriteFence", 1L)));
+                        }
+                    }
+                }
+                @Override public void commandSucceeded(com.mongodb.event.CommandSucceededEvent event) {
+                    var name = event.getCommandName();
+                    if (name.equals("commitTransaction") || name.equals("abortTransaction")) {
+                        inTransaction.set(false);
+                    }
+                }
+                @Override public void commandFailed(com.mongodb.event.CommandFailedEvent event) {
+                    var name = event.getCommandName();
+                    if (name.equals("commitTransaction") || name.equals("abortTransaction")) {
+                        inTransaction.set(false);
+                    }
+                    if (name.equals("findAndModify") || name.equals("update")) {
+                        identityFailures.incrementAndGet();
+                    }
+                }
+            };
+            try (var observedCache = MongoClients.create(com.mongodb.MongoClientSettings.builder()
+                    .applyConnectionString(new com.mongodb.ConnectionString(CACHE.getReplicaSetUrl()))
+                    .addCommandListener(cacheListener).build())) {
+                var observedDb = observedCache.getDatabase(f.cache.getName());
+                var rebuilds = new MongoCachePipelineRebuilds(observedCache, observedDb, f.business, ACTIVE,
+                        MongoRateHistoryStore.DEFAULT_RETENTION);
+                long fenceBeforePrepare = cacheClaimAdmissionFence(f);
+                var receipt = rebuilds.prepare(pending, f.node, TTL, AT);
+                assertThat(identityWrites).hasValue(1);
+                assertThat(identityFailures).hasValue(0);
+                assertThat(inTxCatalog).hasValue(0);
+                assertThat(cacheClaimAdmissionFence(f)).isEqualTo(fenceBeforePrepare + 1);
+
+                // Replaying an already-prepared rebuild neither writes cache_identity nor runs in-tx catalog calls.
+                identityWrites.set(0);
+                var replayed = rebuilds.prepare(pending, f.node, TTL, AT.plusSeconds(1));
+                assertThat(replayed.claim()).isEqualTo(receipt.claim());
+                assertThat(identityWrites).hasValue(0);
+                assertThat(inTxCatalog).hasValue(0);
+                assertThat(cacheClaimAdmissionFence(f)).isEqualTo(fenceBeforePrepare + 1);
+
+                // Completing the rebuild reserves CONFIG revision before alert writes and keeps CACHE receipt check read-only.
+                var configWrites = new AtomicInteger();
+                var configFailures = new AtomicInteger();
+                var configListener = new com.mongodb.event.CommandListener() {
+                    @Override public void commandStarted(com.mongodb.event.CommandStartedEvent event) {
+                        var name = event.getCommandName();
+                        if ((name.equals("findAndModify") || name.equals("update"))
+                                && event.getCommand().getString(name).getValue().equals("configuration_version")
+                                && configWrites.incrementAndGet() == 1) {
+                            f.config.getCollection("configuration_version").updateOne(new Document("_id", "configuration"),
+                                    new Document("$inc", new Document("alertWriteFence", 1L)));
+                        }
+                    }
+                    @Override public void commandFailed(com.mongodb.event.CommandFailedEvent event) {
+                        var name = event.getCommandName();
+                        if (name.equals("findAndModify") || name.equals("update")) {
+                            configFailures.incrementAndGet();
+                        }
+                    }
+                };
+                try (var observedConfig = MongoClients.create(com.mongodb.MongoClientSettings.builder()
+                        .applyConnectionString(new com.mongodb.ConnectionString(CONFIG.getReplicaSetUrl()))
+                        .addCommandListener(configListener).build())) {
+                    var configRebuilds = observedRebuilds(f, observedConfig);
+                    var observedPending = configRebuilds.pending("flow", pending.request().inputs(),
+                            pending.request().dependencyHashes()).orElseThrow();
+                    var observedReceipt = rebuilds.prepare(observedPending, f.node, TTL, AT);
+                    long versionBefore = f.version();
+                    var completedRebuild = configRebuilds.complete(observedReceipt);
+                    assertThat(completedRebuild.scope()).isEqualTo(pending.request().targetScope());
+                    assertThat(configRebuilds.complete(observedReceipt)).isEqualTo(completedRebuild);
+                    assertThat(configWrites).hasValue(1);
+                    assertThat(configFailures).hasValue(0);
+                    assertThat(f.version()).isEqualTo(versionBefore + 1);
+                    assertThat(identityWrites).hasValue(0);
+                    assertThat(inTxCatalog).hasValue(0);
+                }
+
+                // Now retire generation 2 under concurrent authWriteFence contention on cache_identity.
+                var pipeline = f.configuration.artifacts().get("flow").orElseThrow();
+                var targetScope = pending.request().targetScope();
+                var currentIntent = f.configuration.intents().load("flow").orElseThrow();
+                assertThat(f.configuration.intents().compareAndSet(targetScope, currentIntent.intentRevision(),
+                        new DesiredState("flow", PipelineState.STOPPED, CanonicalHash.of(pipeline), false))).isTrue();
+                var deleteRequest = new PipelineRetirementRequest("delete-under-auth-contention", targetScope,
+                        CanonicalHash.of(pipeline), java.util.Optional.of(
+                                new PipelineRetirementRequest.CacheOriginal(receipt.claim(), receipt.checkpointEpoch())));
+                var deletePending = f.configuration.retirements().begin(deleteRequest);
+                var retirements = new MongoCachePipelineRetirements(observedCache, observedDb, f.business, ACTIVE);
+
+                // Read-only completed() before retire must never write cache_identity or run in-tx catalog calls.
+                identityWrites.set(0);
+                identityFailures.set(0);
+                inTxCatalog.set(0);
+                assertThat(retirements.completed(deletePending, f.node)).isEmpty();
+                assertThat(identityWrites).hasValue(0);
+                assertThat(inTxCatalog).hasValue(0);
+
+                // Actual retire() acquires cache_identity atomically on first command without WriteConflict or in-tx catalog I/O.
+                injectAuthWrite.set(true);
+                long fenceBeforeRetire = cacheClaimAdmissionFence(f);
+                var deleteReceipt = retirements.retire(deletePending, f.node);
+                assertThat(identityWrites).hasValue(1);
+                assertThat(identityFailures).hasValue(0);
+                assertThat(inTxCatalog).hasValue(0);
+                assertThat(cacheClaimAdmissionFence(f)).isEqualTo(fenceBeforeRetire + 1);
+
+                // Post-retire completed() and requireCurrentReceipt() must never write cache_identity or run in-tx catalog calls.
+                identityWrites.set(0);
+                identityFailures.set(0);
+                inTxCatalog.set(0);
+                assertThat(retirements.completed(deletePending, f.node)).isPresent();
+                MongoCachePipelineRetirements.requireCurrentReceipt(deleteReceipt, f.node);
+                MongoCachePipelineRetirements.requireCurrentReceipt(deleteReceipt);
+                assertThat(identityWrites).hasValue(0);
+                assertThat(identityFailures).hasValue(0);
+                assertThat(inTxCatalog).hasValue(0);
+                assertThat(cacheClaimAdmissionFence(f)).isEqualTo(fenceBeforeRetire + 1);
+            }
+        });
+    }
+
+    @Test void racingCacheRebuildAndRefusalRollBackProvisionalClaimAdmissionFence() {
+        withFixture(f -> {
+            var pending = f.pending(0);
+            long beforeSaturation = cacheClaimAdmissionFence(f);
+            SystemCollections.CACHE_IDENTITY.on(f.cache).updateOne(new Document("_id", "cluster"),
+                    new Document("$set", new Document("claimAdmissionFence", Long.MAX_VALUE - 1)));
+            assertCode(() -> f.rebuilds().prepare(pending, f.node, TTL, AT), IoError.CACHE_BUSINESS_FENCED);
+            assertThat(cacheClaimAdmissionFence(f)).isEqualTo(Long.MAX_VALUE - 1);
+            SystemCollections.CACHE_IDENTITY.on(f.cache).updateOne(new Document("_id", "cluster"),
+                    new Document("$set", new Document("claimAdmissionFence", beforeSaturation)));
+
+            var winner = new java.util.concurrent.atomic.AtomicReference<PipelineRebuildReceipt>();
+            var listener = new com.mongodb.event.CommandListener() {
+                @Override public void commandStarted(com.mongodb.event.CommandStartedEvent event) {
+                    if (event.getCommandName().equals("findAndModify")
+                            && event.getCommand().getString("findAndModify").getValue().equals("cache_identity")
+                            && winner.get() == null) {
+                        winner.set(f.rebuilds().prepare(pending, f.node, TTL, AT));
+                    }
+                }
+            };
+            try (var observedCache = MongoClients.create(com.mongodb.MongoClientSettings.builder()
+                    .applyConnectionString(new com.mongodb.ConnectionString(CACHE.getReplicaSetUrl()))
+                    .addCommandListener(listener).build())) {
+                var rebuilds = new MongoCachePipelineRebuilds(observedCache, observedCache.getDatabase(f.cache.getName()),
+                        f.business, ACTIVE, MongoRateHistoryStore.DEFAULT_RETENTION);
+                long before = cacheClaimAdmissionFence(f);
+                var replay = rebuilds.prepare(pending, f.node, TTL, AT);
+                assertThat(winner.get()).isNotNull();
+                assertThat(replay.claim()).isEqualTo(winner.get().claim());
+                assertThat(cacheClaimAdmissionFence(f)).isEqualTo(before + 1);
+            }
+        });
+    }
+
+    private static long cacheClaimAdmissionFence(Fixture f) {
+        return SystemCollections.CACHE_IDENTITY.on(f.cache).find(new Document("_id", "cluster")).first()
+                .getLong("claimAdmissionFence");
+    }
+
     @Test void saturationAtBeginReservesBothOriginalMappingWrites() {
         withFixture(f -> {
             SystemCollections.OPERATOR_GENERATIONS.on(f.config).updateOne(new Document("_id","flow"),new Document("$set",new Document("noteWriteFence",Long.MAX_VALUE-2)));

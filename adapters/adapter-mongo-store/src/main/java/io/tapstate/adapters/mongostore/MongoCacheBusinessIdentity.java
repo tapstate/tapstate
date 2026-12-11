@@ -2,6 +2,8 @@ package io.tapstate.adapters.mongostore;
 
 import com.mongodb.client.ClientSession;
 import com.mongodb.client.MongoDatabase;
+import com.mongodb.client.model.FindOneAndUpdateOptions;
+import com.mongodb.client.model.ReturnDocument;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.spi.store.CacheBusinessScope;
 import io.tapstate.spi.store.IoError;
@@ -160,6 +162,30 @@ final class MongoCacheBusinessIdentity {
         admitClaim(session);
         return new MongoWorkloadClaimStore(SystemCollections.CACHE_WORKLOAD_CLAIMS.on(database))
                 .inStrictSession(session).readWithRemainingLease(key);
+    }
+
+    /**
+     * Claims the shared cache identity document before reads can age the snapshot behind concurrent
+     * authentication writes. Returns the pre-update identity document, or {@code null} when the
+     * business scope is not currently READY with headroom on {@code claimAdmissionFence}.
+     */
+    Document reserveClaimAdmission(ClientSession session) {
+        var filter = identityFilter()
+                .append("layoutId", MongoConfigurationDomain.LAYOUT)
+                .append("businessPhase", MongoCacheIdentity.READY)
+                .append("claimAdmissionFence", new Document("$type", "long").append("$gte", 0L).append("$lt", Long.MAX_VALUE - 1));
+        return SystemCollections.CACHE_IDENTITY.on(database).findOneAndUpdate(session, filter,
+                new Document("$inc", new Document("claimAdmissionFence", 1L)),
+                new FindOneAndUpdateOptions().returnDocument(ReturnDocument.BEFORE));
+    }
+
+    /** Validates a reserved identity pre-image inside the same transaction so refusals roll back cleanly. */
+    void admitReservedClaim(ClientSession session, Document reserved) {
+        if (reserved == null) {
+            admissionRevision(readyIdentity(session));
+            throw businessFenced();
+        }
+        requireAdmissionState(session, reserved);
     }
 
     void admitClaim(ClientSession session, Document row) {

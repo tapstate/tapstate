@@ -154,12 +154,21 @@ final class MongoCacheMetadataStructure {
         verify(List.of(table), remainingMillis);
     }
 
-    private static final List<SystemCollections> SRS_TABLES = List.of(
+    static final List<SystemCollections> SRS_TABLES = List.of(
             SystemCollections.CACHE_WORKLOAD_CLAIMS, SystemCollections.SRS_CHAINS,
             SystemCollections.SRS_MODELS, SystemCollections.SRS_MODEL_CONTEXTS, SystemCollections.SRS_EVENTS,
             SystemCollections.SRS_LOG_BOUNDS, SystemCollections.SRS_CONSUMERS, SystemCollections.CACHE_SRS_CONSUMER_OFFSETS);
 
+    static final List<SystemCollections> DIRECT_TABLES = List.of(
+            SystemCollections.CACHE_WORKLOAD_CLAIMS, SystemCollections.DIRECT_CHANNEL_OFFSETS,
+            SystemCollections.DIRECT_BATCHES);
+
     void verifySrs() { verify(SRS_TABLES); }
+
+    /** Verifies each distinct CACHE collection once outside any open transaction. */
+    void verifyAll(java.util.Collection<SystemCollections> tables) {
+        verify(List.copyOf(new LinkedHashSet<>(tables)));
+    }
 
     private static void requireNamespaces(Set<String> required, Map<String, Document> existing) {
         if (!existing.keySet().equals(required)) throw unreadable("collections");

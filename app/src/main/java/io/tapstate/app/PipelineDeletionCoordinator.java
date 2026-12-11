@@ -69,20 +69,24 @@ final class PipelineDeletionCoordinator {
         Runnable guard=() -> {activeNode.run();isolated.requireRetired().run();activeNode.run();};
         guard.run();configuration.requirePending(original);var currentNode=Objects.requireNonNull(node.get());
         long started=System.nanoTime();
+        boolean waitedValidation = false;
         while(!validation.close(original,currentNode,local)) {
+            waitedValidation = true;
             guard.run();
             if(System.nanoTime()-started>=java.time.Duration.ofSeconds(30).toNanos())
                 throw new TapstateException(io.tapstate.runtime.engine.EngineError.JOB_STILL_ENDING,
                         Map.of("pipeline",original.request().scope().pipelineId(),"seconds",30),null);
         }
-        guard.run();
+        if (waitedValidation) guard.run();
         var originalConsumers=consumers.guardedBy(local);
         var members=originalConsumers.forPipeline(original.request().scope());
+        boolean detachedConsumers = false;
         for(var member:members) {
             guard.run();if(member.detached())continue;
+            detachedConsumers = true;
             if (originalConsumers.detachForRetirement(original,member,currentNode,isolated.cache()).isEmpty()) throw fenced();
         }
-        guard.run();
+        if (detachedConsumers) guard.run();
         var receipt = cache.retire(original, currentNode, isolated.cache());
         Runnable afterRetirement = () -> isolated.requireReceipt().accept(receipt);
         notes.delete(original, configuration, afterRetirement, local);

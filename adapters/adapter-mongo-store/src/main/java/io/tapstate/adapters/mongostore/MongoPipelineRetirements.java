@@ -245,7 +245,7 @@ final class MongoPipelineRetirements implements PipelineRetirements {
     }
     private record RetainedWithTokens(Pending pending, List<RequiredNoteScope> tokens) {}
     private void requireDefinition(ClientSession session,PipelineRetirementRequest original) {
-        var resource=artifacts.getInTransaction(session,original.scope().pipelineId()).orElseThrow(MongoPipelineRetirements::fenced);
+        var resource=artifacts.getPipelineInTransaction(session,original.scope().pipelineId()).orElseThrow(MongoPipelineRetirements::fenced);
         if(!(resource instanceof PipelineResource) || !CanonicalHash.of(resource).equals(original.definitionHash()))throw fenced();
     }
     private void requireBusiness(ClientSession session,PipelineIntentScope scope) {
