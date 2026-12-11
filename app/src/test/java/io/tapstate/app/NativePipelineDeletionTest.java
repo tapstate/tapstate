@@ -385,4 +385,85 @@ class NativePipelineDeletionTest {
                 });
     }
 
+    @Test void completedPipelineWithRetainedTerminalRunReleasesHotStateBeforeDeleting() {
+        var configuration = mock(MongoConfigurationDomain.class, RETURNS_DEEP_STUBS);
+        var cache = mock(MongoCacheDomain.class, RETURNS_DEEP_STUBS);
+        var lifecycle = mock(PipelineRetirements.class);
+        var retirement = mock(PipelineCacheRetirements.class);
+        var consumers = mock(SrsConsumerStore.class);
+        var notes = mock(RequiredNoteStore.class);
+        var ownership = mock(PipelineActuationOwnership.class);
+        var control = mock(PipelineActuationOwnership.Control.class);
+        var operators = mock(HazelcastOperatorReadiness.class);
+        var engine = mock(Engine.class);
+        var plans = mock(HazelcastExecutionPlans.class, RETURNS_DEEP_STUBS);
+        var original = new PipelineResource("pipeline", null, List.of(), null, null, null, null, null);
+        String hash = CanonicalHash.of(original);
+        var scope = new PipelineIntentScope("cluster", 1, "cache", "pipeline", 1);
+        var node = new WorkloadClaimFence(
+                new WorkloadClaimKey("cluster", WorkloadClaimType.NODE_SESSION, "node"),
+                new WorkloadOwner("node", "boot"), 1, 0, 1);
+        var claim = new WorkloadClaimFence(
+                new WorkloadClaimKey("cluster", WorkloadClaimType.PIPELINE_ACTUATION, "pipeline"),
+                new WorkloadOwner("node", "boot"), 1, 1, 1);
+        var execution = new ExecutionFence(scope, claim);
+        var manifest = new io.tapstate.runtime.engine.OperatorRunManifest("pipeline", execution, List.of());
+        var run = mock(Engine.Run.class);
+        when(run.jobId()).thenReturn(42L);
+        when(run.operatorManifest()).thenReturn(manifest);
+        when(run.isCarryingAJob()).thenReturn(false);
+        when(run.awaitTerminal(Duration.ofSeconds(30))).thenReturn(true);
+        when(engine.captureRun("pipeline")).thenReturn(Optional.of(run));
+
+        var completed = new io.tapstate.core.lifecycle.CheckpointDoc(
+                "pipeline", io.tapstate.core.lifecycle.StateJson.of(io.tapstate.core.lifecycle.PipelineState.COMPLETED),
+                2L, java.time.Instant.EPOCH);
+        var consumedRunning = new PipelineIntentSnapshot(scope, 1L, new io.tapstate.core.lifecycle.DesiredState(
+                "pipeline", io.tapstate.core.lifecycle.PipelineState.RUNNING, hash));
+        var preparation = new PipelinePreparation(
+                "pipeline", 1, PipelinePreparation.Phase.COMPLETE, scope, UUID.randomUUID().toString(), node);
+        var receipt = mock(PipelineRetirementReceipt.class);
+        var held = new java.util.concurrent.atomic.AtomicReference<PipelineRetirementPreparation>();
+
+        when(configuration.artifacts().get("pipeline")).thenReturn(Optional.of(original));
+        when(configuration.pipelineStates().read("pipeline")).thenReturn(Optional.of(
+                new PipelineStateMapping("pipeline", 1, PipelineStateMapping.Phase.ACTIVE, null)));
+        when(configuration.preparations().read("pipeline")).thenReturn(Optional.of(preparation));
+        when(configuration.intents().load("pipeline")).thenReturn(Optional.of(consumedRunning));
+        when(configuration.retirements()).thenReturn(lifecycle);
+        when(configuration.requiredNotes()).thenReturn(notes);
+        when(configuration.retireValidation(any(), same(cache), any(), any())).thenAnswer(call -> {
+            ((Runnable) call.getArgument(3)).run();
+            return true;
+        });
+        when(cache.pipelineStates(scope).read("pipeline")).thenReturn(Optional.of(completed));
+        when(cache.pipelineRetirements(any(), any())).thenReturn(retirement);
+        when(cache.srs(any(), any()).consumers()).thenReturn(consumers);
+        when(ownership.controlAfterPass(scope, false, Duration.ofSeconds(5))).thenReturn(control);
+        when(control.claim()).thenReturn(claim);
+        when(operators.isolate(eq(scope), eq(claim), any())).thenReturn(List.of(manifest));
+        when(lifecycle.begin(any(), eq(consumedRunning))).thenAnswer(call -> {
+            var prep = mock(PipelineRetirementPreparation.class);
+            when(prep.request()).thenReturn(call.getArgument(0));
+            held.set(prep);
+            return prep;
+        });
+        when(receipt.preparation()).thenAnswer(call -> held.get());
+        when(lifecycle.complete(receipt)).thenReturn(mock(PipelineRetirementResult.class));
+        when(retirement.retire(any(), any(), any())).thenReturn(receipt);
+        when(consumers.guardedBy(any())).thenAnswer(call -> { ((Runnable) call.getArgument(0)).run(); return consumers; });
+        when(notes.guardedBy(any())).thenAnswer(call -> { ((Runnable) call.getArgument(0)).run(); return notes; });
+
+        var deletion = new NativePipelineDeletion(configuration, cache, new CacheBusinessScope("cluster", 1, "cache"),
+                ownership, () -> node, () -> {}, engine, mock(EngineLifecycleActuator.class),
+                operators, plans, mock(ConnectorProvisioner.class));
+
+        deletion.prepare(original, hash).run();
+
+        verify(run).cancel();
+        verify(operators).releaseHot(manifest);
+        verify(plans.forRun(eq(execution), any())).forget("pipeline");
+        verify(lifecycle).complete(receipt);
+    }
+
 }

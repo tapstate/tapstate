@@ -57,8 +57,14 @@ final class PipelineDeletionCoordinator {
         if(completed.isPresent())return same(original,completed.orElseThrow());
         var retired=isolation.isolate(original,manifest);retired.requireRetired().run();activeNode.run();
         var admitted = expectedIntent.get();
-        var preparation = clearingStop != null ? configuration.beginAfterFirstClear(original, admitted, clearingStop)
-                : admitted == null ? configuration.begin(original) : configuration.begin(original, admitted);
+        PipelineRetirementPreparation preparation;
+        if (clearingStop != null) {
+            preparation = configuration.beginAfterFirstClear(original, admitted, clearingStop);
+        } else if (admitted == null) {
+            preparation = configuration.begin(original);
+        } else {
+            preparation = configuration.begin(original, admitted);
+        }
         return execute(preparation, retired);
     }
     Optional<PipelineRetirementResult> resume(PipelineIntentScope scope,String operationId,Optional<OperatorRunManifest> manifest) {
