@@ -18,6 +18,7 @@ import java.util.Map;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import org.bson.Document;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -94,17 +95,24 @@ class PostgresAddColumnClearingStopIT {
                     Statement myLoad = myWriter.createStatement();
                     var load = Executors.newScheduledThreadPool(2)) {
                 int[] write = {0};
+                var lastPgCommit = new AtomicLong(System.nanoTime());
+                var lastMyCommit = new AtomicLong(System.nanoTime());
                 var pgTask = load.scheduleWithFixedDelay(() -> update(pgLoad, "UPDATE "
-                        + POSTGRES_TABLES[write[0]++ % POSTGRES_TABLES.length] + " SET seq=seq+1 WHERE id=1"),
+                        + POSTGRES_TABLES[write[0]++ % POSTGRES_TABLES.length] + " SET seq=seq+1 WHERE id=1", lastPgCommit),
                         0, 67, TimeUnit.MILLISECONDS);
                 var myTask = load.scheduleWithFixedDelay(() -> update(myLoad,
-                        "UPDATE bets SET amount=amount+1 WHERE id=1"), 0, 67, TimeUnit.MILLISECONDS);
+                        "UPDATE bets SET amount=amount+1 WHERE id=1", lastMyCommit), 0, 67, TimeUnit.MILLISECONDS);
                 try {
                     Await.until("both writers to reach the original target", Duration.ofSeconds(30),
                             () -> advanced(target, 2, 3), () -> String.valueOf(target.find(eq("id", 1)).first()));
                     pgSql.execute("ALTER TABLE players ADD COLUMN vip BOOLEAN NOT NULL DEFAULT false");
                     assertThat(pgSql.executeUpdate("UPDATE players SET vip=true WHERE id%10=0")).isEqualTo(200);
-                    Thread.sleep(Duration.ofSeconds(30));
+                    long loadThrough = System.nanoTime() + Duration.ofSeconds(30).toNanos();
+                    Await.until("both sources to commit after 30 seconds of post-DDL load",
+                            () -> lastPgCommit.get() - loadThrough >= 0 && lastMyCommit.get() - loadThrough >= 0,
+                            () -> "last commits relative to the load window end (ms): postgres="
+                                    + TimeUnit.NANOSECONDS.toMillis(lastPgCommit.get() - loadThrough) + ", mysql="
+                                    + TimeUnit.NANOSECONDS.toMillis(lastMyCommit.get() - loadThrough));
                     control.discoverSchema("crm", "postgres", postgres);
                     assertThat(control.sourceSchemaFields("crm", "players")).hasSize(5).contains("vip");
                     control.stop(PIPELINE, true);
@@ -150,7 +158,7 @@ class PostgresAddColumnClearingStopIT {
                 frozen = target.find(eq("id", 1)).first();
                 firstFence = System.nanoTime();
             }
-            Thread.sleep(Duration.ofSeconds(2));
+            Await.pauseBeforeNextPoll(Duration.ofSeconds(2));
         }
         var status = control.pipelineStatus(PIPELINE);
         var after = target.find(eq("id", 1)).first();
@@ -174,9 +182,10 @@ class PostgresAddColumnClearingStopIT {
         return row.get(field, Number.class).longValue();
     }
 
-    private static void update(Statement sql, String statement) {
+    private static void update(Statement sql, String statement, AtomicLong lastCommit) {
         try {
             if (sql.executeUpdate(statement) != 1) throw new IllegalStateException("Background row is missing");
+            lastCommit.set(System.nanoTime());
         } catch (SQLException failure) {
             throw new IllegalStateException("Background writer failed: " + statement, failure);
         }
