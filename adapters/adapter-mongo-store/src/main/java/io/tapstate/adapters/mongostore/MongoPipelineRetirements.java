@@ -51,12 +51,32 @@ final class MongoPipelineRetirements implements PipelineRetirements {
     private PipelineRetirementPreparation begin(PipelineRetirementRequest original, PipelineIntentSnapshot expectedIntent,
             PipelineIntentSnapshot clearingStop) {
         Objects.requireNonNull(original);
-        if (expectedIntent != null && (!original.scope().equals(expectedIntent.scope()) || expectedIntent.deleted()
-                || expectedIntent.desired().purgeState()
-                || expectedIntent.desired().targetState() != io.tapstate.core.lifecycle.PipelineState.STOPPED)) throw fenced();
+        if (expectedIntent != null && !admissibleExpectedIntent(original, expectedIntent, clearingStop != null)) throw fenced();
         var replay = transaction(session -> existingRetiring(session, original));
         if (replay != null) return replay;
         return register(original, expectedIntent, clearingStop, UUID.randomUUID());
+    }
+
+    private static boolean admissibleExpectedIntent(PipelineRetirementRequest original,
+            PipelineIntentSnapshot expectedIntent, boolean clearing) {
+        if (!original.scope().equals(expectedIntent.scope()) || expectedIntent.deleted()
+                || expectedIntent.desired().purgeState()) {
+            return false;
+        }
+        var desired = expectedIntent.desired();
+        if (desired.targetState() == io.tapstate.core.lifecycle.PipelineState.STOPPED) {
+            return true;
+        }
+        if (clearing || desired.targetState() != io.tapstate.core.lifecycle.PipelineState.RUNNING
+                || original.cache().isEmpty()) {
+            return false;
+        }
+        var completed = new io.tapstate.core.lifecycle.CheckpointDoc(
+                original.scope().pipelineId(),
+                io.tapstate.core.lifecycle.StateJson.of(io.tapstate.core.lifecycle.PipelineState.COMPLETED),
+                original.cache().orElseThrow().epoch(),
+                java.time.Instant.EPOCH);
+        return desired.targetStateAt(completed) == io.tapstate.core.lifecycle.PipelineState.COMPLETED;
     }
 
     private Pending register(PipelineRetirementRequest original, PipelineIntentSnapshot expectedIntent,

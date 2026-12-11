@@ -146,6 +146,30 @@ class PipelineDeletionGuardTest {
         assertThat(guardCalls.get()).isGreaterThanOrEqualTo(4);
     }
 
+    @org.junit.jupiter.api.Test
+    void theLatestAdmittedIntentFromTheFinalRestCheckIsPassedToConfigAdmission() {
+        var configuration = mock(PipelineRetirements.class);
+        var cache = mock(PipelineCacheRetirements.class);
+        var consumers = mock(SrsConsumerStore.class);
+        var notes = new PipelinePrivateNoteRetirement(mock(RequiredNoteStore.class), mock(PipelineStateRebuilds.class),
+                (retirement, config, purpose, cluster, guard) -> Optional.empty());
+        var scope = new PipelineIntentScope("cluster", 1, "cache", "flow", 2);
+        var request = new PipelineRetirementRequest("delete", scope, "a".repeat(64), Optional.empty());
+        var admitted = new AtomicReference<PipelineIntentSnapshot>();
+        var latest = new PipelineIntentSnapshot(scope, 4, new io.tapstate.core.lifecycle.DesiredState(
+                "flow", io.tapstate.core.lifecycle.PipelineState.RUNNING, request.definitionHash()));
+        var fenced = new TapstateException(IoError.PIPELINE_INTENT_FENCED, Map.of(), null);
+        when(configuration.begin(request, latest)).thenThrow(fenced);
+        var coordinator = new PipelineDeletionCoordinator(configuration, cache, consumers, notes, () -> null, () -> {},
+                (original, manifest) -> new PipelineDeletionCoordinator.Isolated(
+                        Optional.empty(), () -> admitted.set(latest), () -> {}, receipt -> {}));
+
+        assertThatThrownBy(() -> coordinator.delete(request, Optional.empty(), admitted::get)).isSameAs(fenced);
+        verify(configuration).begin(request, latest);
+        verify(configuration, never()).begin(request);
+        verifyNoInteractions(cache, consumers);
+    }
+
     private static void callback(AtomicBoolean inside, AtomicReference<String> currentStage, List<String> visited, String stage, Runnable guard) {
         inside.set(true); currentStage.set(stage);
         try { guard.run(); visited.add(stage); guard.run(); }

@@ -8,6 +8,8 @@ import io.tapstate.adapters.mongostore.MongoConnectionSettings;
 import io.tapstate.adapters.mongostore.MongoHttpDiagnosticsScope;
 import io.tapstate.adapters.mongostore.SystemCollections;
 import io.tapstate.core.common.JsonWriter;
+import io.tapstate.core.lifecycle.LifecycleVerb;
+import io.tapstate.core.lifecycle.PipelineState;
 import io.tapstate.spi.store.PipelineRetirementRequest;
 import io.tapstate.spi.store.StorageBinding;
 import io.tapstate.spi.store.WorkloadClaimFence;
@@ -17,8 +19,10 @@ import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import java.io.IOException;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -228,6 +232,67 @@ class NativePipelineDeleteBudgetIT {
                     Duration.ofSeconds(5), () -> Optional.ofNullable(READINGS.poll()));
             requireBudget("resumed", resumed, PREPARED_MAX_COMMANDS);
             requireDeleteCommandShape("resumed", resumed);
+            assertThat(control.artifact(pipelineId)).isEmpty();
+        } finally { READINGS.clear(); }
+    }
+
+    @Test void completedPipelineDeletesDirectlyWithoutStopping() throws Exception {
+        READINGS.clear();
+        try (var storage = PreparedNativeStore.create();
+             var server = InProcessServer.startPrepared(storage,
+                     List.of("--spring.main.sources=" + ProbeConfiguration.class.getName()))) {
+            var control = new ControlPlane(server.baseUrl());
+            storage.loginAndAwaitBusiness(control);
+            control.registerConnector(
+                    E2eConnectorJar.CONNECTOR_ID, Files.readAllBytes(E2eConnectorJar.buildInto(directory)));
+
+            String sourceId = "completed_src";
+            String targetId = "completed_tgt";
+            String pipelineId = "completed_delete_pipeline";
+            Path sourceDir = Files.createDirectories(directory.resolve(sourceId));
+            Path targetDir = Files.createDirectories(directory.resolve(targetId));
+            new FileEndpoints().seed(EndpointAddress.uri(sourceDir.toString()), "orders", SeedRows.generated(4));
+
+            Map<String, String> resources = new LinkedHashMap<>();
+            resources.put(sourceId + ".tap.yml", """
+                    version: tapstate/v1
+                    kind: source
+                    id: %s
+                    connector: %s
+                    config: { uri: "%s" }
+                    mode: snapshot
+                    tables: [ orders ]
+                    """.formatted(sourceId, E2eConnectorJar.CONNECTOR_ID, sourceDir));
+            resources.put(targetId + ".tap.yml", Workspaces.targetYaml(targetId, targetDir));
+            resources.put(pipelineId + ".tap.yml", """
+                    version: tapstate/v1
+                    kind: pipeline
+                    id: %s
+                    source: %s
+                    settings: { read_mode: snapshot_only }
+                    transforms:
+                      - { id: %s_step, from: [ orders ], type: filter, expr: "op != 'x'" }
+                    serve:
+                      from: %s_step
+                      sync:
+                        - source: %s
+                    """.formatted(pipelineId, sourceId, pipelineId, pipelineId, targetId));
+
+            control.discoverSchema(sourceId, E2eConnectorJar.CONNECTOR_ID, Map.of("uri", sourceDir.toString()));
+            control.apply(resources);
+            control.lifecycle(pipelineId, LifecycleVerb.START);
+
+            Await.until(pipelineId + " to reach COMPLETED",
+                    () -> control.state(pipelineId).filter(PipelineState.COMPLETED::equals).isPresent(),
+                    () -> String.valueOf(control.state(pipelineId)));
+            assertThat(control.pipelineStatus(pipelineId))
+                    .containsEntry("state", "COMPLETED")
+                    .containsEntry("desiredState", "RUNNING");
+
+            control.deleteArtifact(pipelineId, control.contentHash(pipelineId));
+            var completedDelete = Await.answered("the completed DELETE request's own Mongo receipt",
+                    Duration.ofSeconds(5), () -> Optional.ofNullable(READINGS.poll()));
+            requireBudget("completed", completedDelete, PREPARED_MAX_COMMANDS);
             assertThat(control.artifact(pipelineId)).isEmpty();
         } finally { READINGS.clear(); }
     }
