@@ -607,6 +607,13 @@ class MongoCacheSrsStoresIT {
             SystemCollections.SRS_BATCH_CHECKPOINTS.on(f.database).dropIndex(MongoSrsBatchCheckpointStore.TOKEN_INDEX);
             assertThatThrownBy(() -> index.exact(CHAIN, "capture", "last", Set.of("orders"))).isInstanceOf(TapstateException.class);
             assertThat(stores.chains().load(CHAIN).orElseThrow().checkpoint()).isEqualTo(last);
+            assertThat(SystemCollections.SRS_EVENTS.on(f.database)
+                    .deleteOne(new Document("_id", MongoSrsLogStore.key(RING, 2))).getDeletedCount()).isOne();
+            var chains = SystemCollections.SRS_CHAINS.on(f.database);
+            assertThat(chains.updateOne(new Document("_id", CHAIN), new Document("$currentDate",
+                    new Document("checkpointAt", true))).getModifiedCount()).isOne();
+            assertThatThrownBy(() -> stores.chains().statuses(Set.of(CHAIN, "unused-chain")))
+                    .isInstanceOf(TapstateException.class);
         });
     }
 

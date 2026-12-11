@@ -20,6 +20,7 @@ import io.tapstate.spi.store.SrsRetentionPolicy;
 import io.tapstate.spi.store.SrsTableCheckpoint;
 import io.tapstate.spi.store.WorkloadClaimFence;
 import io.tapstate.spi.store.WorkloadClaimType;
+import io.tapstate.spi.store.WorkloadClaimReading;
 import org.bson.Document;
 
 import java.time.Instant;
@@ -124,12 +125,15 @@ public final class MongoSrsChainStore implements SrsChainStore {
         chains.forEach(MongoSrsChainStore::requireName);
         return transaction(session -> {
             var result = new HashMap<String, Status>();
+            var cold = new LinkedHashMap<Document, SrsChainState>();
             for (var row : SystemCollections.SRS_CHAINS.on(database)
                     .find(session, new Document("_id", new Document("$in", chains)))) {
-                var state = readState(session, row, true);
+                var state = decode(row);
+                if (!controlLease.enabled() || !referencesProved(row, controlFingerprint(row))) cold.put(row, state);
                 result.put(state.miningChainId(), new Status(state.captureId(), state.checkpoint() != null,
                         readRetentionPolicy(row).filter(SrsRetentionPolicy::trimOnly).isPresent()));
             }
+            proveStatusReferences(session, cold);
             var missing = new HashSet<>(chains);
             missing.removeAll(result.keySet());
             if (!missing.isEmpty()) {
@@ -143,6 +147,33 @@ public final class MongoSrsChainStore implements SrsChainStore {
             return Map.copyOf(result);
         });
     }
+
+    private void proveStatusReferences(ClientSession session, Map<Document, SrsChainState> cold) {
+        if (cold.isEmpty()) return;
+        var facts = new MongoSrsReadFacts(session, database, scope, true);
+        var checkpoints = new LinkedHashMap<Document, SrsCaptureCheckpoint>();
+        var proofs = new HashMap<Document, StatusProof>();
+        cold.forEach((row, state) -> {
+            checkpoints.put(row, state.checkpoint());
+            if (controlLease.enabled()) proofs.put(row, new StatusProof(
+                    WorkloadClaimDocuments.readCapture(row.get("captureFence", Document.class)), beginReferences()));
+        });
+        facts.prefetchStatusCheckpoints(checkpoints);
+        cold.forEach((row, state) -> validateReferences(session, row, state, true, facts, null, false));
+        if (proofs.isEmpty()) return;
+
+        var keys = proofs.values().stream().map(proof -> proof.fence().key()).distinct().toList();
+        var claims = new MongoWorkloadClaimStore(SystemCollections.CACHE_WORKLOAD_CLAIMS.on(database))
+                .inStrictSession(session).readAllSharingParents(keys);
+        proofs.forEach((row, proof) -> {
+            WorkloadClaimReading claim = claims.get(proof.fence().key());
+            if (claim != null && claim.leased() && proof.fence().equals(WorkloadClaimFence.from(claim.claim()))) {
+                rememberReferences(row, controlFingerprint(row), proof.check(), claim.leaseRemaining().toMillis());
+            }
+        });
+    }
+
+    private record StatusProof(WorkloadClaimFence fence, ReferenceCheck check) {}
 
     @Override public boolean serves(String chain, String captureId, String table) {
         requireName(chain);
@@ -506,10 +537,15 @@ public final class MongoSrsChainStore implements SrsChainStore {
         try{
             var fence=WorkloadClaimDocuments.readCapture(row.get("captureFence",Document.class));
             long remaining=MongoSrsLease.remainingMillis(SystemCollections.CACHE_WORKLOAD_CLAIMS.on(database),session,fence);
-            var lease=check.owner();var published=lease.proved(check.before(),check.started(),remaining);
-            controlProofs.remember(scope,row.getString("_id"),fingerprint,lease,published,check.generation());
+            rememberReferences(row, fingerprint, check, remaining);
         }catch(TapstateException expired){if(expired.code()!=IoError.WORKLOAD_CLAIM_FENCED)throw expired;}
     }
+    private void rememberReferences(Document row, String fingerprint, ReferenceCheck check, long remainingMillis) {
+        var lease = check.owner();
+        var published = lease.proved(check.before(), check.started(), remainingMillis);
+        controlProofs.remember(scope, row.getString("_id"), fingerprint, lease, published, check.generation());
+    }
+
     void invalidateControlProofs(){controlProofs.clear();}
     SrsChainState readState(ClientSession session,Document row,boolean businessChecked){
         if (!controlLease.enabled()) return startupState(session, row, businessChecked);
@@ -561,11 +597,16 @@ public final class MongoSrsChainStore implements SrsChainStore {
 
     private SrsChainState state(ClientSession session, Document row, boolean businessChecked, MongoSrsReadFacts facts, Set<SrsModelKey> provedForPins, boolean batchReferences) {
         SrsChainState state = decode(row);
+        validateReferences(session, row, state, businessChecked, facts, provedForPins, batchReferences);
+        return state;
+    }
+
+    private void validateReferences(ClientSession session, Document row, SrsChainState state, boolean businessChecked,
+            MongoSrsReadFacts facts, Set<SrsModelKey> provedForPins, boolean batchReferences) {
         if (state.checkpoint() != null)
             validateCheckpoint(session, row, state.checkpoint(), null, false, businessChecked, facts, provedForPins, batchReferences);
         if (state.pendingFreshFull() != null)
             models.requireSnapshotReferences(session, Set.copyOf(state.pendingFreshFull().models().values()), facts);
-        return state;
     }
     private Document root(ClientSession session, String chain) {
         return SystemCollections.SRS_CHAINS.on(database).find(session, new Document("_id", chain)).first();

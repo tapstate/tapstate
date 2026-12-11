@@ -510,15 +510,25 @@ class NativeSrsManagementIT {
                 }
             }
             fixture.port().artifacts().saveAll(sources);
-            observeSourceHttpPage(fixture.http(), 6); // Warm all chain proofs before measuring scoped claim reads.
+            observeSourceHttpPage(fixture.http(), 6); // Wait for every capture to publish a checkpoint.
+            var checkpointRows = SystemCollections.SRS_CHAINS.on(fixture.cache());
+            var withCheckpoint = new Document("checkpoint", new Document("$type", "object"));
+            assertThat(checkpointRows.updateMany(withCheckpoint, new Document("$currentDate",
+                    new Document("checkpointAt", true))).getMatchedCount()).isEqualTo(6);
             var small = observeSourceHttpPage(fixture.http(), 1);
-            await().atMost(Duration.ofSeconds(5)).untilAsserted(() ->
-                    assertThat(observeSourceHttpPage(fixture.http(), 6))
-                            .as("scope verification does not add claim finds per capture").isLessThanOrEqualTo(small));
+            assertThat(checkpointRows.updateMany(withCheckpoint, new Document("$currentDate",
+                    new Document("checkpointAt", true))).getMatchedCount()).isEqualTo(6);
+            var full = observeSourceHttpPage(fixture.http(), 6);
+            assertThat(full.collectionCommands().getOrDefault("find:workload_claims", 0))
+                    .as("scope and lease proofs do not add claim finds per capture").isZero();
+            assertThat(small.collectionCommands()).containsEntry("aggregate:srs_chains", 1);
+            assertThat(full.collectionCommands()).containsEntry("aggregate:srs_chains", 1);
+            assertThat(full.started()).as("cold page overhead remains bounded as distinct captures are added")
+                    .isLessThanOrEqualTo(small.started() + 8);
         });
     }
 
-    private int observeSourceHttpPage(RestClient http, int limit) {
+    private CloudReadCommandProbe.Observation observeSourceHttpPage(RestClient http, int limit) {
         var pageType = new ParameterizedTypeReference<List<SrsManagementViews.Source>>() {};
         await().atMost(BOUND).untilAsserted(() -> {
             var page = http.get().uri("/api/srs/sources?limit=" + limit + "&offset=0")
@@ -529,10 +539,9 @@ class NativeSrsManagementIT {
         });
         var commands = sourcePageCommands.get();
         assertThat(commands).isNotNull();
-        int validates = commands.collectionCommands().getOrDefault("find:workload_claims", 0);
         System.out.println("srs-distinct-http-page limit=" + limit + " commands=" + commands.started()
-                + " claimFinds=" + validates + " byCollection=" + commands.collectionCommands());
-        return validates;
+                + " byCollection=" + commands.collectionCommands());
+        return commands;
     }
 
     private FilterRegistrationBean<OncePerRequestFilter> sourcePageProbe() {
