@@ -91,6 +91,7 @@ jobs:
       actions: read
     uses: ./.github/workflows/reactor-regression.yml
     with:
+      max-parallel: ${{ inputs.batch-source && 2 || 256 }}
       artifact-lane: ${{ inputs.batch-source && 'feature' || '' }}
       source-sha: ${{ needs.source.outputs.sha }}
       nightly-lane: feature
@@ -155,6 +156,8 @@ jobs:
     needs: prepare
     uses: ./.github/workflows/cli-native.yml
     with:
+      # Batch peaks at two lanes of (10 connector + 2 reactor), three CLI, two images and one gate.
+      max-parallel: ${{ inputs.batch-source && 3 || 4 }}
       source-sha: ${{ needs.prepare.outputs.source-sha }}
       release-version: ${{ needs.prepare.outputs.version }}
 

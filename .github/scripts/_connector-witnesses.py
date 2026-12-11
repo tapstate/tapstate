@@ -147,6 +147,30 @@ def ledger_check(root, path):
         subprocess.run([str(HERE / 'witness-gate.sh')], cwd=stage, check=True)
 
 
+def feature_balance(root, plan):
+    # Published examples require a single, reused JVM with parallel execution disabled.
+    # Keep the existing default-fork witness isolated. Source admission owns new witnesses.
+    config = shards.read(root / '.github/connector-feature-test-durations.json')
+    hints = config['durations_seconds']
+    for value in hints.values():
+        shards.seconds(value)
+    tests = plan['expected']
+    isolated = set(config['default_fork_classes'])
+    default = [test for test in tests if test['class'] in isolated and 'example' not in test]
+    shards.require({test['class'] for test in default} == isolated, 'unknown Feature default-fork witness')
+    shared = [test for test in tests if test['class'] not in isolated]
+    count = len(plan['shards'])
+    fallback = 180
+    groups = [shards.balance([test], 1, hints, fallback)[0] for test in default]
+    groups += shards.balance(shared, count - len(default), hints, fallback,
+                             seed=lambda test: 'example' in test)
+    for worker, (tests, total) in zip(plan['shards'], groups):
+        worker.update(tests=tests, estimated_seconds=round(total, 3), required_exec=shards.execs(tests))
+    # Includes preparation and report steps. Kept separate from the selection and deadline.
+    plan['job_budget'] = dict(target_seconds=30 * 60, limit_seconds=45 * 60,
+                              estimated_overhead_seconds=210, new_witness_seconds=180)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest='command', required=True)
@@ -185,6 +209,8 @@ def main():
             extra = ['--durations', args.durations] if args.durations else []
             engine('plan', args, '--inventory', source, '--count', str(min(10, len(tests))), '--output', args.output, *extra)
         plan = shards.read(args.output)
+        if args.nightly == 'feature':
+            feature_balance(args.root, plan)
         plan.update(connector_deferrals=deferrals, requires_atlas_fixtures=requires_atlas, connector_input_mode=args.input_mode, nightly_lane=args.nightly, classification=classification)
         shards.write(args.output, plan)
         for name in deferrals['classes']:

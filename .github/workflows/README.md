@@ -205,6 +205,23 @@ set and witness admission must agree; adding unchecked files to a cache is not
 a replacement for building the selected artifacts. For a pinned-artifact
 comparison, choose the `release` connector input policy on a manual Nightly run.
 
+Feature Connector keeps ten workers. The planner reserves the declared default-fork
+classes and balances the remaining witnesses by measured duration, putting at least
+one published example on each reused-JVM worker. Test classes stay whole; published
+specifications run as one unit with both tiers. The duration file uses conservative
+observations from five Nightly batches, including observed lower bounds for truncated
+runs. Add a measured timing after running a new witness in its assigned profile;
+until then the planner budgets 180 seconds. Review default-fork exceptions against
+their fixture or concurrency requirements before changing the declared list.
+
+The Feature matrix includes setup and evidence in its 30-minute daily target and
+45-minute job cap. The planner adds a 210-second allowance to estimated test time
+and reports over-budget workers. The job stops selected tests seven minutes early
+to retain available receipts and reports when the test budget expires. Partial
+coverage still fails admission. A Basic + Feature batch caps its Reactor matrices
+at two workers per lane and its native CLI matrix at three. With ten Connector
+workers per lane, this leaves three concurrent jobs for the image and gate branches.
+
 External managed Atlas acceptance is temporarily deferred under
 [#702](https://github.com/tapstate/tapstate/issues/702). The exact four live classes
 are listed in `.github/connector-witness-deferrals.json`; their unchanged tests
