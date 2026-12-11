@@ -406,7 +406,9 @@ final class MongoCacheHistoryReset {
         }
         var differences = MongoStructureInspection.inspect(target, MongoStructureInspection.namespaces(allowed, required, retention),
                 budget, entries);
-        if (!differences.isEmpty()) throw refused();
+        // Clearing an owned collection uses its _id index. The optional range index serves replay reads.
+        if (differences.stream().anyMatch(difference -> !MongoCacheMetadataStructure.missingSrsRangeIndex(difference)))
+            throw refused();
         if (allowed.contains(SystemCollections.CACHE_CONNECTOR_ARTIFACTS)) {
             var bucket = SystemCollections.CACHE_CONNECTOR_ARTIFACTS.physicalNames();
             if (names.containsKey(bucket.getFirst()) != names.containsKey(bucket.getLast())) throw refused();

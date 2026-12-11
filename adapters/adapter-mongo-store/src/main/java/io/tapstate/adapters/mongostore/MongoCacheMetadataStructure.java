@@ -74,26 +74,54 @@ final class MongoCacheMetadataStructure {
             io.tapstate.spi.store.CacheBusinessScope scope, Runnable active) {
         var table = SystemCollections.SRS_CDC_CAPABILITIES;
         var namespaces = MongoStructureInspection.namespaces(List.of(table), List.of(table), retention);
-        var differences = MongoStructureInspection.inspect(database, namespaces, new MongoReadBudget(Duration.ofSeconds(20)));
+        var budget = new MongoReadBudget(Duration.ofSeconds(20));
+        var observed = StoreIo.call(() -> MongoCollectionMetadata.matching(
+                budget.database(database), List.of(table.collectionName()), true));
+        var differences = MongoStructureInspection.inspect(database, namespaces, budget, observed);
         if (differences.isEmpty()) return;
-        var problem = differences.getFirst().problem();
-        boolean create = problem == MongoStructureInspection.Problem.COLLECTION_MISSING;
-        if (differences.size() != 1 || !(create || problem == MongoStructureInspection.Problem.INDEX_MISSING
-                && table.indexes().getFirst().indexName().equals(differences.getFirst().index())
-                && !differences.getFirst().requiresSupport())) throw unreadable(table.collectionName());
+        var difference = differences.getFirst();
+        boolean create = difference.problem() == MongoStructureInspection.Problem.COLLECTION_MISSING;
+        if (differences.size() != 1 || !(create || missingSrsRangeIndex(difference))) throw unreadable(table.collectionName());
         StoreIo.run(() -> {
             try (var session = client.startSession()) {
                 session.withTransaction(() -> {
                     active.run();
                     new MongoCacheBusinessIdentity(database, scope).admitMetadataWrite(session);
-                    if (create) table.prepareCollectionOn(database, session);
-                    IndexEnsure.createInTransaction(session, table.indexTargetOn(database), table.indexes().getFirst());
+                    if (create) {
+                        table.prepareCollectionOn(database, session);
+                        IndexEnsure.createInTransaction(session, table.indexTargetOn(database), table.indexes().getFirst());
+                    }
                     active.run();
                     return null;
                 }, com.mongodb.TransactionOptions.builder().readConcern(com.mongodb.ReadConcern.LOCAL)
                         .writeConcern(com.mongodb.WriteConcern.MAJORITY.withJournal(true)).build());
+                if (!create) {
+                    active.run();
+                    restoreSrsRangeIndex(session, table, observed.getFirst());
+                }
             }
         });
+    }
+
+    static boolean missingSrsRangeIndex(MongoStructureInspection.Difference difference) {
+        var table = SystemCollections.SRS_CDC_CAPABILITIES;
+        return table.collectionName().equals(difference.collection())
+                && difference.problem() == MongoStructureInspection.Problem.INDEX_MISSING
+                && table.indexes().getFirst().indexName().equals(difference.index()) && !difference.requiresSupport();
+    }
+
+    private void restoreSrsRangeIndex(ClientSession session, SystemCollections table, Document observed) {
+        // MongoDB builds indexes on retained collections outside transactions. Pin this command to
+        // the inspected collection so a concurrent drop or replacement cannot redirect the DDL.
+        var info = observed.toBsonDocument(Document.class, database.getCodecRegistry()).getDocument("info");
+        var uuid = info.getBinary("uuid", null);
+        if (uuid == null) throw unreadable(table.collectionName());
+        var index = table.indexes().getFirst();
+        var command = new Document("createIndexes", table.collectionName()).append("collectionUUID", uuid)
+                .append("indexes", List.of(new Document("key", index.keyDocument()).append("name", index.indexName())))
+                .append("writeConcern", com.mongodb.WriteConcern.MAJORITY.withJournal(true).asDocument());
+        if (database.runCommand(session, command).containsKey("writeConcernError"))
+            throw new com.mongodb.MongoException(64, "evidence index build was not acknowledged by a majority");
     }
 
     void prepareClusterHistoryInTransaction(ClientSession session, Runnable requireActive) {

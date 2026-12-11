@@ -137,7 +137,7 @@ class MongoSrsCdcCapabilitiesTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"view", "capped", "timeseries", "collation", "wrong-index", "collated-index", "healthy"})
+    @ValueSource(strings = {"view", "capped", "timeseries", "collation", "missing-index", "wrong-index", "collated-index", "healthy"})
     void managedInspectionRecognizesIncompatibleEvidenceStorage(String layout) {
         var table = SystemCollections.SRS_CDC_CAPABILITIES;
         var index = table.indexes().getFirst();
@@ -160,11 +160,14 @@ class MongoSrsCdcCapabilitiesTest {
         if (layout.equals("collated-index")) declared.append("collation", new Document("locale", "en"));
         var indexes = mock(ListIndexesIterable.class, RETURNS_SELF);
         when(collection.listIndexes()).thenReturn(indexes);
-        when(indexes.into(any())).thenReturn(new java.util.ArrayList<>(
-                List.of(new Document("name", "_id_").append("key", new Document("_id", 1)), declared)));
+        var catalog = new java.util.ArrayList<>(List.of(new Document("name", "_id_").append("key", new Document("_id", 1))));
+        if (!layout.equals("missing-index")) catalog.add(declared);
+        when(indexes.into(any())).thenReturn(catalog);
         var namespaces = MongoStructureInspection.namespaces(List.of(table), List.of(), java.time.Duration.ofDays(15));
         var differences = MongoStructureInspection.inspect(db, namespaces, new MongoReadBudget(java.time.Duration.ofSeconds(20)));
         assertThat(differences.isEmpty()).isEqualTo(layout.equals("healthy"));
+        assertThat(differences.stream().anyMatch(MongoCacheMetadataStructure::missingSrsRangeIndex))
+                .isEqualTo(layout.equals("missing-index"));
     }
 
     @Test

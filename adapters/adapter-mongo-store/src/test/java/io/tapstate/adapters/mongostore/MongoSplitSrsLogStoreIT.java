@@ -373,6 +373,44 @@ class MongoSplitSrsLogStoreIT {
     }
 
     @Test
+    void preparingAnExistingEvidenceCollectionRestoresTheIndexAndPreservesCoverage() {
+        withCapabilityCache(f -> {
+            f.log().declareCdcCapabilities(RING, 7, f.fence(), fullEvidence());
+            f.log().store(RING, 0, capabilityRecord(1, f.fence()));
+            var table = SystemCollections.SRS_CDC_CAPABILITIES;
+            var collection = table.on(f.database());
+            var grant = collection.find().first();
+            collection.dropIndex(table.indexes().getFirst().indexName());
+            assertThat(f.log().cdcCapabilityRanges(RING, 0, 0)).isEmpty();
+
+            var structure = new MongoCacheMetadataStructure(f.database(), java.time.Duration.ofDays(15));
+            structure.prepareSrsCapabilityStorage(f.client(), CAPABILITY_SCOPE, () -> {});
+            assertThat(f.log().cdcCapabilityRanges(RING, 0, 0)).containsExactly(coverage(0, 0, f.fence(), fullEvidence()));
+            assertThat(collection.find()).containsExactly(grant);
+        });
+    }
+
+    @Test
+    void aReplacedEvidenceCollectionCannotReceiveTheOriginalIndexBuild() {
+        withCapabilityCache(f -> {
+            var table = SystemCollections.SRS_CDC_CAPABILITIES;
+            var collection = table.on(f.database());
+            collection.dropIndex(table.indexes().getFirst().indexName());
+            var replaced = new java.util.concurrent.atomic.AtomicBoolean();
+            var structure = new MongoCacheMetadataStructure(f.database(), java.time.Duration.ofDays(15));
+            Runnable replaceAfterInspection = () -> {
+                if (replaced.compareAndSet(false, true)) {
+                    collection.drop();
+                    f.database().createCollection(table.collectionName());
+                }
+            };
+            assertThatThrownBy(() -> structure.prepareSrsCapabilityStorage(f.client(), CAPABILITY_SCOPE, replaceAfterInspection))
+                    .isInstanceOf(TapstateException.class);
+            assertThat(collection.listIndexes()).extracting(index -> index.getString("name")).containsExactly("_id_");
+        });
+    }
+
+    @Test
     void declaredCoverageSurvivesRestartAndIntersectsTheDurableTrimBoundary() {
         withCapabilityCache(f -> {
             f.log().declareCdcCapabilities(RING, 7, f.fence(), fullEvidence());

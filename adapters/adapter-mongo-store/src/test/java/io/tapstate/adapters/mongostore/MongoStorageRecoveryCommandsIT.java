@@ -250,7 +250,18 @@ class MongoStorageRecoveryCommandsIT {
                 SystemCollections.CACHE_CLUSTER_RECOVERY_QUEUE.on(cacheDb).drop();
                 // A retained CACHE may predate optional CDC evidence; a prepared one includes it in the inventory.
                 var evidence = SystemCollections.SRS_CDC_CAPABILITIES;
-                if (retirementReplyWasLost) evidence.on(cacheDb).drop();
+                if (retirementReplyWasLost) {
+                    evidence.on(cacheDb).drop();
+                } else {
+                    var collection = evidence.on(cacheDb);
+                    var rangeIndex = evidence.indexes().getFirst().indexName();
+                    collection.insertOne(new Document("_id", "old-grant"));
+                    collection.dropIndex(rangeIndex);
+                    collection.createIndex(new Document("wrong", 1), new com.mongodb.client.model.IndexOptions().name(rangeIndex));
+                    assertThatThrownBy(() -> config.inspectClusterHistoryReset(original, cache, selection, active))
+                            .isInstanceOf(TapstateException.class);
+                    collection.dropIndex(rangeIndex);
+                }
                 var verified = config.inspectClusterHistoryReset(original, cache, selection, active);
                 assertThat(verified.historyReset().namespaces().get(cacheDb.getName()).contains(evidence.collectionName()))
                         .isEqualTo(!retirementReplyWasLost);
@@ -285,6 +296,7 @@ class MongoStorageRecoveryCommandsIT {
                 assertThatThrownBy(() -> cache.loadAuthScope(original.authScope())).isInstanceOf(TapstateException.class);
                 config.continueClusterHistoryReset(confirmed, cache, active);
                 assertThat(config.bindings().cachePreparation()).contains(replacement);
+                assertThat(evidence.on(cacheDb).countDocuments()).isZero();
             } finally {
                 configDb.drop();
                 cacheDb.drop();
