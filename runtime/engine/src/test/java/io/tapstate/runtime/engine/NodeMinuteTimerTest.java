@@ -2,7 +2,14 @@ package io.tapstate.runtime.engine;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import com.hazelcast.internal.metrics.MetricDescriptor;
+import com.hazelcast.internal.metrics.MetricsCollectionContext;
+import com.hazelcast.internal.metrics.ProbeLevel;
+import com.hazelcast.internal.metrics.ProbeUnit;
+import com.hazelcast.internal.metrics.impl.MetricDescriptorImpl;
 import java.time.Duration;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicLong;
 import org.junit.jupiter.api.Test;
 
@@ -144,6 +151,70 @@ class NodeMinuteTimerTest {
             assertThat(NodeDurationBuckets.distribution(2, bins.success())).isNotNull();
             assertThat(NodeDurationBuckets.distribution(3, bins.success())).isNull();
         });
+    }
+
+    @Test
+    void keepsIndependentSnapshotArraysForAnOutcomeWithoutSamples() {
+        for (boolean succeeded : new boolean[] {true, false}) {
+            var measured = new NodeMinuteTimer(wallMillis::get, nanoTime::get, NodeMetricReads.Mode.EVENT, true);
+            measured.finishAt(0, 128, 55_001, succeeded, 1, succeeded ? 1 : 0);
+            wallMillis.set(60_001);
+            var first = measured.completedMinutes().getFirst().distribution();
+            var empty = succeeded ? first.failure() : first.success();
+            assertThat(empty).hasSize(NodeDurationBuckets.COUNT).containsOnly(0L);
+            empty[0] = 99;
+            var second = measured.completedMinutes().getFirst().distribution();
+            assertThat(succeeded ? second.failure() : second.success()).containsOnly(0L);
+            wallMillis.set(55_000);
+        }
+    }
+
+    @Test
+    void preservesPublishedCountsCoverageAndNonzeroBucketsForEveryOutcome() {
+        for (int outcomes = 0; outcomes < 4; outcomes++) {
+            var measured = new NodeMinuteTimer(wallMillis::get, nanoTime::get, NodeMetricReads.Mode.EVENT, true);
+            boolean success = (outcomes & 1) != 0;
+            boolean failure = (outcomes & 2) != 0;
+            if (success) measured.finishAt(0, 128, 55_001, true, 1, 1);
+            if (failure) measured.finishAt(0, 256, 55_002, false, 1, 0);
+            wallMillis.set(60_001);
+            var collected = new Collected();
+            measured.collect("map", descriptor(), collected, true);
+            assertThat(collected.values.get(NodeMetricReads.Part.COVERED_FROM.metric)).isEqualTo(55_000L);
+            assertThat(collected.values.get(NodeMetricReads.Part.COVERED_TO.metric)).isEqualTo(60_000L);
+            assertThat(collected.values.get(NodeMetricReads.Part.SUCCEEDED.metric)).isEqualTo(success ? 1L : 0L);
+            assertThat(collected.values.get(NodeMetricReads.Part.FAILED.metric)).isEqualTo(failure ? 1L : 0L);
+            assertThat(collected.values.get(NodeMetricReads.BUCKET_VERSION)).isEqualTo(outcomes == 0 ? null : 1L);
+            assertThat(collected.values.get(NodeMetricReads.SUCCESS_BIN)).isEqualTo(success ? 1L : null);
+            assertThat(collected.values.get(NodeMetricReads.FAILURE_BIN)).isEqualTo(failure ? 1L : null);
+            assertThat(collected.buckets.get(NodeMetricReads.SUCCESS_BIN))
+                    .isEqualTo(success ? Integer.toString(NodeDurationBuckets.bucket(128)) : null);
+            assertThat(collected.buckets.get(NodeMetricReads.FAILURE_BIN))
+                    .isEqualTo(failure ? Integer.toString(NodeDurationBuckets.bucket(256)) : null);
+            wallMillis.set(55_000);
+        }
+    }
+
+    private static MetricDescriptorImpl descriptor() {
+        return new MetricDescriptorImpl(NodeMinuteTimerTest::descriptor);
+    }
+
+    private static final class Collected implements MetricsCollectionContext {
+        private final Map<String, Long> values = new LinkedHashMap<>();
+        private final Map<String, String> buckets = new LinkedHashMap<>();
+
+        @Override public void collect(MetricDescriptor descriptor, String name, ProbeLevel level, ProbeUnit unit, long value) {
+            values.merge(name, value, Long::sum);
+            var tags = new LinkedHashMap<String, String>();
+            descriptor.readTags(tags::put);
+            if (tags.containsKey(NodeMetricReads.BUCKET_INDEX)) buckets.put(name, tags.get(NodeMetricReads.BUCKET_INDEX));
+        }
+        @Override public void collect(MetricDescriptor descriptor, Object source) { throw new AssertionError("Unexpected source"); }
+        @Override public void collect(MetricDescriptor descriptor, String name, ProbeLevel level, ProbeUnit unit, double value) {
+            throw new AssertionError("Unexpected floating-point minute fact");
+        }
+        @Override public void collect(MetricDescriptor descriptor, long value) { throw new AssertionError("Unnamed metric"); }
+        @Override public void collect(MetricDescriptor descriptor, double value) { throw new AssertionError("Unnamed metric"); }
     }
 
     private void elapse(Duration duration) {

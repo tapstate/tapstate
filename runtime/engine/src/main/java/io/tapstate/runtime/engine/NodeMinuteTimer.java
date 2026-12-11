@@ -64,7 +64,7 @@ final class NodeMinuteTimer {
     }
 
     void collect(String logicalNode, MetricDescriptor descriptor, MetricsCollectionContext context, boolean canProveZero) {
-        for (var reading : completedMinutes(canProveZero)) {
+        for (var reading : completedMinutes(canProveZero, false)) {
             var minute = descriptor.copy().withTag(MetricTags.USER, "true")
                     .withTag(NodeMetricReads.NODE, logicalNode)
                     .withTag(NodeMetricReads.MODE, mode.name())
@@ -102,6 +102,7 @@ final class NodeMinuteTimer {
     }
 
     private static void publishBins(MetricDescriptor minute, MetricsCollectionContext context, String metric, long[] counts) {
+        if (counts == null) return;
         for (int index = 0; index < counts.length; index++) {
             if (counts[index] == 0) continue;
             var bucket = minute.copy().withTag(NodeMetricReads.BUCKET_INDEX, Integer.toString(index));
@@ -151,6 +152,11 @@ final class NodeMinuteTimer {
     }
 
     List<Reading> completedMinutes(boolean canProveZero) {
+        // Snapshot callers retain independent arrays; publication only needs nonzero outcome bins.
+        return completedMinutes(canProveZero, true);
+    }
+
+    private List<Reading> completedMinutes(boolean canProveZero, boolean snapshotEmptyBins) {
         long openMinute = Math.floorDiv(wallMillis.getAsLong(), MINUTE_MILLIS);
         long startedMinute = Math.floorDiv(observingSinceMillis, MINUTE_MILLIS);
         long stoppedMinute = Math.floorDiv(observingUntilMillis, MINUTE_MILLIS);
@@ -166,7 +172,8 @@ final class NodeMinuteTimer {
             var slot = slots[Math.floorMod(minute, slots.length)];
             boolean terminalPartial = stopped && minute == stoppedMinute
                     && Math.floorMod(observingUntilMillis, MINUTE_MILLIS) != 0;
-            Reading reading = slot.read(minute, !terminalPartial && canProveZero && minute > openMinute - slots.length);
+            Reading reading = slot.read(minute, !terminalPartial && canProveZero && minute > openMinute - slots.length,
+                    snapshotEmptyBins);
             long coveredTo = terminalPartial ? observingUntilMillis : (minute + 1) * MINUTE_MILLIS;
             if (reading != null && reading.startMillis() < coveredTo) readings.add(reading.withCoverageEnd(coveredTo));
         }
@@ -309,14 +316,15 @@ final class NodeMinuteTimer {
             return true;
         }
 
-        Reading read(long target, boolean canProveZero) {
+        Reading read(long target, boolean canProveZero, boolean snapshotEmptyBins) {
             long stamp = version.tryOptimisticRead();
             if (stamp == 0 || minute > target) return null;
             if (minute < target) {
                 return canProveZero && version.validate(stamp) ? new Reading(target * MINUTE_MILLIS, 0, 0, 0, 0, 0) : null;
             }
             var distribution = successBins == null || successfulInputs == 0 && failedAttempts == 0 ? null
-                    : new BucketReading(successBins.clone(), failureBins.clone());
+                    : new BucketReading(snapshotEmptyBins || successfulInputs != 0 ? successBins.clone() : null,
+                            snapshotEmptyBins || failedAttempts != 0 ? failureBins.clone() : null);
             var reading = new Reading(target * MINUTE_MILLIS, successfulInputs, successfulDurationNanos,
                     outputs, failedAttempts, failedDurationNanos, attemptedInputs, waitCount, waitNanos,
                     successfulRecordInputs, distribution);
