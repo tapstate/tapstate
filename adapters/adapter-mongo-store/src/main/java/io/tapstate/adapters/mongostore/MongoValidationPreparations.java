@@ -215,6 +215,46 @@ final class MongoValidationPreparations {
         return new MongoValidationPreparations(client, database, clusterId, bindings, artifacts, () -> { active.run(); local.run(); });
     }
 
+    /** Collapses unissued validation retirement (no subject and no unfinished tasks) into one CONFIG transaction. */
+    boolean tryFastRetireUnissued(io.tapstate.spi.store.PipelineRetirementPreparation original) {
+        MongoPipelineRetirements.requireOriginalActive(original);
+        return StoreIo.call(() -> {
+            active.run();
+            try (var session = client.startSession()) {
+                return session.withTransaction(() -> {
+                    active.run();
+                    var schema = SystemCollections.SCHEMA_MIGRATIONS.on(database)
+                            .find(session, new Document("_id", "config")).first();
+                    var request = original.request();
+                    String pipeline = request.scope().pipelineId();
+                    if (!MongoValidationSchema.configurationDeclaresValidation(schema)) {
+                        var row = mapping(session, pipeline);
+                        var fact = MongoPipelineRetirementFacts.read(row);
+                        if (!"RETIRING".equals(row.get("phase")) || !request.equals(fact.request())) throw fenced();
+                        return true;
+                    }
+                    var marker = MongoValidationSchema.readyConfiguration(schema);
+                    if (!clusterId.equals(MongoValidationSchema.scope(marker).clusterId())) throw unreadable();
+                    var row = mapping(session, pipeline);
+                    var fact = MongoPipelineRetirementFacts.read(row);
+                    if (!"RETIRING".equals(row.get("phase")) || !request.equals(fact.request())) throw fenced();
+                    var current = state(row, pipeline);
+                    if (current.closingOperationId() == null) throw fenced();
+                    var tasks = SystemCollections.VALIDATION_TASKS.on(database);
+                    if (current.phase() == Phase.CLOSED) {
+                        return tasks.find(session, unfinishedReports(clusterId, pipeline)).limit(1).first() == null;
+                    }
+                    if (current.subject() != null) return false;
+                    if (tasks.find(session, unfinishedReports(clusterId, pipeline)).limit(1).first() != null) return false;
+                    var next = current.change(Phase.CLOSED, null, current.closingOperationId(), current.previous());
+                    replace(session, row, next);
+                    active.run();
+                    return true;
+                }, TRANSACTION);
+            }
+        });
+    }
+
     Closing forRetirement(io.tapstate.spi.store.PipelineRetirementPreparation original) {
         MongoPipelineRetirements.requireOriginalPending(original);
         return transaction(session -> {

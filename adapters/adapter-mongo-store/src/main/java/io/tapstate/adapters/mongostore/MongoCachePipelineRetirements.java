@@ -69,7 +69,9 @@ final class MongoCachePipelineRetirements implements PipelineCacheRetirements {
         requireScope(original.request().scope());
         Objects.requireNonNull(currentNode);
         var receipt = checkpointTransaction(original, session -> retireInTransaction(session, original, currentNode, isolated));
-        MongoCachePipelineObservationStore.reap(database, MongoCachePipelineObservationStore.scopeFilter(original.request().scope()));
+        if (original.request().cache().isPresent()) {
+            MongoCachePipelineObservationStore.reap(database, MongoCachePipelineObservationStore.scopeFilter(original.request().scope()));
+        }
         return receipt;
     }
 
@@ -193,23 +195,39 @@ final class MongoCachePipelineRetirements implements PipelineCacheRetirements {
                 || !Long.valueOf(retired.writeFence()).equals(state.get(RUNTIME_WRITE_FENCE)) || !StateJson.of(PipelineState.STOPPED).equals(state.get("stateJson")))throw rebuild(retired.scope());
         MongoOperatorInventory.requireDeleted(session,database,retired);
     }
-    private void requireAbsent(ClientSession session,PipelineIntentScope scope) {
-        var key=new WorkloadClaimKey(scope.clusterId(),WorkloadClaimType.PIPELINE_ACTUATION,scope.pipelineId());
-        if(SystemCollections.CACHE_WORKLOAD_CLAIMS.on(database).find(session,new Document("_id",MongoWorkloadClaimStore.id(key))).first()!=null
-                || SystemCollections.CACHE_PIPELINE_STATE.on(database).find(session,new Document("_id",scope.pipelineId())).first()!=null
-                || SystemCollections.CACHE_OPERATOR_CLEANUP.on(database).find(session,new Document("_id.pipelineId",scope.pipelineId())).first()!=null
-                || SystemCollections.SRS_CONSUMERS.on(database).find(session,new Document("pipelineId",scope.pipelineId())).first()!=null)throw rebuild(scope);
-        var tables=List.of(SystemCollections.CACHE_NEST_STATE,SystemCollections.CACHE_JOIN_FACTS,SystemCollections.CACHE_JOIN_DIMENSIONS,SystemCollections.CACHE_JOIN_INDEXES,SystemCollections.CACHE_JOIN_WRITERS,SystemCollections.CACHE_AGGREGATE_STATE);
-        for(var table:tables)if(table.on(database).find(session,new Document("_id.placement.scope.pipelineId",scope.pipelineId())).first()!=null)throw rebuild(scope);
-        for(var entry:List.of(Map.entry(SystemCollections.DIRECT_CHANNEL_OFFSETS,"_id.scope.pipelineId"),Map.entry(SystemCollections.DIRECT_BATCHES,"_id.channel.scope.pipelineId"),
-                Map.entry(SystemCollections.CACHE_NEST_SHAPES,"_id.scope.pipelineId"),Map.entry(SystemCollections.CACHE_SINK_PREPARATIONS,"_id.scope.pipelineId"),
-                Map.entry(SystemCollections.CACHE_SNAPSHOT_ORDERS,"_id.pipelineId"),Map.entry(SystemCollections.CACHE_SNAPSHOT_COUNTS,"_id.scope.pipelineId"),
-                Map.entry(SystemCollections.CACHE_PIPELINE_RATE_HISTORY,"scope.pipelineId")))
-            if(entry.getKey().on(database).find(session,new Document(entry.getValue(),scope.pipelineId())).first()!=null)throw rebuild(scope);
-
-        var observations = SystemCollections.CACHE_PIPELINE_OBSERVATION;
-        if (observations.on(database).find(session, MongoCachePipelineObservationStore.scopeFilter(scope))
-                .projection(new Document("_id", 1)).first() != null) throw rebuild(scope);
+    private void requireAbsent(ClientSession session, PipelineIntentScope scope) {
+        var key = new WorkloadClaimKey(scope.clusterId(), WorkloadClaimType.PIPELINE_ACTUATION, scope.pipelineId());
+        var checks = new LinkedHashMap<String, Document>();
+        checks.put(SystemCollections.CACHE_WORKLOAD_CLAIMS.collectionName(), new Document("_id", MongoWorkloadClaimStore.id(key)));
+        checks.put(SystemCollections.CACHE_PIPELINE_STATE.collectionName(), new Document("_id", scope.pipelineId()));
+        checks.put(SystemCollections.CACHE_OPERATOR_CLEANUP.collectionName(), new Document("_id.pipelineId", scope.pipelineId()));
+        checks.put(SystemCollections.SRS_CONSUMERS.collectionName(), new Document("pipelineId", scope.pipelineId()));
+        for (var table : List.of(SystemCollections.CACHE_NEST_STATE, SystemCollections.CACHE_JOIN_FACTS,
+                SystemCollections.CACHE_JOIN_DIMENSIONS, SystemCollections.CACHE_JOIN_INDEXES,
+                SystemCollections.CACHE_JOIN_WRITERS, SystemCollections.CACHE_AGGREGATE_STATE)) {
+            checks.put(table.collectionName(), new Document("_id.placement.scope.pipelineId", scope.pipelineId()));
+        }
+        checks.put(SystemCollections.DIRECT_CHANNEL_OFFSETS.collectionName(), new Document("_id.scope.pipelineId", scope.pipelineId()));
+        checks.put(SystemCollections.DIRECT_BATCHES.collectionName(), new Document("_id.channel.scope.pipelineId", scope.pipelineId()));
+        checks.put(SystemCollections.CACHE_NEST_SHAPES.collectionName(), new Document("_id.scope.pipelineId", scope.pipelineId()));
+        checks.put(SystemCollections.CACHE_SINK_PREPARATIONS.collectionName(), new Document("_id.scope.pipelineId", scope.pipelineId()));
+        checks.put(SystemCollections.CACHE_SNAPSHOT_ORDERS.collectionName(), new Document("_id.pipelineId", scope.pipelineId()));
+        checks.put(SystemCollections.CACHE_SNAPSHOT_COUNTS.collectionName(), new Document("_id.scope.pipelineId", scope.pipelineId()));
+        checks.put(SystemCollections.CACHE_PIPELINE_RATE_HISTORY.collectionName(), new Document("scope.pipelineId", scope.pipelineId()));
+        checks.put(SystemCollections.CACHE_PIPELINE_OBSERVATION.collectionName(), MongoCachePipelineObservationStore.scopeFilter(scope));
+        var stages = new ArrayList<Document>(checks.size() + 2);
+        stages.add(new Document("$match", new Document("_id", "cluster")));
+        stages.add(new Document("$project", new Document("_id", 1)));
+        checks.forEach((collection, filter) -> stages.add(new Document("$lookup", new Document("from", collection)
+                .append("pipeline", List.of(new Document("$match", filter), new Document("$limit", 1),
+                        new Document("$project", new Document("_id", 1))))
+                .append("as", collection))));
+        Document row = SystemCollections.CACHE_IDENTITY.on(database).aggregate(session, stages).first();
+        if (row == null) throw fenced();
+        for (String collection : checks.keySet()) {
+            var found = row.getList(collection, Document.class);
+            if (found != null && !found.isEmpty()) throw rebuild(scope);
+        }
     }
 
     void requireUnpreparedAbsent(PipelineIntentScope scope, Duration rateRetention) {
@@ -243,7 +261,8 @@ final class MongoCachePipelineRetirements implements PipelineCacheRetirements {
         var receipt = (Receipt) candidate;
         boolean present = receipt.retiredState().isPresent();
         var required = present ? COMPLETED_STRUCTURES : RETIRE_STRUCTURES;
-        receipt.owner.readTransaction(receipt.preparation(), required, present, session -> {
+        var kind = present ? MongoStructureProof.Kind.PIPELINE_RETIREMENT_COMPLETED : MongoStructureProof.Kind.PIPELINE_RETIREMENT_WRITE;
+        receipt.owner.readTransaction(receipt.preparation(), required, kind, session -> {
             if (node != null) MongoCachePipelinePreparations.proveNode(session, receipt.owner.database, receipt.owner.business, node);
             if (present) receipt.owner.verifyRetired(session, receipt.retiredState().orElseThrow());
             else receipt.owner.requireAbsent(session, receipt.preparation().request().scope());
@@ -256,12 +275,19 @@ final class MongoCachePipelineRetirements implements PipelineCacheRetirements {
                 () -> writeTransaction(original, action));
     }
     private <T> T writeTransaction(PipelineRetirementPreparation original, Function<ClientSession, T> action) {
-        return executeTransaction(original, () -> verifyStructures(RETIRE_STRUCTURES, MongoRateHistoryStore.DEFAULT_RETENTION),
+        return executeTransaction(original,
+                () -> verifyCachedStructures(RETIRE_STRUCTURES, MongoStructureProof.Kind.PIPELINE_RETIREMENT_WRITE),
                 true, action);
     }
     private <T> T readTransaction(PipelineRetirementPreparation original, List<SystemCollections> required,
             boolean reusableProof, Function<ClientSession, T> action) {
-        return executeTransaction(original, () -> verifyReadStructures(required, reusableProof), false, action);
+        var kind = reusableProof ? MongoStructureProof.Kind.PIPELINE_RETIREMENT_COMPLETED : null;
+        return readTransaction(original, required, kind, action);
+    }
+
+    private <T> T readTransaction(PipelineRetirementPreparation original, List<SystemCollections> required,
+            MongoStructureProof.Kind proofKind, Function<ClientSession, T> action) {
+        return executeTransaction(original, () -> verifyCachedStructures(required, proofKind), false, action);
     }
 
     private <T> T executeTransaction(PipelineRetirementPreparation original, Runnable verifyStructure,
@@ -292,10 +318,9 @@ final class MongoCachePipelineRetirements implements PipelineCacheRetirements {
         });
     }
 
-    private void verifyReadStructures(List<SystemCollections> required, boolean reusableProof) {
-        if (reusableProof && structures != null) {
-            structures.require(MongoStructureProof.Kind.PIPELINE_RETIREMENT_COMPLETED,
-                    () -> verifyStructures(required, MongoRateHistoryStore.DEFAULT_RETENTION));
+    private void verifyCachedStructures(List<SystemCollections> required, MongoStructureProof.Kind proofKind) {
+        if (proofKind != null && structures != null) {
+            structures.require(proofKind, () -> verifyStructures(required, MongoRateHistoryStore.DEFAULT_RETENTION));
             return;
         }
         verifyStructures(required, MongoRateHistoryStore.DEFAULT_RETENTION);

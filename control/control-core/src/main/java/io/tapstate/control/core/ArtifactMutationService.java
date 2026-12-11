@@ -256,10 +256,20 @@ public final class ArtifactMutationService {
 
     /** Shares Artifact guards and reclaim while attributing the whole-Pipeline operation to its own audit verb. */
     void deletePipeline(String principal, String id, String expectedContentHash) {
-        delete(principal, id, expectedContentHash, ControlOperations.PIPELINE_DELETE);
+        delete(principal, id, null, expectedContentHash, ControlOperations.PIPELINE_DELETE);
+    }
+
+    /** Reuses an already-loaded Pipeline resource from PipelineDeletionService to avoid a duplicate CONFIG read. */
+    void deletePipeline(String principal, PipelineResource target, String expectedContentHash) {
+        Objects.requireNonNull(target, "target");
+        delete(principal, target.id(), target, expectedContentHash, ControlOperations.PIPELINE_DELETE);
     }
 
     private void delete(String principal, String id, String expectedContentHash, Operation operation) {
+        delete(principal, id, null, expectedContentHash, operation);
+    }
+
+    private void delete(String principal, String id, Resource preloadedTarget, String expectedContentHash, Operation operation) {
         Objects.requireNonNull(principal, "principal");
         Objects.requireNonNull(id, "id");
         if (expectedContentHash == null) {
@@ -270,8 +280,8 @@ public final class ArtifactMutationService {
         // stored resource to find one of them makes an unrelated document this version cannot parse fail
         // the lookup — so a single unreadable sibling would answer every removal in the store with the
         // same io diagnostic, including the removal of the document that cannot be read.
-        Resource target = store.get(id)
-                .orElseThrow(() -> error(ArtifactError.NOT_FOUND, Map.of("id", id)));
+        Resource target = preloadedTarget != null ? preloadedTarget
+                : store.get(id).orElseThrow(() -> error(ArtifactError.NOT_FOUND, Map.of("id", id)));
         if (target instanceof SourceResource source && source.metadata() != null
                 && "true".equals(source.metadata().labels().get("store"))) {
             throw new TapstateException(ControlError.MALFORMED_REQUEST,

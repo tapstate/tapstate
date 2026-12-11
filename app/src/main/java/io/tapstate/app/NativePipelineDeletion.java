@@ -330,32 +330,42 @@ final class NativePipelineDeletion implements ArtifactMutationService.PipelineDe
             PipelineActuationOwnership.Control control,
             MongoConfigurationDomain.PipelineDeletionSnapshot proofSnap) {
         var scope = ctx.scope();
-        var held = lifecycle.pending(scope, request.operationId()).orElseThrow(NativePipelineDeletion::fenced);
-        if (!held.request().equals(request)) throw fenced();
+        boolean matchedSnapshot = proofSnap != null && proofSnap.retiringRequest().filter(request::equals).isPresent();
+        PipelineRetirementPreparation held = matchedSnapshot ? null
+                : lifecycle.pending(scope, request.operationId()).orElseThrow(NativePipelineDeletion::fenced);
+        if (held != null && !held.request().equals(request)) throw fenced();
+        var previousPreparation = matchedSnapshot ? proofSnap.preparation() : held.previousPreparation();
         // Empty original history never has a CACHE receipt. Prove the held local actuation lease
         // first and only probe CACHE completion when resuming an already-retired deletion or after lease loss.
-        if (ctx.alreadyRetired() && held.request().cache().isPresent() && retirement.completed(held, node.get()).isPresent()) {
-            return;
+        if (ctx.alreadyRetired() && request.cache().isPresent()) {
+            var resolved = held != null ? held
+                    : lifecycle.pending(scope, request.operationId()).orElseThrow(NativePipelineDeletion::fenced);
+            if (!resolved.request().equals(request)) throw fenced();
+            if (retirement.completed(resolved, node.get()).isPresent()) return;
         }
         try {
             control.requireActive();
-            requireRest(scope, held.previousPreparation(), proofSnap, null);
+            requireRest(scope, previousPreparation, proofSnap, null);
         } catch (TapstateException lost) {
-            if (held.request().cache().isEmpty() || ctx.alreadyRetired()
-                    || retirement.completed(held, node.get()).isEmpty()) throw lost;
+            if (request.cache().isEmpty() || ctx.alreadyRetired()) throw lost;
+            var resolved = held != null ? held
+                    : lifecycle.pending(scope, request.operationId()).orElseThrow(NativePipelineDeletion::fenced);
+            if (!resolved.request().equals(request) || retirement.completed(resolved, node.get()).isEmpty()) throw lost;
         }
     }
 
     private PipelineDeletionCoordinator.Isolated isolateForDeletion(ActiveDeletion activeDeletion,
             Runnable proof, PipelineRetirementRequest fixed) {
         if (!fixed.equals(activeDeletion.request())) throw fenced();
-        proof.run();
         var ctx = activeDeletion.ctx();
         Runnable local = () -> { active.run(); activeDeletion.control().requireHeld(); };
-        cancelCapturedRun(activeDeletion.runtime().captured(), ctx.scope(), proof);
         var all = new LinkedHashSet<OperatorRunManifest>(operators.isolate(ctx.scope(), activeDeletion.ceiling(), local));
         activeDeletion.runtime().manifest().ifPresent(all::add);
-        releaseIsolatedOperators(all, ctx.scope(), ctx.alreadyRetired(), proof, local);
+        if (activeDeletion.runtime().captured().isPresent() || !all.isEmpty()) {
+            proof.run();
+            cancelCapturedRun(activeDeletion.runtime().captured(), ctx.scope(), proof);
+            releaseIsolatedOperators(all, ctx.scope(), ctx.alreadyRetired(), proof, local);
+        }
         Runnable retired = () -> verifyRuntimeRetired(activeDeletion, proof, local);
         return new PipelineDeletionCoordinator.Isolated(activeDeletion.isolated(), retired, local,
                 receipt -> verifyIsolatedReceipt(activeDeletion, retired, local, receipt));

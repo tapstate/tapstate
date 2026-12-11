@@ -901,13 +901,35 @@ public final class MongoRequiredNoteStore implements RequiredNoteStore {
             var result = new ArrayList<RequiredNoteRetirement>(entries.size());
             for (var entry : entries) {
                 var fixed = new Retirement(entry.token(), operationId);
-                if (retiredResult(fixed, entry.metadata()) == null) {
-                    checkRetirementToken(session, fixed, entry.metadata());
-                }
-                result.add(newRetirementHandle(fixed));
+                boolean done = retiredResult(fixed, entry.metadata()) != null;
+                java.util.Optional<RequiredNoteOrigin> loadedOrigin = done
+                        ? java.util.Optional.empty()
+                        : java.util.Optional.ofNullable(checkRetirementToken(session, fixed, entry.metadata()));
+                result.add(newPreloadedRetirementHandle(fixed, done, loadedOrigin));
             }
             return List.copyOf(result);
         });
+    }
+
+    @Override
+    public void completeRetirements(List<RequiredNoteRetirement> retirements) {
+        requireOrdinary();
+        Objects.requireNonNull(retirements, "retirements");
+        if (retirements.isEmpty()) return;
+        var owned = new ArrayList<PreloadedRetirementHandle>(retirements.size());
+        for (var item : retirements) {
+            if (item instanceof PreloadedRetirementHandle handle && handle.belongsTo(this)) {
+                owned.add(handle);
+            } else {
+                item.completeAfterVerifiedRelease();
+            }
+        }
+        if (owned.isEmpty()) return;
+        if (owned.size() == 1) {
+            owned.getFirst().completeAfterVerifiedRelease();
+            return;
+        }
+        completePrivateBatch(owned);
     }
     @Override public List<io.tapstate.spi.store.RequiredNoteContext> privateContexts(io.tapstate.spi.store.PipelineIntentScope original,String operationId) {
         var tokens=privateTokens(original,operationId);
@@ -1123,13 +1145,56 @@ public final class MongoRequiredNoteStore implements RequiredNoteStore {
         Document cluster = identity.find(session, new Document("_id", "cluster")).first();
         Document operator = operatorRow != null ? operatorRow
                 : operators.find(session, new Document("_id", request.scope().pipelineId())).first();
+        if (tokens.size() == 1) {
+            requireRetiredSingleScope(session, request.operationId(), tokens.getFirst(), cluster, operator);
+            return;
+        }
+        requireRetiredScopesBatch(session, request.operationId(), tokens, cluster, operator);
+    }
+
+    private void requireRetiredSingleScope(ClientSession session, String operationId, RequiredNoteScope token,
+            Document cluster, Document operator) {
+        var fixed = new Retirement(token, operationId);
+        checkRetiringOwner(session, fixed, false, cluster, operator);
+        var metadata = scopes.find(session, byScope(token.owner())).first();
+        if (retiredResult(fixed, metadata) == null || !Long.valueOf(0).equals(metadata.get("originGeneration"))
+                || !incoming(session, token.owner(), metadata).isEmpty() || origins.find(session, byScope(token.owner())).first() != null
+                || notes.find(session, new Document("_id.bindingVersion", token.owner().bindingVersion())
+                        .append("_id.namespace", token.owner().namespace())).first() != null) {
+            throw unavailable();
+        }
+    }
+
+    private void requireRetiredScopesBatch(ClientSession session, String operationId, List<RequiredNoteScope> tokens,
+            Document cluster, Document operator) {
+        var ids = new ArrayList<Document>(tokens.size());
+        var namespaces = new ArrayList<String>(tokens.size());
+        long bindingVersion = tokens.getFirst().owner().bindingVersion();
         for (var token : tokens) {
-            var fixed = new Retirement(token, request.operationId());
-            checkRetiringOwner(session, fixed, false, cluster, operator);
-            var metadata = scopes.find(session, byScope(token.owner())).first();
-            if (retiredResult(fixed, metadata) == null || !Long.valueOf(0).equals(metadata.get("originGeneration"))
-                    || !incoming(session, token.owner(), metadata).isEmpty() || origins.find(session, byScope(token.owner())).first() != null
-                    || notes.find(session, new Document("_id.bindingVersion", token.owner().bindingVersion()).append("_id.namespace", token.owner().namespace())).first() != null) throw unavailable();
+            checkRetiringOwner(session, new Retirement(token, operationId), false, cluster, operator);
+            ids.add(scopeId(token.owner()));
+            namespaces.add(token.owner().namespace());
+        }
+        var byId = new java.util.HashMap<Document, Document>(tokens.size());
+        for (var row : scopes.find(session, new Document("_id", new Document("$in", ids)))) {
+            byId.put(row.get("_id", Document.class), row);
+        }
+        for (var token : tokens) {
+            var metadata = byId.get(scopeId(token.owner()));
+            if (retiredResult(new Retirement(token, operationId), metadata) == null
+                    || !Long.valueOf(0).equals(metadata.get("originGeneration"))
+                    || carryCount(metadata, "incomingCarries") != 0L) {
+                throw unavailable();
+            }
+        }
+        var namespaceIn = new Document("$in", namespaces);
+        if (carryRows.find(session, new Document("_id.sourceBindingVersion", bindingVersion)
+                        .append("_id.sourceNamespace", namespaceIn)).projection(new Document("_id", 1)).first() != null
+                || origins.find(session, new Document("_id", new Document("$in", ids)))
+                        .projection(new Document("_id", 1)).first() != null
+                || notes.find(session, new Document("_id.bindingVersion", bindingVersion)
+                        .append("_id.namespace", namespaceIn)).projection(new Document("_id", 1)).first() != null) {
+            throw unavailable();
         }
     }
 
@@ -1183,9 +1248,88 @@ public final class MongoRequiredNoteStore implements RequiredNoteStore {
         };
     }
 
+    private RequiredNoteRetirement newPreloadedRetirementHandle(Retirement fixed, boolean initialCompleted,
+            java.util.Optional<RequiredNoteOrigin> initialOrigin) {
+        var view = new MongoRequiredNoteStore(this, () -> {}, fixed);
+        return new PreloadedRetirementHandle(this, fixed, view, initialCompleted, initialOrigin);
+    }
+
+    private static final class PreloadedRetirementHandle implements RequiredNoteRetirement {
+        private final MongoRequiredNoteStore ownerStore;
+        private final Retirement fixed;
+        private final MongoRequiredNoteStore view;
+        private final java.util.concurrent.atomic.AtomicBoolean done;
+        private final java.util.Optional<RequiredNoteOrigin> preloadedOrigin;
+
+        PreloadedRetirementHandle(MongoRequiredNoteStore ownerStore, Retirement fixed, MongoRequiredNoteStore view,
+                boolean initialCompleted, java.util.Optional<RequiredNoteOrigin> preloadedOrigin) {
+            this.ownerStore = ownerStore;
+            this.fixed = fixed;
+            this.view = view;
+            this.done = new java.util.concurrent.atomic.AtomicBoolean(initialCompleted);
+            this.preloadedOrigin = preloadedOrigin;
+        }
+
+        boolean belongsTo(MongoRequiredNoteStore candidate) {
+            return ownerStore.client == candidate.client && ownerStore.database.getName().equals(candidate.database.getName());
+        }
+
+        Retirement retirement() { return fixed; }
+
+        void markCompleted() { done.set(true); }
+
+        @Override public boolean completed() { return done.get(); }
+        @Override public RequiredNoteScope scope() { return fixed.scope(); }
+        @Override public String operationId() { return fixed.operationId(); }
+        @Override public RequiredNoteStore notes() { return view; }
+        @Override public java.util.Optional<RequiredNoteOrigin> origin() { return preloadedOrigin; }
+        @Override public RequiredNoteScope completeAfterVerifiedRelease() {
+            var next = ownerStore.completePrivate(fixed);
+            done.set(true);
+            return next;
+        }
+    }
+
+    private void completePrivateBatch(List<PreloadedRetirementHandle> handles) {
+        transactionWithInspection(session -> {
+            cipherForWrite(session);
+            var firstFixed = handles.getFirst().retirement();
+            var firstOwner = firstFixed.scope().owner();
+            Document cluster = identity.find(session, new Document("_id", "cluster")).first();
+            Document operator = operators.find(session, new Document("_id", firstOwner.ownerId())).first();
+            var ids = new ArrayList<Document>(handles.size());
+            for (var handle : handles) {
+                ids.add(scopeId(handle.retirement().scope().owner()));
+            }
+            var metadataById = new java.util.HashMap<Document, Document>(handles.size());
+            for (var row : scopes.find(session, new Document("_id", new Document("$in", ids)))) {
+                metadataById.put(row.get("_id", Document.class), row);
+            }
+            boolean fencedOwner = false;
+            for (var handle : handles) {
+                var fixed = handle.retirement();
+                var original = fixed.scope();
+                Document metadata = metadataById.get(scopeId(original.owner()));
+                checkRetiringOwner(session, fixed, false, cluster, operator);
+                if (retiredResult(fixed, metadata) != null) continue;
+                checkRetirementToken(session, fixed, metadata);
+                if (!fencedOwner) {
+                    checkRetiringOwner(session, fixed, true, cluster, operator);
+                    fencedOwner = true;
+                }
+                retireScopeDocumentInTransaction(session, fixed, metadata);
+            }
+            return null;
+        });
+        for (var handle : handles) {
+            handle.markCompleted();
+        }
+    }
+
     /** The completed result is checked before trying to reuse the now-retired private token. */
     private RequiredNoteScope completePrivate(Retirement fixed) {
         return transactionWithInspection(session -> {
+            cipherForWrite(session);
             var owner = fixed.scope().owner();
             Document cluster = identity.find(session, new Document("_id", "cluster")).first();
             Document operator = operators.find(session, new Document("_id", owner.ownerId())).first();
@@ -1195,22 +1339,30 @@ public final class MongoRequiredNoteStore implements RequiredNoteStore {
             RequiredNoteScope completed = retiredResult(fixed, metadata);
             if (completed != null) return completed;
             checkRetirementToken(session, fixed, metadata);
-            if (original.generation() >= Long.MAX_VALUE - 1) throw unreadable("generation");
-            cipherForWrite(session); checkRetiringOwner(session, fixed, true, cluster, operator);
-            verifyPhysicalScope(session, original, true);
-            long next = original.generation() + 1;
-            Document result = new Document("operationId", fixed.operationId())
-                    .append("stateGeneration", original.owner().stateGeneration())
-                    .append("fromGeneration", original.generation()).append("toGeneration", next);
-            Document low = notePrefix(original.owner(), Long.MIN_VALUE).append("key", new MinKey());
-            Document high = notePrefix(original.owner(), next).append("key", new MinKey());
-            notes.deleteMany(session, new Document("_id", new Document("$gte", low).append("$lt", high)));
-            origins.deleteOne(session, byScope(original.owner()).append("generation", original.generation()));
-            if (scopes.updateOne(session, byScope(original.owner()).append("generation", original.generation()),
-                    new Document("$set", new Document("generation", next).append("originGeneration", 0L)
-                            .append("lastRetirement", result))).getMatchedCount() != 1) throw unavailable();
-            return new RequiredNoteScope(original.owner(), next);
+            checkRetiringOwner(session, fixed, true, cluster, operator);
+            return retireScopeDocumentInTransaction(session, fixed, metadata);
         });
+    }
+
+    private RequiredNoteScope retireScopeDocumentInTransaction(ClientSession session, Retirement fixed, Document metadata) {
+        var original = fixed.scope();
+        if (original.generation() >= Long.MAX_VALUE - 1) throw unreadable("generation");
+        RequiredNoteScope observed = scopeOf(original.owner(), metadata);
+        if (observed.generation() != original.generation()) throw unavailable();
+        if (metadata.getLong("writeFence") >= Long.MAX_VALUE - 1) throw unreadable("writeFence");
+        long next = original.generation() + 1;
+        Document result = new Document(OPERATION_ID, fixed.operationId())
+                .append("stateGeneration", original.owner().stateGeneration())
+                .append(FROM_GENERATION, original.generation()).append("toGeneration", next);
+        Document low = notePrefix(original.owner(), Long.MIN_VALUE).append("key", new MinKey());
+        Document high = notePrefix(original.owner(), next).append("key", new MinKey());
+        notes.deleteMany(session, new Document("_id", new Document("$gte", low).append("$lt", high)));
+        origins.deleteOne(session, byScope(original.owner()).append("generation", original.generation()));
+        if (scopes.updateOne(session, byScope(original.owner()).append("generation", original.generation()),
+                new Document("$set", new Document("generation", next).append("originGeneration", 0L)
+                        .append("lastRetirement", result))
+                        .append("$inc", new Document("writeFence", 1L))).getMatchedCount() != 1) throw unavailable();
+        return new RequiredNoteScope(original.owner(), next);
     }
 
     private RequiredNoteScope retiredResult(Retirement fixed, Document metadata) {
@@ -1229,7 +1381,7 @@ public final class MongoRequiredNoteStore implements RequiredNoteStore {
         checkRetirementToken(session, fixed, null);
     }
 
-    private void checkRetirementToken(ClientSession session, Retirement fixed, Document loadedMetadata) {
+    private RequiredNoteOrigin checkRetirementToken(ClientSession session, Retirement fixed, Document loadedMetadata) {
         Document metadata = loadedMetadata != null ? loadedMetadata : scopes.find(session, byScope(fixed.scope().owner())).first();
         if (!fixed.scope().equals(scopeOf(fixed.scope().owner(), metadata))) throw unavailable();
         if (fixed.scope().owner().kind() == RequiredNoteOwner.Kind.PIPELINE
@@ -1238,6 +1390,7 @@ public final class MongoRequiredNoteStore implements RequiredNoteStore {
         if (origin == null && notes.find(session, new Document("_id.bindingVersion", fixed.scope().owner().bindingVersion())
                 .append("_id.namespace", fixed.scope().owner().namespace())).projection(new Document("_id", 1)).first() != null)
             throw unavailable();
+        return origin;
     }
 
     /** Every retirement mutation, including GLOBAL writes, competes with completion on this exact row. */

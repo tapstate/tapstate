@@ -20,6 +20,7 @@ final class PipelinePrivateNoteRetirement {
     @FunctionalInterface interface Release {
         Optional<TapstateException> run(RequiredNoteRetirement original,CaptureConfig config,
                 PipelineNode.Purpose purpose,String clusterId,Runnable requireOriginal);
+        default boolean mayHaveExternalRelease(RequiredNoteOrigin origin) { return true; }
         default boolean privatePostgres(RequiredNoteRetirement original,CaptureConfig config,String clusterId,Runnable guard) {
             Object policy=config.settings().get("autoClearSlot");
             if(Boolean.FALSE.equals(policy) || "false".equalsIgnoreCase(String.valueOf(policy)))return false;
@@ -38,6 +39,9 @@ final class PipelinePrivateNoteRetirement {
     private static Release pdkRelease(ConnectorProvisioner connectors) {
         Objects.requireNonNull(connectors);
         return new Release() {
+            @Override public boolean mayHaveExternalRelease(RequiredNoteOrigin origin) {
+                return !PdkCapturePort.knownWithoutExternalRelease(origin.connectorId(), origin.artifactHash());
+            }
             @Override public Optional<TapstateException> run(RequiredNoteRetirement retirement,CaptureConfig config,
                     PipelineNode.Purpose purpose,String clusterId,Runnable guard) {
                 return port(retirement,config,purpose,clusterId,guard).release(config,purpose);
@@ -168,15 +172,53 @@ final class PipelinePrivateNoteRetirement {
         operations.requirePending(original);guard.run();
     }
     /** Deletion has its own original lifecycle authority; a cache-only full never enters this path. */
-    void delete(PipelineRetirementPreparation original,PipelineRetirements lifecycle,Runnable guard,Runnable local) {
-        Objects.requireNonNull(original);Objects.requireNonNull(lifecycle);Objects.requireNonNull(guard);Objects.requireNonNull(local);
-        guard.run();var request=original.request();
-        var pending=notes.guardedBy(local).retirements(request.scope(),request.operationId());
-        if(pending.isEmpty())return;
-        for(var retirement:pending) {
-            lifecycle.requirePending(original);releaseOne(request.scope().clusterId(),retirement,guard,local);
+    void delete(PipelineRetirementPreparation original, PipelineRetirements lifecycle, Runnable guard, Runnable local) {
+        Objects.requireNonNull(original);
+        Objects.requireNonNull(lifecycle);
+        Objects.requireNonNull(guard);
+        Objects.requireNonNull(local);
+        guard.run();
+        var request = original.request();
+        var pending = notes.guardedBy(local).retirements(request.scope(), request.operationId());
+        if (pending.isEmpty()) return;
+        var deferredNoRelease = new java.util.ArrayList<RequiredNoteRetirement>();
+        boolean checkedReceiptAfterList = false;
+        for (var retirement : pending) {
+            if (retirement.completed()) continue;
+            var origin = retirement.origin();
+            if (origin.isPresent() && release.mayHaveExternalRelease(origin.orElseThrow())) {
+                if (!checkedReceiptAfterList) {
+                    guard.run();
+                    checkedReceiptAfterList = true;
+                }
+                lifecycle.requirePending(original);
+                releaseExternal(request.scope().clusterId(), retirement, origin.orElseThrow(), local);
+                guard.run();
+                retirement.completeAfterVerifiedRelease();
+            } else {
+                deferredNoRelease.add(retirement);
+            }
         }
-        lifecycle.requirePending(original);guard.run();
+        if (deferredNoRelease.isEmpty()) return;
+        if (!checkedReceiptAfterList) {
+            guard.run();
+        }
+        if (deferredNoRelease.size() == 1) {
+            deferredNoRelease.getFirst().completeAfterVerifiedRelease();
+        } else {
+            notes.guardedBy(local).completeRetirements(deferredNoRelease);
+        }
+    }
+
+    private void releaseExternal(String clusterId, RequiredNoteRetirement retirement,
+            RequiredNoteOrigin origin, Runnable local) {
+        var owner = retirement.scope().owner();
+        var purpose = java.util.Arrays.stream(PipelineNode.Purpose.values())
+                .filter(owner::hasPurpose).findFirst().orElseThrow(PipelinePrivateNoteRetirement::unavailable);
+        String prefix = "pdk.state." + owner.ownerId() + "." + purpose.segment() + ".";
+        var config = new CaptureConfig(origin.connectorId(), Map.of(), List.of(),
+                new PipelineNode(owner.ownerId(), owner.namespace().substring(prefix.length())));
+        release.run(retirement, config, purpose, clusterId, local).ifPresent(failure -> { throw failure; });
     }
 
     private void releaseOne(String clusterId,RequiredNoteRetirement retirement,Runnable guard) {

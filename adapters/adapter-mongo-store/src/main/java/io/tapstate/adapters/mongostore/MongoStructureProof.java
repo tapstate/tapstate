@@ -7,7 +7,7 @@ import java.util.function.LongSupplier;
 
 /** Physical metadata only; live identity, claim and transaction fences are never cached here. */
 final class MongoStructureProof {
-    enum Kind { SRS, SRS_RUNTIME, SRS_CONTROL_SNAPSHOT, SRS_CONTROL_READINESS, SRS_RECLAIM_REFERENCES, CLAIMS, PIPELINE_STATE, OBSERVATION, UNPREPARED_VALIDATION, PIPELINE_RETIREMENT_COMPLETED }
+    enum Kind { SRS, SRS_RUNTIME, SRS_CONTROL_SNAPSHOT, SRS_CONTROL_READINESS, SRS_RECLAIM_REFERENCES, CLAIMS, PIPELINE_STATE, OBSERVATION, UNPREPARED_VALIDATION, PIPELINE_RETIREMENT_COMPLETED, PIPELINE_RETIREMENT_WRITE }
     interface Check extends Runnable { void invalidate(); long remainingNanos(); default long generation() { return 0L; } }
     record Verdict(boolean eligible, long deadlineNanos) {}
     private static final long VALID_NANOS = TimeUnit.SECONDS.toNanos(10);

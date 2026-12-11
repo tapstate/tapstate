@@ -1425,7 +1425,16 @@ public final class MongoConfigurationDomain implements AutoCloseable {
             PipelineStateMapping mapping,
             PipelinePreparation preparation,
             Optional<PipelineIntentSnapshot> intent,
-            Optional<io.tapstate.core.model.Resource> artifact) {}
+            Optional<io.tapstate.core.model.Resource> artifact,
+            Optional<io.tapstate.spi.store.PipelineRetirementRequest> retiringRequest) {
+        public PipelineDeletionSnapshot(
+                PipelineStateMapping mapping,
+                PipelinePreparation preparation,
+                Optional<PipelineIntentSnapshot> intent,
+                Optional<io.tapstate.core.model.Resource> artifact) {
+            this(mapping, preparation, intent, artifact, Optional.empty());
+        }
+    }
 
     public PipelineDeletionSnapshot pipelineDeletionSnapshot(String pipelineId, boolean includeArtifact) {
         Objects.requireNonNull(pipelineId, "pipelineId");
@@ -1450,7 +1459,10 @@ public final class MongoConfigurationDomain implements AutoCloseable {
                     var artifact = includeArtifact
                             ? artifacts.getPipelineInTransaction(session, pipelineId, pipelineRow)
                             : Optional.<io.tapstate.core.model.Resource>empty();
-                    return new PipelineDeletionSnapshot(mapping, preparation, intent, artifact);
+                    var retiringRequest = mapping.phase() == PipelineStateMapping.Phase.RETIRING && mappingRow != null
+                            ? Optional.of(MongoPipelineRetirementFacts.read(mappingRow).request())
+                            : Optional.<io.tapstate.spi.store.PipelineRetirementRequest>empty();
+                    return new PipelineDeletionSnapshot(mapping, preparation, intent, artifact, retiringRequest);
                 }, options);
             }
         });
@@ -2509,13 +2521,17 @@ public final class MongoConfigurationDomain implements AutoCloseable {
     public boolean retireValidation(io.tapstate.spi.store.PipelineRetirementPreparation original, MongoCacheDomain cache,
             io.tapstate.spi.store.WorkloadClaimFence node, Runnable local) {
         Objects.requireNonNull(local).run(); requireOpen();
+        var preparation = validationPreparations().guardedBy(local);
+        if (preparation.tryFastRetireUnissued(original)) {
+            return true;
+        }
         boolean enabled = StoreIo.call(() -> {
             var schema = SystemCollections.SCHEMA_MIGRATIONS.on(connection.database()).find(new Document("_id", "config")).first();
             if (!MongoValidationSchema.configurationHasValidation(connection.database(), schema)) return false;
             MongoValidationSchema.requireReady(connection.database(), true); return true;
         });
         if (!enabled) { MongoPipelineRetirements.requireOriginalPending(original); return true; }
-        var preparation = validationPreparations().guardedBy(local); var closing = preparation.forRetirement(original);
+        var closing = preparation.forRetirement(original);
         if (!preparation.closeReports(closing, 20)) return false;
         preparation.requireReportsClosed(closing); var state = closing.requireCurrent();
         if (state.phase() == MongoValidationPreparationFacts.Phase.CLOSED) return true;

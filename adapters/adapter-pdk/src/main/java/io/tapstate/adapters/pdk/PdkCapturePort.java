@@ -969,6 +969,17 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
         throw new IllegalStateException("the PostgreSQL slot policy was not coerced");
     }
 
+    private static final java.util.concurrent.ConcurrentHashMap<String, Boolean> RELEASE_CAPABILITY_CACHE =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
+    /** Returns true only when this exact connector artifact was already proven to have no external release hook. */
+    public static boolean knownWithoutExternalRelease(String connectorId, String artifactHash) {
+        if (connectorId == null || artifactHash == null || artifactHash.isBlank()) {
+            return false;
+        }
+        return Boolean.FALSE.equals(RELEASE_CAPABILITY_CACHE.get(connectorId + "\0" + artifactHash));
+    }
+
     /** Verifies the exact original private slot before its necessary notes can be retired. */
     public Optional<TapstateException> releasePrivatePostgresSlot(CaptureConfig config) {
         if(!config.connectorId().equals("postgres") || config.sharedNotes()!=null || noteScopes==null)
@@ -1016,23 +1027,12 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
                 PdkConnector connector = PdkConnector.open(connectorId, reference, settings, config.node(), notes,
                         config.sharedNotes(), connectorScopes, purpose);
                 try {
-                    Object savedSlot=verifyPrivateSlot?connector.context().getStateMap().get("tapdata_pg_slot"):null;
-                    if(verifyPrivateSlot && (!(savedSlot instanceof String slot) || slot.isBlank()))
-                        throw new IllegalStateException("the original PostgreSQL slot is not recorded");
-                    List<String> names = namedOnTheSource(connector);
-                    named.set(names);
                     ReleaseExternalFunction release = connector.functions().getReleaseExternalFunction();
-                    if (release != null) {
-                        LOG.info("connector {} is letting go of what it set up on its source to read changes ({})",
-                                connectorId,
-                                names.isEmpty() ? "nothing its notes name" : String.join(", ", names));
-                        connector.underLoader(() -> {
-                            if (releaseScopes != null) releaseScopes.requireActive();
-                            release.release(connector.context());
-                            return null;
-                        });
+                    recordReleaseCapability(connectorId, reference, release != null);
+                    if (verifyPrivateSlot || release != null) {
+                        runConnectorRelease(connectorId, reference, settings, config, connectorScopes,
+                                releaseScopes, connector, release, verifyPrivateSlot, named);
                     }
-                    if(verifyPrivateSlot)verifyPrivateSlotAbsent(connectorId,reference,settings,config,connectorScopes,(String)savedSlot);
                 } finally {
                     connector.stopQuietly();
                     connector.close();
@@ -1076,6 +1076,36 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
                         "resources", left == null ? "whatever its notes name, which could not be read"
                                 : left.isEmpty() ? "nothing its notes name" : String.join(", ", left)),
                 failure));
+    }
+
+    private static void recordReleaseCapability(String connectorId, ConnectorRef reference, boolean hasRelease) {
+        if (reference != null && reference.contentHash() != null && !reference.contentHash().isBlank()) {
+            RELEASE_CAPABILITY_CACHE.put(connectorId + "\0" + reference.contentHash(), hasRelease);
+        }
+    }
+
+    private static void runConnectorRelease(String connectorId, ConnectorRef reference, Map<String, Object> settings,
+            CaptureConfig config, ConnectorNoteScopes connectorScopes, ConnectorNoteScopes releaseScopes,
+            PdkConnector connector, ReleaseExternalFunction release, boolean verifyPrivateSlot,
+            AtomicReference<List<String>> named) throws Throwable {
+        Object savedSlot = verifyPrivateSlot ? connector.context().getStateMap().get("tapdata_pg_slot") : null;
+        if (verifyPrivateSlot && (!(savedSlot instanceof String slot) || slot.isBlank())) {
+            throw new IllegalStateException("the original PostgreSQL slot is not recorded");
+        }
+        List<String> names = namedOnTheSource(connector);
+        named.set(names);
+        if (release != null) {
+            LOG.info("connector {} is letting go of what it set up on its source to read changes ({})",
+                    connectorId, names.isEmpty() ? "nothing its notes name" : String.join(", ", names));
+            connector.underLoader(() -> {
+                if (releaseScopes != null) releaseScopes.requireActive();
+                release.release(connector.context());
+                return null;
+            });
+        }
+        if (verifyPrivateSlot) {
+            verifyPrivateSlotAbsent(connectorId, reference, settings, config, connectorScopes, (String) savedSlot);
+        }
     }
 
     private static void verifyPrivateSlotAbsent(String connectorId,ConnectorRef reference,Map<String,Object> settings,
