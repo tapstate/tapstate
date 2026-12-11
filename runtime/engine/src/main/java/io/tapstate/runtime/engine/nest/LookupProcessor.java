@@ -75,6 +75,7 @@ final class LookupProcessor extends AbstractProcessor implements Staged {
     static final int DEPARTED_REGISTRATIONS = 2;
 
     private final NestLookup lookup;
+    private final NestBinding.ReplicaLookup replica;
     private final NestStore<Map<String, Object>> store;
     private final NestStore<Set<Object>> references;
     private final long referrersAllowed;
@@ -89,6 +90,13 @@ final class LookupProcessor extends AbstractProcessor implements Staged {
 
     LookupProcessor(NestLookup lookup, NestStore<Map<String, Object>> store,
             NestStore<Set<Object>> references, long referrersAllowed, LevelBounds bounds) {
+        this(lookup, store, references, referrersAllowed, bounds, null);
+    }
+
+    LookupProcessor(NestLookup lookup, NestStore<Map<String, Object>> store,
+            NestStore<Set<Object>> references, long referrersAllowed, LevelBounds bounds,
+            NestBinding.ReplicaLookup replica) {
+        this.replica = replica;
         this.lookup = Objects.requireNonNull(lookup, "lookup");
         this.store = Objects.requireNonNull(store, "store");
         this.references = Objects.requireNonNull(references, "references");
@@ -257,6 +265,7 @@ final class LookupProcessor extends AbstractProcessor implements Staged {
                 // one entry every row lacking that column overwrites and every such edit wakes.
                 continue;
             }
+            if (replica != null) replica.await(arrival.event());
             states.put(arrival.key(), NestKeys.isDeletion(arrival.event())
                     ? NestLookup.gone() : NestKeys.rowOf(arrival.event()));
         }
@@ -609,6 +618,7 @@ final class LookupProcessor extends AbstractProcessor implements Staged {
         Map<String, Object> filed = store.load(left);
         // Different source rows can share an alternative value. Only remove its current owner.
         if (lookup.alternative() && (filed == null || filed.isEmpty() || !sameRow(filed, was))) return;
+        if (replica != null) replica.await(event);
         boolean firstFiling = filed == null;
         store.save(left, NestLookup.gone(), firstFiling);
         wake(left, event, firstFiling);

@@ -99,6 +99,7 @@ import io.tapstate.spi.store.SourceModel;
 import io.tapstate.spi.store.SourceTable;
 import io.tapstate.spi.store.SrsConsumerId;
 import io.tapstate.spi.store.SrsMeta;
+import io.tapstate.spi.store.SrsReplicaSettingsStore;
 import io.tapstate.spi.store.StartLoad;
 import io.tapstate.spi.store.StorePort;
 import io.tapstate.spi.capture.FieldSchema;
@@ -3670,6 +3671,8 @@ final class StoreBackedDagSource implements DagSource {
                 && pipeline.serve() instanceof ServeBlock.Inline serve
                 && serve.sync() != null && serve.sync().size() == 1 && serve.sync().getFirst().rename() == null
                 ? serve.sync().getFirst() : null;
+        var replicaLookups = nestReplicaLookups(nests, stepsById, captureBindings, sourceVertices,
+                ref -> upstreams(ref, sourceKeyByTable, sourceKeysById, sourceVertices, stepIds));
         var boundCopy = plainCopy == null ? null : sinkWriter(pipeline, plainCopy, targets, serveStreams,
                 sourceIdByTable, freshFullLoad, fence, targetPreparations, targetGuard, verified);
         var pdk = boundCopy instanceof PdkSinkWriterFactory factory ? factory : null;
@@ -3695,11 +3698,56 @@ final class StoreBackedDagSource implements DagSource {
                                 new ScopedSrsReplayFloorFactory(scopedSources,scopedDirect),
                                 new ScopedNestStateLedger(operators.pass(),operators.defaultDatabase(),operators.coordinates().nestDatabases(),originalOperators.claim()),
                                 nestSettings,NestClock.SYSTEM)
-                                .withCompiledSteps(pipeline.id(), nests)).withSnapshotEpochs(snapshotEpochs),
+                                .withCompiledSteps(pipeline.id(), nests)).withSnapshotEpochs(snapshotEpochs).withReplicaLookups(replicaLookups),
                 joinBinding(compiledJoins, manifest == null ? JoinStoresBinding.onTheCluster() : JoinStoresBinding.onTheCluster(manifest),
                         manifest != null && manifest.executionIdentity() instanceof ExecutionFence scoped && scoped.scope() != null
                                 ? scoped.scope().stateGeneration() : 0))
                 .withAggregate(aggregateBinding);
+    }
+
+    private NestBinding.ReplicaLookups nestReplicaLookups(Map<String, NestBinding.CompiledStep> nests,
+            Map<String, Step.Inline> steps, PipelineCaptureBindings capture, Map<String, SourceVertex> sources, Function<FromRef, List<String>> upstream) {
+        if (capture == null || nests.isEmpty() || !(storePort instanceof ThreeLayerStorePort nativeStore)) {
+            return NestBinding.ReplicaLookups.NONE;
+        }
+        record Candidate(SrsReplicaSettingsStore.Identity id, SourceVertex source,
+                PipelineCaptureBindings.LoggedSource logged) {}
+        Map<String, Candidate> candidates = new LinkedHashMap<>();
+        for (var entry : nests.entrySet()) {
+            var topology = entry.getValue().topology();
+            if (!topology.foldingAllowed()) continue;
+            var aliases = (FromClause.Aliases) steps.get(entry.getKey()).from();
+            for (var lookup : topology.lookups()) {
+                var producers = upstream.apply(aliases.aliases().get(lookup.alias()));
+                if (producers.size() != 1) continue;
+                var vertex = sources.get(producers.getFirst());
+                // A transform's output has its own semantics and is not the source table image.
+                if (vertex == null) continue;
+                var logged = capture.logged().get(vertex.sourceId());
+                if (logged == null) continue;
+                var source = StoredArtifacts.requireSource(artifacts(), vertex.artifactId());
+                var identity = NativeSrsManagement.identity(source, logged.captureId(), vertex.table());
+                candidates.put(lookup.mapName(), new Candidate(identity, vertex, logged));
+            }
+        }
+        if (candidates.isEmpty()) return NestBinding.ReplicaLookups.NONE;
+        var settings = nativeStore.replicaSettings(candidates.values().stream().map(Candidate::id).distinct().toList());
+        Map<String, ScopedNestReplicaLookups.Input> inputs = new LinkedHashMap<>();
+        candidates.forEach((namespace, candidate) -> {
+            var identity = candidate.id();
+            var config = settings.get(identity);
+            var source = candidate.logged();
+            var floor = source.recoveryAfter().get(identity.table());
+            var model = tableForVertex(candidate.source());
+            if (config == null || !config.enabled() || floor == null || model == null) {
+                throw new TapstateException(IoError.SRS_CONSUMER_UNAVAILABLE, Map.of("chain", source.run().miningChainId()), null);
+            }
+            NativeSrsReplicaCoordinator.requireImageAdmission(identity, config.rowKey());
+            inputs.put(namespace, new ScopedNestReplicaLookups.Input(source.run(), identity.sourceId(), identity.binding(),
+                    identity.database(), identity.schema(), identity.table(), floor, config.keyVersion(),
+                    config.rowKey().fields(), NativeSrsReplicaCoordinator.replicaSourceIdField(model)));
+        });
+        return new ScopedNestReplicaLookups(inputs);
     }
 
     private Map<String, Long> sourceEpochs(

@@ -10,6 +10,7 @@ import io.tapstate.runtime.engine.ReplayFloorFactory;
 import io.tapstate.spi.transform.TransformPort;
 import java.io.Serializable;
 import java.util.List;
+import io.tapstate.core.event.Envelope;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -43,7 +44,20 @@ public record NestBinding(
         NestClock clock,
         boolean settleMissingReferencesOnComplete,
         Optional<CompiledPlan> compiledPlan,
-        Map<String, Long> snapshotEpochs) implements Serializable {
+        Map<String, Long> snapshotEpochs,
+        ReplicaLookups replicaLookups) implements Serializable {
+
+    @FunctionalInterface
+    public interface ReplicaLookups extends Serializable {
+        ReplicaLookups NONE = (member, lookup) -> null;
+        ReplicaLookup bind(HazelcastInstance member, NestLookup lookup);
+    }
+
+    /** NEST supplies its selected rows and retains ownership of selection and tombstones. */
+    public interface ReplicaLookup {
+        void await(Envelope event);
+        Map<Object, Map<String, Object>> read(Map<Object, Map<String, Object>> selected);
+    }
 
     public record OutputStage(String node, SupplierEx<? extends TransformPort> factory) implements Serializable {}
 
@@ -85,6 +99,20 @@ public record NestBinding(
     public NestBinding {
         Objects.requireNonNull(compiledPlan, "compiledPlan");
         snapshotEpochs = Map.copyOf(snapshotEpochs);
+        Objects.requireNonNull(replicaLookups, "replicaLookups");
+    }
+
+    public NestBinding(Function<String, NestTable> tables, NestStores stores, NestDeadLetter deadLetter,
+            ReplayFloorFactory replayFloor, NestStateLedger ledger, NestSettings settings, NestClock clock,
+            boolean settleMissingReferencesOnComplete, Optional<CompiledPlan> compiledPlan,
+            Map<String, Long> snapshotEpochs) {
+        this(tables, stores, deadLetter, replayFloor, ledger, settings, clock,
+                settleMissingReferencesOnComplete, compiledPlan, snapshotEpochs, ReplicaLookups.NONE);
+    }
+
+    public NestBinding withReplicaLookups(ReplicaLookups lookups) {
+        return new NestBinding(tables, stores, deadLetter, replayFloor, ledger, settings, clock,
+                settleMissingReferencesOnComplete, compiledPlan, snapshotEpochs, lookups);
     }
     public NestBinding(Function<String, NestTable> tables, NestStores stores, NestDeadLetter deadLetter,
             ReplayFloorFactory replayFloor, NestStateLedger ledger, NestSettings settings, NestClock clock,
@@ -107,12 +135,12 @@ public record NestBinding(
     /** Uses only the candidate's original topology and per-step settings during deferred drawing. */
     public NestBinding withCompiledSteps(String pipelineId, Map<String, CompiledStep> steps) {
         return new NestBinding(tables, stores, deadLetter, replayFloor, ledger, settings, clock,
-                settleMissingReferencesOnComplete, Optional.of(new CompiledPlan(pipelineId, steps)), snapshotEpochs);
+                settleMissingReferencesOnComplete, Optional.of(new CompiledPlan(pipelineId, steps)), snapshotEpochs, replicaLookups);
     }
     /** Expected generations come from the same prepared capture as the source suppliers. */
     public NestBinding withSnapshotEpochs(Map<String, Long> epochs) {
         return new NestBinding(tables, stores, deadLetter, replayFloor, ledger, settings, clock,
-                settleMissingReferencesOnComplete, compiledPlan, epochs);
+                settleMissingReferencesOnComplete, compiledPlan, epochs, replicaLookups);
     }
     public NestTopology topology(String pipelineId, String stepId, TransformBody.Nest body) {
         return compiledPlan.map(plan -> plan.require(pipelineId, stepId).topology())
@@ -176,7 +204,7 @@ public record NestBinding(
     /** Selects an explicit step before any of its stores travels to a processor. */
     public NestBinding forStep(String pipelineId,String stepId) {
         NestSettings selected = compiledPlan.map(plan -> plan.require(pipelineId,stepId).settings()).orElse(settings);
-        return new NestBinding(tables,stores.forStep(pipelineId,stepId),deadLetter,replayFloor,ledger,selected,clock,settleMissingReferencesOnComplete,compiledPlan,snapshotEpochs);
+        return new NestBinding(tables,stores.forStep(pipelineId,stepId),deadLetter,replayFloor,ledger,selected,clock,settleMissingReferencesOnComplete,compiledPlan,snapshotEpochs,replicaLookups);
     }
 
     /** Where each kind of nest vertex keeps its state. */

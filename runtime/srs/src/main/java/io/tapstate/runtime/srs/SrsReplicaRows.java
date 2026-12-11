@@ -284,7 +284,7 @@ public final class SrsReplicaRows {
         return previous.row();
     }
 
-    private Object identity(Map<String, Object> row, Reason missing) {
+    Object identity(Map<String, Object> row, Reason missing) {
         if (row == null || !keyless() && !hasKey(row)) throw failure(missing);
         try {
             if (keyless()) return new Bytes((byte) 0, RowKeyV1.digest(row));

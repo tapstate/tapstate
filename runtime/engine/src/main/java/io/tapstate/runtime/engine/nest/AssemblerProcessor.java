@@ -80,6 +80,7 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
      * what lets it reach outside its own partition for one at all.
      */
     private final Map<String, NestStore<Map<String, Object>>> referenced;
+    private Map<String, NestBinding.ReplicaLookup> replicaLookups = Map.of();
     private final NestStore<RootAssembly> store;
     private final RootStateBatch rootBatch;
     private final boolean batchDeepSnapshots;
@@ -681,6 +682,11 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
         var change = history(assembly).emit(vertex, document, projected);
         assembly.outputHistory(change.next());
         return change.row();
+    }
+
+    AssemblerProcessor withReplicaLookups(Map<String, NestBinding.ReplicaLookup> lookups) {
+        replicaLookups = Map.copyOf(lookups);
+        return this;
     }
 
     AssemblerProcessor withRootHandoverTransport(com.hazelcast.core.HazelcastInstance originalMember) {
@@ -1302,7 +1308,7 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
             unread.removeAll(seen);
             if (!unread.isEmpty()) {
                 snapshots.computeIfAbsent(namespace, ignored -> new LinkedHashMap<>())
-                        .putAll(storeOf(namespace).loadAll(unread));
+                        .putAll(readReferences(namespace, unread));
                 seen.addAll(unread);
             }
         });
@@ -1875,7 +1881,7 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
         }
         Map<String, Map<Object, Map<String, Object>>> resolved = new LinkedHashMap<>();
         needed.forEach((namespace, keys) ->
-                resolved.put(namespace, storeOf(namespace).loadAll(new LinkedHashSet<>(keys))));
+                resolved.put(namespace, readReferences(namespace, new LinkedHashSet<>(keys))));
         return resolved;
     }
 
@@ -1886,23 +1892,22 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
         }
         Map<String, Map<Object, Map<String, Object>>> resolved = new LinkedHashMap<>();
         assembly.referencesNeeded(slots).forEach((namespace, keys) ->
-                resolved.put(namespace, storeOf(namespace).loadAll(new LinkedHashSet<>(keys))));
+                resolved.put(namespace, readReferences(namespace, new LinkedHashSet<>(keys))));
         return resolved;
     }
 
     /**
-     * Where the rows of one namespace are read from. Named rather than dereferenced at each call site,
-     * because the two callers had two different failures for the same wiring mistake - one said which
-     * namespace had no store and the other dereferenced null, on a path a window reaches and a drain
-     * does not.
+     * Reads the lookup owner's selection before asking the replica for the selected business rows.
      */
-    private NestStore<Map<String, Object>> storeOf(String namespace) {
+    private Map<Object, Map<String, Object>> readReferences(String namespace, Collection<Object> keys) {
         NestStore<Map<String, Object>> store = referenced.get(namespace);
         if (store == null) {
             throw new IllegalStateException(
                     "a slot points at " + namespace + ", which this vertex was given no store for");
         }
-        return store;
+        var selected = store.loadAll(keys);
+        var replica = replicaLookups.get(namespace);
+        return replica == null ? selected : replica.read(selected);
     }
 
     /**

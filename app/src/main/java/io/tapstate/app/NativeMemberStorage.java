@@ -47,6 +47,9 @@ final class NativeMemberStorage implements MemberStorage, AutoCloseable {
         config.getUserContext().put(ScopedKeyMoveGuard.STORE_KEY, configuration.keyMoveWindows());
         config.getUserContext().put(ExecutionAuthorization.USER_CONTEXT_KEY, authorization);
         config.getUserContext().put(SrsStoreViews.USER_CONTEXT_KEY, sourceViews());
+        config.getUserContext().put(ScopedNestReplicaLookups.STORES, (ScopedNestReplicaLookups.OpenStores) (scope, active) ->
+                new ScopedNestReplicaLookups.Stores(bound.cache().srsReplicaControls(scope, active),
+                        bound.cache().srsReplicaLookup(scope, active)));
         config.getUserContext().put(CheckpointProgressWrites.USER_CONTEXT_KEY, progressWrites);
         maps = OperatorMapBindings.prepare(config, new ScopedOperatorStateProvider(bound.cache(), authorization, processOwnsNode()),
                 processOwnsNode());

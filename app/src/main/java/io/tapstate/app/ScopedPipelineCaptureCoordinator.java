@@ -1363,7 +1363,8 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
                         source.consumer,
                         originalEpoch,
                         progress.ringDoneThrough(),
-                        source.canonicalChain));
+                        source.canonicalChain,
+                        source.prepared.captureId()));
     }
 
     private void finishArtifactHandoff(Session session, Source source, SrsChainState prepared) {
@@ -1924,7 +1925,8 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
                                                 source.consumer,
                                                 receipt.progress().snapshot().snapshotEpoch(),
                                                 receipt.progress().ringDoneThrough(),
-                                                source.canonicalChain));
+                                                source.canonicalChain,
+                                                source.prepared.captureId()));
                             });
     }
 

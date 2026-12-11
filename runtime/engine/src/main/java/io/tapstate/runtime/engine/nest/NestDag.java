@@ -133,9 +133,14 @@ public final class NestDag {
         // Drawn after the assembler and never mistaken for it: a lookup takes no part in assembly, and the
         // vertex the rest of the pipeline reads from is the one that renders documents.
         for (NestLookup lookup : topology.lookups()) {
-            attachLookup(dag, lookup, built, upstream, binding, nextOutbound, frontier, width);
+            attachLookup(dag, lookup, built, upstream, binding, nextOutbound, frontier, width,
+                    replicaLookups(topology, binding));
         }
         return assembler;
+    }
+
+    private static NestBinding.ReplicaLookups replicaLookups(NestTopology topology, NestBinding binding) {
+        return topology.foldingAllowed() ? binding.replicaLookups() : NestBinding.ReplicaLookups.NONE;
     }
 
     private static io.tapstate.runtime.engine.VertexBufferBound stagingBound(NestVertex vertex,
@@ -186,7 +191,8 @@ public final class NestDag {
      */
     private static void attachLookup(DAG dag, NestLookup lookup, Map<List<String>, Vertex> built,
             Function<String, List<Vertex>> upstream, NestBinding binding,
-            ToIntFunction<Vertex> nextOutbound, NestFrontier frontier, NodeWidth width) {
+            ToIntFunction<Vertex> nextOutbound, NestFrontier frontier, NodeWidth width,
+            NestBinding.ReplicaLookups replicas) {
         List<Vertex> sources = upstream.apply(lookup.alias());
         if (sources == null || sources.isEmpty()) {
             throw new IllegalStateException("nest alias '" + lookup.alias() + "' resolved to no vertex");
@@ -195,7 +201,7 @@ public final class NestDag {
         Vertex vertex = width.sized(dag.newVertex(lookup.name(), width.metaSupplier(lookup.name(),
                 new NestLookupSupplier(lookup, binding.stores(),
                         binding.settings().referrersAllowedIn(lookup.mapName()),
-                        frontier == null ? null : frontier.axes(), chains),
+                        frontier == null ? null : frontier.axes(), chains, replicas),
                 frontier == null ? null : frontier.axes(), chains)));
         width.buffer(vertex, new io.tapstate.runtime.engine.VertexBufferBound(
                 Math.addExact(binding.settings().referrersAllowedIn(lookup.mapName()), 3), 1, true));
@@ -467,7 +473,7 @@ public final class NestDag {
         return new NestVertexSupplier(spec, slots, stores, deadLetter, outputStream,
                 axes, chainsByOrdinal, binding.replayFloor(), binding.settings(), binding.clock(), sending,
                 topology.lookups(), binding.settleMissingReferencesOnComplete(),
-                lookupSnapshots(topology, binding, frontier),
+                lookupSnapshots(topology, binding, frontier), replicaLookups(topology, binding),
                 binding.compiledPlan().map(plan -> plan.steps().get(outputStream)).orElse(null));
     }
 
@@ -512,11 +518,14 @@ public final class NestDag {
 
         private final ChainAxes axes;
         private final Map<Integer, List<String>> chainsByOrdinal;
+        private final NestBinding.ReplicaLookups replicas;
+        private transient NestBinding.ReplicaLookup replica;
         private transient NestBinding.NestStores bound;
 
         private NestLookupSupplier(NestLookup lookup, NestBinding.NestStores stores, long referrersAllowed,
-                ChainAxes axes, Map<Integer, List<String>> chainsByOrdinal) {
+                ChainAxes axes, Map<Integer, List<String>> chainsByOrdinal, NestBinding.ReplicaLookups replicas) {
             this.lookup = lookup;
+            this.replicas = replicas;
             this.stores = stores;
             this.referrersAllowed = referrersAllowed;
             this.axes = axes;
@@ -526,6 +535,7 @@ public final class NestDag {
         @Override
         public void init(Context context) {
             bound = stores.bind(context.hazelcastInstance(), JetNestStateGauge::new);
+            replica = replicas.bind(context.hazelcastInstance(), lookup);
         }
 
         @Override
@@ -536,7 +546,7 @@ public final class NestDag {
                 // one would combine what different partitions have seen into a single promise.
                 processors.add(new LookupProcessor(lookup, bound.forLookup(lookup),
                         bound.forReferences(lookup), referrersAllowed, axes == null ? null
-                                : new LevelBounds(chainsByOrdinal, axes, LevelBounds.HOLDS_NOTHING)));
+                                : new LevelBounds(chainsByOrdinal, axes, LevelBounds.HOLDS_NOTHING), replica));
             }
             return processors;
         }
@@ -625,6 +635,8 @@ public final class NestDag {
         private final NestClock clock;
         private final NestSendPolicy sending;
         private final List<NestLookup> lookups;
+        private final NestBinding.ReplicaLookups replicas;
+        private transient Map<String, NestBinding.ReplicaLookup> readers;
         private final boolean settleMissingReferencesOnComplete;
         private final Map<String, LookupSnapshot> lookupSnapshots;
         private final List<NestBinding.OutputTarget> outputs;
@@ -638,10 +650,11 @@ public final class NestDag {
                 Map<Integer, List<String>> chainsByOrdinal, ReplayFloorFactory replayFloor,
                 NestSettings settings, NestClock clock, NestSendPolicy sending, List<NestLookup> lookups,
                 boolean settleMissingReferencesOnComplete, Map<String, LookupSnapshot> lookupSnapshots,
-                NestBinding.CompiledStep plan) {
+                NestBinding.ReplicaLookups replicas, NestBinding.CompiledStep plan) {
             this.outputs = plan == null ? List.of() : plan.outputs();
             this.stages = plan == null ? List.of() : plan.stages();
             this.lookups = lookups;
+            this.replicas = replicas;
             this.clock = clock;
             this.sending = sending;
             this.settleMissingReferencesOnComplete = settleMissingReferencesOnComplete;
@@ -667,6 +680,13 @@ public final class NestDag {
             // Bound for the same reason and at the same moment: somewhere to keep what cannot be assembled
             // is reached through a handle that does not travel with the graph.
             boundDeadLetter = deadLetter.bind(context.hazelcastInstance());
+            readers = new LinkedHashMap<>();
+            if (spec.isAssembler()) {
+                for (NestLookup lookup : lookups) {
+                    var reader = replicas.bind(member, lookup);
+                    if (reader != null) readers.put(lookup.mapName(), reader);
+                }
+            }
         }
 
         @Override
@@ -678,7 +698,7 @@ public final class NestDag {
                                 axes, chainsByOrdinal, floor, settings, clock, sending,
                                 bound.forParking(spec), boundDeadLetter, referenced(),
                                 settleMissingReferencesOnComplete, lookupSnapshots).withOutputTargets(outputs)
-                                .withOutputStages(stages).withRootHandoverTransport(member)
+                                .withOutputStages(stages).withReplicaLookups(readers).withRootHandoverTransport(member)
                         : new ResolverProcessor(spec, bound.forResolver(spec), boundDeadLetter, axes,
                                 chainsByOrdinal, floor, clock, settings, bound.forParking(spec)));
             }

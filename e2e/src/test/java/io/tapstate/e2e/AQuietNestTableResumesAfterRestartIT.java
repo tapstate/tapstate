@@ -150,6 +150,88 @@ class AQuietNestTableResumesAfterRestartIT {
         }
     }
 
+    @Test
+    void sharedLookupKeepsTheExistingWinnerAndDeletionForTheSameRelation(@TempDir Path plugins) throws Exception {
+        String uri = SharedMongo.replicaSetUrl("nest_lookup_winner");
+        var input = EndpointAddress.uri(uri);
+        try (var storage = PreparedNativeStore.create(); var mongo = new MongoEndpoints();
+                var documents = new NativeSrsDocuments(storage); var client = MongoClients.create(storage.cacheUri());
+                var server = Tiers.IN_PROCESS.launch(storage, plugins)) {
+            var target = EndpointAddress.uri(storage.masterUri());
+            var control = new ControlPlane(server.baseUrl());
+            storage.loginAndAwaitBusiness(control);
+            mongo.seed(input, "orders", List.of(Map.of("id", 1, "customer_code", "X", "customer_id", 41, "fallback_id", 99)));
+            mongo.seed(input, "customers", List.of(Map.of("_id", 41, "id", 41, "code", "X", "name", "A")));
+            control.registerConnector("mongodb", ConnectorJars.bytesFor("mongodb"));
+            var source = workspace(uri).get(SOURCE + ".tap.yml")
+                    .replace("isUri: true,", "isUri: true, preImage: true,")
+                    .replace("tables: [ orders, items ]", "tables: [ orders, customers ]");
+            var pipeline = workspace(uri).get(PIPELINE + ".tap.yml")
+                    .replace("srs: true", "srs: true, nodeConfig: { preImage: true }")
+                    .replace("i: items", "c: customers")
+                    .replace("- { from: i, on: { order_id: id }, as: array, path: items, arrayKey: [ id ] }", """
+                            - { from: c, on: { _id: customer_id }, as: object, path: by_id }
+                                    - { from: c, on: { code: customer_code }, as: object, path: by_code, orOn: [ { _id: fallback_id } ] }""");
+            control.apply(Map.of(SOURCE + ".tap.yml", source));
+            control.discoverSchema(SOURCE, "mongodb", Map.of("isUri", true, "uri", uri, "preImage", true));
+            control.apply(Map.of(SOURCE + ".tap.yml", source, PIPELINE + ".tap.yml", pipeline));
+
+            var cache = client.getDatabase(storage.cacheDatabase());
+            var replicaReads = new Document("command.find", new Document("$regex", "^sr_"))
+                    .append("command.hint._id", 1);
+            cache.runCommand(new Document("profile", 1).append("filter", replicaReads));
+            try {
+                control.lifecycle(PIPELINE, LifecycleVerb.START);
+                awaitCustomer(control, mongo, target, "by_id", "A");
+                awaitCustomer(control, mongo, target, "by_code", "A");
+
+                var key = documents.pipelineMembership(PIPELINE, SOURCE).get("_id", Document.class);
+                String chain = key.getString("chain");
+                String consumer = key.getString("consumer");
+                mongo.insert(input, "customers", List.of(Map.of("_id", 42, "id", 42, "code", "X", "name", "B")));
+                awaitCustomer(control, mongo, target, "by_code", "B");
+                assertThat(customer(mongo, target, "by_id")).isEqualTo("A");
+
+                mongo.delete(input, "customers", Map.of("id", 42));
+                awaitCustomer(control, mongo, target, "by_code", null);
+                Await.until("the delete to be durably consumed", WAIT,
+                        () -> documents.consumerOffset(chain, consumer).getList("ringDoneThrough", Document.class).stream()
+                                .anyMatch(row -> "customers".equals(row.getString("table"))
+                                        && row.get("sequence", Number.class).longValue() >= 1),
+                        () -> control.failure(PIPELINE).toString());
+                assertThat(customer(mongo, target, "by_id")).isEqualTo("A");
+                assertThat(mongo.documents(input, "customers")).singleElement()
+                        .satisfies(row -> assertThat(row).containsEntry("name", "A"));
+
+                mongo.update(input, "customers", Map.of("id", 41), Map.of("name", "A2"));
+                awaitCustomer(control, mongo, target, "by_code", "A2");
+                awaitCustomer(control, mongo, target, "by_id", "A2");
+                long lookups = cache.getCollection("system.profile").find(replicaReads).into(new java.util.ArrayList<>()).stream()
+                        .map(row -> row.get("command", Document.class).get("filter", Document.class))
+                        .filter(filter -> filter.get("_id") instanceof Document predicate && predicate.containsKey("$eq"))
+                        .count();
+                System.out.printf("Indexed SRS lookup commands: %d%n", lookups);
+                assertThat(lookups).isPositive();
+            } finally {
+                cache.runCommand(new Document("profile", 0).append("filter", "unset"));
+            }
+        }
+    }
+
+    private static String customer(MongoEndpoints mongo, EndpointAddress target, String path) {
+        var rows = mongo.documents(target, VIEW);
+        if (rows.isEmpty()) return null;
+        var row = rows.getFirst().get(path, Document.class);
+        return row == null ? null : row.getString("name");
+    }
+
+    private static void awaitCustomer(ControlPlane control, MongoEndpoints mongo, EndpointAddress target,
+            String path, String expected) throws Exception {
+        Await.until(path + " to show " + expected, WAIT,
+                () -> java.util.Objects.equals(customer(mongo, target, path), expected),
+                () -> control.failure(PIPELINE) + " " + mongo.documents(target, VIEW));
+    }
+
     private static Document onlyRoot(MongoEndpoints mongo, EndpointAddress target) {
         var rows = mongo.documents(target, VIEW);
         assertThat(rows).hasSize(1);

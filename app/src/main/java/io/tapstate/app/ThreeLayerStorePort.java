@@ -42,6 +42,12 @@ final class ThreeLayerStorePort implements StorePort {
         active();
         return bound.cache().srsReplicaLookup(business(), this::active);
     }
+    Map<SrsReplicaSettingsStore.Identity, SrsReplicaSettingsStore.Settings> replicaSettings(
+            List<SrsReplicaSettingsStore.Identity> identities) {
+        active();
+        return configuration.srsReplicaSettings().getAll(identities);
+    }
+
     private record Control(PipelineIntentScope scope, WorkloadClaimFence claim, Runnable active,
             MongoConfigurationDomain.AuthoringModels models) {}
 
