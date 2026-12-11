@@ -151,10 +151,12 @@ def feature_balance(root, plan):
     # Published examples require a single, reused JVM with parallel execution disabled.
     # Keep the existing default-fork witness isolated. Source admission owns new witnesses.
     config = shards.read(root / '.github/connector-feature-test-durations.json')
-    hints = config['durations_seconds']
-    for value in hints.values():
-        shards.seconds(value)
+    declared = config['durations_seconds']
     tests = plan['expected']
+    missing = sorted({shards.hint_key(test) for test in tests} - declared.keys())
+    shards.require(not missing, 'Feature witness duration and fork profile must be reviewed: ' + ', '.join(missing))
+    # A reviewed witness awaiting timing uses the provisional budget.
+    hints = {identity: shards.seconds(value) for identity, value in declared.items() if value is not None}
     isolated = set(config['default_fork_classes'])
     default = [test for test in tests if test['class'] in isolated and 'example' not in test]
     shards.require({test['class'] for test in default} == isolated, 'unknown Feature default-fork witness')

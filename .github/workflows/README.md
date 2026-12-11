@@ -210,9 +210,11 @@ classes and balances the remaining witnesses by measured duration, putting at le
 one published example on each reused-JVM worker. Test classes stay whole; published
 specifications run as one unit with both tiers. The duration file uses conservative
 observations from five Nightly batches, including observed lower bounds for truncated
-runs. Add a measured timing after running a new witness in its assigned profile;
-until then the planner budgets 180 seconds. Review default-fork exceptions against
-their fixture or concurrency requirements before changing the declared list.
+runs. Register each new witness in the duration file and review that its fixtures
+can run with the shared JVM and alongside other jobs. Use a measured timing or an
+explicit `null` for a reviewed witness awaiting timing. The planner budgets 180
+seconds for a provisional entry and rejects unregistered witnesses. Keep witnesses
+requiring the default-fork profile on the declared exception list.
 
 The Feature matrix includes setup and evidence in its 30-minute daily target and
 45-minute job cap. The planner adds a 210-second allowance to estimated test time
