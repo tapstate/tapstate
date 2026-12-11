@@ -1594,11 +1594,23 @@ class MongoRequiredNoteStoreIT {
                             .append("retirement", MongoPipelineRetirementFacts.encode(fact))));
 
             long fenceBefore = SystemCollections.CLUSTER_KEYS.on(f.database).find().first().getLong("sourceWriteFence");
-            var handles = f.notes.retirements(scope, "batch-op");
-            assertThat(handles).hasSize(2);
-            f.notes.completeRetirements(handles);
+            f.notes.completeRetirements(List.of());
+            var guardActive = new AtomicBoolean(true);
+            var guardedHandles = f.notes.guardedBy(() -> { if (!guardActive.get()) throw scopeFailure(); })
+                    .retirements(scope, "batch-op");
+            assertThat(guardedHandles).hasSize(2);
+            assertThat(guardedHandles.getFirst().operationId()).isEqualTo("batch-op");
+            assertThat(guardedHandles.getFirst().origin()).isPresent();
+            assertThat(guardedHandles.getFirst().notes()).isNotNull();
+            guardActive.set(false);
+            assertThatThrownBy(() -> f.notes.completeRetirements(guardedHandles))
+                    .satisfies(MongoRequiredNoteStoreIT::scopeUnavailable);
+            assertThat(scopeMetadata(f, first).getLong("generation")).isEqualTo(1);
 
-            assertThat(handles).allSatisfy(handle -> assertThat(handle.completed()).isTrue());
+            guardActive.set(true);
+            f.notes.completeRetirements(guardedHandles);
+
+            assertThat(guardedHandles).allSatisfy(handle -> assertThat(handle.completed()).isTrue());
             assertThat(scopeMetadata(f, first).getLong("generation")).isEqualTo(2);
             assertThat(scopeMetadata(f, second).getLong("generation")).isEqualTo(2);
             assertThat(SystemCollections.PDK_NOTES.on(f.database).countDocuments()).isZero();
@@ -1622,10 +1634,32 @@ class MongoRequiredNoteStoreIT {
             }
 
             f.pipelineGeneration("p2", 1);
-            var missingKeyScope = f.initialize(pipeline("p2", 1));
-            retireMapping(f, "p2", "missing-key-op");
+            var p2Scope = f.initialize(pipeline("p2", 1));
+            var p2Intent = new io.tapstate.spi.store.PipelineIntentScope("cluster-a", 1, "cache", "p2", 1);
+            var p2Request = new io.tapstate.spi.store.PipelineRetirementRequest(
+                    "p2-op", p2Intent, "b".repeat(64), java.util.Optional.empty());
+            var p2Fact = new MongoPipelineRetirementFacts.Fact(p2Request,
+                    MongoPipelineRetirementFacts.notesHash(List.of(p2Scope)), 1, "RETIRING",
+                    java.util.Optional.empty(), java.util.Optional.empty());
+            SystemCollections.OPERATOR_GENERATIONS.on(f.database).updateOne(new Document("_id", "p2"),
+                    new Document("$set", new Document("phase", "RETIRING").append("operationId", "p2-op")
+                            .append("cachePreparation", new Document("phase", "UNASSIGNED"))
+                            .append("retirement", MongoPipelineRetirementFacts.encode(p2Fact))));
+            var p2Handles = f.notes.retirements(p2Intent, "p2-op");
+            assertThat(p2Handles).hasSize(1);
+            // Mixed pipeline batch falls back cleanly to per-handle completion.
+            f.notes.completeRetirements(List.of(guardedHandles.getFirst(), p2Handles.getFirst()));
+            assertThat(scopeMetadata(f, p2Scope).getLong("generation")).isEqualTo(2);
+
+            f.pipelineGeneration("p3", 1);
+            var missingKeyScope = f.initialize(pipeline("p3", 1));
+            retireMapping(f, "p3", "missing-key-op");
             var missingKeyRetirement = f.notes.retirement(missingKeyScope, "missing-key-op");
             SystemCollections.CLUSTER_KEYS.on(f.database).deleteMany(new Document());
+            // Already-committed receipts still replay cleanly without cluster_keys.
+            f.notes.completeRetirements(guardedHandles);
+            assertThat(p2Handles.getFirst().completeAfterVerifiedRelease().generation()).isEqualTo(2);
+            // Uncommitted retirement still refuses when cluster_keys is missing.
             assertThatThrownBy(missingKeyRetirement::completeAfterVerifiedRelease)
                     .isInstanceOfSatisfying(TapstateException.class,
                             error -> assertThat(error.code()).isEqualTo(StoreError.SOURCE_CONFIG_KEYRING_INVALID));

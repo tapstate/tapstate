@@ -283,6 +283,18 @@ final class MongoPipelineRetirements implements PipelineRetirements {
     static void requireOriginalPending(PipelineRetirementPreparation original) {
         if(!(original instanceof Pending pending))throw fenced();pending.owner.requirePending(pending);
     }
+    static Document requireOriginalPendingInTransaction(ClientSession session, PipelineRetirementPreparation original) {
+        if (!(original instanceof Pending pending)) throw fenced();
+        return pending.owner.requirePendingInTransaction(session, pending);
+    }
+    private Document requirePendingInTransaction(ClientSession session, Pending pending) {
+        active.run();
+        requireBusiness(session, pending.request().scope());
+        var row = mapping(session, pending.request().scope().pipelineId());
+        if (row == null) throw fenced();
+        if (!retained(session, pending.request(), row).fact.equals(pending.fact)) throw fenced();
+        return row;
+    }
     static void requireOriginalActive(PipelineRetirementPreparation original) {
         if(!(original instanceof Pending pending))throw fenced();pending.owner.active.run();
     }

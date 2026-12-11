@@ -326,7 +326,9 @@ public final class ArtifactMutationService {
 
     private void deleteStoredArtifact(Resource target, String id, String expectedContentHash) {
         switch (store.delete(id, expectedContentHash)) {
-            case DELETED -> { }
+            case DELETED -> {
+                // Artifact already removed; continue with follow-up cleanup below.
+            }
             case NOT_FOUND -> throw error(ArtifactError.NOT_FOUND, Map.of("id", id));
             case VERSION_CONFLICT -> throw error(ArtifactError.VERSION_CONFLICT, Map.of("id", id));
             default -> throw new IllegalStateException("unexpected artifact mutation outcome for delete");

@@ -231,14 +231,14 @@ final class MongoValidationPreparations {
         active.run();
         var schema = SystemCollections.SCHEMA_MIGRATIONS.on(database)
                 .find(session, new Document("_id", "config")).first();
-        var request = original.request();
-        var row = requireRetiringMappingRow(session, request);
+        var row = MongoPipelineRetirements.requireOriginalPendingInTransaction(session, original);
         if (!MongoValidationSchema.configurationDeclaresValidation(schema)) {
             return true;
         }
+        String pipeline = original.request().scope().pipelineId();
+        if (pipeline == null || pipeline.isBlank() || pipeline.length() > 512) throw fenced();
         var marker = MongoValidationSchema.readyConfiguration(schema);
         if (!clusterId.equals(MongoValidationSchema.scope(marker).clusterId())) throw unreadable();
-        String pipeline = request.scope().pipelineId();
         var current = state(row, pipeline);
         if (current.closingOperationId() == null) throw fenced();
         boolean hasUnfinished = SystemCollections.VALIDATION_TASKS.on(database)
@@ -249,13 +249,6 @@ final class MongoValidationPreparations {
         replace(session, row, next);
         active.run();
         return true;
-    }
-
-    private Document requireRetiringMappingRow(ClientSession session, io.tapstate.spi.store.PipelineRetirementRequest request) {
-        var row = mapping(session, request.scope().pipelineId());
-        var fact = MongoPipelineRetirementFacts.read(row);
-        if (!"RETIRING".equals(row.get("phase")) || !request.equals(fact.request())) throw fenced();
-        return row;
     }
 
     Closing forRetirement(io.tapstate.spi.store.PipelineRetirementPreparation original) {

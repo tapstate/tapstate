@@ -1098,8 +1098,10 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
         List<String> names = namedOnTheSource(connector);
         named.set(names);
         if (release != null) {
-            LOG.info("connector {} is letting go of what it set up on its source to read changes ({})",
-                    context.connectorId(), names.isEmpty() ? "nothing its notes name" : String.join(", ", names));
+            if (LOG.isInfoEnabled()) {
+                LOG.info("connector {} is letting go of what it set up on its source to read changes ({})",
+                        context.connectorId(), names.isEmpty() ? "nothing its notes name" : String.join(", ", names));
+            }
             connector.underLoader(() -> {
                 if (context.releaseScopes() != null) context.releaseScopes().requireActive();
                 release.release(connector.context());

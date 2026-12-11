@@ -925,11 +925,26 @@ public final class MongoRequiredNoteStore implements RequiredNoteStore {
             }
         }
         if (owned.isEmpty()) return;
-        if (owned.size() == 1) {
-            owned.getFirst().completeAfterVerifiedRelease();
+        if (owned.size() == 1 || !sharesBatchTarget(owned)) {
+            for (var handle : owned) {
+                handle.completeAfterVerifiedRelease();
+            }
             return;
         }
         completePrivateBatch(owned);
+    }
+
+    private static boolean sharesBatchTarget(List<PreloadedRetirementHandle> handles) {
+        var first = handles.getFirst().retirement();
+        String ownerId = first.scope().owner().ownerId();
+        String opId = first.operationId();
+        for (int index = 1; index < handles.size(); index++) {
+            var candidate = handles.get(index).retirement();
+            if (!ownerId.equals(candidate.scope().owner().ownerId()) || !opId.equals(candidate.operationId())) {
+                return false;
+            }
+        }
+        return true;
     }
     @Override public List<io.tapstate.spi.store.RequiredNoteContext> privateContexts(io.tapstate.spi.store.PipelineIntentScope original,String operationId) {
         var tokens=privateTokens(original,operationId);
@@ -1165,6 +1180,8 @@ public final class MongoRequiredNoteStore implements RequiredNoteStore {
         }
     }
 
+    private static final int BATCH_IN_CHUNK_SIZE = 128;
+
     private void requireRetiredScopesBatch(ClientSession session, String operationId, List<RequiredNoteScope> tokens,
             Document cluster, Document operator) {
         var ids = new ArrayList<Document>(tokens.size());
@@ -1175,10 +1192,7 @@ public final class MongoRequiredNoteStore implements RequiredNoteStore {
             ids.add(scopeId(token.owner()));
             namespaces.add(token.owner().namespace());
         }
-        var byId = new java.util.HashMap<Document, Document>(tokens.size());
-        for (var row : scopes.find(session, new Document("_id", new Document("$in", ids)))) {
-            byId.put(row.get("_id", Document.class), row);
-        }
+        var byId = loadScopesByIds(session, ids);
         for (var token : tokens) {
             var metadata = byId.get(scopeId(token.owner()));
             if (retiredResult(new Retirement(token, operationId), metadata) == null
@@ -1187,15 +1201,36 @@ public final class MongoRequiredNoteStore implements RequiredNoteStore {
                 throw unavailable();
             }
         }
-        var namespaceIn = new Document("$in", namespaces);
-        if (carryRows.find(session, new Document("_id.sourceBindingVersion", bindingVersion)
-                        .append("_id.sourceNamespace", namespaceIn)).projection(new Document("_id", 1)).first() != null
-                || origins.find(session, new Document("_id", new Document("$in", ids)))
-                        .projection(new Document("_id", 1)).first() != null
-                || notes.find(session, new Document("_id.bindingVersion", bindingVersion)
-                        .append("_id.namespace", namespaceIn)).projection(new Document("_id", 1)).first() != null) {
+        if (anyMatchingInChunks(session, carryRows, "_id.sourceNamespace", namespaces,
+                        new Document("_id.sourceBindingVersion", bindingVersion))
+                || anyMatchingInChunks(session, origins, "_id", ids, new Document())
+                || anyMatchingInChunks(session, notes, "_id.namespace", namespaces,
+                        new Document("_id.bindingVersion", bindingVersion))) {
             throw unavailable();
         }
+    }
+
+    private Map<Document, Document> loadScopesByIds(ClientSession session, List<Document> ids) {
+        var byId = new java.util.HashMap<Document, Document>(ids.size());
+        for (int start = 0; start < ids.size(); start += BATCH_IN_CHUNK_SIZE) {
+            var chunk = ids.subList(start, Math.min(ids.size(), start + BATCH_IN_CHUNK_SIZE));
+            for (var row : scopes.find(session, new Document("_id", new Document("$in", chunk)))) {
+                byId.put(row.get("_id", Document.class), row);
+            }
+        }
+        return byId;
+    }
+
+    private static boolean anyMatchingInChunks(ClientSession session, MongoCollection<Document> collection,
+            String field, List<?> values, Document extraFilter) {
+        for (int start = 0; start < values.size(); start += BATCH_IN_CHUNK_SIZE) {
+            var chunk = values.subList(start, Math.min(values.size(), start + BATCH_IN_CHUNK_SIZE));
+            var filter = new Document(extraFilter).append(field, new Document("$in", chunk));
+            if (collection.find(session, filter).projection(new Document("_id", 1)).first() != null) {
+                return true;
+            }
+        }
+        return false;
     }
 
     @Override
@@ -1274,6 +1309,8 @@ public final class MongoRequiredNoteStore implements RequiredNoteStore {
             return ownerStore.client == candidate.client && ownerStore.database.getName().equals(candidate.database.getName());
         }
 
+        void requireOwnerActive() { ownerStore.requireActive.run(); }
+
         Retirement retirement() { return fixed; }
 
         void markCompleted() { done.set(true); }
@@ -1292,33 +1329,7 @@ public final class MongoRequiredNoteStore implements RequiredNoteStore {
 
     private void completePrivateBatch(List<PreloadedRetirementHandle> handles) {
         transactionWithInspection(session -> {
-            verifyKeyForRetirement(session);
-            var firstFixed = handles.getFirst().retirement();
-            var firstOwner = firstFixed.scope().owner();
-            Document cluster = identity.find(session, new Document("_id", "cluster")).first();
-            Document operator = operators.find(session, new Document("_id", firstOwner.ownerId())).first();
-            var ids = new ArrayList<Document>(handles.size());
-            for (var handle : handles) {
-                ids.add(scopeId(handle.retirement().scope().owner()));
-            }
-            var metadataById = new java.util.HashMap<Document, Document>(handles.size());
-            for (var row : scopes.find(session, new Document("_id", new Document("$in", ids)))) {
-                metadataById.put(row.get("_id", Document.class), row);
-            }
-            boolean fencedOwner = false;
-            for (var handle : handles) {
-                var fixed = handle.retirement();
-                var original = fixed.scope();
-                Document metadata = metadataById.get(scopeId(original.owner()));
-                checkRetiringOwner(session, fixed, false, cluster, operator);
-                if (retiredResult(fixed, metadata) != null) continue;
-                checkRetirementToken(session, fixed, metadata);
-                if (!fencedOwner) {
-                    checkRetiringOwner(session, fixed, true, cluster, operator);
-                    fencedOwner = true;
-                }
-                retireScopeDocumentInTransaction(session, fixed, metadata);
-            }
+            retireBatchInTransaction(session, handles);
             return null;
         });
         for (var handle : handles) {
@@ -1326,10 +1337,47 @@ public final class MongoRequiredNoteStore implements RequiredNoteStore {
         }
     }
 
+    private void retireBatchInTransaction(ClientSession session, List<PreloadedRetirementHandle> handles) {
+        requireBatchHandlesActive(handles);
+        var firstFixed = handles.getFirst().retirement();
+        var firstOwner = firstFixed.scope().owner();
+        Document cluster = identity.find(session, new Document("_id", "cluster")).first();
+        Document operator = operators.find(session, new Document("_id", firstOwner.ownerId())).first();
+        var ids = new ArrayList<Document>(handles.size());
+        for (var handle : handles) {
+            ids.add(scopeId(handle.retirement().scope().owner()));
+        }
+        var metadataById = loadScopesByIds(session, ids);
+        boolean fencedOwner = false;
+        boolean verifiedKey = false;
+        for (var handle : handles) {
+            var fixed = handle.retirement();
+            Document metadata = metadataById.get(scopeId(fixed.scope().owner()));
+            checkRetiringOwner(session, fixed, false, cluster, operator);
+            if (retiredResult(fixed, metadata) != null) continue;
+            if (!verifiedKey) {
+                verifyKeyForRetirement(session);
+                verifiedKey = true;
+            }
+            checkRetirementToken(session, fixed, metadata);
+            if (!fencedOwner) {
+                checkRetiringOwner(session, fixed, true, cluster, operator);
+                fencedOwner = true;
+            }
+            retireScopeDocumentInTransaction(session, fixed, metadata);
+        }
+        requireBatchHandlesActive(handles);
+    }
+
+    private static void requireBatchHandlesActive(List<PreloadedRetirementHandle> handles) {
+        for (var handle : handles) {
+            handle.requireOwnerActive();
+        }
+    }
+
     /** The completed result is checked before trying to reuse the now-retired private token. */
     private RequiredNoteScope completePrivate(Retirement fixed) {
         return transactionWithInspection(session -> {
-            verifyKeyForRetirement(session);
             var owner = fixed.scope().owner();
             Document cluster = identity.find(session, new Document("_id", "cluster")).first();
             Document operator = operators.find(session, new Document("_id", owner.ownerId())).first();
@@ -1338,6 +1386,7 @@ public final class MongoRequiredNoteStore implements RequiredNoteStore {
             Document metadata = scopes.find(session, byScope(original.owner())).first();
             RequiredNoteScope completed = retiredResult(fixed, metadata);
             if (completed != null) return completed;
+            verifyKeyForRetirement(session);
             checkRetirementToken(session, fixed, metadata);
             checkRetiringOwner(session, fixed, true, cluster, operator);
             return retireScopeDocumentInTransaction(session, fixed, metadata);
