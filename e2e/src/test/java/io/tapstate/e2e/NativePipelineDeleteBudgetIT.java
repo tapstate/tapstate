@@ -1,7 +1,15 @@
 package io.tapstate.e2e;
 
+import com.mongodb.client.MongoClients;
+import io.tapstate.adapters.mongostore.MongoCacheDomain;
+import io.tapstate.adapters.mongostore.MongoConfigurationDomain;
+import io.tapstate.adapters.mongostore.MongoConnectionSettings;
 import io.tapstate.adapters.mongostore.MongoHttpDiagnosticsScope;
+import io.tapstate.adapters.mongostore.SystemCollections;
 import io.tapstate.core.common.JsonWriter;
+import io.tapstate.spi.store.PipelineRetirementRequest;
+import io.tapstate.spi.store.StorageBinding;
+import io.tapstate.spi.store.WorkloadClaimFence;
 import io.tapstate.testsupport.RequiresDocker;
 import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
@@ -10,9 +18,16 @@ import jakarta.servlet.http.HttpServletResponse;
 import java.io.IOException;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import org.bson.Document;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.springframework.boot.web.servlet.FilterRegistrationBean;
@@ -51,7 +66,10 @@ class NativePipelineDeleteBudgetIT {
         }
     }
 
-    @Test void preparedAndUnpreparedFixturesStayWithinTheirRequestThreadCommandBudgets(@TempDir Path directory) throws Exception {
+    @TempDir
+    Path directory;
+
+    @Test void preparedAndUnpreparedFixturesStayWithinTheirRequestThreadCommandBudgets() throws Exception {
         READINGS.clear();
         try (var storage = PreparedNativeStore.create();
              var server = InProcessServer.startPrepared(storage,
@@ -77,6 +95,84 @@ class NativePipelineDeleteBudgetIT {
             assertThat(control.artifact(empty)).isEmpty();
             assertThat(READINGS).isEmpty();
             System.out.println("DELETE_MONGO_BUDGET unprepared=" + JsonWriter.write(unprepared));
+        } finally { READINGS.clear(); }
+    }
+
+    @Test void retiringPipelineReportsStoppedAndResumesDeletionOverHttp() throws Exception {
+        READINGS.clear();
+        try (var storage = PreparedNativeStore.create();
+             var server = InProcessServer.startPrepared(storage,
+                     List.of("--spring.main.sources=" + ProbeConfiguration.class.getName()))) {
+            var running = RunningPipeline.started(server, directory, storage);
+            var control = running.control();
+            String pipelineId = running.pipelineId();
+            running.stopAndSettle(false);
+            String hash = control.contentHash(pipelineId);
+
+            // Simulate an interrupted deletion that transitioned CONFIG to RETIRING before completion.
+            try (var configuration = MongoConfigurationDomain.openExisting(
+                        new MongoConnectionSettings(storage.configurationUri(), null, Duration.ofSeconds(5)));
+                 var cache = MongoCacheDomain.connect(
+                        new StorageBinding.Connection(StorageBinding.Connection.Kind.MONGODB,
+                                storage.cacheUri(), storage.cacheDatabase(), null),
+                        Duration.ofSeconds(5), "retiring-e2e")) {
+                var scope = configuration.preparations().read(pipelineId).orElseThrow().scope();
+                var business = configuration.bindings().cachePreparation().orElseThrow().businessScope();
+                var claim = cache.workloadClaims(business).readPipeline(scope).orElseThrow().claim();
+                long epoch = cache.pipelineStates(scope).read(pipelineId).orElseThrow().epoch();
+                var request = new PipelineRetirementRequest("interrupted-delete", scope, hash,
+                        Optional.of(new PipelineRetirementRequest.CacheOriginal(WorkloadClaimFence.from(claim), epoch)));
+                configuration.retirements().begin(request);
+            }
+
+            Map<String, Object> status = control.pipelineStatus(pipelineId);
+            assertThat(status)
+                    .containsEntry("state", "STOPPED")
+                    .containsEntry("displayState", "STOPPED")
+                    .containsEntry("desiredState", "STOPPED")
+                    .doesNotContainKey("stopState")
+                    .doesNotContainKey("observedState");
+            assertThat(control.pipelines())
+                    .contains("\"id\":\"" + pipelineId + "\"")
+                    .contains("\"displayState\":\"STOPPED\"")
+                    .doesNotContain("\"displayState\":\"STOPPING\"");
+
+            // Resume DELETE over HTTP while concurrent alert writes update configuration_version.
+            var keepWriting = new AtomicBoolean(true);
+            var started = new CountDownLatch(1);
+            var writes = new AtomicInteger();
+            var writerFailure = new AtomicReference<Throwable>();
+            try (var contender = MongoClients.create(storage.configurationUri())) {
+                var versions = SystemCollections.CONFIGURATION_VERSION.on(
+                        contender.getDatabase(storage.configurationDatabase()));
+                var writer = Thread.ofVirtual().start(() -> {
+                    try {
+                        while (keepWriting.get()) {
+                            versions.updateOne(new Document("_id", "configuration"),
+                                    new Document("$inc", new Document("alertWriteFence", 1L)));
+                            if (writes.incrementAndGet() == 1) started.countDown();
+                        }
+                    } catch (Throwable failure) {
+                        writerFailure.compareAndSet(null, failure);
+                        started.countDown();
+                    }
+                });
+                try {
+                    assertThat(started.await(5, TimeUnit.SECONDS)).isTrue();
+                    assertThat(writerFailure.get()).isNull();
+                    control.deleteArtifact(pipelineId, hash);
+                } finally {
+                    keepWriting.set(false);
+                    writer.join(Duration.ofSeconds(5));
+                }
+                assertThat(writer.isAlive()).isFalse();
+            }
+            assertThat(writerFailure.get()).isNull();
+            assertThat(writes.get()).isGreaterThan(1);
+            var resumed = Await.answered("the resumed DELETE request's own Mongo receipt",
+                    Duration.ofSeconds(5), () -> Optional.ofNullable(READINGS.poll()));
+            requireBudget("resumed", resumed, PREPARED_MAX_COMMANDS);
+            assertThat(control.artifact(pipelineId)).isEmpty();
         } finally { READINGS.clear(); }
     }
     private static void requireBudget(String fixture, Map<String, Object> receipt, int maximum) {

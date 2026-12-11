@@ -84,7 +84,11 @@ class PipelineDeletionIT {
                 assertThat(pending).containsEntry("phase", "RETIRING");
                 assertThat(control.artifact(id)).isPresent();
                 var status = control.pipelineStatus(id);
-                assertThat(status).containsEntry("desiredState", "STOPPED").doesNotContainKeys("state", "observedState");
+                assertThat(status)
+                        .containsEntry("state", "STOPPED")
+                        .containsEntry("displayState", "STOPPED")
+                        .containsEntry("desiredState", "STOPPED")
+                        .doesNotContainKeys("observedState", "stopState");
                 assertThat((List<?>) status.get("connectorVersions")).isEmpty();
                 assertThat(mappings.find(key).first()).isEqualTo(pending);
             } finally {

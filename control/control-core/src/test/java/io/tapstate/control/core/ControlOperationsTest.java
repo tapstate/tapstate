@@ -314,11 +314,11 @@ class ControlOperationsTest {
                         "storage.status", "storage.test", "storage.setup.commit", "storage.setup.status", "storage.setup.activate", "storage.recovery.plan", "storage.recovery.confirm", "storage.recovery.status",
                         "configuration.export", "configuration.import.preflight", "configuration.import.commit", "configuration.import.status", "system.version",
                         "connector.list", "connector.get",
-                        "source.create", "source.draft", "source.list", "source.get", "source.schema", "source.discover-schema", "source.update",
+                        "source.create", "source.draft", "source.list", "source.get", "source.schema", "source.discover-schema", "source.update", "source.delete",
                         "connection.test", "connection.test-result",
                         "connection.discover-schema", "connection.schema",
                         "artifact.validate", "artifact.apply", "artifact.delete", "artifact.get",
-                        "pipeline.list", "pipeline.preview", "pipeline.start", "pipeline.stop", "pipeline.pause", "pipeline.resume",
+                        "pipeline.list", "pipeline.delete", "pipeline-draft.delete", "pipeline.preview", "pipeline.start", "pipeline.stop", "pipeline.pause", "pipeline.resume",
                         // read-scoped, so a caller with no write capability sees why a start would stop
                         "pipeline.start-checks",
                         "pipeline.status",
@@ -387,13 +387,16 @@ class ControlOperationsTest {
      */
     @Test
     void theDestructiveArtifactVerbIsWriteScopedOnTheMcpFace() {
-        Operation delete = registry.resolve("artifact.delete");
-        assertThat(delete.exposure()).containsEntry(Frontend.MCP, Maturity.CURRENT);
-        assertThat(delete.scope())
-                .as("a READ-scoped delete would be exposed in read-only MCP sessions")
-                .isEqualTo(Scope.WRITE);
-        assertThat(delete.schema()).as("an MCP operation must carry a schema ref").isNotNull();
-        assertThat(delete.description()).as("an MCP tool must carry a description").isNotBlank();
+        for (String id : List.of("artifact.delete", "source.delete", "pipeline.delete", "pipeline-draft.delete")) {
+            Operation delete = registry.resolve(id);
+            assertThat(delete.exposure()).as(id).containsEntry(Frontend.MCP, Maturity.CURRENT);
+            assertThat(delete.scope())
+                    .as("a READ-scoped delete would be exposed in read-only MCP sessions: " + id)
+                    .isEqualTo(Scope.WRITE);
+            assertThat(delete.audited()).as(id).isTrue();
+            assertThat(delete.schema()).as("an MCP operation must carry a schema ref: " + id).isNotNull();
+            assertThat(delete.description()).as("an MCP tool must carry a description: " + id).isNotBlank();
+        }
     }
     @Test
     void directFullValidationKeepsItsWriteAuditAndReadOnlyQueryBoundaries() {

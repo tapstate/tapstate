@@ -1606,6 +1606,12 @@
     },
     {
       "module": "e2e",
+      "class": "io.tapstate.app.HostedMcpLifecycleAndDeleteIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: Extended integration contract for Cloud Hosted MCP workload:write Pipeline lifecycle execution (pipeline_start, pipeline_pause, pipeline_resume, pipeline_stop) and optimistic-concurrency resource deletion (pipeline_draft_delete, pipeline_delete, source_delete), workload:read 403 enforcement, running/reference/version guards, and MongoDB audit attribution. cloudHostedMcpExecutesPipelineLifecycleAndConditionalDeletesUnderWorkloadWriteOnly"
+    },
+    {
+      "module": "e2e",
       "class": "io.tapstate.app.OnPremMcpMongoBudgetIT",
       "nightly": "feature",
       "reason": "R-FEATURE: Extended integration contract for On-Prem HTTP MCP single-auth MongoDB command budget, audit writes, revocation, admin clamping, BrowserGrant mcpHttpEnabled, and kill switch. onPremHttpMcpReusesSingleAuthBudgetAuditsMutationsRevokesImmediatelyAndHonorsKillSwitch"
