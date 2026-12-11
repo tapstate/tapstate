@@ -1,26 +1,6 @@
 name: Issue quality
 on:
-  issues:
-    types: [opened, edited, closed, reopened, labeled, unlabeled, typed, untyped]
-  issue_comment:
-    types: [created, edited, deleted]
   workflow_dispatch:
-    inputs:
-      issue_number:
-        description: Open issue number to review
-        required: false
-        type: string
-      source:
-        description: Review a live issue or replay both saved reports without GitHub writes
-        type: choice
-        default: live
-        options: [live, saved-1627]
-      publish_feedback:
-        description: Publish or update the advisory comment (off for a read-only preview)
-        type: boolean
-        default: false
-  schedule:
-    - cron: '37 */6 * * *'
   pull_request:
     paths:
       - '.github/actions/issue-quality/**'
@@ -29,11 +9,6 @@ on:
 
 permissions:
   contents: read
-
-# Queue quality work independently of intake. A scheduled sweep can use two model slots.
-concurrency:
-  group: issue-quality-run-${{ github.event.pull_request.number || 'reports' }}
-  queue: max
 
 jobs:
   test:
@@ -49,7 +24,7 @@ jobs:
   replay:
     if: >-
       github.repository == 'tapstate/tapstate' && github.event_name == 'workflow_dispatch' &&
-      inputs.source == 'saved-1627' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -64,92 +39,3 @@ jobs:
           AWS_BEARER_TOKEN_BEDROCK: ${{ secrets.QUALITY_BEDROCK_KEY }}
           AWS_EC2_METADATA_DISABLED: 'true'
         run: python3 .github/actions/issue-quality/quality.py replay
-
-  select:
-    if: >-
-      github.repository == 'tapstate/tapstate' && github.event_name != 'pull_request' && inputs.source != 'saved-1627' &&
-      (github.event_name != 'issue_comment' || (github.event.comment.user.type == 'User' && !github.event.issue.pull_request)) &&
-      github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
-    runs-on: ubuntu-latest
-    timeout-minutes: 3
-    permissions:
-      contents: read
-      issues: read
-    outputs:
-      numbers: ${{ steps.select.outputs.numbers }}
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          persist-credentials: false
-          sparse-checkout: |
-            .github/actions/issue-quality
-            .github/actions/issue-triage
-      - id: select
-        env:
-          QUALITY_GITHUB_TOKEN: ${{ github.token }}
-        run: python3 .github/actions/issue-quality/quality.py select
-
-  review:
-    needs: select
-    permissions:
-      contents: read
-      issues: read
-    if: needs.select.outputs.numbers != '[]' && needs.select.outputs.numbers != ''
-    strategy:
-      fail-fast: false
-      max-parallel: 2
-      matrix:
-        number: ${{ fromJSON(needs.select.outputs.numbers) }}
-    concurrency:
-      group: issue-quality-${{ matrix.number }}
-      queue: max
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          persist-credentials: false
-          sparse-checkout: |
-            .github/actions/issue-quality
-            .github/actions/issue-triage
-      - name: Identify the report revision
-        id: revision
-        if: github.event_name != 'workflow_dispatch'
-        env:
-          QUALITY_GITHUB_TOKEN: ${{ github.token }}
-          QUALITY_ISSUE_NUMBER: ${{ matrix.number }}
-        run: python3 .github/actions/issue-quality/quality.py revision
-      - name: Look up a previous no-comment assessment
-        id: receipt
-        if: steps.revision.outputs.digest != ''
-        continue-on-error: true
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: ${{ runner.temp }}/issue-quality-receipt
-          key: issue-quality-${{ hashFiles('.github/actions/issue-quality/quality.py', '.github/actions/issue-triage/triage.py') }}-${{ matrix.number }}-${{ steps.revision.outputs.digest }}
-          lookup-only: true
-      - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3
-        id: bot
-        if: github.event_name != 'workflow_dispatch' || inputs.publish_feedback
-        with:
-          client-id: ${{ vars.TRIAGE_APP_CLIENT_ID }}
-          private-key: ${{ secrets.TRIAGE_APP_PRIVATE_KEY }}
-          permission-issues: write
-      - name: Review current report
-        id: review
-        env:
-          QUALITY_GITHUB_TOKEN: ${{ steps.bot.outputs.token || github.token }}
-          CACHED_REVISION: ${{ steps.receipt.outputs.cache-hit == 'true' && steps.revision.outputs.digest || '' }}
-          QUALITY_PUBLISH: ${{ (github.event_name != 'workflow_dispatch' || inputs.publish_feedback) && 'true' || 'false' }}
-          QUALITY_ISSUE_NUMBER: ${{ matrix.number }}
-          # Provision this credential in an account or quota allocation isolated from issue triage.
-          AWS_BEARER_TOKEN_BEDROCK: ${{ secrets.QUALITY_BEDROCK_KEY }}
-          AWS_EC2_METADATA_DISABLED: 'true'
-        run: python3 .github/actions/issue-quality/quality.py review
-      - name: Remember a verified no-comment assessment
-        if: steps.review.outputs.silent_revision != ''
-        continue-on-error: true
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: ${{ runner.temp }}/issue-quality-receipt
-          key: issue-quality-${{ hashFiles('.github/actions/issue-quality/quality.py', '.github/actions/issue-triage/triage.py') }}-${{ matrix.number }}-${{ steps.review.outputs.silent_revision }}

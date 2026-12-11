@@ -1,10 +1,13 @@
 """Exercise the advisory workflow without AWS credentials or GitHub writes."""
 
+import io
 import json
+import os
 import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -23,6 +26,14 @@ ORIGINAL_CHECKS = {
     "procedure": {"missing": ""},
     "evidence": {"missing": ""},
     "verification": {"present": "all four pipelines finish initial loading under the original runtime configuration"},
+}
+ACKNOWLEDGED_CHECKS = {
+    "outcome": {"present": "The affected pipeline does not reach incremental synchronization"},
+    "environment": {"present": "JDK 21; two active processors; maximum heap 768 MiB"},
+    "fixture": {"acknowledged": "A durable, accessible copy of that fixture"},
+    "procedure": {"acknowledged": "its exact invocation"},
+    "evidence": {"acknowledged": "sanitized original failure evidence have not yet been linked here"},
+    "verification": {"present": "all four initial targets and subsequent incremental changes"},
 }
 COMPLETE = {
     "title": "Export drops the second row",
@@ -103,16 +114,8 @@ class ReviewTest(unittest.TestCase):
         self.assertNotIn("TS0480001", original_advice)
         self.assertIn("already assessed", quality.review(api, NUMBER, Mock(side_effect=AssertionError)))
 
-        checks = {
-            "outcome": {"present": "The affected pipeline does not reach incremental synchronization"},
-            "environment": {"present": "JDK 21; two active processors; maximum heap 768 MiB"},
-            "fixture": {"acknowledged": "A durable, accessible copy of that fixture"},
-            "procedure": {"acknowledged": "its exact invocation"},
-            "evidence": {"acknowledged": "sanitized original failure evidence have not yet been linked here"},
-            "verification": {"present": "all four initial targets and subsequent incremental changes"},
-        }
         api.issue.update(ACKNOWLEDGED)
-        quality.review(api, NUMBER, assessment(ACKNOWLEDGED, checks))
+        quality.review(api, NUMBER, assessment(ACKNOWLEDGED, ACKNOWLEDGED_CHECKS))
         second = api.comments[0]["body"]
         self.assertEqual(3, second.count("Already identified as unavailable"))
         self.assertNotEqual(second, original_advice)
@@ -405,6 +408,32 @@ class ReviewTest(unittest.TestCase):
             self.assertIn("requires QUALITY_BEDROCK_KEY", run.stderr)
             self.assertIn("Unassessed:", summary.read_text())
 
+    def test_replay_cli_reports_both_assessments_without_a_github_client(self):
+        original = assessment(ORIGINAL, ORIGINAL_CHECKS)
+        acknowledged = assessment(ACKNOWLEDGED, ACKNOWLEDGED_CHECKS)
+        replies = [original(quality.POLICY, ORIGINAL), acknowledged(quality.POLICY, ACKNOWLEDGED)]
+        with tempfile.TemporaryDirectory() as tmp:
+            summary = Path(tmp) / "summary"
+            env = {"GITHUB_REPOSITORY": quality.REPO, "GITHUB_STEP_SUMMARY": str(summary),
+                   "AWS_BEARER_TOKEN_BEDROCK": "test-only-token"}
+            with (
+                patch.dict(os.environ, env, clear=True),
+                patch.object(sys, "argv", [quality.__file__, "replay"]),
+                patch.object(quality, "converse", side_effect=replies) as model,
+                patch.object(quality, "GitHub", side_effect=AssertionError) as github,
+                redirect_stdout(io.StringIO()),
+            ):
+                quality.main()
+
+            github.assert_not_called()
+            self.assertEqual([ORIGINAL, ACKNOWLEDGED], [call.args[1] for call in model.call_args_list])
+            results = summary.read_text().splitlines()
+            self.assertEqual(len(results), 2)
+            for line, name, gap in zip(results, ("original", "acknowledged"), ("missing", "acknowledged")):
+                self.assertIn(f"{name}-1627: bug", line)
+                self.assertIn(f"fixture ({gap}), procedure ({gap}), evidence ({gap})", line)
+                self.assertIn("expected assessment matched: True", line)
+
     def test_credentials_and_untrusted_text(self):
         api = IssueAPI(ORIGINAL)
         api.issue["body"] += "\nAuthorization: Bearer exampleBearer\npassword=examplePassword\n/run @someone"
@@ -441,3 +470,64 @@ class SelectionTest(unittest.TestCase):
         event["inputs"]["issue_number"] = "-1"
         with self.assertRaises(ValueError):
             quality.select("workflow_dispatch", event, None)
+
+
+class WorkflowTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        path = HERE.parents[1] / "workflows" / "issue-quality.yml"
+        # Preserve the Actions event key "on", which YAML 1.1 treats as a boolean.
+        parser = """
+          stream = Psych.parse_stream(File.read(ARGV.fetch(0)))
+          stream.children.first.root.children.each_slice(2) do |key, _|
+            next unless key.value == "on"
+            key.plain = false
+            key.quoted = true
+            key.style = Psych::Nodes::Scalar::SINGLE_QUOTED
+          end
+          puts JSON.generate(Psych.safe_load(stream.to_yaml))
+        """
+        parsed = subprocess.run(["ruby", "-rpsych", "-rjson", "-e", parser, str(path)],
+                                check=True, capture_output=True, text=True)
+        cls.workflow = json.loads(parsed.stdout)
+
+    def test_only_pull_requests_and_manual_replay_can_trigger_quality(self):
+        self.assertEqual(self.workflow["on"], {
+            "workflow_dispatch": None,
+            "pull_request": {"paths": [
+                ".github/actions/issue-quality/**",
+                ".github/actions/issue-triage/triage.py",
+                ".github/workflows/issue-quality.yml",
+            ]},
+        })
+        self.assertEqual({
+            name: " ".join(job["if"].split())
+            for name, job in self.workflow["jobs"].items()
+        }, {
+            "test": "github.event_name == 'pull_request'",
+            "replay": "github.repository == 'tapstate/tapstate' && github.event_name == 'workflow_dispatch' && "
+                      "github.ref == format('refs/heads/{0}', github.event.repository.default_branch)",
+        })
+
+    def test_workflow_runs_only_offline_tests_and_read_only_replay(self):
+        self.assertEqual(self.workflow["permissions"], {"contents": "read"})
+        self.assertNotIn("env", self.workflow)
+        jobs = self.workflow["jobs"]
+        for name, job in jobs.items():
+            with self.subTest(job=name):
+                self.assertNotIn("permissions", job)
+                self.assertNotIn("env", job)
+                checkout, _ = job["steps"]
+                self.assertEqual(checkout["uses"].split("@", 1)[0], "actions/checkout")
+                self.assertIs(checkout["with"]["persist-credentials"], False)
+                self.assertNotIn("token", checkout["with"])
+                self.assertNotIn("env", checkout)
+        test_step = jobs["test"]["steps"][1]
+        self.assertEqual(test_step["run"], "python3 -m unittest discover -s .github/actions/issue-quality")
+        self.assertNotIn("env", test_step)
+        replay_step = jobs["replay"]["steps"][1]
+        self.assertEqual(replay_step["run"], "python3 .github/actions/issue-quality/quality.py replay")
+        self.assertEqual(replay_step["env"], {
+            "AWS_BEARER_TOKEN_BEDROCK": "${{ secrets.QUALITY_BEDROCK_KEY }}",
+            "AWS_EC2_METADATA_DISABLED": "true",
+        })
