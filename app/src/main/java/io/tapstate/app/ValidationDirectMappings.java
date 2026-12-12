@@ -96,7 +96,7 @@ final class ValidationDirectMappings {
             var target = resources.computeIfAbsent(mapping.target().sourceId(),id->StoredArtifacts.requireSource(artifacts,id));
             if (!mapping.source().nodeId().equals(source.id()) || !mapping.target().nodeId().equals(mapping.outputId()))
                 throw invalid("nodeBinding");
-            if (!TableRename.apply(mapping.source().table(), selected.sync().rename()).equals(mapping.target().table()))
+            if (!ValidationSelectedDeclarations.syncTable(selected, mapping.source().table()).equals(mapping.target().table()))
                 throw invalid("targetTableScope");
             // Inspection has already resolved aliases to the physical sources reached by this output.
             var declaration = new Declared(mapping, source, target, selected.sync(),

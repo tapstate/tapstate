@@ -178,6 +178,14 @@ final class ValidationReplay implements AutoCloseable {
         }
         if(value instanceof Map<?,?> fields)return carry(fields,carriers);
         if(value instanceof List<?> list)return list.stream().map(item->carryValue(item,carriers)).toList();
+        return expressionScalar(value);
+    }
+
+    private static Object expressionScalar(Object value) {
+        // CEL operates on the widened integer used by the pipeline. Restoring the
+        // carrier still returns the original physical width for unchanged fields.
+        if (value instanceof Integer || value instanceof Short || value instanceof Byte)
+            return ((Number) value).longValue();
         return value;
     }
     private static Map<String,Object> restore(Map<?,?> fields,IdentityHashMap<ConvertedValue,ValidationValues.Typed> carriers){
@@ -205,7 +213,7 @@ final class ValidationReplay implements AutoCloseable {
         if(value instanceof ValidationValues.Typed typed)return plainValue(typed.value());
         if(value instanceof Map<?,?> object)return plain(object);
         if(value instanceof List<?> list)return list.stream().map(ValidationReplay::plainValue).toList();
-        return value;
+        return expressionScalar(value);
     }
     @Override public void close() {
         for(var item:resources)try{item.close();}

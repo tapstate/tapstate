@@ -309,6 +309,20 @@ class ValidationLinearRulesTest {
     }
 
     @Test
+    void aggregatePredicateUsesThePipelineIntegerWidthBeforeDecidingItsEmptyGroup() {
+        var totals = new io.tapstate.core.model.TransformBody.Aggregate(List.of("id"), "=after.qty > 1000", Map.of(),
+                Map.of("n", io.tapstate.core.model.RollupField.of(io.tapstate.core.model.RollupFunction.COUNT, true, null, null, null)));
+        var type = io.tapstate.core.dsl.aggregate.ValueType.INT64;
+        var spec = io.tapstate.core.dsl.AggregateStepRules.compile("totals", totals,
+                Map.of("id", type, "qty", type), true, List.of("id"), "orders");
+        for (int qty : List.of(2, 1001)) {
+            var fields = ValidationReplay.plain(Map.of("id", 102L, "qty",
+                    new ValidationValues.Typed("exact-number", "int", "binding", "builtin", qty)));
+            assertThat(io.tapstate.core.dsl.AggregateRow.of(spec, fields).isPresent()).isEqualTo(qty > 1000);
+        }
+    }
+
+    @Test
     void streamsContiguousGroupsAndPreservesAnEmptyGlobalAtTrueEof() {
         var table=new ValidationTaskSpec.Table("src","src",null,null,"orders","model","codec");
         var key=List.of(binding(List.of("region")).components().getFirst(),binding(List.of("id")).components().getFirst());
@@ -391,6 +405,23 @@ class ValidationLinearRulesTest {
                     new Cursor(List.of(row(Map.of("id",7L)))))).toList();
             assertThat(ValidationUnionRows.count(branches,mode,()->{})).as(mode.name())
                     .isEqualTo(mode==io.tapstate.core.model.WriteMode.APPEND?2:1);
+        }
+    }
+
+    @Test
+    void replayMultipliesNarrowIntegralInputsAndRetainsOriginalTypedFields() {
+        var definition = declarations("""
+                transforms:
+                  - { id: computed, from: src.orders, type: map, fields: { total: '=after.qty * after.price' } }
+                serve: { from: computed, sync: [{ id: output, source: target }] }
+                """);
+        var qty = new ValidationValues.Typed("exact-number", "int", "binding", "builtin", 2);
+        var price = new ValidationValues.Typed("exact-number", "int", "binding", "builtin", 10);
+        var original = row(Map.of("id", 102L, "qty", qty, "price", price));
+        try (var program = new ValidationReplay(definition, List.of("id"), "orders", () -> {})) {
+            var fields = program.apply(original).getFirst().fields();
+            assertThat(fields).containsEntry("total", 20L).containsEntry("qty", qty).containsEntry("price", price);
+            assertThat(original.fields()).doesNotContainKey("total");
         }
     }
 

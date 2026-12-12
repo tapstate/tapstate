@@ -12,6 +12,18 @@ import org.junit.jupiter.api.Test;
 import static org.assertj.core.api.Assertions.*;
 
 class ValidationSelectedDeclarationsTest {
+    @Test void aggregateRenamesApplyToThePublishedStepWhileTheReaderUsesThePhysicalTable() {
+        var inputs = inputs("""
+                transforms:
+                  - { id: totals, from: input.orders, type: aggregate, key: [id], fields: { n: { count: true } } }
+                serve: { from: totals, sync: [{ id: out, source: target, on_full_load: clear, rename: { prefix: checked_ } }] }
+                """, false);
+        var selected = ValidationSelectedDeclarations.preflight(inputs, List.of(choice("orders")));
+        var mapping = selected.operatorMappings().getFirst();
+        assertThat(mapping.source().table()).isEqualTo("orders");
+        assertThat(mapping.target().table()).isEqualTo("checked_totals");
+    }
+
     @Test void physicalBindingsAreDerivedFromTheSelectedSnapshotBeforeAnyTaskOrModelExists(){
         var inputs=inputs("serve: { from: [input.orders, input.items], sync: [{ id: out, source: target, rename: { prefix: checked_ } }] }",false);
         var selected=ValidationSelectedDeclarations.inspect(inputs,List.of(choice("orders"),choice("items")));

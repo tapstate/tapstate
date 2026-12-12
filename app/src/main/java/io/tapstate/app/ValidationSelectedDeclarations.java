@@ -70,7 +70,7 @@ final class ValidationSelectedDeclarations {
             boolean view=inspection.output().kind()==ValidationDeclarations.OutputKind.VIEW;
             var target=StoredArtifacts.requireSource(artifacts,view?original.managedSource():inspection.sync().source());
             String destination=view?ViewTargetResolver.resolve(inspection.view(),target.id()).collection()
-                    :TableRename.apply(choice.table(),inspection.sync().rename());
+                    :syncTable(inspection, choice.table());
             var mapping=new ValidationTaskSpec.Mapping(choice.mappingId(),view?ValidationTaskSpec.OutputKind.VIEW:ValidationTaskSpec.OutputKind.SYNC,
                     choice.outputId(),table(source.id(),source,choice.table()),table(choice.outputId(),target,destination),null);
             if(allowOperatorScope&&(inspection.view()!=null||!inspection.steps().isEmpty())) {
@@ -92,6 +92,12 @@ final class ValidationSelectedDeclarations {
         }
         return new ValidationSelectedDeclarations(original,artifacts,mappings,inspections,operators);
     }
+    static String syncTable(ValidationDeclarations.Inspection output, String physicalTable) {
+        var step = singleOperator(output).orElse(null);
+        String published = step != null && step.body() instanceof TransformBody.Aggregate ? step.id() : physicalTable;
+        return TableRename.apply(published, output.sync().rename());
+    }
+
     private static void requireOutputRoot(ValidationDeclarations.Inspection output, Choice choice, ArtifactStore artifacts) {
         var route = nestRoute(output);
         var step = route.isEmpty() ? singleOperator(output).orElse(null) : route.get(nestStart(route));
