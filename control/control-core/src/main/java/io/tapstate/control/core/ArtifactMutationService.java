@@ -256,10 +256,20 @@ public final class ArtifactMutationService {
 
     /** Shares Artifact guards and reclaim while attributing the whole-Pipeline operation to its own audit verb. */
     void deletePipeline(String principal, String id, String expectedContentHash) {
-        delete(principal, id, expectedContentHash, ControlOperations.PIPELINE_DELETE);
+        delete(principal, id, null, expectedContentHash, ControlOperations.PIPELINE_DELETE);
+    }
+
+    /** Reuses an already-loaded Pipeline resource from PipelineDeletionService to avoid a duplicate CONFIG read. */
+    void deletePipeline(String principal, PipelineResource target, String expectedContentHash) {
+        Objects.requireNonNull(target, "target");
+        delete(principal, target.id(), target, expectedContentHash, ControlOperations.PIPELINE_DELETE);
     }
 
     private void delete(String principal, String id, String expectedContentHash, Operation operation) {
+        delete(principal, id, null, expectedContentHash, operation);
+    }
+
+    private void delete(String principal, String id, Resource preloadedTarget, String expectedContentHash, Operation operation) {
         Objects.requireNonNull(principal, "principal");
         Objects.requireNonNull(id, "id");
         if (expectedContentHash == null) {
@@ -270,23 +280,15 @@ public final class ArtifactMutationService {
         // stored resource to find one of them makes an unrelated document this version cannot parse fail
         // the lookup — so a single unreadable sibling would answer every removal in the store with the
         // same io diagnostic, including the removal of the document that cannot be read.
-        Resource target = store.get(id)
-                .orElseThrow(() -> error(ArtifactError.NOT_FOUND, Map.of("id", id)));
-        if (target instanceof SourceResource source && source.metadata() != null
-                && "true".equals(source.metadata().labels().get("store"))) {
-            throw new TapstateException(ControlError.MALFORMED_REQUEST,
-                    Map.of("reason", "the state store cannot be removed through artifact deletion"), null);
-        }
+        Resource target = preloadedTarget != null ? preloadedTarget
+                : store.get(id).orElseThrow(() -> error(ArtifactError.NOT_FOUND, Map.of("id", id)));
+        requireDeletableSource(target);
 
         // A read-only inventory may omit a row this build cannot reconstruct. A destructive check may
         // not: without the resource, its references are unknown rather than absent, so the strict list
         // fails closed before any audit record or deletion is written.
         refuseWhenReferenced(target, store.list());
-        Runnable nativeDeletion = null;
-        if (target instanceof PipelineResource pipeline) {
-            if (pipelineDeletion == null) refuseWhenNotStopped(id);
-            else nativeDeletion = Objects.requireNonNull(pipelineDeletion.prepare(pipeline, expectedContentHash), "original deletion");
-        }
+        Runnable originalDeletion = preparePipelineDeletion(target, id, expectedContentHash);
 
         // Both grounds are judged above, outside the gate, so a refusal writes no audit record and leaves
         // the store untouched. What the gate wraps is the destruction itself: the record lands before the
@@ -296,32 +298,52 @@ public final class ArtifactMutationService {
         // runs before the compare below, and on the branch where that compare refuses, the version the
         // caller offered is the only one that describes the attempt.
         AuditContext audit = new AuditContext(principal, id, expectedContentHash);
-        Runnable originalDeletion = nativeDeletion;
         auditGate.dispatch(operation, audit, () -> {
             if (originalDeletion != null) {
                 originalDeletion.run(); return null;
             }
-            switch (store.delete(id, expectedContentHash)) {
-                case DELETED -> {
-                }
-                case NOT_FOUND -> throw error(ArtifactError.NOT_FOUND, Map.of("id", id));
-                case VERSION_CONFLICT -> throw error(ArtifactError.VERSION_CONFLICT, Map.of("id", id));
-                default -> throw new IllegalStateException("unexpected artifact mutation outcome for delete");
-            }
-
-            if (target instanceof PipelineResource) {
-                reclaim(id);
-            }
-            if (target instanceof SourceResource) {
-                // A follow is not in the reference graph, so neither refusal above ever sees one: a
-                // source read by nothing but a pair of eyes deletes cleanly while those eyes keep
-                // being handed rows from it. The kind-specific door does this already; a removal has
-                // to mean the same thing through both, or which endpoint the caller happened to use
-                // decides whether the readers are told.
-                follows.closeFollowsOf(id);
-            }
+            deleteStoredArtifact(target, id, expectedContentHash);
             return null;
         });
+    }
+
+    private static void requireDeletableSource(Resource target) {
+        if (target instanceof SourceResource source && source.metadata() != null
+                && "true".equals(source.metadata().labels().get("store"))) {
+            throw new TapstateException(ControlError.MALFORMED_REQUEST,
+                    Map.of("reason", "the state store cannot be removed through artifact deletion"), null);
+        }
+    }
+
+    private Runnable preparePipelineDeletion(Resource target, String id, String expectedContentHash) {
+        if (!(target instanceof PipelineResource pipeline)) return null;
+        if (pipelineDeletion == null) {
+            refuseWhenNotStopped(id);
+            return null;
+        }
+        return Objects.requireNonNull(pipelineDeletion.prepare(pipeline, expectedContentHash), "original deletion");
+    }
+
+    private void deleteStoredArtifact(Resource target, String id, String expectedContentHash) {
+        switch (store.delete(id, expectedContentHash)) {
+            case DELETED -> {
+                // Artifact already removed; continue with follow-up cleanup below.
+            }
+            case NOT_FOUND -> throw error(ArtifactError.NOT_FOUND, Map.of("id", id));
+            case VERSION_CONFLICT -> throw error(ArtifactError.VERSION_CONFLICT, Map.of("id", id));
+            default -> throw new IllegalStateException("unexpected artifact mutation outcome for delete");
+        }
+        if (target instanceof PipelineResource) {
+            reclaim(id);
+        }
+        if (target instanceof SourceResource) {
+            // A follow is not in the reference graph, so neither refusal above ever sees one: a
+            // source read by nothing but a pair of eyes deletes cleanly while those eyes keep
+            // being handed rows from it. The kind-specific door does this already; a removal has
+            // to mean the same thing through both, or which endpoint the caller happened to use
+            // decides whether the readers are told.
+            follows.closeFollowsOf(id);
+        }
     }
 
     /**

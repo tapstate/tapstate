@@ -111,6 +111,42 @@ class PipelineDeletionGuardTest {
     }
 
     @org.junit.jupiter.api.Test
+    void validationWaitRechecksGuardBeforeContinuingToConsumers() {
+        var configuration = mock(PipelineRetirements.class);
+        var cache = mock(PipelineCacheRetirements.class);
+        var consumers = mock(SrsConsumerStore.class);
+        var notes = mock(RequiredNoteStore.class);
+        var original = mock(PipelineRetirementPreparation.class);
+        var receipt = mock(PipelineRetirementReceipt.class);
+        var result = mock(PipelineRetirementResult.class);
+        var scope = new PipelineIntentScope("cluster", 1, "cache", "flow", 1);
+        var request = new PipelineRetirementRequest("delete", scope, "a".repeat(64), Optional.empty());
+        when(original.request()).thenReturn(request);
+        when(configuration.begin(request)).thenReturn(original);
+        when(configuration.complete(receipt)).thenReturn(result);
+        when(cache.retire(eq(original), any(), eq(Optional.empty()))).thenReturn(receipt);
+        when(consumers.guardedBy(any())).thenReturn(consumers);
+        when(consumers.forPipeline(scope)).thenReturn(List.of());
+        when(notes.guardedBy(any())).thenReturn(notes);
+        when(notes.retirements(scope, "delete")).thenReturn(List.of());
+        var releases = new PipelinePrivateNoteRetirement(notes, mock(PipelineStateRebuilds.class),
+                (retirement, config, purpose, cluster, guard) -> Optional.empty());
+        var node = new WorkloadClaimFence(new WorkloadClaimKey("cluster", WorkloadClaimType.NODE_SESSION, "node"),
+                new WorkloadOwner("node", "boot"), 1, 0, 1);
+        var guardCalls = new java.util.concurrent.atomic.AtomicInteger();
+        var closeAttempts = new java.util.concurrent.atomic.AtomicInteger();
+        var coordinator = new PipelineDeletionCoordinator(configuration, cache, consumers, releases, () -> node, () -> {},
+                (fixed, manifest) -> new PipelineDeletionCoordinator.Isolated(
+                        Optional.empty(), guardCalls::incrementAndGet, () -> {}, ignored -> {}),
+                (fixed, current, local) -> closeAttempts.incrementAndGet() >= 2);
+
+        assertThat(coordinator.delete(request, Optional.empty())).isSameAs(result);
+        assertThat(closeAttempts.get()).isEqualTo(2);
+        // isolate check (1) + pre-loop (1) + inside wait (1) + post-wait recheck (1)
+        assertThat(guardCalls.get()).isGreaterThanOrEqualTo(4);
+    }
+
+    @org.junit.jupiter.api.Test
     void theLatestAdmittedIntentFromTheFinalRestCheckIsPassedToConfigAdmission() {
         var configuration = mock(PipelineRetirements.class);
         var cache = mock(PipelineCacheRetirements.class);
