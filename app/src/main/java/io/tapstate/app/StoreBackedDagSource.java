@@ -5543,19 +5543,19 @@ final class StoreBackedDagSource implements DagSource {
             @Override public void saveAll(List<Resource> artifacts) { throw new UnsupportedOperationException(); }
         };
         var models = new HashMap<SourceResource, Optional<SourceModel>>();
+        var schemaBatchLoaded = new java.util.concurrent.atomic.AtomicBoolean();
         var prefetchedSchemas = new java.util.concurrent.atomic.AtomicReference<
-                Optional<Map<String, io.tapstate.spi.store.DiscoveredSourceModel>>>();
+                Map<String, io.tapstate.spi.store.DiscoveredSourceModel>>();
         var captured = new StoreBackedDagSource(storePort, sinkWriterBinder, nestSettings, storeReachability,
                 sourcePlacement, catalogArtifacts, requireMarkedStore, members, parallelismBudget, modelRecords,
                 source -> models.computeIfAbsent(source, value -> {
                     if (schemaSourceIds.contains(value.id())) {
-                        var loaded = prefetchedSchemas.get();
-                        if (loaded == null) {
-                            loaded = readCatalogSchemas(schemaSourceIds);
-                            prefetchedSchemas.set(loaded);
+                        if (schemaBatchLoaded.compareAndSet(false, true)) {
+                            readCatalogSchemas(schemaSourceIds).ifPresent(prefetchedSchemas::set);
                         }
-                        if (loaded.isPresent()) {
-                            var model = Optional.ofNullable(loaded.orElseThrow().get(value.id()));
+                        var loaded = prefetchedSchemas.get();
+                        if (loaded != null) {
+                            var model = Optional.ofNullable(loaded.get(value.id()));
                             return Optional.ofNullable(SourceDiscovery.matched(model, value));
                         }
                     }
