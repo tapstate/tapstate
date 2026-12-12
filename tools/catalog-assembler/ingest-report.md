@@ -1,9 +1,9 @@
 # Connector catalog ingest report
 
-Spec SHA: `ebdb247`
+Spec SHA: `122355b`
 Capability SHA: `cc13816`
 
-> The capability face comes from an earlier upstream revision than the spec face: modes, sink and write semantics were derived at `cc13816`, while the structure below was read at `ebdb247`. A full refresh brings them back together.
+> The capability face comes from an earlier upstream revision than the spec face: modes, sink and write semantics were derived at `cc13816`, while the structure below was read at `122355b`. A full refresh brings them back together.
 Ingested connectors: 82
 
 ## Unclassified — no resolvable mode (need tapstate.modes)
@@ -113,3 +113,4 @@ Ingested connectors: 82
 - [MULTI_SPEC] coding-connector: spec.json
 - [MULTI_SPEC] lark-doc-connector: spec-oauth.json
 - [NO_CANONICAL_SPEC] connector-perf-test: no @TapConnectorClass and no spec.json
+- [NO_CANONICAL_SPEC] source-ddl-it-support: no @TapConnectorClass and no spec.json
