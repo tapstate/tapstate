@@ -500,10 +500,14 @@ final class MongoCachePipelineRebuilds implements PipelineCacheRebuilds {
         if (!isStalePriorGenerationMarker(row, scope, state, prior)) {
             return false;
         }
+        String pipeline = scope.pipelineId();
+        long currentGeneration = scope.stateGeneration();
+        long markerGeneration = prior.target().stateGeneration();
+        Object operation = prior.marker().get(OPERATION_ID);
+        Object markerPreparation = prior.marker().get(PREPARATION_ID);
         LOG.warn("Ignoring a pipeline rebuild marker from an earlier generation "
                         + "(pipeline={}, generation={}, markerGeneration={}, operation={}, markerPreparation={}, currentPreparation={})",
-                scope.pipelineId(), scope.stateGeneration(), prior.target().stateGeneration(),
-                prior.marker().get(OPERATION_ID), prior.marker().get(PREPARATION_ID), preparationId);
+                pipeline, currentGeneration, markerGeneration, operation, markerPreparation, preparationId);
         return true;
     }
 
