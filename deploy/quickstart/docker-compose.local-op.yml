@@ -1,0 +1,28 @@
+# Overlay for the checkout-only Quickstart local-op command on Linux arm64.
+# The server image is selected by the launcher's version preflight.
+services:
+  mongo:
+    image: mongo@sha256:9854f7139445d766a9523571d6f047530c45547460ffcf8259eb2bf4264632ca
+    platform: linux/arm64
+    pull_policy: never
+  server:
+    image: ${TAPSTATE_LOCAL_OP_IMAGE:?use Quickstart local-op to select the server image}
+    platform: linux/arm64
+    pull_policy: never
+  browser-gateway:
+    image: nginx@sha256:65645c7bb6a0661892a8b03b89d0743208a18dd2f3f17a54ef4b76fb8e2f2a10
+    platform: linux/arm64
+    pull_policy: never
+
+# Bind even a partially created project to its checkout before it has a server.
+volumes:
+  tapstate-quickstart-installation:
+    labels:
+      io.tapstate.local-op.checkout: ${TAPSTATE_LOCAL_OP_CHECKOUT:?use Quickstart local-op from its checkout}
+  tapstate-quickstart-mongo:
+    labels:
+      io.tapstate.local-op.checkout: ${TAPSTATE_LOCAL_OP_CHECKOUT:?use Quickstart local-op from its checkout}
+networks:
+  default:
+    labels:
+      io.tapstate.local-op.checkout: ${TAPSTATE_LOCAL_OP_CHECKOUT:?use Quickstart local-op from its checkout}
