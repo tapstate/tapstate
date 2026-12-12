@@ -33,4 +33,34 @@ class DesiredStateTest {
         assertThatThrownBy(() -> new DesiredState("p1", PipelineState.RUNNING, null))
                 .isInstanceOf(NullPointerException.class);
     }
+
+    @Test
+    @DisplayName("a consumed RUNNING intent settles at FAILED and COMPLETED unless a one-shot start is owed")
+    void targetStateAtTreatsFailedLikeCompletedForConsumedAndOwedStarts() {
+        var failed = new CheckpointDoc("p1", StateJson.of(PipelineState.FAILED), 4L, java.time.Instant.EPOCH);
+        var completed = new CheckpointDoc("p1", StateJson.of(PipelineState.COMPLETED), 4L, java.time.Instant.EPOCH);
+        var stopped = new CheckpointDoc("p1", StateJson.of(PipelineState.STOPPED), 4L, java.time.Instant.EPOCH);
+
+        var consumed = new DesiredState("p1", PipelineState.RUNNING, "rev-1");
+        assertThat(consumed.rebuildOwedAt(failed)).isFalse();
+        assertThat(consumed.targetStateAt(failed)).isEqualTo(PipelineState.FAILED);
+        assertThat(consumed.targetStateAt(completed)).isEqualTo(PipelineState.COMPLETED);
+        assertThat(consumed.targetStateAt(stopped)).isEqualTo(PipelineState.RUNNING);
+
+        var owedAtSameEpoch = new DesiredState("p1", PipelineState.RUNNING, "rev-1", false, "asm", true, 4L);
+        assertThat(owedAtSameEpoch.rebuildOwedAt(failed)).isTrue();
+        assertThat(owedAtSameEpoch.targetStateAt(failed)).isEqualTo(PipelineState.RUNNING);
+
+        var owedBeforeTerminal = new DesiredState("p1", PipelineState.RUNNING, "rev-1", false, "asm", true, 3L);
+        assertThat(owedBeforeTerminal.rebuildOwedAt(failed)).isTrue();
+        assertThat(owedBeforeTerminal.targetStateAt(failed)).isEqualTo(PipelineState.RUNNING);
+
+        var newerThanCheckpoint = new DesiredState("p1", PipelineState.RUNNING, "rev-1", false, "asm", true, 5L);
+        assertThat(newerThanCheckpoint.rebuildOwedAt(failed)).isFalse();
+        assertThat(newerThanCheckpoint.targetStateAt(failed)).isEqualTo(PipelineState.RUNNING);
+
+        var alreadyExecutedStart = new DesiredState("p1", PipelineState.RUNNING, "rev-1", false, "asm", true, 2L);
+        assertThat(alreadyExecutedStart.rebuildOwedAt(failed)).isFalse();
+        assertThat(alreadyExecutedStart.targetStateAt(failed)).isEqualTo(PipelineState.FAILED);
+    }
 }

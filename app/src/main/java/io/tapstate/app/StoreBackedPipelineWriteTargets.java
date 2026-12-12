@@ -14,12 +14,12 @@ import io.tapstate.spi.store.PipelinePreparationInputs;
 import io.tapstate.spi.store.SourceModel;
 import io.tapstate.spi.store.SrsStores;
 
-import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
@@ -30,12 +30,19 @@ import java.util.function.Supplier;
 final class StoreBackedPipelineWriteTargets implements PipelineWriteTargets {
 
     private final StoreBackedDagSource source;
+    private final io.tapstate.adapters.pdk.ConnectorProvisioner connectors;
 
     StoreBackedPipelineWriteTargets(StorePort storePort) {
         this(storePort, false);
     }
 
     StoreBackedPipelineWriteTargets(StorePort storePort, boolean requireMarkedStore) {
+        this(storePort, requireMarkedStore, null);
+    }
+
+    StoreBackedPipelineWriteTargets(StorePort storePort, boolean requireMarkedStore,
+            io.tapstate.adapters.pdk.ConnectorProvisioner connectors) {
+        this.connectors = connectors;
         this.source = new StoreBackedDagSource(Objects.requireNonNull(storePort, "storePort"),
                 NestSettings.defaults(), StoreReachability.assumingReachable(),
                 SourcePlacement.anyMember(), requireMarkedStore);
@@ -51,7 +58,7 @@ final class StoreBackedPipelineWriteTargets implements PipelineWriteTargets {
             Optional<io.tapstate.spi.store.PipelineIntentScope> original) {
         var scope = original.map(store::planningScope).orElseGet(() -> store.planningScope(pipeline.id()));
         var live = store.artifacts();
-        var resources = new HashMap<String, Optional<Resource>>();
+        var resources = new ConcurrentHashMap<String, Optional<Resource>>();
         var inventoryFacts = original.isPresent() ? store.startPlanningInventory(pipeline)
                 .or(() -> live.startPlanningInventory(pipeline)) : live.startPlanningInventory(pipeline);
         inventoryFacts.ifPresent(inventory -> {
@@ -64,7 +71,7 @@ final class StoreBackedPipelineWriteTargets implements PipelineWriteTargets {
             private Optional<String> managed = Optional.empty();
             private boolean managedLoaded;
             private List<Resource> all;
-            @Override public Optional<String> managedDefaultSourceId() {
+            @Override public synchronized Optional<String> managedDefaultSourceId() {
                 if (!managedLoaded) {
                     managed = inventoryFacts.flatMap(ArtifactStore.ReadableInventory::managedDefaultSourceId)
                             .or(live::managedDefaultSourceId);
@@ -73,13 +80,13 @@ final class StoreBackedPipelineWriteTargets implements PipelineWriteTargets {
                 return managed;
             }
             @Override public Optional<Resource> get(String id) { return resources.computeIfAbsent(id, live::get); }
-            @Override public List<Resource> list() {
+            @Override public synchronized List<Resource> list() {
                 if (all == null) all = live.list();
                 return all;
             }
             @Override public void saveAll(List<Resource> values) { throw new UnsupportedOperationException(); }
         };
-        var models = new HashMap<SourceResource, Optional<SourceModel>>();
+        var models = new ConcurrentHashMap<SourceResource, Optional<SourceModel>>();
         Function<SourceResource, SourceModel> discovery = definition -> models.computeIfAbsent(definition,
                 key -> Optional.ofNullable(original.isPresent()
                         ? SourceDiscovery.matched(store.startSchemas().get(key.id()), key)
@@ -92,6 +99,8 @@ final class StoreBackedPipelineWriteTargets implements PipelineWriteTargets {
             }
         };
         var startProgress=chains.startProgress(pipeline,scope.scope(),captured,discovery,progress);
+        var assessment = new NativeCdcStartAssessment(store, pipeline, scope.scope(), scope.verify(), connectors,
+                () -> source.cdcStartInputs(pipeline, captured, discovery, scope.scope()));
         return new StartPlanner.Reads(startProgress::chains,
                 startProgress::read, () -> source.startWriteTargets(pipeline, captured, discovery),
                 scope.verify(), () -> {
@@ -107,6 +116,7 @@ final class StoreBackedPipelineWriteTargets implements PipelineWriteTargets {
                             PipelinePreparationInputs.of(scope.scope(), pipeline, sources, tables),
                             CloudProductOutcomes.plannedTaskDimensions(pipeline, sources.values())));
                 }, id -> captured.get(id).filter(SourceResource.class::isInstance).map(SourceResource.class::cast)
-                        .filter(resolved -> id.equals(resolved.id())));
+                        .filter(resolved -> id.equals(resolved.id())),
+                check -> assessment.evaluate(check.clock(), check.deadline(), check.plan().clearsFirst()));
     }
 }

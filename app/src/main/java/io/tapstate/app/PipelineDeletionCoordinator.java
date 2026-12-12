@@ -34,25 +34,37 @@ final class PipelineDeletionCoordinator {
         this.validation=Objects.requireNonNull(validation);
     }
     PipelineRetirementResult delete(PipelineRetirementRequest original,Optional<OperatorRunManifest> manifest) {
-        return delete(original, manifest, null);
+        return delete(original, manifest, (PipelineIntentSnapshot) null);
     }
     PipelineRetirementResult delete(PipelineRetirementRequest original,Optional<OperatorRunManifest> manifest,
             PipelineIntentSnapshot expectedIntent) {
-        return delete(original, manifest, expectedIntent, null);
+        return delete(original, manifest, () -> expectedIntent, null);
+    }
+    PipelineRetirementResult delete(PipelineRetirementRequest original,Optional<OperatorRunManifest> manifest,
+            Supplier<PipelineIntentSnapshot> expectedIntent) {
+        return delete(original, manifest, Objects.requireNonNull(expectedIntent), null);
     }
 
     PipelineRetirementResult deleteAfterFirstClear(PipelineRetirementRequest original, Optional<OperatorRunManifest> manifest,
             PipelineIntentSnapshot expectedIntent, PipelineIntentSnapshot clearingStop) {
-        return delete(original, manifest, Objects.requireNonNull(expectedIntent), Objects.requireNonNull(clearingStop));
+        Objects.requireNonNull(expectedIntent);
+        return delete(original, manifest, () -> expectedIntent, Objects.requireNonNull(clearingStop));
     }
 
     private PipelineRetirementResult delete(PipelineRetirementRequest original, Optional<OperatorRunManifest> manifest,
-            PipelineIntentSnapshot expectedIntent, PipelineIntentSnapshot clearingStop) {
+            Supplier<PipelineIntentSnapshot> expectedIntent, PipelineIntentSnapshot clearingStop) {
         activeNode.run();var completed=configuration.completed(original.scope().pipelineId(),original.operationId());
         if(completed.isPresent())return same(original,completed.orElseThrow());
         var retired=isolation.isolate(original,manifest);retired.requireRetired().run();activeNode.run();
-        var preparation = clearingStop != null ? configuration.beginAfterFirstClear(original, expectedIntent, clearingStop)
-                : expectedIntent == null ? configuration.begin(original) : configuration.begin(original, expectedIntent);
+        var admitted = expectedIntent.get();
+        PipelineRetirementPreparation preparation;
+        if (clearingStop != null) {
+            preparation = configuration.beginAfterFirstClear(original, admitted, clearingStop);
+        } else if (admitted == null) {
+            preparation = configuration.begin(original);
+        } else {
+            preparation = configuration.begin(original, admitted);
+        }
         return execute(preparation, retired);
     }
     Optional<PipelineRetirementResult> resume(PipelineIntentScope scope,String operationId,Optional<OperatorRunManifest> manifest) {
@@ -69,20 +81,24 @@ final class PipelineDeletionCoordinator {
         Runnable guard=() -> {activeNode.run();isolated.requireRetired().run();activeNode.run();};
         guard.run();configuration.requirePending(original);var currentNode=Objects.requireNonNull(node.get());
         long started=System.nanoTime();
+        boolean waitedValidation = false;
         while(!validation.close(original,currentNode,local)) {
+            waitedValidation = true;
             guard.run();
             if(System.nanoTime()-started>=java.time.Duration.ofSeconds(30).toNanos())
                 throw new TapstateException(io.tapstate.runtime.engine.EngineError.JOB_STILL_ENDING,
                         Map.of("pipeline",original.request().scope().pipelineId(),"seconds",30),null);
         }
-        guard.run();
+        if (waitedValidation) guard.run();
         var originalConsumers=consumers.guardedBy(local);
         var members=originalConsumers.forPipeline(original.request().scope());
+        boolean detachedConsumers = false;
         for(var member:members) {
             guard.run();if(member.detached())continue;
+            detachedConsumers = true;
             if (originalConsumers.detachForRetirement(original,member,currentNode,isolated.cache()).isEmpty()) throw fenced();
         }
-        guard.run();
+        if (detachedConsumers) guard.run();
         var receipt = cache.retire(original, currentNode, isolated.cache());
         Runnable afterRetirement = () -> isolated.requireReceipt().accept(receipt);
         notes.delete(original, configuration, afterRetirement, local);

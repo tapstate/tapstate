@@ -15,6 +15,14 @@ import org.junit.jupiter.api.Test;
 import static org.assertj.core.api.Assertions.assertThat;
 
 class ManagedStorageInspectionTest {
+    @Test void everyAttachedMemberPreparesOptionalStorageAwayFromTheCaller() throws Exception {
+        var prepared = new java.util.concurrent.CompletableFuture<Thread>();
+        try (var worker = new ManagedStorageInspection(Clock.systemUTC(), () -> false, List.of(), observation -> {})) {
+            worker.start(() -> prepared.complete(Thread.currentThread()));
+            assertThat(prepared.get(5, java.util.concurrent.TimeUnit.SECONDS)).isNotSameAs(Thread.currentThread());
+        }
+    }
+
     @Test void unavailableDomainsDoNotReportHealthyAndOnlyTheSelectedMemberScans() {
         var selected = new AtomicBoolean(false);
         var recorded = new ArrayList<ManagedStorageInspection.Observation>();

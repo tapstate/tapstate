@@ -88,7 +88,7 @@ final class PipelineDraftEdits {
         }
         return new PipelineDraft.Wizard(wizard.root(), wizard.related(), wizard.transforms(),
                 new PipelineDraft.Output(wizard.output().kind(), with(wizard.output().config(), policy)),
-                wizard.sourceNodeConfigs());
+                wizard.sourceNodeConfigs(), wizard.readMode());
     }
 
     private static Map<String, Object> with(Map<String, Object> config, String policy) {

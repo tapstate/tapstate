@@ -51,7 +51,14 @@ public record PipelineCatalogItem(
             ObservationFailure failure,
             Instant observedAt,
             IntentReadFailure intentReadFailure,
-            StopState stopState) {
+            StopState stopState,
+            ObservationFailure startAdmissionFailure) {
+
+        public Status(DisplayState state, UiState displayState, PipelineState desiredState,
+                PipelineState observedState, ObservationFailure failure, Instant observedAt,
+                IntentReadFailure intentReadFailure, StopState stopState) {
+            this(state, displayState, desiredState, observedState, failure, observedAt, intentReadFailure, stopState, null);
+        }
 
         public Status(DisplayState state, UiState displayState, PipelineState desiredState,
                 PipelineState observedState, ObservationFailure failure, Instant observedAt,

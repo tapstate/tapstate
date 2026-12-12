@@ -3,6 +3,7 @@ package io.tapstate.control.restapi;
 import com.fasterxml.jackson.annotation.JsonInclude;
 
 import io.tapstate.control.core.PipelineCatalogItem;
+import io.tapstate.core.common.StartCheckDefinitions;
 import io.tapstate.core.common.TapstateErrorCode;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.lifecycle.ObservationFailure;
@@ -94,7 +95,18 @@ public record ApiError(String code, Map<String, Object> params, String message,
     }
 
     static ApiError from(ObservationFailure failure, MessageCatalog catalog, Locale locale) {
-        return failure == null ? null : render(failure.code(), failure.params(), failure.diagnostic(), catalog, locale);
+        if (failure == null) return null;
+        var cdc = StartCheckDefinitions.CDC_BEFORE_IMAGE_REFUSED;
+        if (!cdc.code().equals(failure.code())) {
+            return render(failure.code(), failure.params(), failure.diagnostic(), catalog, locale);
+        }
+        // Keep replay coordinates in the response as metadata, outside the catalog's text parameters.
+        var params = new TreeMap<String, Object>(failure.params());
+        var text = new LinkedHashMap<>(params);
+        text.keySet().retainAll(cdc.parameters());
+        var rendered = catalog.render(failure.code(), text, locale);
+        return new ApiError(failure.code(), params, rendered.message(), rendered.solution(),
+                localizeDiagnostic(failure.diagnostic(), catalog, locale));
     }
 
     static ApiError from(PipelineCatalogItem.IntentReadFailure failure, MessageCatalog catalog, Locale locale) {

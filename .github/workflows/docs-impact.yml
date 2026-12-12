@@ -1,4 +1,4 @@
-# Whether the documentation-impact section was answered, and whether it agrees with the label.
+# Checks the documentation-impact decision and any shared delivery receipts.
 #
 # A required check, unlike the template gate beside it, and the difference is what each one can
 # know. That one asks whether prose is any good, which no grep decides, so it stays advisory. This
@@ -8,8 +8,7 @@
 # then every one of those pull requests is merged and its body is nobody's to fix.
 #
 # `pull_request`, deliberately, and not the `pull_request_target` its sibling `docs-followup.yml`
-# needs. That one has to reach a secret; this one reads the event payload and runs a shell script, so
-# it wants no secrets and must never have any. The consequence is the one that matters: it runs, and
+# needs. This workflow uses the read-only GitHub Actions token and no repository secrets. It runs and
 # reports, on a pull request from a fork. A check that quietly declines to run on outside
 # contributions is not a lenient check -- it is an absent one, and an absent check-run is invisible
 # to anything counting failures.
@@ -23,16 +22,46 @@ on:
   pull_request:
     branches:
       - main
-    types: [opened, edited, labeled, unlabeled, synchronize]
+    types: [opened, reopened, edited, labeled, unlabeled, synchronize, ready_for_review]
 
 permissions:
   contents: read
+  issues: read
+  pull-requests: read
+
+concurrency:
+  group: docs-impact-${{ github.event.pull_request.number }}-${{ github.sha }}
+  cancel-in-progress: true
 
 jobs:
   docs-impact:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      # Keep the required job name. Both this step and the documentation check must pass.
+      - name: Verify shared delivery on the merge candidate
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          checker=.github/scripts/shared-delivery.py
+          trusted_checker="$RUNNER_TEMP/shared-delivery.py"
+          git cat-file -e "$BASE_SHA^{commit}"
+          if git cat-file -e "$BASE_SHA:$checker" 2>/dev/null; then
+            git show "$BASE_SHA:$checker" > "$trusted_checker"
+          else
+            # Bootstrap the check on the pull request that introduces it.
+            cp "$checker" "$trusted_checker"
+          fi
+          python3 -I "$trusted_checker"
+
+      - name: The shared delivery gate refuses incomplete and stale receipts
+        run: python3 -B .github/scripts/shared-delivery-smoke.py
 
       - name: The gate still decides the way it is supposed to
         run: |

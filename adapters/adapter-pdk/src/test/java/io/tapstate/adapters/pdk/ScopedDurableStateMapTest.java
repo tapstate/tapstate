@@ -104,6 +104,20 @@ class ScopedDurableStateMapTest {
     }
 
     @Test
+    void readingCarriedNotesForACapabilityProbeDoesNotPublishThem() {
+        RequiredNoteStore store = scripted((method, args) -> switch (method) {
+            case "read" -> new RequiredNoteValue(0, null);
+            case "carryBlocked" -> false;
+            case "readCarried" -> value(1, "retained-reader");
+            default -> throw unexpected(method);
+        });
+        var notes = new PdkCdcCapabilityProbe.ReadOnlyNotes(map(store, PRIMARY, List.of(EARLIER), true));
+        assertThat(notes.get("SERVER_NAME")).isEqualTo("retained-reader");
+        assertThatThrownBy(() -> notes.putIfAbsent("SERVER_NAME", "new-reader"))
+                .isInstanceOf(UnsupportedOperationException.class);
+    }
+
+    @Test
     void conflictingEarlierScopesRefuseBeforePublishingAnyCarry() {
         var another = pipeline("p2", "source");
         RequiredNoteStore store = scripted((method, args) -> switch (method) {
