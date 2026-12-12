@@ -860,11 +860,12 @@ final class RealProcessServer implements ServerHandle {
         try {
             ClusterFixtureTiming.spawnBegin(port);
             releaseLaunchPorts(port, extraArguments);
-            return new ProcessBuilder(command)
+            var builder = new ProcessBuilder(command)
                     .directory(workingDirectory.toFile())
                     .redirectErrorStream(true)
-                    .redirectOutput(output.toFile())
-                    .start();
+                    .redirectOutput(output.toFile());
+            ClusterMemberJvm.isolateLaunchOptions(builder, jvmOptions);
+            return builder.start();
         } catch (IOException e) {
             throw new UncheckedIOException("could not launch " + jar, e);
         }

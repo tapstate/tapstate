@@ -57,7 +57,9 @@ class AFailedJoiningCandidateLeavesItsHealthyPeersRunningIT {
             Process joining=null;
             try {
                 RealProcessServer.releasePort(httpPort); RealProcessServer.releasePort(memberPort);
-                joining=new ProcessBuilder(arguments).directory(work.toFile()).redirectErrorStream(true).redirectOutput(output.toFile()).start();
+                var builder=new ProcessBuilder(arguments).directory(work.toFile()).redirectErrorStream(true).redirectOutput(output.toFile());
+                ClusterMemberJvm.isolateLaunchOptions(builder, memberJvm.arguments());
+                joining=builder.start();
                 Process child=joining;
                 Await.until("the candidate to start its actual native member",BOUND,() -> {
                     assertThat(child.isAlive()).as(() -> memberJvm.startupDiagnostic(JOINING, output)).isTrue();

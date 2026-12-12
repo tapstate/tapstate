@@ -1,6 +1,7 @@
 package io.tapstate.e2e;
 
 import com.sun.management.HotSpotDiagnosticMXBean;
+import io.tapstate.testsupport.JvmTestEnvironment;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.lang.management.ManagementFactory;
@@ -8,6 +9,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.regex.Pattern;
 
 /** Supplies compatible JVM settings for process members of a test cluster. */
@@ -48,6 +50,12 @@ record ClusterMemberJvm(long requestedHeapBytes, long maximumHeapBytes, int proc
         arguments.add("-Xmx" + requestedHeapBytes);
         arguments.add("-XX:ActiveProcessorCount=" + processors);
         return List.copyOf(arguments);
+    }
+
+    static void isolateLaunchOptions(ProcessBuilder builder, List<String> options) {
+        if (COLLECTORS.stream().map(flag -> "-XX:+" + flag).anyMatch(options::contains)) {
+            JvmTestEnvironment.configure(builder, Map.of());
+        }
     }
 
     String startupDiagnostic(String node, Path output) {
