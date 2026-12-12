@@ -191,4 +191,85 @@ class PipelinePrivateNoteRetirementTest {
         }
     }
 
+    @Test void deleteDefersColdProbedNoReleaseNotesIntoOneBatchCompletion() {
+        var notes = mock(RequiredNoteStore.class);
+        when(notes.guardedBy(any())).thenReturn(notes);
+        var lifecycle = mock(PipelineRetirements.class);
+        var original = mock(PipelineRetirementPreparation.class);
+        var scope = new PipelineIntentScope("cluster", 1, "cache", "flow", 1);
+        var request = new PipelineRetirementRequest("op-delete", scope, "a".repeat(64), Optional.empty());
+        when(original.request()).thenReturn(request);
+
+        var origin = new RequiredNoteOrigin("mongodb", "b".repeat(64), new byte[]{1});
+        var first = mock(RequiredNoteRetirement.class);
+        var second = mock(RequiredNoteRetirement.class);
+        when(first.scope()).thenReturn(new RequiredNoteScope(
+                RequiredNoteOwner.forNode(1, new PipelineNode("flow", "src"), PipelineNode.Purpose.CAPTURE, 1), 1));
+        when(second.scope()).thenReturn(new RequiredNoteScope(
+                RequiredNoteOwner.forNode(1, new PipelineNode("flow", "tgt"), PipelineNode.Purpose.SYNC, 1), 1));
+        when(first.origin()).thenReturn(Optional.of(origin));
+        when(second.origin()).thenReturn(Optional.of(origin));
+        when(notes.retirements(scope, "op-delete")).thenReturn(List.of(first, second));
+
+        var knownNoRelease = new java.util.concurrent.atomic.AtomicBoolean(false);
+        var probeCalls = new java.util.concurrent.atomic.AtomicInteger();
+        var guardCalls = new java.util.concurrent.atomic.AtomicInteger();
+        PipelinePrivateNoteRetirement.Release probingRelease = new PipelinePrivateNoteRetirement.Release() {
+            @Override public boolean mayHaveExternalRelease(RequiredNoteOrigin candidate) {
+                return !knownNoRelease.get();
+            }
+            @Override public Optional<TapstateException> run(RequiredNoteRetirement item,
+                    io.tapstate.spi.capture.CaptureConfig config, PipelineNode.Purpose purpose,
+                    String clusterId, Runnable requireOriginal) {
+                probeCalls.incrementAndGet();
+                knownNoRelease.set(true);
+                return Optional.empty();
+            }
+        };
+
+        var executor = new PipelinePrivateNoteRetirement(notes, mock(PipelineStateRebuilds.class), probingRelease);
+        executor.delete(original, lifecycle, guardCalls::incrementAndGet, () -> {});
+
+        assertThat(probeCalls).hasValue(1);
+        assertThat(guardCalls).hasValue(2);
+        verify(first, never()).completeAfterVerifiedRelease();
+        verify(second, never()).completeAfterVerifiedRelease();
+        verify(notes).completeRetirements(List.of(first, second));
+    }
+
+    @Test void deleteHandlesEmptySingleAndExternalReleaseRetirements() {
+        var notes = mock(RequiredNoteStore.class);
+        when(notes.guardedBy(any())).thenReturn(notes);
+        var lifecycle = mock(PipelineRetirements.class);
+        var original = mock(PipelineRetirementPreparation.class);
+        var scope = new PipelineIntentScope("cluster", 1, "cache", "flow", 1);
+        var request = new PipelineRetirementRequest("op-delete", scope, "a".repeat(64), Optional.empty());
+        when(original.request()).thenReturn(request);
+
+        when(notes.retirements(scope, "op-delete")).thenReturn(List.of());
+        var externalExecutor = new PipelinePrivateNoteRetirement(notes, mock(PipelineStateRebuilds.class),
+                (item, config, purpose, clusterId, requireOriginal) -> Optional.empty());
+        externalExecutor.delete(original, lifecycle, () -> {}, () -> {});
+        verify(notes, never()).completeRetirements(any());
+
+        var single = mock(RequiredNoteRetirement.class);
+        when(single.origin()).thenReturn(Optional.empty());
+        var alreadyDone = mock(RequiredNoteRetirement.class);
+        when(alreadyDone.completed()).thenReturn(true);
+        when(notes.retirements(scope, "op-delete")).thenReturn(List.of(alreadyDone, single));
+        externalExecutor.delete(original, lifecycle, () -> {}, () -> {});
+        verify(single).completeAfterVerifiedRelease();
+        verify(alreadyDone, never()).completeAfterVerifiedRelease();
+
+        var external = mock(RequiredNoteRetirement.class);
+        var origin = new RequiredNoteOrigin("postgres", "c".repeat(64), new byte[]{1});
+        when(external.scope()).thenReturn(new RequiredNoteScope(
+                RequiredNoteOwner.forNode(1, new PipelineNode("flow", "pg"), PipelineNode.Purpose.CAPTURE, 1), 1));
+        when(external.origin()).thenReturn(Optional.of(origin));
+        when(notes.retirements(scope, "op-delete")).thenReturn(List.of(external));
+        externalExecutor.delete(original, lifecycle, () -> {}, () -> {});
+        verify(lifecycle).requirePending(original);
+        verify(external).completeAfterVerifiedRelease();
+    }
+
 }

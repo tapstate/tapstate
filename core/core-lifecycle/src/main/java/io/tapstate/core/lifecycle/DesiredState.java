@@ -58,32 +58,38 @@ public record DesiredState(
     }
 
     /**
-     * Whether this one-shot start is still owed at the checkpoint. Completion can win the next CAS
-     * just after a start was accepted at epoch E; COMPLETED at E+1 did not execute that start. A start
-     * actually consumed at E first writes RUNNING at E+1, so its own completion is at least E+2.
+     * Whether this one-shot start is still owed at the checkpoint. Completion or failure can win
+     * the next CAS just after a start was accepted at epoch E; a terminal state at E+1 did not
+     * execute that start. A start actually consumed at E first writes RUNNING at E+1, so its own
+     * completion or failure is at least E+2.
      */
     public boolean rebuildOwedAt(CheckpointDoc checkpoint) {
         if (!reassemble || rebuiltAtStateEpoch == null || checkpoint == null) {
             return false;
         }
+        PipelineState actual = StateJson.parse(checkpoint.stateJson());
         return rebuiltAtStateEpoch == checkpoint.epoch()
-                || StateJson.parse(checkpoint.stateJson()) == PipelineState.COMPLETED
+                || (actual == PipelineState.COMPLETED || actual == PipelineState.FAILED)
                 && checkpoint.epoch() > 0 && rebuiltAtStateEpoch == checkpoint.epoch() - 1;
     }
 
     /**
-     * The intent after accounting for natural completion. A consumed RUNNING intent stays on file,
-     * but does not request another run. A newly accepted start, including one newer than the checkpoint
-     * this reader observed, must still be treated as RUNNING until its own execution has completed.
+     * The intent after accounting for terminal completion or failure. A consumed RUNNING intent
+     * stays on file, but does not request another run once the run has naturally completed or
+     * failed. A newly accepted start, including one newer than the checkpoint this reader observed,
+     * must still be treated as RUNNING until its own execution has ended.
      */
     public PipelineState targetStateAt(CheckpointDoc checkpoint) {
-        if (targetState != PipelineState.RUNNING || checkpoint == null
-                || StateJson.parse(checkpoint.stateJson()) != PipelineState.COMPLETED) {
+        if (targetState != PipelineState.RUNNING || checkpoint == null) {
+            return targetState;
+        }
+        PipelineState actual = StateJson.parse(checkpoint.stateJson());
+        if (actual != PipelineState.COMPLETED && actual != PipelineState.FAILED) {
             return targetState;
         }
         boolean pending = rebuildOwedAt(checkpoint)
                 || reassemble && rebuiltAtStateEpoch != null && rebuiltAtStateEpoch > checkpoint.epoch();
-        return pending ? PipelineState.RUNNING : PipelineState.COMPLETED;
+        return pending ? PipelineState.RUNNING : actual;
     }
 
     /**

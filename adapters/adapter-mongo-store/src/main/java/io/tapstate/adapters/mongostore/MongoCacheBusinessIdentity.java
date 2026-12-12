@@ -2,6 +2,8 @@ package io.tapstate.adapters.mongostore;
 
 import com.mongodb.client.ClientSession;
 import com.mongodb.client.MongoDatabase;
+import com.mongodb.client.model.FindOneAndUpdateOptions;
+import com.mongodb.client.model.ReturnDocument;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.spi.store.CacheBusinessScope;
 import io.tapstate.spi.store.IoError;
@@ -16,6 +18,9 @@ final class MongoCacheBusinessIdentity {
     private static final String BINDING_VERSION = "bindingVersion";
     private static final String CACHE_INCARNATION = "cacheIncarnation";
     private static final String BUSINESS_PREPARATION_ID = "businessPreparationId";
+    private static final String BUSINESS_PHASE = "businessPhase";
+    private static final String CLAIM_ADMISSION_FENCE = "claimAdmissionFence";
+    private static final String LAYOUT_ID = "layoutId";
     static final String CLAIM_NAMESPACE_PROOF_VERSION = "claimNamespaceProofVersion";
     static final int CLAIM_NAMESPACE_PROOF_V1 = 1;
     private static final String SCHEMA = "schema";
@@ -68,9 +73,10 @@ final class MongoCacheBusinessIdentity {
         return identity;
     }
 
-    void requireAdmissionState(ClientSession session, Document identity) {
+    Document requireAdmissionState(ClientSession session, Document identity) {
         var schema = SystemCollections.CACHE_SCHEMA_MIGRATIONS.on(database).find(session, new Document("_id", "business")).first();
         requireObservedAdmission(identity, schema, scope);
+        return schema;
     }
 
     static void requireObservedAdmission(Document identity, Document schema, CacheBusinessScope scope) {
@@ -85,8 +91,8 @@ final class MongoCacheBusinessIdentity {
 
     private static void requireReadyIdentity(Document identity, CacheBusinessScope scope) {
         if (identity == null || !scope.clusterId().equals(identity.get(CLUSTER_ID)) || !Long.valueOf(scope.bindingVersion()).equals(identity.get(BINDING_VERSION))
-                || !scope.cacheIncarnation().equals(identity.get(CACHE_INCARNATION)) || !MongoConfigurationDomain.LAYOUT.equals(identity.get("layoutId"))
-                || !MongoCacheIdentity.READY.equals(identity.get("businessPhase"))) throw businessFenced();
+                || !scope.cacheIncarnation().equals(identity.get(CACHE_INCARNATION)) || !MongoConfigurationDomain.LAYOUT.equals(identity.get(LAYOUT_ID))
+                || !MongoCacheIdentity.READY.equals(identity.get(BUSINESS_PHASE))) throw businessFenced();
     }
 
     private static void requireReadySchema(Document identity, Document schema, CacheBusinessScope scope, String maintenance) {
@@ -162,12 +168,36 @@ final class MongoCacheBusinessIdentity {
                 .inStrictSession(session).readWithRemainingLease(key);
     }
 
+    /**
+     * Claims the shared cache identity document before reads can age the snapshot behind concurrent
+     * authentication writes. Returns the pre-update identity document, or {@code null} when the
+     * business scope is not currently READY with headroom on {@code claimAdmissionFence}.
+     */
+    Document reserveClaimAdmission(ClientSession session) {
+        var filter = identityFilter()
+                .append(LAYOUT_ID, MongoConfigurationDomain.LAYOUT)
+                .append(BUSINESS_PHASE, MongoCacheIdentity.READY)
+                .append(CLAIM_ADMISSION_FENCE, new Document("$type", "long").append("$gte", 0L).append("$lt", Long.MAX_VALUE - 1));
+        return SystemCollections.CACHE_IDENTITY.on(database).findOneAndUpdate(session, filter,
+                new Document("$inc", new Document(CLAIM_ADMISSION_FENCE, 1L)),
+                new FindOneAndUpdateOptions().returnDocument(ReturnDocument.BEFORE));
+    }
+
+    /** Validates a reserved identity pre-image inside the same transaction so refusals roll back cleanly. */
+    Document admitReservedClaim(ClientSession session, Document reserved) {
+        if (reserved == null) {
+            admissionRevision(readyIdentity(session));
+            throw businessFenced();
+        }
+        return requireAdmissionState(session, reserved);
+    }
+
     void admitClaim(ClientSession session, Document row) {
         long revision = admissionRevision(row);
         if (revision == Long.MAX_VALUE - 1) throw businessFenced();
         if (SystemCollections.CACHE_IDENTITY.on(database).updateOne(session,
-                identityFilter().append("businessPhase", MongoCacheIdentity.READY).append("claimAdmissionFence", revision),
-                new Document("$inc", new Document("claimAdmissionFence", 1L))).getMatchedCount() != 1) {
+                identityFilter().append(BUSINESS_PHASE, MongoCacheIdentity.READY).append(CLAIM_ADMISSION_FENCE, revision),
+                new Document("$inc", new Document(CLAIM_ADMISSION_FENCE, 1L))).getMatchedCount() != 1) {
             throw new IllegalStateException("cache claim admission changed within its transaction snapshot");
         }
     }
@@ -180,8 +210,8 @@ final class MongoCacheBusinessIdentity {
     /** Publish retirement and expire the original domain's claims in this same cache transaction. */
     void retire(ClientSession session, String operationId) {
         Document row = SystemCollections.CACHE_IDENTITY.on(database).find(session, identityFilter()).first();
-        if (row == null || !MongoConfigurationDomain.LAYOUT.equals(row.get("layoutId"))) throw businessFenced();
-        if ("RETIRED".equals(row.get("businessPhase"))) {
+        if (row == null || !MongoConfigurationDomain.LAYOUT.equals(row.get(LAYOUT_ID))) throw businessFenced();
+        if ("RETIRED".equals(row.get(BUSINESS_PHASE))) {
             if (!operationId.equals(row.get("businessRetirementId"))) throw businessFenced();
             admissionRevision(row);
             return;
@@ -189,8 +219,8 @@ final class MongoCacheBusinessIdentity {
         row = readyIdentity(session);
         long revision = admissionRevision(row);
         if (SystemCollections.CACHE_IDENTITY.on(database).updateOne(session,
-                identityFilter().append("businessPhase", MongoCacheIdentity.READY).append("claimAdmissionFence", revision),
-                new Document("$set", new Document("businessPhase", "RETIRED").append("businessRetirementId", operationId)))
+                identityFilter().append(BUSINESS_PHASE, MongoCacheIdentity.READY).append(CLAIM_ADMISSION_FENCE, revision),
+                new Document("$set", new Document(BUSINESS_PHASE, "RETIRED").append("businessRetirementId", operationId)))
                 .getMatchedCount() != 1) {
             throw new IllegalStateException("cache retirement changed within its transaction snapshot");
         }
@@ -205,7 +235,7 @@ final class MongoCacheBusinessIdentity {
                 .append(BINDING_VERSION, scope.bindingVersion()).append(CACHE_INCARNATION, scope.cacheIncarnation());
     }
     private static long admissionRevision(Document row) {
-        if (!(row.get("claimAdmissionFence") instanceof Long revision) || revision < 0 || revision == Long.MAX_VALUE) throw unreadable();
+        if (!(row.get(CLAIM_ADMISSION_FENCE) instanceof Long revision) || revision < 0 || revision == Long.MAX_VALUE) throw unreadable();
         return revision;
     }
     static TapstateException businessFenced() { return new TapstateException(IoError.CACHE_BUSINESS_FENCED, Map.of(), null); }
