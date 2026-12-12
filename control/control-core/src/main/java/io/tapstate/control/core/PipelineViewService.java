@@ -123,35 +123,49 @@ public final class PipelineViewService {
         var refsByKind = new LinkedHashMap<String, Set<String>>();
         var schemaSourceIds = new LinkedHashSet<String>();
         for (StoredResource stored : page) {
-            PipelineResource pipeline = pipeline(stored.resource());
-            var sourceIds = refsByKind.computeIfAbsent("source", ignored -> new LinkedHashSet<>());
-            for (SourceRef ref : pipeline.sources()) sourceIds.add(ref.id());
-            if (outputNames != null) {
-                for (ReferenceGraph.Edge edge : ReferenceGraph.declaredReferences(pipeline)) {
-                    refsByKind.computeIfAbsent(edge.kind(), ignored -> new LinkedHashSet<>()).add(edge.id());
-                }
-                if (maySync(pipeline)) {
-                    for (SourceRef ref : pipeline.sources()) schemaSourceIds.add(ref.id());
-                }
-            }
+            collectDirectReferences(pipeline(stored.resource()), refsByKind, schemaSourceIds);
         }
         var byId = new LinkedHashMap<String, StoredResource>();
         var queriedByKind = new HashMap<String, Set<String>>();
         Optional<String> managedDefault = fetchByKind(refsByKind, byId, queriedByKind);
         if (outputNames != null) {
-            var secondHop = new LinkedHashMap<String, Set<String>>();
-            for (StoredResource loaded : byId.values()) {
-                if (loaded.resource() instanceof SourceResource) continue;
-                for (ReferenceGraph.Edge edge : ReferenceGraph.declaredReferences(loaded.resource())) {
-                    if (!queriedByKind.getOrDefault(edge.kind(), Set.of()).contains(edge.id())) {
-                        secondHop.computeIfAbsent(edge.kind(), ignored -> new LinkedHashSet<>()).add(edge.id());
-                    }
-                }
-            }
+            var secondHop = collectSecondHopReferences(byId, queriedByKind);
             Optional<String> secondDefault = fetchByKind(secondHop, byId, queriedByKind);
             if (managedDefault.isEmpty()) managedDefault = secondDefault;
         }
         return new PrefetchedPage(byId, schemaSourceIds, managedDefault);
+    }
+
+    private void collectDirectReferences(PipelineResource pipeline,
+            Map<String, Set<String>> refsByKind, Set<String> schemaSourceIds) {
+        var sourceIds = refsByKind.computeIfAbsent("source", ignored -> new LinkedHashSet<>());
+        for (SourceRef ref : pipeline.sources()) sourceIds.add(ref.id());
+        if (outputNames == null) return;
+        for (ReferenceGraph.Edge edge : ReferenceGraph.declaredReferences(pipeline)) {
+            refsByKind.computeIfAbsent(edge.kind(), ignored -> new LinkedHashSet<>()).add(edge.id());
+        }
+        if (maySync(pipeline)) {
+            for (SourceRef ref : pipeline.sources()) schemaSourceIds.add(ref.id());
+        }
+    }
+
+    private static Map<String, Set<String>> collectSecondHopReferences(
+            Map<String, StoredResource> byId, Map<String, Set<String>> queriedByKind) {
+        var secondHop = new LinkedHashMap<String, Set<String>>();
+        for (StoredResource loaded : byId.values()) {
+            if (loaded.resource() instanceof SourceResource) continue;
+            addUnqueriedReferences(loaded.resource(), queriedByKind, secondHop);
+        }
+        return secondHop;
+    }
+
+    private static void addUnqueriedReferences(Resource resource,
+            Map<String, Set<String>> queriedByKind, Map<String, Set<String>> target) {
+        for (ReferenceGraph.Edge edge : ReferenceGraph.declaredReferences(resource)) {
+            if (!queriedByKind.getOrDefault(edge.kind(), Set.of()).contains(edge.id())) {
+                target.computeIfAbsent(edge.kind(), ignored -> new LinkedHashSet<>()).add(edge.id());
+            }
+        }
     }
 
     private Optional<String> fetchByKind(Map<String, Set<String>> refsByKind,

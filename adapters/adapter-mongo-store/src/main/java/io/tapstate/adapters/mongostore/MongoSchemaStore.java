@@ -289,19 +289,25 @@ public final class MongoSchemaStore implements SchemaStore {
         var found = new LinkedHashMap<String, Document>();
         for (int at = 0; at < ids.size(); at += 64) {
             var slice = ids.subList(at, Math.min(at + 64, ids.size()));
-            StoreIo.run(() -> {
-                try (var cursor = collection.find(new Document("_id", new Document("$in", slice))).iterator()) {
-                    while (cursor.hasNext()) {
-                        Document doc = cursor.next();
-                        if (!(doc.get("_id") instanceof String id) || !requested.contains(id)) continue;
-                        if (!carriesResolvedTypes(doc)) continue;
-                        if (doc.getString(GENERATION) == null) throw unreadable(id);
-                        found.put(id, doc);
-                    }
-                }
-            });
+            StoreIo.run(() -> readEnvelopeSlice(slice, requested, found));
         }
         return found;
+    }
+
+    private void readEnvelopeSlice(List<String> slice, Set<String> requested, Map<String, Document> found) {
+        try (var cursor = collection.find(new Document("_id", new Document("$in", slice))).iterator()) {
+            while (cursor.hasNext()) {
+                collectEnvelope(cursor.next(), requested, found);
+            }
+        }
+    }
+
+    private void collectEnvelope(Document doc, Set<String> requested, Map<String, Document> found) {
+        if (!(doc.get("_id") instanceof String id) || !requested.contains(id) || !carriesResolvedTypes(doc)) {
+            return;
+        }
+        if (doc.getString(GENERATION) == null) throw unreadable(id);
+        found.put(id, doc);
     }
 
     private Map<String, List<Document>> readBatchTables(Map<String, Document> envelopes) {
@@ -314,22 +320,29 @@ public final class MongoSchemaStore implements SchemaStore {
                 branches.add(new Document("_id", ownedKeys(entry.getKey()))
                         .append(GENERATION, entry.getValue().getString(GENERATION)));
             }
-            StoreIo.run(() -> {
-                try (var cursor = collection.find(new Document("$or", branches)).iterator()) {
-                    while (cursor.hasNext()) {
-                        Document table = cursor.next();
-                        if (!(table.get("_id") instanceof String key)) continue;
-                        int sep = key.indexOf(SEPARATOR);
-                        if (sep <= 0) continue;
-                        String owner = key.substring(0, sep);
-                        if (envelopes.containsKey(owner)) {
-                            tablesById.computeIfAbsent(owner, ignored -> new ArrayList<>()).add(table);
-                        }
-                    }
-                }
-            });
+            StoreIo.run(() -> readTableSlice(branches, envelopes, tablesById));
         }
         return tablesById;
+    }
+
+    private void readTableSlice(List<Document> branches, Map<String, Document> envelopes,
+            Map<String, List<Document>> tablesById) {
+        try (var cursor = collection.find(new Document("$or", branches)).iterator()) {
+            while (cursor.hasNext()) {
+                collectTableRow(cursor.next(), envelopes, tablesById);
+            }
+        }
+    }
+
+    private static void collectTableRow(Document table, Map<String, Document> envelopes,
+            Map<String, List<Document>> tablesById) {
+        if (!(table.get("_id") instanceof String key)) return;
+        int sep = key.indexOf(SEPARATOR);
+        if (sep <= 0) return;
+        String owner = key.substring(0, sep);
+        if (envelopes.containsKey(owner)) {
+            tablesById.computeIfAbsent(owner, ignored -> new ArrayList<>()).add(table);
+        }
     }
 
     /**

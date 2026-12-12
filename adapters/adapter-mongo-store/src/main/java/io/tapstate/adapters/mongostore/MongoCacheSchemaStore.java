@@ -28,6 +28,9 @@ final class MongoCacheSchemaStore implements SchemaStore {
     private static final String WRITERS = "_writers";
     private static final String REVISION = "_revision";
     private static final String GENERATION = MongoSchemaStore.GENERATION;
+    private static final String ORDER = "order";
+    private static final String EVIDENCE_VERSION = "evidenceVersion";
+    private static final String CONNECTION_ID = "connectionId";
     private static final long WRITE_LEASE_MILLIS = 300_000L;
     private static final int ATTEMPTS = 8;
     private static final int INSERT_BATCH = 64;
@@ -71,10 +74,10 @@ final class MongoCacheSchemaStore implements SchemaStore {
             Object evidence = table.remove(REQUIRED_KEYS);
             if (evidence != null) {
                 tables.add(access.stamp(new Document("_id", "." + key).append(GENERATION, generation)
-                        .append("order", order).append("evidenceVersion", 1)
+                        .append(ORDER, order).append(EVIDENCE_VERSION, 1)
                         .append("name", table.getString("name")).append(REQUIRED_KEYS, evidence)));
             }
-            tables.add(access.stamp(table.append("_id", key).append(GENERATION, generation).append("order", order)));
+            tables.add(access.stamp(table.append("_id", key).append(GENERATION, generation).append(ORDER, order)));
         }
         reserve(id, generation);
         try {
@@ -138,7 +141,7 @@ final class MongoCacheSchemaStore implements SchemaStore {
     }
 
     @Override public Optional<DiscoveredSourceModel> get(String id) {
-        Objects.requireNonNull(id, "connectionId"); ownedKeys(id);
+        Objects.requireNonNull(id, CONNECTION_ID); ownedKeys(id);
         // The envelope and its complete generation are read in one original CACHE snapshot.
         return access.read(session -> {
             Document captured = startPlanning ? startRows(session, id) : null;
@@ -166,7 +169,7 @@ final class MongoCacheSchemaStore implements SchemaStore {
             return get(only).map(model -> Map.of(only, model)).orElseGet(Map::of);
         }
         for (String id : ids) {
-            Objects.requireNonNull(id, "connectionId");
+            Objects.requireNonNull(id, CONNECTION_ID);
             ownedKeys(id);
         }
         return access.read(session -> {
@@ -190,15 +193,21 @@ final class MongoCacheSchemaStore implements SchemaStore {
             var slice = ids.subList(at, Math.min(at + INSERT_BATCH, ids.size()));
             try (var cursor = rows.find(session, new Document("_id", new Document("$in", slice))).iterator()) {
                 while (cursor.hasNext()) {
-                    Document row = cursor.next();
-                    if (!(row.get("_id") instanceof String id) || !requested.contains(id)) continue;
-                    if (!access.inScope(row, id)) continue;
-                    validate(row, id);
-                    if (row.containsKey(GENERATION)) envelopes.put(id, row);
+                    collectBatchEnvelope(cursor.next(), requested, envelopes);
                 }
             }
         }
         return envelopes;
+    }
+
+    private void collectBatchEnvelope(Document row, Set<String> requested, Map<String, Document> envelopes) {
+        if (!(row.get("_id") instanceof String id) || !requested.contains(id) || !access.inScope(row, id)) {
+            return;
+        }
+        validate(row, id);
+        if (row.containsKey(GENERATION)) {
+            envelopes.put(id, row);
+        }
     }
 
     private Map<String, List<Document>> readBatchTableRows(ClientSession session, Map<String, Document> envelopes) {
@@ -229,12 +238,12 @@ final class MongoCacheSchemaStore implements SchemaStore {
 
     private static void sortGenerationRows(String id, List<Document> tableRows) {
         for (Document row : tableRows) {
-            if (!(row.get("order") instanceof Integer)) throw unreadable(id);
-            Object evidence = row.get("evidenceVersion");
+            if (!(row.get(ORDER) instanceof Integer)) throw unreadable(id);
+            Object evidence = row.get(EVIDENCE_VERSION);
             if (evidence != null && !(evidence instanceof Integer)) throw unreadable(id);
         }
-        tableRows.sort(java.util.Comparator.<Document>comparingInt(row -> row.getInteger("order"))
-                .thenComparing(row -> row.getInteger("evidenceVersion"),
+        tableRows.sort(java.util.Comparator.<Document>comparingInt(row -> row.getInteger(ORDER))
+                .thenComparing(row -> row.getInteger(EVIDENCE_VERSION),
                         java.util.Comparator.nullsLast(java.util.Comparator.reverseOrder())));
     }
 
@@ -287,19 +296,19 @@ final class MongoCacheSchemaStore implements SchemaStore {
             if (("." + key).equals(row.get("_id"))) {
                 Document evidence = row;
                 if (!access.inScope(evidence, id) || !generation.equals(evidence.get(GENERATION))
-                        || !Integer.valueOf(order).equals(evidence.get("order"))
-                        || !Integer.valueOf(1).equals(evidence.get("evidenceVersion"))
-                        || !evidence.keySet().equals(Set.of("_id", GENERATION, "order", "evidenceVersion",
+                        || !Integer.valueOf(order).equals(evidence.get(ORDER))
+                        || !Integer.valueOf(1).equals(evidence.get(EVIDENCE_VERSION))
+                        || !evidence.keySet().equals(Set.of("_id", GENERATION, ORDER, EVIDENCE_VERSION,
                                 "name", REQUIRED_KEYS, "cacheScope")) || !rows.hasNext()) throw unreadable(id);
                 row = rows.next();
                 if (!Objects.equals(evidence.get("name"), row.get("name"))) throw unreadable(id);
                 if (row.containsKey(REQUIRED_KEYS)) throw unreadable(id);
                 row = new Document(row).append(REQUIRED_KEYS, evidence.get(REQUIRED_KEYS));
             } else if (row.containsKey(REQUIRED_KEYS)) throw unreadable(id);
-            if (!access.inScope(row, id) || !Integer.valueOf(order).equals(row.get("order"))
+            if (!access.inScope(row, id) || !Integer.valueOf(order).equals(row.get(ORDER))
                     || !generation.equals(row.get(GENERATION)) || !key.equals(row.get("_id"))) throw unreadable(id);
             Document payload = access.payload(row);
-            payload.remove("_id"); payload.remove(GENERATION); payload.remove("order");
+            payload.remove("_id"); payload.remove(GENERATION); payload.remove(ORDER);
             try {
                 if (!payload.equals(MongoSchemaStore.tableDocument(MongoSchemaStore.toTable(payload, id)))) throw unreadable(id);
             } catch (TapstateException | IllegalArgumentException | NullPointerException | ClassCastException invalid) { throw unreadable(id); }
@@ -390,7 +399,7 @@ final class MongoCacheSchemaStore implements SchemaStore {
     }
 
     private static Document generationOrder() {
-        return new Document("order", 1).append("evidenceVersion", -1);
+        return new Document(ORDER, 1).append(EVIDENCE_VERSION, -1);
     }
 
     static Document ownedKeys(String id) {
@@ -403,5 +412,5 @@ final class MongoCacheSchemaStore implements SchemaStore {
     }
     private static String tableKey(String id, String generation, int order) { return id + '.' + generation + '.' + order; }
     private static TapstateException unreadable(String id) { return MongoCacheMetadataAccess.unreadable(id, "schema"); }
-    private static TapstateException contention(String id) { return new TapstateException(IoError.SCHEMA_WRITE_CONTENTION, Map.of("connectionId", id), null); }
+    private static TapstateException contention(String id) { return new TapstateException(IoError.SCHEMA_WRITE_CONTENTION, Map.of(CONNECTION_ID, id), null); }
 }

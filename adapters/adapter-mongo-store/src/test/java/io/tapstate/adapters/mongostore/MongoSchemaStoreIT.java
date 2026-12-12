@@ -266,10 +266,11 @@ class MongoSchemaStoreIT {
                     .append("tables", List.of()));
 
             assertThat(store.getAll(java.util.Set.of())).isEmpty();
+            assertThat(store.getAll(java.util.Set.of("conn-b"))).containsOnly(Map.entry("conn-b", second));
             var loaded = store.getAll(java.util.Set.of("conn-a", "conn-b", "legacy-conn", "absent-conn"));
-            assertThat(loaded).containsOnlyKeys("conn-a", "conn-b");
+            assertThat(loaded).containsOnlyKeys("conn-a", "conn-b")
+                    .containsEntry("conn-b", second);
             assertThat(loaded.get("conn-a").model().tables()).extracting(SourceTable::name).containsExactly("zulu", "alpha");
-            assertThat(loaded.get("conn-b")).isEqualTo(second);
         });
     }
 

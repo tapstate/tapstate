@@ -79,6 +79,7 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
     private final MongoDatabase database;
     private final SourceConfigCipherProvider ciphers;
     private static final CanonicalWriter WRITER = new CanonicalWriter();
+    private static final String SYSTEM_ROLE = "systemRole";
     private final Map<String, MongoCollection<Document>> collections;
     private final MongoCollection<Document> versions;
     private final EncryptedArtifactCodec codec;
@@ -1039,7 +1040,7 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
                     var value = decode(raw);
                     exact.add(value.id());
                     if (managed.equals(value.id()) && (!(value instanceof SourceResource)
-                            || !MongoStorageBindingStore.DEFAULT_ROLE.equals(raw.get("systemRole"))
+                            || !MongoStorageBindingStore.DEFAULT_ROLE.equals(raw.get(SYSTEM_ROLE))
                             || !CanonicalHash.of(value).equals(managedHash))) return Optional.empty();
                     values.add(value);
                 } catch (TapstateException failure) {
@@ -1252,7 +1253,7 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
             var row = collection(kind).find(new Document("_id", id)).first();
             if (row == null) return new ReadableInventory(List.of(), Optional.empty());
             requireKind(row, kind);
-            var managed = "source".equals(kind) && MongoStorageBindingStore.DEFAULT_ROLE.equals(row.get("systemRole"))
+            var managed = SOURCE_KIND.equals(kind) && MongoStorageBindingStore.DEFAULT_ROLE.equals(row.get(SYSTEM_ROLE))
                     ? Optional.of(row.getString("_id")) : Optional.<String>empty();
             return new ReadableInventory(List.of(decode(row)), Optional.empty(), managed);
         });
@@ -1268,28 +1269,40 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
             return readableInventory(kind, ids.iterator().next());
         }
         var requested = List.copyOf(ids);
-        return StoreIo.call(() -> {
-            var target = collection(kind);
-            var resources = new ArrayList<Resource>(requested.size());
-            var exactIds = new HashSet<String>(requested.size());
-            Optional<String> managed = Optional.empty();
-            for (List<String> chunk : chunkIds(requested)) {
-                try (var cursor = target.find(new Document("_id", new Document("$in", chunk))).iterator()) {
-                    while (cursor.hasNext()) {
-                        var row = cursor.next();
-                        requireKind(row, kind);
-                        String id = row.getString("_id");
-                        if (!ids.contains(id)) continue;
-                        if (SOURCE_KIND.equals(kind) && MongoStorageBindingStore.DEFAULT_ROLE.equals(row.get("systemRole"))) {
-                            managed = Optional.of(id);
-                        }
-                        resources.add(decode(row));
-                        exactIds.add(id);
-                    }
-                }
+        return StoreIo.call(() -> readInventoryBatches(kind, requested, ids));
+    }
+
+    private ReadableInventory readInventoryBatches(String kind, List<String> requested, Set<String> ids) {
+        var target = collection(kind);
+        var resources = new ArrayList<Resource>(requested.size());
+        var exactIds = new HashSet<String>(requested.size());
+        Optional<String> managed = Optional.empty();
+        for (List<String> chunk : chunkIds(requested)) {
+            Optional<String> chunkDefault = collectInventoryChunk(target, kind, chunk, ids, resources, exactIds);
+            if (managed.isEmpty() && chunkDefault.isPresent()) {
+                managed = chunkDefault;
             }
-            return new ReadableInventory(resources, Optional.empty(), managed, exactIds);
-        });
+        }
+        return new ReadableInventory(resources, Optional.empty(), managed, exactIds);
+    }
+
+    private Optional<String> collectInventoryChunk(MongoCollection<Document> target, String kind,
+            List<String> chunk, Set<String> ids, List<Resource> resources, Set<String> exactIds) {
+        Optional<String> managed = Optional.empty();
+        try (var cursor = target.find(new Document("_id", new Document("$in", chunk))).iterator()) {
+            while (cursor.hasNext()) {
+                var row = cursor.next();
+                requireKind(row, kind);
+                String id = row.getString("_id");
+                if (!ids.contains(id)) continue;
+                if (SOURCE_KIND.equals(kind) && MongoStorageBindingStore.DEFAULT_ROLE.equals(row.get(SYSTEM_ROLE))) {
+                    managed = Optional.of(id);
+                }
+                resources.add(decode(row));
+                exactIds.add(id);
+            }
+        }
+        return managed;
     }
 
     private static List<List<String>> chunkIds(List<String> ids) {
@@ -1318,7 +1331,7 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
             try (var cursor = collection(kind).find().iterator()) {
                 while (cursor.hasNext()) {
                     var document = cursor.next(); requireKind(document, kind);
-                    if ("source".equals(kind) && MongoStorageBindingStore.DEFAULT_ROLE.equals(document.get("systemRole")))
+                    if (SOURCE_KIND.equals(kind) && MongoStorageBindingStore.DEFAULT_ROLE.equals(document.get(SYSTEM_ROLE)))
                         managed = Optional.of(document.getString("_id"));
                     try { resources.add(decode(document)); }
                     catch (TapstateException failure) { if (failure.code() != IoError.DOCUMENT_UNREADABLE) throw failure; }
@@ -1479,7 +1492,7 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
     }
 
     private static void requireUnmanaged(Document document) {
-        if (document.containsKey("systemRole")) {
+        if (document.containsKey(SYSTEM_ROLE)) {
             throw new TapstateException(StoreError.DEFAULT_SOURCE_PROTECTED, Map.of(), null);
         }
     }

@@ -389,22 +389,29 @@ public final class MongoArtifactStore implements ArtifactStore {
         Objects.requireNonNull(ids, "ids");
         if (ids.isEmpty()) return new ReadableInventory(List.of(), Optional.empty());
         var requested = List.copyOf(ids);
-        return StoreIo.call(() -> {
-            List<Resource> found = new ArrayList<>();
-            for (int at = 0; at < requested.size(); at += 64) {
-                var slice = requested.subList(at, Math.min(at + 64, requested.size()));
-                try (MongoCursor<Document> cursor = collection.find(new Document("_id", new Document("$in", slice))).iterator()) {
-                    while (cursor.hasNext()) {
-                        Document doc = cursor.next();
-                        if (!(doc.get("_id") instanceof String id) || !ids.contains(id)) continue;
-                        Resource resource = codec.decode(doc);
-                        if (kind.equals(resource.kind())) found.add(resource);
-                    }
+        return StoreIo.call(() -> readInventorySlices(kind, requested, ids));
+    }
+
+    private ReadableInventory readInventorySlices(String kind, List<String> requested, Set<String> ids) {
+        List<Resource> found = new ArrayList<>();
+        for (int at = 0; at < requested.size(); at += 64) {
+            var slice = requested.subList(at, Math.min(at + 64, requested.size()));
+            collectInventorySlice(kind, slice, ids, found);
+        }
+        Optional<String> managed = "source".equals(kind) && !found.isEmpty() ? managedDefaultSourceId() : Optional.empty();
+        return new ReadableInventory(found, Optional.empty(), managed);
+    }
+
+    private void collectInventorySlice(String kind, List<String> slice, Set<String> ids, List<Resource> found) {
+        try (MongoCursor<Document> cursor = collection.find(new Document("_id", new Document("$in", slice))).iterator()) {
+            while (cursor.hasNext()) {
+                Document doc = cursor.next();
+                if (doc.get("_id") instanceof String id && ids.contains(id)) {
+                    Resource resource = codec.decode(doc);
+                    if (kind.equals(resource.kind())) found.add(resource);
                 }
             }
-            return new ReadableInventory(found, Optional.empty(),
-                    "source".equals(kind) && !found.isEmpty() ? managedDefaultSourceId() : Optional.empty());
-        });
+        }
     }
 
     @Override

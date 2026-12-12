@@ -154,6 +154,8 @@
   {"module": "e2e", "class": "io.tapstate.e2e.NativePipelineDeleteBudgetIT", "method": "stopPurgeAndDeleteDoNotStarveConcurrentCacheIdentityAuthWrites"},
   {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoConfigurationArtifactStoreIT", "method": "typedBatchReadableInventoryMatchesRequestedIdsCapturesDefaultAndRejectsDamagedRow"},
   {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoCacheSchemaStoreIT", "method": "batchGetAllReadsDistinctSourcesInOneTransactionAndPreservesEvidenceAndCorruptionChecks"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoSchemaStoreIT", "method": "batchGetAllLoadsMultipleDistinctConnectionsAndSkipsMissingOrLegacyEnvelopes"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoArtifactStoreIT", "method": "typedBatchReadableInventoryFiltersByKindAndRequestedIds"},
   {"module": "app", "class": "io.tapstate.app.PipelineLaunchLatencyIT", "method": "artifactListStaysConstantCommandCountAcrossDistinctSources"},
   {"module": "e2e", "class": "io.tapstate.e2e.NativePipelineCatalogBudgetIT", "method": "artifactListStaysConstantCommandsAcrossDistinctSources"}
 ]

@@ -168,6 +168,44 @@ class PipelineViewServiceTest {
     }
 
     @Test
+    void defaultBatchSpiMethodsPreserveSingleLookupSemantics() {
+        SourceResource first = source("s1", "First", "mysql");
+        SourceResource second = source("s2", "Second", "postgres");
+        ArtifactStore minimalArtifacts = new ArtifactStore() {
+            @Override public ArtifactBatchWrite writeAll(List<ArtifactWrite> writes) { throw new UnsupportedOperationException(); }
+            @Override public ArtifactMutation create(Resource artifact) { throw new UnsupportedOperationException(); }
+            @Override public ArtifactMutation replace(String id, String expectedContentHash, Resource replacement) { throw new UnsupportedOperationException(); }
+            @Override public ArtifactMutation delete(String id, String expectedContentHash) { throw new UnsupportedOperationException(); }
+            @Override public void saveAll(List<Resource> artifacts) { throw new UnsupportedOperationException(); }
+            @Override public Optional<Resource> get(String id) {
+                return "s1".equals(id) ? Optional.of(first) : "s2".equals(id) ? Optional.of(second) : Optional.empty();
+            }
+            @Override public Optional<String> managedDefaultSourceId() { return Optional.of("s2"); }
+            @Override public List<Resource> list() { return List.of(first, second); }
+        };
+        assertThat(minimalArtifacts.readableInventory("source", java.util.Set.of()).resources()).isEmpty();
+        var batch = minimalArtifacts.readableInventory("source", java.util.Set.of("s1", "s2", "absent"));
+        assertThat(batch.resources()).extracting(Resource::id).containsExactlyInAnyOrder("s1", "s2");
+        assertThat(batch.managedDefaultSourceId()).contains("s2");
+
+        var model = new io.tapstate.spi.store.DiscoveredSourceModel("s1", "mysql", 1L,
+                new io.tapstate.spi.store.SourceModel(List.of()));
+        io.tapstate.spi.store.SchemaStore minimalSchemas = new io.tapstate.spi.store.SchemaStore() {
+            @Override public void save(io.tapstate.spi.store.DiscoveredSourceModel discovered) { throw new UnsupportedOperationException(); }
+            @Override public Optional<io.tapstate.spi.store.DiscoveredSourceModel> get(String connectionId) {
+                return "s1".equals(connectionId) ? Optional.of(model) : Optional.empty();
+            }
+        };
+        assertThat(minimalSchemas.getAll(java.util.Set.of())).isEmpty();
+        assertThat(minimalSchemas.getAll(java.util.Set.of("s1", "absent")))
+                .containsOnly(Map.entry("s1", model));
+
+        PipelineOutputNames minimalNames = pipeline -> List.of();
+        assertThat(minimalNames.forArtifactPage(id -> Optional.empty(), java.util.Set.of("s1"), Optional.empty())
+                .apply(pipeline("p", List.of("s1"))).outputs()).isEmpty();
+    }
+
+    @Test
     void listsPipelinesInStableIdOrderAndKeepsDeclaredSourceOrder() {
         ReadOnlyArtifactStore store = new ReadOnlyArtifactStore();
         store.seed(source("orders", "Orders", "mysql"));

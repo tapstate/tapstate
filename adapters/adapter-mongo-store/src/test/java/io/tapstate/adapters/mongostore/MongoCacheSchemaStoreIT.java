@@ -427,12 +427,13 @@ class MongoCacheSchemaStoreIT {
                 assertThat(schemaFinds).hasValue(0);
 
                 var loaded = batchStore.getAll(java.util.Set.of("source-a", "source-b", "source-c", "missing-src"));
-                assertThat(loaded).containsOnlyKeys("source-a", "source-b", "source-c");
-                assertThat(loaded.get("source-a")).isEqualTo(first);
-                assertThat(loaded.get("source-b")).isEqualTo(second);
-                assertThat(loaded.get("source-c")).isEqualTo(third);
-                assertThat(commits).as("all distinct sources share one CACHE read transaction").hasValue(1);
-                assertThat(schemaFinds).as("one envelope $in find plus one table $or find").hasValue(2);
+                assertThat(loaded).containsOnlyKeys("source-a", "source-b", "source-c")
+                        .containsEntry("source-a", first)
+                        .containsEntry("source-b", second)
+                        .containsEntry("source-c", third);
+                assertThat(batchStore.getAll(java.util.Set.of("source-a"))).containsOnly(Map.entry("source-a", first));
+                assertThat(commits).as("all distinct sources share one CACHE read transaction").hasValue(2);
+                assertThat(schemaFinds).as("one envelope $in find plus one table $or find, plus single-id get").hasValue(4);
             }
 
             String gen = f.envelope("source-a").getString(MongoSchemaStore.GENERATION);
