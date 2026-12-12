@@ -48,9 +48,10 @@ final class MigrateCommand {
     private static final String VALIDATION_ALERTS_STATUS = "--validation-alerts-status";
     private static final String PREPARE_VALIDATION_ALERTS = "--prepare-validation-alerts";
     private static final String ENABLE_STOP_COMPLETION = "--enable-stop-completion";
+    private static final String ENABLE_START_ADMISSION = "--enable-start-admission";
 
     private enum Maintenance {
-        COMPONENT_IDENTITY, FIRST_CLEAR, STOP_COMPLETION
+        COMPONENT_IDENTITY, FIRST_CLEAR, STOP_COMPLETION, START_ADMISSION
     }
 
     /** Exit code when a coded diagnostic was reported, matching the rest of the binary. */
@@ -86,7 +87,7 @@ final class MigrateCommand {
             CloudRuntimeSettings cloud = CloudRuntimeSettings.resolve(
                     context.getBean(CloudProperties.class), context.getEnvironment().getProperty("CLUSTER_ID"));
             var given = Arrays.asList(args);
-            var maintenance = List.of(PREPARE_COMPONENT_IDENTITY, ENABLE_FIRST_CLEAR, ENABLE_STOP_COMPLETION)
+            var maintenance = List.of(PREPARE_COMPONENT_IDENTITY, ENABLE_FIRST_CLEAR, ENABLE_STOP_COMPLETION, ENABLE_START_ADMISSION)
                     .stream().filter(given::contains).toList();
             var validationPreparation = given.stream().filter(argument -> argument.equals(PREPARE_VALIDATION_ALERTS)
                     || argument.startsWith(PREPARE_VALIDATION_ALERTS + "=")).toList();
@@ -108,12 +109,14 @@ final class MigrateCommand {
                 var mode = switch (maintenance.getFirst()) {
                     case ENABLE_FIRST_CLEAR -> Maintenance.FIRST_CLEAR;
                     case ENABLE_STOP_COMPLETION -> Maintenance.STOP_COMPLETION;
+                    case ENABLE_START_ADMISSION -> Maintenance.START_ADMISSION;
                     default -> Maintenance.COMPONENT_IDENTITY;
                 };
                 boolean recorded = prepareConfiguration(properties, cloud, context.getEnvironment(), mode);
                 out.println(switch (mode) {
                     case FIRST_CLEAR -> recorded ? "First clearing Stop enabled." : "First clearing Stop is already enabled.";
                     case STOP_COMPLETION -> recorded ? "Durable Stop completion enabled." : "Durable Stop completion is already enabled.";
+                    case START_ADMISSION -> recorded ? "Start admission enabled." : "Start admission is already enabled.";
                     case COMPONENT_IDENTITY -> recorded ? "CONFIG component identity recorded." : "CONFIG component identity requires no update.";
                 });
             } else {
@@ -196,6 +199,7 @@ final class MigrateCommand {
             case COMPONENT_IDENTITY -> MongoConfigurationDomain.prepareConfigComponentIdentity(settings, clusterId);
             case FIRST_CLEAR -> MongoConfigurationDomain.enableFirstClearingStop(settings, clusterId);
             case STOP_COMPLETION -> MongoConfigurationDomain.enableStopCompletion(settings, clusterId);
+            case START_ADMISSION -> MongoConfigurationDomain.enableStartAdmission(settings, clusterId);
         };
     }
 

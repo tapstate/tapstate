@@ -4,6 +4,7 @@ import com.mongodb.client.ClientSession;
 import io.tapstate.core.common.JsonWriter;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.spi.store.IoError;
+import io.tapstate.core.model.ReadMode;
 import io.tapstate.spi.store.PipelineDraft;
 import io.tapstate.spi.store.PipelineDraftSummary;
 import org.bson.BSONException;
@@ -132,6 +133,14 @@ final class EncryptedDraftCodec {
         return cipher;
     }
 
+    void verifyKeyForDeletion(ClientSession session) {
+        SourceConfigCipher cipher = ciphers.currentForWrite();
+        if (ciphers.requiresWriteFence()
+                && !ciphers.verifyKeyInTransaction(new SourceConfigWriteScope(session), cipher.activeKeyId())) {
+            throw new TapstateException(StoreError.SOURCE_CONFIG_KEYRING_INVALID, Map.of(), null);
+        }
+    }
+
     private Document decrypt(Document row, String part, long revision) {
         String id = id(row);
         byte[] plaintext;
@@ -179,7 +188,7 @@ final class EncryptedDraftCodec {
         Document value = body.get(field, Document.class);
         if (value == null) invalid();
         if (mode == PipelineDraft.Mode.DAG) {
-            payloadKeys(value, "nodes", "edges", "viewport");
+            payloadKeys(value, false, "nodes", "edges", "viewport");
             for (Document node : documents(value, "nodes")) {
                 keys(node, "id", "type", "sourceId", "table", "config", "metadata");
                 normalize(node, "config"); normalize(node, "metadata");
@@ -187,7 +196,7 @@ final class EncryptedDraftCodec {
             for (Document edge : documents(value, "edges")) keys(edge, "id", "source", "target");
             keys(value.get("viewport", Document.class), "x", "y", "zoom");
         } else {
-            payloadKeys(value, "root", "related", "transforms", "output");
+            payloadKeys(value, true, "root", "related", "transforms", "output");
             if (value.get("root") != null) {
                 Document root = value.get("root", Document.class);
                 keys(root, "id", "sourceId", "table", "key", "preTransforms"); strings(root, "key"); transforms(root, "preTransforms");
@@ -218,8 +227,11 @@ final class EncryptedDraftCodec {
             }
         }
     }
-    private static void payloadKeys(Document value, String... required) {
+    private static void payloadKeys(Document value, boolean wizard, String... required) {
         var keys = new java.util.HashSet<>(value.keySet());
+        if (wizard && keys.remove("readMode") && !ReadMode.SNAPSHOT_ONLY.yaml().equals(value.get("readMode"))) {
+            invalid();
+        }
         if (keys.remove("sourceNodeConfigs")) {
             if (!(value.get("sourceNodeConfigs") instanceof Document configs)) {
                 invalid();

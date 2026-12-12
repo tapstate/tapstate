@@ -1,5 +1,6 @@
 package io.tapstate.spi.store;
 
+import io.tapstate.core.model.ReadMode;
 import io.tapstate.core.model.Resource;
 
 import java.time.Instant;
@@ -103,15 +104,23 @@ public record PipelineDraft(
     }
 
     public record Wizard(Root root, List<Related> related, List<Transform> transforms, Output output,
-            Map<String, Map<String, Object>> sourceNodeConfigs) {
+            Map<String, Map<String, Object>> sourceNodeConfigs, ReadMode readMode) {
         public Wizard(Root root, List<Related> related, List<Transform> transforms, Output output) {
             this(root, related, transforms, output, Map.of());
+        }
+
+        public Wizard(Root root, List<Related> related, List<Transform> transforms, Output output,
+                Map<String, Map<String, Object>> sourceNodeConfigs) {
+            this(root, related, transforms, output, sourceNodeConfigs, null);
         }
 
         public Wizard {
             related = List.copyOf(related);
             transforms = List.copyOf(transforms);
             sourceNodeConfigs = copySourceNodeConfigs(sourceNodeConfigs);
+            if (readMode != null && readMode != ReadMode.SNAPSHOT_ONLY) {
+                throw new IllegalArgumentException("wizard readMode only supports snapshot_only");
+            }
         }
     }
 

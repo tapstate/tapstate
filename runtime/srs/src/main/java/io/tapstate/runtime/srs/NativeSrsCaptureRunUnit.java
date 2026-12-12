@@ -299,6 +299,9 @@ public final class NativeSrsCaptureRunUnit implements AutoCloseable {
                 if(window==null || window.epoch()!=opened.epoch() || !window.captureFence().equals(original.captureFence())
                         || !window.pipelineFence().equals(original.pipelineFence()))throw new TapstateException(IoError.DIRECT_CHANNEL_UNAVAILABLE,Map.of("channel",opened.context().channelId()),null);
                 var saved=current.resumeToken();if(saved==null || current.cursor().sinkAcked()==null)throw new TapstateException(IoError.DIRECT_CHANNEL_UNAVAILABLE,Map.of("channel",opened.context().channelId()),null);
+                boolean snapshotBoundary = current.resumeOverride() == null && saved.equals(current.cursor().cdcStartPosition())
+                        && current.cursor().sinkAcked().order().seq() == io.tapstate.core.event.SourceOrder.SNAPSHOT_SEQ;
+                var sourceStart = new CaptureStart.Resume(new io.tapstate.spi.capture.SourcePosition(saved), null, snapshotBoundary);
                 var writer=new DirectCaptureWriter(current,window.captureFence(),window.pipelineFence(),channels,row -> {
                     fixed.run();handoff.accept(row);fixed.run();
                 },capacity,fixed,handoff::changesReady);
@@ -306,7 +309,7 @@ public final class NativeSrsCaptureRunUnit implements AutoCloseable {
                 Subscription source=null;
                 try {
                     source=observe(config, current.context().captureId(), current.context().channelId(), current.epoch(), window.captureFence(),
-                            observation -> writer.start(port,config,CaptureStart.resume(new io.tapstate.spi.capture.SourcePosition(saved)),health,observation));fixed.run();
+                            observation -> writer.start(port,config,sourceStart,health,observation));fixed.run();
                     var followed=acknowledgements.follow(channels,current,source,health,fixed);pendingCloses.remove(ending);return Optional.of(followed);
                 } catch(RuntimeException|Error failure) {
                     writer.close();if(source!=null)closeAfter(failure,source::close);closeAfter(failure,() -> closePending(ending));throw failure;

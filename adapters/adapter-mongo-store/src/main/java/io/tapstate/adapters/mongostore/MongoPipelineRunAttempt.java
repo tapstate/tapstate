@@ -43,7 +43,7 @@ final class MongoPipelineRunAttempt {
     static PipelineIntentSnapshot attach(Document mapping, PipelineIntentSnapshot intent) {
         var analytics = mappingFor(mapping, intent);
         if (analytics == null) return intent;
-        return new PipelineIntentSnapshot(intent.scope(), intent.intentRevision(), intent.desired(), decode(analytics));
+        return new PipelineIntentSnapshot(intent.scope(), intent.intentRevision(), intent.desired(), decode(analytics), intent.startAdmission());
     }
 
     /** Optional telemetry must never make the operational record unreadable. */

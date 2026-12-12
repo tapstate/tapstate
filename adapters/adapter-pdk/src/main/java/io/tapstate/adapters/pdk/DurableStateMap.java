@@ -94,6 +94,10 @@ final class DurableStateMap implements KVMap<Object> {
 
     @Override
     public Object get(String key) {
+        return read(key, true);
+    }
+
+    Object read(String key, boolean materializeCarry) {
         Optional<byte[]> own = store.load(namespace, key);
         if (own.isPresent()) {
             return ConnectorStateCodec.decode(own.get());
@@ -118,6 +122,7 @@ final class DurableStateMap implements KVMap<Object> {
             return null;
         }
         Object decoded = ConnectorStateCodec.decode(candidate);
+        if (!materializeCarry) return decoded;
         return store.saveIfAbsent(namespace, key, candidate)
                 .map(ConnectorStateCodec::decode).orElse(decoded);
     }

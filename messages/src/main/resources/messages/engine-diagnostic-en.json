@@ -44,8 +44,8 @@
     "solution": "The join matches {source} on a column that does not identify its rows, so two of them share one key. Match it on a column that is unique in that source, or narrow the source so only one row can hold the key. Until then the target holds fewer rows than the query describes."
   },
   "TS0440012": {
-    "message": "A change on stream {stream} reached node {node} without its key ({columns}), so it cannot be routed to the processor that holds the other changes of its row.",
-    "solution": "Make sure every change on {stream} carries {columns} - in the later image, or in the earlier one for a removal - or set execution.parallelism to 1 on {node}."
+    "message": "A change on stream {stream} is missing a key value ({columns}) required by node {node}.",
+    "solution": "Check {columns} in the after image for inserts and updates and in the before image for deletes. When {node} matches updates by a unique target key, it needs the key in both images, even with one writer. For a key used only for parallel routing, setting execution.parallelism to 1 on {node} avoids that routing step."
   },
   "TS0440013": {
     "message": "An update on stream {stream} changed its row's key at node {node}, which runs on several processors; the change cannot be kept in order with both keys.",

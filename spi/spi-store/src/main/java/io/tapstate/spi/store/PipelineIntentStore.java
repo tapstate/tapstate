@@ -154,6 +154,16 @@ public interface PipelineIntentStore {
         return Optional.empty();
     }
 
+    /** Records the point after which an exact explicit start may have effects. */
+    default boolean admitStartEffects(PipelineIntentSnapshot original) { return false; }
+
+    /** Records a terminal refusal only while the original explicit start still has no effects. */
+    default boolean refuseStartBeforeEffects(PipelineIntentSnapshot original,
+            io.tapstate.core.lifecycle.ObservationFailure refusal) { return false; }
+
+    /** The latest intent is readable but cannot be acted on or sent through a rebuild fallback. */
+    default boolean hasStartRefusal(String pipelineId) { return false; }
+
     /** Only the current native full-recovery permission may publish its first RUNNING intent. */
     default boolean startRecovered(CacheRecoveryStore.FullPreparation confirmation,long expectedIntentRevision,String pipelineHash) {
         throw new io.tapstate.core.common.TapstateException(IoError.PIPELINE_INTENT_FENCED,java.util.Map.of(),null);

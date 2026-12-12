@@ -223,13 +223,16 @@ final class MongoCacheDerivedSchemaStore implements DerivedSchemaStore {
 
     /** Called only inside the original retirement's CACHE transaction after its exact authorization is fenced. */
     void retireInTransaction(ClientSession session, boolean unprepared) {
+        boolean found = false;
+        var expectedScope = MongoPipelinePreparationFacts.scope(access.scope);
         for (Document row : rows.find(session, pipelineRows())) {
-            if (!(row.get("_id") instanceof String id) || !MongoPipelinePreparationFacts.scope(access.scope).equals(row.get("scope"))) throw unreadable();
-            Stored stored = read(session, id);
+            if (!(row.get("_id") instanceof String id) || !expectedScope.equals(row.get("scope"))) throw unreadable();
+            Stored stored = decode(id, row);
             if (stored == null || unprepared && stored.pin() != null) throw unreadable();
             requireIntactHistory(stored);
+            found = true;
         }
-        rows.deleteMany(session, pipelineRows().append("scope", MongoPipelinePreparationFacts.scope(access.scope)));
+        if (found) rows.deleteMany(session, pipelineRows().append("scope", expectedScope));
     }
     void requireAbsentInTransaction(ClientSession session) {
         if (rows.find(session, pipelineRows()).limit(1).first() != null) throw unreadable();

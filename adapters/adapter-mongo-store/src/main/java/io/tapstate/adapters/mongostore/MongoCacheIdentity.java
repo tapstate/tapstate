@@ -188,13 +188,18 @@ final class MongoCacheIdentity {
                     return;
                 }
             }
-            var admitted = checkedIdentity(row == null ? null : row.get("identity", Document.class));
-            if (!READY.equals(admitted.get("authPhase"))) throw fenced();
-            var markers = row.getList("schema", Document.class);
-            requireSchema(markers.isEmpty() ? null : markers.getFirst(), READY, AUTH_VERSION,
-                    admitted.getString("authPreparationId"));
+            var markers = row == null ? java.util.List.<Document>of() : row.getList("schema", Document.class);
+            requireRequestReady(row == null ? null : row.get("identity", Document.class),
+                    markers.isEmpty() ? null : markers.getFirst());
             budget.requireRemaining();
         });
+    }
+
+    /** Validates pre-loaded identity and auth schema documents inside a read-only request snapshot. */
+    void requireRequestReady(Document identityRow, Document schemaRow) {
+        Document admitted = checkedIdentity(identityRow);
+        if (!READY.equals(admitted.get("authPhase"))) throw fenced();
+        requireSchema(schemaRow, READY, AUTH_VERSION, admitted.getString("authPreparationId"));
     }
 
     /** Every security-changing request competes with generation publication on this same cache document. */
@@ -207,20 +212,6 @@ final class MongoCacheIdentity {
                 new Document("$inc", new Document("authWriteFence", 1L))).getMatchedCount() != 1) {
             throw new IllegalStateException("cache authentication identity changed within its transaction snapshot");
         }
-    }
-
-    /** Request admission takes the existing publication fence and returns its pre-update identity in one command. */
-    Document admitRequest(ClientSession session) {
-        var filter = scopeFilter(expected).append("authPhase", READY).append("authWriteFence",
-                new Document("$type", "long").append("$gte", 0L).append("$lt", Long.MAX_VALUE));
-        Document row = identity.findOneAndUpdate(session, filter, new Document("$inc", new Document("authWriteFence", 1L)),
-                new com.mongodb.client.model.FindOneAndUpdateOptions().returnDocument(com.mongodb.client.model.ReturnDocument.BEFORE));
-        if (row == null) throw fenced();
-        return checkedIdentity(row);
-    }
-
-    void requireRequestSchema(Document row, Document admitted) {
-        requireSchema(row, READY, AUTH_VERSION, admitted.getString("authPreparationId"));
     }
 
     /** Only an explicitly authorized first preparation may create missing facts; ordinary loads never call this. */

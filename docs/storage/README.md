@@ -83,6 +83,13 @@ After storage setup, choose **MongoDB Atlas** when adding an Atlas data source. 
 checks and capture path handle Atlas-specific service restrictions. Give the ordinary Source
 its own ID; the default application target keeps its system-managed identity.
 
+### Optional shared SRS evidence
+
+A node joining a retained CACHE prepares the optional `srs_cdc_capabilities` collection and its range index in the background.
+The CACHE account needs permission to create collections and indexes for this upgrade. Fresh CACHE initialization prepares both.
+Until preparation succeeds, a reader can continue with unknown capability coverage when its previous grant is absent or safely disabled.
+A later reader can record newly covered intervals. Preparation does not reconstruct evidence for earlier events.
+
 ## Install OP and create its first administrator
 
 Use the same OS account for the installation command and server. Keep the installation directory
@@ -355,6 +362,22 @@ business writers. It advances the CONFIG version while preserving the component 
 first clearing Stop setting. Restart with the upgraded binaries once the command succeeds.
 Older binaries refuse to open CONFIG version 5. Rollback requires another full stop and restoration
 of the paired pre-upgrade backup. Verify restored positions and target effects before restarting work.
+
+### Enable CDC startup checks
+
+After storage setup, enable CDC startup checks and durable recording of rejected Start attempts.
+For an existing installation, stop and isolate all Tapstate writers and take the paired pre-upgrade
+backup described above. Run the upgraded server binary with the same installation settings.
+
+```sh
+./bin/tapstate-server migrate --enable-start-admission
+```
+
+The command verifies the bound CACHE and checks that it has no active business writers. It
+activates CONFIG version 6 while preserving the installation's existing storage features.
+Pending Start intents from earlier versions keep their original recovery behavior. After activation,
+restart only upgraded binaries. To return to an older binary, stop the upgraded processes and
+restore the paired pre-upgrade backup before restarting work.
 
 ### Prepare validation alerts on an existing installation
 
