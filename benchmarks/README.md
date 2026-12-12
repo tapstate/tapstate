@@ -227,6 +227,41 @@ rejection leaves the previous state available for the next scheduled check.
 If a receipt is missing or ambiguous, the workflow records the source health
 run and retains the pending intent so it does not send a possible duplicate.
 
+### Player document step case
+
+`nest.live.player360.step` belongs to the scheduled selection but is paused in
+`cases/scheduled-pauses.json` while its readback still finds documents that keep a
+moved or deleted child; run it by exact ID until that is fixed. Players and contacts
+come from PostgreSQL and bets from MySQL. A filter drops soft-deleted contacts, a
+map removes `deleted_at`, and a Nest embeds the contacts as an array and rolls the
+bets up into a count, a sum and the latest game. Both embeds track key changes.
+The formal recipe seeds 2,000 players with three contacts and ten bets each.
+
+The mix covers bet inserts, late bets, amount updates, deletes and moves,
+player updates, contact inserts, soft deletes and undeletes, moves and primary
+key changes. Each mutation changes exactly one source row in its own
+transaction. Ten probes per second alternate between a player name update and
+a newest bet that reaches the document through the rollup. Each probe's
+latency runs from statement completion to the first majority observation of
+that probe or a later probe on the same path. A later observation measures
+progress; it does not prove that every earlier change was applied, which the
+readback checks instead.
+
+The ladder offers 25, 50, 100 and 200 mutations per second for 70 seconds each
+and scores the last 60 seconds. A step is held when the combined probe p99 is at
+most two seconds, with unobserved probes ranked above every observed one, and
+the unconfirmed backlog grows by at most two seconds of offered input. The
+ladder stops after the first step that is not held and records
+`max_held_events_per_second`. After the backlog drains, 6,000 mutations are
+submitted at up to 1,000 per second. The burst completes when every committed
+change is persisted, read and confirmed and a final probe on each path has
+arrived. Every player document is then compared with the source rows.
+
+A readback mismatch fails the repeat. The baseline comparison uses the first
+step's endpoint p95 and the burst completion time. Both depend on the runner's
+CPU and I/O, so they are compared only under the same machine conditions.
+The highest held step and the per-step evidence remain in `result.json`.
+
 ### Released baselines
 
 At preparation, the runner reads `baselines/releases.json` from a pinned commit

@@ -42,7 +42,7 @@ class PerfRunnerTest(unittest.TestCase):
         self.assertEqual(nest, contains_nest)
         filters = {case["id"] for case in select(["group=filter"])}
         contains_filter = {case["id"] for case in select(["operators=filter"])}
-        self.assertEqual({"mixed.snapshot.double-map.standard"}, contains_filter - filters)
+        self.assertEqual({"mixed.snapshot.double-map.standard", "nest.live.player360.step"}, contains_filter - filters)
         result = select(["profile=wide", "profile=large", "tags=memory-regression"])
         self.assertEqual(len({case["id"] for case in result}), len(result))
         self.assertTrue(all(case["profile"] in {"wide", "large"} for case in result))
@@ -65,6 +65,13 @@ class PerfRunnerTest(unittest.TestCase):
         selected = runner.select(self.cases, ids, [], "all")
         self.assertEqual(set(ids), {case["id"] for case in selected})
         self.assertTrue(all(runner.implemented(case) for case in selected))
+
+    def test_player360_step_runs_in_the_scheduled_selection(self):
+        case_id = "nest.live.player360.step"
+        scheduled = {case["id"]: case for case in runner.select(self.cases, [], [], "all")}
+        self.assertIn(case_id, scheduled)
+        self.assertTrue(runner.implemented(scheduled[case_id]))
+        self.assertIn(case_id, {case["id"] for case in runner.select(self.cases, [], ["operators=nest"], "all")})
 
     def test_late_dimension_fixture_reserves_fact_groups_for_both_windows(self):
         cases = runner.select(self.cases, ["join.live.late-dimension.standard"], [], "all")

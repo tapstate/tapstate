@@ -26,6 +26,7 @@ SPECIAL_CASES = {
     "join.live.hot-update.standard",
     "nest.live.child-update.standard",
     "nest.live.customer360.sustained",
+    "nest.live.player360.step",
     "nest.snapshot.banking.deep",
     "nest.snapshot.fanout.wide",
     "join.live.hot-update.wide",
@@ -91,7 +92,8 @@ assert "join.lifecycle.release.standard" in cdc
         self.assertEqual(nest_related, nest_only)
         filter_only = {case["id"] for case in self.cases.values() if case["group"] == "filter"}
         filter_related = {case["id"] for case in self.cases.values() if "filter" in case["operators"]}
-        self.assertEqual(filter_related - filter_only, {"mixed.snapshot.double-map.standard"})
+        self.assertEqual(filter_related - filter_only,
+                         {"mixed.snapshot.double-map.standard", "nest.live.player360.step"})
         self.assertEqual(
             self.cases["mixed.snapshot.double-map.standard"]["operators"], ["map", "filter", "js"]
         )
@@ -152,7 +154,7 @@ assert "join.lifecycle.release.standard" in cdc
         self.assertIn("Group children independently", description)
         self.assertIn("Both all inputs are consumed", description)
         self.assertIn(self.cases[case_id]["definition_sha256"], description)
-        self.assertIn("69 registered cases", catalog_tool.render_markdown(self.catalog))
+        self.assertIn("70 registered cases", catalog_tool.render_markdown(self.catalog))
         invalid = subprocess.run(
             [sys.executable, str(CATALOG), "--case", "missing-case"],
             text=True, capture_output=True, check=False,
