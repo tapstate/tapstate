@@ -469,7 +469,7 @@
   ],
   "provenance": {
     "specPath": "connectors/csv-connector/src/main/resources/spec_csv.json",
-    "specContentHash": "06dc774868ab791b",
+    "specContentHash": "fe795518a8a72a27",
     "pdkApiVersion": null,
     "requiredLevel": null,
     "modeSource": {

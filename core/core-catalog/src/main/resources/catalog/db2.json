@@ -482,7 +482,7 @@
   ],
   "provenance": {
     "specPath": "connectors/db2-connector/src/main/resources/spec_db2.json",
-    "specContentHash": "6fa18612d5097e2d",
+    "specContentHash": "64d9083599f0074b",
     "pdkApiVersion": null,
     "requiredLevel": null,
     "modeSource": {

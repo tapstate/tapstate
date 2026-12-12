@@ -268,7 +268,7 @@
   ],
   "provenance": {
     "specPath": "connectors/aws-rds-mysql-connector/src/main/resources/aws-rds-mysql-spec.json",
-    "specContentHash": "2e8973ce2006f7db",
+    "specContentHash": "d17f5839425bf6a9",
     "pdkApiVersion": null,
     "requiredLevel": null,
     "modeSource": {

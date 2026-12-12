@@ -265,7 +265,7 @@
   ],
   "provenance": {
     "specPath": "connectors/mongodb-connector/src/main/resources/spec.json",
-    "specContentHash": "8bf062f3ce6f0fd0",
+    "specContentHash": "c1da0b10cf4c3e7e",
     "pdkApiVersion": null,
     "requiredLevel": null,
     "modeSource": {

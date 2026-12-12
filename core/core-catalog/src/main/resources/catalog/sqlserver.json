@@ -107,12 +107,120 @@
           }
         },
         {
+          "value": "CTV2",
+          "label": {
+            "en_US": "CT V2 (Experimental)"
+          }
+        },
+        {
           "value": "LogParser",
           "label": {
             "en_US": "LogParser"
           }
+        },
+        {
+          "value": "LogParserV2",
+          "label": {
+            "en_US": "LogParserV2 (Experimental)"
+          }
         }
       ],
+      "visibleWhen": null
+    },
+    {
+      "name": "ctV2TaskId",
+      "type": "string",
+      "label": {
+        "en_US": "CT V2 task identity"
+      },
+      "required": false,
+      "default": null,
+      "secret": false,
+      "options": [],
+      "visibleWhen": null
+    },
+    {
+      "name": "ctV2ArchiveDirectory",
+      "type": "string",
+      "label": {
+        "en_US": "CT V2 persistent archive directory"
+      },
+      "required": false,
+      "default": null,
+      "secret": false,
+      "options": [],
+      "visibleWhen": null
+    },
+    {
+      "name": "ctV2QuietMillis",
+      "type": "number",
+      "label": {
+        "en_US": "DDL quiet window (milliseconds)"
+      },
+      "required": false,
+      "default": "60000",
+      "secret": false,
+      "options": [],
+      "visibleWhen": null
+    },
+    {
+      "name": "ctV2BatchSize",
+      "type": "number",
+      "label": {
+        "en_US": "Compensation batch size"
+      },
+      "required": false,
+      "default": "256",
+      "secret": false,
+      "options": [],
+      "visibleWhen": null
+    },
+    {
+      "name": "ctV2RowsPerSecond",
+      "type": "number",
+      "label": {
+        "en_US": "Compensation rows per second (0 = unlimited)"
+      },
+      "required": false,
+      "default": "0",
+      "secret": false,
+      "options": [],
+      "visibleWhen": null
+    },
+    {
+      "name": "ctV2ArchiveBytes",
+      "type": "number",
+      "label": {
+        "en_US": "Archive capacity (bytes)"
+      },
+      "required": false,
+      "default": "10737418240",
+      "secret": false,
+      "options": [],
+      "visibleWhen": null
+    },
+    {
+      "name": "ctV2AdoptInstances",
+      "type": "string",
+      "label": {
+        "en_US": "CT V2 existing instance ownership (JSON table-to-instance map)"
+      },
+      "required": false,
+      "default": null,
+      "secret": false,
+      "options": [],
+      "visibleWhen": null
+    },
+    {
+      "name": "logMinerV2PrimaryUrl",
+      "type": "string",
+      "label": {
+        "en_US": "V2 primary JDBC URL"
+      },
+      "required": false,
+      "default": null,
+      "secret": false,
+      "options": [],
       "visibleWhen": null
     },
     {
@@ -351,7 +459,7 @@
   ],
   "provenance": {
     "specPath": "connectors/mssql-connector/src/main/resources/mssql-spec.json",
-    "specContentHash": "52199b6e3c751375",
+    "specContentHash": "15211bc3210c7534",
     "pdkApiVersion": null,
     "requiredLevel": null,
     "modeSource": {
