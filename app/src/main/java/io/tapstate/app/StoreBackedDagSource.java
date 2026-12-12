@@ -5513,10 +5513,16 @@ final class StoreBackedDagSource implements DagSource {
 
     Function<PipelineResource, PipelineOutputNames.Description> catalogOutputNames(Map<String, Resource> resources,
             Function<String, Optional<Resource>> lookup) {
+        return catalogOutputNames(resources, lookup, Set.of(), Optional.empty());
+    }
+
+    Function<PipelineResource, PipelineOutputNames.Description> catalogOutputNames(Map<String, Resource> resources,
+            Function<String, Optional<Resource>> lookup, Set<String> schemaSourceIds,
+            Optional<String> prefetchedDefaultSourceId) {
         var live = artifacts();
         ArtifactStore catalogArtifacts = new ArtifactStore() {
-            private Optional<String> managedDefault = Optional.empty();
-            private boolean managedDefaultLoaded;
+            private Optional<String> managedDefault = prefetchedDefaultSourceId;
+            private boolean managedDefaultLoaded = prefetchedDefaultSourceId.isPresent();
             private List<Resource> allResources;
 
             @Override public Optional<String> managedDefaultSourceId() {
@@ -5534,9 +5540,20 @@ final class StoreBackedDagSource implements DagSource {
             @Override public void saveAll(List<Resource> artifacts) { throw new UnsupportedOperationException(); }
         };
         var models = new HashMap<SourceResource, Optional<SourceModel>>();
+        var prefetchedSchemas = new java.util.concurrent.atomic.AtomicReference<Map<String, io.tapstate.spi.store.DiscoveredSourceModel>>();
         var captured = new StoreBackedDagSource(storePort, sinkWriterBinder, nestSettings, storeReachability,
                 sourcePlacement, catalogArtifacts, requireMarkedStore, members, parallelismBudget, modelRecords,
-                source -> models.computeIfAbsent(source, value -> Optional.ofNullable(modelInputs.apply(null, value))).orElse(null));
+                source -> models.computeIfAbsent(source, value -> {
+                    if (schemaSourceIds != null && schemaSourceIds.contains(value.id())) {
+                        Map<String, io.tapstate.spi.store.DiscoveredSourceModel> loaded = prefetchedSchemas.get();
+                        if (loaded == null) {
+                            loaded = storePort.schemas().getAll(schemaSourceIds);
+                            prefetchedSchemas.set(loaded);
+                        }
+                        return Optional.ofNullable(SourceDiscovery.matched(Optional.ofNullable(loaded.get(value.id())), value));
+                    }
+                    return Optional.ofNullable(modelInputs.apply(null, value));
+                }).orElse(null));
         return definition -> captured.outputNameDetails(definition, resources);
     }
 

@@ -22,6 +22,7 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.Date;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -253,6 +254,82 @@ public final class MongoSchemaStore implements SchemaStore {
         // Continuous publication must not hold a caller indefinitely or masquerade as no discovery.
         throw new TapstateException(IoError.SCHEMA_READ_CONTENTION,
                 Map.of("connectionId", connectionId), null);
+    }
+
+    @Override
+    public Map<String, DiscoveredSourceModel> getAll(Set<String> connectionIds) {
+        Objects.requireNonNull(connectionIds, "connectionIds");
+        if (connectionIds.isEmpty()) return Map.of();
+        var ids = List.copyOf(connectionIds);
+        if (ids.size() == 1) {
+            String only = ids.getFirst();
+            return get(only).map(model -> Map.of(only, model)).orElseGet(Map::of);
+        }
+        var envelopes = readEnvelopes(ids, connectionIds);
+        if (envelopes.isEmpty()) return Map.of();
+        var tablesById = readBatchTables(envelopes);
+        var verified = readEnvelopes(List.copyOf(envelopes.keySet()), envelopes.keySet());
+        var result = new LinkedHashMap<String, DiscoveredSourceModel>(envelopes.size());
+        for (var entry : envelopes.entrySet()) {
+            String id = entry.getKey();
+            Document before = entry.getValue();
+            Document after = verified.get(id);
+            if (after != null && Objects.equals(before.get(GENERATION), after.get(GENERATION))) {
+                List<Document> tables = tablesById.getOrDefault(id, List.of());
+                tables.sort(Comparator.comparingInt(table -> order(table, id)));
+                result.put(id, toDiscovered(before, tables));
+            } else {
+                get(id).ifPresent(model -> result.put(id, model));
+            }
+        }
+        return Map.copyOf(result);
+    }
+
+    private Map<String, Document> readEnvelopes(List<String> ids, Set<String> requested) {
+        var found = new LinkedHashMap<String, Document>();
+        for (int at = 0; at < ids.size(); at += 64) {
+            var slice = ids.subList(at, Math.min(at + 64, ids.size()));
+            StoreIo.run(() -> {
+                try (var cursor = collection.find(new Document("_id", new Document("$in", slice))).iterator()) {
+                    while (cursor.hasNext()) {
+                        Document doc = cursor.next();
+                        if (!(doc.get("_id") instanceof String id) || !requested.contains(id)) continue;
+                        if (!carriesResolvedTypes(doc)) continue;
+                        if (doc.getString(GENERATION) == null) throw unreadable(id);
+                        found.put(id, doc);
+                    }
+                }
+            });
+        }
+        return found;
+    }
+
+    private Map<String, List<Document>> readBatchTables(Map<String, Document> envelopes) {
+        var tablesById = new LinkedHashMap<String, List<Document>>(envelopes.size());
+        var entries = List.copyOf(envelopes.entrySet());
+        for (int at = 0; at < entries.size(); at += 32) {
+            var slice = entries.subList(at, Math.min(at + 32, entries.size()));
+            var branches = new ArrayList<Document>(slice.size());
+            for (var entry : slice) {
+                branches.add(new Document("_id", ownedKeys(entry.getKey()))
+                        .append(GENERATION, entry.getValue().getString(GENERATION)));
+            }
+            StoreIo.run(() -> {
+                try (var cursor = collection.find(new Document("$or", branches)).iterator()) {
+                    while (cursor.hasNext()) {
+                        Document table = cursor.next();
+                        if (!(table.get("_id") instanceof String key)) continue;
+                        int sep = key.indexOf(SEPARATOR);
+                        if (sep <= 0) continue;
+                        String owner = key.substring(0, sep);
+                        if (envelopes.containsKey(owner)) {
+                            tablesById.computeIfAbsent(owner, ignored -> new ArrayList<>()).add(table);
+                        }
+                    }
+                }
+            });
+        }
+        return tablesById;
     }
 
     /**

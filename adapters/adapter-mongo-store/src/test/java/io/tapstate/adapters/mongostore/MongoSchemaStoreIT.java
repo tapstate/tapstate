@@ -250,6 +250,29 @@ class MongoSchemaStoreIT {
         });
     }
 
+    @Test
+    void batchGetAllLoadsMultipleDistinctConnectionsAndSkipsMissingOrLegacyEnvelopes() {
+        withStore((store, collection) -> {
+            var first = new DiscoveredSourceModel("conn-a", "mysql", 1L, new SourceModel(List.of(
+                    new SourceTable("zulu", List.of(), List.of(), List.of()),
+                    new SourceTable("alpha", List.of(), List.of(), List.of()))));
+            var second = new DiscoveredSourceModel("conn-b", "postgres", 2L, ordersModel());
+            store.save(first);
+            store.save(second);
+            collection.insertOne(new Document("_id", "legacy-conn")
+                    .append("modelVersion", 1)
+                    .append("connectorId", "mysql")
+                    .append("discoveredAt", 1L)
+                    .append("tables", List.of()));
+
+            assertThat(store.getAll(java.util.Set.of())).isEmpty();
+            var loaded = store.getAll(java.util.Set.of("conn-a", "conn-b", "legacy-conn", "absent-conn"));
+            assertThat(loaded).containsOnlyKeys("conn-a", "conn-b");
+            assertThat(loaded.get("conn-a").model().tables()).extracting(SourceTable::name).containsExactly("zulu", "alpha");
+            assertThat(loaded.get("conn-b")).isEqualTo(second);
+        });
+    }
+
     /**
      * A discovery that fails partway through leaves the previous one intact and readable, rather than
      * a model holding none of the tables it should.

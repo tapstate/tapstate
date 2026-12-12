@@ -27,6 +27,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
@@ -173,6 +174,10 @@ final class SecretTrackingArtifactStore implements ArtifactStore {
 
     @Override public ReadableInventory readableInventory(String kind, String id) {
         return trackedInventory(() -> Optional.of(delegate.readableInventory(kind, id))).orElseThrow();
+    }
+
+    @Override public ReadableInventory readableInventory(String kind, Set<String> ids) {
+        return trackedInventory(() -> Optional.of(delegate.readableInventory(kind, ids))).orElseThrow();
     }
 
     private Optional<ReadableInventory> trackedInventory(Supplier<Optional<ReadableInventory>> read) {

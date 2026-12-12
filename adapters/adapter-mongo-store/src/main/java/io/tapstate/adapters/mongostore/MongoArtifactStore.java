@@ -28,6 +28,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.function.Supplier;
 
 /**
@@ -380,6 +381,30 @@ public final class MongoArtifactStore implements ArtifactStore {
         Objects.requireNonNull(id, "id");
         Document document = StoreIo.call(() -> collection.find(new Document("_id", id)).first());
         return document == null ? Optional.empty() : Optional.of(codec.decode(document));
+    }
+
+    @Override
+    public ReadableInventory readableInventory(String kind, Set<String> ids) {
+        Objects.requireNonNull(kind, "kind");
+        Objects.requireNonNull(ids, "ids");
+        if (ids.isEmpty()) return new ReadableInventory(List.of(), Optional.empty());
+        var requested = List.copyOf(ids);
+        return StoreIo.call(() -> {
+            List<Resource> found = new ArrayList<>();
+            for (int at = 0; at < requested.size(); at += 64) {
+                var slice = requested.subList(at, Math.min(at + 64, requested.size()));
+                try (MongoCursor<Document> cursor = collection.find(new Document("_id", new Document("$in", slice))).iterator()) {
+                    while (cursor.hasNext()) {
+                        Document doc = cursor.next();
+                        if (!(doc.get("_id") instanceof String id) || !ids.contains(id)) continue;
+                        Resource resource = codec.decode(doc);
+                        if (kind.equals(resource.kind())) found.add(resource);
+                    }
+                }
+            }
+            return new ReadableInventory(found, Optional.empty(),
+                    "source".equals(kind) && !found.isEmpty() ? managedDefaultSourceId() : Optional.empty());
+        });
     }
 
     @Override

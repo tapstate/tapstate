@@ -396,6 +396,52 @@ class MongoCacheSchemaStoreIT {
         });
     }
 
+    @Test void batchGetAllReadsDistinctSourcesInOneTransactionAndPreservesEvidenceAndCorruptionChecks() {
+        withFixture(f -> {
+            var first = discovery("source-a", "first", 10L);
+            var key = List.of("tenant", "order_no");
+            var evidencedTable = new SourceTable("orders",
+                    key.stream().map(name -> new SourceField(name, "bigint", TapstateType.INT64)).toList(),
+                    List.of(), List.of(new SourceIndex("uq_order", key, true)), 3L, List.of(key));
+            var second = new DiscoveredSourceModel("source-b", "mysql", 20L, new SourceModel(List.of(evidencedTable)));
+            var third = discovery("source-c", "third", 30L);
+            f.store().save(first);
+            f.store().save(second);
+            f.store().save(third);
+
+            var schemaFinds = new AtomicInteger();
+            var commits = new AtomicInteger();
+            var listener = new CommandListener() {
+                @Override public void commandStarted(CommandStartedEvent e) {
+                    if ("find".equals(e.getCommandName())
+                            && "source_schemas".equals(e.getCommand().getString("find").getValue())) {
+                        schemaFinds.incrementAndGet();
+                    } else if ("commitTransaction".equals(e.getCommandName())) {
+                        commits.incrementAndGet();
+                    }
+                }
+            };
+            try (var observed = client(listener)) {
+                var batchStore = f.store(observed, ACTIVE);
+                assertThat(batchStore.getAll(java.util.Set.of())).isEmpty();
+                assertThat(schemaFinds).hasValue(0);
+
+                var loaded = batchStore.getAll(java.util.Set.of("source-a", "source-b", "source-c", "missing-src"));
+                assertThat(loaded).containsOnlyKeys("source-a", "source-b", "source-c");
+                assertThat(loaded.get("source-a")).isEqualTo(first);
+                assertThat(loaded.get("source-b")).isEqualTo(second);
+                assertThat(loaded.get("source-c")).isEqualTo(third);
+                assertThat(commits).as("all distinct sources share one CACHE read transaction").hasValue(1);
+                assertThat(schemaFinds).as("one envelope $in find plus one table $or find").hasValue(2);
+            }
+
+            String gen = f.envelope("source-a").getString(MongoSchemaStore.GENERATION);
+            f.rows().updateOne(new Document("_id", "source-a." + gen + ".0"),
+                    new Document("$set", new Document("name", 12345)));
+            assertUnreadable(() -> f.store().getAll(java.util.Set.of("source-a", "source-b")));
+        });
+    }
+
     private static Runnable guard(AtomicBoolean live) { return () -> { if (!live.get()) throw MongoCacheBusinessIdentity.businessFenced(); }; }
     private static CommandListener beforePublication(CountDownLatch paused, CountDownLatch proceed) {
         var roots = new AtomicInteger(); return new CommandListener() { @Override public void commandStarted(CommandStartedEvent e) {

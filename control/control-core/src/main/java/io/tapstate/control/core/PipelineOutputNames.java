@@ -65,6 +65,17 @@ public interface PipelineOutputNames {
         return this::resolve;
     }
 
+    /**
+     * One artifact page may also pass the source ids that may require schema discovery and any
+     * managed default source already observed while preloading sources.
+     */
+    default Function<PipelineResource, Result> forArtifactPage(
+            Function<String, Optional<Resource>> lookup,
+            Set<String> referencedSourceIds,
+            Optional<String> managedDefaultSourceId) {
+        return forArtifactPage(lookup);
+    }
+
     default Result resolve(PipelineResource pipeline) {
         try {
             return new Result(of(pipeline), List.of());

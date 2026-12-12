@@ -111,6 +111,125 @@ class PipelineLaunchLatencyIT {
         }
     }
 
+    @Test void artifactListStaysConstantCommandCountAcrossDistinctSources() throws Exception {
+        try (var config = mongo(); var cache = mongo()) {
+            config.start(); cache.start();
+            var storage = NativeAppStorage.prepare(config.getReplicaSetUrl("distinct_page_config"),
+                    cache.getReplicaSetUrl("distinct_page_cache"), cache.getReplicaSetUrl("distinct_page_master"),
+                    StorageBinding.Mode.CLOUD, NativeCloudAlertManagementIT.CLUSTER);
+            try (var fixture = new LaunchFixture(new SpringApplicationBuilder(Bootstrap.class,
+                    NativeCloudAlertManagementIT.ControlledSdk.class, Measurements.class)
+                    .environment(CloudFixtureEnvironment.isolated()).run(
+                            "--server.address=127.0.0.1", "--server.port=0", "--logging.level.root=ERROR",
+                            "--tapstate.store.mongo.uri=" + storage.configurationUri(),
+                            "--tapstate.cloud.atlas-uri=" + storage.configurationUri(),
+                            "--tapstate.cloud.base-url=" + NativeCloudAlertManagementIT.CLOUD,
+                            "--tapstate.cloud.token=controlled-cloud-machine-token",
+                            "--tapstate.cloud.cluster-id=" + storage.clusterId(),
+                            "--tapstate.hz.member-port=0", "--tapstate.hz.jet.cooperative-thread-count=2",
+                            "--SDK_STATUS_SENDER_ENABLED=false",
+                            "--tapstate.connectors.seed-dir=" + CloudConnectorTestInputs.seedDirectory(),
+                            "--tapstate.connectors.plugins-dir=" + work.resolve("distinct-page-plugins")));
+                 var http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build()) {
+                var application = fixture.application;
+                org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(30)).untilAsserted(() ->
+                        assertThat(application.getBean(StorageRoot.class).runtime().business()).isPresent());
+                var port = fixture.awaitBusiness().getBean(StorePort.class);
+                var parser = new io.tapstate.core.dsl.DslParser();
+                int distinctCount = 12;
+                for (int i = 0; i < distinctCount; i++) {
+                    String suffix = String.format(Locale.ROOT, "%02d", i);
+                    String sourceId = "distinct-src-" + suffix;
+                    port.artifacts().save(new SourceResource(sourceId, null, "mongodb",
+                            Map.of("isUri", true, "uri", storage.masterUri()), null,
+                            List.of(io.tapstate.core.model.TableRef.regex("order_.*")), null, null));
+                    port.schemas().save(new DiscoveredSourceModel(sourceId, "mongodb", 0L,
+                            new SourceModel(List.of(new SourceTable("order_" + suffix,
+                                    List.of(new SourceField("_id", "int", TapstateType.INT64)), List.of("_id"), List.of())))));
+                    port.artifacts().save(parser.parse("""
+                            version: tapstate/v1
+                            kind: pipeline
+                            id: distinct-pipe-%s
+                            source: %s
+                            serve:
+                              from: %s
+                              sync: [{id: sink, source: atlas-store}]
+                            """.formatted(suffix, sourceId, sourceId)));
+                }
+                for (int i = 0; i < 25; i++) {
+                    port.artifacts().save(new SourceResource("unrelated-src-" + i, null, "mongodb",
+                            Map.of("isUri", true, "uri", storage.masterUri()), null, null, null, null));
+                }
+                String origin = "http://localhost:" + ((WebServerApplicationContext) application).getWebServer().getPort();
+                var login = http.send(HttpRequest.newBuilder(URI.create(origin + "/auth/exchange?code=browser-code")).GET().build(),
+                        HttpResponse.BodyHandlers.ofString());
+                assertThat(login.statusCode()).as(login.body()).isEqualTo(302);
+                String cookie = login.headers().firstValue("set-cookie").orElseThrow().split(";", 2)[0];
+
+                // Warm up once so steady-state request measurements exclude first-request initialization.
+                request(http, origin, cookie, "GET", "/api/pipelines:artifacts?limit=1&offset=0", null, 200);
+
+                var singleCount = new java.util.concurrent.atomic.AtomicLong();
+                var small = request(http, origin, cookie, "GET", "/api/pipelines:artifacts?limit=1&offset=0", null, 200,
+                        reading -> singleCount.set(((Number) ((Map<?, ?>) reading.get("mongo")).get("started")).longValue()));
+                assertThat((List<?>) small.get("items")).hasSize(1);
+
+                var full = request(http, origin, cookie, "GET", "/api/pipelines:artifacts?limit=12&offset=0", null, 200, reading -> {
+                    var collections = (Map<?, ?>) reading.get("collections");
+                    String sourcesCol = io.tapstate.adapters.mongostore.SystemCollections.SOURCES.collectionName();
+                    String schemasCol = io.tapstate.adapters.mongostore.SystemCollections.CACHE_SOURCE_SCHEMAS.collectionName();
+                    long sourceCommands = collectionCommandCount(collections, sourcesCol);
+                    long schemaCommands = collectionCommandCount(collections, schemasCol);
+                    long totalCommands = ((Number) ((Map<?, ?>) reading.get("mongo")).get("started")).longValue();
+                    assertThat(sourceCommands)
+                            .as("CONFIG sources reads must stay O(1) across %d distinct sources", distinctCount)
+                            .isLessThanOrEqualTo(2);
+                    assertThat(schemaCommands)
+                            .as("CACHE source_schemas reads must stay O(1) across %d distinct sources", distinctCount)
+                            .isLessThanOrEqualTo(2);
+                    assertThat(totalCommands)
+                            .as("total Mongo commands for a 12-distinct-source page must stay bounded")
+                            .isLessThanOrEqualTo(15);
+                    assertThat(totalCommands - singleCount.get())
+                            .as("growing from 1 to %d distinct sources must not scale command count linearly", distinctCount)
+                            .isLessThanOrEqualTo(2);
+                });
+                assertThat((List<?>) full.get("items")).hasSize(distinctCount);
+                String fullJson = JsonWriter.write(full);
+                for (int i = 0; i < distinctCount; i++) {
+                    String suffix = String.format(Locale.ROOT, "%02d", i);
+                    assertThat(fullJson).contains("distinct-src-" + suffix).contains("order_" + suffix);
+                }
+
+                // Freshness check: an updated schema appears immediately without stale caching.
+                port.schemas().save(new DiscoveredSourceModel("distinct-src-05", "mongodb", 1L,
+                        new SourceModel(List.of(new SourceTable("order_05_updated",
+                                List.of(new SourceField("_id", "int", TapstateType.INT64)), List.of("_id"), List.of())))));
+                var refreshed = request(http, origin, cookie, "GET", "/api/pipelines:artifacts?limit=12&offset=0", null, 200);
+                assertThat(JsonWriter.write(refreshed)).contains("order_05_updated");
+
+                // Empty page beyond the end must issue zero schema queries.
+                request(http, origin, cookie, "GET", "/api/pipelines:artifacts?limit=12&offset=50", null, 200, reading -> {
+                    var collections = (Map<?, ?>) reading.get("collections");
+                    String schemasCol = io.tapstate.adapters.mongostore.SystemCollections.CACHE_SOURCE_SCHEMAS.collectionName();
+                    assertThat(collectionCommandCount(collections, schemasCol)).isZero();
+                });
+            }
+        }
+    }
+
+    private static long collectionCommandCount(Map<?, ?> collections, String collectionName) {
+        if (collections == null) return 0L;
+        long total = 0L;
+        for (var entry : collections.entrySet()) {
+            String key = String.valueOf(entry.getKey());
+            if (key.endsWith(":" + collectionName) && entry.getValue() instanceof Number n) {
+                total += n.longValue();
+            }
+        }
+        return total;
+    }
+
     @Test void anIndependentNativeStartRunsWhileAnotherPipelinesPositionReadIsHeld() throws Exception { measure(true); }
 
     @Test void anIndependentNativeStartRunsWhileSharedCaptureMaintenanceIsHeld() throws Exception { measure(true, true); }

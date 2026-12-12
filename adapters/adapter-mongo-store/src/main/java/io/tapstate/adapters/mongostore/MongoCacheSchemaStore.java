@@ -14,6 +14,7 @@ import org.bson.Document;
 import java.util.ArrayList;
 import java.util.Date;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -154,6 +155,83 @@ final class MongoCacheSchemaStore implements SchemaStore {
                 return decodeDiscovered(id, envelope, cursor);
             }
         });
+    }
+
+    @Override public Map<String, DiscoveredSourceModel> getAll(Set<String> connectionIds) {
+        Objects.requireNonNull(connectionIds, "connectionIds");
+        if (connectionIds.isEmpty()) return Map.of();
+        var ids = List.copyOf(connectionIds);
+        if (ids.size() == 1) {
+            String only = ids.getFirst();
+            return get(only).map(model -> Map.of(only, model)).orElseGet(Map::of);
+        }
+        for (String id : ids) {
+            Objects.requireNonNull(id, "connectionId");
+            ownedKeys(id);
+        }
+        return access.read(session -> {
+            var envelopes = readBatchEnvelopes(session, ids, connectionIds);
+            if (envelopes.isEmpty()) return Map.of();
+            var rowsById = readBatchTableRows(session, envelopes);
+            var result = new LinkedHashMap<String, DiscoveredSourceModel>(envelopes.size());
+            for (var entry : envelopes.entrySet()) {
+                String id = entry.getKey();
+                var tableRows = rowsById.getOrDefault(id, List.of());
+                decodeDiscovered(id, entry.getValue(), tableRows.iterator())
+                        .ifPresent(model -> result.put(id, model));
+            }
+            return Map.copyOf(result);
+        });
+    }
+
+    private Map<String, Document> readBatchEnvelopes(ClientSession session, List<String> ids, Set<String> requested) {
+        var envelopes = new LinkedHashMap<String, Document>();
+        for (int at = 0; at < ids.size(); at += INSERT_BATCH) {
+            var slice = ids.subList(at, Math.min(at + INSERT_BATCH, ids.size()));
+            try (var cursor = rows.find(session, new Document("_id", new Document("$in", slice))).iterator()) {
+                while (cursor.hasNext()) {
+                    Document row = cursor.next();
+                    if (!(row.get("_id") instanceof String id) || !requested.contains(id)) continue;
+                    if (!access.inScope(row, id)) continue;
+                    validate(row, id);
+                    if (row.containsKey(GENERATION)) envelopes.put(id, row);
+                }
+            }
+        }
+        return envelopes;
+    }
+
+    private Map<String, List<Document>> readBatchTableRows(ClientSession session, Map<String, Document> envelopes) {
+        var rowsById = new LinkedHashMap<String, List<Document>>(envelopes.size());
+        var entries = List.copyOf(envelopes.entrySet());
+        for (int at = 0; at < entries.size(); at += 32) {
+            var slice = entries.subList(at, Math.min(at + 32, entries.size()));
+            var branches = new ArrayList<Document>(slice.size() * 2);
+            for (var entry : slice) {
+                String id = entry.getKey();
+                String generation = entry.getValue().getString(GENERATION);
+                branches.add(new Document("_id", ownedKeys(id)).append(GENERATION, generation));
+                branches.add(new Document("_id", keyRange("." + id)).append(GENERATION, generation));
+            }
+            try (var cursor = rows.find(session, scoped(new Document("$or", branches)))
+                    .sort(generationOrder()).iterator()) {
+                while (cursor.hasNext()) {
+                    Document row = cursor.next();
+                    String owner = ownerIdOfTableRow(row);
+                    if (owner != null && envelopes.containsKey(owner)) {
+                        rowsById.computeIfAbsent(owner, ignored -> new ArrayList<>()).add(row);
+                    }
+                }
+            }
+        }
+        return rowsById;
+    }
+
+    private static String ownerIdOfTableRow(Document row) {
+        if (!(row.get("_id") instanceof String key) || key.isEmpty()) return null;
+        int start = key.charAt(0) == '.' ? 1 : 0;
+        int dot = key.indexOf('.', start);
+        return dot > start ? key.substring(start, dot) : null;
     }
 
     private Document startRows(ClientSession session, String id) {

@@ -1258,6 +1258,59 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
         });
     }
 
+    @Override public ReadableInventory readableInventory(String kind, Set<String> ids) {
+        Objects.requireNonNull(kind, "kind");
+        Objects.requireNonNull(ids, "ids");
+        if (ids.isEmpty() || !collections.containsKey(kind)) {
+            return new ReadableInventory(List.of(), Optional.empty());
+        }
+        if (ids.size() == 1) {
+            return readableInventory(kind, ids.iterator().next());
+        }
+        var requested = List.copyOf(ids);
+        return StoreIo.call(() -> {
+            var target = collection(kind);
+            var resources = new ArrayList<Resource>(requested.size());
+            var exactIds = new HashSet<String>(requested.size());
+            Optional<String> managed = Optional.empty();
+            for (List<String> chunk : chunkIds(requested)) {
+                try (var cursor = target.find(new Document("_id", new Document("$in", chunk))).iterator()) {
+                    while (cursor.hasNext()) {
+                        var row = cursor.next();
+                        requireKind(row, kind);
+                        String id = row.getString("_id");
+                        if (!ids.contains(id)) continue;
+                        if (SOURCE_KIND.equals(kind) && MongoStorageBindingStore.DEFAULT_ROLE.equals(row.get("systemRole"))) {
+                            managed = Optional.of(id);
+                        }
+                        resources.add(decode(row));
+                        exactIds.add(id);
+                    }
+                }
+            }
+            return new ReadableInventory(resources, Optional.empty(), managed, exactIds);
+        });
+    }
+
+    private static List<List<String>> chunkIds(List<String> ids) {
+        var chunks = new ArrayList<List<String>>();
+        var current = new ArrayList<String>();
+        long bytes = 0L;
+        for (String id : ids) {
+            Objects.requireNonNull(id, "id");
+            long estimated = 3L * id.length();
+            if (!current.isEmpty() && (current.size() >= INVENTORY_ID_BATCH_SIZE || bytes + estimated > INVENTORY_ID_BATCH_BYTES)) {
+                chunks.add(current);
+                current = new ArrayList<>();
+                bytes = 0L;
+            }
+            current.add(id);
+            bytes += estimated;
+        }
+        if (!current.isEmpty()) chunks.add(current);
+        return chunks;
+    }
+
     @Override public ReadableInventory readableInventory(String kind) {
         return StoreIo.call(() -> {
             var resources = new ArrayList<Resource>();

@@ -151,5 +151,8 @@
   {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoSrsConsumerStoreIT", "method": "rebuildPreflightCannotIgnoreAnOrphanOffsetEvenWithoutAnAMembership"},
   {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoSrsConsumerStoreIT", "method": "rebuildPreflightCannotInterpretMissingCollectionOrUnclosedCountsAsNoAConsumer"},
   {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoSrsConsumerStoreIT", "method": "rebuildPreflightFindsMembershipsWhoseChainRootWasLost"},
-  {"module": "e2e", "class": "io.tapstate.e2e.NativePipelineDeleteBudgetIT", "method": "stopPurgeAndDeleteDoNotStarveConcurrentCacheIdentityAuthWrites"}
+  {"module": "e2e", "class": "io.tapstate.e2e.NativePipelineDeleteBudgetIT", "method": "stopPurgeAndDeleteDoNotStarveConcurrentCacheIdentityAuthWrites"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoConfigurationArtifactStoreIT", "method": "typedBatchReadableInventoryMatchesRequestedIdsCapturesDefaultAndRejectsDamagedRow"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoCacheSchemaStoreIT", "method": "batchGetAllReadsDistinctSourcesInOneTransactionAndPreservesEvidenceAndCorruptionChecks"},
+  {"module": "app", "class": "io.tapstate.app.PipelineLaunchLatencyIT", "method": "artifactListStaysConstantCommandCountAcrossDistinctSources"}
 ]

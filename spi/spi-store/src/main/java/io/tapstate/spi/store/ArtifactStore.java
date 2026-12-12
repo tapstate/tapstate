@@ -75,6 +75,23 @@ public interface ArtifactStore {
                 "source".equals(kind) && resource.isPresent() ? managedDefaultSourceId() : Optional.empty());
     }
 
+    /** Typed batch point read with the same display facts as {@link #readableInventory(String, String)}. */
+    default ReadableInventory readableInventory(String kind, Set<String> ids) {
+        Objects.requireNonNull(kind, "kind");
+        Objects.requireNonNull(ids, "ids");
+        if (ids.isEmpty()) return new ReadableInventory(List.of(), Optional.empty());
+        var resources = new ArrayList<Resource>();
+        Optional<String> managed = Optional.empty();
+        for (String id : ids) {
+            var single = readableInventory(kind, id);
+            resources.addAll(single.resources());
+            if (managed.isEmpty() && single.managedDefaultSourceId().isPresent()) {
+                managed = single.managedDefaultSourceId();
+            }
+        }
+        return new ReadableInventory(resources, Optional.empty(), managed);
+    }
+
     /** Typed daily inventory; persistent adapters can select one physical collection directly. */
     default ReadableInventory readableInventory(String kind) {
         Objects.requireNonNull(kind, "kind");

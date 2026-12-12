@@ -1302,6 +1302,33 @@ class MongoConfigurationArtifactStoreIT {
         return SystemCollections.CONFIGURATION_VERSION.on(database).find().first().getLong("revision");
     }
 
+    @Test
+    void typedBatchReadableInventoryMatchesRequestedIdsCapturesDefaultAndRejectsDamagedRow() {
+        withStore((store, database) -> {
+            store.save(source("src-a", "secret-a"));
+            store.save(source("src-b", "secret-b"));
+            store.save(source("src-unrelated", "secret-u"));
+            SystemCollections.SOURCES.on(database).updateOne(
+                    new Document("_id", "src-b"),
+                    new Document("$set", new Document("systemRole", MongoStorageBindingStore.DEFAULT_ROLE)));
+
+            var empty = store.readableInventory("source", java.util.Set.of());
+            assertThat(empty.resources()).isEmpty();
+            assertThat(store.readableInventory("unknown", java.util.Set.of("src-a")).resources()).isEmpty();
+
+            var batch = store.readableInventory("source", java.util.Set.of("src-a", "src-b", "src-missing"));
+            assertThat(batch.resources()).extracting(Resource::id).containsExactlyInAnyOrder("src-a", "src-b");
+            assertThat(batch.exactLookupIds()).containsExactlyInAnyOrder("src-a", "src-b");
+            assertThat(batch.managedDefaultSourceId()).contains("src-b");
+
+            SystemCollections.SOURCES.on(database).updateOne(
+                    new Document("_id", "src-a"), new Document("$set", new Document("body", "corrupted")));
+            assertThatThrownBy(() -> store.readableInventory("source", java.util.Set.of("src-a", "src-b")))
+                    .isInstanceOfSatisfying(TapstateException.class,
+                            e -> assertThat(e.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE));
+        });
+    }
+
     private static Resource source(String id, String secret) {
         return PARSER.parse("""
                 version: tapstate/v1

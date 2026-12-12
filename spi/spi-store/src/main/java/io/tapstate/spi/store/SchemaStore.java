@@ -1,7 +1,11 @@
 package io.tapstate.spi.store;
 
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 
 /**
  * Persists the source model discovery normalizes off a connection, keyed by that connection's id: the
@@ -31,4 +35,15 @@ public interface SchemaStore {
 
     /** Returns the stored discovery envelope for the connection id, or empty if none has been discovered. */
     Optional<DiscoveredSourceModel> get(String connectionId);
+
+    /** Returns stored discovery envelopes for the requested connection ids, batched where supported. */
+    default Map<String, DiscoveredSourceModel> getAll(Set<String> connectionIds) {
+        Objects.requireNonNull(connectionIds, "connectionIds");
+        if (connectionIds.isEmpty()) return Map.of();
+        var found = new LinkedHashMap<String, DiscoveredSourceModel>();
+        for (String id : connectionIds) {
+            get(id).ifPresent(model -> found.put(id, model));
+        }
+        return Map.copyOf(found);
+    }
 }
