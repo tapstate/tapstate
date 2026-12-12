@@ -1240,6 +1240,57 @@ class MongoCachePipelineRebuildsIT {
                     .isEqualTo(secondRebuild.preparationId());
         });
     }
+
+    @Test void clearingRebuildIgnoresAnEarlierGenerationMarkerOnANeverDeletedPipeline() {
+        withFixture(f -> {
+            var third = neverDeletedGenerationWithEarlierMarker(f, (marker, update) -> { });
+            assertThat(f.claim()).doesNotContainKey("pipelineRetirement");
+
+            var completed = f.configuration.rebuilds().complete(f.rebuilds().prepare(third, f.node, TTL, AT));
+            assertThat(completed.scope().stateGeneration()).isEqualTo(4);
+            var replaced = f.claim().get("pipelineRebuild", Document.class);
+            assertThat(replaced.getString("preparationId")).isEqualTo(third.preparationId());
+            assertThat(MongoPipelinePreparationFacts.scope(replaced.get("targetScope", Document.class)).stateGeneration()).isEqualTo(4);
+        });
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"checkpointEpoch", "runtimeWriteFence", "claimGeneration", "pipelineRetirement"})
+    void clearingRebuildRejectsAnEarlierGenerationMarkerThatDoesNotPrecedeTheLiveRow(String damage) {
+        withFixture(f -> {
+            var third = neverDeletedGenerationWithEarlierMarker(f, (marker, update) -> {
+                switch (damage) {
+                    case "checkpointEpoch" -> marker.put("checkpointEpoch", f.state().getLong("epoch"));
+                    case "runtimeWriteFence" -> marker.put("runtimeWriteFence", f.state().getLong("runtimeWriteFence"));
+                    case "claimGeneration" -> marker.put("claim", new Document(marker.get("claim", Document.class))
+                            .append("claimGeneration", f.claim().getLong("claimGeneration")));
+                    default -> update.append("pipelineRetirement", null);
+                }
+            });
+            var before = f.snapshot();
+            assertCode(() -> f.rebuilds().prepare(third, f.node, TTL, AT), IoError.DOCUMENT_UNREADABLE);
+            assertThat(f.snapshot()).isEqualTo(before);
+            f.configuration.rebuilds().requirePending(third);
+        });
+    }
+
+    /**
+     * Completes two clearing replacements (1 -> 2 -> 3) without deleting the pipeline, registers a third,
+     * and restores the marker left by the first replacement onto the generation 3 claim row.
+     */
+    private static PipelineRebuildPreparation neverDeletedGenerationWithEarlierMarker(Fixture f,
+            java.util.function.BiConsumer<Document, Document> damage) {
+        var first = f.pending(0);
+        f.configuration.rebuilds().complete(f.rebuilds().prepare(first, f.node, TTL, AT));
+        var earlier = new Document(f.claim().get("pipelineRebuild", Document.class));
+        var second = f.pending(f.state().getLong("epoch"));
+        f.configuration.rebuilds().complete(f.rebuilds().prepare(second, f.node, TTL, AT));
+        var third = f.pending(f.state().getLong("epoch"));
+        var update = new Document();
+        damage.accept(earlier, update);
+        f.claims().updateOne(new Document("_id.resourceId", "flow"), new Document("$set", update.append("pipelineRebuild", earlier)));
+        return third;
+    }
     @Test void currentConnectorVersionsReuseOneFullBindingAuditInTheirReadSnapshot() {
         withFixture(f -> {
             var intents = f.configuration.intents();

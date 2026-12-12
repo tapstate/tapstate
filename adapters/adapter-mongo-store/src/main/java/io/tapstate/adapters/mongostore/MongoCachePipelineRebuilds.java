@@ -20,6 +20,7 @@ import java.util.Set;
 
 /** Existing-history replacement on the original CACHE client, separate from CONFIG publication. */
 final class MongoCachePipelineRebuilds implements PipelineCacheRebuilds {
+    private static final org.slf4j.Logger LOG = org.slf4j.LoggerFactory.getLogger(MongoCachePipelineRebuilds.class);
     private static final String PIPELINE_PREPARATION = "pipelinePreparation";
     private static final String PREPARATION_ID = "preparationId";
     private static final String PREVIOUS_PREPARATION_ID = "previousPreparationId";
@@ -27,6 +28,7 @@ final class MongoCachePipelineRebuilds implements PipelineCacheRebuilds {
     private static final String CHECKPOINT_EPOCH = "checkpointEpoch";
     private static final String RUNTIME_WRITE_FENCE = "runtimeWriteFence";
     private static final String PIPELINE_REBUILD = "pipelineRebuild";
+    private static final String PIPELINE_RETIREMENT = "pipelineRetirement";
     private static final String FORMAT_VERSION = "formatVersion";
     private static final String OPERATION_ID = "operationId";
     private static final String CONFIRMATION_HASH = "confirmationHash";
@@ -447,7 +449,11 @@ final class MongoCachePipelineRebuilds implements PipelineCacheRebuilds {
                         .equals(MongoPipelineStateRebuilds.originalFullInputs(full))) throw fenced();
     }
 
-    /** Validates a stored rebuild marker and returns true only when it belongs to the current scope. */
+    /**
+     * Validates a stored rebuild marker and returns true only when it belongs to the current scope.
+     * Returns false when the marker is absent, verified as pre-retirement legacy history, or
+     * verified as stale prior-generation history that the next clearing replacement overwrites.
+     */
     static boolean requirePriorMarker(Document row, PipelineIntentScope scope, String preparationId, Document state) {
         if (!row.containsKey(PIPELINE_REBUILD)) return false;
         try {
@@ -478,12 +484,29 @@ final class MongoCachePipelineRebuilds implements PipelineCacheRebuilds {
                 if (!preparationId.equals(marker.get(PREPARATION_ID))) throw unreadable(scope);
                 return true;
             }
-            if (isPreRetirementRebuildMarker(row, scope, state, new PriorMarker(marker, target, epoch, writeFence, claim))) return false;
+            if (acceptsEarlierGenerationMarker(row, scope, preparationId, state,
+                    new PriorMarker(marker, target, epoch, writeFence, claim))) return false;
             throw unreadable(scope);
         } catch (IllegalArgumentException | NullPointerException | ClassCastException invalid) { throw unreadable(scope); }
     }
     private record PriorMarker(Document marker, PipelineIntentScope target, long epoch, long writeFence,
             WorkloadClaimFence claim) {}
+
+    private static boolean acceptsEarlierGenerationMarker(Document row, PipelineIntentScope scope,
+            String preparationId, Document state, PriorMarker prior) {
+        if (row.containsKey(PIPELINE_RETIREMENT)) {
+            return isPreRetirementRebuildMarker(row, scope, state, prior);
+        }
+        if (!isStalePriorGenerationMarker(row, scope, state, prior)) {
+            return false;
+        }
+        LOG.warn("Ignoring a pipeline rebuild marker from an earlier generation "
+                        + "(pipeline={}, generation={}, markerGeneration={}, operation={}, markerPreparation={}, currentPreparation={})",
+                scope.pipelineId(), scope.stateGeneration(), prior.target().stateGeneration(),
+                prior.marker().get(OPERATION_ID), prior.marker().get(PREPARATION_ID), preparationId);
+        return true;
+    }
+
     /**
      * Tolerates a pre-retirement marker carried into a recreated generation from an earlier
      * release. Allowing any generation strictly above the retired predecessor supports deleting an
@@ -493,7 +516,7 @@ final class MongoCachePipelineRebuilds implements PipelineCacheRebuilds {
      */
     private static boolean isPreRetirementRebuildMarker(Document row, PipelineIntentScope scope, Document state,
             PriorMarker prior) {
-        if (!(row.get("pipelineRetirement") instanceof Document retiredDoc)) return false;
+        if (!(row.get(PIPELINE_RETIREMENT) instanceof Document retiredDoc)) return false;
         var retired = MongoPipelineRetirementFacts.cache(retiredDoc);
         if (!MongoPipelineRetirementFacts.sameBusiness(scope, retired.scope())
                 || !scope.pipelineId().equals(retired.scope().pipelineId())
@@ -509,6 +532,23 @@ final class MongoCachePipelineRebuilds implements PipelineCacheRebuilds {
                 && retired.claim().claimGeneration() < row.getLong(CLAIM_GENERATION)
                 && prior.claim().executionGeneration() <= retired.claim().executionGeneration()
                 && retired.claim().executionGeneration() <= row.getLong(EXECUTION_GENERATION);
+    }
+
+    /**
+     * Tolerates a structurally valid marker left by an earlier generation of the same pipeline when
+     * no retirement record is present, bounded strictly below live checkpoint and claim counters.
+     * It never authorizes current state and is overwritten by the next clearing replacement.
+     */
+    private static boolean isStalePriorGenerationMarker(Document row, PipelineIntentScope scope, Document state,
+            PriorMarker prior) {
+        var target = prior.target();
+        return MongoPipelineRetirementFacts.sameBusiness(scope, target)
+                && scope.pipelineId().equals(target.pipelineId())
+                && target.stateGeneration() < scope.stateGeneration()
+                && prior.epoch() < state.getLong(EPOCH)
+                && prior.writeFence() < state.getLong(RUNTIME_WRITE_FENCE)
+                && prior.claim().claimGeneration() < row.getLong(CLAIM_GENERATION)
+                && prior.claim().executionGeneration() <= row.getLong(EXECUTION_GENERATION);
     }
     private static TapstateException unreadable(PipelineIntentScope scope) {
         return new TapstateException(IoError.DOCUMENT_UNREADABLE, java.util.Map.of("id", scope.pipelineId(), "field", "pipeline-rebuild"), null);
