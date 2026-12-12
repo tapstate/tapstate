@@ -101,6 +101,19 @@ public final class ValidationDeclarations {
         public long accountedMetadataBytes() { return accountedMetadataBytes; }
     }
 
+    /** Existing Sync identifiers keep precedence when a pipeline also declares a view. */
+    public static Output selectedOutput(PipelineResource pipeline, Map<String,Resource> resources, String id) {
+        if (pipeline.view() != null && id.equals(viewId(pipeline.view()))) {
+            var syncs = switch (pipeline.serve()) {
+                case ServeBlock.Inline inline -> inline.sync();
+                case ServeBlock.Use use -> resources.get(use.use()) instanceof ServeResource service ? service.sync() : null;
+                case null -> null;
+            };
+            if (syncs == null || syncs.stream().noneMatch(sync -> id.equals(sync.id()))) return new Output(OutputKind.VIEW,id);
+        }
+        return new Output(OutputKind.SYNC,id);
+    }
+
     public static Inspection inspect(PipelineResource pipeline, Map<String, Resource> snapshot,
             Output output, Limits limits) {
         return new Inspector(Objects.requireNonNull(pipeline, "pipeline"),

@@ -111,6 +111,20 @@ class MongoValidationTaskStoreIT {
         }
     }
 
+    @Test void selectedViewAndSyncUseTheOriginalManagedBinding(){
+        try(var f=new Fixture()){
+            var artifacts=f.configuration.artifacts();
+            artifacts.create(new SourceResource("replica",null,"mongodb",Map.of("uri","mongodb://business.invalid/replica"),null,null,null,null));
+            var flow=(PipelineResource)artifacts.get("flow").orElseThrow();
+            artifacts.replace("flow",CanonicalHash.of(flow),new PipelineResource(flow.id(),flow.metadata(),flow.sources(),null,
+                    new ViewBlock.Inline("wide",FromRef.literal("orders"),"id",null),
+                    new ServeBlock.Inline("serve",FromRef.literal("orders"),List.of(new SyncElement("out","replica",null,null,null)),null,null),flow.settings(),flow.experimental()));
+            assertThat(f.tasks.declarations(new Selection("flow",List.of("out"))).dependencyHashes()).containsOnlyKeys("input","flow","replica");
+            var both=f.tasks.declarations(new Selection("flow",List.of("wide","out")));
+            assertThat(both.dependencyHashes()).containsOnlyKeys("input","flow","replica","views");
+            assertThat(f.tasks.declarations(new Selection("flow",List.of("wide"))).dependencyHashes()).containsOnlyKeys("input","flow","views");
+        }
+    }
     @Test void selectedDeclarationsExistBeforeAnyTaskAndDoNotLoadUnselectedDestinations() {
         try(var f=new Fixture()){
             f.configuration.artifacts().create(new SourceResource("unselected",null,"mongodb",

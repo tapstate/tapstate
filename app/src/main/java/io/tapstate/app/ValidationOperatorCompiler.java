@@ -41,6 +41,21 @@ final class ValidationOperatorCompiler {
             scope.require();
             var output = selected.output(draft.outputId());
             var inputs = scope.inputs(draft.mappingId());
+            if(count && ValidationOperatorProgram.countViewParents(output,draft)){
+                if(inputs.size()!=2)return null;
+                var key=List.of(output.view().primaryKey());
+                var model=scope.operatorModel(draft.source());
+                if(model==null || !(model.model().model().primaryKey().equals(key) || model.model().model().requiredUniqueKeys().contains(key))
+                        || inputs.getFirst().declaredKeys().stream().noneMatch(index->index.fields().equals(key)))return null;
+                var source=side(scope,draft.source(),inputs.getFirst(),true,null);
+                var target=side(scope,draft.target(),inputs.getLast(),true,null);
+                if(source==null || target==null || source.binding.strategy()!=NATIVE_COUNT || target.binding.strategy()!=NATIVE_COUNT)return null;
+                var binding=new ValidationOperatorBinding(source.binding,target.binding,List.of(),List.of(),
+                        ValidationOperatorProgram.parentCountRules(output,hashes.get(pipeline)));
+                mappings.put(draft.mappingId(),new ValidationTaskSpec.Mapping(draft.mappingId(),draft.outputKind(),
+                        draft.outputId(),source.table,target.table,null,binding));
+                continue;
+            }
             var nest=ValidationNestPreflight.declare(output,draft,selected.artifacts()).orElse(null);
             var join=scope.join(draft.mappingId());
             var aliases=join==null?null:ValidationSelectedDeclarations.physicalAliases(output,
@@ -54,6 +69,7 @@ final class ValidationOperatorCompiler {
             var stepNode=ValidationSelectedDeclarations.singleOperator(output).orElse(null);
             var aggregate=stepNode!=null && stepNode.body() instanceof TransformBody.Aggregate group?group:null;
             boolean replay=linear && ValidationReplay.needed(output);
+            if(output.sync()==null && replay)return null;
             if (linear && aggregate==null && !replay && output.steps().values().stream().anyMatch(step -> !(step.body() instanceof TransformBody.MapProjection
                     || step.body() instanceof TransformBody.Filter))) return null;
             if (linear && aggregate==null && !replay) ValidationLinearRules.compile(output,ValidationOperatorProgram.LIMITS);
@@ -198,7 +214,8 @@ final class ValidationOperatorCompiler {
 
     private static boolean preservesIdentity(NativeValidationMetadata.Scope scope,ValidationDeclarations.Inspection output,
             ValidationTaskSpec.Mapping draft, ValidationEvaluation.Input input, ValidationTaskCompiler.Confirmation confirmed) {
-        if (output.sync().writeMode()==WriteMode.APPEND && confirmed==null) return true;
+        if (output.sync()!=null && output.sync().writeMode()==WriteMode.APPEND && confirmed==null) return true;
+        if (output.sync()==null && output.view().writeMode()==WriteMode.APPEND)return false;
         var source=scope.operatorModel(draft.source());
         if (source==null) return false;
         var primary=source.model().model().primaryKey();
@@ -217,7 +234,8 @@ final class ValidationOperatorCompiler {
                 else if(!renames.isEmpty() || fields.containsKey(key))return false;
             }
         }
-        var explicit=output.sync().matchFieldsForTable(draft.target().table());
+        var explicit=output.sync()==null ? Optional.of(List.of(output.view().primaryKey()))
+                :output.sync().matchFieldsForTable(draft.target().table());
         if (explicit.isPresent() && !projected.equals(explicit.get()))return false;
         return confirmed==null || primary.equals(confirmed.fields().stream().map(ValidationTaskCompiler.Pair::source).toList())
                 && (scope.join(draft.mappingId())!=null || projected.equals(confirmed.fields().stream().map(ValidationTaskCompiler.Pair::target).toList()));

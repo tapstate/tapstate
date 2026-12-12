@@ -111,7 +111,7 @@ final class NativeValidationMetadata {
         var selection = new ValidationTaskStore.Selection(comparison.pipelineId(),selections.stream()
                 .map(ValidationSelectedDeclarations.Choice::outputId).distinct().toList());
         var inputs = new ValidationTaskStore.DeclarationInputs(selection,saved.original().configurationRevision(),
-                comparison.dependencyHashes(),saved.original().canonicalResources(),task.task().generation());
+                comparison.dependencyHashes(),saved.original().canonicalResources(),task.task().generation(),saved.artifacts().managedDefaultSourceId().orElse(null));
         retained.requireRetained(member);
         var borrowed=retained.retainIfAlive();
         if (borrowed==null) throw invalid("startupMetadata");
@@ -208,6 +208,7 @@ final class NativeValidationMetadata {
             for(var mapping:selected.operatorMappings()){
                 require();
                 var output=selected.output(mapping.outputId());
+                if(method==ValidationMethod.COUNT && ValidationOperatorProgram.countViewParents(output,mapping))continue;
                 var nest=ValidationNestPreflight.declare(output,mapping,artifactStore);
                 if(nest.isPresent()){
                     var declared=nest.orElseThrow();
@@ -265,8 +266,9 @@ final class NativeValidationMetadata {
                 if (!writesEnabled() && output.steps().values().stream().anyMatch(step -> step.body() instanceof io.tapstate.core.model.TransformBody.Js)) continue;
                 var tables = new LinkedHashSet<ValidationTaskSpec.Table>();
                 tables.add(physical(mapping.source()));
+                boolean parentsOnly=method==ValidationMethod.COUNT && ValidationOperatorProgram.countViewParents(output,mapping);
                 for (var route : output.routes()) {
-                    if (route.table() == null || output.steps().isEmpty()) continue;
+                    if (parentsOnly || route.table() == null || output.steps().isEmpty()) continue;
                     var resource = StoredArtifacts.requireSource(artifactStore,route.source());
                     tables.add(physical(ValidationSelectedDeclarations.table(resource.id(),resource,route.table())));
                 }

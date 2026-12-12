@@ -101,6 +101,56 @@ class ValidationSelectedDeclarationsTest {
         }
     }
 
+    private static ValidationSelectedDeclarations view(String tail,String options) {
+        var original=inputs("""
+                transforms:
+                  - id: assembled
+                    type: nest
+                    from: {o: input.orders, i: input.items}
+                    root: {from: o, key: [id], embed: [{from: i, on: {order_id: id}, as: array, path: items, arrayKey: [id]}]}
+                  - {id: projected, from: assembled, %s}
+                view: {id: out, from: projected, primary_key: id%s}
+                """.formatted(tail,options),false);
+        var bound=new ValidationTaskStore.DeclarationInputs(original.selection(),original.configurationRevision(),
+                original.dependencyHashes(),original.canonicalResources(),original.parentGeneration(),"target");
+        return ValidationSelectedDeclarations.preflight(bound,List.of(choice("orders")));
+    }
+
+    @Test void aViewCountsPhysicalParentsOnlyWhileTheFinalKeyAndParticipationAreProven(){
+        var selected=view("type: map, fields: {summary: '=after.items.size()'}","");
+        var draft=selected.operatorMappings().getFirst();
+        assertThat(draft.outputKind()).isEqualTo(io.tapstate.core.validation.ValidationTaskSpec.OutputKind.VIEW);
+        assertThat(draft.target().table()).isEqualTo("out");
+        assertThat(draft.target().sourceId()).isEqualTo("target");
+        var scope=org.mockito.Mockito.mock(NativeValidationMetadata.Scope.class);
+        org.mockito.Mockito.when(scope.declarations()).thenReturn(selected);
+        org.mockito.Mockito.when(scope.method()).thenReturn(io.tapstate.core.validation.ValidationMethod.COUNT);
+        var field=new io.tapstate.spi.store.SourceField("id","BIGINT",io.tapstate.core.common.TapstateType.INT64,null);
+        var model=new io.tapstate.spi.store.SourceTable("orders",List.of(field),List.of("id"),List.of());
+        var meta=new io.tapstate.adapters.pdk.PdkValidationReads.Metadata(model,new io.tapstate.adapters.pdk.PdkValidationReads.Binding("bound","codec"));
+        org.mockito.Mockito.when(scope.operatorModel(draft.source())).thenReturn(new NativeValidationMetadata.Side(meta,null,"a".repeat(64)));
+        var index=new io.tapstate.runtime.probe.ValidationEvaluation.Index(List.of("id"),true);
+        var target=new io.tapstate.runtime.probe.ValidationEvaluation.Input("TARGET","target","target_db",null,"out",
+                "b".repeat(64),true,true,false,false,false,false,List.of(),"NATIVE_COUNT");
+        for(boolean valid:List.of(true,false)){
+            var source=new io.tapstate.runtime.probe.ValidationEvaluation.Input("SOURCE","input","source_db","source_schema","orders",
+                    "a".repeat(64),true,true,false,false,false,true,valid?List.of(index):List.of(),"NATIVE_COUNT");
+            org.mockito.Mockito.when(scope.inputs(draft.mappingId())).thenReturn(List.of(source,target));
+            var compiled=ValidationOperatorCompiler.compile(scope,Map.of(),null,List.of(draft.mappingId()));
+            if(!valid){assertThat(compiled).isNull();continue;}
+            var op=compiled.comparison().mappings().getFirst().operator();
+            assertThat(op.source().strategy().name()).isEqualTo("NATIVE_COUNT");
+            assertThat(op.target().strategy().name()).isEqualTo("NATIVE_COUNT");
+            assertThat(op.relations()).isEmpty();
+        }
+        for(var changed:List.of(view("type: filter, expr: 'after.id > 5'",""),
+                view("type: map, fields: {id: '=after.id + 1'}",""),
+                view("type: map, fields: {other: $id}",""),
+                view("type: map, fields: {note: example}",", write_mode: append"))){
+            assertThat(ValidationOperatorProgram.countViewParents(changed.output("out"),changed.operatorMappings().getFirst())).isFalse();
+        }
+    }
+
     private static ValidationSelectedDeclarations.Choice choice(String table){return new ValidationSelectedDeclarations.Choice("mapping_"+table,"out","input",table);}
     private static ValidationTaskStore.DeclarationInputs inputs(String body,boolean extra){
         var input=new SourceResource("input",null,"fixture",Map.of("database","source_db","schema","source_schema","password","source-secret"),

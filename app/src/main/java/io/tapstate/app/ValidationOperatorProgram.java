@@ -3,7 +3,7 @@ package io.tapstate.app;
 import io.tapstate.adapters.pdk.ConnectorRef;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.dsl.ValidationDeclarations;
-import io.tapstate.core.model.TransformBody;
+import io.tapstate.core.model.*;
 import io.tapstate.core.model.canonical.CanonicalHash;
 import io.tapstate.core.validation.*;
 import java.util.*;
@@ -18,7 +18,40 @@ final class ValidationOperatorProgram {
 
     private ValidationOperatorProgram() {}
 
+    /** A content-only child graph cannot change the number of direct, uniquely keyed parents. */
+    static boolean countViewParents(ValidationDeclarations.Inspection output,ValidationTaskSpec.Mapping mapping){
+        if(output.output().kind()!=ValidationDeclarations.OutputKind.VIEW || !output.pending().isEmpty()
+                || output.view().writeMode()==WriteMode.APPEND || output.routes().stream().anyMatch(route->route.table()==null))return false;
+        String key=output.view().primaryKey();
+        var nests=output.steps().values().stream().filter(step->step.body() instanceof TransformBody.Nest).toList();
+        if(nests.size()!=1)return false;
+        var step=nests.getFirst();
+        var root=((TransformBody.Nest)step.body()).root();
+        if(!(step.from() instanceof FromClause.Aliases aliases) || !List.of(key).equals(root.key())
+                || root.mode()!=null && !root.mode().equals("upsert") || root.embed()==null
+                || root.embed().stream().anyMatch(child->child.as()!=EmbedAs.ARRAY || key.equals(child.path()) || child.rollupFields().containsKey(key)))return false;
+        var selector=aliases.aliases().get(root.from());
+        var parents=output.routes().stream().filter(route->route.selector().equals(selector)
+                && !route.steps().isEmpty() && route.steps().getFirst().id().equals(step.id())).toList();
+        if(parents.size()!=1)return false;
+        var parent=parents.getFirst();
+        if(!parent.source().equals(mapping.source().sourceId()) || !parent.table().equals(mapping.source().table()))return false;
+        for(var tail:parent.steps().subList(1,parent.steps().size())){
+            if(!(tail.body() instanceof TransformBody.MapProjection map) || map.softDelete()!=null ||
+                    map.fields().containsKey(key) || map.fields().values().stream().anyMatch(field ->
+                            field instanceof FieldRule.Rename rename && rename.sourceField().equals(key)))return false;
+        }
+        return true;
+    }
+
+    static List<ValidationOperatorBinding.Rule> parentCountRules(ValidationDeclarations.Inspection output,String definition){
+        return List.of(new ValidationOperatorBinding.Rule(output.output().id(),"view","parent-count-v1",
+                CanonicalHash.ofText(definition+"/"+output.output().id())));
+    }
+
     static List<ValidationOperatorBinding.Rule> rules(ValidationDeclarations.Inspection output, String definition) {
+        if(output.output().kind()==ValidationDeclarations.OutputKind.VIEW && output.steps().isEmpty())
+            return List.of(new ValidationOperatorBinding.Rule(output.output().id(),"view","view-v1",CanonicalHash.ofText(definition+"/"+output.output().id())));
         var single=ValidationSelectedDeclarations.singleOperator(output).orElse(null);
         if (single!=null && single.body() instanceof TransformBody.Union)
             return List.of(new ValidationOperatorBinding.Rule(single.id(),"union","union-v1",CanonicalHash.ofText(definition+"/"+single.id())));
@@ -59,6 +92,14 @@ final class ValidationOperatorProgram {
             var output = saved.mapping(mapping.mappingId());
             if(output.steps().isEmpty() && binding.rules().isEmpty() && binding.relations().isEmpty() && binding.branches().isEmpty()
                     && saved.original().task().settings().full().method()==ValidationMethod.COUNT){
+                requireSide(mapping.source(),binding.source(),artifacts);
+                requireSide(mapping.target(),binding.target(),artifacts);
+                continue;
+            }
+            if(saved.original().task().settings().full().method()==ValidationMethod.COUNT && countViewParents(output,mapping)){
+                if(!binding.rules().equals(parentCountRules(output,task.dependencyHashes().get(task.pipelineId())))
+                        || binding.source().strategy()!=NATIVE_COUNT || binding.target().strategy()!=NATIVE_COUNT
+                        || !binding.relations().isEmpty() || !binding.branches().isEmpty())throw invalid("viewParentCount");
                 requireSide(mapping.source(),binding.source(),artifacts);
                 requireSide(mapping.target(),binding.target(),artifacts);
                 continue;

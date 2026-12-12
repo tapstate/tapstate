@@ -43,16 +43,21 @@ final class ValidationSelectedDeclarations {
         var selected=new HashSet<String>();var identities=new HashSet<String>();
         for(var choice:choices){if(!identities.add(choice.mappingId()))throw invalid("duplicateMapping");selected.add(choice.outputId());}
         if(!selected.equals(new HashSet<>(original.selection().outputIds())))throw invalid("outputSelection");
-        var artifacts=ReadOnlyArtifactSnapshot.validation(original,null);
+        var artifacts=ReadOnlyArtifactSnapshot.validation(original,original.managedSource());
         var pipeline=StoredArtifacts.requirePipeline(artifacts,original.selection().pipelineId());
         var resources=new LinkedHashMap<String,Resource>();artifacts.list().forEach(value->resources.put(value.id(),value));
         var inspections=new LinkedHashMap<String,ValidationDeclarations.Inspection>();var required=new HashSet<String>();required.add(pipeline.id());
         long traversal=0;var defaults=ValidationDeclarations.Limits.defaults();
         for(var output:original.selection().outputIds()){
             long remaining=8L*1024*1024-traversal;if(remaining<=0)throw limit();
-            var inspection=ValidationDeclarations.inspect(pipeline,resources,new ValidationDeclarations.Output(ValidationDeclarations.OutputKind.SYNC,output),
+            var inspection=ValidationDeclarations.inspect(pipeline,resources,ValidationDeclarations.selectedOutput(pipeline,resources,output),
                     new ValidationDeclarations.Limits(defaults.nodes(),defaults.references(),defaults.routes(),defaults.depth(),Math.min(defaults.metadataBytes(),remaining)));
-            inspections.put(output,inspection);required.addAll(inspection.requiredResourceIds());traversal+=inspection.accountedMetadataBytes();
+            inspections.put(output,inspection);required.addAll(inspection.requiredResourceIds());
+            if(inspection.output().kind()==ValidationDeclarations.OutputKind.VIEW){
+                if(original.managedSource()==null)throw invalid("viewStore");
+                required.add(original.managedSource());
+            }
+            traversal+=inspection.accountedMetadataBytes();
         }
         if(!required.equals(original.dependencyHashes().keySet()))throw invalid("dependencyClosure");
         var draft=new ArrayList<ValidationTaskSpec.Mapping>();
@@ -62,9 +67,12 @@ final class ValidationSelectedDeclarations {
             var inspection=inspections.get(choice.outputId());
             if(!inspection.upstreamSourceIds().contains(choice.sourceId()))throw invalid("sourceScope");
             var source=StoredArtifacts.requireSource(artifacts,choice.sourceId());
-            var target=StoredArtifacts.requireSource(artifacts,inspection.sync().source());
-            var mapping=new ValidationTaskSpec.Mapping(choice.mappingId(),ValidationTaskSpec.OutputKind.SYNC,choice.outputId(),
-                    table(source.id(),source,choice.table()),table(choice.outputId(),target,TableRename.apply(choice.table(),inspection.sync().rename())),null);
+            boolean view=inspection.output().kind()==ValidationDeclarations.OutputKind.VIEW;
+            var target=StoredArtifacts.requireSource(artifacts,view?original.managedSource():inspection.sync().source());
+            String destination=view?ViewTargetResolver.resolve(inspection.view(),target.id()).collection()
+                    :TableRename.apply(choice.table(),inspection.sync().rename());
+            var mapping=new ValidationTaskSpec.Mapping(choice.mappingId(),view?ValidationTaskSpec.OutputKind.VIEW:ValidationTaskSpec.OutputKind.SYNC,
+                    choice.outputId(),table(source.id(),source,choice.table()),table(choice.outputId(),target,destination),null);
             if(allowOperatorScope&&(inspection.view()!=null||!inspection.steps().isEmpty())) {
                 if(!SourceTableSelection.selectsTableName(source,choice.table()))throw invalid("sourceTableScope");
                 if(inspection.pending().isEmpty()&&inspection.routes().stream().noneMatch(route->
@@ -106,7 +114,7 @@ final class ValidationSelectedDeclarations {
     }
 
     static List<Step.Inline> nestRoute(ValidationDeclarations.Inspection output) {
-        if (output.view() != null || !output.pending().isEmpty()) return List.of();
+        if (output.sync()!=null && output.view()!=null || !output.pending().isEmpty()) return List.of();
         var steps = output.routes().stream().map(ValidationDeclarations.Route::steps)
                 .max(Comparator.comparingInt(List::size)).orElse(List.of());
         int start = nestStart(steps);
