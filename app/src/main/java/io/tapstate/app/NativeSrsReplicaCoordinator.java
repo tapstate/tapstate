@@ -58,6 +58,51 @@ final class NativeSrsReplicaCoordinator implements AutoCloseable {
         if (settings.compareAndSave(id, revision, true, key).isEmpty()) throw ThreeLayerStorePort.refused();
     }
 
+    void pinSnapshot(OperatorCoordinatePlan.SnapshotChild root, PipelineCaptureBindings.LoggedSource logged,
+            SrsConsumerProgress consumer, List<ScopedNestReplicaLookups.SnapshotInput> children, Runnable current) {
+        var replicas = new TreeMap<String, io.tapstate.adapters.mongostore.MongoNestFullLoadStore.Replica>();
+        for (var child : children) {
+            replicas.put(child.replica().table(), new io.tapstate.adapters.mongostore.MongoNestFullLoadStore.Replica(
+                    child.generation(), child.replica().keyVersion()));
+        }
+        bound.cache().nestFullLoad(logged.run(), root.step(), root.rootTable(), current)
+                .pin(logged.captureId(), consumer, replicas);
+    }
+
+    ScopedNestReplicaLookups.SnapshotInput prepareSnapshot(OperatorCoordinatePlan.SnapshotChild child,
+            SourceResource source, SourceTable model, PipelineCaptureBindings.LoggedSource logged, Runnable current) {
+        var identity = NativeSrsManagement.identity(source, logged.captureId(), child.table());
+        var setting = configuration.srsReplicaSettings().get(identity).filter(SrsReplicaSettingsStore.Settings::enabled)
+                .orElseThrow(ThreeLayerStorePort::refused);
+        requireImageAdmission(identity, setting.rowKey());
+        var floor = logged.recoveryAfter().get(child.table());
+        if (floor == null) throw ThreeLayerStorePort.refused();
+        var input = new ScopedNestReplicaLookups.Input(logged.run(), identity.sourceId(), identity.binding(),
+                identity.database(), identity.schema(), identity.table(), floor, setting.keyVersion(),
+                setting.rowKey().fields(), replicaSourceIdField(model));
+        var controls = bound.cache().srsReplicaControls(input.run().cacheScope(), current);
+        for (;;) {
+            current.run();
+            var control = controls.load(input.id()).orElse(null);
+            if (control != null && control.canRead(control.generation(), input.keyVersion(), floor)) {
+                var projection = target(model, setting.rowKey(), control.collection());
+                var index = child.association().stream().map(projection.rows()::lookupField).toList();
+                if (!index.equals(List.of("_id")) && projection.model().indexes().stream().noneMatch(i -> i.fields().equals(index))) {
+                    bound.cache().prepareReplicaLookupIndex(control, index, floor, current);
+                }
+                return new ScopedNestReplicaLookups.SnapshotInput(input, child.ordinal(), child.stream(),
+                        control.generation(), logged.snapshotEpoch(), child.maxRows(), 32L * 1024 * 1024);
+            }
+            if (control != null && control.keyVersion() > input.keyVersion()) throw ThreeLayerStorePort.refused();
+            try {
+                Thread.sleep(100);
+            } catch (InterruptedException stopped) {
+                Thread.currentThread().interrupt();
+                throw ThreeLayerStorePort.refused();
+            }
+        }
+    }
+
     synchronized void reconcile(SourceResource source, CapturePreparation capture, CaptureConfig config,
             SourceModel discovered, PdkCapturePort sourcePort, Runnable requireSource) {
         requireSource.run();

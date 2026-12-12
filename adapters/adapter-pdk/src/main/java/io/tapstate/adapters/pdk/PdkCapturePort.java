@@ -216,6 +216,7 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
     private boolean boundedDeliveries;
     private java.util.function.Predicate<String> replayableSnapshot = table -> false;
     private Set<String> replicaCoveredSnapshotTables = Set.of();
+    private Runnable beforeSnapshotRows = () -> {};
     private Consumer<FailureFact> streamInterrupted;
     private Runnable streamRecovered = () -> {};
     private java.util.function.BooleanSupplier streamReopening = () -> false;
@@ -257,6 +258,11 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
 
     /** Keeps connector metadata and the source seam for prepared tables whose rows the host supplies. */
     public PdkCapturePort withReplicaCoveredSnapshotTables(Set<String> tables) {
+        return withReplicaCoveredSnapshotTables(tables, () -> {});
+    }
+
+    public PdkCapturePort withReplicaCoveredSnapshotTables(Set<String> tables, Runnable beforeRows) {
+        beforeSnapshotRows = Objects.requireNonNull(beforeRows);
         replicaCoveredSnapshotTables = Set.copyOf(tables);
         return this;
     }
@@ -344,7 +350,7 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
         return configured.withOperationObserver(operationObserver).withOpeningFailure(openingFailure)
                 .withDeferredPreflightClose(deferredPreflightClose).withReadRetries(readRetries)
                 .withReplayableSnapshotTables(replayableSnapshot)
-                .withReplicaCoveredSnapshotTables(replicaCoveredSnapshotTables)
+                .withReplicaCoveredSnapshotTables(replicaCoveredSnapshotTables, beforeSnapshotRows)
                 .withBoundedDeliveries(boundedDeliveries);
     }
 
@@ -543,7 +549,9 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
                         }
                         if (closed || reading.isClosed()) throw new CancellationException("the snapshot session was closed during preparation");
                         reading.seamSampled(snapshot.seam());
-                        if (replicaCovered.contains(table)) return;
+                        // The seam lets a fresh shared tail start. Do not read the first row before its replicas are ready.
+                        if (preparation != null) beforeSnapshotRows.run();
+                        if (closed || reading.isClosed() || replicaCovered.contains(table)) return;
                         PreparedSnapshot ready = snapshot;
                         PdkCapturePort.read(connector, () -> { readTable(connector, ready, table, batch, reading); return null; });
                     },

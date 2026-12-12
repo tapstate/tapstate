@@ -37,6 +37,82 @@ class MongoCacheOperatorStateStoreIT {
     private static final WorkloadOwner OWNER = new WorkloadOwner("node-a", "boot-a");
     private static final Runnable ACTIVE = () -> {};
 
+    @Test void aReplayedRootSettlesTheOldConfirmedEffectUnderTheNewClaim() {
+        withFixture(f -> {
+            var context = new SrsConsumerContext(new SrsConsumerKey("orders-chain", "orders", "source"), 1);
+            var floors = Map.of("orders", 4L, "items", 100L);
+            var pin = new SrsSnapshotPin(7, "seam", Map.of(
+                    "orders", new SrsModelKey("orders-chain", "orders", "cache-a", 1, 2),
+                    "items", new SrsModelKey("orders-chain", "items", "cache-a", 1, 3)));
+            var offset = new ConsumerOffset(context.key().consumerId(), floors, null, List.of(),
+                    "seam", 7, Map.of(), ConsumerProgressKind.SRS);
+            var replicas = Map.of("items", new MongoNestFullLoadStore.Replica(1, 2));
+            var run = SrsConsumerRun.of(SCOPE, new SrsConsumerMembership(context, 1, false,
+                    floors.keySet(), WorkloadClaimFence.from(f.claim)));
+            var store = f.domain.nestFullLoad(run, "step", "orders", ACTIVE);
+            store.pin("binding", new SrsConsumerProgress(context, 1, 2, offset, pin, null, floors), replicas);
+            long lost = store.register("view", "id", List.of("A"));
+            store.dispatch("view", "id", List.of("A"));
+            store.targetConfirmed("view", "id", List.of("A"));
+            var next = f.domain.workloadClaims(BUSINESS).advanceExecution(f.claim, 1, Set.of(OWNER.nodeId())).orElseThrow();
+            assertThatThrownBy(() -> store.stateConfirmed(lost)).isInstanceOf(TapstateException.class);
+            var replacement = SrsConsumerRun.of(SCOPE, new SrsConsumerMembership(context, 2, false,
+                    floors.keySet(), WorkloadClaimFence.from(next)));
+            var resumed = f.domain.nestFullLoad(replacement, "step", "orders", ACTIVE);
+            resumed.pin("binding", new SrsConsumerProgress(context, 2, 3, offset, pin, null, floors), replicas);
+            long replay = resumed.register("view", "id", List.of("A"));
+            resumed.dispatch("view", "id", List.of("A"));
+            resumed.targetConfirmed("view", "id", List.of("A"));
+            var tables = SystemCollections.CACHE_NEST_FULL_LOAD_PROGRESS.on(f.database);
+            assertThat(tables.find().first().getLong("settled")).isZero();
+            resumed.stateConfirmed(replay);
+            assertThat(tables.find().first().getLong("settled")).isEqualTo(replay);
+        });
+    }
+
+    @Test void nestLoadKeepsTheOriginalCutoffAndOnlyRetiresAConfirmedPrefix() {
+        withFixture(f -> {
+            var context = new SrsConsumerContext(new SrsConsumerKey("orders-chain", "orders", "source"), 1);
+            var run = SrsConsumerRun.of(SCOPE, new SrsConsumerMembership(context, 1, false,
+                    Set.of("orders", "items"), WorkloadClaimFence.from(f.claim)));
+            var floors = Map.of("orders", 4L, "items", 100L);
+            var pin = new SrsSnapshotPin(7, "seam", Map.of(
+                    "orders", new SrsModelKey("orders-chain", "orders", "cache-a", 1, 2),
+                    "items", new SrsModelKey("orders-chain", "items", "cache-a", 1, 3)));
+            var offset = new ConsumerOffset(context.key().consumerId(), floors, null, List.of(),
+                    "seam", 7, Map.of(), ConsumerProgressKind.SRS);
+            var progress = new SrsConsumerProgress(context, 1, 2, offset, pin, null, floors);
+            var replicas = Map.of("items", new MongoNestFullLoadStore.Replica(1, 2));
+            var store = f.domain.nestFullLoad(run, "step", "orders", ACTIVE);
+            store.pin("binding", progress, replicas);
+            var tables = SystemCollections.CACHE_NEST_FULL_LOAD_PROGRESS.on(f.database);
+            var effects = SystemCollections.CACHE_NEST_FULL_LOAD_REPLAY.on(f.database);
+            var first = store.register("view", "id", List.of("A", "B"));
+            var second = store.register("view", "id", List.of("C"));
+            assertThat(effects.countDocuments(new Document("_id.ordinal", first))).isOne();
+            assertThatThrownBy(() -> store.dispatch("other", "id", List.of("A"))).isInstanceOf(TapstateException.class);
+            assertThatThrownBy(() -> store.targetConfirmed("view", "id", List.of("A"))).isInstanceOf(TapstateException.class);
+            store.dispatch("view", "id", List.of("C", "A"));
+            assertThatThrownBy(() -> store.pin("binding", progress, replicas)).isInstanceOf(TapstateException.class);
+            store.stateConfirmed(second);
+            store.targetConfirmed("view", "id", List.of("C", "A"));
+            store.dispatch("view", "id", List.of("B"));
+            store.targetConfirmed("view", "id", List.of("B"));
+            assertThat(tables.find().first().getLong("settled")).isZero();
+            var reopened = f.domain.nestFullLoad(run, "step", "orders", ACTIVE);
+            reopened.pin("binding", progress, replicas);
+            assertThatThrownBy(() -> reopened.pin("binding", new SrsConsumerProgress(context, 1, 3, offset, pin,
+                    null, Map.of("orders", 4L, "items", 101L)), replicas)).isInstanceOf(TapstateException.class);
+            reopened.stateConfirmed(first);
+            assertThat(tables.find().first().getLong("settled")).isEqualTo(second);
+            assertThat(effects.countDocuments(new Document("_id.ordinal", new Document("$gt", 0)))).isZero();
+            var next = reopened.register("view", "id", List.of("D"));
+            effects.deleteOne(new Document("_id.ordinal", next));
+            assertThatThrownBy(() -> reopened.pin("binding", progress, replicas)).isInstanceOf(TapstateException.class);
+            assertThat(tables.find().first().getLong("settled")).isEqualTo(second);
+        });
+    }
+
     @Test void formatChecksDistinguishLegacyRowsFromUnknownAndDamagedRowsWithoutChangingTheCheckpoint() {
         withFixture(f -> {
             var at = f.at(OperatorPlacement.Resource.NEST_STATE);

@@ -58,7 +58,16 @@ class AQuietNestTableResumesAfterRestartIT {
                     var snapshots = control.snapshotTables(PIPELINE);
                     return snapshots.size() == 2 && snapshots.values().stream().allMatch(TableSnapshot::landed)
                             && items(mongo, target).equals(List.of("snapshot"));
-                }, () -> control.failure(PIPELINE) + " " + mongo.documents(target, VIEW));
+                }, () -> {
+                    var membership = documents.pipelineMembership(PIPELINE, SOURCE).get("_id", Document.class);
+                    var offset = documents.consumerOffset(membership.getString("chain"), membership.getString("consumer"));
+                    try (var client = MongoClients.create(storage.cacheUri())) {
+                        var counts = SystemCollections.CACHE_SNAPSHOT_COUNTS.on(client.getDatabase(storage.cacheDatabase()));
+                        return control.failure(PIPELINE) + " " + mongo.documents(target, VIEW) + " " + control.snapshotTables(PIPELINE)
+                                + " durable=" + offset.get("progress", Document.class).get("snapshotCompletedTables")
+                                + " counts=" + counts.find().into(new java.util.ArrayList<>());
+                    }
+                });
                 var key = documents.pipelineMembership(PIPELINE, SOURCE).get("_id", Document.class);
                 chain = key.getString("chain");
                 consumer = key.getString("consumer");
@@ -216,6 +225,130 @@ class AQuietNestTableResumesAfterRestartIT {
                 cache.runCommand(new Document("profile", 0).append("filter", "unset"));
             }
         }
+    }
+
+    @Test
+    void replicaBackedFullLoadsReuseTheChildScanBeforeAndAfterReadiness(@TempDir Path plugins) throws Exception {
+        String inputDatabase = "nest_t4_full_input";
+        String uri = SharedMongo.replicaSetUrl(inputDatabase);
+        var input = EndpointAddress.uri(uri);
+        try (var storage = PreparedNativeStore.create(); var mongo = new MongoEndpoints();
+                var sourceClient = MongoClients.create(uri); var cacheClient = MongoClients.create(storage.cacheUri());
+                var server = Tiers.IN_PROCESS.launch(storage, plugins)) {
+            var control = new ControlPlane(server.baseUrl());
+            storage.loginAndAwaitBusiness(control);
+            var sourceDb = sourceClient.getDatabase(inputDatabase);
+            var cache = cacheClient.getDatabase(storage.cacheDatabase());
+            var replicaId = new Document("_id.sourceId", SOURCE).append("_id.table", QUIET);
+            var controls = SystemCollections.SRS_REPLICA_CONTROL.on(cache);
+            mongo.seed(input, "orders", List.of(Map.of("_id", 1, "id", 1, "customer", "seed")));
+            mongo.seed(input, QUIET, List.of(
+                    Map.of("_id", 20, "id", 20, "order_id", 1, "sku", "twenty"),
+                    Map.of("_id", 10, "id", 10, "order_id", 1, "sku", "ten")));
+            sourceDb.getCollection(QUIET).createIndex(new Document("order_id", 1));
+            control.registerConnector("mongodb", ConnectorJars.bytesFor("mongodb"));
+            var resources = workspace(uri);
+            String definition = resources.get(PIPELINE + ".tap.yml")
+                    .replace("key: [ id ]", "key: [ _id ]").replace("primary_key: id", "primary_key: _id")
+                    .replace("order_id: id", "order_id: _id");
+            String readyPipeline = "nest_t4_ready";
+            String readyView = "nest_t4_ready_orders";
+            control.apply(Map.of(SOURCE + ".tap.yml", resources.get(SOURCE + ".tap.yml")));
+            control.discoverSchema(SOURCE, "mongodb", Map.of("isUri", true, "uri", uri));
+            control.apply(Map.of(SOURCE + ".tap.yml", resources.get(SOURCE + ".tap.yml"),
+                    PIPELINE + ".tap.yml", definition, readyPipeline + ".tap.yml",
+                    definition.replace("id: " + VIEW, "id: " + readyView)
+                            .replace("id: " + PIPELINE + "\n", "id: " + readyPipeline + "\n")));
+            var childReads = new Document("command.find", QUIET);
+            var relationReads = new Document("command.find", new Document("$regex", "^sr_"));
+            var target = EndpointAddress.uri(storage.masterUri());
+            sourceDb.runCommand(new Document("profile", 1).append("filter", childReads));
+            cache.runCommand(new Document("profile", 1).append("filter", relationReads));
+            try {
+                assertThat(controls.countDocuments(replicaId)).isZero();
+                control.lifecycle(PIPELINE, LifecycleVerb.START);
+                Await.until("cold child replica to become readable", WAIT,
+                        () -> controls.countDocuments(new Document(replicaId).append("phase", "READY")) == 1,
+                        () -> control.failure(PIPELINE) + " " + controls.find(replicaId).first());
+                awaitNestedLoad(control, mongo, target, PIPELINE, VIEW);
+                var held = controls.find(replicaId).first();
+                long afterFirstLoad = sourceDb.getCollection("system.profile").countDocuments(childReads);
+
+                control.lifecycle(readyPipeline, LifecycleVerb.START);
+                awaitNestedLoad(control, mongo, target, readyPipeline, readyView);
+                long afterReadyLoad = sourceDb.getCollection("system.profile").countDocuments(childReads);
+                var after = controls.find(replicaId).first();
+                assertThat(after.get("generation")).isEqualTo(held.get("generation"));
+                assertThat(after.get("collection")).isEqualTo(held.get("collection"));
+
+                long relationFinds = cache.getCollection("system.profile").find(relationReads)
+                        .into(new java.util.ArrayList<>()).stream()
+                        .map(row -> row.get("command", Document.class).get("hint", Document.class))
+                        .filter(hint -> hint != null && hint.containsKey("order_id")).count();
+                var expected = cache.getCollection(held.getString("collection"))
+                        .find(new Document("order_id", new Document("$eq", 1))).hint(new Document("order_id", 1))
+                        .map(row -> row.getString("sku")).into(new java.util.ArrayList<>());
+                System.out.printf("NEST child source finds: initial=%d, already ready=%d, relation finds=%d%n",
+                        afterFirstLoad, afterReadyLoad - afterFirstLoad, relationFinds);
+                org.assertj.core.api.SoftAssertions.assertSoftly(checks -> {
+                    checks.assertThat(afterFirstLoad).as("one child source scan for the SRS build").isOne();
+                    checks.assertThat(afterReadyLoad - afterFirstLoad).as("child source reads with a ready replica").isZero();
+                    checks.assertThat(relationFinds).as("indexed relationship queries on the cache replica").isGreaterThanOrEqualTo(2);
+                    checks.assertThat(nestedItems(mongo, target, VIEW)).containsExactlyElementsOf(expected);
+                    checks.assertThat(nestedItems(mongo, target, readyView)).containsExactlyElementsOf(expected);
+                });
+                var pins = SystemCollections.CACHE_NEST_FULL_LOAD_PROGRESS.on(cache).find().into(new java.util.ArrayList<>());
+                assertThat(pins).hasSize(2).allSatisfy(pin -> {
+                    assertThat(pin.getLong("registered")).isOne();
+                    assertThat(pin.getLong("settled")).isOne();
+                    assertThat(pin.getList("pending", String.class)).isEmpty();
+                    assertThat(pin.getList("cutoffs", Document.class)).extracting(row -> row.getString("table"))
+                            .containsExactlyInAnyOrder("orders", QUIET);
+                    assertThat(tableEntry(pin.get("binding", Document.class), "tables").getLong("generation"))
+                            .isEqualTo(held.getLong("generation"));
+                });
+                var roots = SystemCollections.CACHE_NEST_STATE.on(cache).find(new Document("state.kind", "root"))
+                        .into(new java.util.ArrayList<>());
+                assertThat(roots).hasSize(2).allSatisfy(row -> {
+                    var nodes = row.get("state", Document.class).get("payload", Document.class).getList("nodes", Document.class);
+                    assertThat(nodes).hasSize(2).allSatisfy(node -> {
+                        assertThat(node.getBoolean("replicaKey")).isTrue();
+                        assertThat(node.toJson()).contains("order_id", "_id").doesNotContain("sku", "twenty", "ten");
+                    });
+                });
+                mongo.insert(input, QUIET, List.of(Map.of("_id", 30, "id", 30, "order_id", 1, "sku", "third")));
+                var changed = new java.util.ArrayList<>(expected);
+                changed.add("third");
+                Await.until("both consumers to render the new child with their compact siblings", WAIT,
+                        () -> nestedItems(mongo, target, VIEW).equals(changed) && nestedItems(mongo, target, readyView).equals(changed),
+                        () -> control.failure(PIPELINE) + " " + mongo.documents(target, VIEW));
+                var consumers = SystemCollections.CACHE_SRS_CONSUMER_OFFSETS.on(cache);
+                Await.until("both consumers to durably acknowledge the child insert", WAIT,
+                        () -> consumers.find().into(new java.util.ArrayList<>()).stream()
+                                .filter(row -> tableEntry(row, "ringDoneThrough").getLong("sequence") >= 0).count() == 2,
+                        () -> control.failure(PIPELINE).toString());
+            } finally {
+                sourceDb.runCommand(new Document("profile", 0).append("filter", "unset"));
+                cache.runCommand(new Document("profile", 0).append("filter", "unset"));
+            }
+        }
+    }
+
+    private static void awaitNestedLoad(ControlPlane control, MongoEndpoints mongo, EndpointAddress target,
+            String pipeline, String view) {
+        Await.until("nested full load for " + pipeline, WAIT, () -> {
+            var snapshots = control.snapshotTables(pipeline);
+            return snapshots.size() == 2 && snapshots.values().stream().allMatch(TableSnapshot::landed)
+                    && snapshots.values().stream().mapToLong(TableSnapshot::rowsDone).sum() == 1
+                    && nestedItems(mongo, target, view).size() == 2;
+        }, () -> control.failure(pipeline) + " " + mongo.documents(target, view));
+    }
+
+    private static List<String> nestedItems(MongoEndpoints mongo, EndpointAddress target, String view) {
+        var rows = mongo.documents(target, view);
+        if (rows.isEmpty()) return List.of();
+        assertThat(rows).hasSize(1);
+        return rows.getFirst().getList("items", Document.class, List.of()).stream().map(item -> item.getString("sku")).toList();
     }
 
     private static String customer(MongoEndpoints mongo, EndpointAddress target, String path) {

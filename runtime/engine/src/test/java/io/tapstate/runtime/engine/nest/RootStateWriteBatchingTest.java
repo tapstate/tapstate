@@ -749,6 +749,47 @@ class RootStateWriteBatchingTest {
                 assertThat(document.after().get("lines")).isEqualTo(List.of(updated, last)));
     }
 
+    @Test void protectedSnapshotOutputCanLandWhileTheStateReceiptIsPending() throws Exception {
+        var store = new RecordingStore();
+        var f = arrayFixture(store, true);
+        var entered = new java.util.concurrent.CountDownLatch(1);
+        var release = new java.util.concurrent.CountDownLatch(1);
+        var protectedRows = new java.util.concurrent.atomic.AtomicInteger();
+        var confirmed = new java.util.concurrent.atomic.AtomicBoolean();
+        store.beforeBatch = () -> {
+            assertThat(protectedRows.get()).isEqualTo(2);
+            entered.countDown();
+            try {
+                if (!release.await(5, java.util.concurrent.TimeUnit.SECONDS)) throw new AssertionError("state stall");
+            } catch (InterruptedException interrupted) {
+                throw new AssertionError(interrupted);
+            }
+        };
+        f.assembler.withReplicaSnapshotRows(new NestBinding.ReplicaSnapshotRows() {
+            @Override public java.util.Optional<List<NestBinding.SnapshotChild>> read(List<Envelope> roots) {
+                return java.util.Optional.of(List.of());
+            }
+            @Override public NestBinding.SnapshotWrites writes() {
+                return documents -> {
+                    protectedRows.set(documents.size());
+                    return () -> confirmed.set(true);
+                };
+            }
+        });
+        try {
+            f.feed(2, false);
+            assertThat(entered.await(5, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+            assertThat(f.drain()).hasSize(2);
+            assertThat(confirmed).isFalse();
+            assertThat(store.durable).isEmpty();
+        } finally {
+            release.countDown();
+            f.assembler.close();
+        }
+        assertThat(confirmed).isTrue();
+        assertThat(store.durable).hasSize(2);
+    }
+
     @Test void anOversizedReplicaWaveRetriesSmallerRootGroupsWithoutSubmittingTheLargerWave() throws Exception {
         Fixture f = arrayFixture(new RecordingStore(), true);
         var reads = new ArrayList<List<Object>>();
@@ -1242,6 +1283,7 @@ class RootStateWriteBatchingTest {
         final List<Integer> batches = new ArrayList<>();
         final List<Long> batchBytes = new ArrayList<>();
         final List<List<Object>> batchReadKeys = new ArrayList<>();
+        Runnable beforeBatch = () -> {};
         boolean failReadBatch;
         int singleWrites;
         int singleReads;
@@ -1271,6 +1313,7 @@ class RootStateWriteBatchingTest {
         }
         @Override public void save(Object key, RootAssembly state) { singleWrites++; persist(key, state); }
         @Override public void saveAll(Map<Object, RootAssembly> states, Set<Object> firstFilings) {
+            beforeBatch.run();
             batches.add(states.size());
             batchBytes.add(states.values().stream().mapToLong(StateWaveSize::of).sum());
             if (failBatch || failuresLeft > 0) {

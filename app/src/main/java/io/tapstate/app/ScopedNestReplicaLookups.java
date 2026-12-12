@@ -26,7 +26,8 @@ import java.util.Optional;
 import java.util.Set;
 
 /** Reads each selected lookup row from the table and replica key bound to the original consumer. */
-record ScopedNestReplicaLookups(Map<String, Input> inputs, Map<String, List<SnapshotInput>> snapshots)
+record ScopedNestReplicaLookups(Map<String, Input> inputs, Map<String, List<SnapshotInput>> snapshots,
+        ScopedNestLoad delivery)
         implements NestBinding.ReplicaLookups {
     static final String STORES = "tapstate.nest-replica-lookup-stores";
     private static final int KEYS_PER_QUERY = 16;
@@ -62,7 +63,7 @@ record ScopedNestReplicaLookups(Map<String, Input> inputs, Map<String, List<Snap
     }
 
     ScopedNestReplicaLookups(Map<String, Input> inputs) {
-        this(inputs, Map.of());
+        this(inputs, Map.of(), null);
     }
 
     ScopedNestReplicaLookups {
@@ -85,7 +86,8 @@ record ScopedNestReplicaLookups(Map<String, Input> inputs, Map<String, List<Snap
         var reads = selected.stream().map(child -> new SnapshotRead(child, root.partitionKey(),
                 root.inbound().get(child.inboundOrdinal()).keyFields(),
                 open(member, child.replica(), null, child.generation()))).toList();
-        return new SnapshotReads(reads);
+        return new SnapshotReads(reads, delivery != null && delivery.owner().equals(root.name())
+                ? delivery.bind(member) : null);
     }
 
     @Override
@@ -94,7 +96,7 @@ record ScopedNestReplicaLookups(Map<String, Input> inputs, Map<String, List<Snap
                 .collect(java.util.stream.Collectors.toUnmodifiableSet());
     }
 
-    private record SnapshotReads(List<SnapshotRead> reads) implements NestBinding.ReplicaSnapshotRows {
+    private record SnapshotReads(List<SnapshotRead> reads, NestBinding.SnapshotWrites writes) implements NestBinding.ReplicaSnapshotRows {
         @Override
         public Optional<List<NestBinding.SnapshotChild>> read(List<Envelope> roots) {
             var children = new ArrayList<NestBinding.SnapshotChild>();
@@ -104,6 +106,25 @@ record ScopedNestReplicaLookups(Map<String, Input> inputs, Map<String, List<Snap
                 if (budget < 0) return Optional.empty();
             }
             return Optional.of(List.copyOf(children));
+        }
+
+        @Override
+        public List<String> rowKey(int ordinal) {
+            return at(ordinal).child().replica().rowKey();
+        }
+
+        @Override
+        public Map<Object, Map<String, Object>> selected(int ordinal, Map<Object, Map<String, Object>> keys) {
+            return at(ordinal).reader().read(keys);
+        }
+
+        @Override
+        public void await(int ordinal, Envelope event) {
+            at(ordinal).reader().await(event);
+        }
+
+        private SnapshotRead at(int ordinal) {
+            return reads.stream().filter(read -> read.child().inboundOrdinal() == ordinal).findFirst().orElseThrow();
         }
 
         @Override
@@ -207,7 +228,7 @@ record ScopedNestReplicaLookups(Map<String, Input> inputs, Map<String, List<Snap
                     var found = lookup.selected(id, generation, input.keyVersion(), input.floor(), batch);
                     if (found.isPresent()) {
                         found.orElseThrow().forEach((key, row) -> {
-                            if (relation.matchesRelation(key, row)) resolved.put(key, row);
+                            if (relation == null || relation.matchesRelation(key, row)) resolved.put(key, row);
                         });
                         return;
                     }

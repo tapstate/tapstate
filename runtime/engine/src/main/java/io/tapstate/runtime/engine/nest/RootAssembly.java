@@ -192,6 +192,8 @@ public final class RootAssembly implements Serializable {
         var documents = readArray(state.get("nodes"), NestStateEncoding::fields);
         var nodes = documents.stream().map(node -> {
             var restored = new ElementNode(row(node.get("row")), requiredOrder(node.get("order")), Map.of());
+            restored.replicaKey = node.document().containsKey("replicaKey") && node.bool("replicaKey");
+            if (restored.replicaKey && (restored.fields == null || restored.fields.isEmpty())) throw new IllegalArgumentException();
             restored.deletedAt = readOrders(node.get("deletedAt"));
             if (!restored.deleted() && !restored.deletedAt.isEmpty()) throw new IllegalArgumentException();
             return restored;
@@ -222,6 +224,42 @@ public final class RootAssembly implements Serializable {
      * The tree, waiting buckets and identity index can name the same mutable node. Store the
      * node once and reconstruct its shared identity using local document ordinals.
      */
+    void compactChildren(NestInbound edge, List<String> rowKey) {
+        if (rowKey.isEmpty()) return;
+        for (var node : children.getOrDefault(edge.pathId().getFirst(), Map.of()).values()) {
+            node.image = null;
+            if (node.deleted() || node.replicaKey) continue;
+            var key = new LinkedHashMap<String, Object>();
+            for (var field : rowKey) {
+                if (!node.fields.containsKey(field)) throw NestStateEncoding.unreadable(edge.alias(), "replica-key");
+                key.put(field, node.fields.get(field));
+            }
+            for (var field : edge.keyFields()) if (node.fields.containsKey(field)) key.put(field, node.fields.get(field));
+            for (var field : edge.elementKey()) if (node.fields.containsKey(field)) key.put(field, node.fields.get(field));
+            node.fields = key;
+            node.replicaKey = true;
+        }
+    }
+
+    // Resolve only keys without a row from this drain. Keep the stored slot order and relationship
+    // even if a newer replica already moved or removed the row and its log event is still pending.
+    void resolveChildren(NestInbound edge, NestBinding.ReplicaSnapshotRows rows) {
+        if (!rootPresent) return;
+        var slot = children.getOrDefault(edge.pathId().getFirst(), Map.of());
+        var keys = new LinkedHashMap<Object, Map<String, Object>>();
+        slot.forEach((key, node) -> {
+            if (node.replicaKey && node.image == null) keys.put(key, node.fields);
+        });
+        if (keys.isEmpty()) return;
+        var selected = rows.selected(edge.ordinal(), keys);
+        keys.forEach((key, identity) -> {
+            var row = selected.get(key);
+            boolean matches = row != null && !row.isEmpty() && key.equals(NestKeys.valuesOf(row, edge.elementKey()))
+                    && NestKeys.valuesOf(identity, edge.keyFields()).equals(NestKeys.valuesOf(row, edge.keyFields()));
+            slot.get(key).image = matches ? row : Map.of();
+        });
+    }
+
     private static final class ColdNodes {
         private final Map<ElementNode, Integer> ids = new java.util.IdentityHashMap<>();
         private final List<Object> documents = new ArrayList<>();
@@ -232,8 +270,10 @@ public final class RootAssembly implements Serializable {
             int ordinal = documents.size();
             ids.put(node, ordinal);
             documents.add(null);
-            documents.set(ordinal, doc("row", value(node.fields), "order", order(node.order),
-                    "deletedAt", orders(node.deletedAt), "children", encodeChildren(node.children)));
+            var stored = doc("row", value(node.fields), "order", order(node.order),
+                    "deletedAt", orders(node.deletedAt), "children", encodeChildren(node.children));
+            if (node.replicaKey) stored.put("replicaKey", true);
+            documents.set(ordinal, stored);
             return i32(ordinal);
         }
 
@@ -707,6 +747,9 @@ public final class RootAssembly implements Serializable {
             List<String> pathId = deeper(holderPathId, embed.getKey());
             for (Map.Entry<List<Object>, ElementNode> held : embed.getValue().entrySet()) {
                 ElementNode node = held.getValue();
+                if (node.replicaKey && node.fields().isEmpty()) {
+                    throw NestStateEncoding.unreadable("nest", "child-handover");
+                }
                 Object identity = identityOf(pathId, node);
                 into.add(new NestElement(new ElementRef(pathId, holderIdentity, held.getKey(), identity),
                         node.fields(), node.order(), Map.of()));
@@ -1557,7 +1600,7 @@ public final class RootAssembly implements Serializable {
                 : new ArrayList<>(Math.min(elements.size(), 64));
         if (elements != null) {
             for (ElementNode element : elements.values()) {
-                if (!element.deleted()) {
+                if (element.visible()) {
                     live.add(renderOne(element, slot, resolved, root));
                 }
             }
@@ -1579,7 +1622,7 @@ public final class RootAssembly implements Serializable {
         }
         for (Map.Entry<List<Object>, ElementNode> entry : elements.entrySet()) {
             ElementNode element = entry.getValue();
-            if (element.deleted()) {
+            if (!element.visible()) {
                 continue;
             }
             Map<String, Object> rendered = renderOne(element, slot, resolved, root);
@@ -1650,7 +1693,7 @@ public final class RootAssembly implements Serializable {
         int live = 0;
         if (elements != null) {
             for (ElementNode element : elements.values()) {
-                if (!element.deleted()) {
+                if (element.visible()) {
                     found = element;
                     live++;
                 }
@@ -1700,7 +1743,7 @@ public final class RootAssembly implements Serializable {
         ElementNode latest = null;
         if (elements != null) {
             for (ElementNode element : elements.values()) {
-                if (!element.deleted() && (latest == null || element.order().compareTo(latest.order()) > 0)) {
+                if (element.visible() && (latest == null || element.order().compareTo(latest.order()) > 0)) {
                     latest = element;
                 }
             }
@@ -1723,6 +1766,9 @@ public final class RootAssembly implements Serializable {
         private static final long serialVersionUID = 1L;
 
         private Map<String, Object> fields;
+        // Absent in private full-image state. The default false keeps those rows self-contained.
+        private boolean replicaKey;
+        private transient Map<String, Object> image;
         private SourceOrder order;
 
         /**
@@ -1746,6 +1792,8 @@ public final class RootAssembly implements Serializable {
         private void set(Map<String, Object> newFields, SourceOrder newOrder,
                 Map<String, ChainPosition> positions) {
             fields = newFields;
+            replicaKey = false;
+            image = null;
             order = newOrder;
             // An element brought back is no longer a record of a deletion, so what the deletion covered goes
             // with it: weighed against a floor later it would drop a row that is live.
@@ -1763,7 +1811,13 @@ public final class RootAssembly implements Serializable {
         }
 
         private Map<String, Object> fields() {
-            return fields;
+            if (!replicaKey) return fields;
+            if (image == null) throw NestStateEncoding.unreadable("nest", "child-replica");
+            return image;
+        }
+
+        private boolean visible() {
+            return !deleted() && (!replicaKey || !fields().isEmpty());
         }
 
         private SourceOrder order() {

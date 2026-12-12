@@ -66,6 +66,21 @@ public record NestBinding(
         Optional<List<SnapshotChild>> read(List<Envelope> roots);
 
         default Set<Integer> coveredOrdinals() { return Set.of(); }
+
+        default List<String> rowKey(int ordinal) { return List.of(); }
+
+        default Map<Object, Map<String, Object>> selected(int ordinal, Map<Object, Map<String, Object>> keys) {
+            throw new IllegalStateException("missing child replica reader");
+        }
+
+        default void await(int ordinal, Envelope event) {}
+
+        default SnapshotWrites writes() { return null; }
+    }
+
+    public interface SnapshotWrites {
+        /** Register all effects durably before returning the state receipt callback. */
+        Runnable protect(List<Envelope> documents);
     }
 
     public record SnapshotChild(int inboundOrdinal, Envelope row) {

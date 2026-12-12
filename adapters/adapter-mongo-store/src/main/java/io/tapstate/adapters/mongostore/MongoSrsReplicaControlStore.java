@@ -178,6 +178,25 @@ final class MongoSrsReplicaControlStore implements SrsReplicaControlStore, SrsRe
         }));
     }
 
+    void prepareLookupIndex(SrsReplicaControl expected, List<String> fields, long floor) {
+        if (fields.isEmpty() || fields.stream().anyMatch(key -> key.isBlank() || key.contains("$"))) {
+            throw new IllegalArgumentException("invalid replica index fields");
+        }
+        StoreIo.run(() -> {
+            var id = expected.id();
+            var held = load(id).orElseThrow(() -> unreadable(id, "replicaControl", null));
+            if (!held.canRead(expected.generation(), expected.keyVersion(), floor)
+                    || !held.collection().equals(expected.collection())) throw unreadable(id, "replicaControl", null);
+            var table = SystemCollections.replicaRowsOn(database, held);
+            if (!MongoStructureInspection.replicaNamespaceExists(table)) throw unreadable(id, "collection", null);
+            var index = new Document();
+            fields.forEach(field -> index.append(field, 1));
+            requireActive.run();
+            table.createIndex(index);
+            requireActive.run();
+        });
+    }
+
     @Override
     public boolean targetExists(SrsReplicaControl expected) {
         var id = expected.id();

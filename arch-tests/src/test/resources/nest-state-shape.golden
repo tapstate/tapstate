@@ -115,6 +115,7 @@ io.tapstate.runtime.engine.nest.RootAssembly$ElementNode :: field :: children ::
 io.tapstate.runtime.engine.nest.RootAssembly$ElementNode :: field :: deletedAt :: java.util.Map<java.lang.String, io.tapstate.core.event.SourceOrder>
 io.tapstate.runtime.engine.nest.RootAssembly$ElementNode :: field :: fields :: java.util.Map<java.lang.String, java.lang.Object>
 io.tapstate.runtime.engine.nest.RootAssembly$ElementNode :: field :: order :: io.tapstate.core.event.SourceOrder
+io.tapstate.runtime.engine.nest.RootAssembly$ElementNode :: field :: replicaKey :: boolean
 io.tapstate.runtime.engine.nest.RootAssembly$MissingObjectReference :: field :: key :: java.util.List<java.lang.Object>
 io.tapstate.runtime.engine.nest.RootAssembly$MissingObjectReference :: field :: namespace :: java.lang.String
 io.tapstate.runtime.engine.nest.RootAssembly$MissingObjectReference :: field :: path :: java.util.List<java.lang.String>
