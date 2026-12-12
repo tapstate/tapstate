@@ -29,6 +29,7 @@ import java.util.function.Predicate;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.catchThrowable;
 
 /**
@@ -275,6 +276,22 @@ class MongoSchemaStoreIT {
                     .containsEntry("conn-b", second)
                     .containsEntry("conn-empty", empty);
             assertThat(loaded.get("conn-a").model().tables()).extracting(SourceTable::name).containsExactly("zulu", "alpha");
+
+            collection.insertOne(new Document("_id", "bad-version-conn")
+                    .append("modelVersion", "bad")
+                    .append("connectorId", "mysql")
+                    .append("discoveredAt", 1L));
+            collection.insertOne(new Document("_id", "bad-gen-conn")
+                    .append("modelVersion", MongoSchemaStore.RESOLVED_TYPES)
+                    .append("generation", 123)
+                    .append("connectorId", "mysql")
+                    .append("discoveredAt", 1L));
+            assertThatThrownBy(() -> store.getAll(java.util.Set.of("conn-a", "bad-version-conn")))
+                    .isInstanceOf(TapstateException.class)
+                    .satisfies(error -> assertThat(((TapstateException) error).code()).isEqualTo(IoError.DOCUMENT_UNREADABLE));
+            assertThatThrownBy(() -> store.getAll(java.util.Set.of("conn-a", "bad-gen-conn")))
+                    .isInstanceOf(TapstateException.class)
+                    .satisfies(error -> assertThat(((TapstateException) error).code()).isEqualTo(IoError.DOCUMENT_UNREADABLE));
         });
     }
 

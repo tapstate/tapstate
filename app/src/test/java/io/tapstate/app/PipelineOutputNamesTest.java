@@ -255,6 +255,48 @@ class PipelineOutputNamesTest {
     }
 
     @Test
+    void artifactPageKeepsHealthyRowsWhenAReusableServeStoreIsUnavailableWhileSourceUnavailableStillFails() {
+        var store = sources();
+        pipeline(store, """
+                serve:
+                  from: src
+                  sync: [{id: sink, source: target}]
+                """);
+        store.artifacts().save(new DslParser().parse("""
+                version: tapstate/v1
+                kind: pipeline
+                id: uses-unavailable-serve
+                source: src
+                serve: {use: unavailable-serve, from: src}
+                """));
+        var serveArtifacts = mock(ArtifactStore.class, delegatesTo(store.artifacts()));
+        var serveFailure = new TapstateException(IoError.STORE_UNAVAILABLE, Map.of("detail", "serve timeout"), null);
+        doThrow(serveFailure).when(serveArtifacts).readableInventory("serve", Set.of("unavailable-serve"));
+        doThrow(serveFailure).when(serveArtifacts).get("unavailable-serve");
+        var serveService = new PipelineViewService(new ArtifactQueryService(serveArtifacts),
+                new PipelineRepresentation(), null, new StoreBackedPipelineOutputNames(store, false));
+        var expected = serveService.get("uses-unavailable-serve").outputTargets();
+        assertThat(expected.unresolved()).singleElement()
+                .satisfies(diagnostic -> assertThat(diagnostic.code()).isEqualTo(IoError.STORE_UNAVAILABLE.code()));
+
+        var rows = serveService.list(0, 2);
+        assertThat(rows).extracting(PipelineView::id).containsExactly("p", "uses-unavailable-serve");
+        assertThat(rows.getFirst().outputTargets().outputs()).extracting(PipelineOutputNames.Output::table)
+                .containsExactlyInAnyOrder("orders", "customers");
+        assertThat(rows.getLast().outputTargets()).isEqualTo(expected);
+
+        var sourceArtifacts = mock(ArtifactStore.class, delegatesTo(store.artifacts()));
+        var sourceFailure = new TapstateException(IoError.STORE_UNAVAILABLE, Map.of("detail", "source timeout"), null);
+        doThrow(sourceFailure).when(sourceArtifacts).readableInventory("source", Set.of("src", "target"));
+        doThrow(sourceFailure).when(sourceArtifacts).readableInventory("source", "src");
+        var sourceService = new PipelineViewService(new ArtifactQueryService(sourceArtifacts),
+                new PipelineRepresentation(), null, new StoreBackedPipelineOutputNames(store, false));
+        assertThatThrownBy(() -> sourceService.list(0, 2))
+                .isInstanceOf(TapstateException.class)
+                .satisfies(error -> assertThat(((TapstateException) error).code()).isEqualTo(IoError.STORE_UNAVAILABLE));
+    }
+
+    @Test
     void undiscoveredUnwindListsOnlyItsDeclaredOutputWhileStartStillRequiresDiscovery() {
         var store = sources();
         var pipeline = pipeline(store, """

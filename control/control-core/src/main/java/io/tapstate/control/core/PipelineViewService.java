@@ -71,7 +71,9 @@ public final class PipelineViewService {
         try {
             prefetched = prefetchPage(page);
         } catch (TapstateException failure) {
-            if (failure.code() != IoError.DOCUMENT_UNREADABLE) throw failure;
+            if (failure.code() != IoError.DOCUMENT_UNREADABLE && failure.code() != IoError.STORE_UNAVAILABLE) {
+                throw failure;
+            }
             // Replay through the original read boundaries so an output-only failure stays on its row.
             return renderPage(page, statuses, sourceLookup(Map.of()), pointOutputResolver());
         }

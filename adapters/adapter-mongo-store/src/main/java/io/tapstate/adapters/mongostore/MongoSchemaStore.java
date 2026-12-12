@@ -306,7 +306,7 @@ public final class MongoSchemaStore implements SchemaStore {
         if (!(doc.get("_id") instanceof String id) || !requested.contains(id) || !carriesResolvedTypes(doc)) {
             return;
         }
-        if (doc.getString(GENERATION) == null) throw unreadable(id);
+        generation(doc, id);
         found.put(id, doc);
     }
 
@@ -318,7 +318,7 @@ public final class MongoSchemaStore implements SchemaStore {
             var branches = new ArrayList<Document>(slice.size());
             for (var entry : slice) {
                 branches.add(new Document("_id", ownedKeys(entry.getKey()))
-                        .append(GENERATION, entry.getValue().getString(GENERATION)));
+                        .append(GENERATION, generation(entry.getValue(), entry.getKey())));
             }
             StoreIo.run(() -> readTableSlice(branches, envelopes, tablesById));
         }
@@ -351,10 +351,7 @@ public final class MongoSchemaStore implements SchemaStore {
      * are written together.
      */
     private List<Document> storedTables(String connectionId, Document envelope) {
-        String generation = envelope.getString(GENERATION);
-        if (generation == null) {
-            throw unreadable(connectionId);
-        }
+        String generation = generation(envelope, connectionId);
         List<Document> tables = new ArrayList<>();
         StoreIo.run(() -> collection
                 .find(new Document("_id", ownedKeys(connectionId)).append(GENERATION, generation))
@@ -394,7 +391,21 @@ public final class MongoSchemaStore implements SchemaStore {
      * before readers are exposed; direct callers still cannot mistake an old envelope for a new one.
      */
     static boolean carriesResolvedTypes(Document document) {
-        return Integer.valueOf(RESOLVED_TYPES).equals(document.getInteger(MODEL_VERSION));
+        Object version = document.get(MODEL_VERSION);
+        if (version == null) {
+            return false;
+        }
+        if (!(version instanceof Integer resolved)) {
+            throw unreadable(String.valueOf(document.get("_id")));
+        }
+        return resolved == RESOLVED_TYPES;
+    }
+
+    static String generation(Document envelope, String connectionId) {
+        if (!(envelope.get(GENERATION) instanceof String value)) {
+            throw unreadable(connectionId);
+        }
+        return value;
     }
 
     /**
