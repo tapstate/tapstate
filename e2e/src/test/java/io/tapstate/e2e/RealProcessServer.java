@@ -630,12 +630,15 @@ final class RealProcessServer implements ServerHandle {
     VirtualMachine attachDebugger() throws Exception {
         Path log = output();
         var port = Pattern.compile("Listening for transport dt_socket at address: (\\d+)").matcher(Files.readString(log));
-        if (!port.find()) throw new AssertionError("No owned JDWP startup in " + log);
+        // After disconnecting, JDWP can listen on a new ephemeral port.
+        String latestPort = null;
+        while (port.find()) latestPort = port.group(1);
+        if (latestPort == null) throw new AssertionError("No owned JDWP startup in " + log);
         var connector = Bootstrap.virtualMachineManager().attachingConnectors().stream()
                 .filter(c -> c.name().equals("com.sun.jdi.SocketAttach")).findFirst().orElseThrow();
         var args = connector.defaultArguments();
         args.get("hostname").setValue("127.0.0.1");
-        args.get("port").setValue(port.group(1));
+        args.get("port").setValue(latestPort);
         args.get("timeout").setValue("5000");
         return connector.attach(args);
     }

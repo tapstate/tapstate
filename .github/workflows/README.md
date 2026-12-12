@@ -205,6 +205,32 @@ set and witness admission must agree; adding unchecked files to a cache is not
 a replacement for building the selected artifacts. For a pinned-artifact
 comparison, choose the `release` connector input policy on a manual Nightly run.
 
+Feature Connector keeps ten workers. The planner reserves the declared default-fork
+classes and balances the remaining witnesses by measured duration, putting at least
+one published example on each reused-JVM worker. Test classes stay whole; published
+specifications run as one unit with both tiers. The duration file uses conservative
+observations from five Nightly batches, including observed lower bounds for truncated
+runs. Register each new witness in the duration file and review that its fixtures
+can run with the shared JVM and alongside other jobs. Use a measured timing or an
+explicit `null` for a reviewed witness awaiting timing. The planner budgets 180
+seconds for a provisional entry and rejects unregistered witnesses. Keep witnesses
+requiring the default-fork profile on the declared exception list.
+
+The Feature matrix includes setup and evidence in its 45-minute daily target and
+60-minute job cap. The planner adds a 210-second allowance to estimated test time
+and reports over-budget workers. Reaching the daily target emits a warning and
+lets tests continue. The job stops selected tests at minute 53 to retain available
+receipts and reports. Partial coverage still fails admission. A Basic + Feature batch caps its Reactor matrices
+at two workers per lane and its native CLI matrix at three. With ten Connector
+workers per lane, this leaves three concurrent jobs for the image and gate branches.
+
+For pre-merge diagnostics, manually dispatch Nightly Feature Test on a non-default
+branch with `connector-only=true` and the exact branch head. This mode uses
+upstream connector inputs and records partial evidence. It runs the Feature
+connector plan, workers and aggregate without entering the Cloud build, Reactor,
+CLI, distribution or full Feature gate. External live Atlas fixtures require
+the ordinary controlled workflow.
+
 External managed Atlas acceptance is temporarily deferred under
 [#702](https://github.com/tapstate/tapstate/issues/702). The exact four live classes
 are listed in `.github/connector-witness-deferrals.json`; their unchanged tests

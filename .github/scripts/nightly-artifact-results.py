@@ -36,6 +36,16 @@ def collect(root, destination, plan, lane, family, attempt):
             selected[shard] = (producer, children[0])
     if set(selected) != expected:
         raise ValueError('Retained artifacts do not cover the declared Nightly shards')
+    if lane == 'feature' and family == 'connector':
+        for shard, (producer, source) in selected.items():
+            manifest = source / 'manifest.json'
+            if manifest.is_symlink() or not manifest.is_file():
+                raise ValueError('Invalid retained connector manifest: ' + shard)
+            record = json.loads(manifest.read_text())
+            provenance = record.get('provenance') if isinstance(record, dict) else None
+            actual = provenance.get('run_attempt') if isinstance(provenance, dict) else None
+            if type(actual) is not int or actual != producer:
+                raise ValueError('Connector artifact name and producing attempt disagree: ' + shard)
     if destination.exists():
         raise ValueError('The retained artifact destination must be new')
     destination.mkdir(parents=True)

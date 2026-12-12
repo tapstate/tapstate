@@ -15,10 +15,25 @@ def test_inputs(event, environment):
     return event.get('inputs') or {}
 
 
+def connector_only(inputs):
+    return str(inputs.get('connector-only', 'false')).lower() == 'true'
+
+
+def validate_connector_diagnostic(event, environment, inputs, source):
+    ref = environment['GITHUB_REF']
+    default_ref = f"refs/heads/{event['repository']['default_branch']}"
+    if (environment['NIGHTLY_LANE'] != 'feature' or environment['GITHUB_EVENT_NAME'] != 'workflow_dispatch'
+            or not ref.startswith('refs/heads/') or ref == default_ref or source != environment['GITHUB_SHA']):
+        raise ValueError('Connector diagnostics require a manual Feature dispatch at a non-default branch head')
+    if (str(inputs.get('reactor-only', 'false')).lower() == 'true'
+            or inputs.get('candidate-op-web-sha') or inputs.get('connector-inputs', 'upstream') != 'upstream'):
+        raise ValueError('Connector diagnostics require the upstream input policy and no other diagnostic mode')
+
+
 def source_record(event, environment, result):
     inputs = test_inputs(event, environment)
     default_ref = f"refs/heads/{event['repository']['default_branch']}"
-    partial = (environment['GITHUB_REF'] != default_ref
+    partial = (environment['GITHUB_REF'] != default_ref or connector_only(inputs)
                or str(inputs.get('reactor-only', 'false')).lower() == 'true'
                or bool(inputs.get('candidate-op-web-sha')) or inputs.get('connector-inputs') == 'release')
     lane = environment['NIGHTLY_LANE']
@@ -57,6 +72,8 @@ def main():
     inputs = test_inputs(event, os.environ)
     lane = os.environ['NIGHTLY_LANE']
     source = inputs.get('source-sha') or os.environ['GITHUB_SHA']
+    if connector_only(inputs):
+        validate_connector_diagnostic(event, os.environ, inputs, source)
     if not os.environ.get('NIGHTLY_BATCH_SOURCE') and os.environ['GITHUB_EVENT_NAME'] == 'workflow_run':
         parent = event['workflow_run']
         if lane != 'basic' or not chain.feature_root(parent, event['repository']):

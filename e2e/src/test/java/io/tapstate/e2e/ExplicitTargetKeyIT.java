@@ -524,18 +524,28 @@ class ExplicitTargetKeyIT {
                     assertThat(receipts.find().into(new ArrayList<>())).containsExactlyInAnyOrderElementsOf(original);
                     return;
                 }
+                var recoveredOrder = orderFields(key, 1, 10, 43, 77);
                 Await.until("restore the original match fields and catch up without a new full load", BOUND,
-                        () -> rows.countDocuments(order(key, movedOrderId, 1, 10, 43, 77)) == 1
+                        () -> rows.countDocuments(recoveredOrder) == 1
                                 && (!shared || returns.countDocuments(new Document("ID", 7).append("REF_NO", 44)) == 1),
-                        () -> control.pipelineStatus(PIPELINE).toString());
+                        () -> control.pipelineStatus(PIPELINE) + ", orders=" + rows.find().limit(5).into(new ArrayList<>())
+                                + ", returns=" + returns.find().limit(5).into(new ArrayList<>()));
                 stopAndSettle(control);
+                var recoveredOrderId = rows.find(recoveredOrder).first().get("_id");
+                if (shared) {
+                    assertThat(recoveredOrderId).isEqualTo(movedOrderId);
+                } else {
+                    // Both queued changes move the unique business key. The final upsert owns a new document.
+                    assertThat(recoveredOrderId).isNotEqualTo(movedOrderId);
+                    assertThat(rows.countDocuments(new Document("_id", movedOrderId))).isZero();
+                }
                 assertThat(receipts.find().into(new ArrayList<>())).containsExactlyInAnyOrderElementsOf(original);
                 if (shared) {
                     assertThat(returns.countDocuments()).isOne();
                     assertThat(returns.countDocuments(new Document("ID", 7L).append("REF_NO", 44L))).isOne();
                 }
                 assertThat(rows.find().into(new ArrayList<>())).containsExactlyInAnyOrder(
-                        order(key, movedOrderId, 1, 10, 43, 77), order(key, "b", 2, 20, 42, 22));
+                        order(key, recoveredOrderId, 1, 10, 43, 77), order(key, "b", 2, 20, 42, 22));
                 if (!shared) {
                     workspace.put("orders.tap.yml", originalPipeline.replace(
                             "match_fields_by_table: { live_ORDERS: [TENANT, ORDER_NO] }", ""));
@@ -552,7 +562,7 @@ class ExplicitTargetKeyIT {
                                     || rows.countDocuments(new Document("ID", 1).append("VAL", 88)) > 0,
                             () -> control.pipelineStatus(PIPELINE).toString());
                     assertThat(rows.find().into(new ArrayList<>())).containsExactlyInAnyOrder(
-                            order(key, movedOrderId, 1, 10, 43, 77), order(key, "b", 2, 20, 42, 22));
+                            order(key, recoveredOrderId, 1, 10, 43, 77), order(key, "b", 2, 20, 42, 22));
                     assertThat(control.failure(PIPELINE).orElseThrow().code())
                             .isEqualTo("TS0360037");
                     stopAndSettle(control);
@@ -921,9 +931,7 @@ class ExplicitTargetKeyIT {
             Map<String, String> workspace, MongoCollection<Document> rows, MongoCollection<Document> peer,
             boolean projected, boolean shared, String number) throws Exception {
         var peerId = peer.find(new Document("ID", 2)).first().get("_id");
-        if (projected) {
-            verifyRejectedNestChange(control, storage, workspace, rows, peer, shared);
-        }
+        boolean peerMovesByBusinessKey = projected && verifyRejectedNestChange(control, storage, workspace, rows, peer, shared);
         control.lifecycle(PIPELINE, LifecycleVerb.START);
         int remainingNumber = projected ? 107 : 100;
         var remaining = new Document("ID", 2).append("TENANT", 20).append(number, remainingNumber)
@@ -932,9 +940,11 @@ class ExplicitTargetKeyIT {
             assertThat(control.failure(PIPELINE)).isEmpty();
             return rows.countDocuments() == 1 && peer.countDocuments() == 1
                     && rows.countDocuments(projected ? remaining : new Document(remaining).append("_id", "b")) == 1
-                    && peer.countDocuments(new Document(remaining).append("_id", peerId)) == 1;
-        }, () -> control.pipelineStatus(PIPELINE).toString());
+                    && peer.countDocuments(peerMovesByBusinessKey ? remaining : new Document(remaining).append("_id", peerId)) == 1;
+        }, () -> control.pipelineStatus(PIPELINE) + ", primary=" + rows.find().limit(5).into(new ArrayList<>())
+                + ", peer=" + peer.find().limit(5).into(new ArrayList<>()));
         stopAndSettle(control);
+        if (peerMovesByBusinessKey) assertThat(peer.countDocuments(new Document("_id", peerId))).isZero();
     }
 
     private static void checkStoppedSyncPreparations(InProcessServer server, PreparedNativeStore storage,
@@ -1171,10 +1181,12 @@ class ExplicitTargetKeyIT {
         stopAndSettle(control);
     }
 
-    private static void verifyRejectedNestChange(ControlPlane control, PreparedNativeStore storage,
+    private static boolean verifyRejectedNestChange(ControlPlane control, PreparedNativeStore storage,
             Map<String, String> workspace, MongoCollection<Document> rows, MongoCollection<Document> peer,
             boolean shared) throws Exception {
         var pipeline = workspace.get("orders.tap.yml");
+        String peerSelection = "      match_fields: [ID]\n";
+        boolean peerMovesByBusinessKey = shared && pipeline.contains(peerSelection);
         // Only the second target changes. Neither writer may consume the queued move or deletion.
         peer.createIndex(new Document("TENANT", 1).append("NUMBER", 1), new IndexOptions().unique(true));
         var businessBefore = rows.find().into(new ArrayList<>());
@@ -1195,7 +1207,6 @@ class ExplicitTargetKeyIT {
             var progress = sourceProgress(storage, shared);
             assertThat(progress).isNotNull();
             // Exercise both transitions between inferred and explicit ID, plus a different key.
-            String peerSelection = "      match_fields: [ID]\n";
             String edited;
             if (!pipeline.contains(peerSelection)) {
                 edited = pipeline + peerSelection;
@@ -1221,6 +1232,7 @@ class ExplicitTargetKeyIT {
         assertThat(rows.find().into(new ArrayList<>())).containsExactlyInAnyOrderElementsOf(businessBefore);
         assertThat(peer.find().into(new ArrayList<>())).containsExactlyInAnyOrderElementsOf(peerBefore);
         // Retry the same published selection after repairing the mismatched target.
+        return peerMovesByBusinessKey;
     }
 
     private static List<NestOutputReplay> onlineStoppedRoots(InProcessServer server, PreparedNativeStore storage,

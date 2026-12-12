@@ -213,12 +213,22 @@ class KeylessTableIsRefusedAtApplyIT {
             assertThat(after.get("fields")).isEqualTo(before.get("fields"));
             assertThat(after.get("physicalModelFingerprint")).isNotEqualTo(before.get("physicalModelFingerprint"));
             assertThat(keyNames(after)).containsExactly(List.of("id"));
+            var allowed = control.sourceRequest("POST", endpoint + ":publish", Map.of("revision", 1), null, 200);
+            assertThat(((Map<?, ?>) JsonReader.parse(allowed.body())).get("published")).isEqualTo(Boolean.TRUE);
+            assertThat(control.artifact(pipeline).orElseThrow().canonicalForm()).isEqualTo(artifact.canonicalForm());
+            var lastPublished = control.artifact(pipeline).orElseThrow();
+            var lastLogicalHistory = history.find(historyId).first();
+            var physicalId = new Document("_id", physicalHistory.get("_id"));
+            var lastPhysicalHistory = history.find(physicalId).first();
+
+            ddl.execute("ALTER TABLE orders_by_number DROP COLUMN order_no");
+            control.discoverSchema(SOURCE_ID, "mysql", config);
             var refused = control.sourceResponse("POST", endpoint + ":publish", Map.of("revision", 1), null);
             assertThat(refused.statusCode()).as(refused.body()).isBetween(400, 499);
             assertThat(refused.body()).contains("archive_orders.match_fields", "order_no");
-            assertThat(control.artifact(pipeline).orElseThrow()).isEqualTo(artifact);
-            assertThat(history.find(historyId).first()).isEqualTo(recorded);
-            assertThat(history.find(new Document("_id", physicalHistory.get("_id"))).first()).isEqualTo(physicalHistory);
+            assertThat(control.artifact(pipeline).orElseThrow()).isEqualTo(lastPublished);
+            assertThat(history.find(historyId).first()).isEqualTo(lastLogicalHistory);
+            assertThat(history.find(physicalId).first()).isEqualTo(lastPhysicalHistory);
         }
     }
 

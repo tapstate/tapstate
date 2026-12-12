@@ -1,6 +1,7 @@
 """Regression cases for retained Nightly results in partial job reruns."""
 
 import importlib.util
+import json
 from pathlib import Path
 import tempfile
 import shutil
@@ -21,10 +22,14 @@ class RetainedArtifactsTest(unittest.TestCase):
         self.output = self.root.parent / 'selected'
         self.plan = {'shards': [{'id': 'first'}, {'id': 'second'}]}
 
-    def archive(self, name, shard, contents):
+    def archive(self, name, shard, contents, producer=1):
         directory = self.root / name / shard
         directory.mkdir(parents=True)
-        (directory / 'manifest.json').write_text(contents)
+        (directory / 'manifest.json').write_text(json.dumps(
+            {'test_value': contents, 'provenance': {'run_attempt': producer}}))
+
+    def contents(self, manifest):
+        return json.loads(manifest.read_text())['test_value']
 
     def collect(self, lane='feature', family='connector', attempt=2):
         artifacts.collect(self.root, self.output, self.plan, lane, family, attempt)
@@ -32,11 +37,24 @@ class RetainedArtifactsTest(unittest.TestCase):
     def test_partial_rerun_keeps_successful_first_attempt_and_newer_retried_shard(self):
         self.archive('feature-1-connector-results-first', 'first', 'retained-first')
         self.archive('feature-1-connector-results-second', 'second', 'old-second')
-        self.archive('feature-2-connector-results-second', 'second', 'retry-second')
+        self.archive('feature-2-connector-results-second', 'second', 'retry-second', producer=2)
         self.collect()
-        self.assertEqual('retained-first', (self.output / 'first/manifest.json').read_text())
-        self.assertEqual('retry-second', (self.output / 'second/manifest.json').read_text())
-        self.assertEqual('old-second', (self.root / 'feature-1-connector-results-second/second/manifest.json').read_text())
+        self.assertEqual('retained-first', self.contents(self.output / 'first/manifest.json'))
+        self.assertEqual('retry-second', self.contents(self.output / 'second/manifest.json'))
+        self.assertEqual('old-second', self.contents(
+            self.root / 'feature-1-connector-results-second/second/manifest.json'))
+
+    def test_feature_connector_relabels_neither_an_older_nor_a_malformed_producer(self):
+        self.archive('feature-1-connector-results-first', 'first', 'first')
+        self.archive('feature-1-connector-results-second', 'second', 'old-second')
+        for producer in (1, '2', True, None, 3):
+            with self.subTest(producer=producer):
+                name = 'feature-2-connector-results-second'
+                self.archive(name, 'second', 'mismatched-producer', producer=producer)
+                with self.assertRaisesRegex(ValueError, 'name and producing attempt disagree'):
+                    self.collect()
+                self.assertFalse(self.output.exists())
+                shutil.rmtree(self.root / name)
 
     def test_foreign_lane_and_future_producer_cannot_supply_a_missing_shard(self):
         self.archive('feature-1-connector-results-first', 'first', 'first')
