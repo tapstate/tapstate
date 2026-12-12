@@ -819,6 +819,69 @@ class MongoPipelineIntentStoreIT {
     }
 
     @Test
+    void deferredStartAdmissionKeepsTheLegacyIntentAndFencesTheNewRefusalAcrossReopen() {
+        withConfiguration((domain, database, scope) -> {
+            var start = intent(PipelineState.RUNNING, false, false, null);
+            var inputs = new io.tapstate.spi.store.PipelinePreparationInputs(HASH, Map.of(), Map.of(), List.of());
+            assertThat(domain.intents().compareAndSetStart(scope, 0, start, inputs)).isTrue();
+            var legacy = domain.intents().pendingStart("flow").orElseThrow();
+            assertThat(legacy.intent().startAdmission()).isNull();
+            activateStartAdmissionInFixture(database);
+
+            try (var upgraded = MongoConfigurationDomain.open(settings(database), "cluster-a")) {
+                assertThat(upgraded.intents().pendingStart("flow")).contains(legacy);
+                assertThat(upgraded.intents().compareAndSet(scope, 1, intent(PipelineState.STOPPED, false, false, null))).isTrue();
+                assertThat(upgraded.intents().compareAndSetStart(scope, 2, start, inputs)).isTrue();
+                var original = upgraded.intents().pendingStart("flow").orElseThrow().intent();
+                assertThat(original.startAdmission()).isEqualTo(io.tapstate.spi.store.StartAdmission.WAITING);
+                assertThat(upgraded.intents().refuseStartBeforeEffects(original, startRefusal())).isTrue();
+                assertThat(upgraded.intents().admitStartEffects(original)).isFalse();
+            }
+            try (var restarted = MongoConfigurationDomain.open(settings(database), "cluster-a")) {
+                var retained = restarted.intents().load("flow").orElseThrow();
+                assertThat(retained.desired()).isEqualTo(start);
+                assertThat(retained.startAdmission().refusal()).isEqualTo(startRefusal());
+                assertThat(restarted.intents().pendingStart("flow")).isEmpty();
+                assertThat(restarted.intents().loadForActuation("flow")).isEmpty();
+            }
+        });
+    }
+
+    @Test
+    void aPreparedStartCanOnlyRefuseBeforeEffectsAreAdmitted() {
+        withConfiguration((domain, database, scope) -> {
+            readyForActuation(domain, database, scope, 0);
+            activateStartAdmissionInFixture(database);
+            try (var upgraded = MongoConfigurationDomain.open(settings(database), "cluster-a")) {
+                var store = upgraded.intents();
+                var stamped = new DesiredState("flow", PipelineState.RUNNING, HASH, false, null, true, 7L);
+                assertThat(store.compareAndSetExplicitStart(scope, 1, stamped)).isTrue();
+                var original = store.loadForActuation("flow").orElseThrow();
+                assertThat(original.startAdmission()).isEqualTo(io.tapstate.spi.store.StartAdmission.WAITING);
+                assertThat(store.admitStartEffects(original)).isTrue();
+                assertThat(store.refuseStartBeforeEffects(original, startRefusal())).isFalse();
+            }
+            try (var restarted = MongoConfigurationDomain.open(settings(database), "cluster-a")) {
+                var resumed = restarted.intents().loadForActuation("flow").orElseThrow();
+                assertThat(resumed.startAdmission()).isEqualTo(io.tapstate.spi.store.StartAdmission.EFFECTS_POSSIBLE);
+                assertThat(resumed.desired().rebuiltAtStateEpoch()).isEqualTo(7);
+            }
+        });
+    }
+
+    private static void activateStartAdmissionInFixture(MongoDatabase database) {
+        var schemas = SystemCollections.SCHEMA_MIGRATIONS.on(database);
+        var key = new Document("_id", "config");
+        var schema = schemas.find(key).first();
+        schemas.updateOne(key, new Document("$set", MongoStartAdmissionSchema.enablement(schema)));
+    }
+
+    private static io.tapstate.core.lifecycle.ObservationFailure startRefusal() {
+        return new io.tapstate.core.lifecycle.ObservationFailure(IoError.DOCUMENT_UNREADABLE.code(),
+                Map.of("id", "orders", "field", "revision"));
+    }
+
+    @Test
     void analyticsRetriesRetainTheOperationAfterAReopenAndLeaveTheNewAttemptPending() {
         withConfiguration((domain, database, scope) -> {
             var store = domain.intents();

@@ -2766,7 +2766,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
     private static StartFrom readStart(PipelineResource pipeline) {
         var settings=pipeline.settings();return StartFrom.parse(settings==null || settings.startFrom()==null?"latest":settings.startFrom());
     }
-    private static CaptureStart sourceStart(PipelineResource pipeline) {
+    static CaptureStart sourceStart(PipelineResource pipeline) {
         var start=readStart(pipeline);
         return switch(start) {
             case StartFrom.Earliest ignored -> CaptureStart.earliest();

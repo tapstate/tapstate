@@ -15,7 +15,9 @@ import io.tapstate.control.core.DraftModelRefresh.PlannedOutput;
 import io.tapstate.control.core.DraftModelRefresh.ModelRule;
 import io.tapstate.control.core.DraftModelRefresh.StageCheckpoint;
 import io.tapstate.control.core.PipelineDraftCompiler.ModelBranch;
+import io.tapstate.spi.store.PipelineIntentScope;
 import io.tapstate.spi.store.DraftModelStore.Output;
+import io.tapstate.core.event.Op;
 import io.tapstate.core.common.JsonWriter;
 import io.tapstate.core.model.canonical.CanonicalHash;
 import io.tapstate.core.dsl.PipelineInputs;
@@ -76,6 +78,7 @@ import io.tapstate.runtime.engine.nest.NestDeadLetter;
 import io.tapstate.runtime.engine.nest.NestStateLedger;
 import io.tapstate.runtime.engine.nest.NestSettings;
 import io.tapstate.runtime.engine.nest.NestTable;
+import io.tapstate.runtime.engine.nest.NestTopology;
 import io.tapstate.runtime.srs.CaptureRunUnit;
 import io.tapstate.runtime.srs.SourcePlacement;
 import io.tapstate.runtime.srs.SrsSourceProcessor;
@@ -5555,6 +5558,259 @@ final class StoreBackedDagSource implements DagSource {
                     return Optional.ofNullable(modelInputs.apply(null, value));
                 }).orElse(null));
         return definition -> captured.outputNameDetails(definition, resources);
+    }
+
+    record CdcStartInput(CdcUnwindRequirements.Subject requirement, String table, SourceCaptureResolution selection,
+            SourceResource source) {}
+
+    List<CdcStartInput> cdcStartInputs(PipelineResource definition, ArtifactStore captured,
+            Function<SourceResource, SourceModel> models, PipelineIntentScope scope) {
+        var expanded = PipelineInlining.inline(definition, captured);
+        var transforms = expanded.transforms() == null ? List.<Step>of() : expanded.transforms();
+        var serve = expanded.serve() instanceof ServeBlock.Inline inlineServe ? inlineServe : null;
+        boolean explicitMatch = serve != null && serve.sync() != null && serve.sync().stream().anyMatch(SyncElement::hasMatchFields);
+        boolean keyedSync = serve != null && serve.sync() != null
+                && serve.sync().stream().anyMatch(sink -> writeMode(sink.writeMode()) == WriteMode.UPSERT);
+        if (expanded.view() == null && !keyedSync && transforms.stream().noneMatch(step ->
+                step instanceof Step.Inline inline && (inline.body() instanceof TransformBody.Unwind
+                        || inline.body() instanceof TransformBody.Nest
+                        || inline.body() instanceof TransformBody.Aggregate
+                        || inline.body() instanceof TransformBody.Join
+                        || inline.body() instanceof TransformBody.Filter
+                        || inline.body() instanceof TransformBody.MapProjection))) return List.of();
+        var read = new StoreBackedDagSource(storePort, sinkWriterBinder, nestSettings, storeReachability,
+                sourcePlacement, captured, requireMarkedStore, members, parallelismBudget, modelRecords, models);
+        var vertices = read.sourceVertices(expanded);
+        var keysByTable = sourceKeyByTable(vertices);
+        var keysBySource = sourceKeysById(vertices);
+        var steps = stepIds(expanded);
+        Function<FromRef, List<String>> producers = ref -> upstreams(ref, keysByTable, keysBySource, vertices, steps);
+        var roots = new LinkedHashSet<String>();
+        if (expanded.view() instanceof ViewBlock.Inline view) roots.addAll(producers.apply(view.from()));
+        if (serve != null) {
+            refsOf(serve.from()).forEach(ref -> roots.addAll(producers.apply(ref)));
+        }
+        var requirements = new ArrayList<>(CdcUnwindRequirements.compile(
+                transforms, roots, producers, (stream, step) -> {
+                    var vertex = vertices.get(stream);
+                    SourceTable table = vertex == null ? null : read.tableForVertex(vertex);
+                    return table != null && !table.primaryKey().isEmpty()
+                            && table.requiredUniqueKeys().stream().anyMatch(key -> !table.primaryKey().containsAll(key));
+                }));
+        if (expanded.view() instanceof ViewBlock.Inline view && writeMode(view.writeMode()) == WriteMode.UPSERT) {
+            var feed = producers.apply(view.from());
+            if (!feed.isEmpty() && feed.stream().allMatch(vertices::containsKey)) {
+                boolean alternate = requireKeyIsTheFeedIdentity(expanded, view, read.sourceTargets(vertices), sourceStreamsById(vertices));
+                for (String stream : feed) {
+                    var table = read.tableForVertex(vertices.get(stream));
+                    if (table == null || view.primaryKey() == null) continue;
+                    var key = List.of(view.primaryKey());
+                    if (alternate || table.primaryKey().equals(key)) {
+                        requirements.add(oldColumns(stream, view.id(), Op.DELETE, key, true));
+                    }
+                    if (alternate) requirements.add(oldColumns(stream, view.id(), Op.UPDATE, key, true));
+                }
+            }
+        }
+        var inline = inlineStepsById(expanded);
+        var reachable = new LinkedHashSet<String>();
+        var pending = new java.util.ArrayDeque<>(roots);
+        while (!pending.isEmpty()) {
+            var node = inline.get(pending.removeFirst());
+            if (node != null && reachable.add(node.id())) {
+                refsOf(node.from()).forEach(ref -> pending.addAll(producers.apply(ref)));
+            }
+        }
+        var match = explicitMatch && supportsSelectedKeys(expanded, serve)
+                && (scope.stateGeneration() == 1 || replacesPreviousTargets(expanded, serve))
+                ? read.startVerifiedMatchFields(expanded, captured) : VerifiedMatchPlan.EMPTY;
+        if (keyedSync) {
+            read.addDirectSinkRequirements(expanded, serve, producers, vertices, match, requirements);
+        }
+        boolean rootHistory = startsWithNest(expanded) && !match.keys().isEmpty();
+        var retractingRoots = new LinkedHashSet<String>();
+        if (serve != null && serve.sync() != null
+                && serve.sync().stream().anyMatch(sink -> writeMode(sink.writeMode()) == WriteMode.UPSERT)) {
+            refsOf(serve.from()).forEach(ref -> retractingRoots.addAll(producers.apply(ref)));
+        }
+        if (expanded.view() instanceof ViewBlock.Inline view && writeMode(view.writeMode()) == WriteMode.UPSERT) {
+            retractingRoots.addAll(producers.apply(view.from()));
+        }
+        Map<String, NestTable> nestTables = null;
+        for (String id : reachable) {
+            var step = inline.get(id);
+            if (step.body() instanceof TransformBody.Aggregate aggregate) {
+                for (var ref : refsOf(step.from())) {
+                    for (String stream : producers.apply(ref)) {
+                        var vertex = vertices.get(stream);
+                        if (vertex == null) continue;
+                        var table = read.tableForVertex(vertex);
+                        var key = aggregate.key() == null && table != null ? table.primaryKey() : aggregate.key();
+                        if (key != null && !key.isEmpty()) {
+                            boolean complete = table != null && table.primaryKey().containsAll(key);
+                            requirements.add(oldColumns(stream, step.id(), Op.DELETE, key, complete));
+                            requirements.add(oldColumnsIfKeyMoves(stream, step.id(), key, complete));
+                        }
+                    }
+                }
+            }
+            if (step.body() instanceof TransformBody.Join join) {
+                read.addJoinRequirements(step, join, producers, vertices, steps, requirements);
+            }
+            if (retractingRoots.contains(id)) {
+                read.addDirectRetractionRequirements(step, producers, vertices, requirements, match.streams().keySet());
+            }
+            if (!(step.body() instanceof TransformBody.Nest nest)) continue;
+            if (nestTables == null) nestTables = read.nestTablesByAlias(expanded, vertices);
+            var topology = NestTopology.compile(expanded.id(), id, nest, nestTables::get);
+            CdcNestRequirements.compile(step, topology, transforms, producers, rootHistory, (stream, columns) -> {
+                var vertex = vertices.get(stream);
+                SourceTable table = vertex == null ? null : read.tableForVertex(vertex);
+                return table != null && table.primaryKey().containsAll(columns);
+            }).stream().map(CdcNestRequirements.Required::subject).forEach(requirements::add);
+        }
+        return requirements.stream().distinct().filter(subject -> vertices.containsKey(subject.stream()))
+                .map(subject -> {
+                    var vertex = vertices.get(subject.stream());
+                    return new CdcStartInput(subject, vertex.table(), vertex.resolution(),
+                            StoredArtifacts.requireSource(captured, vertex.artifactId()));
+                })
+                .toList();
+    }
+
+    private VerifiedMatchPlan startVerifiedMatchFields(PipelineResource pipeline, ArtifactStore captured) {
+        try {
+            return validateMatchFields(pipeline, captured, DraftModelInputs.forStart(captured, modelInputs), List.of());
+        } catch (TapstateException unavailable) {
+            // The existing start admission still owns its refusal of an unverified target plan.
+            return VerifiedMatchPlan.EMPTY;
+        }
+    }
+
+    private void addDirectSinkRequirements(PipelineResource pipeline, ServeBlock.Inline serve,
+            Function<FromRef, List<String>> producers, Map<String, SourceVertex> vertices, VerifiedMatchPlan match,
+            List<CdcUnwindRequirements.Subject> requirements) {
+        var owners = sourceIdByTable(pipeline, vertices);
+        for (var ref : refsOf(serve.from())) {
+            for (String input : producers.apply(ref)) {
+                var vertex = vertices.get(input);
+                if (vertex == null) continue;
+                var model = match.streams().get(vertex.stream());
+                var discovery = tableForVertex(vertex);
+                for (var sync : serve.sync()) {
+                    if (writeMode(sync.writeMode()) != WriteMode.UPSERT) continue;
+                    String node = syncNodeId(sync);
+                    if (!sync.hasMatchFields()) {
+                        if (discovery != null && !discovery.primaryKey().isEmpty()) {
+                            requirements.add(oldColumns(input, node, Op.DELETE, discovery.primaryKey(), true));
+                        }
+                        continue;
+                    }
+                    if (model == null) continue;
+                    var table = TargetModelResolver.renameForStream(vertex.stream(), model, sync.rename(), owners).name();
+                    var key = match.keys().get(new MatchTarget(node, table));
+                    if (key == null) continue;
+                    boolean complete = discovery != null && (discovery.primaryKey().containsAll(key.fields())
+                            || discovery.requiredUniqueKeys().stream().anyMatch(fields -> fields.containsAll(key.fields())));
+                    for (Op operation : List.of(Op.UPDATE, Op.DELETE)) {
+                        requirements.add(oldColumns(input, node, operation, key.fields(), complete));
+                    }
+                }
+            }
+        }
+    }
+
+    private void addDirectRetractionRequirements(Step.Inline step, Function<FromRef, List<String>> producers,
+            Map<String, SourceVertex> vertices, List<CdcUnwindRequirements.Subject> requirements,
+            Set<String> verifiedMatching) {
+        var filter = step.body() instanceof TransformBody.Filter value ? value : null;
+        var projection = step.body() instanceof TransformBody.MapProjection value ? value : null;
+        if (filter == null && projection == null) return;
+        var predicate = filter == null ? null : RowExpressions.rowInputs(filter.expr());
+        String compared = filter == null ? null : RowExpressions.directStringComparisonColumn(filter.expr());
+        for (var reference : refsOf(step.from())) {
+            for (String stream : producers.apply(reference)) {
+                var vertex = vertices.get(stream);
+                if (vertex == null) continue;
+                var model = tableForVertex(vertex);
+                if (model == null || model.primaryKey().isEmpty()) continue;
+                if (predicate != null && !predicate.columns().isEmpty()) {
+                    var fields = new LinkedHashSet<>(model.primaryKey());
+                    fields.addAll(predicate.columns());
+                    boolean changingPredicate = compared != null && model.fields().stream().anyMatch(field ->
+                            compared.equals(field.name()) && field.type() == io.tapstate.core.common.TapstateType.STRING);
+                    if (predicate.supportsFilterReplay() && (changingPredicate || verifiedMatching.contains(vertex.stream()))) {
+                        requirements.add(oldColumns(stream, step.id(), Op.UPDATE, List.copyOf(fields),
+                                model.primaryKey().containsAll(fields)));
+                        if (predicate.requiresOriginalEvent()) {
+                            requirements.add(oldColumns(stream, step.id(), Op.DELETE, List.copyOf(fields),
+                                    model.primaryKey().containsAll(fields)));
+                        }
+                    } else {
+                        requirements.add(new CdcUnwindRequirements.Subject(stream, step.id(), Op.UPDATE,
+                                String.join(", ", fields), io.tapstate.control.core.CdcStartEvidence.Requirement.OLD_COLUMNS,
+                                io.tapstate.control.core.CdcStartEvidence.PathEvidence.UNKNOWN));
+                    }
+                }
+                if (projection == null) continue;
+                var priorFields = new LinkedHashSet<String>();
+                projection.fields().values().forEach(rule -> {
+                    if (!(rule instanceof FieldRule.Computed computed)) return;
+                    String column = RowExpressions.movedColumn(computed.celExpr());
+                    if (column != null && RowExpressions.movedAfterColumn(computed.celExpr()) == null) priorFields.add(column);
+                });
+                if (!priorFields.isEmpty()) {
+                    requirements.add(oldColumns(stream, step.id(), Op.UPDATE, List.copyOf(priorFields),
+                            model.primaryKey().containsAll(priorFields)));
+                }
+                if (projection.softDelete() != null) {
+                    var fields = new LinkedHashSet<>(model.primaryKey());
+                    fields.addAll(priorFields);
+                    requirements.add(oldColumns(stream, step.id(), Op.DELETE, List.copyOf(fields),
+                            model.primaryKey().containsAll(fields)));
+                }
+            }
+        }
+    }
+
+    private void addJoinRequirements(Step.Inline step, TransformBody.Join join,
+            Function<FromRef, List<String>> producers, Map<String, SourceVertex> vertices, Set<String> steps,
+            List<CdcUnwindRequirements.Subject> requirements) {
+        var compiled = compileJoin(step, join, sourceTablesByName(vertices), steps);
+        var plan = compiled.plan();
+        var aliases = ((FromClause.Aliases) step.from()).aliases();
+        var dimensions = io.tapstate.runtime.engine.join.JoinDriver.oldDimensionKeys(plan, compiled.dimensionRowKeyColumns());
+        for (var input : plan.from().sources()) {
+            var ref = aliases.get(input.declared());
+            if (ref == null) ref = aliases.get(input.table());
+            if (ref == null) continue;
+            var keys = input.equals(plan.factSource()) ? compiled.factKeyColumns() : dimensions.getOrDefault(input.name(), List.of());
+            if (keys.isEmpty()) continue;
+            for (String stream : producers.apply(ref)) {
+                var vertex = vertices.get(stream);
+                if (vertex == null) continue;
+                var table = tableForVertex(vertex);
+                boolean complete = table != null && table.primaryKey().containsAll(keys);
+                requirements.add(oldColumns(stream, step.id(), Op.DELETE, keys, complete));
+                requirements.add(oldColumnsIfKeyMoves(stream, step.id(), keys, complete));
+            }
+        }
+    }
+
+    private static CdcUnwindRequirements.Subject oldColumns(String stream, String step, Op event,
+            List<String> columns, boolean complete) {
+        return new CdcUnwindRequirements.Subject(stream, step, event, String.join(", ", columns),
+                io.tapstate.control.core.CdcStartEvidence.Requirement.OLD_COLUMNS,
+                complete ? io.tapstate.control.core.CdcStartEvidence.PathEvidence.AVAILABLE
+                        : io.tapstate.control.core.CdcStartEvidence.PathEvidence.SPARSE_UNPROVEN);
+    }
+
+    private static CdcUnwindRequirements.Subject oldColumnsIfKeyMoves(String stream, String step, List<String> columns,
+            boolean complete) {
+        return new CdcUnwindRequirements.Subject(stream, step, Op.UPDATE, String.join(", ", columns),
+                io.tapstate.control.core.CdcStartEvidence.Requirement.OLD_COLUMNS_IF_KEY_MOVES,
+                complete ? io.tapstate.control.core.CdcStartEvidence.PathEvidence.AVAILABLE
+                        : io.tapstate.control.core.CdcStartEvidence.PathEvidence.SPARSE_UNPROVEN);
     }
 
     List<PipelineWriteTargets.WriteTarget> startWriteTargets(PipelineResource definition, ArtifactStore captured,

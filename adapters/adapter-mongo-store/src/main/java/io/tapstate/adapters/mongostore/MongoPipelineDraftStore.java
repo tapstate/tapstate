@@ -15,6 +15,7 @@ import com.mongodb.client.model.ReplaceOptions;
 import io.tapstate.core.model.Resource;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.spi.store.IoError;
+import io.tapstate.core.model.ReadMode;
 import io.tapstate.spi.store.PipelineDraft;
 import io.tapstate.spi.store.PipelineDraftMutation;
 import io.tapstate.spi.store.PipelineDraftStore;
@@ -552,6 +553,9 @@ public final class MongoPipelineDraftStore implements PipelineDraftStore {
                 .append("transforms", wizard.transforms().stream().map(MongoPipelineDraftStore::transformDocument).toList())
                 .append("output", wizard.output() == null ? null
                         : new Document("kind", wizard.output().kind()).append("config", new Document(wizard.output().config())));
+        if (wizard.readMode() != null) {
+            document.put("readMode", wizard.readMode().yaml());
+        }
         return withSourceNodeConfigs(document, wizard.sourceNodeConfigs());
     }
 
@@ -630,12 +634,16 @@ public final class MongoPipelineDraftStore implements PipelineDraftStore {
             return new PipelineDraft.Wizard(null, List.of(), List.of(), null);
         }
         Document root = document.get("root", Document.class);
+        String readMode = document.getString("readMode");
+        if (readMode != null && !ReadMode.SNAPSHOT_ONLY.yaml().equals(readMode)) {
+            throw new IllegalArgumentException("invalid wizard read mode");
+        }
         return new PipelineDraft.Wizard(root == null ? null
                 : new PipelineDraft.Root(root.getString("id"), root.getString("sourceId"),
                         root.getString("table"), strings(root.get("key")), transforms(root.get("preTransforms"))),
                 documents(document, "related").stream().map(MongoPipelineDraftStore::related).toList(),
                 transforms(document.get("transforms")), output(document.get("output", Document.class)),
-                sourceNodeConfigs(document));
+                sourceNodeConfigs(document), readMode == null ? null : ReadMode.SNAPSHOT_ONLY);
     }
 
     private static PipelineDraft readDraft(Document document) {

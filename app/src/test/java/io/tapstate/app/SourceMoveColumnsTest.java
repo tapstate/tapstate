@@ -72,6 +72,20 @@ class SourceMoveColumnsTest {
     }
 
     @Test
+    void comparesOnlyTheCompleteCompositeKeyAcrossSparseUpdateImages() {
+        var keys = List.of("tenant", "id");
+        var oldKey = Map.<String, Object>of("tenant", "west", "id", 7L);
+        var changedPayload = Map.<String, Object>of("tenant", "west", "id", 7L, "note", "updated");
+        var movedKey = Map.<String, Object>of("tenant", "east", "id", 7L);
+        var partialKey = Map.<String, Object>of("id", 7L);
+
+        assertThat(ScopedKeyMoveGuard.mayMove(Envelope.update(1, "orders", oldKey, changedPayload, null), keys)).isFalse();
+        assertThat(ScopedKeyMoveGuard.mayMove(Envelope.update(2, "orders", oldKey, movedKey, null), keys)).isTrue();
+        assertThat(ScopedKeyMoveGuard.mayMove(Envelope.update(3, "orders", partialKey, movedKey, null), keys)).isTrue();
+        assertThat(ScopedKeyMoveGuard.mayMove(Envelope.update(4, "orders", oldKey, partialKey, null), keys)).isTrue();
+    }
+
+    @Test
     void directCopyTracksOnlyEffectiveSelectionsForEachSinkAndFinalTable() {
         var model = new TargetTable("orders", List.of(new TargetField("id", "bigint", true),
                 new TargetField("tenant", "varchar", false), new TargetField("order_no", "bigint", false),

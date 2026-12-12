@@ -54,7 +54,10 @@ public enum StartCheckCode implements TapstateErrorCode {
     CLEAR_BEFORE_FULL_LOAD(StartCheckDefinitions.CLEAR_BEFORE_FULL_LOAD),
 
     /** The action that keeps a target's rows and starts as configured. */
-    KEEP_EXISTING_ROWS(StartCheckDefinitions.KEEP_EXISTING_ROWS);
+    KEEP_EXISTING_ROWS(StartCheckDefinitions.KEEP_EXISTING_ROWS),
+
+    CDC_BEFORE_IMAGE_REFUSED(StartCheckDefinitions.CDC_BEFORE_IMAGE_REFUSED),
+    CDC_BEFORE_IMAGE_UNVERIFIED(StartCheckDefinitions.CDC_BEFORE_IMAGE_UNVERIFIED);
 
     private final ProductErrorDefinition definition;
 

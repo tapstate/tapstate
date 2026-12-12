@@ -41,10 +41,21 @@ final class ManagedStorageInspection implements AutoCloseable {
         timer.setRemoveOnCancelPolicy(true);
     }
 
-    void start() {
+    void start(Runnable prepareOptionalCache) {
+        timer.execute(() -> prepareOnAttach(prepareOptionalCache));
         long period = INTERVAL.toMillis();
         long delay = period - Math.floorMod(clock.millis(), period);
         timer.scheduleAtFixedRate(this::runOnce, delay, period, TimeUnit.MILLISECONDS);
+    }
+
+    private void prepareOnAttach(Runnable prepare) {
+        if (timer.isShutdown()) return;
+        try {
+            prepare.run();
+        } catch (TapstateException unavailable) {
+            LOG.warn("Optional CDC evidence storage unavailable [code={}]", unavailable.code().code());
+            if (!timer.isShutdown()) timer.schedule(() -> prepareOnAttach(prepare), 1, TimeUnit.MINUTES);
+        }
     }
 
     void runOnce() {

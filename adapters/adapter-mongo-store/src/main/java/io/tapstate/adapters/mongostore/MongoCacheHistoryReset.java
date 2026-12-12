@@ -406,7 +406,9 @@ final class MongoCacheHistoryReset {
         }
         var differences = MongoStructureInspection.inspect(target, MongoStructureInspection.namespaces(allowed, required, retention),
                 budget, entries);
-        if (!differences.isEmpty()) throw refused();
+        // Clearing an owned collection uses its _id index. The optional range index serves replay reads.
+        if (differences.stream().anyMatch(difference -> !MongoCacheMetadataStructure.missingSrsRangeIndex(difference)))
+            throw refused();
         if (allowed.contains(SystemCollections.CACHE_CONNECTOR_ARTIFACTS)) {
             var bucket = SystemCollections.CACHE_CONNECTOR_ARTIFACTS.physicalNames();
             if (names.containsKey(bucket.getFirst()) != names.containsKey(bucket.getLast())) throw refused();
@@ -463,6 +465,7 @@ final class MongoCacheHistoryReset {
     private static List<SystemCollections> tables(CacheAuthScope scope, boolean validation) {
         var tables = EnumSet.copyOf(required(scope, validation));
         tables.addAll(MongoCacheClusterHistory.TABLES);
+        tables.add(SystemCollections.SRS_CDC_CAPABILITIES);
         tables.add(SystemCollections.CACHE_PIPELINE_RUN_PROGRESS);
         tables.add(SystemCollections.CACHE_CONNECTOR_ARTIFACT_HOLDINGS);
         tables.add(SystemCollections.CACHE_CONNECTOR_ARTIFACTS);

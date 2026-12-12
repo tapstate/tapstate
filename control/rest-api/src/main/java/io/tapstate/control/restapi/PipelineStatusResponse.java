@@ -65,7 +65,7 @@ record PipelineStatusResponse(
         PipelineCatalogItem.Status status = item.status();
         Instant observedAt = runtime.observedAt();
         return new PipelineStatusResponse(item.id(), runtime.state(), status.displayState(),
-                ApiError.from(runtime.failure(), catalog, locale),
+                ApiError.from(status.startAdmissionFailure() != null ? status.startAdmissionFailure() : runtime.failure(), catalog, locale),
                 observedAt, observedAt == null ? null
                         : Math.max(0, Duration.between(observedAt, Clock.systemUTC().instant()).toMillis()),
                 status.desiredState(), runtime.observedState(), item.hasArtifact(),

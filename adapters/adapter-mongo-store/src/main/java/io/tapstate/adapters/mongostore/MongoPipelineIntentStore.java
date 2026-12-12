@@ -21,6 +21,7 @@ import io.tapstate.spi.store.PipelineIntentScope;
 import io.tapstate.spi.store.PipelineIntentSnapshot;
 import io.tapstate.spi.store.PipelineRunAttempt;
 import io.tapstate.spi.store.PipelineIntentStore;
+import io.tapstate.spi.store.StartAdmission;
 import io.tapstate.spi.store.PipelinePreparation;
 import io.tapstate.spi.store.PipelinePreparationInputs;
 import io.tapstate.spi.store.PipelineStateMapping;
@@ -47,6 +48,7 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
     private static final String PREPARATION = "startPreparation";
     private static final String FAILURE = "startFailure";
     private static final String FAILURE_PARAMS = "startFailureParams";
+    private static final String ADMISSION_PHASE = MongoStartAdmission.FIELD + ".phase";
     private static final String FIRST_CLEAR = "firstClearingStopResult";
     private static final String DOCUMENT_ID_PARAM = "id";
     private static final String DOCUMENT_FIELD_PARAM = "field";
@@ -196,8 +198,7 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
             var existing = MongoStopReservation.readPermit(row);
             if (existing != null) return existing.equals(permit);
             var schema = SystemCollections.SCHEMA_MIGRATIONS.on(database).find(session, new Document("_id", "config")).first();
-            if (schema == null || !(schema.get("installedVersion") instanceof Integer version)
-                    || version != MongoStopReservation.CONFIG_VERSION) throw fenced();
+            if (MongoStartAdmissionSchema.baseVersion(schema) != MongoStopReservation.CONFIG_VERSION) throw fenced();
             var scope = original.scope();
             if (intents.updateOne(session, withoutStopPermit(scope.pipelineId(), original.intentRevision()),
                     new Document("$set", new Document(MongoStopReservation.PERMIT, MongoStopReservation.encodePermit(permit))))
@@ -318,7 +319,7 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
         var scope = snapshot.scope();
         if (admitted.isEmpty() || !admitted.orElseThrow().businessScope().equals(new io.tapstate.spi.store.CacheBusinessScope(
                 scope.clusterId(), scope.bindingVersion(), scope.cacheIncarnation()))) throw unreadable();
-        if (snapshot.deleted() || row.containsKey(FAILURE)) return ActuationAttempt.ABSENT;
+        if (snapshot.deleted() || row.containsKey(FAILURE) || startRefused(snapshot)) return ActuationAttempt.ABSENT;
         Document mapping = currentMapping.get();
         var identity = MongoPipelineStateMappings.decode(scope.pipelineId(), mapping);
         if (identity.phase() != PipelineStateMapping.Phase.ACTIVE) return ActuationAttempt.ABSENT;
@@ -376,12 +377,12 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
     }
     @Override public List<ScanCandidate> scanCandidates() {
         return transaction(session -> intents.find(session, new Document("deleted", new Document("$ne", true)))
-                .projection(new Document("_id", 1).append("intentRevision", 1).append("targetState", 1).append(FAILURE, 1)
+                .projection(new Document("_id", 1).append("intentRevision", 1).append("targetState", 1).append(FAILURE, 1).append(ADMISSION_PHASE, 1)
                         .append("clusterId", 1).append("bindingVersion", 1).append("cacheIncarnation", 1)
                         .append("stateGeneration", 1))
                 .map(row -> {
                     if (!(row.get("_id") instanceof String id) || id.isBlank()) throw unreadable();
-                    long start = PipelineState.RUNNING.name().equals(row.get("targetState")) && !row.containsKey(FAILURE)
+                    long start = PipelineState.RUNNING.name().equals(row.get("targetState")) && !row.containsKey(FAILURE) && !refusedForDispatch(row)
                             && row.get("intentRevision") instanceof Long revision && revision > 0 ? revision : 0;
                     try {
                         if (!(row.get("intentRevision") instanceof Long revision) || revision < 1 || revision == Long.MAX_VALUE
@@ -765,7 +766,8 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
             // Read the original CACHE generation before committing the guarded CONFIG intent.
             verifyRetainedSources.run();
             ConfigurationVersion.advanceStart(session, versions, database, version.orElseThrow(), schema.orElse(null), snapshot);
-            writeIntent(session, scope, expected, desired, null, current.orElseThrow(), generation, true, analytics);
+            writeIntent(session, scope, expected, desired, null, current.orElseThrow(), generation, true, analytics,
+                    MongoStartAdmissionSchema.enabled(schema.orElse(null)));
             return MongoConfigurationDomain.RetainedStart.SAVED;
         });
     }
@@ -781,7 +783,8 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
     private Optional<PendingStart> pendingStart(String pipelineId, boolean includeTrackedRejection) {
         requireId(pipelineId);
         return readSnapshot(session -> {
-            var query = new Document("_id", pipelineId).append(PREPARATION, new Document("$exists", true));
+            var query = new Document("_id", pipelineId).append(PREPARATION, new Document("$exists", true))
+                    .append(ADMISSION_PHASE, new Document("$ne", StartAdmission.Phase.REFUSED.name()));
             if (!includeTrackedRejection) query.append(FAILURE, new Document("$exists", false));
             var row = intents.find(session, query).first();
             if (row == null) return Optional.empty();
@@ -931,6 +934,17 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
         if (row == null) throw fenced();
     }
 
+    static void admitDeferredEffects(ClientSession session, MongoDatabase database, PendingStart pending) {
+        if (!StartAdmission.WAITING.equals(pending.intent().startAdmission())) return;
+        if (!MongoStartAdmissionSchema.enabled(session, database)) throw fenced();
+        var original = pendingFilter(pending).append(ADMISSION_PHASE, StartAdmission.Phase.WAITING.name());
+        var update = new Document("$set", new Document(MongoStartAdmission.FIELD,
+                MongoStartAdmission.encode(StartAdmission.EFFECTS_POSSIBLE)));
+        if (SystemCollections.PIPELINE_INTENTS.on(database).updateOne(session, original, update).getMatchedCount() != 1) {
+            throw fenced();
+        }
+    }
+
     static Document pendingFilter(PendingStart pending) {
         var original = pending.intent();
         var scope = original.scope();
@@ -939,7 +953,8 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
                 .append("cacheIncarnation", scope.cacheIncarnation()).append("stateGeneration", scope.stateGeneration())
                 .append("targetState", PipelineState.RUNNING.name()).append("deleted", false)
                 .append("revision", pending.inputs().pipelineHash()).append(PREPARATION, MongoPipelineSourcePreparations.encode(pending.inputs()))
-                .append(FAILURE, new Document("$exists", false));
+                .append(FAILURE, new Document("$exists", false))
+                .append(ADMISSION_PHASE, new Document("$ne", StartAdmission.Phase.REFUSED.name()));
     }
 
     @Override public void failStart(PendingStart pending, IoError error) {
@@ -975,6 +990,62 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
                     .append("noteWriteFence", generation.getLong("noteWriteFence")), update).getMatchedCount() != 1) throw fenced();
             return Optional.of(new StartRejection(error, java.time.Instant.ofEpochMilli(rejectedAt)));
         });
+    }
+
+    @Override public boolean admitStartEffects(PipelineIntentSnapshot original) {
+        return settleStartAdmission(original, StartAdmission.EFFECTS_POSSIBLE);
+    }
+
+    @Override public boolean refuseStartBeforeEffects(PipelineIntentSnapshot original,
+            io.tapstate.core.lifecycle.ObservationFailure refusal) {
+        return settleStartAdmission(original, new StartAdmission(StartAdmission.Phase.REFUSED, refusal));
+    }
+
+    @Override public boolean hasStartRefusal(String pipelineId) {
+        return load(pipelineId).filter(MongoPipelineIntentStore::startRefused).isPresent();
+    }
+
+    private boolean settleStartAdmission(PipelineIntentSnapshot original, StartAdmission next) {
+        if (!StartAdmission.WAITING.equals(original.startAdmission())) return false;
+        var scope = original.scope();
+        var encoded = MongoStartAdmission.encode(next);
+        return transaction(session -> {
+            if (!MongoStartAdmissionSchema.enabled(session, database)) return false;
+            var current = intents.find(session, withoutStopPermit(scope.pipelineId(), original.intentRevision())
+                    .append(ADMISSION_PHASE, StartAdmission.Phase.WAITING.name())
+                    .append(FAILURE, new Document("$exists", false))).first();
+            if (current == null || !original.equals(decode(current))) return false;
+            Document generation = requireAdmittedScope(session, scope);
+            var preparation = preparationPhase(scope, generation);
+            if (current.containsKey(PREPARATION)) {
+                if (preparation != PipelinePreparation.Phase.UNASSIGNED || next.phase() != StartAdmission.Phase.REFUSED) {
+                    return false;
+                }
+            } else if (preparation != PipelinePreparation.Phase.COMPLETE) {
+                return false;
+            }
+            if (mappings.updateOne(session, new Document("_id", scope.pipelineId())
+                    .append("noteWriteFence", generation.getLong("noteWriteFence")),
+                    new Document("$inc", new Document("noteWriteFence", 1L))).getMatchedCount() != 1) throw fenced();
+            if (intents.updateOne(session, withoutStopPermit(scope.pipelineId(), original.intentRevision()),
+                    new Document("$set", new Document(MongoStartAdmission.FIELD, encoded))).getMatchedCount() != 1) throw fenced();
+            return true;
+        });
+    }
+
+    private static boolean startRefused(PipelineIntentSnapshot value) {
+        return value.startAdmission() != null && value.startAdmission().phase() == StartAdmission.Phase.REFUSED;
+    }
+
+    private static boolean refusedForDispatch(Document row) {
+        return row.get(MongoStartAdmission.FIELD) instanceof Document admission
+                && StartAdmission.Phase.REFUSED.name().equals(admission.get("phase"));
+    }
+
+    private static boolean rejected(Document row) {
+        if (row == null) return false;
+        var admission = MongoStartAdmission.read(row);
+        return startFailure(row).isPresent() || admission != null && admission.phase() == StartAdmission.Phase.REFUSED;
     }
 
     static Optional<IoError> startFailure(Document row) {
@@ -1092,7 +1163,8 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
                     && preparationPhase(scope, generation) == PipelinePreparation.Phase.COMPLETE) {
                 bindings.configurationArtifacts().requireClearingDependencies(session, artifact);
             }
-            writeIntent(session, scope, revision, desired, pending, current, generation, explicitStart, analytics);
+            writeIntent(session, scope, revision, desired, pending, current, generation, explicitStart, analytics,
+                    explicitStart && MongoStartAdmissionSchema.enabled(session, database));
             return ClearingStopWrite.SAVED;
         });
     }
@@ -1153,13 +1225,17 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
     }
 
     private void writeIntent(ClientSession session, PipelineIntentScope scope, long revision, DesiredState desired,
-            PipelinePreparationInputs pending, Document current, Document generation, boolean explicitStart, RunAnalytics analytics) {
+            PipelinePreparationInputs pending, Document current, Document generation, boolean explicitStart,
+            RunAnalytics analytics, boolean recordStartAdmission) {
         requireNoStopPermit(current);
         Document replacement = header(scope, revision + 1, desired == null);
         if (desired != null) replacement.append("targetState", desired.targetState().name()).append("revision", desired.revision())
                 .append("purgeState", desired.purgeState()).append("assemblyRevision", desired.assemblyRevision())
                 .append("reassemble", desired.reassemble()).append("rebuiltAtStateEpoch", desired.rebuiltAtStateEpoch());
         if (pending != null) replacement.append(PREPARATION, MongoPipelineSourcePreparations.encode(pending));
+        if (recordStartAdmission) {
+            replacement.append(MongoStartAdmission.FIELD, MongoStartAdmission.encode(StartAdmission.WAITING));
+        }
         var attempt = nextRunAttempt(desired, current, generation, analytics);
         var telemetry = new Document();
         if (attempt != null || generation.containsKey(MongoPipelineRunAttempt.FIELD)) {
@@ -1174,7 +1250,7 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
             if (unfinished != null) {
                 if (unfinished.phase() != ConnectorRunBindings.Phase.REQUESTED) throw fenced();
                 // Deferred preparation can record a rejection before any connector handoff is prepared.
-                if (unfinished.intentRevision() == revision && (current == null || startFailure(current).isEmpty()))
+                if (unfinished.intentRevision() == revision && !rejected(current))
                     throw fenced();
             }
             var nextBindings = new ConnectorRunBindings(scope, heldBindings.effectiveIntentRevision(), heldBindings.effective(),
@@ -1201,11 +1277,11 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
         var previous = current == null || !mapping.containsKey(MongoPipelineRunAttempt.FIELD) ? null
                 : MongoPipelineRunAttempt.attach(mapping, decode(current)).runAttempt();
         if (analytics.startingAt() != null) {
-            boolean retry = previous != null && (previous.stoppedAfterFailure() || startFailure(current).isPresent());
+            boolean retry = previous != null && (previous.stoppedAfterFailure() || rejected(current));
             return PipelineRunAttempt.started(analytics.startingAt(), retry ? previous : null, analytics.dimensions());
         }
         if (desired.targetState() == PipelineState.STOPPED && previous != null) {
-            return analytics.stoppedAfterFailure() || startFailure(current).isPresent() ? previous.afterFailedStop() : null;
+            return analytics.stoppedAfterFailure() || rejected(current) ? previous.afterFailedStop() : null;
         }
         return previous;
     }
@@ -1312,7 +1388,7 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
             validateFields(row, deleted);
             var scope = new PipelineIntentScope(row.getString("clusterId"), binding, row.getString("cacheIncarnation"), row.getString("_id"), generation);
             DesiredState desired = deleted ? null : decodeDesired(row, scope);
-            return new PipelineIntentSnapshot(scope, revision, desired);
+            return new PipelineIntentSnapshot(scope, revision, desired, null, MongoStartAdmission.read(row));
         } catch (IllegalArgumentException | NullPointerException | ClassCastException invalid) { throw unreadable(); }
     }
     private static void validateFields(Document row, boolean deleted) {
@@ -1332,6 +1408,10 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
                 if (row.containsKey(FAILURE_PARAMS)) fields.add(FAILURE_PARAMS);
                 startFailureParams(row, code.orElseThrow());
             }
+        }
+        if (!deleted && row.containsKey(MongoStartAdmission.FIELD)) {
+            if (!PipelineState.RUNNING.name().equals(row.get("targetState"))) throw unreadable();
+            fields.add(MongoStartAdmission.FIELD);
         }
         if (!fields.equals(row.keySet())) throw unreadable();
     }
