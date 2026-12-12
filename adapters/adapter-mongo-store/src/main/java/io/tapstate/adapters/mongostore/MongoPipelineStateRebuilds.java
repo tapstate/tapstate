@@ -30,6 +30,12 @@ import static io.tapstate.adapters.mongostore.MongoPipelineRebuildFacts.unreadab
 final class MongoPipelineStateRebuilds implements PipelineStateRebuilds {
     private static final TransactionOptions TRANSACTION = TransactionOptions.builder().readConcern(ReadConcern.SNAPSHOT)
             .writeConcern(WriteConcern.MAJORITY.withJournal(true)).build();
+    private static final String COMPLETE_PHASE = "COMPLETE";
+    private static final String RESULT_FIELD = "result";
+    private static final String CHECKPOINT_EPOCH = "checkpointEpoch";
+    private static final String INTENT_REVISION = "intentRevision";
+    private static final String SHARED_RECOVERY = "sharedRecovery";
+    private static final String CONNECTOR_BINDINGS = "connectorBindings";
     private final MongoClient client;
     private final MongoDatabase database;
     private final String clusterId;
@@ -111,6 +117,16 @@ final class MongoPipelineStateRebuilds implements PipelineStateRebuilds {
         ConfigurationVersion.requireWritable(session, versions, client);
     }
 
+    private void requireWritableCompletion(ClientSession session, MongoCollection<Document> versions,
+            Document reserved, long fence) {
+        if (fence >= Long.MAX_VALUE - 1) throw fenced();
+        if (reserved == null) {
+            ConfigurationVersion.read(session, versions);
+            throw new TapstateException(IoError.DOCUMENT_UNREADABLE, Map.of("id", ConfigurationVersion.ID, "field", "revision"), null);
+        }
+        ConfigurationVersion.requireWritable(session, versions, client);
+    }
+
     @Override public java.util.Optional<PipelineRebuildPreparation> pending(String pipelineId,PipelinePreparationInputs inputs,Map<String,String> dependencyHashes) {
         Objects.requireNonNull(pipelineId,"pipelineId");Objects.requireNonNull(inputs,"inputs");var captured=Map.copyOf(dependencyHashes);
         return transaction(session -> {
@@ -147,47 +163,76 @@ final class MongoPipelineStateRebuilds implements PipelineStateRebuilds {
         if (already.isPresent()) return already.orElseThrow();
         // No CACHE IO belongs in the CONFIG transaction or its retry callback.
         MongoCachePipelineRebuilds.requireCurrentReceipt(receipt);
-        return transaction(session -> {
-            var replay = completedInTransaction(session, pending.request);
-            if (replay.isPresent()) return replay.orElseThrow();
-            var mapping = requireOriginal(session, pending.request);
-            var held = retained(pending.request, pending.hash, mapping);
-            if (!encode(pending).equals(encode(held))) throw fenced();
-            var target = pending.request.targetScope();
-            var result = new PipelinePreparation(target.pipelineId(), target.stateGeneration(), PipelinePreparation.Phase.COMPLETE,
-                    target, pending.id, receipt.issuerNode());
-            long writeFence = mapping.getLong("noteWriteFence"); if (writeFence >= Long.MAX_VALUE - 1) throw fenced();
-            ConfigurationVersion.advance(session, SystemCollections.CONFIGURATION_VERSION.on(database), client);
-            long intentRevision = intents.completeRebuild(session, pending.request.intent(), target);
-            var annex = encode(pending).append("result", new Document("phase", "COMPLETE").append("checkpointEpoch", receipt.checkpointEpoch()).append("intentRevision", intentRevision));
-            var removed = new Document("cacheRecovery", "").append("sharedRecovery", "");
-            var updated = new Document("stateGeneration", target.stateGeneration()).append("phase", "ACTIVE")
-                    .append("cachePreparation", MongoPipelinePreparationFacts.encode(result)).append("stateRebuild", annex);
-            var tracking = MongoPipelineRunAttempt.attach(mapping, pending.request.intent()).runAttempt();
-            if (tracking != null) {
-                updated.append(MongoPipelineRunAttempt.FIELD,
-                        MongoPipelineRunAttempt.mapping(tracking, target.stateGeneration(), intentRevision));
-            }
-            var desired = pending.request.intent().desired();
-            if (desired.purgeState()) {
-                if (desired.targetState() == io.tapstate.core.lifecycle.PipelineState.RUNNING) {
-                    var binding = new io.tapstate.spi.store.ConnectorRunBindings(target, 0L, java.util.List.of(),
-                            new io.tapstate.spi.store.ConnectorRunBindings.Handoff(intentRevision,
-                                    io.tapstate.spi.store.ConnectorRunBindings.Phase.REQUESTED, java.util.List.of(), java.util.List.of()));
-                    updated.append("connectorBindings", MongoPipelineStateMappings.connectorBindings(binding));
-                } else removed.append("connectorBindings", "");
-            } else if (mapping.containsKey("connectorBindings")) throw fenced();
-            if (SystemCollections.OPERATOR_GENERATIONS.on(database).updateOne(session,
-                    new Document("_id", target.pipelineId()).append("stateGeneration", pending.request.originalScope().stateGeneration())
-                            .append("phase", "REBUILDING").append("operationId", pending.request.operationId()).append("stateRebuild", encode(pending))
-                            .append("sharedRecovery",mapping.containsKey("sharedRecovery")?mapping.get("sharedRecovery"):new Document("$exists",false))
-                            .append("noteWriteFence", writeFence),
-                    new Document("$set", updated)
-                            .append("$unset", removed)
-                            .append("$inc", new Document("noteWriteFence", 1L))).getMatchedCount() != 1)
-                throw new IllegalStateException("original rebuild changed within one CONFIG snapshot");
-            return result;
-        });
+        return transaction(session -> completeInTransaction(session, pending, receipt));
+    }
+
+    private PipelinePreparation completeInTransaction(ClientSession session, Pending pending, PipelineRebuildReceipt receipt) {
+        var versions = SystemCollections.CONFIGURATION_VERSION.on(database);
+        // Claim the shared ordering document before reads can age the snapshot behind concurrent alert writes.
+        var reserved = ConfigurationVersion.reserveRevision(session, versions, Long.MAX_VALUE - 1);
+        var replay = completedInTransaction(session, pending.request);
+        if (replay.isPresent()) {
+            // Another complete won after the replay check. Discard our provisional increment.
+            session.abortTransaction();
+            return replay.orElseThrow();
+        }
+        var mapping = requireOriginal(session, pending.request);
+        var held = retained(pending.request, pending.hash, mapping);
+        if (!encode(pending).equals(encode(held))) throw fenced();
+        var target = pending.request.targetScope();
+        var result = new PipelinePreparation(target.pipelineId(), target.stateGeneration(), PipelinePreparation.Phase.COMPLETE,
+                target, pending.id, receipt.issuerNode());
+        long writeFence = mapping.getLong("noteWriteFence");
+        requireWritableCompletion(session, versions, reserved, writeFence);
+        long intentRevision = intents.completeRebuild(session, pending.request.intent(), target);
+        publishCompletionMapping(session, pending, receipt, mapping, result, intentRevision, writeFence);
+        return result;
+    }
+
+    private void publishCompletionMapping(ClientSession session, Pending pending, PipelineRebuildReceipt receipt,
+            Document mapping, PipelinePreparation result, long intentRevision, long writeFence) {
+        var target = pending.request.targetScope();
+        var annex = encode(pending).append(RESULT_FIELD, new Document("phase", COMPLETE_PHASE)
+                .append(CHECKPOINT_EPOCH, receipt.checkpointEpoch()).append(INTENT_REVISION, intentRevision));
+        var removed = new Document("cacheRecovery", "").append(SHARED_RECOVERY, "");
+        var updated = new Document("stateGeneration", target.stateGeneration()).append("phase", "ACTIVE")
+                .append("cachePreparation", MongoPipelinePreparationFacts.encode(result)).append("stateRebuild", annex);
+        var tracking = MongoPipelineRunAttempt.attach(mapping, pending.request.intent()).runAttempt();
+        if (tracking != null) {
+            updated.append(MongoPipelineRunAttempt.FIELD,
+                    MongoPipelineRunAttempt.mapping(tracking, target.stateGeneration(), intentRevision));
+        }
+        applyCompletionBindings(pending.request.intent().desired(), target, intentRevision, mapping, updated, removed);
+        var sharedRecovery = mapping.containsKey(SHARED_RECOVERY)
+                ? mapping.get(SHARED_RECOVERY) : new Document("$exists", false);
+        var filter = new Document("_id", target.pipelineId())
+                .append("stateGeneration", pending.request.originalScope().stateGeneration())
+                .append("phase", "REBUILDING")
+                .append("operationId", pending.request.operationId())
+                .append("stateRebuild", encode(pending))
+                .append(SHARED_RECOVERY, sharedRecovery)
+                .append("noteWriteFence", writeFence);
+        if (SystemCollections.OPERATOR_GENERATIONS.on(database).updateOne(session, filter,
+                new Document("$set", updated).append("$unset", removed).append("$inc", new Document("noteWriteFence", 1L)))
+                .getMatchedCount() != 1) {
+            throw new IllegalStateException("original rebuild changed within one CONFIG snapshot");
+        }
+    }
+
+    private static void applyCompletionBindings(io.tapstate.core.lifecycle.DesiredState desired, PipelineIntentScope target,
+            long intentRevision, Document mapping, Document updated, Document removed) {
+        if (!desired.purgeState()) {
+            if (mapping.containsKey(CONNECTOR_BINDINGS)) throw fenced();
+            return;
+        }
+        if (desired.targetState() == io.tapstate.core.lifecycle.PipelineState.RUNNING) {
+            var binding = new io.tapstate.spi.store.ConnectorRunBindings(target, 0L, java.util.List.of(),
+                    new io.tapstate.spi.store.ConnectorRunBindings.Handoff(intentRevision,
+                            io.tapstate.spi.store.ConnectorRunBindings.Phase.REQUESTED, java.util.List.of(), java.util.List.of()));
+            updated.append(CONNECTOR_BINDINGS, MongoPipelineStateMappings.connectorBindings(binding));
+        } else {
+            removed.append(CONNECTOR_BINDINGS, "");
+        }
     }
 
     @Override public java.util.Optional<PipelinePreparation> completed(PipelineRebuildRequest original) {

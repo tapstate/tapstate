@@ -97,11 +97,15 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
     }
     Optional<PipelineIntentSnapshot> loadForSnapshot(String pipelineId) {
         requireId(pipelineId);
-        return transaction(session -> loadRetainedInTransaction(session, pipelineId).map(snapshot -> {
+        return transaction(session -> loadForSnapshotInTransaction(session, pipelineId));
+    }
+
+    Optional<PipelineIntentSnapshot> loadForSnapshotInTransaction(ClientSession session, String pipelineId) {
+        return loadRetainedInTransaction(session, pipelineId).map(snapshot -> {
             if (bindings.snapshotCachePreparation(session).filter(cache -> sameCache(cache, snapshot.scope())).isEmpty())
                 throw unreadable();
             return snapshot;
-        }));
+        });
     }
 
     Optional<PipelineIntentSnapshot> loadInTransaction(ClientSession session, String pipelineId) {
@@ -1213,17 +1217,28 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
     }
 
     void requirePermitFreeIntent(ClientSession session, String pipelineId, PipelineIntentSnapshot expected) {
-        var row = intents.find(session, new Document("_id", pipelineId)).first();
-        requireNoStopPermit(row);
-        if (expected != null && (row == null || !expected.equals(decodeCurrent(session, row)))) throw fenced();
+        requirePermitFreeIntent(session, pipelineId, expected, null);
     }
 
-    void retire(ClientSession session,PipelineIntentScope original) {
-        var held=loadInTransaction(session,original.pipelineId());if(held.isEmpty())return;
-        var prior=held.orElseThrow();if(!prior.scope().equals(original) || prior.intentRevision()>=Long.MAX_VALUE-1)throw fenced();
-        if(prior.deleted())return;
-        if(intents.replaceOne(session,withoutStopPermit(original.pipelineId(), prior.intentRevision()),
-                header(original,prior.intentRevision()+1,true)).getMatchedCount()!=1)throw fenced();
+    void requirePermitFreeIntent(ClientSession session, String pipelineId, PipelineIntentSnapshot expected,
+            CachePreparation checkedCache) {
+        var row = intents.find(session, new Document("_id", pipelineId)).first();
+        requireNoStopPermit(row);
+        if (expected != null && (row == null || !expected.equals(decodeCurrent(session, row, checkedCache)))) throw fenced();
+    }
+
+    void retire(ClientSession session, PipelineIntentScope original) {
+        retire(session, original, null);
+    }
+
+    void retire(ClientSession session, PipelineIntentScope original, CachePreparation checkedCache) {
+        var held = loadInTransaction(session, original.pipelineId(), checkedCache);
+        if (held.isEmpty()) return;
+        var prior = held.orElseThrow();
+        if (!prior.scope().equals(original) || prior.intentRevision() >= Long.MAX_VALUE - 1) throw fenced();
+        if (prior.deleted()) return;
+        if (intents.replaceOne(session, withoutStopPermit(original.pipelineId(), prior.intentRevision()),
+                header(original, prior.intentRevision() + 1, true)).getMatchedCount() != 1) throw fenced();
     }
 
     /** Only the original controlled rebuild transaction may re-scope and consume an already carried-out command. */
