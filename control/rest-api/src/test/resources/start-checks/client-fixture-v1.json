@@ -125,5 +125,184 @@
         "actions": []
       }
     ]
+  },
+  "cdcReadyWithUnknown": {
+    "pipelineId": "orders_flow",
+    "intent": "START",
+    "contentHash": "0000000000000000000000000000000000000000000000000000000000000000",
+    "evaluatedAt": "2026-12-09T00:00:00Z",
+    "plan": [
+      {
+        "element": "sink",
+        "target": {
+          "connection": "warehouse",
+          "table": "orders"
+        },
+        "load": "CDC_ONLY",
+        "onFullLoad": "append"
+      }
+    ],
+    "outcome": "READY",
+    "findings": [
+      {
+        "key": "cdc-before-start/orders_source/audit/expanded/UPDATE",
+        "check": "cdc-before-start",
+        "subject": {
+          "kind": "SOURCE",
+          "id": "orders_source/audit/expanded/UPDATE",
+          "element": "expanded",
+          "label": "orders_source/audit"
+        },
+        "behavior": "WARN",
+        "evaluation": "UNAVAILABLE",
+        "code": "TS0290014",
+        "params": {
+          "source": "orders_source",
+          "table": "audit",
+          "operation": "UPDATE",
+          "step": "expanded",
+          "reason": "deadline-exceeded"
+        },
+        "message": "Could not verify the previous values that expanded needs for UPDATE from orders_source/audit.",
+        "actions": []
+      }
+    ]
+  },
+  "cdcBlockedWithUnknown": {
+    "pipelineId": "orders_flow",
+    "intent": "START",
+    "contentHash": "0000000000000000000000000000000000000000000000000000000000000000",
+    "evaluatedAt": "2026-12-09T00:00:00Z",
+    "plan": [
+      {
+        "element": "sink",
+        "target": {
+          "connection": "warehouse",
+          "table": "orders"
+        },
+        "load": "CDC_ONLY",
+        "onFullLoad": "append"
+      }
+    ],
+    "outcome": "BLOCKED",
+    "findings": [
+      {
+        "key": "cdc-before-start/orders_source/orders/expanded/UPDATE",
+        "check": "cdc-before-start",
+        "subject": {
+          "kind": "SOURCE",
+          "id": "orders_source/orders/expanded/UPDATE",
+          "element": "expanded",
+          "label": "orders_source/orders"
+        },
+        "behavior": "BLOCK",
+        "evaluation": "COMPLETE",
+        "code": "TS0290013",
+        "params": {
+          "source": "orders_source",
+          "table": "orders",
+          "operation": "UPDATE",
+          "step": "expanded",
+          "first": 10,
+          "last": 15,
+          "epoch": 7
+        },
+        "message": "The selected CDC input for orders_source/orders cannot supply the previous values that expanded needs for UPDATE.",
+        "actions": []
+      },
+      {
+        "key": "cdc-before-start/orders_source/audit/expanded/UPDATE",
+        "check": "cdc-before-start",
+        "subject": {
+          "kind": "SOURCE",
+          "id": "orders_source/audit/expanded/UPDATE",
+          "element": "expanded",
+          "label": "orders_source/audit"
+        },
+        "behavior": "WARN",
+        "evaluation": "UNAVAILABLE",
+        "code": "TS0290014",
+        "params": {
+          "source": "orders_source",
+          "table": "audit",
+          "operation": "UPDATE",
+          "step": "expanded",
+          "reason": "deadline-exceeded"
+        },
+        "message": "Could not verify the previous values that expanded needs for UPDATE from orders_source/audit.",
+        "actions": []
+      }
+    ]
+  },
+  "cdcWarningWithConfirmation": {
+    "pipelineId": "orders_flow",
+    "intent": "START",
+    "contentHash": "0000000000000000000000000000000000000000000000000000000000000000",
+    "evaluatedAt": "2026-12-09T00:00:00Z",
+    "plan": [
+      {
+        "element": "lead",
+        "target": {
+          "connection": "views",
+          "table": "lead"
+        },
+        "load": "FULL_LOAD",
+        "onFullLoad": "append"
+      }
+    ],
+    "outcome": "NEEDS_CONFIRMATION",
+    "findings": [
+      {
+        "key": "target-not-empty/views/lead",
+        "check": "target-not-empty",
+        "subject": {
+          "kind": "TARGET",
+          "id": "views/lead",
+          "element": "lead",
+          "label": "view lead (views)"
+        },
+        "behavior": "CONFIRM",
+        "evaluation": "COMPLETE",
+        "code": "TS0290006",
+        "params": {
+          "target": "lead",
+          "connection": "views",
+          "holding": "5 rows"
+        },
+        "message": "lead on views already holds 5 rows. This start runs a new full load without clearing it, so rows whose source rows were deleted will stay.",
+        "actions": [
+          {
+            "id": "keep",
+            "kind": "ACKNOWLEDGE",
+            "destructive": false,
+            "code": "TS0290012",
+            "message": "Keep the rows already in lead and start anyway",
+            "changes": []
+          }
+        ]
+      },
+      {
+        "key": "cdc-before-start/orders_source/audit/expanded/UPDATE",
+        "check": "cdc-before-start",
+        "subject": {
+          "kind": "SOURCE",
+          "id": "orders_source/audit/expanded/UPDATE",
+          "element": "expanded",
+          "label": "orders_source/audit"
+        },
+        "behavior": "WARN",
+        "evaluation": "UNAVAILABLE",
+        "code": "TS0290014",
+        "params": {
+          "source": "orders_source",
+          "table": "audit",
+          "operation": "UPDATE",
+          "step": "expanded",
+          "reason": "deadline-exceeded"
+        },
+        "message": "Could not verify the previous values that expanded needs for UPDATE from orders_source/audit.",
+        "actions": []
+      }
+    ]
   }
 }

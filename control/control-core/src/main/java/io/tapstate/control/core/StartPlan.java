@@ -21,7 +21,13 @@ import java.util.function.Supplier;
  * @param entries one per target table, in the order the pipeline declares its write elements
  */
 public record StartPlan(StartLoad load, List<Entry> entries, Supplier<Optional<DesiredStore.StartPreparation>> preparation,
-        java.util.function.Function<String, Optional<io.tapstate.core.model.SourceResource>> targetConnections) {
+        java.util.function.Function<String, Optional<io.tapstate.core.model.SourceResource>> targetConnections,
+        java.util.function.Function<StartCheckContext, List<StartFinding>> cdcAssessment, boolean clearsFirst) {
+
+    public StartPlan(StartLoad load, List<Entry> entries, Supplier<Optional<DesiredStore.StartPreparation>> preparation,
+            java.util.function.Function<String, Optional<io.tapstate.core.model.SourceResource>> targetConnections) {
+        this(load, entries, preparation, targetConnections, ignored -> List.of(), false);
+    }
 
     public StartPlan(StartLoad load, List<Entry> entries) {
         this(load, entries, Optional::empty);
@@ -36,6 +42,7 @@ public record StartPlan(StartLoad load, List<Entry> entries, Supplier<Optional<D
         entries = List.copyOf(entries);
         Objects.requireNonNull(preparation, "preparation");
         Objects.requireNonNull(targetConnections, "targetConnections");
+        Objects.requireNonNull(cdcAssessment, "cdcAssessment");
     }
 
     /**

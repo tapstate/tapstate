@@ -4,6 +4,7 @@ import com.hazelcast.config.InMemoryFormat;
 import com.hazelcast.core.HazelcastInstance;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.event.ChainPosition;
+import io.tapstate.core.event.CdcEventCapability;
 import io.tapstate.core.event.Envelope;
 import io.tapstate.core.event.Op;
 import io.tapstate.core.event.SourceOrder;
@@ -22,7 +23,13 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 
 /** One original native capture session: actual models precede its events and complete checkpoints. */
@@ -47,6 +54,10 @@ public final class SrsCaptureWriter implements AutoCloseable {
     private final Map<String, SrsModel> published = new LinkedHashMap<>();
     private final Map<String, SrsTableCheckpoint> frontiers = new LinkedHashMap<>();
     private final Map<String, SrsWriteGate> gates = new LinkedHashMap<>();
+    private final AtomicReference<FutureTask<Map<String, Map<Op, CdcEventCapability>>>> capabilityProbe = new AtomicReference<>();
+    private Map<String, Map<Op, CdcEventCapability>> capabilities = Map.of();
+    private boolean capabilitiesDeclared;
+    private boolean capabilitiesReady;
     private boolean streamPrepared;
     private long revision;
     private long batchOrder;
@@ -172,7 +183,10 @@ public final class SrsCaptureWriter implements AutoCloseable {
             for (var entry : observations.entrySet()) recordPreparedModel(entry.getKey().table(), saved.get(entry.getKey()));
         }
         requireActive();
-        if (completeSelection && started.get()) streamPrepared = true;
+        if (completeSelection && started.get()) {
+            streamPrepared = true;
+            declareCapabilities();
+        }
     }
 
     private String validatePreparedTables(
@@ -256,7 +270,7 @@ public final class SrsCaptureWriter implements AutoCloseable {
                 @Override public void onBatch(List<Envelope> events, Optional<SourcePosition> position) {
                     try { append(events, position); } catch (RuntimeException | Error failure) { close(); throw failure; }
                 }
-            }), listener -> port.cdc(config, start, listener));
+            }), listener -> port.cdc(config, start, listener, this::beforeRead));
             sourceHandles.add(source);
             try { requireActive(); }
             catch (RuntimeException | Error failure) {
@@ -268,6 +282,56 @@ public final class SrsCaptureWriter implements AutoCloseable {
                 @Override public void close() { SrsCaptureWriter.this.close(); stopSource(source); }
             };
         } catch (RuntimeException | Error failure) { close(); throw failure; }
+    }
+
+    private void beforeRead(Supplier<Map<String, Map<Op, CdcEventCapability>>> probe) {
+        var result = probeCapabilities(probe);
+        synchronized (this) {
+            requireActive();
+            capabilities = result;
+            capabilitiesReady = true;
+            declareCapabilities();
+        }
+    }
+
+    private void declareCapabilities() {
+        if (!streamPrepared || !capabilitiesReady || capabilitiesDeclared) return;
+        for (String table : streams) {
+            requireActive();
+            log.declareCdcCapabilities(SrsRingbuffer.ringName(chainId, table), opened.epoch(), fence,
+                    capabilities.getOrDefault(table, Map.of()));
+        }
+        capabilitiesDeclared = true;
+    }
+
+    private Map<String, Map<Op, CdcEventCapability>> probeCapabilities(
+            Supplier<Map<String, Map<Op, CdcEventCapability>>> input) {
+        var probe = new FutureTask<>(input::get);
+        capabilityProbe.set(probe);
+        if (closed.get()) probe.cancel(true);
+        Thread.ofVirtual().name("srs-cdc-capability-probe").start(probe);
+        try {
+            var result = probe.get(1800, TimeUnit.MILLISECONDS);
+            var selected = new LinkedHashMap<String, Map<Op, CdcEventCapability>>();
+            for (String table : streams) {
+                var evidence = result.get(table);
+                if (evidence != null) selected.put(table, Map.copyOf(evidence));
+            }
+            return Map.copyOf(selected);
+        } catch (TimeoutException unavailable) {
+            return Map.of();
+        } catch (InterruptedException cancelled) {
+            Thread.currentThread().interrupt();
+            throw new CancellationException("CDC capability probing was interrupted");
+        } catch (ExecutionException failed) {
+            if (failed.getCause() instanceof TapstateException) return Map.of();
+            if (failed.getCause() instanceof RuntimeException runtime) throw runtime;
+            if (failed.getCause() instanceof Error error) throw error;
+            throw new IllegalStateException("unexpected CDC capability probe failure", failed.getCause());
+        } finally {
+            capabilityProbe.compareAndSet(probe, null);
+            probe.cancel(true);
+        }
     }
 
     /** Cleanup never needs business activation; a failed start retains the original source until it closes. */
@@ -362,5 +426,9 @@ public final class SrsCaptureWriter implements AutoCloseable {
         return new TapstateException(IoError.SRS_MODEL_UNAVAILABLE,
                 Map.of("chain", opened.miningChainId(), "table", table, "version", "0"), null);
     }
-    @Override public void close() { closed.set(true); }
+    @Override public void close() {
+        closed.set(true);
+        var probe = capabilityProbe.getAndSet(null);
+        if (probe != null) probe.cancel(true);
+    }
 }

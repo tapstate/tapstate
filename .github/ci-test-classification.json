@@ -2578,6 +2578,12 @@
     },
     {
       "module": "e2e",
+      "class": "io.tapstate.e2e.CdcStartAdmissionIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: Native HTTP admission exercises published PDK capability selection, a backward-compatible CONFIG upgrade, and refusal before runtime side effects."
+    },
+    {
+      "module": "e2e",
       "class": "io.tapstate.e2e.DeferredFirstStartDiagnosticsIT",
       "nightly": "feature",
       "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. replacementProcessRendersTheRetainedRejection"

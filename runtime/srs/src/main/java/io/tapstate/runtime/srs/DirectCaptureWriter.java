@@ -79,7 +79,7 @@ public final class DirectCaptureWriter implements CaptureStartedListener, AutoCl
         if (!started.compareAndSet(false,true)) throw unavailable();
         initialStartAt=start instanceof CaptureStart.At at ? at.instant() : null;
         CaptureStart sourceStart=start instanceof CaptureStart.Resume resume
-                ? new CaptureStart.Resume(resume.position(),opened.pendingStartAt()) : start;
+                ? new CaptureStart.Resume(resume.position(), opened.pendingStartAt(), resume.snapshotBoundary()) : start;
         this.health=health;
         Subscription source=null;
         try {
