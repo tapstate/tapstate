@@ -41,6 +41,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 @RequiresDocker
 class NativePipelineCatalogBudgetIT {
     private static final ConcurrentLinkedQueue<Map<String, Object>> READINGS = new ConcurrentLinkedQueue<>();
+    @TempDir Path directory;
 
     @Test void aMixedCatalogPageDoesNotAddConfigurationCursorCommands(@TempDir Path directory) throws Exception {
         READINGS.clear();
@@ -88,7 +89,7 @@ class NativePipelineCatalogBudgetIT {
         }
     }
 
-    @Test void artifactListStaysConstantCommandsAcrossDistinctSources(@TempDir Path directory) throws Exception {
+    @Test void artifactListStaysConstantCommandsAcrossDistinctSources() throws Exception {
         READINGS.clear();
         try (var storage = PreparedNativeStore.create();
              var server = InProcessServer.startPrepared(storage,

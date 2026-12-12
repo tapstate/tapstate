@@ -1304,7 +1304,7 @@ class MongoConfigurationArtifactStoreIT {
 
     @Test
     void typedBatchReadableInventoryMatchesRequestedIdsCapturesDefaultAndRejectsDamagedRow() {
-        withStore((store, database) -> {
+        withConfigurationStore((store, database) -> {
             store.save(source("src-a", "secret-a"));
             store.save(source("src-b", "secret-b"));
             store.save(source("src-unrelated", "secret-u"));

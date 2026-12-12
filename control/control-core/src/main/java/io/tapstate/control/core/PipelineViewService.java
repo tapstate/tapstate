@@ -94,8 +94,12 @@ public final class PipelineViewService {
     private PipelineView view(StoredResource stored) {
         PipelineResource pipeline = pipeline(stored.resource());
         PipelineStatus status = observations == null ? null : observations.findStatuses(List.of(pipeline.id())).get(pipeline.id());
-        var prefetched = prefetchPage(List.of(stored));
-        return view(stored, status, prefetched, outputResolver(prefetched));
+        var outputResources = new HashMap<String, Optional<Resource>>();
+        var outputs = outputNames == null ? null : outputNames.forArtifactPage(id -> outputResources
+                .computeIfAbsent(id, key -> artifacts.getResource(key).map(StoredResource::resource)));
+        var sources = new HashMap<String, Optional<StoredResource>>();
+        var view = representation.toView(pipeline, stored.contentHash(), sourceSummaries(pipeline, sources), status);
+        return outputs == null ? view : view.withOutputTargets(outputs.apply(pipeline));
     }
 
     private PipelineView view(StoredResource stored, PipelineStatus status, PrefetchedPage prefetched,
@@ -174,18 +178,30 @@ public final class PipelineViewService {
                 || (serve instanceof ServeBlock.Inline inline && inline.sync() != null && !inline.sync().isEmpty());
     }
 
+    private List<PipelineSourceSummary> sourceSummaries(PipelineResource pipeline, Map<String, Optional<StoredResource>> sources) {
+        List<PipelineSourceSummary> summaries = new ArrayList<>(pipeline.sources().size());
+        for (SourceRef sourceRef : pipeline.sources()) {
+            String sourceId = sourceRef.id();
+            StoredResource stored = sources.computeIfAbsent(sourceId, id -> artifacts.getResource("source", id)).orElse(null);
+            summaries.add(sourceSummary(sourceId, stored));
+        }
+        return List.copyOf(summaries);
+    }
+
     private List<PipelineSourceSummary> sourceSummaries(PipelineResource pipeline, PrefetchedPage prefetched) {
         List<PipelineSourceSummary> summaries = new ArrayList<>(pipeline.sources().size());
         for (SourceRef sourceRef : pipeline.sources()) {
             String sourceId = sourceRef.id();
-            StoredResource stored = prefetched.byId().get(sourceId);
-            if (stored == null || !(stored.resource() instanceof SourceResource source)) {
-                summaries.add(PipelineSourceSummary.unresolved(sourceId));
-                continue;
-            }
-            summaries.add(new PipelineSourceSummary(source.id(), source.metadata(), source.connector()));
+            summaries.add(sourceSummary(sourceId, prefetched.byId().get(sourceId)));
         }
         return List.copyOf(summaries);
+    }
+
+    private PipelineSourceSummary sourceSummary(String sourceId, StoredResource stored) {
+        if (stored == null || !(stored.resource() instanceof SourceResource source)) {
+            return PipelineSourceSummary.unresolved(sourceId);
+        }
+        return new PipelineSourceSummary(source.id(), source.metadata(), source.connector());
     }
 
     private record PrefetchedPage(

@@ -210,11 +210,10 @@ final class MongoCacheSchemaStore implements SchemaStore {
             for (var entry : slice) {
                 String id = entry.getKey();
                 String generation = entry.getValue().getString(GENERATION);
-                branches.add(new Document("_id", ownedKeys(id)).append(GENERATION, generation));
-                branches.add(new Document("_id", keyRange("." + id)).append(GENERATION, generation));
+                branches.add(new Document("_id", keyRange(id + "." + generation)).append(GENERATION, generation));
+                branches.add(new Document("_id", keyRange("." + id + "." + generation)).append(GENERATION, generation));
             }
-            try (var cursor = rows.find(session, scoped(new Document("$or", branches)))
-                    .sort(generationOrder()).iterator()) {
+            try (var cursor = rows.find(session, scoped(new Document("$or", branches))).iterator()) {
                 while (cursor.hasNext()) {
                     Document row = cursor.next();
                     String owner = ownerIdOfTableRow(row);
@@ -224,7 +223,19 @@ final class MongoCacheSchemaStore implements SchemaStore {
                 }
             }
         }
+        rowsById.forEach(MongoCacheSchemaStore::sortGenerationRows);
         return rowsById;
+    }
+
+    private static void sortGenerationRows(String id, List<Document> tableRows) {
+        for (Document row : tableRows) {
+            if (!(row.get("order") instanceof Integer)) throw unreadable(id);
+            Object evidence = row.get("evidenceVersion");
+            if (evidence != null && !(evidence instanceof Integer)) throw unreadable(id);
+        }
+        tableRows.sort(java.util.Comparator.<Document>comparingInt(row -> row.getInteger("order"))
+                .thenComparing(row -> row.getInteger("evidenceVersion"),
+                        java.util.Comparator.nullsLast(java.util.Comparator.reverseOrder())));
     }
 
     private static String ownerIdOfTableRow(Document row) {
