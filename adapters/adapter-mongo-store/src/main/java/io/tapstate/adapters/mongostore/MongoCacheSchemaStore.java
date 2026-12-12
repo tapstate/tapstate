@@ -219,8 +219,8 @@ final class MongoCacheSchemaStore implements SchemaStore {
             for (var entry : slice) {
                 String id = entry.getKey();
                 String generation = entry.getValue().getString(GENERATION);
-                branches.add(new Document("_id", keyRange(id + "." + generation)).append(GENERATION, generation));
-                branches.add(new Document("_id", keyRange("." + id + "." + generation)).append(GENERATION, generation));
+                branches.add(new Document("_id", ownedKeys(id)).append(GENERATION, generation));
+                branches.add(new Document("_id", keyRange("." + id)).append(GENERATION, generation));
             }
             try (var cursor = rows.find(session, scoped(new Document("$or", branches))).iterator()) {
                 while (cursor.hasNext()) {

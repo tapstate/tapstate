@@ -5543,21 +5543,37 @@ final class StoreBackedDagSource implements DagSource {
             @Override public void saveAll(List<Resource> artifacts) { throw new UnsupportedOperationException(); }
         };
         var models = new HashMap<SourceResource, Optional<SourceModel>>();
-        var prefetchedSchemas = new java.util.concurrent.atomic.AtomicReference<Map<String, io.tapstate.spi.store.DiscoveredSourceModel>>();
+        var prefetchedSchemas = new java.util.concurrent.atomic.AtomicReference<
+                Optional<Map<String, io.tapstate.spi.store.DiscoveredSourceModel>>>();
         var captured = new StoreBackedDagSource(storePort, sinkWriterBinder, nestSettings, storeReachability,
                 sourcePlacement, catalogArtifacts, requireMarkedStore, members, parallelismBudget, modelRecords,
                 source -> models.computeIfAbsent(source, value -> {
-                    if (schemaSourceIds != null && schemaSourceIds.contains(value.id())) {
-                        Map<String, io.tapstate.spi.store.DiscoveredSourceModel> loaded = prefetchedSchemas.get();
+                    if (schemaSourceIds.contains(value.id())) {
+                        var loaded = prefetchedSchemas.get();
                         if (loaded == null) {
-                            loaded = storePort.schemas().getAll(schemaSourceIds);
+                            loaded = readCatalogSchemas(schemaSourceIds);
                             prefetchedSchemas.set(loaded);
                         }
-                        return Optional.ofNullable(SourceDiscovery.matched(Optional.ofNullable(loaded.get(value.id())), value));
+                        if (loaded.isPresent()) {
+                            var model = Optional.ofNullable(loaded.orElseThrow().get(value.id()));
+                            return Optional.ofNullable(SourceDiscovery.matched(model, value));
+                        }
                     }
                     return Optional.ofNullable(modelInputs.apply(null, value));
                 }).orElse(null));
         return definition -> captured.outputNameDetails(definition, resources);
+    }
+
+    private Optional<Map<String, io.tapstate.spi.store.DiscoveredSourceModel>> readCatalogSchemas(Set<String> ids) {
+        try {
+            return Optional.of(storePort.schemas().getAll(ids));
+        } catch (TapstateException failure) {
+            if (failure.code() != IoError.DOCUMENT_UNREADABLE && failure.code() != IoError.SCHEMA_READ_CONTENTION) {
+                throw failure;
+            }
+            // The original point path attributes an unreadable discovery to its own source.
+            return Optional.empty();
+        }
     }
 
     record CdcStartInput(CdcUnwindRequirements.Subject requirement, String table, SourceCaptureResolution selection,

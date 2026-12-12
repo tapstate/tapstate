@@ -160,11 +160,32 @@ class PipelineViewServiceTest {
                 .as("1st hop: sources + serves; 2nd hop: shared_sink source")
                 .isEqualTo(3);
         assertThat(store.getCalls)
-                .as("only the genuinely missing source falls back to point lookup during output resolution")
-                .isEqualTo(1);
+                .as("only the missing source falls back to typed and generic point lookups")
+                .isEqualTo(2);
         assertThat(capturedSources).containsExactlyInAnyOrder("src_0", "src_1", "src_2", "src_3");
         assertThat(listed.stream().filter(v -> v.id().equals("pipe_missing")).findFirst().orElseThrow()
                 .sources().getFirst().resolved()).isFalse();
+    }
+
+    @Test
+    void artifactPagesResolveSourceAliasesFoundByTypedPointReads() {
+        var store = new ReadOnlyArtifactStore();
+        store.seed(source("canonical_src", "Canonical", "mysql"));
+        store.seed(source("peer_src", "Peer", "mysql"));
+        store.pointAliases.put("legacy_src", "canonical_src");
+        store.seed(pipeline("a", List.of("legacy_src")));
+        store.seed(pipeline("b", List.of("peer_src")));
+        var service = new PipelineViewService(
+                new ArtifactQueryService(store), new PipelineRepresentation(), null, null);
+
+        var detail = service.get("a").sources();
+        assertThat(detail).singleElement().satisfies(summary -> {
+            assertThat(summary.resolved()).isTrue();
+            assertThat(summary.id()).isEqualTo("legacy_src");
+            assertThat(summary.metadata().description()).isEqualTo("Canonical");
+        });
+        assertThat(service.list(0, 1).getFirst().sources()).isEqualTo(detail);
+        assertThat(service.list(0, 2).getFirst().sources()).isEqualTo(detail);
     }
 
     @Test
@@ -483,6 +504,7 @@ class PipelineViewServiceTest {
     private static final class ReadOnlyArtifactStore implements ArtifactStore {
 
         private final Map<String, Resource> resources = new LinkedHashMap<>();
+        private final Map<String, String> pointAliases = new LinkedHashMap<>();
         private final List<StoredArtifactRecord> unreadable = new ArrayList<>();
 
         void seed(Resource resource) {
@@ -521,7 +543,7 @@ class PipelineViewServiceTest {
         @Override
         public Optional<Resource> get(String id) {
             getCalls++;
-            return Optional.ofNullable(resources.get(id));
+            return Optional.ofNullable(resources.get(pointAliases.getOrDefault(id, id)));
         }
 
         private int getCalls;
@@ -535,7 +557,8 @@ class PipelineViewServiceTest {
                 Resource resource = resources.get(id);
                 if (resource != null && kind.equals(resource.kind())) found.add(resource);
             }
-            return new ReadableInventory(found, Optional.empty());
+            return new ReadableInventory(found, Optional.empty(), Optional.empty(),
+                    found.stream().map(Resource::id).collect(java.util.stream.Collectors.toUnmodifiableSet()));
         }
 
         @Override

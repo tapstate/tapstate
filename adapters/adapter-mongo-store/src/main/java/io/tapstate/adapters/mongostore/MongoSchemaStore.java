@@ -275,7 +275,7 @@ public final class MongoSchemaStore implements SchemaStore {
             Document before = entry.getValue();
             Document after = verified.get(id);
             if (after != null && Objects.equals(before.get(GENERATION), after.get(GENERATION))) {
-                List<Document> tables = tablesById.getOrDefault(id, List.of());
+                List<Document> tables = tablesById.computeIfAbsent(id, ignored -> new ArrayList<>());
                 tables.sort(Comparator.comparingInt(table -> order(table, id)));
                 result.put(id, toDiscovered(before, tables));
             } else {

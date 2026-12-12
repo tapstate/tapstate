@@ -7,10 +7,12 @@ import io.tapstate.core.model.Resource;
 import io.tapstate.core.model.ServeBlock;
 import io.tapstate.core.model.SourceRef;
 import io.tapstate.core.model.SourceResource;
+import io.tapstate.spi.store.IoError;
 
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -65,9 +67,22 @@ public final class PipelineViewService {
         var page = matching.subList(offset, end);
         var statuses = observations == null ? Map.<String, PipelineStatus>of()
                 : observations.findStatuses(page.stream().map(stored -> stored.resource().id()).toList());
-        var prefetched = prefetchPage(page);
+        PrefetchedPage prefetched;
+        try {
+            prefetched = prefetchPage(page);
+        } catch (TapstateException failure) {
+            if (failure.code() != IoError.DOCUMENT_UNREADABLE) throw failure;
+            // Replay through the original read boundaries so an output-only failure stays on its row.
+            return renderPage(page, statuses, sourceLookup(Map.of()), pointOutputResolver());
+        }
         var outputs = outputResolver(prefetched);
-        return page.stream().map(stored -> view(stored, statuses.get(stored.resource().id()), prefetched, outputs)).toList();
+        return renderPage(page, statuses, sourceLookup(prefetched.byId()), outputs);
+    }
+
+    private List<PipelineView> renderPage(List<StoredResource> page, Map<String, PipelineStatus> statuses,
+            java.util.function.Function<String, StoredResource> sources,
+            java.util.function.Function<PipelineResource, PipelineOutputNames.Result> outputs) {
+        return page.stream().map(stored -> view(stored, statuses.get(stored.resource().id()), sources, outputs)).toList();
     }
 
     /** Returns the typed Pipeline view when the id resolves to a stored Pipeline. */
@@ -94,18 +109,31 @@ public final class PipelineViewService {
     private PipelineView view(StoredResource stored) {
         PipelineResource pipeline = pipeline(stored.resource());
         PipelineStatus status = observations == null ? null : observations.findStatuses(List.of(pipeline.id())).get(pipeline.id());
-        var outputResources = new HashMap<String, Optional<Resource>>();
-        var outputs = outputNames == null ? null : outputNames.forArtifactPage(id -> outputResources
-                .computeIfAbsent(id, key -> artifacts.getResource(key).map(StoredResource::resource)));
-        var sources = new HashMap<String, Optional<StoredResource>>();
-        var view = representation.toView(pipeline, stored.contentHash(), sourceSummaries(pipeline, sources), status);
-        return outputs == null ? view : view.withOutputTargets(outputs.apply(pipeline));
+        return view(stored, status, sourceLookup(Map.of()), pointOutputResolver());
     }
 
-    private PipelineView view(StoredResource stored, PipelineStatus status, PrefetchedPage prefetched,
+    private java.util.function.Function<PipelineResource, PipelineOutputNames.Result> pointOutputResolver() {
+        if (outputNames == null) return null;
+        var outputResources = new HashMap<String, Optional<Resource>>();
+        return outputNames.forArtifactPage(id -> outputResources
+                .computeIfAbsent(id, key -> artifacts.getResource(key).map(StoredResource::resource)));
+    }
+
+    private java.util.function.Function<String, StoredResource> sourceLookup(Map<String, StoredResource> prefetched) {
+        var fallback = new HashMap<String, Optional<StoredResource>>();
+        return id -> {
+            StoredResource hit = prefetched.get(id);
+            if (hit != null && hit.resource() instanceof SourceResource) return hit;
+            // A typed point read can find aliases under a historical collection collation.
+            return fallback.computeIfAbsent(id, key -> artifacts.getResource("source", key)).orElse(null);
+        };
+    }
+
+    private PipelineView view(StoredResource stored, PipelineStatus status,
+            java.util.function.Function<String, StoredResource> sources,
             java.util.function.Function<PipelineResource, PipelineOutputNames.Result> outputs) {
         PipelineResource pipeline = pipeline(stored.resource());
-        var view = representation.toView(pipeline, stored.contentHash(), sourceSummaries(pipeline, prefetched), status);
+        var view = representation.toView(pipeline, stored.contentHash(), sourceSummaries(pipeline, sources), status);
         return outputs == null ? view : view.withOutputTargets(outputs.apply(pipeline));
     }
 
@@ -113,8 +141,7 @@ public final class PipelineViewService {
         if (outputNames == null) return null;
         var fallback = new HashMap<String, Optional<Resource>>();
         return outputNames.forArtifactPage(id -> {
-            StoredResource hit = prefetched.byId().get(id);
-            if (hit != null) return Optional.of(hit.resource());
+            if (prefetched.exactLookupIds().contains(id)) return Optional.of(prefetched.byId().get(id).resource());
             return fallback.computeIfAbsent(id, key -> artifacts.getResource(key).map(StoredResource::resource));
         }, prefetched.schemaSourceIds(), prefetched.managedDefaultSourceId());
     }
@@ -127,13 +154,14 @@ public final class PipelineViewService {
         }
         var byId = new LinkedHashMap<String, StoredResource>();
         var queriedByKind = new HashMap<String, Set<String>>();
-        Optional<String> managedDefault = fetchByKind(refsByKind, byId, queriedByKind);
+        var exactLookupIds = new HashSet<String>();
+        Optional<String> managedDefault = fetchByKind(refsByKind, byId, queriedByKind, exactLookupIds);
         if (outputNames != null) {
             var secondHop = collectSecondHopReferences(byId, queriedByKind);
-            Optional<String> secondDefault = fetchByKind(secondHop, byId, queriedByKind);
+            Optional<String> secondDefault = fetchByKind(secondHop, byId, queriedByKind, exactLookupIds);
             if (managedDefault.isEmpty()) managedDefault = secondDefault;
         }
-        return new PrefetchedPage(byId, schemaSourceIds, managedDefault);
+        return new PrefetchedPage(byId, exactLookupIds, schemaSourceIds, managedDefault);
     }
 
     private void collectDirectReferences(PipelineResource pipeline,
@@ -169,7 +197,7 @@ public final class PipelineViewService {
     }
 
     private Optional<String> fetchByKind(Map<String, Set<String>> refsByKind,
-            Map<String, StoredResource> byId, Map<String, Set<String>> queriedByKind) {
+            Map<String, StoredResource> byId, Map<String, Set<String>> queriedByKind, Set<String> exactLookupIds) {
         Optional<String> managedDefault = Optional.empty();
         for (var entry : refsByKind.entrySet()) {
             Set<String> ids = entry.getValue();
@@ -177,7 +205,13 @@ public final class PipelineViewService {
             var inventory = artifacts.resourceInventory(entry.getKey(), ids);
             queriedByKind.computeIfAbsent(entry.getKey(), ignored -> new LinkedHashSet<>()).addAll(ids);
             for (StoredResource loaded : inventory.resources()) {
-                byId.putIfAbsent(loaded.resource().id(), loaded);
+                String id = loaded.resource().id();
+                if (inventory.exactLookupIds().contains(id)) {
+                    byId.put(id, loaded);
+                    exactLookupIds.add(id);
+                } else {
+                    byId.putIfAbsent(id, loaded);
+                }
             }
             if (managedDefault.isEmpty() && inventory.managedDefaultSourceId().isPresent()) {
                 managedDefault = inventory.managedDefaultSourceId();
@@ -192,21 +226,12 @@ public final class PipelineViewService {
                 || (serve instanceof ServeBlock.Inline inline && inline.sync() != null && !inline.sync().isEmpty());
     }
 
-    private List<PipelineSourceSummary> sourceSummaries(PipelineResource pipeline, Map<String, Optional<StoredResource>> sources) {
+    private List<PipelineSourceSummary> sourceSummaries(PipelineResource pipeline,
+            java.util.function.Function<String, StoredResource> sources) {
         List<PipelineSourceSummary> summaries = new ArrayList<>(pipeline.sources().size());
         for (SourceRef sourceRef : pipeline.sources()) {
             String sourceId = sourceRef.id();
-            StoredResource stored = sources.computeIfAbsent(sourceId, id -> artifacts.getResource("source", id)).orElse(null);
-            summaries.add(sourceSummary(sourceId, stored));
-        }
-        return List.copyOf(summaries);
-    }
-
-    private List<PipelineSourceSummary> sourceSummaries(PipelineResource pipeline, PrefetchedPage prefetched) {
-        List<PipelineSourceSummary> summaries = new ArrayList<>(pipeline.sources().size());
-        for (SourceRef sourceRef : pipeline.sources()) {
-            String sourceId = sourceRef.id();
-            summaries.add(sourceSummary(sourceId, prefetched.byId().get(sourceId)));
+            summaries.add(sourceSummary(sourceId, sources.apply(sourceId)));
         }
         return List.copyOf(summaries);
     }
@@ -215,11 +240,12 @@ public final class PipelineViewService {
         if (stored == null || !(stored.resource() instanceof SourceResource source)) {
             return PipelineSourceSummary.unresolved(sourceId);
         }
-        return new PipelineSourceSummary(source.id(), source.metadata(), source.connector());
+        return new PipelineSourceSummary(sourceId, source.metadata(), source.connector());
     }
 
     private record PrefetchedPage(
             Map<String, StoredResource> byId,
+            Set<String> exactLookupIds,
             Set<String> schemaSourceIds,
             Optional<String> managedDefaultSourceId) { }
 

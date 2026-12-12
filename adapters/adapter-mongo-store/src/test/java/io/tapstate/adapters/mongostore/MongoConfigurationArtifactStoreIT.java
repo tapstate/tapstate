@@ -1321,6 +1321,19 @@ class MongoConfigurationArtifactStoreIT {
             assertThat(batch.exactLookupIds()).containsExactlyInAnyOrder("src-a", "src-b");
             assertThat(batch.managedDefaultSourceId()).contains("src-b");
 
+            var transforms = SystemCollections.TRANSFORM_DEFINITIONS.on(database);
+            String transformCollection = transforms.getNamespace().getCollectionName();
+            transforms.drop();
+            database.createCollection(transformCollection, new com.mongodb.client.model.CreateCollectionOptions()
+                    .collation(com.mongodb.client.model.Collation.builder().locale("en")
+                            .collationStrength(com.mongodb.client.model.CollationStrength.SECONDARY).build()));
+            transforms.insertOne(new Document("_id", "SRC-A").append("kind", "transform"));
+            var ambiguous = store.readableInventory("source", java.util.Set.of("src-a", "src-b"));
+            assertThat(ambiguous.resources()).extracting(Resource::id).containsExactlyInAnyOrder("src-a", "src-b");
+            assertThat(ambiguous.exactLookupIds()).doesNotContain("src-a");
+            assertThatThrownBy(() -> store.get("src-a")).isInstanceOfSatisfying(TapstateException.class,
+                    e -> assertThat(e.args()).containsEntry("field", "identity"));
+
             SystemCollections.SOURCES.on(database).updateOne(
                     new Document("_id", "src-a"), new Document("$set", new Document("body", "corrupted")));
             assertThatThrownBy(() -> store.readableInventory("source", java.util.Set.of("src-a", "src-b")))

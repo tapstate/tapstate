@@ -257,8 +257,10 @@ class MongoSchemaStoreIT {
                     new SourceTable("zulu", List.of(), List.of(), List.of()),
                     new SourceTable("alpha", List.of(), List.of(), List.of()))));
             var second = new DiscoveredSourceModel("conn-b", "postgres", 2L, ordersModel());
+            var empty = new DiscoveredSourceModel("conn-empty", "mysql", 3L, new SourceModel(List.of()));
             store.save(first);
             store.save(second);
+            store.save(empty);
             collection.insertOne(new Document("_id", "legacy-conn")
                     .append("modelVersion", 1)
                     .append("connectorId", "mysql")
@@ -267,9 +269,11 @@ class MongoSchemaStoreIT {
 
             assertThat(store.getAll(java.util.Set.of())).isEmpty();
             assertThat(store.getAll(java.util.Set.of("conn-b"))).containsOnly(Map.entry("conn-b", second));
-            var loaded = store.getAll(java.util.Set.of("conn-a", "conn-b", "legacy-conn", "absent-conn"));
-            assertThat(loaded).containsOnlyKeys("conn-a", "conn-b")
-                    .containsEntry("conn-b", second);
+            assertThat(store.get("conn-empty")).contains(empty);
+            var loaded = store.getAll(java.util.Set.of("conn-a", "conn-b", "conn-empty", "legacy-conn", "absent-conn"));
+            assertThat(loaded).containsOnlyKeys("conn-a", "conn-b", "conn-empty")
+                    .containsEntry("conn-b", second)
+                    .containsEntry("conn-empty", empty);
             assertThat(loaded.get("conn-a").model().tables()).extracting(SourceTable::name).containsExactly("zulu", "alpha");
         });
     }

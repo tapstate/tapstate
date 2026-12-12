@@ -1265,44 +1265,58 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
         if (ids.isEmpty() || !collections.containsKey(kind)) {
             return new ReadableInventory(List.of(), Optional.empty());
         }
-        if (ids.size() == 1) {
-            return readableInventory(kind, ids.iterator().next());
-        }
         var requested = List.copyOf(ids);
-        return StoreIo.call(() -> readInventoryBatches(kind, requested, ids));
+        return readPointSnapshot(session -> readInventoryBatches(session, kind, requested));
     }
 
-    private ReadableInventory readInventoryBatches(String kind, List<String> requested, Set<String> ids) {
-        var target = collection(kind);
+    private ReadableInventory readInventoryBatches(ClientSession session, String kind, List<String> requested) {
         var resources = new ArrayList<Resource>(requested.size());
         var exactIds = new HashSet<String>(requested.size());
         Optional<String> managed = Optional.empty();
         for (List<String> chunk : chunkIds(requested)) {
-            Optional<String> chunkDefault = collectInventoryChunk(target, kind, chunk, ids, resources, exactIds);
-            if (managed.isEmpty() && chunkDefault.isPresent()) {
-                managed = chunkDefault;
-            }
+            var inventory = readInventoryChunk(session, kind, chunk);
+            resources.addAll(inventory.resources());
+            exactIds.addAll(inventory.exactLookupIds());
+            if (managed.isEmpty()) managed = inventory.managedDefaultSourceId();
         }
         return new ReadableInventory(resources, Optional.empty(), managed, exactIds);
     }
 
-    private Optional<String> collectInventoryChunk(MongoCollection<Document> target, String kind,
-            List<String> chunk, Set<String> ids, List<Resource> resources, Set<String> exactIds) {
+    private ReadableInventory readInventoryChunk(ClientSession session, String kind, List<String> chunk) {
+        var requested = Set.copyOf(chunk);
+        var resources = new ArrayList<Resource>(chunk.size());
+        var exactIds = new HashSet<String>(chunk.size());
+        var filter = new Document("_id", new Document("$in", chunk));
         Optional<String> managed = Optional.empty();
-        try (var cursor = target.find(new Document("_id", new Document("$in", chunk))).iterator()) {
+        boolean aliasMatched = false;
+        try (var cursor = collection(kind).find(session, filter).iterator()) {
             while (cursor.hasNext()) {
                 var row = cursor.next();
                 requireKind(row, kind);
                 String id = row.getString("_id");
-                if (!ids.contains(id)) continue;
+                if (requested.contains(id)) exactIds.add(id);
+                else {
+                    aliasMatched = true;
+                    if (chunk.size() != 1) continue;
+                }
                 if (SOURCE_KIND.equals(kind) && MongoStorageBindingStore.DEFAULT_ROLE.equals(row.get(SYSTEM_ROLE))) {
                     managed = Optional.of(id);
                 }
                 resources.add(decode(row));
-                exactIds.add(id);
             }
         }
-        return managed;
+        if (aliasMatched || !exactIds.isEmpty() && anotherKindMatches(session, kind, exactIds)) exactIds.clear();
+        return new ReadableInventory(resources, Optional.empty(), managed, exactIds);
+    }
+
+    private boolean anotherKindMatches(ClientSession session, String kind, Set<String> ids) {
+        // Each collection evaluates IDs with its own collation inside the captured snapshot.
+        var filter = new Document("_id", new Document("$in", List.copyOf(ids)));
+        for (var entry : collections.entrySet()) {
+            if (entry.getKey().equals(kind)) continue;
+            if (entry.getValue().find(session, filter).projection(new Document("_id", 1)).first() != null) return true;
+        }
+        return false;
     }
 
     private static List<List<String>> chunkIds(List<String> ids) {

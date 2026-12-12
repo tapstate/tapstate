@@ -436,6 +436,20 @@ class MongoCacheSchemaStoreIT {
                 assertThat(schemaFinds).as("one envelope $in find plus one table $or find, plus single-id get").hasValue(4);
             }
 
+            String evidencedGeneration = f.envelope("source-b").getString(MongoSchemaStore.GENERATION);
+            for (String prefix : List.of("", ".")) {
+                var originalKey = prefix + "source-b." + evidencedGeneration + ".0";
+                var damagedKey = prefix + "source-b." + java.util.UUID.randomUUID() + ".0";
+                var unexpected = new Document(f.rows().find(new Document("_id", originalKey)).first());
+                unexpected.put("_id", damagedKey);
+                f.rows().insertOne(unexpected);
+                assertUnreadable(() -> f.store().get("source-b"));
+                assertUnreadable(() -> f.store().getAll(java.util.Set.of("source-a", "source-b")));
+                f.rows().deleteOne(new Document("_id", damagedKey));
+                assertThat(f.store().getAll(java.util.Set.of("source-a", "source-b")))
+                        .containsEntry("source-a", first).containsEntry("source-b", second);
+            }
+
             String gen = f.envelope("source-a").getString(MongoSchemaStore.GENERATION);
             f.rows().updateOne(new Document("_id", "source-a." + gen + ".0"),
                     new Document("$set", new Document("name", 12345)));
