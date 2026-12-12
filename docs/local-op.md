@@ -1,3 +1,9 @@
+---
+status: engineering-draft
+publication: handoff
+target: https://tapstate.dev/docs/local-op
+---
+
 # Run a single OP node locally
 
 From a Tapstate checkout on an Apple Silicon Mac, start Docker Desktop and have
