@@ -190,7 +190,9 @@ class PipelineOutcomeReceiptsTest {
         var failed = new CheckpointDoc("orders", StateJson.of(PipelineState.FAILED), 8, at);
         var laterFailure = new CheckpointDoc("orders", StateJson.of(PipelineState.FAILED), 10, at.plusSeconds(1));
         String timeout = ConnectorErrorDefinitions.READ_TIMEOUT.code();
-        var attempt = PipelineRunAttempt.started(at.minusSeconds(3), null);
+        String analyticsUserId = "a".repeat(64);
+        var attempt = PipelineRunAttempt.started(at.minusSeconds(3), null,
+                PipelineRunAttempt.Dimensions.EMPTY, analyticsUserId);
         when(cache.pipelineTerminalAnalytics(eq(scope), eq(failed), any()))
                 .thenReturn(Optional.of(new MongoCacheDomain.PipelineTerminalAnalytics(attempt, timeout)));
         when(cache.pipelineTerminalAnalytics(eq(scope), eq(laterFailure), any())).thenReturn(Optional.empty());
@@ -204,11 +206,11 @@ class PipelineOutcomeReceiptsTest {
             assertThat(payload.getValue().get()).containsExactlyInAnyOrderEntriesOf(Map.of(
                     "error_code", timeout, "error_category", "timeout", "failure_stage", "source_read",
                     "operation_id", attempt.operationId().toString(), "attempt_id", attempt.attemptId().toString(),
-                    "retry_count", 0, "duration_ms", 3000L));
-            verify(sender).task(eq("task_run_start"), eq(attempt), eq(attempt.startedAt()), payload.capture(), any());
+                    "retry_count", 0, "duration_ms", 3000L, "analytics_user_id", analyticsUserId));
+            verify(sender).task(eq("pipeline_run_start"), eq(attempt), eq(attempt.startedAt()), payload.capture(), any());
             assertThat(payload.getValue().get()).containsExactlyInAnyOrderEntriesOf(Map.of(
                     "operation_id", attempt.operationId().toString(), "attempt_id", attempt.attemptId().toString(),
-                    "retry_count", 0));
+                    "retry_count", 0, "analytics_user_id", analyticsUserId));
 
             replay.getValue().accept(laterFailure);
             verify(sender).pipeline(eq("task_run_failed"), eq(scope), eq(10L), eq(at.plusSeconds(1)), payload.capture(), any());
@@ -239,8 +241,8 @@ class PipelineOutcomeReceiptsTest {
         receipts.start(scope, retry, () -> CloudProductOutcomes.taskAttempt(retry, Map.of(), null));
         receipts.start(scope, retry, Map::of);
         ArgumentCaptor<Supplier<Map<String, Object>>> parameters = ArgumentCaptor.captor();
-        verify(sender).task(eq("task_run_start"), eq(first), eq(first.startedAt()), any(), any());
-        verify(sender).task(eq("task_run_start"), eq(retry), eq(retry.startedAt()), parameters.capture(), any());
+        verify(sender).task(eq("pipeline_run_start"), eq(first), eq(first.startedAt()), any(), any());
+        verify(sender).task(eq("pipeline_run_start"), eq(retry), eq(retry.startedAt()), parameters.capture(), any());
         assertThat(parameters.getValue().get()).containsAllEntriesOf(Map.of(
                 "source_type", "mongodb", "connector_type", "mongodb-atlas", "pipeline_type", "view",
                 "retry_count", 1, "operation_id", first.operationId().toString()));
@@ -321,11 +323,11 @@ class PipelineOutcomeReceiptsTest {
         receipts.retain(java.util.Set.of("orders"));
         assertThat(delivered).filteredOn(value -> first.attemptId().toString().equals(value.get("attempt_id")))
                 .hasSize(2).allSatisfy(value -> assertThat(value).containsEntry("retry_count", 0));
-        verify(sender, times(2)).task(eq("task_run_start"), eq(first), eq(at), any(), any());
+        verify(sender, times(2)).task(eq("pipeline_run_start"), eq(first), eq(at), any(), any());
         verify(sender, times(2)).task(eq("task_run_failed"), eq(first), eq(at), any(), any());
         now.set(at.plusSeconds(60));
         receipts.retain(java.util.Set.of("orders"));
-        verify(sender, times(2)).task(eq("task_run_start"), eq(first), eq(at), any(), any());
+        verify(sender, times(2)).task(eq("pipeline_run_start"), eq(first), eq(at), any(), any());
         verify(sender, times(2)).task(eq("task_run_failed"), eq(first), eq(at), any(), any());
     }
 

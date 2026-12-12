@@ -41,7 +41,7 @@ final class PipelineOutcomeReceipts {
 
     void start(PipelineIntentScope scope, PipelineRunAttempt attempt, Supplier<Map<String, Object>> parameters) {
         var history = history(scope);
-        if (history != null) history.task("task_run_start", attempt, attempt.startedAt(), parameters);
+        if (history != null) history.task("pipeline_run_start", attempt, attempt.startedAt(), parameters);
     }
 
     void rejectedStart(PipelineIntentScope scope, PipelineRunAttempt attempt, Instant at, Supplier<Map<String, Object>> parameters) {

@@ -79,11 +79,11 @@ public final class PipelineLifecycleService {
     }
 
     DesiredState start(String principal, String pipelineId, String expectedContentHash,
-            Map<String, Object> detail, Startable checked, StartPlan plan) {
+            Map<String, Object> detail, Startable checked, StartPlan plan, String analyticsUserId) {
         Objects.requireNonNull(expectedContentHash, "expectedContentHash");
         return apply(principal, pipelineId, LifecycleVerb.START, false, expectedContentHash, detail,
                 checked.intent().scope().isPresent() && expectedContentHash.equals(checked.artifact().contentHash())
-                        ? checked : null, plan);
+                        ? checked : null, plan, analyticsUserId);
     }
 
     /**
@@ -187,11 +187,12 @@ public final class PipelineLifecycleService {
 
     private DesiredState apply(String principal, String pipelineId, LifecycleVerb verb, boolean purgeState,
             String expectedContentHash, Map<String, Object> detail) {
-        return apply(principal, pipelineId, verb, purgeState, expectedContentHash, detail, null, null);
+        return apply(principal, pipelineId, verb, purgeState, expectedContentHash, detail, null, null, null);
     }
 
     private DesiredState apply(String principal, String pipelineId, LifecycleVerb verb, boolean purgeState,
-            String expectedContentHash, Map<String, Object> detail, Startable checked, StartPlan plan) {
+            String expectedContentHash, Map<String, Object> detail, Startable checked, StartPlan plan,
+            String analyticsUserId) {
         Objects.requireNonNull(principal, "principal");
         Objects.requireNonNull(pipelineId, "pipelineId");
 
@@ -210,7 +211,7 @@ public final class PipelineLifecycleService {
         DesiredState next = nextIntent(pipelineId, verb, purgeState, latestArtifact, observed);
         return auditGate.dispatch(OPERATIONS.get(verb),
                 new AuditContext(principal, pipelineId, expectedContentHash, detail),
-                () -> saveIntent(next, verb, expectedContentHash, checked, plan, observed));
+                () -> saveIntent(next, verb, expectedContentHash, checked, plan, observed, analyticsUserId));
     }
 
     private record ObservedIntent(Optional<DesiredState> prior, Optional<CheckpointDoc> checkpoint,
@@ -335,11 +336,12 @@ public final class PipelineLifecycleService {
     private record RunRevision(String revision, String assemblyRevision, boolean reassemble) { }
 
     private DesiredState saveIntent(DesiredState next, LifecycleVerb verb, String expectedContentHash, Startable checked, StartPlan plan,
-            ObservedIntent observed) {
+            ObservedIntent observed, String analyticsUserId) {
         var preparation = checked == null || plan == null
                 ? Optional.<DesiredStore.StartPreparation>empty() : plan.preparation().get();
+        var startIntent = checked == null ? null : checked.intent().withAnalyticsUser(analyticsUserId);
         if (checked != null && preparation.isPresent()
-                && desired.commitRetainedStart(next, checked.intent(), preparation.orElseThrow())) {
+                && desired.commitRetainedStart(next, startIntent, preparation.orElseThrow())) {
             return next;
         }
         // Asked again at the last moment for a start held to a definition: the definition could
@@ -360,10 +362,14 @@ public final class PipelineLifecycleService {
             return next;
         }
         if (checked == null) {
-            if (verb == LifecycleVerb.START) desired.saveExplicitStart(next);
-            else desired.save(next);
+            if (verb == LifecycleVerb.START) {
+                if (analyticsUserId == null) desired.saveExplicitStart(next);
+                else desired.saveExplicitStart(next, analyticsUserId);
+            } else {
+                desired.save(next);
+            }
         } else {
-            desired.saveStart(next, checked.intent(), preparation);
+            desired.saveStart(next, startIntent, preparation);
         }
         return next;
     }

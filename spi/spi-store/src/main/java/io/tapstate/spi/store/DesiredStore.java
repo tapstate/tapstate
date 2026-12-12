@@ -28,10 +28,23 @@ public interface DesiredStore {
         save(desired);
     }
 
+    default void saveExplicitStart(DesiredState desired, String analyticsUserId) {
+        saveExplicitStart(desired);
+    }
+
     /** Returns the current desired intent for a pipeline, or empty if none is set. */
     Optional<DesiredState> read(String pipelineId);
 
-    record StartIntent(Optional<DesiredState> desired, Optional<PipelineIntentScope> scope, long revision) {}
+    record StartIntent(Optional<DesiredState> desired, Optional<PipelineIntentScope> scope, long revision,
+            String analyticsUserId) {
+        public StartIntent(Optional<DesiredState> desired, Optional<PipelineIntentScope> scope, long revision) {
+            this(desired, scope, revision, null);
+        }
+
+        public StartIntent withAnalyticsUser(String userId) {
+            return new StartIntent(desired, scope, revision, userId);
+        }
+    }
     record ClearingStopIntent(StartIntent original, boolean prepared) {}
     record StartPreparation(PipelineIntentScope scope, PipelinePreparationInputs inputs, PipelineRunAttempt.Dimensions dimensions) {
         public StartPreparation(PipelineIntentScope scope, PipelinePreparationInputs inputs) {

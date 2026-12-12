@@ -1202,7 +1202,8 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
                 : MongoPipelineRunAttempt.attach(mapping, decode(current)).runAttempt();
         if (analytics.startingAt() != null) {
             boolean retry = previous != null && (previous.stoppedAfterFailure() || startFailure(current).isPresent());
-            return PipelineRunAttempt.started(analytics.startingAt(), retry ? previous : null, analytics.dimensions());
+            return PipelineRunAttempt.started(analytics.startingAt(), retry ? previous : null,
+                    analytics.dimensions(), analytics.analyticsUserId());
         }
         if (desired.targetState() == PipelineState.STOPPED && previous != null) {
             return analytics.stoppedAfterFailure() || startFailure(current).isPresent() ? previous.afterFailedStop() : null;

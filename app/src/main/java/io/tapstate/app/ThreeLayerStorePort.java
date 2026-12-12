@@ -447,7 +447,10 @@ final class ThreeLayerStorePort implements StorePort {
             saveUncaptured(desired, PipelineIntentStore.RunAnalytics.NONE);
         }
         @Override public void saveExplicitStart(DesiredState desired) {
-            saveUncaptured(desired, startAnalytics(Optional.empty()));
+            saveUncaptured(desired, startAnalytics(Optional.empty(), null));
+        }
+        @Override public void saveExplicitStart(DesiredState desired, String analyticsUserId) {
+            saveUncaptured(desired, startAnalytics(Optional.empty(), analyticsUserId));
         }
         private void saveUncaptured(DesiredState desired, PipelineIntentStore.RunAnalytics analytics) {
             var original = scope(desired.pipelineId());
@@ -552,7 +555,7 @@ final class ThreeLayerStorePort implements StorePort {
             return switch (configuration.commitRetainedStart(scope, original.revision(), desired, captured.inputs(),
                     ThreeLayerStorePort.this::active,
                     () -> bound.cache().verifyRetainedTableSelection(scope, captured.inputs(), ThreeLayerStorePort.this::active),
-                    startAnalytics(Optional.of(captured)))) {
+                    startAnalytics(Optional.of(captured), original.analyticsUserId()))) {
                 case SAVED -> true;
                 case FALLBACK -> false;
                 case VERSION_CONFLICT -> throw new TapstateException(io.tapstate.control.core.PipelineError.VERSION_CONFLICT,
@@ -574,10 +577,12 @@ final class ThreeLayerStorePort implements StorePort {
             if (defersStart(desired, original, captured)) {
                 var inputs = captured.orElseThrow();
                 if (!scope.equals(inputs.scope()) || !configuration.intents().guardedBy(ThreeLayerStorePort.this::active)
-                        .compareAndSetStart(scope, original.revision(), desired, inputs.inputs(), startAnalytics(captured))) throw refused();
+                        .compareAndSetStart(scope, original.revision(), desired, inputs.inputs(),
+                                startAnalytics(captured, original.analyticsUserId()))) throw refused();
                 return;
             }
-            submit(desired, scope, original.desired(), original.revision(), captured, true, startAnalytics(captured));
+            submit(desired, scope, original.desired(), original.revision(), captured, true,
+                    startAnalytics(captured, original.analyticsUserId()));
         }
         private void submit(DesiredState desired, PipelineIntentScope original, Optional<DesiredState> previous,
                 long revision, Optional<StartPreparation> captured, boolean explicitStart,
@@ -623,9 +628,9 @@ final class ThreeLayerStorePort implements StorePort {
             return writesBindings ? intents.compareAndSetExplicitStart(original, revision, desired, analytics)
                     : intents.compareAndSet(original, revision, desired, analytics);
         }
-        private PipelineIntentStore.RunAnalytics startAnalytics(Optional<StartPreparation> captured) {
+        private PipelineIntentStore.RunAnalytics startAnalytics(Optional<StartPreparation> captured, String analyticsUserId) {
             return trackRunAttempts ? new PipelineIntentStore.RunAnalytics(Instant.now(), false,
-                    captured.map(StartPreparation::dimensions).orElse(PipelineRunAttempt.Dimensions.EMPTY))
+                    captured.map(StartPreparation::dimensions).orElse(PipelineRunAttempt.Dimensions.EMPTY), analyticsUserId)
                     : PipelineIntentStore.RunAnalytics.NONE;
         }
         @Override public Optional<DesiredState> read(String pipeline) {

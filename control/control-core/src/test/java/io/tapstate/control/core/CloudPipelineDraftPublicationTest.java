@@ -5,6 +5,7 @@ import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.dsl.DslParser;
 import io.tapstate.core.model.Metadata;
 import io.tapstate.core.model.PipelineResource;
+import io.tapstate.core.model.ReadMode;
 import io.tapstate.core.model.Resource;
 import io.tapstate.core.model.canonical.CanonicalHash;
 import io.tapstate.core.model.canonical.CanonicalWriter;
@@ -52,6 +53,30 @@ class CloudPipelineDraftPublicationTest {
         assertThat(fixture.artifacts.scans).as("preview must not hydrate the entire workspace").isZero();
         assertThat(fixture.artifacts.sliceReads).isEqualTo(1);
         assertThat(fixture.drafts.lastPublication).isNull();
+    }
+
+    @Test
+    void snapshotSourceDraftPreviewsAndPublishesABoundedPipeline() {
+        var fixture = new Fixture(true, PipelineDraft.Mode.WIZARD);
+        fixture.artifacts.useSlice = true;
+        assertThat(fixture.service.preview("orders", 1).settings()).isNull();
+        fixture.artifacts.save(new DslParser().parse("""
+                version: tapstate/v1
+                kind: source
+                id: mongo_input
+                connector: mongodb
+                config: { uri: "mongodb://localhost:27017/input" }
+                mode: snapshot
+                tables: [orders]
+                """));
+
+        var preview = fixture.service.preview("orders", 1);
+        assertThat(preview.settings()).isNotNull();
+        assertThat(preview.settings().readMode()).isEqualTo(ReadMode.SNAPSHOT_ONLY);
+        var published = fixture.service.publish("orders", 1, null, OWNER);
+        assertThat(published.published()).isTrue();
+        assertThat(published.artifact().settings()).isEqualTo(preview.settings());
+        fixture.assertPublished(published);
     }
 
     @Test
