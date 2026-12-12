@@ -103,9 +103,17 @@ class MaintenanceSelectionTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "v0.9.0 is stale; use v0.9.1"):
             RESOLVE("v0.9.0")
 
-    def test_latest_line_and_oldest_unsupported_tag_are_refused(self):
-        with self.assertRaisesRegex(ValueError, "older minor line"):
-            RESOLVE("v0.10.0")
+    def test_current_minor_patch_uses_the_same_maintenance_checks(self):
+        self.responses[(TAPSTATE, "releases?per_page=100")] = [[release(BASE), release("v0.9.0")]]
+        version, sources = RESOLVE(BASE)
+        self.assertEqual(version, "0.9.2")
+        self.assertEqual(sources["source"][1:], ("maintenance/0.9", COMMITS[TAPSTATE][1]))
+        self.assertEqual({repo for repo, _ in self.checks}, {TAPSTATE, WEB, SKILLS})
+
+    def test_previous_major_and_unsupported_baseline_are_refused(self):
+        self.responses[(TAPSTATE, "releases?per_page=100")].append([release("v1.0.0")])
+        with self.assertRaisesRegex(ValueError, "current major"):
+            RESOLVE(BASE)
         with self.assertRaisesRegex(ValueError, "at or above v0.9.0"):
             RESOLVE("v0.8.0")
 

@@ -205,6 +205,7 @@ has   "Cloud notification tooling follows the workflow revision" cloud-ghcr 'ref
 has   "Cloud notification tooling is checked out separately" cloud-ghcr 'path: cloud-release-tooling'
 has   "Cloud notification checkout selects only its helper" cloud-ghcr 'sparse-checkout: scripts/notify-cloud-release[.]mjs'
 has   "Cloud registration excludes older release lines" cloud-ghcr "if: needs.version.outputs.is_latest == 'true'"
+has   "Cloud registration records the selected source branch" cloud-ghcr '^          RELEASE_BRANCH:.*needs[.]version[.]outputs[.]source_branch'
 has   "Cloud registration sends the publisher's immutable image" cloud-ghcr 'CLOUD_IMAGE:.*steps[.]image[.]outputs[.]image'
 has   "Cloud registration sends the checked image digest" cloud-ghcr 'CLOUD_IMAGE_DIGEST:.*needs[.]release-images[.]outputs[.]cloud_digest'
 has   "Cloud determines Bedrock support from the checked Boot JAR" cloud-image 'BOOT-INF/classes/io/tapstate/app/ManagedAiConfiguration[.]class'
@@ -339,10 +340,14 @@ has "and refuses a branch that exists"    version 'already exists'
 
 # The Nightly verdict precedes the production builds, which still verify their own assets.
 has "the pin checks required CI against the exact source SHA" version 'checks-on-commit[.]sh'
-has "only the latest line uses the optional main CI check" version "if: inputs[.]check-main-ci && inputs[.]maintenance-tag == ''"
+has "only mainline releases use the optional main CI check" version "if: inputs[.]check-main-ci && inputs[.]maintenance-tag == ''"
 hasnt "the release gates temporarily omit required main CI lookups" gates 'checks-on-commit[.]sh|\-\-from-ruleset|required CI green'
 has "the Nightly gate follows the short pin job" nightly '^    needs: version$'
 has "the release derives maintenance sources from the base tag" version 'release-maintenance[.]py'
+hasnt "maintenance candidates may be the latest version" version 'grep.*is_latest=false'
+has "maintenance dispatch requires explicit satellite SHAs during pinning" version "REQUIRE_PINNED_SHA:.*inputs[.]maintenance-tag != ''"
+has "maintenance dispatch requires explicit satellite SHAs during publication" satellites "REQUIRE_PINNED_SHA:.*inputs[.]maintenance-tag != ''"
+has "satellite Latest follows the computed version" satellites 'RELEASE_IS_LATEST:.*needs[.]version[.]outputs[.]is_latest'
 hasnt "the release no longer accepts a dispatch commit" version 'inputs[.]commit'
 has "the Nightly gate receives the pinned source" nightly 'SOURCE_SHA:.*needs[.]version[.]outputs[.]sha'
 has "the Nightly gate runs the dispatch-and-reuse helper" nightly 'run: python3 [.]github/scripts/release-nightly[.]py'
