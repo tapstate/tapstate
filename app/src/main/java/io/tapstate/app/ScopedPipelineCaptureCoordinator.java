@@ -866,7 +866,8 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
             if (!progress.ringDoneThrough().equals(logged.recoveryAfter())) throw refused();
             logged.recoveryAfter().forEach((table, floor) -> requireLoadWindow(source.srs.log(),
                     SrsRingbuffer.ringName(logged.run().miningChainId(), table), floor));
-            replicas.pinSnapshot(child, logged, progress, snapshots.get(child.owner()), () -> requireSession(session));
+            replicas.pinSnapshot(child, logged, progress, snapshots.get(child.owner()), () -> requireSession(session),
+                    source.srs.consumers()).ifPresent(session.replayCleanup::add);
         }
         synchronized (this) {
             requireOpening(session);
@@ -2180,6 +2181,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         PipelineCaptureBindings bindings;
         List<OperatorCoordinatePlan.SnapshotChild> nestChildren = List.of();
         final CountDownLatch nestReady = new CountDownLatch(1);
+        final Set<BooleanSupplier> replayCleanup = ConcurrentHashMap.newKeySet();
         RetainedDirectCaptures readers;
         CompletableFuture<Void> handoffFinished;
         boolean starting = true;
@@ -2697,7 +2699,23 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
     }
     private record DemandCheck(Owner owner, long revision) {}
 
+    private void retireNestEffects() {
+        List<Session> pending;
+        synchronized (this) {
+            pending = sessions.values().stream().filter(session -> !session.starting && !session.ended.get()
+                    && !session.replayCleanup.isEmpty()).toList();
+        }
+        for (var session : pending) {
+            try {
+                session.replayCleanup.removeIf(BooleanSupplier::getAsBoolean);
+            } catch (RuntimeException unavailable) {
+                LOG.debug("Could not retire confirmed Nest effects for {}", session.original.pipelineId(), unavailable);
+            }
+        }
+    }
+
     private void maintenanceTick() {
+        retireNestEffects();
         reconcileSavedSources();
         maintain();
         List<DemandCheck> due = new ArrayList<>();

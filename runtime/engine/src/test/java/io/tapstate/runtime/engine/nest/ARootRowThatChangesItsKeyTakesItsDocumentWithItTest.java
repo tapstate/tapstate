@@ -74,8 +74,9 @@ class ARootRowThatChangesItsKeyTakesItsDocumentWithItTest {
         assertThat(edges.get(OWN_ROWS).carriesDepartures()).isFalse();
     }
 
-    @Test
-    void aColdReplicaChildFollowsTheRootWithoutLosingItsBusinessFields() throws Exception {
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
+    void aReplicaChildFollowsTheRootWithoutLosingItsBusinessFields(boolean cold) throws Exception {
         var policy = row("policy_id", "P1", "customer_id", "C1", "policy_no", "PN-P1", "amount", 37);
         var rows = new NestBinding.ReplicaSnapshotRows() {
             @Override public java.util.Optional<List<NestBinding.SnapshotChild>> read(List<Envelope> roots) {
@@ -93,8 +94,10 @@ class ARootRowThatChangesItsKeyTakesItsDocumentWithItTest {
         var original = assembler().withReplicaSnapshotRows(rows);
         feed(original, OWN_ROWS, Envelope.read(1, "customer", row("customer_id", "C1"), null).withOrder(at(1)));
         var key = List.of("C1");
-        var persisted = NestStateEncoding.encode(documents.load(key));
-        documents.save(key, (RootAssembly) NestStateEncoding.decode("doc", persisted));
+        if (cold) {
+            var persisted = NestStateEncoding.encode(documents.load(key));
+            documents.save(key, (RootAssembly) NestStateEncoding.decode("doc", persisted));
+        }
         var emitted = renamed(assembler().withReplicaSnapshotRows(rows), assembler().withReplicaSnapshotRows(rows), "C1", "C2");
         assertThat(emitted).anyMatch(item -> item instanceof Envelope event && event.after() != null
                 && "C2".equals(keyOf(event)) && List.of(policy).equals(event.after().get("policies")));

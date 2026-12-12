@@ -244,7 +244,8 @@ class AQuietNestTableResumesAfterRestartIT {
             mongo.seed(input, "orders", List.of(Map.of("_id", 1, "id", 1, "customer", "seed")));
             mongo.seed(input, QUIET, List.of(
                     Map.of("_id", 20, "id", 20, "order_id", 1, "sku", "twenty"),
-                    Map.of("_id", 10, "id", 10, "order_id", 1, "sku", "ten")));
+                    Map.of("_id", 10, "id", 10, "order_id", 1, "sku", "ten"),
+                    Map.of("_id", 40, "id", 40, "order_id", 2, "sku", "before-parent")));
             sourceDb.getCollection(QUIET).createIndex(new Document("order_id", 1));
             control.registerConnector("mongodb", ConnectorJars.bytesFor("mongodb"));
             var resources = workspace(uri);
@@ -322,10 +323,19 @@ class AQuietNestTableResumesAfterRestartIT {
                 Await.until("both consumers to render the new child with their compact siblings", WAIT,
                         () -> nestedItems(mongo, target, VIEW).equals(changed) && nestedItems(mongo, target, readyView).equals(changed),
                         () -> control.failure(PIPELINE) + " " + mongo.documents(target, VIEW));
+                mongo.insert(input, "orders", List.of(Map.of("_id", 2, "id", 2, "customer", "late")));
+                for (String view : List.of(VIEW, readyView)) {
+                    Await.until("preexisting item on a new CDC parent in " + view, WAIT,
+                            () -> mongo.documents(target, view).stream().anyMatch(row -> Long.valueOf(2L).equals(row.get("id"))
+                                    && row.getList("items", Document.class, List.of()).stream()
+                                            .map(item -> item.getString("sku")).toList().equals(List.of("before-parent"))),
+                            () -> control.failure(PIPELINE) + " " + mongo.documents(target, view));
+                }
                 var consumers = SystemCollections.CACHE_SRS_CONSUMER_OFFSETS.on(cache);
                 Await.until("both consumers to durably acknowledge the child insert", WAIT,
                         () -> consumers.find().into(new java.util.ArrayList<>()).stream()
-                                .filter(row -> tableEntry(row, "ringDoneThrough").getLong("sequence") >= 0).count() == 2,
+                                .filter(row -> row.getList("ringDoneThrough", Document.class).stream()
+                                        .allMatch(table -> table.getLong("sequence") >= 0)).count() == 2,
                         () -> control.failure(PIPELINE).toString());
             } finally {
                 sourceDb.runCommand(new Document("profile", 0).append("filter", "unset"));

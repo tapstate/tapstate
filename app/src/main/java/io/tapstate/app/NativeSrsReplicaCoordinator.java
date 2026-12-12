@@ -58,15 +58,17 @@ final class NativeSrsReplicaCoordinator implements AutoCloseable {
         if (settings.compareAndSave(id, revision, true, key).isEmpty()) throw ThreeLayerStorePort.refused();
     }
 
-    void pinSnapshot(OperatorCoordinatePlan.SnapshotChild root, PipelineCaptureBindings.LoggedSource logged,
-            SrsConsumerProgress consumer, List<ScopedNestReplicaLookups.SnapshotInput> children, Runnable current) {
+    Optional<java.util.function.BooleanSupplier> pinSnapshot(OperatorCoordinatePlan.SnapshotChild root, PipelineCaptureBindings.LoggedSource logged,
+            SrsConsumerProgress consumer, List<ScopedNestReplicaLookups.SnapshotInput> children, Runnable current, SrsConsumerStore consumers) {
         var replicas = new TreeMap<String, io.tapstate.adapters.mongostore.MongoNestFullLoadStore.Replica>();
         for (var child : children) {
             replicas.put(child.replica().table(), new io.tapstate.adapters.mongostore.MongoNestFullLoadStore.Replica(
                     child.generation(), child.replica().keyVersion()));
         }
-        bound.cache().nestFullLoad(logged.run(), root.step(), root.rootTable(), current)
-                .pin(logged.captureId(), consumer, replicas);
+        var store = bound.cache().nestFullLoad(logged.run(), root.step(), root.rootTable(), current);
+        if (!store.pin(logged.captureId(), consumer, replicas)) return Optional.empty();
+        return Optional.of(() -> store.retireChanges(consumers.progress(logged.run().context())
+                .orElseThrow(ThreeLayerStorePort::refused)));
     }
 
     ScopedNestReplicaLookups.SnapshotInput prepareSnapshot(OperatorCoordinatePlan.SnapshotChild child,

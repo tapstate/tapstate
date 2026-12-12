@@ -31,14 +31,16 @@ record ScopedNestLoad(SrsConsumerRun run, String step, String owner, String root
     final class Bound implements NestBinding.SnapshotWrites {
         private final MongoNestFullLoadStore store;
         private final Runnable current;
+        private final java.util.Set<String> inherited;
 
         Bound(MongoNestFullLoadStore store, Runnable current) {
             this.store = store;
             this.current = current;
+            inherited = store.recoveryKeys(target, field);
         }
 
         private String key(Envelope row) {
-            var value = row.after().get(field);
+            var value = (row.after() == null ? row.before() : row.after()).get(field);
             if (value == null) throw ScopedSrsConsumerAccess.refused(run);
             return Base64.getEncoder().encodeToString(RowKeyV1.encode(Map.of(field, value)));
         }
@@ -64,9 +66,21 @@ record ScopedNestLoad(SrsConsumerRun run, String step, String owner, String root
                 return position != null && position.order().seq() == SourceOrder.SNAPSHOT_SEQ
                         && row.positions().values().stream().allMatch(p -> p.order().seq() == SourceOrder.SNAPSHOT_SEQ);
             }).map(this::key).toList();
-            if (keys.isEmpty()) return null;
-            store.dispatch(target, field, keys);
-            return () -> store.targetConfirmed(target, field, keys);
+            var changes = new java.util.LinkedHashMap<String, Long>();
+            if (!inherited.isEmpty()) {
+                for (var row : documents) {
+                    var at = row.positions().get(root);
+                    if (at == null || at.order().seq() < 0) continue;
+                    var key = key(row);
+                    if (inherited.contains(key)) changes.merge(key, at.order().seq(), Math::max);
+                }
+            }
+            if (keys.isEmpty() && changes.isEmpty()) return null;
+            if (!keys.isEmpty()) store.dispatch(target, field, keys);
+            return () -> {
+                if (!keys.isEmpty()) store.targetConfirmed(target, field, keys);
+                if (!changes.isEmpty()) store.changesConfirmed(target, field, changes);
+            };
         }
     }
 }

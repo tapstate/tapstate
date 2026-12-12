@@ -37,7 +37,9 @@ class MongoCacheOperatorStateStoreIT {
     private static final WorkloadOwner OWNER = new WorkloadOwner("node-a", "boot-a");
     private static final Runnable ACTIVE = () -> {};
 
-    @Test void aReplayedRootSettlesTheOldConfirmedEffectUnderTheNewClaim() {
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
+    void aReplayedRootSettlesTheOldConfirmedEffectUnderTheNewClaim(boolean deleted) {
         withFixture(f -> {
             var context = new SrsConsumerContext(new SrsConsumerKey("orders-chain", "orders", "source"), 1);
             var floors = Map.of("orders", 4L, "items", 100L);
@@ -60,12 +62,37 @@ class MongoCacheOperatorStateStoreIT {
                     floors.keySet(), WorkloadClaimFence.from(next)));
             var resumed = f.domain.nestFullLoad(replacement, "step", "orders", ACTIVE);
             resumed.pin("binding", new SrsConsumerProgress(context, 2, 3, offset, pin, null, floors), replicas);
-            long replay = resumed.register("view", "id", List.of("A"));
-            resumed.dispatch("view", "id", List.of("A"));
-            resumed.targetConfirmed("view", "id", List.of("A"));
+            var visible = List.of(deleted ? "B" : "A");
+            long replay = resumed.register("view", "id", visible);
+            resumed.dispatch("view", "id", visible);
+            resumed.targetConfirmed("view", "id", visible);
             var tables = SystemCollections.CACHE_NEST_FULL_LOAD_PROGRESS.on(f.database);
             assertThat(tables.find().first().getLong("settled")).isZero();
             resumed.stateConfirmed(replay);
+            if (deleted) {
+                assertThat(tables.find().first().getLong("settled")).isZero();
+                assertThat(resumed.recoveryKeys("view", "id")).containsExactly("A");
+                // A missing root must not fill the 128-batch in-flight window before CDC can start.
+                for (int i = 0; i < 129; i++) {
+                    var nextKeys = List.of("later-" + i);
+                    replay = resumed.register("view", "id", nextKeys);
+                    assertThat(replay).isPositive();
+                    resumed.dispatch("view", "id", nextKeys);
+                    resumed.stateConfirmed(replay);
+                    resumed.targetConfirmed("view", "id", nextKeys);
+                }
+                assertThat(tables.find().first().getLong("settled")).isZero();
+                assertThatThrownBy(() -> resumed.recoveryKeys("unrelated", "id")).isInstanceOf(TapstateException.class);
+                resumed.changesConfirmed("view", "id", Map.of("A", 5L));
+                assertThat(resumed.retireChanges(new SrsConsumerProgress(context, 2, 4, offset, pin, null, floors))).isFalse();
+                assertThat(resumed.recoveryKeys("view", "id")).containsExactly("A");
+                var nextFloor = Map.of("orders", 5L, "items", 100L);
+                var ack = new io.tapstate.core.event.ChainPosition(new io.tapstate.core.event.SourceOrder(7, 5), "delete");
+                var landed = new ConsumerOffset(context.key().consumerId(), nextFloor, ack, List.of("orders", "items"),
+                        "seam", 7, Map.of("orders", ack), ConsumerProgressKind.SRS);
+                assertThat(resumed.retireChanges(new SrsConsumerProgress(context, 2, 5, landed, pin, null, nextFloor))).isTrue();
+            }
+            assertThat(resumed.recoveryKeys("view", "id")).isEmpty();
             assertThat(tables.find().first().getLong("settled")).isEqualTo(replay);
         });
     }

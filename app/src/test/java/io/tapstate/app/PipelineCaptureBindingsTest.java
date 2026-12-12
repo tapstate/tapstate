@@ -65,6 +65,21 @@ class PipelineCaptureBindingsTest {
                 1, "items", 2, epoch, 100, 10000);
     }
 
+    @Test void snapshotHandoffDistinguishesQuietTrimmedAndMissingFirstChanges() {
+        var log = org.mockito.Mockito.mock(SrsLogStore.class);
+        org.mockito.Mockito.when(log.readBatch("items-ring", 101L, 1)).thenReturn(
+                new SrsLogBatch(new SrsLogBounds(100, 100), Map.of()),
+                new SrsLogBatch(new SrsLogBounds(102, 101), Map.of()),
+                new SrsLogBatch(new SrsLogBounds(102, 100), Map.of()));
+        ScopedPipelineCaptureCoordinator.requireLoadWindow(log, "items-ring", 100);
+        assertThatThrownBy(() -> ScopedPipelineCaptureCoordinator.requireLoadWindow(log, "items-ring", 100))
+                .isInstanceOfSatisfying(TapstateException.class, failure -> assertThat(failure.code())
+                        .isEqualTo(io.tapstate.runtime.srs.CaptureError.SRS_RESUME_WINDOW_EXPIRED));
+        assertThatThrownBy(() -> ScopedPipelineCaptureCoordinator.requireLoadWindow(log, "items-ring", 100))
+                .isInstanceOfSatisfying(TapstateException.class, failure -> assertThat(failure.code())
+                        .isEqualTo(io.tapstate.runtime.srs.CaptureError.RECOVERY_LOG_GAP));
+    }
+
     @Test void oneBoundedPipelineCannotMixOrdersOrBorrowSharedConsumerAuthority() {
         assertThatThrownBy(() -> new PipelineCaptureBindings(ORIGINAL,Map.of(),Map.of(),Map.of("left",bounded(11),"right",bounded(12)),true)).isInstanceOf(TapstateException.class);
         var membership=new SrsConsumerMembership(new SrsConsumerContext(new SrsConsumerKey("same-chain","flow","left"),7),1,false,Set.of("orders"),CLAIM);

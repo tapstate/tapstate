@@ -16,7 +16,7 @@ import java.util.TreeMap;
 /** The original shared-log handoff is fixed before the first root row can be read. */
 public final class MongoNestFullLoadStore {
     private static final int MAX_PENDING = 128;
-    private static final int MAX_BATCH_BYTES = 256 * 1024;
+    private static final int MAX_BATCH_BYTES = 48 * 1024;
     private static final SystemCollections PROGRESS = SystemCollections.CACHE_NEST_FULL_LOAD_PROGRESS;
     private static final SystemCollections REPLAY = SystemCollections.CACHE_NEST_FULL_LOAD_REPLAY;
     private final MongoCachePipelineAccess access;
@@ -217,6 +217,75 @@ public final class MongoNestFullLoadStore {
         return row;
     }
 
+    /** Only a same-identity view can retire an old effect using a later source-key operation. */
+    public java.util.Set<String> recoveryKeys(String target, String field) {
+        return access.metadataTransaction(PROGRESS, false, session -> {
+            var keys = new HashSet<String>();
+            for (var entry : progress(session).getList("inherited", Document.class)) {
+                var original = inheritedRow(session, entry);
+                if (!target.equals(original.get("target")) || !field.equals(original.get("field"))) {
+                    throw access.unreadable("nest-load-target");
+                }
+                keys.addAll(entry.getList("remaining", String.class));
+            }
+            return java.util.Set.copyOf(keys);
+        });
+    }
+
+    /** CDC is state-first. Its successful target receipt still needs the actual consumer ACK. */
+    public void changesConfirmed(String target, String field, Map<String, Long> through) {
+        access.metadataTransaction(PROGRESS, true, session -> {
+            var progress = progress(session);
+            var rows = pending(session, progress);
+            for (var entry : progress.getList("inherited", Document.class)) {
+                var original = inheritedRow(session, entry);
+                if (!target.equals(original.get("target")) || !field.equals(original.get("field"))) {
+                    throw access.unreadable("nest-load-target");
+                }
+                var receipts = new Document(entry.get("changes", new Document()));
+                for (var key : entry.getList("remaining", String.class)) {
+                    var sequence = through.get(key);
+                    if (sequence != null && sequence >= 0) {
+                        receipts.merge(CanonicalHash.ofText(key), sequence, (a, b) -> Math.min((Long) a, (Long) b));
+                    }
+                }
+                entry.put("changes", receipts);
+            }
+            publish(session, progress, rows);
+            return null;
+        });
+    }
+
+    /** Poll only when a previous attempt left a possible effect without its assembly state. */
+    public boolean retireChanges(SrsConsumerProgress consumer) {
+        if (!run.context().equals(consumer.context()) || consumer.membershipRevision() != run.membershipRevision()) {
+            throw MongoCachePipelineAccess.fenced();
+        }
+        var root = id.getString("root");
+        if (!consumer.cursor().snapshotCompletedTables().contains(root)) return false;
+        var position = consumer.cursor().sinkAckedByTable().get(root);
+        if (position == null || position.order() == null || position.order().seq() < 0) return false;
+        long acknowledged = Math.min(position.order().seq(), consumer.ringDoneThrough().getOrDefault(root, -1L));
+        return access.metadataTransaction(PROGRESS, true, session -> {
+            var progress = progress(session);
+            var rows = pending(session, progress);
+            var retained = new ArrayList<Document>();
+            for (var entry : progress.getList("inherited", Document.class)) {
+                inheritedRow(session, entry);
+                var receipts = entry.get("changes", new Document());
+                var remaining = entry.getList("remaining", String.class).stream().filter(key -> {
+                    var through = receipts.getLong(CanonicalHash.ofText(key));
+                    return through == null || through > acknowledged;
+                }).toList();
+                if (remaining.isEmpty()) remove(session, entry.getLong("ordinal"));
+                else retained.add(entry.append("remaining", remaining));
+            }
+            progress.put("inherited", retained);
+            publish(session, progress, rows);
+            return retained.isEmpty();
+        });
+    }
+
     private void reconcileInherited(ClientSession session, Document progress, String target, String field,
             java.util.Set<String> keys) {
         var inherited = progress.getList("inherited", Document.class);
@@ -240,7 +309,7 @@ public final class MongoNestFullLoadStore {
         progress.put("inherited", retained);
     }
 
-    public void pin(String capture, SrsConsumerProgress consumer, Map<String, Replica> replicas) {
+    public boolean pin(String capture, SrsConsumerProgress consumer, Map<String, Replica> replicas) {
         var pin = consumer.snapshot();
         if (!consumer.context().equals(run.context()) || consumer.membershipRevision() != run.membershipRevision()
                 || pin == null || !pin.models().keySet().containsAll(replicas.keySet())
@@ -263,7 +332,7 @@ public final class MongoNestFullLoadStore {
         }).toList();
         var anchor = new Document("_id", new Document(id).append("ordinal", 0L)).append("formatVersion", 1)
                 .append("binding", binding);
-        access.metadataTransaction(PROGRESS, true, session -> {
+        return access.metadataTransaction(PROGRESS, true, session -> {
             var progress = PROGRESS.on(access.database);
             var replay = REPLAY.on(access.database);
             var existing = progress.find(session, new Document("_id", id)).first();
@@ -293,7 +362,7 @@ public final class MongoNestFullLoadStore {
                     inherit(session, existing, batches);
                 }
             }
-            return null;
+            return existing != null && !existing.getList("inherited", Document.class).isEmpty();
         });
     }
 }
