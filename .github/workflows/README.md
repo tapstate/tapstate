@@ -224,6 +224,13 @@ receipts and reports. Partial coverage still fails admission. A Basic + Feature 
 at two workers per lane and its native CLI matrix at three. With ten Connector
 workers per lane, this leaves three concurrent jobs for the image and gate branches.
 
+For pre-merge diagnostics, manually dispatch Nightly Feature Test on a non-default
+branch with `connector-only=true` and the exact branch head. This mode uses
+upstream connector inputs and records partial evidence. It runs the Feature
+connector plan, workers and aggregate without entering the Cloud build, Reactor,
+CLI, distribution or full Feature gate. External live Atlas fixtures require
+the ordinary controlled workflow.
+
 External managed Atlas acceptance is temporarily deferred under
 [#702](https://github.com/tapstate/tapstate/issues/702). The exact four live classes
 are listed in `.github/connector-witness-deferrals.json`; their unchanged tests

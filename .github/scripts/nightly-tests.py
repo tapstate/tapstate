@@ -810,6 +810,27 @@ class SourceIdentityTest(unittest.TestCase):
         self.assertEqual(record['profile'],'partial')
         self.assertIsNone(record['parent_run'])
 
+    def test_connector_diagnostic_is_partial_and_pins_the_requested_branch_head(self):
+        head = 'a' * 40
+        environment = dict(NIGHTLY_LANE='feature', GITHUB_EVENT_NAME='workflow_dispatch',
+            GITHUB_REPOSITORY='o/r', GITHUB_RUN_ID='10', GITHUB_RUN_ATTEMPT='1',
+            GITHUB_REF='refs/heads/ws/candidate', GITHUB_SHA=head, GITHUB_WORKFLOW_SHA=head)
+        inputs = {'connector-only': 'true', 'source-sha': head, 'connector-inputs': 'upstream'}
+        event = {'repository': {'default_branch': 'main'}, 'inputs': inputs}
+        source.validate_connector_diagnostic(event, environment, inputs, head)
+        record = source.source_record(event, environment, {'eligible': 'true', 'sha': head})
+        self.assertEqual(('partial', head), (record['profile'], record['tested_sha']))
+        self.assertNotIn('daily_slot', record)
+        for override in ({'GITHUB_REF': 'refs/heads/main'}, {'GITHUB_REF': 'refs/tags/v1'},
+                         {'GITHUB_SHA': 'b' * 40}, {'NIGHTLY_LANE': 'basic'},
+                         {'GITHUB_EVENT_NAME': 'workflow_run'}):
+            with self.subTest(override=override), self.assertRaises(ValueError):
+                source.validate_connector_diagnostic(event, dict(environment, **override), inputs, head)
+        for override in ({'connector-inputs': 'release'}, {'reactor-only': True},
+                         {'candidate-op-web-sha': head}):
+            with self.subTest(override=override), self.assertRaises(ValueError):
+                source.validate_connector_diagnostic(event, environment, dict(inputs, **override), head)
+
     def test_daily_basic_keeps_parent_source_after_main_advanced(self):
         environment = dict(NIGHTLY_LANE='basic', GITHUB_EVENT_NAME='workflow_run',
             GITHUB_REPOSITORY='o/r', GITHUB_RUN_ID='11', GITHUB_RUN_ATTEMPT='1',

@@ -1,7 +1,7 @@
 name: Nightly Feature Test
 run-name: >-
   ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
-      && !inputs.reactor-only && !inputs.candidate-op-web-sha && inputs.connector-inputs != 'release'
+      && !inputs.connector-only && !inputs.reactor-only && !inputs.candidate-op-web-sha && inputs.connector-inputs != 'release'
       && format('Full Nightly Feature Test @ {0}', inputs.source-sha || github.sha)
       || 'Nightly Feature Test (partial)' }}
 
@@ -29,6 +29,10 @@ on:
         description: Run the full suite against this exact default-branch commit
         type: string
         default: ''
+      connector-only:
+        description: Run Feature connector diagnostics on the selected non-default branch
+        type: boolean
+        default: false
       reactor-only:
         description: Run only this suite's reactor partition for the selected branch
         type: boolean
@@ -80,11 +84,11 @@ jobs:
       actions: read
     uses: ./.github/workflows/nightly-maven.yml
     with:
-      artifact-lane: ${{ inputs.batch-source && 'feature' || '' }}
+      artifact-lane: ${{ (inputs.batch-source || inputs.connector-only) && 'feature' || '' }}
       source-sha: ${{ needs.source.outputs.sha }}
 
   reactor-regression:
-    if: ${{ needs.source.outputs.eligible == 'true' && !inputs.candidate-op-web-sha }}
+    if: ${{ needs.source.outputs.eligible == 'true' && !inputs.connector-only && !inputs.candidate-op-web-sha }}
     needs: [source, maven-inputs]
     permissions:
       contents: read
@@ -97,7 +101,7 @@ jobs:
       nightly-lane: feature
 
   prepare:
-    if: ${{ needs.source.outputs.eligible == 'true' && (inputs.candidate-op-web-sha || !inputs.reactor-only) }}
+    if: ${{ needs.source.outputs.eligible == 'true' && !inputs.connector-only && (inputs.candidate-op-web-sha || !inputs.reactor-only) }}
     needs: source
     runs-on: ubuntu-latest
     outputs:
@@ -135,7 +139,7 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
   real-connectors:
-    if: ${{ !inputs.candidate-op-web-sha }}
+    if: ${{ !inputs.connector-only && !inputs.candidate-op-web-sha }}
     needs: [prepare, maven-inputs]
     permissions:
       contents: read
@@ -150,6 +154,21 @@ jobs:
       ENTERPRISE_CONNECTORS_READ_TOKEN: ${{ secrets.ENTERPRISE_CONNECTORS_READ_TOKEN }}
       TAPSTATE_ATLAS_TEST_URI: ${{ secrets.TAPSTATE_ATLAS_TEST_URI }}
       TAPSTATE_ATLAS_STANDARD_URI: ${{ secrets.TAPSTATE_ATLAS_STANDARD_URI }}
+
+  connector-diagnostics:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.connector-only && needs.source.outputs.eligible == 'true' }}
+    needs: [source, maven-inputs]
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/real-connectors.yml
+    with:
+      artifact-lane: feature
+      source-sha: ${{ needs.source.outputs.sha }}
+      connector-inputs: upstream
+      nightly-lane: feature
+    secrets:
+      ENTERPRISE_CONNECTORS_READ_TOKEN: ${{ secrets.ENTERPRISE_CONNECTORS_READ_TOKEN }}
 
   cli-native:
     if: ${{ !inputs.candidate-op-web-sha }}
@@ -227,7 +246,7 @@ jobs:
   verify-full-feature:
     if: >-
       ${{ !cancelled() && needs.source.outputs.eligible == 'true' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
-          && !inputs.reactor-only && !inputs.candidate-op-web-sha && inputs.connector-inputs != 'release' }}
+          && !inputs.connector-only && !inputs.reactor-only && !inputs.candidate-op-web-sha && inputs.connector-inputs != 'release' }}
     needs: [source, prepare, maven-inputs, reactor-regression, real-connectors, cli-native, release-images, gate-selftests, distribution]
     runs-on: ubuntu-latest
     permissions: {}
