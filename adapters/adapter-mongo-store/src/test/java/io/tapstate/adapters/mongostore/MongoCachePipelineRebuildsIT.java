@@ -326,6 +326,37 @@ class MongoCachePipelineRebuildsIT {
         });
     }
 
+    @Test void ordinaryDetachKeepsThePendingFullPinWhenTheClaimCarriesAnEarlierMarker() {
+        withFixture(true, f -> {
+            var intents = f.configuration.intents();
+            var initial = intents.load("flow").orElseThrow();
+            var pipelineHash = f.sharedInputs(initial.scope()).pipelineHash();
+            assertThat(intents.compareAndSet(initial.scope(), initial.intentRevision(),
+                    new DesiredState("flow", PipelineState.STOPPED, pipelineHash, true))).isTrue();
+            var gen2 = new PipelineIntentScope(f.business.clusterId(), f.business.bindingVersion(),
+                    f.business.cacheIncarnation(), "flow", 2);
+            var original = new PipelineRebuildRequest("first-clear", intents.load("flow").orElseThrow(),
+                    f.advance("flow"), f.state().getLong("epoch"), f.sharedInputs(gen2));
+            var first = f.configuration.rebuilds().begin(original);
+            f.configuration.rebuilds().complete(f.rebuilds().prepare(first, f.node, TTL, AT));
+            var earlier = f.claim().get("pipelineRebuild", Document.class);
+
+            var shared = preparedSharedFull(f);
+            var full = shared.consumers.inspectFreshFull(shared.full, shared.run, 0, f.node, shared.capture);
+            var pinned = full.publish(2, "fixed-new-cut", Map.of("orders", table("orders", true), "quiet", table("quiet", false)), AT);
+            var filter = new Document("_id", MongoWorkloadClaimStore.id(shared.run.originalClaim().key()));
+            assertThat(f.claims().updateOne(filter, new Document("$set", new Document("pipelineRebuild", earlier)))
+                    .getModifiedCount()).isEqualTo(1);
+
+            var before = f.snapshot();
+            assertCode(() -> shared.consumers.detach(shared.run.context(), shared.run.membershipRevision(), shared.run.originalClaim()),
+                    IoError.DOCUMENT_UNREADABLE);
+            assertThat(f.snapshot()).isEqualTo(before);
+            assertThat(shared.consumers.progress(shared.run.context())).contains(pinned.progress());
+            assertThat(shared.chains.load(shared.chain).orElseThrow().pendingFreshFull()).isEqualTo(pinned.chain().pendingFreshFull());
+        });
+    }
+
     private static SourceTable table(String name, boolean changed) {
         var fields = new ArrayList<SourceField>(); fields.add(new SourceField("id", "integer"));
         if (changed) fields.add(new SourceField("note", "string"));
@@ -824,13 +855,15 @@ class MongoCachePipelineRebuildsIT {
     }
 
     private static SharedFull preparedSharedFull(Fixture f) {
-        var inputs = f.sharedInputs(f.scope);
-        var originalClaim = f.advance("flow");
-        var request = new CapturePreparationRequest(f.scope, originalClaim, f.node, "input", inputs);
+        var originalScope = f.configuration.intents().load("flow").orElseThrow().scope();
+        var inputs = f.sharedInputs(originalScope);
+        var claims = f.domain.workloadClaims(f.business);
+        var originalOwner = claims.acquirePipeline(originalScope, OWNER, 1, TTL).claim();
+        var originalClaim = WorkloadClaimFence.from(claims.advanceExecution(originalOwner, 1, java.util.Set.of(OWNER.nodeId())).orElseThrow());
+        var request = new CapturePreparationRequest(originalScope, originalClaim, f.node, "input", inputs);
         var creation = ((CaptureCreationResult.Issued) f.configuration.capturePreparations().issueFirstCreate(request)).creation();
         f.domain.capturePreparations(f.business, ACTIVE).createFirst(creation);
         String chain = creation.preparation().chainId();
-        var claims = f.domain.workloadClaims(f.business);
         var capture = WorkloadClaimFence.from(claims.acquire(new WorkloadClaimKey(f.scope.clusterId(), WorkloadClaimType.CAPTURE,
                 creation.preparation().captureId()), OWNER, 1, TTL).claim());
         var chains = new MongoSrsChainStore(f.cacheClient, f.cache, f.business);
@@ -851,16 +884,17 @@ class MongoCachePipelineRebuildsIT {
         assertThat(chains.publishServingTables(chain, 1, oldModels.keySet(), capture)).isTrue();
         var checkpoint = new SrsCaptureCheckpoint(new io.tapstate.core.event.ChainPosition(new io.tapstate.core.event.SourceOrder(1, 1), "old-cut"), frontiers);
         chains.checkpoint(chain, 0, checkpoint, capture).orElseThrow();
-        var oldContext = new SrsConsumerContext(new SrsConsumerKey(chain, "flow", "input"), 1);
+        var oldContext = new SrsConsumerContext(new SrsConsumerKey(chain, "flow", "input"), originalScope.stateGeneration());
         var member = consumers.attach(oldContext, 0, oldModels.keySet(), originalClaim).orElseThrow();
         consumers.pinSnapshot(oldContext, member.revision(), 0, new SrsSnapshotPin(1, "old-cut", oldModels), originalClaim);
         var intent = f.configuration.intents().load("flow").orElseThrow();
-        assertThat(f.configuration.intents().compareAndSet(f.scope, intent.intentRevision(),
+        assertThat(f.configuration.intents().compareAndSet(originalScope, intent.intentRevision(),
                 new DesiredState("flow", PipelineState.STOPPED, inputs.pipelineHash(), true))).isTrue();
-        var target = new PipelineIntentScope(f.scope.clusterId(), f.scope.bindingVersion(), f.scope.cacheIncarnation(), "flow", 2);
+        var target = new PipelineIntentScope(originalScope.clusterId(), originalScope.bindingVersion(),
+                originalScope.cacheIncarnation(), "flow", originalScope.stateGeneration() + 1);
         var targetInputs = f.sharedInputs(target);
         var fullRequest = new PipelineRebuildRequest("shared-explicit-full", f.configuration.intents().load("flow").orElseThrow(),
-                originalClaim, 0, targetInputs);
+                originalClaim, f.state().getLong("epoch"), targetInputs);
         var pending = f.configuration.rebuilds().begin(fullRequest);
         var detached = consumers.detachForRebuild(pending, member, f.node).orElseThrow();
         var receipt = f.rebuilds().prepare(pending, f.node, TTL, AT);
@@ -870,7 +904,7 @@ class MongoCachePipelineRebuildsIT {
                 new DesiredState("flow", PipelineState.RUNNING, targetInputs.pipelineHash(), false))).isTrue();
         var owned = claims.acquirePipeline(target, OWNER, 1, TTL).claim();
         var running = WorkloadClaimFence.from(claims.advanceExecution(owned, 1, java.util.Set.of(OWNER.nodeId())).orElseThrow());
-        var context = new SrsConsumerContext(new SrsConsumerKey(chain, "flow", "input"), 2);
+        var context = new SrsConsumerContext(new SrsConsumerKey(chain, "flow", "input"), target.stateGeneration());
         var current = consumers.attach(context, detached.revision(), oldModels.keySet(), running).orElseThrow();
         assertThat(chains.openEpoch(chain, 1, capture)).hasValue(2);
         var full = f.configuration.rebuilds().completedFull(prepared.scope(), targetInputs, Map.of()).orElseThrow();
@@ -1239,6 +1273,61 @@ class MongoCachePipelineRebuildsIT {
             assertThat(f.claim().get("pipelineRebuild", Document.class).getString("preparationId"))
                     .isEqualTo(secondRebuild.preparationId());
         });
+    }
+
+    @Test void clearingRebuildIgnoresAnEarlierGenerationMarkerOnANeverDeletedPipeline() {
+        withFixture(f -> {
+            var third = neverDeletedGenerationWithEarlierMarker(f, (marker, update) -> { });
+            assertThat(f.claim()).doesNotContainKey("pipelineRetirement");
+            assertThat(f.mapping()).containsEntry("phase", "REBUILDING")
+                    .containsEntry("operationId", third.request().operationId())
+                    .containsEntry("stateGeneration", 3L);
+            assertThat(f.rebuilds().originalDirectSources(third, f.node)).isEmpty();
+
+            var completed = f.configuration.rebuilds().complete(f.rebuilds().prepare(third, f.node, TTL, AT));
+            assertThat(completed.scope().stateGeneration()).isEqualTo(4);
+            var replaced = f.claim().get("pipelineRebuild", Document.class);
+            assertThat(replaced.getString("preparationId")).isEqualTo(third.preparationId());
+            assertThat(MongoPipelinePreparationFacts.scope(replaced.get("targetScope", Document.class)).stateGeneration()).isEqualTo(4);
+        });
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"checkpointEpoch", "runtimeWriteFence", "claimGeneration", "pipelineRetirement"})
+    void clearingRebuildRejectsAnEarlierGenerationMarkerThatDoesNotPrecedeTheLiveRow(String damage) {
+        withFixture(f -> {
+            var third = neverDeletedGenerationWithEarlierMarker(f, (marker, update) -> {
+                switch (damage) {
+                    case "checkpointEpoch" -> marker.put("checkpointEpoch", f.state().getLong("epoch"));
+                    case "runtimeWriteFence" -> marker.put("runtimeWriteFence", f.state().getLong("runtimeWriteFence"));
+                    case "claimGeneration" -> marker.put("claim", new Document(marker.get("claim", Document.class))
+                            .append("claimGeneration", f.claim().getLong("claimGeneration")));
+                    default -> update.append("pipelineRetirement", null);
+                }
+            });
+            var before = f.snapshot();
+            assertCode(() -> f.rebuilds().prepare(third, f.node, TTL, AT), IoError.DOCUMENT_UNREADABLE);
+            assertThat(f.snapshot()).isEqualTo(before);
+            f.configuration.rebuilds().requirePending(third);
+        });
+    }
+
+    /**
+     * Completes two clearing replacements (1 -> 2 -> 3) without deleting the pipeline, registers a third,
+     * and restores the marker left by the first replacement onto the generation 3 claim row.
+     */
+    private static PipelineRebuildPreparation neverDeletedGenerationWithEarlierMarker(Fixture f,
+            java.util.function.BiConsumer<Document, Document> damage) {
+        var first = f.pending(0);
+        f.configuration.rebuilds().complete(f.rebuilds().prepare(first, f.node, TTL, AT));
+        var earlier = new Document(f.claim().get("pipelineRebuild", Document.class));
+        var second = f.pending(f.state().getLong("epoch"));
+        f.configuration.rebuilds().complete(f.rebuilds().prepare(second, f.node, TTL, AT));
+        var third = f.pending(f.state().getLong("epoch"));
+        var update = new Document();
+        damage.accept(earlier, update);
+        f.claims().updateOne(new Document("_id.resourceId", "flow"), new Document("$set", update.append("pipelineRebuild", earlier)));
+        return third;
     }
     @Test void currentConnectorVersionsReuseOneFullBindingAuditInTheirReadSnapshot() {
         withFixture(f -> {
