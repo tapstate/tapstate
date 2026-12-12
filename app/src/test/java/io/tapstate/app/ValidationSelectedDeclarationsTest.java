@@ -151,10 +151,118 @@ class ValidationSelectedDeclarationsTest {
         }
     }
 
+    private static ValidationSelectedDeclarations mixed(String projection) {
+        var original = inputs("""
+                transforms:
+                  - {id: points, type: map, from: input.items, fields: {kind: points}}
+                  - {id: awards, type: map, from: input.more, fields: {kind: awards}}
+                  - {id: movements, type: union, from: [points, awards]}
+                  - {id: shards, type: map, from: [input.s0, input.s1], fields: {shard: '=src'}}
+                  - id: assembled
+                    type: nest
+                    from: {p: input.orders, m: movements, s: shards}
+                    root:
+                      from: p
+                      key: [id]
+                      embed:
+                        - {from: m, on: {owner: id}, as: array, path: items, arrayKey: [kind, id]}
+                        - {from: s, on: {owner: id}, as: array, path: sessions, arrayKey: [shard, id]}
+                  - {id: picked, type: map, from: assembled, fields: {notes: "=%s"}}
+                view: {id: out, from: picked, primary_key: id}
+                """.formatted(projection),false);
+        return ValidationSelectedDeclarations.preflight(new ValidationTaskStore.DeclarationInputs(original.selection(),
+                original.configurationRevision(),original.dependencyHashes(),original.canonicalResources(),
+                original.parentGeneration(),"target"),List.of(choice("orders")));
+    }
+
+    @Test void physicalBranchesOfTheSameMemberPathStayDistinct() {
+        var selected = mixed("after.sessions.filter(e, e.shard == 's1' && e.id == 7).map(e, e.note)");
+        var output = selected.output("out");
+        var draft = selected.operatorMappings().getFirst();
+        var declaration = ValidationNestPreflight.declare(output,draft,selected.artifacts());
+        assertThat(declaration).isPresent();
+        assertThat(declaration.orElseThrow().inputs().values()).extracting(table -> table.table())
+                .containsExactlyInAnyOrder("orders","items","more","s0","s1");
+        assertThat(ValidationOperatorProgram.rules(output,"definition")).extracting(rule -> rule.stepId())
+                .containsExactlyInAnyOrder("points","awards","movements","shards","assembled","picked");
+        var unsafe = mixed("after.sessions[0].note");
+        assertThat(ValidationNestPreflight.declare(unsafe.output("out"),unsafe.operatorMappings().getFirst(),
+                unsafe.artifacts())).isEmpty();
+    }
+
+    @Test void anOrdinalTargetNeedsTheCompleteCurrentUniqueIndexInWriteOrder() {
+        var selected = ValidationSelectedDeclarations.preflight(inputs("""
+                transforms:
+                  - {id: live, type: filter, from: input.orders, expr: 'after.active == true'}
+                  - {id: named, type: map, from: live, fields: {owner: $_id}}
+                  - {id: expanded, type: unwind, from: named, path: badges, include_array_index: ordinal}
+                serve: {from: expanded, sync: [{id: out, source: target}]}
+                """,false),List.of(choice("orders")));
+        var draft = selected.operatorMappings().getFirst();
+        var scope = org.mockito.Mockito.mock(NativeValidationMetadata.Scope.class);
+        org.mockito.Mockito.when(scope.declarations()).thenReturn(selected);
+        org.mockito.Mockito.when(scope.method()).thenReturn(io.tapstate.core.validation.ValidationMethod.FULL_COLUMN);
+        var fields = List.of("_id","owner","ordinal").stream().map(name ->
+                new io.tapstate.spi.store.SourceField(name,"BIGINT",io.tapstate.core.common.TapstateType.INT64,null)).toList();
+        var model = new io.tapstate.spi.store.SourceTable("orders",fields,List.of("_id"),List.of());
+        var metadata = new io.tapstate.adapters.pdk.PdkValidationReads.Metadata(model,
+                new io.tapstate.adapters.pdk.PdkValidationReads.Binding("bound","codec"));
+        var side = new NativeValidationMetadata.Side(metadata,null,"a".repeat(64));
+        org.mockito.Mockito.when(scope.operatorModel(draft.source())).thenReturn(side);
+        org.mockito.Mockito.when(scope.operatorModel(draft.target())).thenReturn(side);
+        var pk = new io.tapstate.runtime.probe.ValidationEvaluation.Index(List.of("_id"),true);
+        var source = new io.tapstate.runtime.probe.ValidationEvaluation.Input("SOURCE","input","source_db","source_schema",
+                "orders","a".repeat(64),true,true,false,false,true,true,List.of(pk),"ORDERED_SCAN");
+        try (var replay = new ValidationReplay(selected.output("out"),List.of("_id"),"orders",()->{})) {
+            assertThat(replay.replacesParentId()).isTrue();
+            var row = io.tapstate.core.validation.ValidationValues.ownRow(
+                    Map.of("_id",101L,"active",true,"badges",List.of("blue","gold")),ValidationOperatorProgram.ROW);
+            assertThat(replay.apply(row)).hasSize(2).allSatisfy(result ->
+                    assertThat(result.fields()).containsEntry("owner",101L).doesNotContainKey("_id"));
+        }
+        var order = List.of("owner","ordinal");
+        var keys = new ValidationTaskCompiler.Confirmation(UUID.randomUUID(),
+                order.stream().map(name -> new ValidationTaskCompiler.Pair(name,name)).toList());
+        for (var index : List.of(List.of("ordinal","owner"),List.of("owner"),order)) {
+            var target = new io.tapstate.runtime.probe.ValidationEvaluation.Input("TARGET","target","target_db",null,
+                    "orders","b".repeat(64),true,true,false,false,true,true,
+                    List.of(pk,new io.tapstate.runtime.probe.ValidationEvaluation.Index(index,false)),"ORDERED_SCAN");
+            org.mockito.Mockito.when(scope.inputs(draft.mappingId())).thenReturn(List.of(source,target));
+            var compiled = ValidationOperatorCompiler.compile(scope,Map.of(draft.mappingId(),keys),null,List.of(draft.mappingId()));
+            if (!index.equals(order)) assertThat(compiled).isNull();
+            else {
+                assertThat(compiled).isNotNull();
+                var bound = compiled.comparison().mappings().getFirst().operator();
+                assertThat(bound.source().physicalKey().getFirst().path()).containsExactly("_id");
+                assertThat(bound.comparisonKey().getLast().origin().name()).isEqualTo("ORDINAL");
+            }
+        }
+    }
+
+    @Test void anUnboundPresentationFieldDoesNotBlockAssociationKeys() {
+        var selected = mixed("after.sessions.filter(e, e.shard == 's1' && e.id == 7).map(e, e.note)");
+        var declaration = ValidationNestPreflight.declare(selected.output("out"),selected.operatorMappings().getFirst(),
+                selected.artifacts()).orElseThrow();
+        var models = new LinkedHashMap<String,NativeValidationMetadata.Side>();
+        declaration.inputs().forEach((alias, table) -> {
+            var fields = List.of("id","owner").stream().map(name ->
+                    new io.tapstate.spi.store.SourceField(name,"BIGINT",io.tapstate.core.common.TapstateType.INT64,null)).toList();
+            var model = new io.tapstate.spi.store.SourceTable(table.table(),fields,List.of("id"),List.of());
+            var metadata = new io.tapstate.adapters.pdk.PdkValidationReads.Metadata(model,
+                    new io.tapstate.adapters.pdk.PdkValidationReads.Binding("bound","codec"));
+            models.put(alias,new NativeValidationMetadata.Side(metadata,null,"a".repeat(64)));
+        });
+        var keys = ValidationNestPreflight.inspect(declaration,models,io.tapstate.core.validation.ValidationMethod.UNIQUE_KEY);
+        assertThat(keys.evidence().relations()).hasSize(4);
+        assertThat(keys.evidence().findings()).isEmpty();
+        var full = ValidationNestPreflight.inspect(declaration,models,io.tapstate.core.validation.ValidationMethod.FULL_COLUMN);
+        assertThat(full.evidence().findings()).allMatch(reason -> reason.params().get("field").endsWith("/note")).hasSize(2);
+    }
+
     private static ValidationSelectedDeclarations.Choice choice(String table){return new ValidationSelectedDeclarations.Choice("mapping_"+table,"out","input",table);}
     private static ValidationTaskStore.DeclarationInputs inputs(String body,boolean extra){
         var input=new SourceResource("input",null,"fixture",Map.of("database","source_db","schema","source_schema","password","source-secret"),
-                SourceMode.CDC,List.of(TableRef.literal("orders"),TableRef.literal("items")),null,null);
+                SourceMode.CDC,List.of(TableRef.literal("orders"),TableRef.literal("items"),TableRef.literal("more"),TableRef.literal("s0"),TableRef.literal("s1")),null,null);
         var target=new SourceResource("target",null,"fixture",Map.of("database","target_db","password","target-secret"),null,null,null,null);
         var resources=new ArrayList<Resource>(List.of(input,target,new DslParser().parse("version: tapstate/v1\nkind: pipeline\nid: flow\nsource: [input]\n"+body+"\n")));
         if(extra)resources.add(new SourceResource("unrelated",null,"fixture",Map.of("password","unrelated-secret"),null,null,null,null));

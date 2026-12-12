@@ -57,11 +57,25 @@ final class MongoValidationObservationCodec {
         return relation.id();
     }
 
+    static boolean tagged(ValidationOperatorBinding binding, ValidationOperatorBinding.Relation relation) {
+        return relation.parentId()==null && relation.shape()==ValidationOperatorBinding.Shape.ARRAY
+                && relation.path().size()==1 && relation.id().startsWith("tag-")
+                && relation.sourceMemberKey().size()==2 && relation.sourceMemberKey().equals(relation.targetMemberKey())
+                && relation.sourceMemberKey().getFirst().domain()==ValidationKey.Kind.TEXT
+                && binding.rules().stream().anyMatch(rule -> rule.version().equals("nest-branches-v1"));
+    }
+
     /** An array below a flat relation is visible at the containing output level. */
     static ValidationOperatorBinding.Relation outputRelation(ValidationOperatorBinding binding, String parent, List<String> path) {
         var exact = binding.relations().stream().filter(relation -> Objects.equals(parent, relation.parentId())
                 && relation.path().equals(path)).toList();
-        if (!exact.isEmpty()) return exact.size() == 1 ? exact.getFirst() : null;
+        if (exact.size()==1) return exact.getFirst();
+        if (!exact.isEmpty()) {
+            // Target-only members can carry a previously unseen tag. The path owns one common key domain.
+            var first = exact.getFirst();
+            return exact.stream().allMatch(item -> tagged(binding,item)
+                    && item.targetMemberKey().equals(first.targetMemberKey())) ? first : null;
+        }
 
         var byId = new HashMap<String, ValidationOperatorBinding.Relation>();
         for (var relation : binding.relations()) byId.put(relation.id(), relation);

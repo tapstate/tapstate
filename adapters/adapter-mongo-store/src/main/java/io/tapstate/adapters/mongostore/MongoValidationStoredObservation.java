@@ -75,6 +75,16 @@ final class MongoValidationStoredObservation {
                 var relation = relation(scope, binding);
                 if (row.get("source") != null) {
                     if (relation == null && Boolean.TRUE.equals(payload.get("noSourceRow"))) throw unreadable();
+                    boolean tagged = relation!=null && MongoValidationObservationCodec.tagged(binding,relation);
+                    if (tagged) {
+                        var ancestor = scope.ancestors().getLast();
+                        var tag = ancestor.key().parts().getFirst().value();
+                        if (!(tag instanceof String text) || text.length()>256) throw unreadable();
+                        String id = "tag-"+io.tapstate.core.model.canonical.CanonicalHash.ofText(ancestor.fieldPath().getLast()+"/"+text);
+                        relation = binding.relations().stream().filter(candidate -> candidate.id().equals(id)
+                                && candidate.path().equals(ancestor.fieldPath()) && MongoValidationObservationCodec.tagged(binding,candidate))
+                                .findFirst().orElseThrow(MongoValidationStoredObservation::unreadable);
+                    }
                     var table = relation == null ? mapping.source() : relation.source();
                     var key = relation == null ? binding.source().physicalKey() : relation.sourcePhysicalKey();
                     var sample = document(row,"source");
@@ -97,7 +107,11 @@ final class MongoValidationStoredObservation {
                         if (relation.hasDistinctPhysicalKey()) {
                             var retained = ValidationValues.ownRow(identity.fields(), SAMPLE_LIMITS);
                             requireRowKey(retained, relation.sourcePhysicalKey(), identity.identity().actualKey());
-                            requireRowKey(retained, relation.sourceMemberKey(), member);
+                            if (tagged) {
+                                // The tag was projected, never insert it into the original physical sample.
+                                requireRowKey(retained,List.of(relation.sourceMemberKey().getLast()),
+                                        new ValidationKey(List.of(member.parts().getLast())));
+                            } else requireRowKey(retained, relation.sourceMemberKey(), member);
                         } else if (!identity.identity().actualKey().equals(member)) throw unreadable();
                     }
                 }

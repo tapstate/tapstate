@@ -347,9 +347,11 @@ final class NativeValidationPdkRows implements NativeValidationFullJob.Plan {
         try{
             require();guard.run();var table=current;if(table==null||table.index()!=index)throw invalid("tableSequence");
             var mapping=declarations.get(index).mapping();
+            var replay = replays.get(mapping.mappingId());
+            boolean replacedId = replay!=null && replay.replacesParentId();
             var generated=ValidationFieldCheck.generatedId(observation.run(),mapping.mappingId(),mapping.outputId(),
                     PdkValidationReads.supportsNativeObjectIds(artifacts.get(mapping.target().sourceId())),
-                    table.source().model().fields().stream().anyMatch(field->field.name().equals("_id")),
+                    !replacedId && table.source().model().fields().stream().anyMatch(field->field.name().equals("_id")),
                     java.util.stream.Stream.concat(table.keys().source().stream(),table.keys().target().stream())
                             .anyMatch(component->component.path().getFirst().equals("_id")),
                     value->value instanceof ValidationValues.Typed typed&&typed.logicalType().equals("object-id")&&typed.value() instanceof String);
@@ -362,7 +364,7 @@ final class NativeValidationPdkRows implements NativeValidationFullJob.Plan {
                             source.sampleValues(), Optional.ofNullable(source.key().physical())),List.of()),()->{require();guard.run();},(pair,result)->{
                         result.comparisonRule(mapping.operator().rules().getLast().stepId());
                         if(full())ValidationFieldCheck.check(observation,List.of(),pair.source().working(),pair.target().working(),
-                                pair.sourceSample(),pair.targetSample(),Optional.empty(),String::equals,
+                                pair.sourceSample(),pair.targetSample(),replacedId ? generated : Optional.empty(),String::equals,
                                 new ValidationValueComparison.TraversalLimits(ROW,100000),result);
                     });
             var join=joins.get(mapping.mappingId());

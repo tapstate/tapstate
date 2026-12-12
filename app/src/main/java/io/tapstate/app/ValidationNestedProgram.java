@@ -26,7 +26,8 @@ final class ValidationNestedProgram {
     private final RollupFold.Validation rollups;
     private final ValidationNestTree.RootStages rootStages;
     private final Map<List<String>, ValidationNestTree.Contribution> contributions;
-    private final Map<List<String>,ValidationOperatorBinding.Relation> paths = new HashMap<>();
+    private final Map<List<String>,List<ValidationOperatorBinding.Relation>> paths = new HashMap<>();
+    private final ValidationNestBranches branches;
 
     ValidationNestedProgram(ValidationSavedDeclarations saved, ValidationTaskSpec.Mapping mapping) {
         this(saved, mapping, new RollupFold.Validation(), () -> {});
@@ -46,9 +47,11 @@ final class ValidationNestedProgram {
         prefix = declaration.prefix().isEmpty() ? Optional.empty()
                 : Optional.of(ValidationLinearRules.compile(mapping.outputId(), declaration.prefix(), ValidationOperatorProgram.LIMITS));
         long prefixBytes = prefix.map(program -> program.retainedBytes() + 5L * ROW.bytes()).orElse(0L);
+        branches = declaration.branches();
         rootStages = new ValidationNestTree.RootStages(declaration.firstStageChildren(),
-                declaration.outputMap().map(step -> ValidationStaticMap.compile(step.id(), (TransformBody.MapProjection) step.body(), ROW)),
-                prefixBytes);
+                declaration.outputMap().filter(step -> branches.selection().isEmpty()).map(step -> ValidationStaticMap.compile(step.id(), (TransformBody.MapProjection) step.body(), ROW)),
+                prefixBytes, branches.selection().map(selection -> projection(selection,declaration.outputMap().orElseThrow().id(),
+                        (TransformBody.MapProjection) declaration.outputMap().orElseThrow().body())));
         filter = declaration.filters().isEmpty() ? Optional.empty()
                 : Optional.of(ValidationNestFilter.compile(declaration.filters(), ValidationOperatorProgram.LIMITS.predicate()));
         var metadata = new HashMap<String,ValidationNestRelations.Metadata>();
@@ -61,13 +64,17 @@ final class ValidationNestedProgram {
             if (expected==null || !table.sourceId().equals(expected.sourceId()) || !table.table().equals(expected.table())
                     || !Objects.equals(table.database(),expected.database()) || !Objects.equals(table.schema(),expected.schema()))
                 throw invalid();
+            if (!branches.parts().isEmpty() && (!branches.parts().containsKey(alias) || metadata.containsKey(alias))) throw invalid();
             metadata.put(alias,metadata(relation.sourcePhysicalKey()));
             var path = new ArrayList<String>();
             if (relation.parentId()!=null) path.addAll(prefixes.get(relation.parentId()));
             path.addAll(relation.path());
             prefixes.put(relation.id(),List.copyOf(path));
-            if (paths.put(List.copyOf(path),relation)!=null) throw invalid();
+            var group = paths.computeIfAbsent(List.copyOf(path), ignored -> new ArrayList<>());
+            if (!group.isEmpty() && branches.parts().isEmpty()) throw invalid();
+            group.add(relation);
         }
+        if (!metadata.keySet().containsAll(branches.parts().keySet())) throw invalid();
         plan = ValidationNestRelations.compileFull(declaration.step().id(),declaration.root(),declaration.inputs().keySet(),
                 metadata,new ValidationNestRelations.Limits(64,32,512*1024));
         identity = ValidationStaticMap.compile(plan.node(),new TransformBody.MapProjection(Map.of()),ROW);
@@ -113,10 +120,18 @@ final class ValidationNestedProgram {
 
     private void bind(List<ValidationNestRelations.Relation> children, Map<List<String>,ValidationNestTree.Binding> bindings, Open open) {
         for (var child : children) {
-            var relation=paths.get(child.treePath());
-            if (relation==null || !relation.source().nodeId().equals(child.alias())
+            var inputs=paths.get(child.treePath());
+            if (inputs==null) throw invalid();
+            var relation=inputs.getFirst();
+            if ( !relation.source().nodeId().equals(child.alias())
                     || !relation.shape().name().equals(ValidationNestPreflight.shape(child.shape()))) throw invalid();
             var lookup=new ValidationNestLookupBinding(plan.node(),child,relation.parentKey(),key(relation.lookupKey()),ROW);
+            if (!branches.parts().isEmpty()) {
+                if (inputs.stream().anyMatch(part -> !branches.parts().get(part.source().nodeId()).alias().equals(child.alias())))
+                    throw invalid();
+                bindings.put(child.treePath(),tagged(lookup,inputs,open));
+                continue;
+            }
             var physical=key(relation.sourcePhysicalKey());
             var array=child.shape()==EmbedAs.ARRAY ? Optional.of(new ValidationNestTree.ArrayKeys(physical,
                     key(relation.sourceMemberKey()),key(relation.targetMemberKey()),Optional.of(physical))) :
@@ -129,6 +144,99 @@ final class ValidationNestedProgram {
                     (context,raw)->row(relation.source(),physical,raw),array,flatKey));
             bind(child.children(),bindings,open);
         }
+    }
+
+    /** A single logical array stream. Only one physical cursor is live at a time. */
+    private final class BranchRows implements ValidationRowCursor {
+        private final Iterator<ValidationOperatorBinding.Relation> remaining;
+        private final Open open;
+        private final ValidationKey lookup;
+        private ValidationOperatorBinding.Relation current;
+        private ValidationRowCursor cursor;
+        private ValidationStaticMap projection;
+        private long localOrdinal, delivered;
+
+        BranchRows(List<ValidationOperatorBinding.Relation> inputs, Open open, ValidationKey lookup) {
+            this.remaining = inputs.iterator();
+            this.open = open;
+            this.lookup = lookup;
+        }
+
+        @Override public Optional<Row> next() {
+            while (true) {
+                if (cursor==null) {
+                    if (!remaining.hasNext()) return Optional.empty();
+                    current = remaining.next();
+                    var part = branches.parts().get(current.source().nodeId());
+                    projection = ValidationStaticMap.compile(current.source().nodeId(),
+                            new TransformBody.MapProjection(Map.of(part.field(),io.tapstate.core.model.FieldRule.literal(part.tag()))),ROW);
+                    cursor = open.read(current,lookup);
+                    localOrdinal = 0;
+                }
+                var next = cursor.next();
+                if (next.isEmpty()) {
+                    close();
+                    continue;
+                }
+                var borrowed = next.orElseThrow();
+                if (borrowed.ordinal()!=localOrdinal++) {
+                    borrowed.close();
+                    throw new TapstateException(ValidationError.READ_PROTOCOL_VIOLATION,Map.of("table",current.source().table()),null);
+                }
+                long ordinal = delivered++;
+                return Optional.of(new Row() {
+                    @Override public long ordinal() { return ordinal; }
+                    @Override public ValidationValues.Row values() { return borrowed.values(); }
+                    @Override public void close() { borrowed.close(); }
+                });
+            }
+        }
+
+        ValidationNestTree.Row classify(ValidationValues.Row raw) {
+            var physical = physical(current.source(),key(current.sourcePhysicalKey()),raw);
+            var view = projection.apply(raw,List.of());
+            return new ValidationNestTree.Row(new ValidationRootReader.Source(new ValidationRelationReader.Evaluation(
+                    ValidationRelationRows.Disposition.INCLUDED,view.row(),Optional.of(physical)),List.of()),view);
+        }
+
+        @Override public void close() {
+            var reader = cursor;
+            cursor = null;
+            if (reader!=null) reader.close();
+        }
+    }
+
+    private ValidationNestTree.Binding tagged(ValidationNestLookupBinding lookup, List<ValidationOperatorBinding.Relation> inputs, Open open) {
+        var first = inputs.getFirst();
+        for (var part : inputs) {
+            String tag = branches.parts().get(part.source().nodeId()).tag();
+            if (!part.id().equals("tag-"+io.tapstate.core.model.canonical.CanonicalHash.ofText(part.path().getLast()+"/"+tag))
+                    || !part.sourceMemberKey().equals(first.sourceMemberKey()) || !part.targetMemberKey().equals(first.targetMemberKey())
+                    || !part.sourcePhysicalKey().equals(first.sourcePhysicalKey()) || !part.lookupKey().equals(first.lookupKey())
+                    || !part.parentKey().equals(first.parentKey()) || part.shape()!=first.shape()) throw invalid();
+        }
+        var scoped = new ArrayList<ValidationKeyBinding.Component>();
+        scoped.add(first.sourceMemberKey().getFirst());
+        scoped.addAll(first.sourcePhysicalKey());
+        var rowKey = key(scoped);
+        var keys = new ValidationNestTree.ArrayKeys(rowKey,key(first.sourceMemberKey()),key(first.targetMemberKey()),
+                Optional.of(rowKey),true);
+        // Bindings belong to one root. Each row is classified before the next pull.
+        var stream = new BranchRows[1];
+        return new ValidationNestTree.Binding(lookup, request ->
+                new ValidationRootReader.Query(UUID.randomUUID().toString(),"tagged-array-v1",
+                        () -> stream[0] = new BranchRows(inputs,open,request.key())),
+                (context,raw) -> stream[0].classify(raw),Optional.of(keys));
+    }
+
+    private ValidationNestTree.MemberProjection projection(ValidationNestBranches.Selection selection, String stepId,
+            TransformBody.MapProjection map) {
+        var transform = io.tapstate.adapters.transform.StatelessTransforms.map(io.tapstate.adapters.transform.MapSpec.from(map));
+        return new ValidationNestTree.MemberProjection(stepId,selection.path(),selection.output(),members -> {
+            var values = ValidationReplay.plain(Map.of(selection.path(),members));
+            var event = io.tapstate.core.event.Envelope.read(0,mapping.source().table(),values,null);
+            return transform.transform(event).getFirst().after().get(selection.output());
+        });
     }
 
     private ValidationNestTree.Row rootRow(ValidationNestTree.Context context, ValidationKeyBinding binding,

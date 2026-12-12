@@ -68,6 +68,12 @@ final class ValidationOperatorProgram {
                     },
                     CanonicalHash.ofText(definition + "/" + step.id()))).toList();
         }
+        if (output.view()!=null && output.routes().size()>1 && output.steps().values().stream()
+                .anyMatch(step -> step.body() instanceof TransformBody.Nest)) {
+            return output.steps().values().stream().sorted(Comparator.comparing(Step.Inline::id))
+                    .map(step -> new ValidationOperatorBinding.Rule(step.id(),step.body().type(),"nest-branches-v1",
+                            CanonicalHash.ofText(definition+"/"+step.id()))).toList();
+        }
         if (!output.pending().isEmpty() || output.routes().size() != 1) throw invalid("route");
         return output.routes().getFirst().steps().stream().map(step -> new ValidationOperatorBinding.Rule(
                 step.id(), step.body().type(), "linear-v1", CanonicalHash.ofText(definition + "/" + step.id()))).toList();

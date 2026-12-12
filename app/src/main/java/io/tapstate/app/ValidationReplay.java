@@ -28,6 +28,7 @@ final class ValidationReplay implements AutoCloseable {
     private record Operation(TransformBody body,java.util.function.Function<Envelope,List<Envelope>> apply) {}
 
     static boolean needed(ValidationDeclarations.Inspection inspection) {
+        if (inspection.steps().values().stream().anyMatch(step -> step.body() instanceof TransformBody.Nest)) return false;
         return inspection.steps().values().stream().anyMatch(step -> step.body() instanceof TransformBody.Js
                 || step.body() instanceof TransformBody.Unwind || step.body() instanceof TransformBody.MapProjection map
                 && map.fields().values().stream().anyMatch(FieldRule.Computed.class::isInstance));
@@ -79,6 +80,20 @@ final class ValidationReplay implements AutoCloseable {
 
     List<String> outputFields() {
         return outputFields;
+    }
+
+    boolean replacesParentId() {
+        if (append || !parentFields.contains("_id") || projectedParentFields.contains("_id")
+                || outputFields.contains("_id") || operations.isEmpty()
+                || !(operations.getLast().body() instanceof TransformBody.Unwind unwind)
+                || "_id".equals(unwind.path()) || unwind.elementKey()!=null) return false;
+        for (var operation : operations) {
+            if (operation.body() instanceof TransformBody.Filter || operation.body()==unwind) continue;
+            if (!(operation.body() instanceof TransformBody.MapProjection map) || map.softDelete()!=null
+                    || map.outputFields().containsKey("_id") ||
+                    map.fields().values().stream().anyMatch(FieldRule.Computed.class::isInstance)) return false;
+        }
+        return true;
     }
 
     private static void renameKeys(List<String> keys, TransformBody.MapProjection map) {

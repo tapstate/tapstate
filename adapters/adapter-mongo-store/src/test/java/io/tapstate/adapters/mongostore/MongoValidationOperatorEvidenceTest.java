@@ -212,6 +212,53 @@ class MongoValidationOperatorEvidenceTest {
                 });
     }
 
+    @Test
+    void taggedMemberRequiresItsOriginalPhysicalTableAndRawMemberKey() throws IOException {
+        var direct = MongoValidationTaskCodec.snapshot(legacyTask(),"cluster").comparison();
+        var example = comparison(direct,ValidationOperatorBinding.Origin.DECLARATION);
+        var mapping = example.mappings().getFirst();
+        var operator = mapping.operator();
+        var id = direct.mappings().getFirst().keys().source().getFirst();
+        var member = List.of(new ValidationKeyBinding.Component(List.of("kind"),ValidationKey.Kind.TEXT,Set.of("text")),id);
+        var relations = List.of("points","awards").stream().map(tag ->
+                new ValidationOperatorBinding.Relation("tag-"+io.tapstate.core.model.canonical.CanonicalHash.ofText("items/"+tag),
+                        null,List.of("items"),ValidationOperatorBinding.Shape.ARRAY,
+                        new ValidationTaskSpec.Table(tag,"input","source",null,tag,"model","codec"),
+                        List.of(id),List.of(id),member,member,HASH,HASH,List.of(id))).toList();
+        var rules = List.of(new ValidationOperatorBinding.Rule("transform","nest","nest-branches-v1",HASH));
+        var bound = new ValidationOperatorBinding(operator.source(),operator.target(),operator.comparisonKey(),relations,rules);
+        var spec = new ValidationRunSpec(new ValidationTaskSpec(example.pipelineId(),example.dependencyHashes(),
+                example.mappingRevision(),example.comparisonRulesVersion(),List.of(new ValidationTaskSpec.Mapping(
+                mapping.mappingId(),mapping.outputKind(),mapping.outputId(),mapping.source(),mapping.target(),null,bound))),
+                ValidationMode.FULL,ValidationMethod.FULL_COLUMN);
+        assertThat(MongoValidationTaskCodec.run(copy(MongoValidationTaskCodec.run(spec)))).isEqualTo(spec);
+        var row = legacy("validation_differences");
+        var root = row.get("root",Document.class);
+        var payload = row.get("payload",Document.class);
+        var finding = payload.getList("findings",Document.class).getFirst();
+        var key = new ValidationKey(List.of(ValidationKey.Part.text("awards"),ValidationKey.Part.number(501)));
+        var scope = new ValidationRoot("mapping","out",new ValidationKey(List.of(ValidationKey.Part.number(7))),
+                List.of(new ValidationRoot.Ancestor(List.of("items"),key)));
+        finding.get("location",Document.class).put("scope",MongoValidationObservationCodec.root(scope));
+        var reference = new Document(finding);
+        reference.remove("count");
+        var sample = payload.getList("samples",Document.class).getFirst();
+        sample.put("finding",reference);
+        var source = sample.get("source",Document.class);
+        var physical = source.get("identity",Document.class);
+        physical.put("table","awards");
+        physical.put("actualKey",MongoValidationObservationCodec.root(new ValidationRoot("mapping","out",
+                new ValidationKey(List.of(ValidationKey.Part.number(501))),List.of())).get("key"));
+        source.put("row",MongoValidationObservationCodec.value(Map.of("id",501L),0));
+        var operand = new Document("finding",reference).append("ruleStepId","transform")
+                .append("source",unavailable("SAMPLE_NOT_RETAINED")).append("target",unavailable("SAMPLE_NOT_RETAINED"));
+        payload.append("evidenceVersion",2).append("noSourceRow",false).append("sourceExhausted",false)
+                .append("operands",List.of(operand)).append("unboundMembers",List.of());
+        assertThat(MongoValidationStoredObservation.validate(root,payload,spec).mappingId()).isEqualTo("mapping");
+        physical.put("table","points");
+        unreadable(() -> MongoValidationStoredObservation.validate(root,payload,spec));
+    }
+
     private static Document unavailable(String state) {
         return new Document("state", state).append("logicalType", null).append("value", null);
     }

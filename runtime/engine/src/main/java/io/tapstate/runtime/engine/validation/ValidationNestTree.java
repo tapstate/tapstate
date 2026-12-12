@@ -47,7 +47,12 @@ public final class ValidationNestTree {
     }
     /** Source bindings read original physical row fields, before static projection can rename/drop them. */
     public record ArrayKeys(ValidationKeyBinding sourceRow, ValidationKeyBinding sourceElement,
-                            ValidationKeyBinding targetElement, Optional<ValidationKeyBinding> targetRow) {
+                            ValidationKeyBinding targetElement, Optional<ValidationKeyBinding> targetRow,
+                            boolean projectedIdentity) {
+        public ArrayKeys(ValidationKeyBinding sourceRow, ValidationKeyBinding sourceElement,
+                ValidationKeyBinding targetElement, Optional<ValidationKeyBinding> targetRow) {
+            this(sourceRow,sourceElement,targetElement,targetRow,false);
+        }
         public ArrayKeys {
             Objects.requireNonNull(sourceRow, "sourceRow"); Objects.requireNonNull(sourceElement, "sourceElement");
             Objects.requireNonNull(targetElement, "targetElement"); Objects.requireNonNull(targetRow, "targetRow");
@@ -110,8 +115,15 @@ public final class ValidationNestTree {
     private final RollupFold.Validation rollups;
     private final RootStages rootStages;
 
+    public record MemberProjection(String stepId, String path, String output,
+            Function<List<Map<String,Object>>,Object> evaluate) {}
+
     /** Root relationship stages share one physical root. A map applies only to final root values. */
-    public record RootStages(int firstChildren, Optional<ValidationStaticMap> outputMap, long prefixBytes) {
+    public record RootStages(int firstChildren, Optional<ValidationStaticMap> outputMap, long prefixBytes,
+                             Optional<MemberProjection> computed) {
+        public RootStages(int firstChildren, Optional<ValidationStaticMap> outputMap, long prefixBytes) {
+            this(firstChildren,outputMap,prefixBytes,Optional.empty());
+        }
         public RootStages {
             Objects.requireNonNull(outputMap, "outputMap");
             if (firstChildren < 0 || prefixBytes < 0) throw invalid("rootStages");
@@ -831,7 +843,8 @@ public final class ValidationNestTree {
                             return new ValidationNestArraySourceRead.Classified(evaluated.source(), Optional.empty());
                         }
                         budget.reserve(2L * ValidationKey.MAX_KEY_BYTES);
-                        var rowKey = keys.sourceRow().read(raw); var element = keys.sourceElement().read(raw);
+                        var identityRow = keys.projectedIdentity() ? evaluated.projection().row() : raw;
+                        var rowKey = keys.sourceRow().read(identityRow); var element = keys.sourceElement().read(identityRow);
                         if (!(rowKey instanceof ValidationKeyBinding.Bound) || !(element instanceof ValidationKeyBinding.Bound)) {
                             retain(evaluated, unkeyed);
                             var causes = new LinkedHashSet<Finding>();
@@ -920,6 +933,32 @@ public final class ValidationNestTree {
                 budget.reserve(outputMap.executionReservationBytes(expected.row()));
                 expected = outputMap.applyPartial(expected.row(), expected.unavailablePaths(), expected.definedFields());
             }
+            if (atRoot && result.method() == ValidationMethod.FULL_COLUMN && rootStages.computed().isPresent()) {
+                budget.reserve(12L * limits.row().bytes());
+                budget.operations(16L * limits.elements());
+                var selection = rootStages.computed().orElseThrow();
+                var branch = node.children.stream().filter(item -> path(item.relation).equals(List.of(selection.path())))
+                        .findFirst().orElse(null);
+                var fields = new LinkedHashMap<>(expected.row().fields());
+                var masks = new ArrayList<>(expected.unavailablePaths());
+                if (branch == null || branch.array.groups().stream().anyMatch(ValidationNestArrayMembers.SourceGroup::conflict)) {
+                    propagate(node.scope, List.of(selection.path()), List.of(selection.output()));
+                    masks.add(List.of(selection.output()));
+                } else {
+                    var members = new ArrayList<Map<String,Object>>();
+                    long retained = 0;
+                    for (var group : branch.array.groups()) {
+                        authorized.run();
+                        var row = group.samples().getFirst().values();
+                        retained += 128L + row.accountedBytes();
+                        if (retained > limits.row().bytes()) throw limit("memberProjection");
+                        members.add(row.fields());
+                    }
+                    fields.put(selection.output(), selection.evaluate().apply(members));
+                }
+                expected = identity.applyPartial(ValidationValues.ownRow(fields, limits.row()), masks, expected.definedFields());
+                authorized.run();
+            }
             var checked = new ArrayList<ValidationNestCheckedSubtree>();
             if (result.method() == ValidationMethod.UNIQUE_KEY) {
                 for (var flat : node.flatChecks) checkFlatKey(node, flat, target, result);
@@ -950,6 +989,8 @@ public final class ValidationNestTree {
             budget.operations(limits.checkOperations());
             var sourceSample = Optional.of(node.original).filter(sample -> !unkeyedReads.contains(sample.readId()));
             if (result.method() == ValidationMethod.FULL_COLUMN) {
+                // Descendant checks belong to the Nest. The final root is the output of the saved map.
+                if (atRoot) rootStages.computed().ifPresent(selection -> result.comparisonRule(selection.stepId()));
                 ValidationFieldCheck.checkComposed(node.scope, expected.row(), target, sourceSample, Optional.empty(),
                         atRoot ? generatedId : Optional.empty(), compatible,
                         new ValidationValueComparison.TraversalLimits(limits.row(), limits.checkOperations()),

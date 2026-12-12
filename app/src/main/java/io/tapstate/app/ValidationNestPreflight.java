@@ -43,7 +43,7 @@ import java.util.Set;
 final class ValidationNestPreflight {
     record Declaration(Step.Inline step, NestRoot root, Map<String, ValidationTaskSpec.Table> inputs,
                        List<Step.Inline> prefix, List<Step.Inline> filters, Optional<Step.Inline> outputMap,
-                       int firstStageChildren) {}
+                       int firstStageChildren, ValidationNestBranches branches) {}
 
     record Inspection(ValidationRelationEvidence evidence, Map<List<String>, ValidationNestTree.Contribution> contributions) {}
 
@@ -56,7 +56,7 @@ final class ValidationNestPreflight {
     static Optional<Declaration> declare(ValidationDeclarations.Inspection output,
             ValidationTaskSpec.Mapping mapping, ArtifactStore artifacts) {
         var route = ValidationSelectedDeclarations.nestRoute(output);
-        if (route.isEmpty()) return Optional.empty();
+        if (route.isEmpty()) return ValidationNestBranches.declare(output,mapping,artifacts);
         int start = ValidationSelectedDeclarations.nestStart(route);
         var step = route.get(start);
         var root = ((TransformBody.Nest) step.body()).root();
@@ -90,7 +90,7 @@ final class ValidationNestPreflight {
         }
         var filters = route.subList(tail, route.size()).stream().filter(member -> member.body() instanceof TransformBody.Filter).toList();
         var outputMap = Optional.of(route.getLast()).filter(member -> member.body() instanceof TransformBody.MapProjection);
-        return Optional.of(new Declaration(step, root, java.util.Collections.unmodifiableMap(inputs), route.subList(0, start), filters, outputMap, firstStageChildren));
+        return Optional.of(new Declaration(step, root, java.util.Collections.unmodifiableMap(inputs), route.subList(0, start), filters, outputMap, firstStageChildren, ValidationNestBranches.NONE));
     }
 
     private static boolean supportsStage(NestRoot root) {
@@ -157,6 +157,42 @@ final class ValidationNestPreflight {
         if (plan.rootKey().isEmpty() || !hasIdentity(root, plan.rootKey().orElseThrow())) findings.add(unverified(node, "root.key"));
         if (!declaration.prefix().isEmpty() && !supportsPrefix(node, declaration.prefix(), plan))
             findings.add(unverified(node, "nest.rootProjection"));
+        var branches = declaration.branches();
+        if (!branches.parts().isEmpty()) {
+            for (var relation : plan.children()) {
+                List<ValidationKeyBinding.Component> expected = null;
+                for (var entry : branches.parts().entrySet()) {
+                    String id = entry.getKey();
+                    var part = entry.getValue();
+                    if (!part.alias().equals(relation.alias())) continue;
+                    var table = models.get(id);
+                    var fields = new LinkedHashMap<>(keys.get(id));
+                    var tag = branches.tagKey(id);
+                    if (fields.put(part.field(),tag)!=null || table.fields().stream().anyMatch(f -> f.name().equals(part.field()))
+                            || table.primaryKey().isEmpty() || !fields.keySet().containsAll(table.primaryKey())
+                            || table.primaryKey().size()>=ValidationKey.MAX_COMPONENTS) {
+                        findings.add(unverified(node,id+"/branchKey"));
+                        continue;
+                    }
+                    keys.put(id,fields);
+                    var member = relation.arrayKey().orElseThrow();
+                    var shape = new ArrayList<>(table.primaryKey());
+                    shape.addAll(member);
+                    var actual = shape.stream().map(fields::get).toList();
+                    if (expected!=null && !expected.equals(actual) || actual.contains(null)
+                            || fields.get(member.getLast()).domain()!=ValidationKey.Kind.EXACT_NUMBER)
+                        findings.add(unverified(node,id+"/branchDomains"));
+                    expected = actual;
+                    if (method==ValidationMethod.FULL_COLUMN) branches.selection().filter(p -> p.path().equals(relation.outputPath().orElseThrow()))
+                            .filter(p -> !fields.containsKey(p.projected())).ifPresent(p -> findings.add(unverified(node,id+"/"+p.projected())));
+                    var physical = new ValidationNestRelations.Relation(id,relation.parentAlias(),relation.shape(),
+                            relation.outputPath(),relation.treePath(),relation.direction(),relation.join(),
+                            Optional.of(table.primaryKey()),relation.arrayKey(),List.of());
+                    inspectRelation(node,physical,declaration.inputs(),observed,models,keys,relations,findings);
+                }
+            }
+            return new Inspection(new ValidationRelationEvidence(relations,findings),Map.of());
+        }
         for (var relation : plan.children()) inspectRelation(node, relation, declaration.inputs(), observed, models, keys, relations, findings);
         if (!declaration.filters().isEmpty()) {
             try {
