@@ -144,7 +144,7 @@ final class MongoCachePipelineRebuilds implements PipelineCacheRebuilds {
         if(MongoCachePipelinePreparations.phase(row,old)!=PipelineCachePreparations.Phase.PREPARED
                 || !original.previousPreparationId().equals(row.get(PIPELINE_PREPARATION,Document.class).getString(PREPARATION_ID)))throw rebuild(old);
         var state=new MongoCachePipelineAccess(client,database,old,null,() -> active(original),retention).state(session, true);
-        requirePriorMarker(row,old,original.previousPreparationId(),state);
+        requirePriorMarkerForClearing(row, old, original.previousPreparationId(), state);
         if(state.getLong(EPOCH)!=request.originalStateEpoch())throw rebuild(old);
         return MongoPipelineSourcePreparations.retained(session,database,old).directChannels().stream()
                 .map(DirectChannelPreparation::context).collect(java.util.stream.Collectors.toSet());
@@ -257,7 +257,7 @@ final class MongoCachePipelineRebuilds implements PipelineCacheRebuilds {
             throw rebuild(old);
         }
         var state = stores.access().state(ctx.session(), row);
-        requirePriorMarker(row, old, original.previousPreparationId(), state);
+        requirePriorMarkerForClearing(row, old, original.previousPreparationId(), state);
         requireAdvanceableCounters(request, state, claim);
         MongoPipelineSourcePreparations.retained(row, old);
         var consumers = new MongoSrsConsumerStore(client, database, business, () -> active(original), () -> {});
@@ -449,12 +449,18 @@ final class MongoCachePipelineRebuilds implements PipelineCacheRebuilds {
                         .equals(MongoPipelineStateRebuilds.originalFullInputs(full))) throw fenced();
     }
 
-    /**
-     * Validates a stored rebuild marker and returns true only when it belongs to the current scope.
-     * Returns false when the marker is absent, verified as pre-retirement legacy history, or
-     * verified as stale prior-generation history that the next clearing replacement overwrites.
-     */
+    /** Returns whether the marker proves the current scope, with verified pre-retirement history ignored. */
     static boolean requirePriorMarker(Document row, PipelineIntentScope scope, String preparationId, Document state) {
+        return validatePriorMarker(row, scope, preparationId, state, false);
+    }
+
+    /** A confirmed clearing replacement may disregard stale history that it can overwrite. */
+    static void requirePriorMarkerForClearing(Document row, PipelineIntentScope scope, String preparationId, Document state) {
+        validatePriorMarker(row, scope, preparationId, state, true);
+    }
+
+    private static boolean validatePriorMarker(Document row, PipelineIntentScope scope, String preparationId,
+            Document state, boolean allowStaleHistory) {
         if (!row.containsKey(PIPELINE_REBUILD)) return false;
         try {
             var marker = row.get(PIPELINE_REBUILD, Document.class);
@@ -484,22 +490,20 @@ final class MongoCachePipelineRebuilds implements PipelineCacheRebuilds {
                 if (!preparationId.equals(marker.get(PREPARATION_ID))) throw unreadable(scope);
                 return true;
             }
-            if (acceptsEarlierGenerationMarker(row, scope, preparationId, state,
-                    new PriorMarker(marker, target, epoch, writeFence, claim))) return false;
+            var historical = new PriorMarker(marker, target, epoch, writeFence, claim);
+            if (row.containsKey(PIPELINE_RETIREMENT)) {
+                if (isPreRetirementRebuildMarker(row, scope, state, historical)) return false;
+            } else if (allowStaleHistory && isStalePriorGenerationMarker(row, scope, state, historical)) {
+                warnStaleHistory(scope, preparationId, historical);
+                return false;
+            }
             throw unreadable(scope);
         } catch (IllegalArgumentException | NullPointerException | ClassCastException invalid) { throw unreadable(scope); }
     }
     private record PriorMarker(Document marker, PipelineIntentScope target, long epoch, long writeFence,
             WorkloadClaimFence claim) {}
 
-    private static boolean acceptsEarlierGenerationMarker(Document row, PipelineIntentScope scope,
-            String preparationId, Document state, PriorMarker prior) {
-        if (row.containsKey(PIPELINE_RETIREMENT)) {
-            return isPreRetirementRebuildMarker(row, scope, state, prior);
-        }
-        if (!isStalePriorGenerationMarker(row, scope, state, prior)) {
-            return false;
-        }
+    private static void warnStaleHistory(PipelineIntentScope scope, String preparationId, PriorMarker prior) {
         String pipeline = scope.pipelineId();
         long currentGeneration = scope.stateGeneration();
         long markerGeneration = prior.target().stateGeneration();
@@ -508,7 +512,6 @@ final class MongoCachePipelineRebuilds implements PipelineCacheRebuilds {
         LOG.warn("Ignoring a pipeline rebuild marker from an earlier generation "
                         + "(pipeline={}, generation={}, markerGeneration={}, operation={}, markerPreparation={}, currentPreparation={})",
                 pipeline, currentGeneration, markerGeneration, operation, markerPreparation, preparationId);
-        return true;
     }
 
     /**
