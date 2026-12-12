@@ -9,6 +9,7 @@ import io.tapstate.core.validation.ValidationError;
 import io.tapstate.spi.store.IoError;
 import io.tapstate.spi.store.ValidationResultStore;
 import io.tapstate.spi.store.ValidationReports;
+import io.tapstate.spi.store.ValidationControlStore.StopReason;
 import io.tapstate.core.validation.*;
 import org.bson.Document;
 import org.bson.RawBsonDocument;
@@ -57,7 +58,7 @@ final class MongoValidationResultStore implements ValidationResultStore,Validati
                 while(cursor.hasNext()){
                     var value=snapshot(decodeBounded(cursor.next(),reports.getCodecRegistry().get(Document.class),MAX_REPORT_HEADER_BYTES,"report-bson-size"));int mismatches=(int)value.counts().stream().filter(count->count.sourceCount()!=count.targetCount()).count();
                     items.add(new Summary(value.reference(),value.specification().method(),value.closed(),value.terminal(),value.terminalKnownAt(),
-                            value.endedAt(),value.window(),value.rootCount(),value.retainedBytes(),value.counts().size(),mismatches));
+                            value.endedAt(),value.window(),value.rootCount(),value.retainedBytes(),value.counts().size(),mismatches,value.stopReason()));
                 }
             }
             return new Page<>(items,reports.countDocuments(session,filter),page);
@@ -85,15 +86,23 @@ final class MongoValidationResultStore implements ValidationResultStore,Validati
             return new Page<>(items,number(report,"rootCount"),page);
         });
     }
+    @Override public java.util.Optional<RootDetail> publishedRoot(Reference reference,String rootHash){
+        return root(reference,rootHash,true);
+    }
     @Override public java.util.Optional<RootDetail> root(Reference reference,String rootHash){
+        return root(reference,rootHash,false);
+    }
+    private java.util.Optional<RootDetail> root(Reference reference,String rootHash,boolean publishedOnly){
         Objects.requireNonNull(reference);admission.requirePipeline(reference.pipelineId());
         if(rootHash==null||!rootHash.matches("[a-f0-9]{64}"))throw invalid("report.rootHash");
         return admission.transaction(session->{
             var report=referenced(session,reference);if(report==null)return java.util.Optional.empty();
+            var original=snapshot(report);
+            if(publishedOnly && !original.observationsVisible())return java.util.Optional.empty();
             var id=new Document("report",report.get("_id")).append("rootHash",new Binary(java.util.HexFormat.of().parseHex(rootHash)));
             var row=decodeBounded(differences.withDocumentClass(RawBsonDocument.class).find(session,new Document("_id",id).append("openVersion",reference.sequence())).batchSize(1).first(),
                     differences.getCodecRegistry().get(Document.class),MAX_ROOT_BYTES,"root-bson-size");
-            if(row==null)return java.util.Optional.empty();var root=validateRoot(row,reference,snapshot(report).specification());
+            if(row==null)return java.util.Optional.empty();var root=validateRoot(row,reference,original.specification());
             return java.util.Optional.of(new RootDetail(rootHash,number(row,"revision"),root,portable(row.get("payload",Document.class))));
         });
     }
@@ -101,6 +110,7 @@ final class MongoValidationResultStore implements ValidationResultStore,Validati
         Objects.requireNonNull(command);var known=command.known();var expected=known.run().report();requireCluster(expected);
         var next=new Document("formatVersion",1).append("state",known.state().name()).append("countingGeneration",known.run().countingGeneration())
                 .append("knownAt",command.knownAt().toString());
+        if(known.stopReason()!=null)next.put("stopReason",known.stopReason().name());
         if(known.endedAt()!=null)next.put("endedAt",new Document("seconds",known.endedAt().getEpochSecond()).append("nanos",known.endedAt().getNano()));
         if(command.window()!=null)next.put("window",window(command.window()));
         if(command.failure()!=null)next.put("failure",failure(command.failure()));
@@ -115,6 +125,7 @@ final class MongoValidationResultStore implements ValidationResultStore,Validati
             if(previous!=null){
                 if(!known.state().name().equals(previous.getString("state"))||number(previous,"countingGeneration")!=known.run().countingGeneration())
                     throw invalid("report.conflictingTerminal");
+                if(!Objects.equals(previous.get("stopReason"),next.get("stopReason")))throw invalid("report.conflictingStopReason");
                 next.put("knownAt",previous.get("knownAt"));
                 if(!Objects.equals(previous.get("endedAt"),next.get("endedAt")))throw invalid("report.conflictingTerminalTime");
                 mergeFacts(next,previous);
@@ -501,7 +512,8 @@ final class MongoValidationResultStore implements ValidationResultStore,Validati
             if(rootCount>MAX_STORED_ROOTS||retained<summaryBytes||retained>MAX_REPORT_BYTES)throw unreadable("report-accounting");
             return new Snapshot(start,specification,row.getBoolean("closed"),terminal==null?null:ValidationRunState.valueOf(terminal.getString("state")),
                     terminal==null?null:java.time.Instant.parse(terminal.getString("knownAt")),terminalEnd(terminal),window(facts),
-                    facts==null||!facts.containsKey("failure")?null:failure(facts.get("failure",Document.class)),rootCount,retained,counts,failures);
+                    facts==null||!facts.containsKey("failure")?null:failure(facts.get("failure",Document.class)),rootCount,retained,counts,failures,
+                    terminal!=null&&terminal.containsKey("stopReason")?StopReason.valueOf(terminal.getString("stopReason")):null);
         }catch(RuntimeException bad){throw unreadable("report-snapshot");}
     }
     private static java.time.Instant end(Document row,Map<Reference,io.tapstate.spi.store.ValidationControlStore.Status> pending){

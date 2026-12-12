@@ -70,6 +70,7 @@ final class ValidationRunLifecycle {
     private final ValidationFailureLatch failure = new ValidationFailureLatch();
     private ValidationRunState state = ValidationRunState.STARTING;
     private boolean reserved, joined, localJoined, born, waiting, attempted, unknown, retired, drained, processorReceipt, retirementNotified;
+    private volatile boolean manualStop;
     private boolean desiredComplete;
     private ValidationRunState terminalChoice;
     private ValidationControlStore.Transition pendingTransition;
@@ -111,6 +112,7 @@ final class ValidationRunLifecycle {
     }
 
     /** Deadline/owner-loss safe: local fences and cancellation signal do not perform durable I/O. */
+    void requestStop() { manualStop=true; stop(); }
     void stop() { stopping.set(true); local.sealPublication(); var current = execution; if (current != null) current.cancel(); }
     void fail(Throwable reported) { failure.record(Objects.requireNonNull(reported)); stop(); }
 
@@ -280,7 +282,7 @@ final class ValidationRunLifecycle {
     }
     private void change(ValidationRunState next) {
         for (int step = 0; step < ValidationRunState.values().length; step++) {
-            pendingTransition = new ValidationControlStore.Transition(original, state, next);
+            pendingTransition = new ValidationControlStore.Transition(original, state, next, manualStop && next == ValidationRunState.STOPPING);
             reconcileTransition();
             if (state == next || state.terminal()) return;
             if (next == ValidationRunState.COMPLETED && state == ValidationRunState.STOPPING && terminalChoice == ValidationRunState.STOPPED) return;

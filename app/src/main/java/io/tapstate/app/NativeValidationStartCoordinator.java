@@ -558,14 +558,15 @@ final class NativeValidationStartCoordinator implements AutoCloseable {
     private static Status passive(ValidationOperation operation,ValidationReportAdmission.Start start,boolean closed,ValidationReports.Snapshot retained){
         return new Status(operation,start.run().runId(),Outcome.ACCEPTED,retained==null||retained.terminal()==null?null:retained.terminal().name(),retained!=null,
                 false,retained==null||retained.terminal()==null,retained!=null&&retained.terminal()!=null,Drain.UNKNOWN,
-                retained==null||retained.failure()==null?null:retained.failure().code(),List.of());
+                retained==null||retained.failure()==null?null:retained.failure().code(),List.of(),
+                retained==null||retained.stopReason()==null?null:retained.stopReason().name());
     }
     private static Status project(ValidationOperation operation,ValidationOwnerRouter.CommandReply reply){
         if(reply.outcome()!=ValidationOwnerRouter.Outcome.ACCEPTED)return status(operation,outcome(reply.outcome()),reply.reasonCode());
         return new Status(operation,reply.original().request().run(),Outcome.ACCEPTED,reply.state(),reply.admitted(),reply.waiting(),reply.unknown(),reply.retired(),
-                reply.drained()?Drain.DRAINED:Drain.NOT_DRAINED,reply.reasonCode(),reply.tables().stream().map(table->new Table(table.mappingId(),table.phase().name())).toList());
+                reply.drained()?Drain.DRAINED:Drain.NOT_DRAINED,reply.reasonCode(),reply.tables().stream().map(table->new Table(table.mappingId(),table.phase().name())).toList(),reply.stopReason());
     }
-    private static Status compact(Status value){return new Status(value.original(),value.run(),value.outcome(),value.state(),value.admitted(),value.waiting(),value.controlUnknown(),value.retired(),value.drain(),value.reason(),List.of());}
+    private static Status compact(Status value){return new Status(value.original(),value.run(),value.outcome(),value.state(),value.admitted(),value.waiting(),value.controlUnknown(),value.retired(),value.drain(),value.reason(),List.of(),value.stopReason());}
     private static Status status(ValidationOperation original,Outcome outcome,String reason){return new Status(original,runId(original),outcome,null,false,false,true,false,Drain.UNKNOWN,reason,List.of());}
     private static Outcome outcome(ValidationOwnerRouter.Outcome outcome){return switch(outcome){case ACCEPTED->Outcome.ACCEPTED;case CAPACITY->Outcome.CAPACITY;case BUSY->Outcome.BUSY;case REJECTED,REDIRECT->Outcome.REJECTED;case UNKNOWN->Outcome.UNKNOWN;};}
     private static boolean matches(Context context,Member member){return !member.isLiteMember()&&context.member().equals(member.getUuid())

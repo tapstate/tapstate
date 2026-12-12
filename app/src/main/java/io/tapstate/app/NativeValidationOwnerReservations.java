@@ -305,8 +305,8 @@ final class NativeValidationOwnerReservations implements ValidationOwnerRouter.L
             return new ValidationReportAdmission.Start(task(request),request.configurationRevision(),request.startSequence(),request.command().toString(),identity);
         }finally{local.lock.unlock();unpin(local);}
     }
-    record Pending(boolean stopped,boolean drained,ValidationRunState terminal,boolean admitted,String reason) {
-        Pending(boolean stopped,boolean drained){this(stopped,drained,null,false,null);}
+    record Pending(boolean stopped,boolean drained,ValidationRunState terminal,boolean admitted,String reason,String stopReason) {
+        Pending(boolean stopped,boolean drained){this(stopped,drained,null,false,null,null);}
     }
     /** Exact existing handoff only; missing status never creates a Pipeline registry or native authority. */
     Optional<Pending> pending(Request request,ValidationOwner expected,boolean stop){
@@ -326,7 +326,7 @@ final class NativeValidationOwnerReservations implements ValidationOwnerRouter.L
                     ||!original.bound.budget().identity().owner().equals(expected))return Optional.empty();
             // This is an immutable local receipt, not authority to resume or control a retired run.
             if(original.completed&&original.terminal!=null)return Optional.of(new Pending(original.terminal==ValidationRunState.STOPPED,
-                    original.bound.fullyReleased(),original.terminal,original.terminalAdmitted,original.reason));
+                    original.bound.fullyReleased(),original.terminal,original.terminalAdmitted,original.reason,original.stopReason));
             synchronized(original){
                 if(!original.preparing&&!original.unknown&&!original.claimUncertain&&!original.activated&&original.cancelled.get()
                         &&original.metadata==null&&original.bound.fullyReleased())return Optional.of(new Pending(true,true));
@@ -567,7 +567,7 @@ final class NativeValidationOwnerReservations implements ValidationOwnerRouter.L
                         return new Handoff(candidate.getKey(),original,original.previous,Set.copyOf(blocked));
                     }
                 }else if(original.completed&&original.terminalWithoutReport&&original.namesOriginal(permission.start())){
-                    var receipt=new TerminalReceipt(original.request,permission.start(),new Pending(original.terminal==ValidationRunState.STOPPED,true,original.terminal,original.terminalAdmitted,original.reason));
+                    var receipt=new TerminalReceipt(original.request,permission.start(),new Pending(original.terminal==ValidationRunState.STOPPED,true,original.terminal,original.terminalAdmitted,original.reason,original.stopReason));
                     return new Handoff(candidate.getKey(),original,receipt,Set.of());
                 }
             }
@@ -689,6 +689,7 @@ final class NativeValidationOwnerReservations implements ValidationOwnerRouter.L
         private volatile Runnable stop;
         private volatile ValidationRunState terminal;
         private boolean terminalAdmitted,terminalWithoutReport;
+        private String stopReason;
         // Publishes lifecycle handles or snapshots; reservation, pipeline and handle guards protect mutation.
         @SuppressWarnings("java:S3077")
         private volatile TerminalReceipt previous;
@@ -733,10 +734,10 @@ final class NativeValidationOwnerReservations implements ValidationOwnerRouter.L
             reportPending=false;
             if(completed&&bound!=null&&bound.fullyReleased())clearMetadata();
         }
-        synchronized void rememberTerminal(ValidationRunState state,boolean admitted,String code,boolean reportBorn){
+        synchronized void rememberTerminal(ValidationRunState state,boolean admitted,String code,boolean reportBorn,String cause){
             if(!state.terminal())throw new IllegalArgumentException("original terminal receipt needs a terminal state");
             if(terminal!=null){if(terminal!=state||terminalAdmitted!=admitted)throw new IllegalStateException("original terminal receipt changed");return;}
-            terminalAdmitted=admitted;terminalWithoutReport=!reportBorn;if(reason==null)reason=code;terminal=state;
+            stopReason=cause;terminalAdmitted=admitted;terminalWithoutReport=!reportBorn;if(reason==null)reason=code;terminal=state;
         }
         private boolean namesOriginal(ValidationReportAdmission.Start start){
             return start!=null&&bound!=null&&start.equals(new ValidationReportAdmission.Start(task(request),request.configurationRevision(),

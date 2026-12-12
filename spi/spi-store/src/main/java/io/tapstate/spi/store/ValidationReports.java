@@ -23,14 +23,27 @@ public interface ValidationReports {
     }
     record Summary(Reference reference,ValidationMethod method,boolean closed,ValidationRunState terminal,
             Instant terminalKnownAt,Instant endedAt,ValidationReportMetadata.Window window,long rootCount,long retainedBytes,
-            int countedTables,int mismatchedTables){
+            int countedTables,int mismatchedTables,ValidationControlStore.StopReason stopReason){
+        public Summary(Reference reference,ValidationMethod method,boolean closed,ValidationRunState terminal,
+                Instant terminalKnownAt,Instant endedAt,ValidationReportMetadata.Window window,long rootCount,long retainedBytes,
+                int countedTables,int mismatchedTables){
+            this(reference,method,closed,terminal,terminalKnownAt,endedAt,window,rootCount,retainedBytes,countedTables,mismatchedTables,null);
+        }
         public Summary{Objects.requireNonNull(reference);Objects.requireNonNull(method);
             if(rootCount<0||retainedBytes<0||countedTables<0||mismatchedTables<0||mismatchedTables>countedTables
                     ||terminal!=null&&(!closed||!terminal.terminal()||terminalKnownAt==null))throw invalid("report.summary");}
     }
     record Snapshot(ValidationReportAdmission.Start admission,ValidationRunSpec specification,boolean closed,
             ValidationRunState terminal,Instant terminalKnownAt,Instant endedAt,ValidationReportMetadata.Window window,ValidationReportMetadata.Failure failure,
-            long rootCount,long retainedBytes,List<ValidationCountCheck> counts,List<ValidationTableFailure> tableFailures){
+            long rootCount,long retainedBytes,List<ValidationCountCheck> counts,List<ValidationTableFailure> tableFailures,
+            ValidationControlStore.StopReason stopReason){
+        public Snapshot(ValidationReportAdmission.Start admission,ValidationRunSpec specification,boolean closed,
+                ValidationRunState terminal,Instant terminalKnownAt,Instant endedAt,ValidationReportMetadata.Window window,
+                ValidationReportMetadata.Failure failure,long rootCount,long retainedBytes,List<ValidationCountCheck> counts,
+                List<ValidationTableFailure> tableFailures){
+            this(admission,specification,closed,terminal,terminalKnownAt,endedAt,window,failure,rootCount,retainedBytes,counts,tableFailures,null);
+        }
+        public boolean observationsVisible(){return visible(closed,terminal,stopReason);}
         public Snapshot(ValidationReportAdmission.Start admission,ValidationRunSpec specification,boolean closed,
                 ValidationRunState terminal,Instant terminalKnownAt,Instant endedAt,ValidationReportMetadata.Window window,
                 ValidationReportMetadata.Failure failure,long rootCount,long retainedBytes,List<ValidationCountCheck> counts){
@@ -83,6 +96,14 @@ public interface ValidationReports {
     Optional<Snapshot> find(Reference reference);
     Page<RootSummary> roots(Reference reference,Paging page);
     Optional<RootDetail> root(Reference reference,String rootHash);
+    static boolean visible(boolean closed,ValidationRunState state,ValidationControlStore.StopReason reason){
+        return closed && (state==ValidationRunState.COMPLETED ||
+                state==ValidationRunState.STOPPED && reason==ValidationControlStore.StopReason.PROBLEM_LIMIT);
+    }
+    /** Public FULL reads require an archived result. Internal observation checks can still use root. */
+    default Optional<RootDetail> publishedRoot(Reference reference,String rootHash){
+        return find(reference).filter(Snapshot::observationsVisible).flatMap(report -> root(reference,rootHash));
+    }
     Mirror mirror(TerminalMirror command);
     Mirror observe(Observation command);
     Cleanup retain(Retention command);

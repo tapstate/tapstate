@@ -99,7 +99,10 @@ final class ValidationOwnerRouter implements AutoCloseable {
         ValidationOwner owner(){return new ValidationOwner(cluster,request.pipeline(),node,boot,claim,execution,topology);}
         static Command of(Action action,Request request,ValidationOwner owner){return new Command(action,request,owner.clusterId(),owner.nodeId(),owner.bootId(),owner.claimGeneration(),owner.executionGeneration(),owner.topologyRevision());}
     }
-    record CommandReply(Outcome outcome,Command original,String state,boolean admitted,boolean waiting,boolean unknown,boolean retired,boolean drained,String reasonCode,List<ValidationRunLifecycle.Table> tables) implements Serializable {
+    record CommandReply(Outcome outcome,Command original,String state,boolean admitted,boolean waiting,boolean unknown,boolean retired,boolean drained,String reasonCode,List<ValidationRunLifecycle.Table> tables,String stopReason) implements Serializable {
+        CommandReply(Outcome outcome,Command original,String state,boolean admitted,boolean waiting,boolean unknown,boolean retired,boolean drained,String reasonCode,List<ValidationRunLifecycle.Table> tables){
+            this(outcome,original,state,admitted,waiting,unknown,retired,drained,reasonCode,tables,null);
+        }
         CommandReply{Objects.requireNonNull(outcome);Objects.requireNonNull(original);
             tables=List.copyOf(tables);if(tables.size()>io.tapstate.core.validation.ValidationTaskSpec.MAX_MAPPINGS)throw invalid("routing.tableProgress");
             if(outcome==Outcome.ACCEPTED){if(state==null)throw invalid("routing.commandState");io.tapstate.core.validation.ValidationRunState.valueOf(state);}

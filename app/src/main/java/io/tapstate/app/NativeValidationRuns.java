@@ -50,6 +50,10 @@ final class NativeValidationRuns implements AutoCloseable {
         var admitted=candidate.observed;candidate.dispatch();return admitted;
     }
     ValidationRunLifecycle.Status read(ValidationRunIdentity original) {var run=runs.get(original);if(run==null)throw invalid("runs.originalUnavailable");return run.observed;}
+    String stopReason(ValidationRunIdentity original){
+        var actor=runs.get(original);
+        return actor==null?null:actor.stopReason();
+    }
     List<ValidationRunLifecycle.Table> tables(ValidationRunIdentity original){
         var actor=runs.get(original);if(actor==null)throw invalid("runs.originalUnavailable");var current=actor.execution;
         if(current!=null)return current.tables();
@@ -67,7 +71,7 @@ final class NativeValidationRuns implements AutoCloseable {
     }
     boolean controlIdle(ValidationRunIdentity original){var actor=runs.get(original);return actor==null||!actor.inFlight.get();}
     Optional<ValidationReportMetadata.Failure> reportFailure(ValidationRunIdentity original){var actor=runs.get(original);return actor==null?Optional.empty():Optional.ofNullable(actor.reportFailure);}
-    void stop(ValidationRunIdentity original) {var run=runs.get(original);if(run==null)throw invalid("runs.originalUnavailable");run.lifecycle.stop();run.dispatch();}
+    void stop(ValidationRunIdentity original) {var run=runs.get(original);if(run==null)throw invalid("runs.originalUnavailable");run.lifecycle.requestStop();run.dispatch();}
     private void tick(){synchronized(quotas){for(var shared:List.copyOf(quotas.values()))releaseShared(shared);}var ordered=List.copyOf(runs.values());if(ordered.isEmpty()){synchronized(quotas){if(closed&&quotas.isEmpty())polling.cancel(false);}return;}int offset=Math.floorMod(rotation.getAndIncrement(),ordered.size());for(int index=0;index<ordered.size();index++)ordered.get((offset+index)%ordered.size()).dispatch();}
     private Shared shared(Actor actor) {
         var key=new Generation(actor.original.identity().owner(),actor.original.countingGeneration());
@@ -250,6 +254,10 @@ final class NativeValidationRuns implements AutoCloseable {
             reports.observe(new ValidationReports.Observation(original.report(),readingStarted==null?null:
                     new ValidationReportMetadata.Window(readingStarted,readingFinished),NativeValidationReportFailure.capture(lifecycle.executionFailure(),reportRedactor)));
         }
+        String stopReason(){
+            var known=terminalKnown;
+            return known==null||known.stopReason()==null?null:known.stopReason().name();
+        }
         @Override public void retired(ValidationRunState terminal){
             // Obtain the original CACHE receipt while this original tenure is still retained.
             if(terminalKnown==null){
@@ -257,7 +265,7 @@ final class NativeValidationRuns implements AutoCloseable {
                 if(known!=null){if(!known.retired()||known.state()!=terminal)throw invalid("runs.terminalUnknown");terminalKnown=known;terminalKnownAt=clock.instant();}
             }
             var failure=lifecycle.executionFailure();
-            reservation.rememberTerminal(terminal,lifecycle.status().admitted(),NativeValidationReportFailure.code(failure),lifecycle.reportBorn());
+            reservation.rememberTerminal(terminal,lifecycle.status().admitted(),NativeValidationReportFailure.code(failure),lifecycle.reportBorn(),stopReason());
             var value=shared;if(value!=null){value.quota.retired(original,terminal,value.frame.references()>1);value.members.remove(original.identity());releaseShared(value);}
             reservation.releaseAfterKnownTerminal();retirementReleased=true;
         }

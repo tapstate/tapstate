@@ -18,6 +18,23 @@ class MongoValidationReportsIT {
     @Container static final MongoDBContainer CACHE=MongoValidationTaskStoreIT.CACHE;
     private record Run(MongoValidationTaskStoreIT.Reserved reservation,ValidationControlStore.Run run){}
 
+    @Test void limitSurvivesAReplacementGenerationBeforeTheOriginalReportIsMirrored(){
+        try(var f=new MongoValidationTaskStoreIT.Fixture()){
+            var create=f.create("flow");f.tasks.create(create);var first=open(f,create.task(),"limited");
+            var access=first.reservation().access();
+            assertThat(access.control().latchProblemLimit(first.run())).isEqualTo(ValidationControlStore.Mutation.APPLIED);
+            retire(first,ValidationRunState.STOPPED);
+            var next=open(f,create.task(),"later");
+            assertThat(next.reservation().access().control().snapshot(next.run().identity().owner()).problemLimit()).isFalse();
+            var known=next.reservation().access().control().read(next.run().identity().owner(),first.run()).orElseThrow();
+            var mirror=new ValidationReports.TerminalMirror(known,Instant.EPOCH,null,null);
+            assertThat(access.reports().mirror(mirror)).isEqualTo(ValidationReports.Mirror.APPLIED);
+            assertThat(access.reports().mirror(mirror)).isEqualTo(ValidationReports.Mirror.DUPLICATE);
+            var stored=SystemCollections.VALIDATION_REPORTS.on(f.configDb).find(
+                    new Document("_id",MongoValidationAdmissionStore.reportId(first.run().identity()))).first();
+            assertThat(stored.get("terminalMetadata",Document.class).get("stopReason")).isEqualTo("PROBLEM_LIMIT");
+        }
+    }
     @Test void typedReportQueriesKeepExactEpochsValuesAndKnownTerminalDiagnostics(){
         try(var f=new MongoValidationTaskStoreIT.Fixture()){
             var proposal=f.create(rowComparison(f));

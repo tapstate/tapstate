@@ -76,6 +76,23 @@ class MongoValidationControlStoreIT {
         }
     }
 
+    @Test void priorManualStopAndLaterQuotaStopKeepDifferentOriginalCauses() {
+        try (var f = new Fixture()) {
+            var manual=f.run("a",ValidationMode.FULL,"a",1);
+            var limited=f.run("b",ValidationMode.FULL,"b",1);
+            var peer=f.run("c",ValidationMode.FULL,"c",1);
+            for(var run:List.of(manual,limited,peer)) assertThat(f.first.join(run)).isEqualTo(Join.JOINED);
+            f.first.transition(new Transition(manual,ValidationRunState.STARTING,ValidationRunState.STOPPING,true));
+            assertThat(f.second.latchProblemLimit(limited)).isEqualTo(Mutation.APPLIED);
+            f.first.transition(new Transition(peer,ValidationRunState.STARTING,ValidationRunState.STOPPING,true));
+            for(var run:List.of(manual,limited,peer)){
+                f.first.transition(new Transition(run,ValidationRunState.STOPPING,ValidationRunState.STOPPED));
+                var known=f.second.read(run.identity().owner(),run).orElseThrow();
+                assertThat(known.stopReason()).isEqualTo(run==manual?StopReason.MANUAL:StopReason.PROBLEM_LIMIT);
+            }
+        }
+    }
+
     @Test void successorTerminatesOldRunWithItsOwnFenceAndLateOldCommandsCannotAffectNewWork() {
         try (var f = new Fixture()) {
             var old = f.run("task", ValidationMode.FULL, "old", 1); f.first.join(old);

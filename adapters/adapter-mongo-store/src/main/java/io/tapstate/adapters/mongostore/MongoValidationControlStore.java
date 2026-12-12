@@ -166,7 +166,7 @@ final class MongoValidationControlStore implements ValidationControlStore,Valida
                 var row = rows.find(session, new Document("_id", id)).projection(controlHeader()).first(); if (row == null) throw unreadable("missing-slot-run");
                 var run = decodeRun(row); requireRow(row, run, false);
                 if (!current(control, run) || row.getBoolean("retired")) throw unreadable("slot-owner");
-                active.add(new Status(run, state(row), false, endedAt(row)));
+                active.add(new Status(run, state(row), false, endedAt(row),stopReason(row)));
             }
             var ledger = control.get("owner", Document.class);
             return new Snapshot(authority, ledger == null ? null : owner(ledger, authority.pipelineId()), control.getLong("countingGeneration"),
@@ -179,7 +179,7 @@ final class MongoValidationControlStore implements ValidationControlStore,Valida
         if (!authority.clusterId().equals(original.identity().owner().clusterId()) || !authority.pipelineId().equals(original.identity().owner().pipelineId())) throw fenced();
         return transaction(authority, false, session -> {
             control(session, authority.pipelineId()); var row = row(session, original);
-            return row == null ? Optional.empty() : Optional.of(new Status(decodeRun(row), state(row), row.getBoolean("retired"), endedAt(row)));
+            return row == null ? Optional.empty() : Optional.of(new Status(decodeRun(row), state(row), row.getBoolean("retired"), endedAt(row),stopReason(row)));
         });
     }
 
@@ -198,7 +198,7 @@ final class MongoValidationControlStore implements ValidationControlStore,Valida
                     if(++seen>MAX_RETAINED_RUNS)throw limit();var row=cursor.next();bounded(row,32*1024);
                     var run=decodeRun(row);requireRow(row,run,false);
                     if(run.admission()==null||!run.admission().task().equals(selection.task())||run.identity().mode()!=selection.mode())throw unreadable("history-scope");
-                    var status=new Status(run,state(row),row.getBoolean("retired"),endedAt(row));
+                    var status=new Status(run,state(row),row.getBoolean("retired"),endedAt(row),stopReason(row));
                     if(!status.retired()){unsettled++;continue;}
                     if(status.endedAt()==null){unknown++;continue;}
                     known++;recent.add(status);if(recent.size()>selection.recent())recent.remove();
@@ -213,7 +213,7 @@ final class MongoValidationControlStore implements ValidationControlStore,Valida
         Objects.requireNonNull(original);
         return readHistory(node,original.identity().owner().pipelineId(),session->{
             var row=row(session,original,true);if(row==null||!Boolean.TRUE.equals(row.getBoolean("retired")))return Optional.empty();
-            return Optional.of(new Status(decodeRun(row),state(row),true,endedAt(row)));
+            return Optional.of(new Status(decodeRun(row),state(row),true,endedAt(row),stopReason(row)));
         });
     }
     @Override public boolean expired(WorkloadClaimFence node,Run original){
@@ -324,7 +324,9 @@ final class MongoValidationControlStore implements ValidationControlStore,Valida
             if (current == command.next()) return Mutation.ALREADY_APPLIED;
             if (current != command.expected()) return Mutation.STALE;
             writeControl(session, control);
-            updateRun(session, run, row, terminalValues(row, command.next()));
+            var values = terminalValues(row, command.next());
+            if (command.manualStop()) values.put("stopReason", StopReason.MANUAL.name());
+            updateRun(session, run, row, values);
             return Mutation.APPLIED;
         });
         requireTransitionAdmission(command);
@@ -351,7 +353,8 @@ final class MongoValidationControlStore implements ValidationControlStore,Valida
                 if (!current(control, member) || held.getBoolean("retired")) throw unreadable("slot-owner");
                 var state = state(held);
                 if (state == ValidationRunState.STARTING || state == ValidationRunState.RUNNING)
-                    updateRun(session, member, held, new Document("state", ValidationRunState.STOPPING.name()));
+                    updateRun(session, member, held, new Document("state", ValidationRunState.STOPPING.name())
+                            .append("stopReason", StopReason.PROBLEM_LIMIT.name()));
             }
             control.put("problemLimit", true); control.put("closed", true); writeControl(session, control);
             return Mutation.APPLIED;
@@ -656,6 +659,11 @@ final class MongoValidationControlStore implements ValidationControlStore,Valida
         if(next.terminal()&&!state(row).terminal())values.put("endedAt",java.time.Instant.now().toString());
         return values;
     }
+    private static StopReason stopReason(Document row) {
+        if (state(row) != ValidationRunState.STOPPED || !row.containsKey("stopReason")) return null;
+        try { return StopReason.valueOf(row.getString("stopReason")); }
+        catch (IllegalArgumentException | NullPointerException | ClassCastException invalid) { throw unreadable("run-stop-reason"); }
+    }
     private static java.time.Instant endedAt(Document row){
         if(!row.containsKey("endedAt"))return null; // Older facts have no invented terminal time.
         if(!state(row).terminal()||!(row.get("endedAt") instanceof String value))throw unreadable("terminal-time");
@@ -700,7 +708,7 @@ final class MongoValidationControlStore implements ValidationControlStore,Valida
     static Document controlId(String cluster, String pipeline) { return new Document("kind", "pipeline").append("clusterId", cluster).append("pipelineId", pipeline); }
     static Document controlHeader() {
         return new Document("_id", 1).append("formatVersion", 1).append("scope", 1).append("identity", 1).append("state", 1)
-                .append("retired", 1).append("endedAt",1).append("validationSubject", 1).append("admission", 1).append("delayRequested", 1).append("delayApplied", 1);
+                .append("retired", 1).append("endedAt",1).append("stopReason",1).append("validationSubject", 1).append("admission", 1).append("delayRequested", 1).append("delayApplied", 1);
     }
     static Document runId(Run run) { var id = run.identity(); return new Document("kind", "run").append("clusterId", id.owner().clusterId()).append("pipelineId", id.owner().pipelineId()).append("taskId", id.taskId()).append("mode", id.mode().name()).append("runId", id.runId()); }
     private static String slotKey(ValidationRunIdentity run) { return slotKey(run.taskId(), run.mode().name()); }
