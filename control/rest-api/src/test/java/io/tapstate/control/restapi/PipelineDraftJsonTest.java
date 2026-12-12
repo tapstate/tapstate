@@ -1,5 +1,6 @@
 package io.tapstate.control.restapi;
 
+import io.tapstate.core.model.ReadMode;
 import io.tapstate.spi.store.PipelineDraft;
 import org.junit.jupiter.api.Test;
 import tools.jackson.databind.ObjectMapper;
@@ -13,6 +14,28 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class PipelineDraftJsonTest {
 
     private final ObjectMapper json = new ObjectMapper();
+
+    @Test
+    void roundTripsOnlyTheOptInWizardReadMode() {
+        var wizard = new java.util.LinkedHashMap<String, Object>();
+        wizard.put("related", List.of());
+        wizard.put("transforms", List.of());
+        var body = Map.of("pipelineId", "orders", "mode", "wizard", "wizard", wizard);
+
+        var legacy = PipelineDraftJson.read(json, body, "orders", 1, "author");
+        assertThat(legacy.wizard().readMode()).isNull();
+        assertThat(((Map<?, ?>) PipelineDraftJson.write(json, legacy).get("wizard")).containsKey("readMode")).isFalse();
+
+        wizard.put("readMode", "snapshot_only");
+        var selected = PipelineDraftJson.read(json, body, "orders", 1, "author");
+        assertThat(selected.wizard().readMode()).isEqualTo(ReadMode.SNAPSHOT_ONLY);
+        assertThat(((Map<?, ?>) PipelineDraftJson.write(json, selected).get("wizard")).get("readMode"))
+                .isEqualTo("snapshot_only");
+
+        wizard.put("readMode", "cdc_only");
+        assertThatThrownBy(() -> PipelineDraftJson.read(json, body, "orders", 1, "author"))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("readMode");
+    }
 
     @Test
     void roundTripsASoftDeleteColumnBesideExistingFieldNames() {

@@ -277,6 +277,31 @@ public final class RowExpressions {
         return new RowInputs(columns, requiresOriginalEvent, supportsImageReplay, supportsFilterReplay);
     }
 
+    /** A string column compared directly to a literal can enter or leave the predicate. */
+    public static String directStringComparisonColumn(String expr) {
+        var root = ast(VALUE, expr).getExpr();
+        if (root.getKind() != CelExpr.ExprKind.Kind.CALL) return null;
+        var call = root.call();
+        if (call.target().isPresent() || call.args().size() != 2
+                || !(Operator.EQUALS.getFunction().equals(call.function())
+                        || Operator.NOT_EQUALS.getFunction().equals(call.function()))) return null;
+        var first = call.args().getFirst();
+        var second = call.args().getLast();
+        if (stringLiteral(first)) return directAfterColumn(second);
+        if (stringLiteral(second)) return directAfterColumn(first);
+        return null;
+    }
+
+    private static boolean stringLiteral(CelExpr expr) {
+        return expr.getKind() == CelExpr.ExprKind.Kind.CONSTANT
+                && expr.constant().getKind() == dev.cel.common.ast.CelConstant.Kind.STRING_VALUE;
+    }
+
+    private static String directAfterColumn(CelExpr expr) {
+        var field = movedColumn(expr);
+        return field != null && expr.select().operand().ident().name().equals(AFTER) ? field : null;
+    }
+
     private static boolean supportsDeleteDispatchedFilterReplay(CelExpr root) {
         if (root.getKind() != CelExpr.ExprKind.Kind.CALL) return false;
         CelExpr.CelCall call = root.call();

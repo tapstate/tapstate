@@ -22,6 +22,7 @@ class NativeSrsRetentionTest {
         var pending=new IllegalStateException("original source is still ending");
         var source=new io.tapstate.spi.capture.Subscription(){public void close(){closes.incrementAndGet();if(!allowClose.get())throw pending;}};
         var port=mock(io.tapstate.spi.capture.CapturePort.class);
+        when(port.cdc(any(),any(),any(),any())).thenCallRealMethod();
         when(port.cdc(any(),any(),any())).thenAnswer(call -> {if(loseGuard)active.set(false);return source;});
         var runtime=new NativeSrsCaptureRunUnit(scope,stores,mock(HazelcastInstance.class));
         Runnable guard=() -> {if(!active.get())throw new io.tapstate.core.common.TapstateException(IoError.WORKLOAD_CLAIM_FENCED,Map.of(),null);};
