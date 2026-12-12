@@ -180,6 +180,7 @@ class APipelineKeepsItsChangesWhenTheMemberTailingItsSourceLetsGoIT {
                             .containsOnly(holder);
 
                     requireController(remote, claims, storage, remainingPipeline, remoteMember);
+                    var intentBeforeTakeover = configuration.intents().load(remainingPipeline).orElseThrow();
                     cluster.processCarrying(holder).kill();
                     Await.until("the remaining joiner's member to take the capture over", HANDOVER,
                             () -> remote.captureOwnersOf(remainingPipeline).containsValue(driver),
@@ -187,15 +188,24 @@ class APipelineKeepsItsChangesWhenTheMemberTailingItsSourceLetsGoIT {
 
                     long rowsBefore = mongo.count(target, TABLE);
                     mongo.cdc(source, TABLE, CdcOp.INSERT, 1);
-                    Await.until("a change made after " + holder + " let the capture go to reach " + remainingPipeline,
+                    // CDC can reach the target before the recovered execution publishes its first observation.
+                    long observationDeadline = System.nanoTime() + HANDOVER.toNanos();
+                    Await.until("post-takeover CDC and a RUNNING observation for " + remainingPipeline,
                             HANDOVER,
-                            () -> mongo.count(target, TABLE) > rowsBefore,
-                            () -> "rows at its target = " + mongo.count(target, TABLE) + ", was " + rowsBefore
+                            () -> {
+                                if (mongo.count(target, TABLE) <= rowsBefore) return false;
+                                var state = remote.state(remainingPipeline);
+                                if (state.isEmpty()) return false;
+                                assertThat(state).as("the survivor must still be running after capture takeover")
+                                        .contains(PipelineState.RUNNING);
+                                return System.nanoTime() - observationDeadline < 0;
+                            }, () -> "rows at its target = " + mongo.count(target, TABLE) + ", was " + rowsBefore
                                     + "; it is " + remote.state(remainingPipeline) + " and its capture is owned by "
                                     + remote.captureOwnersOf(remainingPipeline).values());
-                    assertThat(remote.state(remainingPipeline))
-                            .describedAs("it ran throughout, and nobody asked it to do anything")
-                            .contains(PipelineState.RUNNING);
+                    assertThat(configuration.intents().load(remainingPipeline))
+                            .as("takeover leaves the surviving pipeline's original intent and scope intact")
+                            .contains(intentBeforeTakeover);
+                    requireController(remote, claims, storage, remainingPipeline, remoteMember);
                     assertThat(remote.captureOwnersOf(remainingPipeline).values())
                             .describedAs("its source is now tailed by the member driving it")
                             .containsOnly(driver);
