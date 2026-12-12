@@ -25,10 +25,15 @@ public final class PdkValidationReads {
     public static final int POSTGRES_PAGE_ROWS=64;
     public static final int POSTGRES_NATIVE_FIELDS=8192;
     public static final long POSTGRES_RESULT_BYTES=16L*1024*1024;
+    // A related reader overlaps its parent. Cap the driver before charging this smaller window.
+    public static final long RELATION_RESULT_BYTES = POSTGRES_RESULT_BYTES / 2;
     /** A native allocation quirk, not connector eligibility or a new read permission. */
     public static boolean boundedPostgresPages(ConnectorRef artifact){return artifact.className().equals("io.tapdata.connector.postgres.PostgresConnector");}
     /** Caps this independent utility connection without changing the saved Source or security options. */
     public static ConnectionConfig boundedConnection(ConnectionConfig original,ConnectorRef artifact){
+        return boundedConnection(original, artifact, POSTGRES_RESULT_BYTES);
+    }
+    static ConnectionConfig boundedConnection(ConnectionConfig original, ConnectorRef artifact, long byteLimit) {
         Objects.requireNonNull(original);Objects.requireNonNull(artifact);
         if(!boundedPostgresPages(artifact))return original;
         var settings=new LinkedHashMap<String,Object>(original.settings());
@@ -39,7 +44,7 @@ public final class PdkValidationReads {
         String value=ext!=null?(String)ext:"";
         if(value.startsWith("?"))value=value.substring(1);
         if(value.startsWith(":"))throw unsupported("extParams","native-result-buffer-parameters");
-        var parameters=new ArrayList<String>();long maximum=POSTGRES_RESULT_BYTES;
+        var parameters=new ArrayList<String>();long maximum=byteLimit;
         try{
             for(var parameter:value.split("&")){
                 if(parameter.isEmpty())continue;
@@ -236,12 +241,13 @@ public final class PdkValidationReads {
             List<ValidationKeyBinding.Component> lookup, ValidationKey parent, Runnable guard,
             ExecutorService query, ExecutorService decode, int capacity, ValidationValues.Limits limits) {
         inputs(connection,artifact,configurationHash);
+        var bounded = boundedConnection(connection, artifact, RELATION_RESULT_BYTES);
         var identity = List.copyOf(physical);
         var fields = fields(lookup);
         var match = new ValidationKeyBinding("relation-match",lookup,Set.of(),limits);
         var request = new PdkValidationSession.Lookup(table,fields(identity),List.of(),Math.min(64,capacity),match,parent);
         return deferred(table,query,decode,submit -> PdkValidationSession.lookup(connection.connectorId(),artifact,
-                connection.settings(),expected.codecBinding(),request,(model,codecs) ->
+                bounded.settings(),expected.codecBinding(),request,(model,codecs) ->
                         decoder(model,codecs,artifact,configurationHash,expected,identity,limits,true),
                 (model,codecs,key) -> {
                     var values = new LinkedHashMap<String,Object>();

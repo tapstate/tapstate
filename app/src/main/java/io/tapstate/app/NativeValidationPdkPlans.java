@@ -271,13 +271,13 @@ final class NativeValidationPdkPlans implements NativeValidationFullJob.Factory 
             var source=StoredArtifacts.requireSource(saved.artifacts(),table.sourceId());
             var ref=artifacts.get(source.id());
             var allocation=original.resources();
-            var lease=allocation.budget().reserve(new ValidationLocalBudget.Amount(NativeValidationPdkRows.rowReadBytes(ref),2,1,1));
+            var lease=allocation.budget().reserve(new ValidationLocalBudget.Amount(NativeValidationPdkRows.relationPageBytes(ref),2,1,1));
             final ValidationReadHandle handle;
             try {
                 handle=PdkValidationReads.relation(NativeValidationPdkRows.rowConnection(source,ref),ref,CanonicalHash.of(source),
                         table.table(),new PdkValidationReads.Binding(table.modelVersion(),table.codecBinding()),
                         relation.sourcePhysicalKey(),relation.lookupKey(),key,guard,allocation.queryExecutor(),allocation.decodeExecutor(),
-                        2,ValidationOperatorProgram.ROW);
+                        NativeValidationPdkRows.RELATION_BATCH,ValidationOperatorProgram.ROW);
             }catch(RuntimeException|Error failed){lease.close();throw failed;}
             child.set(handle);
             return new io.tapstate.spi.store.ValidationRowCursor(){

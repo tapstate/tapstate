@@ -44,6 +44,18 @@ class PdkValidationSessionTest {
 
     @AfterEach void closeDecoder() { decodeIo.close(); }
 
+    @Test void relationWindowCapsTheDriverWithoutRelaxingAnExistingSmallerLimit() {
+        var ref = new ConnectorRef(List.of(), "io.tapdata.connector.postgres.PostgresConnector", null, null);
+        var connection = new io.tapstate.spi.store.ConnectionConfig("input", "postgres", Map.of("extParams", "?ssl=true"));
+        var full = PdkValidationReads.boundedConnection(connection, ref);
+        var child = PdkValidationReads.boundedConnection(full, ref, PdkValidationReads.RELATION_RESULT_BYTES);
+        assertThat(child.settings().get("extParams")).isEqualTo("?ssl=true&maxResultBuffer=8388608");
+        assertThat(full.settings().get("extParams")).isEqualTo("?ssl=true&maxResultBuffer=16777216");
+        var strict = new io.tapstate.spi.store.ConnectionConfig("input", "postgres", Map.of("extParams", "?maxResultBuffer=50000"));
+        assertThat(PdkValidationReads.boundedConnection(strict, ref, PdkValidationReads.RELATION_RESULT_BYTES)
+                .settings().get("extParams")).isEqualTo("?maxResultBuffer=50000");
+    }
+
     @Test void nativeArrayValuesAreRefusedBeforeAnExpandingCodecCanReadThem(){
         var calls=new AtomicInteger();
         var nativeArray=(java.sql.Array)java.lang.reflect.Proxy.newProxyInstance(getClass().getClassLoader(),new Class<?>[]{java.sql.Array.class},

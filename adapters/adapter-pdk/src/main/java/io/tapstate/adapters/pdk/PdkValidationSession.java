@@ -347,9 +347,12 @@ final class PdkValidationSession {
                     scan.projection().forEach(projection::include);
                     filter.projection(projection);
                 }
+                // Related readers overlap their parents. Keep each native lookup page within
+                // the batch charged by its caller, including the final short-page check.
+                int pageRows = scan instanceof Lookup ? scan.batchSize() : PdkValidationReads.POSTGRES_PAGE_ROWS;
                 int offset=0;
                 for(;;){
-                    if(paged)filter.limit(PdkValidationReads.POSTGRES_PAGE_ROWS).skip(offset);
+                    if(paged)filter.limit(pageRows).skip(offset);
                     var received=new java.util.concurrent.atomic.AtomicInteger();
                     final long generation;
                     synchronized(callbackLock){queryOpen=true;generation=++queryGeneration;}
@@ -357,7 +360,7 @@ final class PdkValidationSession {
                         invoke(()->{
                             query.query(opened.context(),filter,model,result->{
                                 if(paged&&result!=null&&result.getResults()!=null
-                                        &&received.addAndGet(result.getResults().size())>PdkValidationReads.POSTGRES_PAGE_ROWS)throw protocol();
+                                        &&received.addAndGet(result.getResults().size())>pageRows)throw protocol();
                                 deliver(opened,rows,result,generation);
                             });return null;
                         });
@@ -365,10 +368,10 @@ final class PdkValidationSession {
                         synchronized(callbackLock){queryOpen=false;if(delivery.get()!=null)failure.record(protocol());}
                     }
                     checkAlive(opened);
-                    if(!paged||received.get()<PdkValidationReads.POSTGRES_PAGE_ROWS)break;
-                    if(offset>Integer.MAX_VALUE-PdkValidationReads.POSTGRES_PAGE_ROWS)
+                    if(!paged||received.get()<pageRows)break;
+                    if(offset>Integer.MAX_VALUE-pageRows)
                         throw new TapstateException(ValidationError.VALUE_LIMIT_EXCEEDED,Map.of("limit","validation.nativeOffset"),null);
-                    offset+=PdkValidationReads.POSTGRES_PAGE_ROWS;
+                    offset+=pageRows;
                 }
                 return null;
             });

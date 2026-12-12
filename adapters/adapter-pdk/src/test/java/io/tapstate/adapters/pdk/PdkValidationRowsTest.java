@@ -28,6 +28,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
+import org.bson.types.Decimal128;
 import org.junit.jupiter.api.Test;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -36,6 +37,23 @@ class PdkValidationRowsTest {
     private static final ValidationValues.Limits LIMITS = new ValidationValues.Limits(16384, 250, 24);
     private record DriverText(String value) {}
     private record DriverContainer(Map<String, Object> value) {}
+
+    @Test void nestedArrayDecimalsUseOnlyTheModelForTheirCompleteFieldPath() {
+        var registry = new TapCodecsRegistry();
+        registry.registerToTapValue(Decimal128.class, (value, type) -> new TapNumberValue(((Decimal128) value).doubleValue()));
+        var model = new TapTable("orders").add(new TapField("items.parts.amount", "DECIMAL128").tapType(new TapNumber()));
+        var reader = new PdkValidationRows(model, new PdkValidationCodecs("document", "v1", registry, true),
+                path -> PdkValidationRows.Rule.AUTO, LIMITS, true);
+        var amount = new BigDecimal("9007199254740993.0001");
+        var child = Map.of("amount", new Decimal128(amount));
+        var items = List.of(Map.of("parts", List.of(child)));
+        var row = reader.decode(Map.of("items", items));
+        var item = (Map<?, ?>) typed(((List<?>) typed(row.fields().get("items")).value()).getFirst()).value();
+        var part = (Map<?, ?>) typed(((List<?>) typed(item.get("parts")).value()).getFirst()).value();
+        assertThat(typed(part.get("amount")).value()).isEqualTo(amount);
+        assertUnavailable(() -> reader.decode(Map.of("tags", items)));
+        assertUnavailable(() -> reader.decode(Map.of("items.parts", List.of(child))));
+    }
 
     @Test void nativeObjectIdsDoNotBecomeOrdinaryLookalikeStringsAfterTheirCustomCodec(){
         var id=new org.bson.types.ObjectId("0123456789abcdef01234567");var registry=new TapCodecsRegistry();var calls=new AtomicInteger();

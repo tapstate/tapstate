@@ -94,6 +94,9 @@ final class PdkValidationRows implements PdkValidationCursor.Decoder {
         // before conversion. This reference only verifies the selected output; it never replaces it.
         Instant bsonInstant=bsonEpochDates&&rawValue&&raw!=null&&raw.getClass()==java.util.Date.class
                 ?((java.util.Date)raw).toInstant():null;
+        if (rawValue && fieldModel == null && path.size() > 1 && PdkBsonDecimal.isNative(raw)) {
+            fieldModel = nestedNumber(path);
+        }
         var selected = rawValue ? codecs.select(field, raw, fieldModel == null ? null : fieldModel.type())
                 : new PdkValidationCodecs.Selected(raw, PdkValidationCodecs.Origin.ALREADY_CONVERTED, codecs.binding());
         Rule rule = Objects.requireNonNull(rules.at(List.copyOf(path)), "admitted field rule");
@@ -171,6 +174,21 @@ final class PdkValidationRows implements PdkValidationCursor.Decoder {
         int wrappers=0;
         while(decoded instanceof ValidationValues.Typed typed){if(++wrappers>64)return false;decoded=typed.value();}
         return decoded instanceof Instant instant&&instant.equals(expected);
+    }
+
+    // The discovered model names array members by field path without observation indices.
+    // Never alias a literal dotted field to a descendant or infer a type from the leaf name.
+    private Model nestedNumber(List<Object> path) {
+        var name = new StringBuilder();
+        for (var segment : path) {
+            if (segment instanceof String field) {
+                if (field.isEmpty() || field.indexOf('.') >= 0) return null;
+                if (!name.isEmpty()) name.append('.');
+                name.append(field);
+            }
+        }
+        var declared = model.get(name.toString());
+        return declared != null && declared.type() instanceof TapNumber ? declared : null;
     }
 
     private Payload payload(PdkValidationCodecs.Selected selected, String nativeType, String field, Rule rule) {

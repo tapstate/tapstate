@@ -26,6 +26,7 @@ final class NativeValidationPdkRows implements NativeValidationFullJob.Plan {
     private static final ValidationValues.Limits ROW=new ValidationValues.Limits(64L*1024,8192,32);
     private static final long LOCAL_SORT_ROW_THRESHOLD = 10_000_000;
     private static final long DERIVED_CHECK_BYTES = 256L*1024;
+    static final int RELATION_BATCH = 2;
     static final long POSTGRES_RESULT_BYTES=PdkValidationReads.POSTGRES_RESULT_BYTES;
     private static final long METADATA_BYTES=16L*1024*1024+PdkValidationReads.decodingWorkBytes(ROW)+2*ROW.bytes();
     private final NativeValidationOwnerReservations.Reservation original;
@@ -309,12 +310,12 @@ final class NativeValidationPdkRows implements NativeValidationFullJob.Plan {
         var table=relation.source();
         var resource=resource(table);
         var artifact=artifact(resource);
-        var read=admit(rowReadBytes(artifact),ValidationTableFailure.Side.SOURCE);
+        var read=admit(relationPageBytes(artifact),ValidationTableFailure.Side.SOURCE);
         ValidationReadHandle raw=null;
         try {
             raw=PdkValidationReads.relation(connection(table,resource),artifact,CanonicalHash.of(resource),table.table(),
                     binding(table),relation.sourcePhysicalKey(),relation.lookupKey(),key,()->{require();guard.run();},
-                    original.resources().queryExecutor(),original.resources().decodeExecutor(),2,ROW);
+                    original.resources().queryExecutor(),original.resources().decodeExecutor(),RELATION_BATCH,ROW);
             var handle=raw;
             read.attach(handle::close,handle.workersExited(),handle.rowsReleased(),PdkValidationReads.cleanupCompleted(handle));
             var physical=new ValidationKeyBinding("relation-row",relation.sourcePhysicalKey(),Set.of(),ROW);
@@ -412,7 +413,7 @@ final class NativeValidationPdkRows implements NativeValidationFullJob.Plan {
         var depths = new HashMap<String, Long>();
         for (var relation : relations) {
             long parent = relation.parentId() == null ? 0 : depths.get(relation.parentId());
-            long bytes = Math.addExact(parent, rowReadBytes(artifacts.get(relation.source().sourceId())));
+            long bytes = Math.addExact(parent, relationPageBytes(artifacts.get(relation.source().sourceId())));
             depths.put(relation.id(), bytes);
             peak = Math.max(peak, bytes);
         }
@@ -429,14 +430,20 @@ final class NativeValidationPdkRows implements NativeValidationFullJob.Plan {
         if(needed>envelope.bytes())original.resources().growTo(new ValidationLocalBudget.Amount(needed,envelope.workers(),envelope.connections(),envelope.reads()),1);
     }
     static long rowReadBytes(ConnectorRef artifact){return rowReadBytes(artifact,PdkValidationReads.POSTGRES_NATIVE_FIELDS);}
+    static long relationPageBytes(ConnectorRef artifact) {
+        return rowReadBytes(artifact, PdkValidationReads.POSTGRES_NATIVE_FIELDS, RELATION_BATCH, PdkValidationReads.RELATION_RESULT_BYTES);
+    }
     static long rowReadBytes(ConnectorRef artifact,int nativeFields){
+        return rowReadBytes(artifact, nativeFields, PdkValidationReads.POSTGRES_PAGE_ROWS, POSTGRES_RESULT_BYTES);
+    }
+    private static long rowReadBytes(ConnectorRef artifact, int nativeFields, int pageRows, long resultBytes) {
         Objects.requireNonNull(artifact);
         if(nativeFields<0||nativeFields>PdkValidationReads.POSTGRES_NATIVE_FIELDS)throw new IllegalArgumentException("invalid native field bound");
         // Native pages bound map cardinality even before decoding rejects an oversized row. The
         // driver caps each query's raw payload; charge its UTF-16 expansion separately. Map entries
         // include field/key/scalar overhead for the admitted model, independently of row validity.
-        long mapBytes=Math.multiplyExact((long)PdkValidationReads.POSTGRES_PAGE_ROWS,Math.multiplyExact((long)nativeFields,256L));
-        long nativeBytes=postgres(artifact)?Math.addExact(Math.multiplyExact(3L,POSTGRES_RESULT_BYTES),mapBytes):0L;
+        long mapBytes=Math.multiplyExact((long)pageRows,Math.multiplyExact((long)nativeFields,256L));
+        long nativeBytes=postgres(artifact)?Math.addExact(Math.multiplyExact(3L,resultBytes),mapBytes):0L;
         return Math.addExact(METADATA_BYTES,nativeBytes);
     }
     private static boolean postgres(ConnectorRef artifact){return PdkValidationReads.boundedPostgresPages(artifact);}
