@@ -102,6 +102,85 @@ class SrsCaptureWriterTest {
         }
     }
 
+    @Test void aCapabilityDeclarationUsesTheWholeWriterSelectionAndPrecedesSourcePublication() {
+        var f = new Fixture();
+        var writer = f.writer();
+        var probes = new java.util.concurrent.atomic.AtomicInteger();
+        var full = new CdcEventCapability(CdcEventCapability.Emission.SUPPORTED, CdcEventCapability.BeforeImage.FULL);
+        var expected = Map.of(Op.UPDATE, full);
+        f.capabilityProbe = (config, start) -> {
+            assertThat(config.streams()).containsExactlyInAnyOrder("orders", "quiet");
+            assertThat(start).isEqualTo(CaptureStart.earliest());
+            assertThat(f.published).isEmpty();
+            probes.incrementAndGet();
+            return Map.of("orders", expected, "unselected", expected);
+        };
+        f.beforeSourceStart = () -> {
+            assertThat(f.log.declarations).containsExactlyInAnyOrder(
+                    new CapabilityDeclaration(f.ring("orders"), 2, FENCE, expected),
+                    new CapabilityDeclaration(f.ring("quiet"), 2, FENCE, Map.of()));
+            assertThat(f.saved).isEmpty();
+        };
+        try (var source = writer.start(f.port(writer, new AtomicReference<>(), true), f.config(),
+                CaptureStart.earliest(), new CaptureHealth())) {
+            writer.prepare(f.actual);
+            assertThat(probes).hasValue(1);
+            assertThat(f.log.declarations).hasSize(2);
+        }
+    }
+
+    @Test void firstWriterDeclarationsWaitForTheCommittedEpochAndCompleteModels() {
+        var f = new Fixture();
+        f.actual.keySet().forEach(table -> SHARED_LOG.stores.put(f.ring(table), f.log));
+        var receipt = f.firstEpoch(1, f.chain, "capture", f.actual.keySet(), null);
+        var committed = new AtomicBoolean();
+        var writer = f.firstWriter(() -> {
+            assertThat(f.log.declarations).isEmpty();
+            committed.set(true);
+            return receipt;
+        });
+        f.capabilityProbe = (config, start) -> {
+            assertThat(committed).isFalse();
+            return Map.of();
+        };
+        f.beforeSourceStart = () -> {
+            assertThat(committed).isTrue();
+            assertThat(f.published).hasSize(2);
+            assertThat(f.log.declarations).hasSize(2).allSatisfy(declaration -> {
+                assertThat(declaration.epoch()).isOne();
+                assertThat(declaration.fence()).isEqualTo(FENCE);
+                assertThat(declaration.evidence()).isEmpty();
+            });
+        };
+        try (var source = writer.start(f.port(writer, new AtomicReference<>(), true), f.config(),
+                CaptureStart.present(), new CaptureHealth())) {
+            assertThat(writer.opened()).isEqualTo(receipt);
+        }
+    }
+
+    @Test void aTimedOutProbeCannotPublishItsLaterResultIntoTheRunningWriter() throws Exception {
+        var f = new Fixture();
+        var writer = f.writer();
+        var ended = new CountDownLatch(1);
+        f.capabilityProbe = (config, start) -> {
+            try {
+                new CountDownLatch(1).await();
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+            } finally {
+                ended.countDown();
+            }
+            var full = new CdcEventCapability(CdcEventCapability.Emission.SUPPORTED, CdcEventCapability.BeforeImage.FULL);
+            return Map.of("orders", Map.of(Op.UPDATE, full));
+        };
+        try (var source = writer.start(f.port(writer, new AtomicReference<>(), true), f.config(),
+                CaptureStart.present(), new CaptureHealth())) {
+            assertThat(ended.await(5, TimeUnit.SECONDS)).isTrue();
+            assertThat(f.log.declarations).hasSize(2)
+                    .allSatisfy(declaration -> assertThat(declaration.evidence()).isEmpty());
+        }
+    }
+
     @Test void actualModelsPrecedeEventsAndCheckpointIncludesQuietTablesAndActualPerTableSequences() {
         var f = new Fixture(); var writer = f.writer(); var callback = new AtomicReference<CaptureListener>();
         try (var source = writer.start(f.port(writer, callback, true), f.config(), CaptureStart.present(), new CaptureHealth())) {
@@ -566,6 +645,9 @@ class SrsCaptureWriterTest {
         final Map<String, SourceTable> actual = Map.of("orders", table("orders"), "quiet", table("quiet"));
         final Map<SrsModelKey, SrsModel> published = new LinkedHashMap<>(); final List<SrsCaptureCheckpoint> saved = new ArrayList<>();
         final Log log = new Log(); boolean conflict; int loadCalls; SrsChainState opened = state(0, null);
+        java.util.function.BiFunction<CaptureConfig, CaptureStart, Map<String, Map<Op, CdcEventCapability>>> capabilityProbe =
+                (config, start) -> Map.of();
+        Runnable beforeSourceStart = () -> {};
         SrsChainState state(long revision, SrsCaptureCheckpoint checkpoint) { return new SrsChainState(chain, "capture", null, 2, actual.keySet(), actual.keySet(), revision, checkpoint, checkpoint == null ? null : Instant.EPOCH, 0, 0); }
         CaptureConfig config() { return new CaptureConfig("connector", Map.of(), List.copyOf(actual.keySet())); }
         String ring(String table) { return SrsRingbuffer.ringName(chain, table); }
@@ -589,8 +671,12 @@ class SrsCaptureWriterTest {
         CapturePort port(SrsCaptureWriter writer, AtomicReference<CaptureListener> callback, boolean prepare) {
             return new CapturePort() {
                 @Override public CaptureBatch snapshot(CaptureConfig config) { throw new AssertionError(); }
+                @Override public Map<String, Map<Op, CdcEventCapability>> cdcCapabilities(CaptureConfig config, CaptureStart start) {
+                    return capabilityProbe.apply(config, start);
+                }
                 @Override public Subscription cdc(CaptureConfig config, CaptureStart start, CaptureListener listener) {
                     if (prepare) writer.prepare(actual); callback.set(listener);
+                    beforeSourceStart.run();
                     ((CaptureStartedListener)listener).onStart(start instanceof CaptureStart.Resume resume ? resume.position() : new SourcePosition("seam"));
                     return () -> {};
                 }
@@ -628,9 +714,17 @@ class SrsCaptureWriterTest {
             @Override public boolean publishServingTables(String c, long e, Set<String> t, WorkloadClaimFence f) { throw new AssertionError(); }
         };
     }
+    private record CapabilityDeclaration(String ring, long epoch, WorkloadClaimFence fence,
+                                         Map<Op, CdcEventCapability> evidence) {}
+
     private static final class Log implements SrsLogStore {
         final Map<String, Long> high = new ConcurrentHashMap<>(); final Map<String, Map<Long, SrsLogRecord>> rows = new ConcurrentHashMap<>();
         Runnable afterBatch = () -> {};
+        final List<CapabilityDeclaration> declarations = new ArrayList<>();
+        @Override public void declareCdcCapabilities(String ring, long epoch, WorkloadClaimFence fence,
+                Map<Op, CdcEventCapability> evidence) {
+            declarations.add(new CapabilityDeclaration(ring, epoch, fence, evidence));
+        }
         @Override public void store(String ring, long seq, SrsLogRecord record) { rows.computeIfAbsent(ring, ignored -> new ConcurrentHashMap<>()).put(seq, record); high.merge(ring, seq, Math::max); }
         @Override public void storeAll(String ring, long first, List<SrsLogRecord> values) { for (int i = 0; i < values.size(); i++) store(ring, first + i, values.get(i)); afterBatch.run(); }
         @Override public Optional<SrsLogRecord> load(String ring, long seq) { return Optional.ofNullable(rows.getOrDefault(ring, Map.of()).get(seq)); }
@@ -639,6 +733,11 @@ class SrsCaptureWriterTest {
     }
     private static final class DispatchLog implements SrsLogStore {
         final Map<String, Log> stores = new ConcurrentHashMap<>();
+        @Override public void declareCdcCapabilities(String ring, long epoch, WorkloadClaimFence fence,
+                Map<Op, CdcEventCapability> evidence) {
+            var target = stores.get(ring);
+            if (target != null) target.declareCdcCapabilities(ring, epoch, fence, evidence);
+        }
         @Override public void store(String r, long s, SrsLogRecord v) { stores.get(r).store(r, s, v); }
         @Override public void storeAll(String r, long s, List<SrsLogRecord> v) { stores.get(r).storeAll(r, s, v); }
         @Override public Optional<SrsLogRecord> load(String r, long s) { return stores.get(r).load(r, s); }

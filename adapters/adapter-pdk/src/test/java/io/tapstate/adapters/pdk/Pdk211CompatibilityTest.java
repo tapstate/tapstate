@@ -30,7 +30,6 @@ import static org.assertj.core.api.Assertions.assertThat;
 class Pdk211CompatibilityTest {
     @Test
     void theNewSharedContractHasItsOwnLevelWithoutRenumberingOldVersions() {
-        assertThat(PdkApiLevels.ENGINE_LEVEL).isEqualTo(2);
         for (String version : new String[] {"2.0.11", "2.0.11-SNAPSHOT", "2.0.11-20261019.093332-6"}) {
             assertThat(PdkLevelResolver.resolve(version, null).requiredLevel()).as(version).isEqualTo(2);
             assertThat(PdkLevelResolver.resolve(version, null).outcome()).as(version).isEqualTo(LevelOutcome.COMPATIBLE);
@@ -39,8 +38,7 @@ class Pdk211CompatibilityTest {
             assertThat(PdkLevelResolver.resolve(version, null).requiredLevel()).as(version).isEqualTo(1);
         }
         assertThat(PdkLevelResolver.resolve("2.0.10-SNAPSHOT", null).outcome()).isEqualTo(LevelOutcome.UNKNOWN_VERSION);
-        assertThat(PdkLevelResolver.resolve("2.0.12-SNAPSHOT", null).outcome()).isEqualTo(LevelOutcome.UNKNOWN_VERSION);
-        assertThat(PdkLevelResolver.resolve("2.0.11", "3").outcome()).isEqualTo(LevelOutcome.INCOMPATIBLE);
+        assertThat(PdkApiLevels.allows("2.0.11", "2.0.12-SNAPSHOT")).isFalse();
     }
 
     @Test

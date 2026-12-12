@@ -1,8 +1,12 @@
 package io.tapstate.spi.capture;
 
 import io.tapstate.core.common.TapstateException;
+import io.tapstate.core.event.CdcEventCapability;
+import io.tapstate.core.event.Op;
 
+import java.util.Map;
 import java.util.Optional;
+import java.util.function.Supplier;
 
 /**
  * The read side of a connector: bounded snapshot reads, an unbounded CDC stream, a connection test
@@ -39,6 +43,27 @@ public interface CapturePort {
      * The returned subscription stops the stream when closed.
      */
     Subscription cdc(CaptureConfig config, CaptureStart start, CaptureListener listener);
+
+    /** A reader supplies a probe for its fixed input before it begins delivering changes. */
+    @FunctionalInterface
+    interface CdcCapabilitiesObserver {
+        void beforeRead(Supplier<Map<String, Map<Op, CdcEventCapability>>> probe);
+    }
+
+    /** Preserves ports whose effective input is already fixed by their capture configuration. */
+    default Subscription cdc(CaptureConfig config, CaptureStart start, CaptureListener listener,
+            CdcCapabilitiesObserver observer) {
+        observer.beforeRead(() -> cdcCapabilities(config, start));
+        return cdc(config, start, listener);
+    }
+
+
+    /** Reads optional CDC evidence for the effective binding without opening or advancing the reader.
+     * A missing table or operation has unknown evidence. The caller owns the probe deadline.
+     */
+    default Map<String, Map<Op, CdcEventCapability>> cdcCapabilities(CaptureConfig config, CaptureStart start) {
+        return Map.of();
+    }
 
     /**
      * Tests the connection and returns what it found: the schema the source exposes and a small

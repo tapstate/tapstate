@@ -873,6 +873,10 @@ public final class MongoSrsModelStore implements SrsModelStore {
                 .append("as", "requested").append("cond", new Document("$eq", List.of("$$requested", field))));
     }
 
+    MongoSrsCdcCapabilities cdcCapabilities() {
+        return new MongoSrsCdcCapabilities(database, scope);
+    }
+
     /** An unseen ring may be inspected only when no published ordering anchor or retained data contradicts it. */
     void checkRing(ClientSession session, String ring) {
         checkRing(session, ring, null);
@@ -912,6 +916,15 @@ public final class MongoSrsModelStore implements SrsModelStore {
 
     /** Trimming historical rows belongs to the chain's current original capture tenure. */
     SrsModelKey requireCaptureForTrim(ClientSession session, String ring, WorkloadClaimFence original) {
+        return requireCurrentCapture(session, ring, original, null);
+    }
+
+    void requireCapabilityWriter(ClientSession session, String ring, WorkloadClaimFence original, long epoch) {
+        requireCurrentCapture(session, ring, original, epoch);
+    }
+
+    private SrsModelKey requireCurrentCapture(ClientSession session, String ring,
+            WorkloadClaimFence original, Long epoch) {
         if (original.key().type() != WorkloadClaimType.CAPTURE || !scope.clusterId().equals(original.key().clusterId())) throw claimFenced();
         checkRing(session, ring);
         var control = contexts.firstOnRing(session, ring);
@@ -919,7 +932,8 @@ public final class MongoSrsModelStore implements SrsModelStore {
         Document chain = requireChain(session, control.key());
         if (!(chain.get("captureFence") instanceof Document bound)) throw unreadable();
         if (!original.key().resourceId().equals(chain.get("captureId"))
-                || !original.equals(WorkloadClaimDocuments.readCapture(bound))) throw claimFenced();
+                || !original.equals(WorkloadClaimDocuments.readCapture(bound))
+                || (epoch != null && !epoch.equals(chain.get("epoch")))) throw claimFenced();
         return control.key();
     }
 

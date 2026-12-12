@@ -2584,6 +2584,12 @@
     },
     {
       "module": "e2e",
+      "class": "io.tapstate.e2e.CdcStartAdmissionIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: Native HTTP admission exercises published PDK capability selection, a backward-compatible CONFIG upgrade, and refusal before runtime side effects."
+    },
+    {
+      "module": "e2e",
       "class": "io.tapstate.e2e.DeferredFirstStartDiagnosticsIT",
       "nightly": "feature",
       "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. replacementProcessRendersTheRetainedRejection"
@@ -3187,6 +3193,12 @@
       "class": "io.tapstate.e2e.PipelineSourceNodeSettingsIT",
       "nightly": "feature",
       "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. aNewConnectorVersionCanStartTwoSharedReadersWhileTheOriginalKeepsDelivering, onlyTheNodeWithAnExplicitValueFailsEvenWhenTheSourceHasTheSameValue"
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.PostgresAddColumnClearingStopIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: An accepted clearing start must restore a Nest pipeline after PostgreSQL column discovery under ongoing writes from two real sources."
     },
     {
       "module": "e2e",

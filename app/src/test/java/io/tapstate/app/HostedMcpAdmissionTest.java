@@ -1,5 +1,6 @@
 package io.tapstate.app;
 
+import ch.qos.logback.classic.Logger;
 import io.tapstate.control.core.AuditGate;
 import io.tapstate.control.core.ControlError;
 import io.tapstate.control.core.ControlOperations;
@@ -19,6 +20,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.slf4j.LoggerFactory;
 import org.springframework.context.support.GenericApplicationContext;
 import org.springframework.test.util.ReflectionTestUtils;
 
@@ -286,6 +288,8 @@ class HostedMcpAdmissionTest {
         when(nativeStorage.nodeActive()).thenReturn(true);
         when(membership.businessEligible()).thenReturn(true);
 
+        var rootLogger = (Logger) LoggerFactory.getLogger(org.slf4j.Logger.ROOT_LOGGER_NAME);
+        var originalLevel = rootLogger.getLevel();
         try (var child = new GenericApplicationContext()) {
             child.registerBean(ClusterMembershipGate.class, () -> membership);
             child.refresh();
@@ -426,6 +430,8 @@ class HostedMcpAdmissionTest {
                         .isNotBlank()
                         .isNotEqualTo(originalHash);
             }
+        } finally {
+            rootLogger.setLevel(originalLevel);
         }
     }
 
