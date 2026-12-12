@@ -35,6 +35,7 @@ import io.tapstate.core.model.ViewBlock;
 import io.tapstate.core.model.ViewResource;
 import io.tapstate.core.model.WriteMode;
 import io.tapstate.core.model.DdlPolicy;
+import io.tapstate.core.model.InternalFields;
 import io.tapstate.core.model.OnFullLoad;
 import io.tapstate.core.model.ErrorPolicy;
 
@@ -608,6 +609,9 @@ public final class CanonicalWriter {
         }
         if (e.createsMatchIndex()) {
             b.scalar("create_match_index", true);
+        }
+        if (e.internalFields() != null && e.internalFields() != InternalFields.DELIVER) {
+            b.scalar("internal_fields", e.internalFields().yaml());
         }
         return b.build();
     }

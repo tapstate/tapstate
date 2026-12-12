@@ -3460,7 +3460,8 @@ final class StoreBackedDagSource implements DagSource {
         for (var writer : serve.sync()) {
             MatchFieldsRules.validateElement(writer, syncNodeId(writer));
             var stripped = new SyncElement(writer.id(), writer.source(), writer.writeMode(), writer.rename(),
-                    writer.ddl(), writer.onFullLoad(), writer.execution(), null, null, writer.createMatchIndex());
+                    writer.ddl(), writer.onFullLoad(), writer.execution(), null, null, writer.createMatchIndex(),
+                    writer.internalFields());
             var node = syncNodeId(stripped);
             var layout = layouts.remove(node);
             if (layout == null) {
@@ -3478,7 +3479,8 @@ final class StoreBackedDagSource implements DagSource {
             writers.add(new SyncElement(stripped.id(), stripped.source(), stripped.writeMode(), stripped.rename(),
                     stripped.ddl(), stripped.onFullLoad(), stripped.execution(),
                     layout.defaults().isEmpty() ? null : layout.defaults(),
-                    overrides.isEmpty() ? null : overrides, stripped.createMatchIndex()));
+                    overrides.isEmpty() ? null : overrides, stripped.createMatchIndex(),
+                    stripped.internalFields()));
         }
         var restored = new PipelineResource(saved.id(), saved.metadata(), saved.sources(), saved.transforms(),
                 saved.view(), new ServeBlock.Inline(serve.id(), serve.from(), writers, serve.query(), serve.push()),
@@ -3501,7 +3503,8 @@ final class StoreBackedDagSource implements DagSource {
         for (var writer : serve.sync()) {
             MatchFieldsRules.validateElement(writer, syncNodeId(writer));
             writers.add(restore.apply(new SyncElement(writer.id(), writer.source(), writer.writeMode(), writer.rename(),
-                    writer.ddl(), writer.onFullLoad(), writer.execution(), null, null, writer.createMatchIndex())));
+                    writer.ddl(), writer.onFullLoad(), writer.execution(), null, null, writer.createMatchIndex(),
+                    writer.internalFields())));
         }
         var stripped = new ServeBlock.Inline(serve.id(), serve.from(), writers, serve.query(), serve.push());
         return new PipelineResource(pipeline.id(), pipeline.metadata(), pipeline.sources(), pipeline.transforms(),

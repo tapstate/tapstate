@@ -14,6 +14,7 @@ import io.tapstate.core.lifecycle.AwaitedLoad;
 import io.tapstate.core.model.BatchSpec;
 import io.tapstate.core.model.ExecutionSpec;
 import io.tapstate.core.model.FromClause;
+import io.tapstate.core.model.InternalFields;
 import io.tapstate.core.model.FromRef;
 import io.tapstate.core.model.PipelineResource;
 import io.tapstate.core.model.ReadMode;
@@ -576,7 +577,7 @@ public final class PipelineDagBuilder {
             // the reading an assembly needs, for the same reason.
             boolean severalPaths = chains != null && chains.anyOverSeveralPaths(sink.upstream());
             var targets = shape.sinkTargets().getOrDefault(sink.name(), Map.of());
-            ProcessorMetaSupplier supplier = preparingTargets(sinkVertex(sink.name(), sink.writers(), sinkAck, axes,
+            ProcessorMetaSupplier supplier = preparingTargets(sinkVertex(sink.name(), sink.opened(), sinkAck, axes,
                     assembled || severalPaths, chains == null ? null : chains.perOrdinal(sink.upstream()),
                     chains == null ? Map.of() : chains.assembledOutputs(sink.upstream()), sink.batch(), targets),
                     sink, targets);
@@ -664,14 +665,14 @@ public final class PipelineDagBuilder {
             if (paths.isEmpty()) {
                 var coordination = directMoveTarget(sink, rawSources, chains, shape, targets);
                 wired.add(coordination == null ? sink
-                        : new SinkNode(sink.name(), sink.upstream(), sink.writers(), sink.batch(), coordination, sink.group()));
+                        : new SinkNode(sink.name(), sink.upstream(), sink.writers(), sink.batch(), coordination, sink.group(), sink.stripsInternalFields()));
                 continue;
             }
             var coordination = orderedMoveTarget(sink, paths.stream().map(SelectedFilterBranches.Path::source).toList(),
                     chains, shape, targets);
             if (paths.stream().noneMatch(SelectedFilterBranches.Path::filtersRows)) {
                 mapPaths.put(sink.name(), paths);
-                wired.add(new SinkNode(sink.name(), sink.upstream(), sink.writers(), sink.batch(), coordination, sink.group()));
+                wired.add(new SinkNode(sink.name(), sink.upstream(), sink.writers(), sink.batch(), coordination, sink.group(), sink.stripsInternalFields()));
                 continue;
             }
             var projected = new ArrayList<String>();
@@ -692,7 +693,7 @@ public final class PipelineDagBuilder {
                         .add(path.preflight(sink.name(), targets, path.admissionFactory(sink.name(), bindings.transformPorts(), targets, port),
                                 shape.isNative(sink.name()), coordination));
             }
-            wired.add(new SinkNode(sink.name(), List.copyOf(projected), sink.writers(), sink.batch(), coordination, sink.group()));
+            wired.add(new SinkNode(sink.name(), List.copyOf(projected), sink.writers(), sink.batch(), coordination, sink.group(), sink.stripsInternalFields()));
         }
         bindForkedMapPreflights(dag, bindings, wired, mapPaths, shape, serialPorts, sourceBranches);
         return List.copyOf(wired);
@@ -922,15 +923,25 @@ public final class PipelineDagBuilder {
         var participants = new LinkedHashSet<>(clearers);
         selected.forEach(sink -> participants.add(sink.node()));
         return sinks.stream().map(sink -> participants.contains(sink.name())
-                ? new SinkNode(sink.name(), sink.upstream(), sink.writers(), sink.batch(), sink.coordination(), group)
+                ? new SinkNode(sink.name(), sink.upstream(), sink.writers(), sink.batch(), sink.coordination(), group, sink.stripsInternalFields())
                 : sink).toList();
     }
 
     /** One sink a graph draws: its vertex, the producers it reads, the writers it opens and the batch it forms. */
     private record SinkNode(String name, List<String> upstream, SupplierEx<? extends SinkWriter> writers,
-            BatchSpec batch, SourcePreflightStart.Target coordination, TargetPreparationGroup group) {
-        SinkNode(String name, List<String> upstream, SupplierEx<? extends SinkWriter> writers, BatchSpec batch) {
-            this(name, upstream, writers, batch, null, null);
+            BatchSpec batch, SourcePreflightStart.Target coordination, TargetPreparationGroup group,
+            boolean stripsInternalFields) {
+        SinkNode(String name, List<String> upstream, SupplierEx<? extends SinkWriter> writers, BatchSpec batch,
+                boolean stripsInternalFields) {
+            this(name, upstream, writers, batch, null, null, stripsInternalFields);
+        }
+
+        /**
+         * The writers as the sink vertex opens them. {@link #writers} stays the factory the bindings gave,
+         * because what else it can do, such as preparing its targets, is asked of that object itself.
+         */
+        SupplierEx<? extends SinkWriter> opened() {
+            return StripsInternalFields.when(stripsInternalFields, writers);
         }
     }
 
@@ -1006,7 +1017,7 @@ public final class PipelineDagBuilder {
                 ? null
                 : () -> new LevelBounds(Map.of(SinkRouter.SPREAD, carried, SinkRouter.BY_KEY, carried), axes,
                         LevelBounds.HOLDS_NOTHING);
-        ProcessorMetaSupplier writers = SinkProcessor.nativeMetaSupplier(name, sink.writers(),
+        ProcessorMetaSupplier writers = SinkProcessor.nativeMetaSupplier(name, sink.opened(),
                 sinkAck, () -> SettledFloor.forRoutedWriter(axes, SettledFloor.DEFAULT_MAX_ENTRIES_PER_CHAIN), edges,
                 shape.plannedMembers(), sink.batch().effectiveMaxRecords(), sink.batch().effectiveMaxWaitMillis(),
                 assembledOutputs, targets, coordinated);
@@ -1049,7 +1060,7 @@ public final class PipelineDagBuilder {
             // the state store, and the vertex is a terminal sink like any other.
             List<String> upstream = resolve(view.from(), bindings);
             sinks.add(new SinkNode(viewVertex(view), upstream, bindings.viewSinks().apply(view),
-                    batchOf(view.execution())));
+                    batchOf(view.execution()), false));
             readsAs.put(view.id(), upstream);
         }
         if (pipeline.serve() instanceof ServeBlock.Inline serve && serve.sync() != null) {
@@ -1059,7 +1070,7 @@ public final class PipelineDagBuilder {
                 SyncElement element = sync.get(i);
                 String name = serveVertex(element, i);
                 sinks.add(new SinkNode(name, upstream, bindings.sinkWriters().apply(element),
-                        batchOf(element.execution())));
+                        batchOf(element.execution()), element.internalFields() == InternalFields.STRIP));
             }
         }
         return sinks;
