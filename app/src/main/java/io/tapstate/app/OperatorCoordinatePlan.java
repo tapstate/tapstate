@@ -141,6 +141,29 @@ final class OperatorCoordinatePlan {
         var databases = new LinkedHashMap<String,String>(); nests.forEach((step,nest) -> databases.put(step,nest.database()));
         return Map.copyOf(databases);
     }
+    Map<String, Integer> snapshotWidths(String pipeline, io.tapstate.runtime.engine.ExecutionShape shape,
+            io.tapstate.core.lifecycle.ParallelismBudget budget) {
+        var widths = new LinkedHashMap<String, Integer>();
+        var costs = blockingVertices();
+        for (var child : snapshotChildren) {
+            widths.computeIfAbsent(child.owner(), ignored -> {
+                int local = shape.isNative(child.step()) ? shape.localOf(child.step()) : 1;
+                return snapshotWidth(pipeline, child.step(), costs.get(child.step()), local, shape.plannedMembers(), budget);
+            });
+        }
+        return Map.copyOf(widths);
+    }
+
+    static int snapshotWidth(String pipeline, String step, int owners, int local, int members,
+            io.tapstate.core.lifecycle.ParallelismBudget budget) {
+        long free = budget.maxBlockingProcessorsPerMember() - (long) owners * local;
+        if (free < 1) throw new TapstateException(ActuationError.NO_SAFE_PARALLELISM, Map.of(
+                "pipeline", pipeline, "node", step, "requested", local * members, "members", members,
+                "candidates", "replica lookup requires one free slot under "
+                        + io.tapstate.core.lifecycle.ParallelismBudget.MAX_BLOCKING_PROCESSORS_PER_MEMBER), null);
+        return (int) Math.min(free, Math.min(2, budget.maxLocalParallelism()));
+    }
+
     Map<String,Integer> blockingVertices() {
         var counts = new LinkedHashMap<String,Integer>();
         nests.forEach((step,nest) -> counts.put(step,nest.topology().vertices().size()+nest.topology().lookups().size()));

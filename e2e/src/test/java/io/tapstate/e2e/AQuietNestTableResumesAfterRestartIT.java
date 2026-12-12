@@ -228,6 +228,152 @@ class AQuietNestTableResumesAfterRestartIT {
     }
 
     @Test
+    void aSharedProductAndNestedDiscountsUseTheSamePreparedTree(@TempDir Path plugins) throws Exception {
+        String database = "nest_tree_input";
+        String uri = SharedMongo.replicaSetUrl(database);
+        var input = EndpointAddress.uri(uri);
+        try (var storage = PreparedNativeStore.create(); var mongo = new MongoEndpoints();
+                var sourceClient = MongoClients.create(uri); var cacheClient = MongoClients.create(storage.cacheUri());
+                var server = Tiers.IN_PROCESS.launch(storage, plugins)) {
+            var control = new ControlPlane(server.baseUrl());
+            storage.loginAndAwaitBusiness(control);
+            var target = EndpointAddress.uri(storage.masterUri());
+            var db = sourceClient.getDatabase(database);
+            var cache = cacheClient.getDatabase(storage.cacheDatabase());
+            mongo.seed(input, "orders", List.of(Map.of("_id", 1, "id", 1), Map.of("_id", 2, "id", 2)));
+            mongo.seed(input, "items", List.of(
+                    Map.of("_id", 41, "id", 41, "order_id", 1, "product_id", 9, "sku", "one"),
+                    Map.of("_id", 42, "id", 42, "order_id", 2, "product_id", 9, "sku", "two")));
+            mongo.seed(input, "discounts", List.of(
+                    Map.of("_id", 61, "id", 61, "item_id", 41, "line", 1, "amount", 7),
+                    Map.of("_id", 62, "id", 62, "item_id", 42, "line", 1, "amount", 8)));
+            mongo.seed(input, "products", List.of(Map.of("_id", 9, "id", 9, "name", "apple"),
+                    Map.of("_id", 10, "id", 10, "name", "grape")));
+            control.registerConnector("mongodb", ConnectorJars.bytesFor("mongodb"));
+            var source = workspace(uri).get(SOURCE + ".tap.yml").replace("isUri: true,", "isUri: true, preImage: true,")
+                    .replace("[ orders, items ]", "[ orders, items, discounts, products ]");
+            var pipeline = """
+                    version: tapstate/v1
+                    kind: pipeline
+                    id: quiet_nest
+                    source: [ { id: quiet_nest_source, srs: true, nodeConfig: { preImage: true } } ]
+                    settings: { read_mode: snapshot_and_cdc }
+                    transforms:
+                      - id: order_doc
+                        type: nest
+                        execution: { parallelism: 3 }
+                        from: { o: orders, i: items, d: discounts, p: products }
+                        root:
+                          from: o
+                          key: [ _id ]
+                          embed:
+                            - from: i
+                              on: { order_id: _id }
+                              as: array
+                              path: items
+                              arrayKey: [ id ]
+                              embed:
+                                - { from: d, on: { item_id: _id }, as: array, path: discounts, arrayKey: [ line ] }
+                                - { from: p, on: { _id: product_id }, as: object, path: product }
+                    view:
+                      id: quiet_nest_orders
+                      from: order_doc
+                      primary_key: _id
+                    """;
+            control.apply(Map.of(SOURCE + ".tap.yml", source));
+            control.discoverSchema(SOURCE, "mongodb", Map.of("isUri", true, "uri", uri, "preImage", true));
+            control.apply(Map.of(SOURCE + ".tap.yml", source, PIPELINE + ".tap.yml", pipeline));
+            var sources = List.of("items", "discounts", "products");
+            db.runCommand(new Document("profile", 1).append("filter", new Document("command.find", new Document("$in", sources))));
+            try {
+                control.lifecycle(PIPELINE, LifecycleVerb.START);
+                awaitTree(control, mongo, target, "apple", 7);
+                var landed = control.snapshotTables(PIPELINE);
+                assertThat(landed.values().stream().mapToLong(TableSnapshot::rowsDone).sum()).isEqualTo(2);
+                for (var table : sources) {
+                    assertThat(db.getCollection("system.profile").countDocuments(new Document("command.find", table)))
+                            .as("only SRS backfills %s", table).isOne();
+                }
+                var state = SystemCollections.CACHE_NEST_STATE.on(cache);
+                assertThat(state.countDocuments(new Document("state.kind", "resolver"))).isEqualTo(2);
+                assertThat(state.countDocuments(new Document("state.kind", "references"))).isPositive();
+                var rootStates = state.find(new Document("state.kind", "root")).into(new java.util.ArrayList<>());
+                assertThat(rootStates).hasSize(2);
+                for (var record : rootStates) {
+                    assertThat(record.toJson()).contains("product_id", "order_id", "item_id");
+                    var nodes = record.get("state", Document.class).get("payload", Document.class).getList("nodes", Document.class);
+                    assertThat(nodes).hasSize(2).allSatisfy(node -> {
+                        assertThat(node.getBoolean("replicaKey")).isTrue();
+                        assertThat(node.toJson()).doesNotContain("amount", "sku", "apple");
+                    });
+                }
+                mongo.update(input, "products", Map.of("id", 9), Map.of("name", "pear"));
+                awaitTree(control, mongo, target, "pear", 7);
+                mongo.update(input, "discounts", Map.of("id", 61), Map.of("amount", 12));
+                awaitTree(control, mongo, target, "pear", 12);
+                var offsets = SystemCollections.CACHE_SRS_CONSUMER_OFFSETS.on(cache);
+                Await.until("the two independent changes to be durably confirmed", WAIT,
+                        () -> offsets.find().first().getList("ringDoneThrough", Document.class).stream()
+                                .filter(entry -> List.of("products", "discounts").contains(entry.getString("table")))
+                                .filter(entry -> entry.getLong("sequence") >= 0).count() == 2,
+                        () -> control.failure(PIPELINE).toString());
+                // No root named product 10 during the snapshot. A later reference must discover it.
+                mongo.update(input, "items", Map.of("id", 41), Map.of("product_id", 10));
+                Await.until("reassigned item to land", WAIT,
+                        () -> tableEntry(offsets.find().first(), "ringDoneThrough").getLong("sequence") >= 0,
+                        () -> control.failure(PIPELINE) + " " + mongo.documents(target, VIEW));
+                var productTable = SystemCollections.SRS_REPLICA_CONTROL.on(cache)
+                        .find(new Document("_id.table", "products")).first().getString("collection");
+                assertThat(cache.getCollection(productTable).find(new Document("_id", 10L)).first().getString("name")).isEqualTo("grape");
+                assertThat(productOf(mongo, target, 1L))
+                        .as("selection entries %s, orders %s", state.countDocuments(new Document("state.kind", "lookup")),
+                                mongo.documents(target, VIEW)).isEqualTo("grape");
+                assertThat(productOf(mongo, target, 2L)).isEqualTo("pear");
+                mongo.update(input, "products", Map.of("id", 10), Map.of("name", "plum"));
+                Await.until("the replacement product alone to update its referrer", WAIT,
+                        () -> "plum".equals(productOf(mongo, target, 1L)),
+                        () -> control.failure(PIPELINE) + " " + mongo.documents(target, VIEW));
+                assertThat(productOf(mongo, target, 2L)).isEqualTo("pear");
+                assertThat(state.find(new Document("state.kind", "lookup")).into(new java.util.ArrayList<>()))
+                        .hasSize(2).allSatisfy(row -> assertThat(row.toJson()).doesNotContain("apple", "pear", "grape", "plum"));
+                control.stop(PIPELINE, false);
+                Await.until("nested pipeline to stop", WAIT,
+                        () -> control.state(PIPELINE).orElse(null) == PipelineState.STOPPED,
+                        () -> control.failure(PIPELINE).toString());
+            } finally {
+                db.runCommand(new Document("profile", 0).append("filter", "unset"));
+            }
+        }
+    }
+
+    private static String productOf(MongoEndpoints mongo, EndpointAddress target, long order) {
+        return mongo.documents(target, VIEW).stream().filter(root -> Long.valueOf(order).equals(root.get("id")))
+                .map(root -> root.getList("items", Document.class).getFirst().get("product", Document.class))
+                .filter(java.util.Objects::nonNull).map(product -> product.getString("name")).findFirst().orElse(null);
+    }
+
+    private static void awaitTree(ControlPlane control, MongoEndpoints mongo, EndpointAddress target, String name, long first) {
+        Await.until("complete nested documents for " + name + " and discount " + first, WAIT, () -> {
+            var snapshots = control.snapshotTables(PIPELINE);
+            if (snapshots.size() != 4 || !snapshots.values().stream().allMatch(TableSnapshot::landed)) return false;
+            var roots = mongo.documents(target, VIEW);
+            if (roots.size() != 2) return false;
+            for (var root : roots) {
+                var lines = root.getList("items", Document.class, List.of());
+                if (lines.size() != 1) return false;
+                var line = lines.getFirst();
+                var product = line.get("product", Document.class);
+                var discounts = line.getList("discounts", Document.class, List.of());
+                boolean one = Long.valueOf(1L).equals(root.get("id"));
+                if (product == null || !name.equals(product.getString("name"))
+                        || !line.getString("sku").equals(one ? "one" : "two")
+                        || discounts.size() != 1 || discounts.getFirst().get("amount", Number.class).longValue() != (one ? first : 8)) return false;
+            }
+            return true;
+        }, () -> control.failure(PIPELINE) + " " + control.snapshotTables(PIPELINE) + " " + mongo.documents(target, VIEW));
+    }
+
+    @Test
     void replicaBackedFullLoadsReuseTheChildScanBeforeAndAfterReadiness(@TempDir Path plugins) throws Exception {
         String inputDatabase = "nest_t4_full_input";
         String uri = SharedMongo.replicaSetUrl(inputDatabase);

@@ -73,6 +73,8 @@ final class LookupProcessor extends AbstractProcessor implements Staged {
      * here rather than leaving the record to grow unnoticed.
      */
     static final int DEPARTED_REGISTRATIONS = 2;
+    static final int SNAPSHOT = 3;
+    private com.hazelcast.core.HazelcastInstance snapshotMember;
 
     private final NestLookup lookup;
     private final NestBinding.ReplicaLookup replica;
@@ -109,6 +111,7 @@ final class LookupProcessor extends AbstractProcessor implements Staged {
     protected void init(Processor.Context context) {
         this.failures = NestFailureRecording.of(context);
         this.timer = StageTimer.of(stage(), context);
+        this.snapshotMember = context.hazelcastInstance();
     }
 
     /**
@@ -150,6 +153,10 @@ final class LookupProcessor extends AbstractProcessor implements Staged {
         if (!flush()) {
             return;
         }
+        if (ordinal == SNAPSHOT) {
+            registerPrepared(inbox);
+            return;
+        }
         if (ordinal == ROWS) {
             processRows(inbox);
             return;
@@ -172,6 +179,28 @@ final class LookupProcessor extends AbstractProcessor implements Staged {
         }
         sayWhatOwesNothing();
         flush();
+    }
+
+    private void registerPrepared(Inbox inbox) {
+        var states = new LinkedHashMap<Object, Map<String, Object>>();
+        var additions = new LinkedHashMap<Object, Set<Object>>();
+        var tickets = new ArrayList<RootMoveAcks.Ticket>();
+        while (inbox.peek() instanceof NestSnapshotProcessor.Delivery delivery && tickets.size() < ROW_BATCH_LIMIT) {
+            var fact = delivery.registration();
+            var key = fact.key();
+            states.put(key, fact.selection());
+            for (var referrer : fact.referrers()) {
+                var bucket = NestLookup.bucketKey(key, NestLookup.bucketOf(referrer));
+                additions.computeIfAbsent(bucket, ignored -> new LinkedHashSet<>()).add(referrer);
+            }
+            tickets.add(delivery.ticket());
+            inbox.remove();
+        }
+        // A late parent must not replace a newer winner or resurrect a deleted selection.
+        store.loadAll(states.keySet()).keySet().forEach(states::remove);
+        if (!states.isEmpty()) store.saveAll(states, Set.copyOf(states.keySet()));
+        references.addAll(additions);
+        for (var ticket : tickets) RootMoveAcks.registered(snapshotMember, lookup.name(), ticket);
     }
 
     /** ADD-only snapshot copies share I/O; deletes and departures retain their original ordering. */
@@ -266,8 +295,8 @@ final class LookupProcessor extends AbstractProcessor implements Staged {
                 continue;
             }
             if (replica != null) replica.await(arrival.event());
-            states.put(arrival.key(), NestKeys.isDeletion(arrival.event())
-                    ? NestLookup.gone() : NestKeys.rowOf(arrival.event()));
+            var row = NestKeys.isDeletion(arrival.event()) ? NestLookup.gone() : NestKeys.rowOf(arrival.event());
+            states.put(arrival.key(), replica == null ? row : replica.selection(row));
         }
         Set<Object> firstFilings = new LinkedHashSet<>(states.keySet());
         firstFilings.removeAll(store.loadAll(states.keySet()).keySet());
@@ -361,14 +390,29 @@ final class LookupProcessor extends AbstractProcessor implements Staged {
      */
     private Set<Object> filedReferencesIn(Inbox inbox) {
         Collection<Object> named = new LinkedHashSet<>();
+        Set<List<Object>> arrivals = new LinkedHashSet<>();
         for (Object item : inbox) {
             if (!(item instanceof SettledPositions)) {
                 Envelope event = (Envelope) item;
                 List<Object> key = referenceKey(event, NestKeys.rowOf(event));
-                if (!matchesNothing(key)) named.add(key);
+                if (matchesNothing(key)) continue;
+                named.add(key);
+                if (replica != null && (event.op() == io.tapstate.core.event.Op.INSERT
+                        || event.op() == io.tapstate.core.event.Op.UPDATE)) arrivals.add(key);
             }
         }
-        return named.isEmpty() ? new LinkedHashSet<>() : new LinkedHashSet<>(store.loadAll(named).keySet());
+        Set<Object> filed = named.isEmpty() ? new LinkedHashSet<>() : new LinkedHashSet<>(store.loadAll(named).keySet());
+        // Full load only visited keys that a parent actually named. Discover new references at
+        // their owner. A tombstone is a filed selection and must never fall back to a former row.
+        arrivals.removeAll(filed);
+        if (!arrivals.isEmpty()) {
+            var selected = replica.discover(arrivals);
+            if (!selected.isEmpty()) {
+                store.saveAll(selected, Set.copyOf(selected.keySet()));
+                filed.addAll(selected.keySet());
+            }
+        }
+        return filed;
     }
 
     private void handle(int ordinal, Envelope event, Set<Object> filed) {

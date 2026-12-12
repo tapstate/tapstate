@@ -86,6 +86,11 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
     private record PendingSnapshot(Set<Object> keys, java.util.concurrent.CompletableFuture<Void> saved,
             Runnable publish) {}
     private Set<Integer> coveredSnapshotOrdinals = Set.of();
+    private List<NestTopology.Branch> snapshotBranches = List.of();
+    private final Map<Integer, List<String>> retainedChildKeys = new LinkedHashMap<>();
+    private final Set<String> snapshotInputs;
+    private final Map<String, Watermark> preparedBounds = new LinkedHashMap<>();
+    private final String rootInput;
     private final Map<Integer, Watermark> coveredSnapshotBounds = new LinkedHashMap<>();
     private Watermark replicaRootSnapshotBound;
     private Watermark heldReplicaRootBound;
@@ -401,6 +406,10 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
             Map<String, NestStore<Map<String, Object>>> referenced, boolean settleMissingReferencesOnComplete,
             Map<String, LookupSnapshot> lookupSnapshots) {
         this.snapshotAxes = axes;
+        this.snapshotInputs = axes == null ? Set.of() : chainsByOrdinal.values().stream()
+                .flatMap(List::stream).collect(java.util.stream.Collectors.toUnmodifiableSet());
+        this.rootInput = axes == null || chainsByOrdinal.getOrDefault(0, List.of()).isEmpty()
+                ? null : chainsByOrdinal.get(0).getFirst();
         this.lookupSnapshots = Map.copyOf(lookupSnapshots);
         this.referenced = Map.copyOf(referenced);
         this.parking = parking;
@@ -710,7 +719,19 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
             throw new IllegalArgumentException("append needs its private snapshot rows");
         }
         replicaSnapshotRows = snapshotRows;
-        coveredSnapshotOrdinals = snapshotRows == null ? Set.of() : Set.copyOf(snapshotRows.coveredOrdinals());
+        snapshotBranches = snapshotRows == null ? List.of() : snapshotRows.branches();
+        retainedChildKeys.clear();
+        for (var branch : snapshotBranches) {
+            if (branch.lookup() != null) continue;
+            var fields = new LinkedHashSet<>(snapshotRows.rowKey(branch.ordinal()));
+            fields.addAll(branch.identity());
+            for (var child : snapshotBranches) {
+                if (child.parentPath().equals(branch.edge().pathId())) fields.addAll(child.parentFields());
+            }
+            retainedChildKeys.put(branch.ordinal(), List.copyOf(fields));
+        }
+        coveredSnapshotOrdinals = snapshotRows == null || !snapshotBranches.isEmpty()
+                ? Set.of() : Set.copyOf(snapshotRows.coveredOrdinals());
         return this;
     }
 
@@ -756,6 +777,16 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
         Map<String, Map<Object, Map<String, Object>>> leafReferences = null;
         try {
             for (Object item; (item = inbox.peek()) != null; ) {
+                if (item instanceof Tuple2<?, ?> pair && pair.f1() instanceof NestSnapshotProcessor.Tree) {
+                    if (!touched.isEmpty()) {
+                        settle(touched);
+                        touched.clear();
+                        if (!flush()) return;
+                    }
+                    processPrepared(edge, inbox, (Envelope) pair.f0());
+                    if (!flush()) return;
+                    continue;
+                }
                 Object leafRoot = independentLeafRoot(edge, item);
                 if (leafRoot != null) {
                     if (!touched.isEmpty()) {
@@ -1274,6 +1305,42 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
         return rows;
     }
 
+    private void processPrepared(NestInbound edge, Inbox inbox, Envelope first) {
+        var wave = new LinkedHashMap<Object, Touched>();
+        var resolved = new LinkedHashMap<String, Map<Object, Map<String, Object>>>();
+        int consumed = 0;
+        long bytes = 0;
+        java.util.UUID observation = null;
+        for (var item : inbox) {
+            if (!(item instanceof Tuple2<?, ?> pair) || !(pair.f1() instanceof NestSnapshotProcessor.Tree tree)
+                    || !(pair.f0() instanceof Envelope event) || event.op() != first.op()) break;
+            if (observation != null && !observation.equals(tree.wave())) break;
+            observation = tree.wave();
+            var key = NestKeys.stateKeyOf(event.after(), vertex.partitionKey(), vertex.mapName(), event.src(), "root identity");
+            if (wave.containsKey(key) || consumed == RootWrites.KEYS || bytes >= RootWrites.BYTES) break;
+            if (pendingSnapshots.size() >= 2 || pendingSnapshots.stream().anyMatch(batch -> batch.keys().contains(key))) {
+                drainSnapshotWrites();
+            }
+            handle(edge, event, wave);
+            var document = wave.get(key);
+            for (var element : tree.elements()) {
+                document.assembly.take(element);
+                bytes += PayloadBytes.ofRow(element.fields());
+            }
+            tree.references().forEach((name, values) -> resolved.computeIfAbsent(name, n -> new LinkedHashMap<>()).putAll(values));
+            bytes += PayloadBytes.of(event);
+            consumed++;
+        }
+        if (first.op() == Op.READ) {
+            var writes = new RootWrites(true, false, replicaSnapshotRows.writes() == null ? null : new ArrayList<>());
+            writes.replicaReceipts = replicaSnapshotRows.writes();
+            settle(wave, true, true, resolved, false, writes);
+        } else {
+            settle(wave);
+        }
+        while (consumed-- > 0) inbox.remove();
+    }
+
     /** Apply each child in cursor order and settle its complete root as one state replacement. */
     private void processReplicaSnapshotWave(NestInbound rootEdge, Inbox inbox) {
         var roots = nextSnapshotRoots(inbox);
@@ -1439,6 +1506,11 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
     }
 
     private boolean offerBound(Watermark watermark) {
+        if (!snapshotBranches.isEmpty() && releasedReplicaSnapshotEpoch == 0
+                && io.tapstate.runtime.engine.FrontierOrders.unpack(watermark.timestamp()).seq() == SourceOrder.SNAPSHOT_SEQ) {
+            preparedBounds.put(snapshotAxes.chainOn(watermark.key()), watermark);
+            return true;
+        }
         if (replicaRootSnapshotBound != null && watermark.key() == replicaRootSnapshotBound.key()
                 && watermark.timestamp() == replicaRootSnapshotBound.timestamp()) {
             heldReplicaRootBound = watermark;
@@ -1449,6 +1521,23 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
 
     /** Keep the root owed if a stop occurs between durable acknowledgements of the covered tables. */
     private boolean releaseReplicaSnapshotBounds() {
+        if (!snapshotBranches.isEmpty()) {
+            if (releasedReplicaSnapshotEpoch != 0) return true;
+            if (!replicaSnapshotGroupReady && !preparedBounds.keySet().containsAll(snapshotInputs)) return true;
+            replicaSnapshotGroupReady = true;
+            var iterator = preparedBounds.entrySet().iterator();
+            while (iterator.hasNext()) {
+                var entry = iterator.next();
+                if (entry.getKey().equals(rootInput)) continue;
+                if (!tryEmit(entry.getValue())) return false;
+                iterator.remove();
+            }
+            var last = preparedBounds.get(rootInput);
+            if (!tryEmit(last)) return false;
+            releasedReplicaSnapshotEpoch = io.tapstate.runtime.engine.FrontierOrders.unpack(last.timestamp()).epoch();
+            preparedBounds.clear();
+            return true;
+        }
         if (replicaRootSnapshotBound == null) return true;
         if (!bounds.release(this::offerBound)) return false;
         if (heldReplicaRootBound == null) return true;
@@ -1624,6 +1713,13 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
             handleRoot(edge, rootDeparture || edge.carriesDepartures(), event, row, order, touched);
             return;
         }
+        if (event.op() != Op.READ && !edge.carriesDepartures()) {
+            for (var branch : snapshotBranches) {
+                if (branch.lookup() == null && branch.edge().pathId().equals(edge.pathId())) {
+                    replicaSnapshotRows.await(branch.ordinal(), event);
+                }
+            }
+        }
         if (event.op() != Op.READ && coveredSnapshotOrdinals.contains(edge.ordinal())) {
             replicaSnapshotRows.await(edge.ordinal(), event);
         }
@@ -1704,7 +1800,7 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
             return;
         }
         boolean previouslySent = movedKey && document.assembly.rootSentAt(order);
-        boolean discover = replicaSnapshotRows != null && event.op() != Op.READ && !document.assembly.rootPresent() && !movedKey;
+        boolean discover = replicaSnapshotRows != null && snapshotBranches.isEmpty() && event.op() != Op.READ && !document.assembly.rootPresent() && !movedKey;
         document.assembly.applyRoot(row, order, event.positions());
         if (discover && document.assembly.rootPresent()) {
             var observed = replicaSnapshotRows.read(List.of(event)).orElseThrow();
@@ -2015,6 +2111,7 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
         for (T root : roots) {
             RootAssembly assembly = assemblyOf.apply(root);
             if (assembly == null) continue;
+            resolveChildren(assembly);
             assembly.referencesNeeded(slots).forEach((namespace, keys) ->
                     needed.computeIfAbsent(namespace, name -> new LinkedHashSet<>()).addAll(keys));
         }
@@ -2026,6 +2123,7 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
 
     /** The rows one document points at, for the places a single document is rendered on its own. */
     private Map<String, Map<Object, Map<String, Object>>> referencesFor(RootAssembly assembly) {
+        resolveChildren(assembly);
         if (referenced.isEmpty()) {
             return Map.of();
         }
@@ -2126,13 +2224,22 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
     }
 
     private void resolveChildren(RootAssembly assembly) {
+        for (var branch : snapshotBranches) {
+            if (branch.lookup() == null) assembly.resolveChildren(branch.edge(), replicaSnapshotRows);
+        }
         for (var ordinal : coveredSnapshotOrdinals) {
             assembly.resolveChildren(vertex.inbound().get(ordinal), replicaSnapshotRows);
         }
     }
 
     private void compactChildren(Touched document) {
-        if (coveredSnapshotOrdinals.isEmpty()) return;
+        if (coveredSnapshotOrdinals.isEmpty() && snapshotBranches.isEmpty()) return;
+        for (var branch : snapshotBranches) {
+            if (branch.lookup() == null) {
+                document.assembly.compactChildren(branch.edge(), replicaSnapshotRows.rowKey(branch.ordinal()),
+                        retainedChildKeys.get(branch.ordinal()));
+            }
+        }
         for (var ordinal : coveredSnapshotOrdinals) {
             document.assembly.compactChildren(vertex.inbound().get(ordinal), replicaSnapshotRows.rowKey(ordinal));
         }
@@ -2167,7 +2274,7 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
     boolean waitsForOutputReferences(RootAssembly assembly,
             Map<String, Map<Object, Map<String, Object>>> resolved, boolean allowMissingObjects) {
         return hasReferenceSlots && assembly.waitsForARowItPointsAt(slots, resolved,
-                allowMissingObjects, completedObjectLookups);
+                allowMissingObjects, snapshotBranches.isEmpty() ? completedObjectLookups : Set.of());
     }
 
     void rememberOutputReferences(RootAssembly assembly, Map<String, Map<Object, Map<String, Object>>> resolved) {
@@ -2507,7 +2614,8 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
         waitingTimestamps.put(key, ts);
         Set<String> incomplete = new LinkedHashSet<>(lookupSnapshots.keySet());
         incomplete.removeAll(completedObjectLookups);
-        if (!incomplete.isEmpty() && assembly.waitsForObjectSnapshot(slots, resolved, incomplete)) {
+        if (!snapshotBranches.isEmpty()
+                || !incomplete.isEmpty() && assembly.waitsForObjectSnapshot(slots, resolved, incomplete)) {
             waitingPositions.put(key, assembly.lowestUnsentByChain());
         } else {
             waitingPositions.remove(key);

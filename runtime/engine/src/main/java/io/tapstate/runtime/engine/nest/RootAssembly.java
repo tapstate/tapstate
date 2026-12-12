@@ -220,13 +220,31 @@ public final class RootAssembly implements Serializable {
         return root;
     }
 
-    /**
-     * The tree, waiting buckets and identity index can name the same mutable node. Store the
-     * node once and reconstruct its shared identity using local document ordinals.
-     */
+    /** Visit distinct slots even when two parents have elements with identical array keys. */
+    private List<Map<List<Object>, ElementNode>> slotsAt(List<String> path) {
+        var slots = new ArrayList<Map<List<Object>, ElementNode>>();
+        var first = children.get(path.getFirst());
+        if (first != null) slots.add(first);
+        for (int depth = 1; depth < path.size(); depth++) {
+            var next = new ArrayList<Map<List<Object>, ElementNode>>();
+            for (var slot : slots) {
+                for (var element : slot.values()) {
+                    var nested = element.children.get(path.get(depth));
+                    if (nested != null) next.add(nested);
+                }
+            }
+            slots = next;
+        }
+        return slots;
+    }
+
     void compactChildren(NestInbound edge, List<String> rowKey) {
+        compactChildren(edge, rowKey, List.of());
+    }
+
+    void compactChildren(NestInbound edge, List<String> rowKey, List<String> retained) {
         if (rowKey.isEmpty()) return;
-        for (var node : children.getOrDefault(edge.pathId().getFirst(), Map.of()).values()) {
+        for (var slot : slotsAt(edge.pathId())) for (var node : slot.values()) {
             node.image = null;
             if (node.deleted() || node.replicaKey) continue;
             var key = new LinkedHashMap<String, Object>();
@@ -234,6 +252,7 @@ public final class RootAssembly implements Serializable {
                 if (!node.fields.containsKey(field)) throw NestStateEncoding.unreadable(edge.alias(), "replica-key");
                 key.put(field, node.fields.get(field));
             }
+            for (var field : retained) if (node.fields.containsKey(field)) key.put(field, node.fields.get(field));
             for (var field : edge.keyFields()) if (node.fields.containsKey(field)) key.put(field, node.fields.get(field));
             for (var field : edge.elementKey()) if (node.fields.containsKey(field)) key.put(field, node.fields.get(field));
             node.fields = key;
@@ -245,21 +264,32 @@ public final class RootAssembly implements Serializable {
     // even if a newer replica already moved or removed the row and its log event is still pending.
     void resolveChildren(NestInbound edge, NestBinding.ReplicaSnapshotRows rows) {
         if (!rootPresent) return;
-        var slot = children.getOrDefault(edge.pathId().getFirst(), Map.of());
         var keys = new LinkedHashMap<Object, Map<String, Object>>();
-        slot.forEach((key, node) -> {
-            if (node.replicaKey && node.image == null) keys.put(key, node.fields);
+        var elements = new LinkedHashMap<Object, ElementNode>();
+        for (var slot : slotsAt(edge.pathId())) slot.forEach((key, node) -> {
+            if (node.replicaKey && node.image == null) {
+                // Two parents may have the same configured element key. Keep their row selections distinct.
+                Object selection = edge.pathId().size() == 1 ? key : List.of(NestKeys.valuesOf(node.fields, edge.keyFields()), key);
+                elements.put(selection, node);
+                keys.put(selection, node.fields);
+            }
         });
         if (keys.isEmpty()) return;
         var selected = rows.selected(edge.ordinal(), keys);
         keys.forEach((key, identity) -> {
             var row = selected.get(key);
-            boolean matches = row != null && !row.isEmpty() && key.equals(NestKeys.valuesOf(row, edge.elementKey()))
+            var node = elements.get(key);
+            boolean matches = row != null && !row.isEmpty()
+                    && NestKeys.valuesOf(identity, edge.elementKey()).equals(NestKeys.valuesOf(row, edge.elementKey()))
                     && NestKeys.valuesOf(identity, edge.keyFields()).equals(NestKeys.valuesOf(row, edge.keyFields()));
-            slot.get(key).image = matches ? row : Map.of();
+            node.image = matches ? row : Map.of();
         });
     }
 
+    /**
+     * The tree, waiting buckets and identity index can name the same mutable node. Store the
+     * node once and reconstruct its shared identity using local document ordinals.
+     */
     private static final class ColdNodes {
         private final Map<ElementNode, Integer> ids = new java.util.IdentityHashMap<>();
         private final List<Object> documents = new ArrayList<>();

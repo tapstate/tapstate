@@ -93,7 +93,7 @@ final class NativeSrsReplicaCoordinator implements AutoCloseable {
                     bound.cache().prepareReplicaLookupIndex(control, index, floor, current);
                 }
                 return new ScopedNestReplicaLookups.SnapshotInput(input, child.ordinal(), child.stream(),
-                        control.generation(), logged.snapshotEpoch(), child.maxRows(), 32L * 1024 * 1024);
+                        control.generation(), logged.snapshotEpoch(), child.maxRows(), ScopedNestReplicaLookups.TREE_BYTES);
             }
             if (control != null && control.keyVersion() > input.keyVersion()) throw ThreeLayerStorePort.refused();
             try {

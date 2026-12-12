@@ -57,6 +57,8 @@ public record NestBinding(
         }
 
         default Set<String> coveredSnapshotStreams() { return Set.of(); }
+
+        default int snapshotWidth(String owner) { return 0; }
     }
 
     /** Returns child READs in replica cursor order after proving every requested relation available. */
@@ -66,6 +68,8 @@ public record NestBinding(
         Optional<List<SnapshotChild>> read(List<Envelope> roots);
 
         default Set<Integer> coveredOrdinals() { return Set.of(); }
+
+        default List<NestTopology.Branch> branches() { return List.of(); }
 
         default List<String> rowKey(int ordinal) { return List.of(); }
 
@@ -93,6 +97,8 @@ public record NestBinding(
     /** NEST supplies its selected rows and retains ownership of selection and tombstones. */
     public interface ReplicaLookup {
         void await(Envelope event);
+        default Map<String, Object> selection(Map<String, Object> row) { return row; }
+        default Map<Object, Map<String, Object>> discover(Set<List<Object>> keys) { return Map.of(); }
         Map<Object, Map<String, Object>> read(Map<Object, Map<String, Object>> selected);
     }
 

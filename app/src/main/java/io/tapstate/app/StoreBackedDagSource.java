@@ -441,17 +441,21 @@ final class StoreBackedDagSource implements DagSource {
             var owner = nest.topology().assembler();
             var root = directNestSource(aliases, owner.inbound().getFirst().alias(), producers, vertices);
             if (root == null) continue;
-            for (var edge : owner.inbound()) {
-                if (edge.pathId().size() != 1 || edge.isCascade() || edge.carriesTouches() || edge.carriesDepartures()) continue;
+            var branches = nest.topology().snapshotBranches();
+            var selected = new ArrayList<OperatorCoordinatePlan.SnapshotChild>();
+            for (var branch : branches) {
+                var edge = branch.edge();
                 var keys = producers.apply(aliases.aliases().get(edge.alias()));
-                if (keys.size() != 1 || uses.get(keys.getFirst()) != 1) continue;
+                if (keys.size() != 1 || uses.get(keys.getFirst()) != 1) break;
                 var child = vertices.get(keys.getFirst());
-                if (child == null || !root.sourceId().equals(child.sourceId())) continue;
+                if (child == null || !root.sourceId().equals(child.sourceId()) || child.equals(root)) break;
                 int limit = (int) Math.min(Integer.MAX_VALUE - 1L, Math.max(NestSettings.DEFAULT_ELEMENT_LIMIT,
                         nest.settings().elementsAllowedIn(owner.mapName())));
-                children.add(new OperatorCoordinatePlan.SnapshotChild(step.id(), owner.name(), root.sourceId(),
+                selected.add(new OperatorCoordinatePlan.SnapshotChild(step.id(), owner.name(), root.sourceId(),
                         root.table(), child.stream(), child.table(), edge.ordinal(), edge.keyFields(), limit));
             }
+            // A partially replaced tree would have two independent owners of snapshot order.
+            if (selected.size() == branches.size()) children.addAll(selected);
         }
         return List.copyOf(children);
     }
@@ -1711,10 +1715,12 @@ final class StoreBackedDagSource implements DagSource {
                                 serveLanding,
                                 viewLanding,
                                 sourceIdByTable(pipeline, sourceVertices), verifiedPlan));
+        var lookupWidths = operators == null ? Map.<String, Integer>of()
+                : operators.coordinates().snapshotWidths(pipelineId, shape, parallelismBudget);
         var pendingModels = staged;
         var budget = readOnlyPlanning ? inspectCapacity(builtPipeline, pipeline, sourceVertices, sourceKeyByTable,
                 sourceKeysById, stepIds, frontier, shape, planned, targets, viewTargets, serveLanding, viewLanding,
-                operators, compiledJoins, bySourceTable, verifiedPlan) : Optional.<CapacityDraft>empty();
+                operators, compiledJoins, bySourceTable, verifiedPlan, lookupWidths) : Optional.<CapacityDraft>empty();
         return new PlannedTopology(
                 planned,
                 fence -> {
@@ -1758,7 +1764,7 @@ final class StoreBackedDagSource implements DagSource {
                                             capturedSources,
                                             scopedSources,
                                             scopedDirect,
-                                            targetPreparations, verifiedPlan),
+                                            targetPreparations, verifiedPlan, lookupWidths),
                                     FencedSinkAckFactory.heldTo(
                                             initialReceipts.apply(
                                                     fence,
@@ -1795,7 +1801,7 @@ final class StoreBackedDagSource implements DagSource {
             Set<String> steps, FrontierBinding frontier, ExecutionShape shape, List<String> members,
             Map<String, TargetTable> targets, Map<String, TargetTable> viewTargets, Set<String> serveLanding, Set<String> viewLanding,
             PreparedOperators operators, Map<String, CompiledJoin> joins, Map<String, TargetTable> sourceTargets,
-            VerifiedMatchPlan verified) {
+            VerifiedMatchPlan verified, Map<String, Integer> lookupWidths) {
         var expansionRows = new HashMap<String, Long>();
         for (var step : pipeline.transforms() == null ? List.<Step>of() : pipeline.transforms()) {
             if (!(step instanceof Step.Inline inline)) return Optional.empty();
@@ -1813,7 +1819,8 @@ final class StoreBackedDagSource implements DagSource {
         var aggregates = compiledAggregates(pipeline, sourceTargets, sources, joins);
         var nest = new NestBinding(operators.tables()::get, INSPECTION_NEST_STORES,
                 (from, child) -> { throw inspectionOnly(); }, nestSettings)
-                .withCompiledSteps(pipeline.id(), operators.coordinates().compiledNests());
+                .withCompiledSteps(pipeline.id(), operators.coordinates().compiledNests())
+                .withReplicaLookups(new ScopedNestReplicaLookups(Map.of(), Map.of(), null, Map.of(), lookupWidths));
         var bindings = new DagBindings(key -> com.hazelcast.jet.core.ProcessorMetaSupplier.forceTotalParallelismOne(
                     com.hazelcast.jet.core.ProcessorSupplier.of((com.hazelcast.function.SupplierEx<com.hazelcast.jet.core.Processor>)
                             () -> { throw inspectionOnly(); }), key),
@@ -3640,7 +3647,7 @@ final class StoreBackedDagSource implements DagSource {
             ExecutionFence fence,PreparedOperators operators,PipelineCaptureBindings captureBindings,
             Map<String,ScopedSrsSinkAckFactory.Source> scopedSources,
             Map<String,ScopedDirectSinkAckFactory.Source> scopedDirect,
-            TargetPreparations targetPreparations, VerifiedMatchPlan verified) {
+            TargetPreparations targetPreparations, VerifiedMatchPlan verified, Map<String, Integer> lookupWidths) {
         var originalOperators = originalOperators(operators, fence);
         var manifest = originalOperators == null ? null : originalOperators.manifest();
         Runnable targetGuard=originalOperators==null?() -> {}:operators.pass().guardOriginal(originalOperators.claim());
@@ -3711,7 +3718,7 @@ final class StoreBackedDagSource implements DagSource {
                 ? serve.sync().getFirst() : null;
         var delivery = snapshotView(pipeline, nests, captureBindings, sourceVertices);
         var replicaLookups = nestReplicaLookups(nests, stepsById, captureBindings, sourceVertices,
-                ref -> upstreams(ref, sourceKeyByTable, sourceKeysById, sourceVertices, stepIds), delivery);
+                ref -> upstreams(ref, sourceKeyByTable, sourceKeysById, sourceVertices, stepIds), delivery, lookupWidths);
         var boundCopy = plainCopy == null ? null : sinkWriter(pipeline, plainCopy, targets, serveStreams,
                 sourceIdByTable, freshFullLoad, fence, targetPreparations, targetGuard, verified);
         var pdk = boundCopy instanceof PdkSinkWriterFactory factory ? factory : null;
@@ -3750,13 +3757,11 @@ final class StoreBackedDagSource implements DagSource {
                 || !(pipeline.view() instanceof ViewBlock.Inline view) || writeMode(view.writeMode()) != WriteMode.UPSERT
                 || !(view.from() instanceof FromRef.Literal ref) || pipeline.transforms().size() != 1) return null;
         var step = nests.get(ref.ref());
-        if (step == null || !step.topology().foldingAllowed() || !step.topology().lookups().isEmpty()
-                || step.topology().vertices().size() != 1) return null;
+        if (step == null || !step.topology().foldingAllowed() || step.topology().isPassthrough()) return null;
         var owner = step.topology().assembler();
         var children = capture.nestSnapshots().get(owner.name());
         if (children == null || !owner.partitionKey().equals(List.of(view.primaryKey()))
-                || children.size() != owner.inbound().stream().filter(edge -> !edge.pathId().isEmpty()
-                        && !edge.carriesDepartures()).count()) return null;
+                || children.size() != step.topology().snapshotBranches().size()) return null;
         var run = children.getFirst().replica().run();
         var root = sources.values().stream().filter(v -> v.sourceId().equals(run.sourceId())
                 && !capture.replicaCoveredTables(v.sourceId()).contains(v.table())).toList();
@@ -3768,7 +3773,7 @@ final class StoreBackedDagSource implements DagSource {
 
     private NestBinding.ReplicaLookups nestReplicaLookups(Map<String, NestBinding.CompiledStep> nests,
             Map<String, Step.Inline> steps, PipelineCaptureBindings capture, Map<String, SourceVertex> sources,
-            Function<FromRef, List<String>> upstream, ScopedNestLoad delivery) {
+            Function<FromRef, List<String>> upstream, ScopedNestLoad delivery, Map<String, Integer> lookupWidths) {
         if (capture == null) return NestBinding.ReplicaLookups.NONE;
         if (nests.isEmpty() || !(storePort instanceof ThreeLayerStorePort nativeStore)) {
             if (!capture.nestSnapshots().isEmpty()) throw invalidNestSnapshot();
@@ -3813,7 +3818,15 @@ final class StoreBackedDagSource implements DagSource {
                     identity.database(), identity.schema(), identity.table(), floor, config.keyVersion(),
                     config.rowKey().fields(), NativeSrsReplicaCoordinator.replicaSourceIdField(model)));
         });
-        return new ScopedNestReplicaLookups(inputs, capture.nestSnapshots(), delivery);
+        var branches = new LinkedHashMap<String, List<io.tapstate.runtime.engine.nest.NestTopology.Branch>>();
+        for (var step : nests.values()) {
+            var topology = step.topology();
+            if (!topology.isPassthrough() && capture.nestSnapshots().containsKey(topology.assembler().name())) {
+                branches.put(topology.assembler().name(), topology.snapshotBranches());
+            }
+        }
+        if (!branches.keySet().equals(lookupWidths.keySet())) throw invalidNestSnapshot();
+        return new ScopedNestReplicaLookups(inputs, capture.nestSnapshots(), delivery, branches, lookupWidths);
     }
 
     private static void requireNestSnapshotChildren(Map<String, NestBinding.CompiledStep> nests,
@@ -3831,14 +3844,11 @@ final class StoreBackedDagSource implements DagSource {
             var root = ((TransformBody.Nest) step.body()).root();
             var rootSource = directNestSource(from, root.from(), upstream, sources);
             if (rootSource == null) throw invalidNestSnapshot();
+            var branches = topology.snapshotBranches();
+            if (children.size() != branches.size()) throw invalidNestSnapshot();
             for (var child : children) {
-                var edges = topology.assembler().inbound();
-                int ordinal = child.inboundOrdinal();
-                if (ordinal < 0 || ordinal >= edges.size()) throw invalidNestSnapshot();
-                var edge = edges.get(ordinal);
-                if (edge.pathId().size() != 1 || edge.isCascade() || edge.carriesDepartures() || edge.carriesTouches()) {
-                    throw invalidNestSnapshot();
-                }
+                var edge = branches.stream().filter(b -> b.ordinal() == child.inboundOrdinal())
+                        .findFirst().orElseThrow(StoreBackedDagSource::invalidNestSnapshot).edge();
                 var source = directNestSource(from, edge.alias(), upstream, sources);
                 if (source == null || !source.sourceId().equals(child.replica().run().sourceId())
                         || !source.sourceId().equals(rootSource.sourceId())

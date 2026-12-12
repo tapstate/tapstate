@@ -454,7 +454,8 @@ public final class PipelineDagBuilder {
                             chains == null ? null : new NestFrontier(axes,
                                     alias -> chains.perProducer(
                                             aliasUpstream(inline.from(), alias, bindings))),
-                            shape.widthOf(step.id(), writtenBatch(step)).drawingInto(drawn),
+                            new NodeWidth(step.id(), shape.isNative(step.id()) ? shape.localOf(step.id()) : 0,
+                                    shape.plannedMembers(), writtenBatch(step), drawn),
                             // A nest that assembles nothing keeps no state to route by, so where it runs on
                             // every member its rows go by their own key, as they would into any step.
                             topology.isPassthrough() && shape.isNative(step.id())
