@@ -26,4 +26,30 @@ class RequiredNoteOwnerTest {
         assertThatThrownBy(() -> new RequiredNoteOwner(1, "pdk.state.p1.capture.", RequiredNoteOwner.Kind.PIPELINE,
                 "p1", 1)).isInstanceOf(IllegalArgumentException.class);
     }
+
+    @Test
+    void defaultCompleteRetirementsCompletesEachHandleInOrder() {
+        var store = (RequiredNoteStore) java.lang.reflect.Proxy.newProxyInstance(
+                RequiredNoteStore.class.getClassLoader(),
+                new Class<?>[]{RequiredNoteStore.class},
+                (proxy, method, args) -> method.isDefault()
+                        ? java.lang.reflect.InvocationHandler.invokeDefault(proxy, method, args) : null);
+        var completed = new java.util.ArrayList<String>();
+        RequiredNoteRetirement first = (RequiredNoteRetirement) java.lang.reflect.Proxy.newProxyInstance(
+                RequiredNoteRetirement.class.getClassLoader(),
+                new Class<?>[]{RequiredNoteRetirement.class},
+                (proxy, method, args) -> {
+                    if ("completeAfterVerifiedRelease".equals(method.getName())) completed.add("first");
+                    return null;
+                });
+        RequiredNoteRetirement second = (RequiredNoteRetirement) java.lang.reflect.Proxy.newProxyInstance(
+                RequiredNoteRetirement.class.getClassLoader(),
+                new Class<?>[]{RequiredNoteRetirement.class},
+                (proxy, method, args) -> {
+                    if ("completeAfterVerifiedRelease".equals(method.getName())) completed.add("second");
+                    return null;
+                });
+        store.completeRetirements(java.util.List.of(first, second));
+        assertThat(completed).containsExactly("first", "second");
+    }
 }

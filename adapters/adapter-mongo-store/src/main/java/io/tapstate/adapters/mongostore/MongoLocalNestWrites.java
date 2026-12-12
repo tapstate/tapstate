@@ -56,8 +56,18 @@ final class MongoLocalNestWrites {
     }
 
     static void revoke(ClientSession session, MongoDatabase database, PipelineIntentScope scope) {
-        SystemCollections.CACHE_NEST_WRITE_FENCES.on(database).deleteMany(session, placements(scope));
-        revokeLegacy(session, database, inventory(scope));
+        revoke(session, database, scope, null);
+    }
+
+    /** Reuses the already-read operator inventory root to skip empty fence and legacy-field writes. */
+    static void revoke(ClientSession session, MongoDatabase database, PipelineIntentScope scope, Document inventoryRoot) {
+        boolean mayHaveFences = inventoryRoot == null || !inventoryRoot.getList("shapes", Document.class).isEmpty();
+        if (mayHaveFences) {
+            SystemCollections.CACHE_NEST_WRITE_FENCES.on(database).deleteMany(session, placements(scope));
+        }
+        if (inventoryRoot == null || inventoryRoot.containsKey(FIELD)) {
+            revokeLegacy(session, database, inventory(scope));
+        }
     }
 
     static void revoke(ClientSession session, MongoDatabase database, CacheBusinessScope scope) {

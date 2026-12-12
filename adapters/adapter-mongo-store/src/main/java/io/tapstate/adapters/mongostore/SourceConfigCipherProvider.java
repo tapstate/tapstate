@@ -30,6 +30,11 @@ interface SourceConfigCipherProvider {
         return true;
     }
 
+    /** Verifies the active keyring in an active transaction without taking a write lock on cluster_keys. */
+    default boolean verifyKeyInTransaction(SourceConfigWriteScope scope, String keyId) {
+        return fenceWrite(scope, keyId);
+    }
+
     static SourceConfigCipherProvider fixed(SourceConfigCipher cipher) {
         return new SourceConfigCipherProvider() {
             @Override

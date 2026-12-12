@@ -36,12 +36,11 @@ public final class PipelineDeletionService {
         Objects.requireNonNull(principal, "principal");
         Objects.requireNonNull(pipelineId, "pipelineId");
 
-        if (artifacts.getResource(pipelineId)
+        PipelineResource target = artifacts.getResource(pipelineId)
                 .map(StoredResource::resource)
                 .filter(PipelineResource.class::isInstance)
-                .isEmpty()) {
-            throw new TapstateException(PipelineError.NOT_FOUND, Map.of("id", pipelineId), null);
-        }
+                .map(PipelineResource.class::cast)
+                .orElseThrow(() -> new TapstateException(PipelineError.NOT_FOUND, Map.of("id", pipelineId), null));
 
         PipelineDraft currentDraft = drafts.find(pipelineId).orElse(null);
         if ((currentDraft == null) != (expectedDraftRevision == null)
@@ -50,7 +49,7 @@ public final class PipelineDeletionService {
                     PipelineDraftError.REVISION_CONFLICT, Map.of("id", pipelineId), null);
         }
 
-        TapstateException artifactCleanupFailure = deleteArtifact(principal, pipelineId, expectedArtifactHash);
+        TapstateException artifactCleanupFailure = deleteArtifact(principal, target, expectedArtifactHash);
         if (artifactCleanupFailure != null && "pipeline-live".equals(artifactCleanupFailure.args().get("reason"))) {
             reportLivePipelineResidue(pipelineId, artifactCleanupFailure);
         }
@@ -60,9 +59,9 @@ public final class PipelineDeletionService {
         reportCleanupFailures(pipelineId, artifactCleanupFailure, draftCleanupFailure);
     }
 
-    private TapstateException deleteArtifact(String principal, String pipelineId, String expectedArtifactHash) {
+    private TapstateException deleteArtifact(String principal, PipelineResource target, String expectedArtifactHash) {
         try {
-            mutations.deletePipeline(principal, pipelineId, expectedArtifactHash);
+            mutations.deletePipeline(principal, target, expectedArtifactHash);
             return null;
         } catch (TapstateException failure) {
             if (failure.code() == null || !ArtifactError.RECLAIM_INCOMPLETE.code().equals(failure.code().code())) {
