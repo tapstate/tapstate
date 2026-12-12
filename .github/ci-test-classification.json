@@ -3184,6 +3184,12 @@
     },
     {
       "module": "e2e",
+      "class": "io.tapstate.e2e.PostgresAddColumnClearingStopIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: An accepted clearing start must restore a Nest pipeline after PostgreSQL column discovery under ongoing writes from two real sources."
+    },
+    {
+      "module": "e2e",
       "class": "io.tapstate.e2e.PostgresCdcStreamStaysOpenIT",
       "nightly": "feature",
       "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. aFreshWideSourceDoesNotReopenItsCdcConnectionEverySecond"
