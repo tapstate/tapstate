@@ -262,6 +262,7 @@ jobs:
     steps:
       - name: Start the Feature connector job budget
         if: inputs.nightly-lane == 'feature'
+        timeout-minutes: 1
         # Reserve seven minutes of the job for evidence and leave the runner's job cap authoritative.
         run: |
           started=$(date +%s)
@@ -276,6 +277,7 @@ jobs:
       - name: Load Maven preparation scripts for a historical source
         if: inputs.source-sha != github.workflow_sha
         uses: actions/checkout@v4
+        timeout-minutes: ${{ inputs.nightly-lane == 'feature' && 3 || 100 }}
         with:
           ref: ${{ github.workflow_sha }}
           path: .connector-maven-tools
@@ -287,6 +289,7 @@ jobs:
             /.github/scripts/nightly-test-entry.py
       - name: Use the preparation scripts for the selected source
         if: inputs.source-sha != github.workflow_sha
+        timeout-minutes: ${{ inputs.nightly-lane == 'feature' && 1 || 100 }}
         run: |
           cp .connector-maven-tools/.github/scripts/connector-maven-inputs.{sh,py} .github/scripts/
           cp .connector-maven-tools/.github/scripts/nightly-test-entry.py .github/scripts/
@@ -332,6 +335,7 @@ jobs:
         run: mvn -B -Dmaven.repo.local="$RUNNER_TEMP/m2" -DskipTests install
       - name: Prepare the selected test-entry witness
         id: test-entry-before
+        timeout-minutes: ${{ inputs.nightly-lane == 'feature' && 1 || 100 }}
         env:
           SHARD: ${{ matrix.shard }}
         run: |
