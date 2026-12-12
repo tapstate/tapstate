@@ -85,7 +85,7 @@ final class MongoPipelineRetirements implements PipelineRetirements {
             var versions = SystemCollections.CONFIGURATION_VERSION.on(database);
             // Claim the shared ordering document before reads can age the snapshot behind concurrent writes.
             var reserved = ConfigurationVersion.reserveRevision(session, versions, Long.MAX_VALUE - 2);
-            requireBusiness(session, original.scope());
+            var checkedCache = requireBusiness(session, original.scope());
             var row = mapping(session, original.scope().pipelineId());
             var state = MongoPipelineStateMappings.decode(original.scope().pipelineId(), row);
             if (state.phase() == PipelineStateMapping.Phase.RETIRING) {
@@ -94,13 +94,13 @@ final class MongoPipelineRetirements implements PipelineRetirements {
                 session.abortTransaction();
                 return winner;
             }
-            var preparation = requireRetirable(session, original, expectedIntent, clearingStop, row, state);
+            var preparation = requireRetirable(session, original, expectedIntent, clearingStop, row, state, checkedCache);
             var predecessor = predecessorState(original, row, preparation);
             requireWritableBegin(session, versions, reserved, original.scope().stateGeneration(), row.getLong(NOTE_WRITE_FENCE));
             var tokens = notes.retirementScopes(session, original.scope(), original.operationId());
             var fact = new MongoPipelineRetirementFacts.Fact(
                     original, MongoPipelineRetirementFacts.notesHash(tokens), tokens.size(), RETIRING, predecessor, Optional.empty());
-            MongoValidationPreparations.beginRetirement(session, database, cluster, original, validationClosing);
+            MongoValidationPreparations.beginRetirement(session, database, cluster, original, validationClosing, row);
             var filter = new Document("_id", state.pipelineId()).append(PHASE, "ACTIVE").append("stateGeneration", state.stateGeneration())
                     .append(NOTE_WRITE_FENCE, row.get(NOTE_WRITE_FENCE)).append("cachePreparation", row.get("cachePreparation"));
             if (SystemCollections.OPERATOR_GENERATIONS.on(database).updateOne(session, filter,
@@ -113,14 +113,14 @@ final class MongoPipelineRetirements implements PipelineRetirements {
 
     private PipelinePreparation requireRetirable(ClientSession session, PipelineRetirementRequest original,
             PipelineIntentSnapshot expectedIntent, PipelineIntentSnapshot clearingStop,
-            Document row, PipelineStateMapping state) {
+            Document row, PipelineStateMapping state, CachePreparation checkedCache) {
         if (state.phase() != PipelineStateMapping.Phase.ACTIVE
                 || state.stateGeneration() != original.scope().stateGeneration()) throw fenced();
         MongoPipelineSharedRecoveryFacts.requireReady(session, database, row, original.scope());
         if (row.containsKey(RETIREMENT)
                 && MongoPipelineRetirementFacts.read(row).request().operationId().equals(original.operationId())) throw fenced();
         new MongoPipelineIntentStore(client, database, cluster, bindings)
-                .requirePermitFreeIntent(session, original.scope().pipelineId(), expectedIntent);
+                .requirePermitFreeIntent(session, original.scope().pipelineId(), expectedIntent, checkedCache);
         requireDefinition(session, original);
         var preparation = MongoPipelinePreparationFacts.decode(state.pipelineId(), row, cluster);
         if (clearingStop != null && (preparation.phase() != PipelinePreparation.Phase.UNASSIGNED
@@ -202,18 +202,18 @@ final class MongoPipelineRetirements implements PipelineRetirements {
                 session.abortTransaction();
                 return winner;
             }
-            requireBusiness(session, pending.request().scope());
+            var checkedCache = requireBusiness(session, pending.request().scope());
             var row = mapping(session, pending.request().scope().pipelineId());
             var held = retainedWithTokens(session, pending.request(), row);
             if (!held.pending().fact.equals(pending.fact)) throw fenced();
-            notes.requireRetiredScopes(session, pending, held.tokens());
+            notes.requireRetiredScopes(session, pending, held.tokens(), row);
             var complete = new MongoPipelineRetirementFacts.Fact(pending.request(), pending.privateScopesHash(),
                     pending.privateScopesCount(), "COMPLETE", pending.predecessor(), receipt.retiredState());
             long fence = row.getLong(NOTE_WRITE_FENCE);
             requireWritableComplete(session, versions, reserved, fence);
-            MongoValidationPreparations.requireRetired(session, database, cluster, pending.request().scope().pipelineId());
+            MongoValidationPreparations.requireRetired(session, database, cluster, pending.request().scope().pipelineId(), row);
             artifacts.deleteRetiredPipeline(session, pending.request().scope().pipelineId(), pending.request().definitionHash());
-            new MongoPipelineIntentStore(client, database, cluster, bindings).retire(session, pending.request().scope());
+            new MongoPipelineIntentStore(client, database, cluster, bindings).retire(session, pending.request().scope(), checkedCache);
             MongoRequiredDeadLetterStore.deleteRetiringGeneration(session, database, pending.request().scope());
             if (SystemCollections.OPERATOR_GENERATIONS.on(database).updateOne(session,
                     new Document("_id", pending.request().scope().pipelineId())
@@ -265,20 +265,41 @@ final class MongoPipelineRetirements implements PipelineRetirements {
     }
     private record RetainedWithTokens(Pending pending, List<RequiredNoteScope> tokens) {}
     private void requireDefinition(ClientSession session,PipelineRetirementRequest original) {
-        var resource=artifacts.getInTransaction(session,original.scope().pipelineId()).orElseThrow(MongoPipelineRetirements::fenced);
+        var resource=artifacts.getPipelineInTransaction(session,original.scope().pipelineId()).orElseThrow(MongoPipelineRetirements::fenced);
         if(!(resource instanceof PipelineResource) || !CanonicalHash.of(resource).equals(original.definitionHash()))throw fenced();
     }
-    private void requireBusiness(ClientSession session,PipelineIntentScope scope) {
-        var business=bindings.cachePreparationForTransaction(session).orElseThrow(MongoPipelineRetirements::fenced).businessScope();
-        if(!cluster.equals(scope.clusterId()) || !business.equals(new CacheBusinessScope(scope.clusterId(),scope.bindingVersion(),scope.cacheIncarnation())))throw fenced();
+    private CachePreparation requireBusiness(ClientSession session, PipelineIntentScope scope) {
+        var preparation = bindings.admittedCachePreparation(session).orElseThrow(MongoPipelineRetirements::fenced);
+        var business = preparation.businessScope();
+        if (!cluster.equals(scope.clusterId())
+                || !business.equals(new CacheBusinessScope(scope.clusterId(), scope.bindingVersion(), scope.cacheIncarnation()))) throw fenced();
+        return preparation;
     }
     private Document mapping(ClientSession session,String id){return SystemCollections.OPERATOR_GENERATIONS.on(database).find(session,new Document("_id",id)).first();}
     private Pending requireHandle(PipelineRetirementPreparation original) {
-        if(!(original instanceof Pending pending) || pending.owner.client!=client || !pending.owner.database.getName().equals(database.getName()) || !pending.owner.cluster.equals(cluster))throw fenced();
-        return pending;
+        if (!belongsTo(original, client, database, cluster)) throw fenced();
+        return (Pending) original;
+    }
+    static boolean belongsTo(PipelineRetirementPreparation original, MongoClient client, MongoDatabase database, String cluster) {
+        return original instanceof Pending pending
+                && pending.owner.client == client
+                && pending.owner.database.getName().equals(database.getName())
+                && pending.owner.cluster.equals(cluster);
     }
     static void requireOriginalPending(PipelineRetirementPreparation original) {
         if(!(original instanceof Pending pending))throw fenced();pending.owner.requirePending(pending);
+    }
+    static Document requireOriginalPendingInTransaction(ClientSession session, PipelineRetirementPreparation original) {
+        if (!(original instanceof Pending pending)) throw fenced();
+        return pending.owner.requirePendingInTransaction(session, pending);
+    }
+    private Document requirePendingInTransaction(ClientSession session, Pending pending) {
+        active.run();
+        requireBusiness(session, pending.request().scope());
+        var row = mapping(session, pending.request().scope().pipelineId());
+        if (row == null) throw fenced();
+        if (!retained(session, pending.request(), row).fact.equals(pending.fact)) throw fenced();
+        return row;
     }
     static void requireOriginalActive(PipelineRetirementPreparation original) {
         if(!(original instanceof Pending pending))throw fenced();pending.owner.active.run();

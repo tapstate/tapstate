@@ -78,15 +78,18 @@ class MongoCacheSessionStoresIT {
         });
     }
 
-    @Test void requestAdmissionUsesFourCacheCommandsAndRetainsCredentialsRevocationAndGeneration() {
+    @Test void requestAdmissionUsesThreeCacheCommandsWithoutWritingCacheIdentity() {
         withCache(StorageBinding.Mode.CLOUD, (root, database, binding, scope) -> {
             var management = root.cloudSessions(scope); management.create(cloud("request"));
+            long beforeFence = SystemCollections.CACHE_IDENTITY.on(database).find(new Document("_id", "cluster")).first().getLong("authWriteFence");
             try (var diagnostics = MongoHttpDiagnosticsScope.open()) {
                 assertThat(root.cloudSessions(scope, new MongoReadBudget(Duration.ofSeconds(5)))
                         .authenticate(CLOUD, "request", HASH, CREATED, CREATED.plusSeconds(60))).isPresent();
-                assertThat(((Number)((Map<?,?>)diagnostics.snapshot().get("mongo")).get("started")).intValue()).isEqualTo(4);
+                assertThat(((Number)((Map<?,?>)diagnostics.snapshot().get("mongo")).get("started")).intValue()).isEqualTo(3);
                 assertThat(diagnostics.snapshot().get("complete")).isEqualTo(true);
             }
+            long afterFence = SystemCollections.CACHE_IDENTITY.on(database).find(new Document("_id", "cluster")).first().getLong("authWriteFence");
+            assertThat(afterFence).isEqualTo(beforeFence);
             assertThat(root.cloudSessions(scope, new MongoReadBudget(Duration.ofSeconds(5)))
                     .authenticate(CLOUD, "request", "wrong-secret", CREATED, CREATED.plusSeconds(60))).isEmpty();
             management.invalidate(CLOUD, "request", CREATED);

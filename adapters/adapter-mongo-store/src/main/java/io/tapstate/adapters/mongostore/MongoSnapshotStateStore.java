@@ -131,7 +131,12 @@ final class MongoSnapshotStateStore implements SnapshotStateStore {
     static void seedInitial(ClientSession session,MongoDatabase database,PipelineIntentScope scope) {
         if (SystemCollections.CACHE_SNAPSHOT_ORDERS.on(database).find(session,new Document("_id",id(scope))).first()!=null
                 || SystemCollections.CACHE_SNAPSHOT_COUNTS.on(database).find(session,new Document("_id.scope",id(scope))).first()!=null) throw unreadable();
-        SystemCollections.CACHE_SNAPSHOT_ORDERS.on(database).insertOne(session,initial(scope));
+        insertInitial(session, database, scope);
+    }
+
+    /** Caller has already verified snapshot order and count rows are absent in this snapshot transaction. */
+    static void insertInitial(ClientSession session, MongoDatabase database, PipelineIntentScope scope) {
+        SystemCollections.CACHE_SNAPSHOT_ORDERS.on(database).insertOne(session, initial(scope));
     }
     static void verifyInitial(ClientSession session,MongoDatabase database,PipelineIntentScope scope) {
         if (!initial(scope).equals(order(session,database,scope))

@@ -136,8 +136,20 @@
   {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoRequiredNoteStoreIT", "method": "artifactBindingCopiesOriginalNotesWithoutMutatingTheirOwner"},
   {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoRequiredNoteStoreIT", "method": "localArtifactMarkerRemainsBoundToTheExactOriginalAndSurvivesClear"},
   {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoRequiredNoteStoreIT", "method": "privateRetirementRefusesOtherOperationsOwnersAndOrdinaryScopeManagement"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoRequiredNoteStoreIT", "method": "batchPrivateRetirementSkipsClusterKeyWriteFenceAndRefusesMissingKey"},
   {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoCachePipelineStoresIT", "method": "aSettledStopCanBeRepublishedOnlyForTheSameCheckpointAndExecution"},
   {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoCachePipelineStoresIT", "method": "aStoppedObservationCanFollowTheSameClaimToItsCurrentTopology"},
   {"module": "app", "class": "io.tapstate.app.HostedMcpDraftReadBudgetIT", "method": "boundedHttpPagesUseTheConfigurationDraftProjection"},
-  {"module": "e2e", "class": "io.tapstate.e2e.HostedMcpDraftAuthoringIT", "method": "hostedCredentialsEnforceScopesAuthorSnapshotDraftsAndPublishStoppedPipelines"}
+  {"module": "e2e", "class": "io.tapstate.e2e.HostedMcpDraftAuthoringIT", "method": "hostedCredentialsEnforceScopesAuthorSnapshotDraftsAndPublishStoppedPipelines"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoCacheSessionStoresIT", "method": "requestAdmissionUsesThreeCacheCommandsWithoutWritingCacheIdentity"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoCachePipelineRebuildsIT", "method": "cacheRebuildAndRetirementClaimIdentityBeforeAuthWritesAndKeepCatalogOutsideTransactions"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoCachePipelineRebuildsIT", "method": "racingCacheRebuildAndRefusalRollBackProvisionalClaimAdmissionFence"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoCachePipelineRebuildsIT", "method": "retirementResumesAcrossIndependentClientsWithoutReissuingOrAdvancingItsResult"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoCachePipelineRebuildsIT", "method": "disabledValidationAllowsLongIdUnpreparedRetirementAndDraftTombstoneSkipsKeyWriteFence"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoValidationSchemaIT", "method": "unusedValidationRetirementNeedsNoCacheViewAndSameIdRecreationGetsANewGeneration"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoSrsConsumerStoreIT", "method": "rebuildPreflightRequiresOnlyAConsumerDetachedAndKeepsBUnchanged"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoSrsConsumerStoreIT", "method": "rebuildPreflightCannotIgnoreAnOrphanOffsetEvenWithoutAnAMembership"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoSrsConsumerStoreIT", "method": "rebuildPreflightCannotInterpretMissingCollectionOrUnclosedCountsAsNoAConsumer"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoSrsConsumerStoreIT", "method": "rebuildPreflightFindsMembershipsWhoseChainRootWasLost"},
+  {"module": "e2e", "class": "io.tapstate.e2e.NativePipelineDeleteBudgetIT", "method": "stopPurgeAndDeleteDoNotStarveConcurrentCacheIdentityAuthWrites"}
 ]

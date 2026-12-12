@@ -281,6 +281,15 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
         return Optional.ofNullable(find(session, id)).map(this::decode);
     }
 
+    /** Reads one pipeline and checks sibling artifact collections for cross-kind ID collisions in one snapshot query. */
+    Optional<Resource> getPipelineInTransaction(ClientSession session, String id) {
+        return getPipelineInTransaction(session, id, null);
+    }
+
+    Optional<Resource> getPipelineInTransaction(ClientSession session, String id, Document preloadedPipeline) {
+        return Optional.ofNullable(findForRead(session, id, preloadedPipeline)).map(this::decode);
+    }
+
     /** Materialize Pipeline and physical Source definitions under their published identities in one transaction. */
     Map<String, Resource> startupDefinitions(ClientSession session, String pipelineId) {
         if (!MongoReadBudget.supportsSnapshotReads(client)) return Map.of();
@@ -1314,6 +1323,10 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
 
     /** Empty namespaces can be excluded in one snapshot without borrowing another collection's collation. */
     private Document findForRead(ClientSession session, String id) {
+        return findForRead(session, id, null);
+    }
+
+    private Document findForRead(ClientSession session, String id, Document preloadedPipeline) {
         if (!MongoBindingReadFacts.supported(client)) return find(session, id);
         var source = collection(SOURCE_KIND);
         var stages = new ArrayList<Document>();
@@ -1334,15 +1347,23 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
         for (var entry : collections.entrySet()) {
             if (entry.getKey().equals(SOURCE_KIND)
                     || envelope.getList(entry.getValue().getNamespace().getCollectionName(), Document.class).isEmpty()) continue;
-            // Populated kinds still evaluate their own ID predicate, including historical collations.
-            var candidate = entry.getValue().find(session, new Document("_id", id)).first();
+            var candidate = readNonSourceCandidate(session, id, entry.getKey(), entry.getValue(), preloadedPipeline);
             if (candidate != null) {
-                requireKind(candidate, entry.getKey());
                 if (found != null) throw unreadable(id, IDENTITY_FIELD);
                 found = candidate;
             }
         }
         return found;
+    }
+
+    private Document readNonSourceCandidate(ClientSession session, String id, String kind,
+            MongoCollection<Document> collection, Document preloadedPipeline) {
+        // Populated kinds still evaluate their own ID predicate, including historical collations.
+        var candidate = PIPELINE_SLOT.equals(kind) && preloadedPipeline != null
+                ? preloadedPipeline
+                : collection.find(session, new Document("_id", id)).first();
+        if (candidate != null) requireKind(candidate, kind);
+        return candidate;
     }
 
     private Optional<Document> capturedSource(ClientSession session, String id, List<Document> sources) {
