@@ -47,8 +47,11 @@ class AFailedJoiningCandidateLeavesItsHealthyPeersRunningIT {
             }
             int httpPort=RealProcessServer.reservePort(),memberPort=RealProcessServer.reservePort();
             Path staging=ServerHandle.privateStagingDirectory(),output=work.resolve("failed-join.log");
-            var arguments=new ArrayList<>(List.of(Path.of(System.getProperty("java.home"),"bin","java").toString(),"-Xmx512m","-XX:ActiveProcessorCount=2",
-                    "-cp",System.getProperty("surefire.test.class.path",System.getProperty("java.class.path")),
+            var memberJvm=ClusterMemberJvm.DEFAULT;
+            var arguments=new ArrayList<String>();
+            arguments.add(Path.of(System.getProperty("java.home"),"bin","java").toString());
+            arguments.addAll(memberJvm.arguments());
+            arguments.addAll(List.of("-cp",System.getProperty("surefire.test.class.path",System.getProperty("java.class.path")),
                     io.tapstate.app.FailingNativeJoinProcess.class.getName(),storage.configurationUri(),staging.toString()));
             arguments.addAll(cluster.joiningArguments(JOINING,httpPort,memberPort)); arguments.add("--server.port="+httpPort);
             Process joining=null;
@@ -56,11 +59,15 @@ class AFailedJoiningCandidateLeavesItsHealthyPeersRunningIT {
                 RealProcessServer.releasePort(httpPort); RealProcessServer.releasePort(memberPort);
                 joining=new ProcessBuilder(arguments).directory(work.toFile()).redirectErrorStream(true).redirectOutput(output.toFile()).start();
                 Process child=joining;
-                Await.until("the candidate to start its actual native member",BOUND,() -> text(output).contains("JOIN_CANDIDATE_HELD "),() -> tail(output));
+                Await.until("the candidate to start its actual native member",BOUND,() -> {
+                    assertThat(child.isAlive()).as(() -> memberJvm.startupDiagnostic(JOINING, output)).isTrue();
+                    return text(output).contains("JOIN_CANDIDATE_HELD ");
+                },() -> memberJvm.startupDiagnostic(JOINING, output) + "\n" + tail(output));
                 assertThat(child.isAlive()).isTrue();
                 String message=text(output).lines().filter(line -> line.startsWith("JOIN_CANDIDATE_HELD ")).findFirst().orElseThrow();
                 var held=(Map<?,?>)JsonReader.parse(message.substring("JOIN_CANDIDATE_HELD ".length()));
                 assertThat(held.get("nodeId")).isEqualTo(JOINING);
+                assertThat(((Number)held.get("maximumHeapBytes")).longValue()).isEqualTo(memberJvm.maximumHeapBytes());
                 assertThat(cluster.awaitMembers(3)).containsExactly(TwoMemberCluster.NODE_A,TwoMemberCluster.NODE_B,JOINING);
                 Await.until("the shared membership to actually commit the joining node",BOUND,() -> {
                     var row=SystemCollections.CACHE_CLUSTER_MEMBERSHIP.on(cache).find().first();

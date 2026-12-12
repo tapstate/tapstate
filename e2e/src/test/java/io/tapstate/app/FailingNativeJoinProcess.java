@@ -25,7 +25,7 @@ public final class FailingNativeJoinProcess {
         arguments.addAll(java.util.List.of("--server.address=0.0.0.0","--logging.level.root=ERROR","--tapstate.store.mongo.uri="+args[0],
                 "--tapstate.store.mongo.server-selection-timeout=5s","--tapstate.connectors.plugins-dir="+args[1],
                 "--tapstate.connectors.seed-dir="+Path.of(args[1]).resolve("no-seeds"),"--tapstate.connectors.also-accept-ids=e2e_file",
-                "--tapstate.hz.jet.cooperative-thread-count=2"));
+                "--logging.level.io.tapstate.app.StorageRoot=WARN"));
         try (var application=new SpringApplicationBuilder(Bootstrap.class).environment(environment).initializers(parent -> {
             var definition=new RootBeanDefinition(StorageBusinessFactory.class,() -> (StorageBusinessFactory)bound -> {
                 var nativeOwner=new NativeBusinessContext(parent.getBean(StorageRoot.class),bound,parent); owner.set(nativeOwner);
@@ -39,7 +39,8 @@ public final class FailingNativeJoinProcess {
                             if (!member.get().getLifecycleService().isRunning()) throw new AssertionError("the candidate did not start its real member");
                             var node=actual.getBean(NodeSessionLease.class).currentFence().orElseThrow();
                             System.out.println("JOIN_CANDIDATE_HELD "+JsonWriter.write(Map.of("nodeId",node.owner().nodeId(),"bootId",node.owner().bootId(),
-                                    "claimGeneration",node.claimGeneration(),"pid",ProcessHandle.current().pid()))); System.out.flush();
+                                    "claimGeneration",node.claimGeneration(),"pid",ProcessHandle.current().pid(),
+                                    "maximumHeapBytes",Runtime.getRuntime().maxMemory()))); System.out.flush();
                             if (System.in.read()!='\n') throw new AssertionError("the test did not release its admitted candidate");
                         } catch (ReflectiveOperationException | java.io.IOException failure) { throw new AssertionError(failure); }
                         throw StorageRuntime.unavailable();

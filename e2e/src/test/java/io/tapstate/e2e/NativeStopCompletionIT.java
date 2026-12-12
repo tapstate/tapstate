@@ -54,16 +54,22 @@ class NativeStopCompletionIT {
             int secondPort = RealProcessServer.reservePort();
             String seeds = address + ":" + firstPort + "," + address + ":" + secondPort;
             RealProcessServer.releasePort(firstPort);
+            var memberJvm = ClusterMemberJvm.current();
             try (var first = startMember(storage, TwoMemberCluster.NODE_A, firstPort, seeds, address)) {
                 try (var launch = RealProcessServer.preparePrepared(storage.configurationUri(), "0.0.0.0",
                             storage.connectorDirectory(), httpPort -> TwoMemberCluster.arguments(
                                     storage.clusterId(), TwoMemberCluster.NODE_B, secondPort, seeds, httpPort, address, null),
-                            List.of("-agentlib:jdwp=transport=dt_socket,server=y,suspend=n,address=127.0.0.1:0"));
+                            memberJvm, List.of("-agentlib:jdwp=transport=dt_socket,server=y,suspend=n,address=127.0.0.1:0"));
                         var second = launch.launch();
                         var cache = MongoClients.create(storage.cacheUri())) {
                     second.awaitReady();
                     var next = new ControlPlane(second.baseUrl());
-                    storage.loginAndAwaitBusiness(next);
+                    try {
+                        storage.loginAndAwaitBusiness(next);
+                    } catch (AssertionError startup) {
+                        startup.addSuppressed(new AssertionError(memberJvm.startupDiagnostic(TwoMemberCluster.NODE_B, second.output())));
+                        throw startup;
+                    }
                     var running = startBeforeSuccessorScans(first, second, directory, storage);
                     String pipeline = running.pipelineId();
                     var control = running.control();
