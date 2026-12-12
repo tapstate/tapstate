@@ -29,6 +29,7 @@ import java.util.function.Predicate;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.catchThrowable;
 
 /**
@@ -247,6 +248,50 @@ class MongoSchemaStoreIT {
 
             assertThat(store.get("orders-db").orElseThrow().model().tables())
                     .extracting(SourceTable::name).containsExactly("zulu", "alpha");
+        });
+    }
+
+    @Test
+    void batchGetAllLoadsMultipleDistinctConnectionsAndSkipsMissingOrLegacyEnvelopes() {
+        withStore((store, collection) -> {
+            var first = new DiscoveredSourceModel("conn-a", "mysql", 1L, new SourceModel(List.of(
+                    new SourceTable("zulu", List.of(), List.of(), List.of()),
+                    new SourceTable("alpha", List.of(), List.of(), List.of()))));
+            var second = new DiscoveredSourceModel("conn-b", "postgres", 2L, ordersModel());
+            var empty = new DiscoveredSourceModel("conn-empty", "mysql", 3L, new SourceModel(List.of()));
+            store.save(first);
+            store.save(second);
+            store.save(empty);
+            collection.insertOne(new Document("_id", "legacy-conn")
+                    .append("modelVersion", 1)
+                    .append("connectorId", "mysql")
+                    .append("discoveredAt", 1L)
+                    .append("tables", List.of()));
+
+            assertThat(store.getAll(java.util.Set.of())).isEmpty();
+            assertThat(store.getAll(java.util.Set.of("conn-b"))).containsOnly(Map.entry("conn-b", second));
+            assertThat(store.get("conn-empty")).contains(empty);
+            var loaded = store.getAll(java.util.Set.of("conn-a", "conn-b", "conn-empty", "legacy-conn", "absent-conn"));
+            assertThat(loaded).containsOnlyKeys("conn-a", "conn-b", "conn-empty")
+                    .containsEntry("conn-b", second)
+                    .containsEntry("conn-empty", empty);
+            assertThat(loaded.get("conn-a").model().tables()).extracting(SourceTable::name).containsExactly("zulu", "alpha");
+
+            collection.insertOne(new Document("_id", "bad-version-conn")
+                    .append("modelVersion", "bad")
+                    .append("connectorId", "mysql")
+                    .append("discoveredAt", 1L));
+            collection.insertOne(new Document("_id", "bad-gen-conn")
+                    .append("modelVersion", MongoSchemaStore.RESOLVED_TYPES)
+                    .append("generation", 123)
+                    .append("connectorId", "mysql")
+                    .append("discoveredAt", 1L));
+            assertThatThrownBy(() -> store.getAll(java.util.Set.of("conn-a", "bad-version-conn")))
+                    .isInstanceOf(TapstateException.class)
+                    .satisfies(error -> assertThat(((TapstateException) error).code()).isEqualTo(IoError.DOCUMENT_UNREADABLE));
+            assertThatThrownBy(() -> store.getAll(java.util.Set.of("conn-a", "bad-gen-conn")))
+                    .isInstanceOf(TapstateException.class)
+                    .satisfies(error -> assertThat(((TapstateException) error).code()).isEqualTo(IoError.DOCUMENT_UNREADABLE));
         });
     }
 

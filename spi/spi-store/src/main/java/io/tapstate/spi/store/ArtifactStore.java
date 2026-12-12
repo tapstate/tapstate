@@ -72,7 +72,27 @@ public interface ArtifactStore {
     default ReadableInventory readableInventory(String kind, String id) {
         var resource = get(id).filter(value -> kind.equals(value.kind()));
         return new ReadableInventory(resource.stream().toList(), Optional.empty(),
-                "source".equals(kind) && resource.isPresent() ? managedDefaultSourceId() : Optional.empty());
+                "source".equals(kind) && resource.isPresent() ? managedDefaultSourceId() : Optional.empty(),
+                resource.filter(value -> id.equals(value.id())).isPresent() ? Set.of(id) : Set.of());
+    }
+
+    /** Typed batch point read with the same display facts as {@link #readableInventory(String, String)}. */
+    default ReadableInventory readableInventory(String kind, Set<String> ids) {
+        Objects.requireNonNull(kind, "kind");
+        Objects.requireNonNull(ids, "ids");
+        if (ids.isEmpty()) return new ReadableInventory(List.of(), Optional.empty());
+        var resources = new ArrayList<Resource>();
+        var exactLookupIds = new java.util.HashSet<String>();
+        Optional<String> managed = Optional.empty();
+        for (String id : ids) {
+            var single = readableInventory(kind, id);
+            resources.addAll(single.resources());
+            exactLookupIds.addAll(single.exactLookupIds());
+            if (managed.isEmpty() && single.managedDefaultSourceId().isPresent()) {
+                managed = single.managedDefaultSourceId();
+            }
+        }
+        return new ReadableInventory(resources, Optional.empty(), managed, exactLookupIds);
     }
 
     /** Typed daily inventory; persistent adapters can select one physical collection directly. */

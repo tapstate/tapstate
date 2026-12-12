@@ -109,6 +109,124 @@ class PipelineViewServiceTest {
     }
 
     @Test
+    void listsDistinctSourcesAndReusableServeInTypedBatchesWithoutPerRowPointReads() {
+        ReadOnlyArtifactStore store = new ReadOnlyArtifactStore();
+        var parser = new io.tapstate.core.dsl.DslParser();
+        for (int i = 0; i < 4; i++) {
+            store.seed(source("src_" + i, "Source " + i, "mysql"));
+        }
+        store.seed(source("shared_sink", "Shared Sink", "mongodb"));
+        store.seed(new ServeResource("reusable_serve", null,
+                List.of(new SyncElement("sync_out", "shared_sink", null, null, null)), null, null, null));
+        for (int i = 0; i < 4; i++) {
+            store.seed(parser.parse("""
+                    version: tapstate/v1
+                    kind: pipeline
+                    id: pipe_%d
+                    source: src_%d
+                    serve:
+                      use: reusable_serve
+                      from: src_%d
+                    """.formatted(i, i, i)));
+        }
+        store.seed(pipeline("pipe_missing", List.of("missing_source")));
+
+        var capturedSources = new java.util.LinkedHashSet<String>();
+        PipelineOutputNames outputNames = new PipelineOutputNames() {
+            @Override public List<Output> of(PipelineResource pipeline) { return List.of(); }
+            @Override public java.util.function.Function<PipelineResource, Result> forArtifactPage(
+                    java.util.function.Function<String, Optional<Resource>> lookup,
+                    java.util.Set<String> referencedSourceIds,
+                    Optional<String> managedDefaultSourceId) {
+                capturedSources.addAll(referencedSourceIds);
+                return pipeline -> {
+                    for (SourceRef ref : pipeline.sources()) lookup.apply(ref.id());
+                    if (pipeline.serve() instanceof ServeBlock.Use use) {
+                        var serve = lookup.apply(use.use());
+                        assertThat(serve).isPresent();
+                        assertThat(lookup.apply("shared_sink")).isPresent();
+                    }
+                    return new Result(List.of(), List.of());
+                };
+            }
+        };
+
+        PipelineViewService service = new PipelineViewService(
+                new ArtifactQueryService(store), new PipelineRepresentation(), null, outputNames);
+        List<PipelineView> listed = service.list(0, 10);
+
+        assertThat(listed).hasSize(5);
+        assertThat(store.batchCalls)
+                .as("1st hop: sources + serves; 2nd hop: shared_sink source")
+                .isEqualTo(3);
+        assertThat(store.getCalls)
+                .as("only the missing source falls back to typed and generic point lookups")
+                .isEqualTo(2);
+        assertThat(capturedSources).containsExactlyInAnyOrder("src_0", "src_1", "src_2", "src_3");
+        assertThat(listed.stream().filter(v -> v.id().equals("pipe_missing")).findFirst().orElseThrow()
+                .sources().getFirst().resolved()).isFalse();
+    }
+
+    @Test
+    void artifactPagesResolveSourceAliasesFoundByTypedPointReads() {
+        var store = new ReadOnlyArtifactStore();
+        store.seed(source("canonical_src", "Canonical", "mysql"));
+        store.seed(source("peer_src", "Peer", "mysql"));
+        store.pointAliases.put("legacy_src", "canonical_src");
+        store.seed(pipeline("a", List.of("legacy_src")));
+        store.seed(pipeline("b", List.of("peer_src")));
+        var service = new PipelineViewService(
+                new ArtifactQueryService(store), new PipelineRepresentation(), null, null);
+
+        var detail = service.get("a").sources();
+        assertThat(detail).singleElement().satisfies(summary -> {
+            assertThat(summary.resolved()).isTrue();
+            assertThat(summary.id()).isEqualTo("legacy_src");
+            assertThat(summary.metadata().description()).isEqualTo("Canonical");
+        });
+        assertThat(service.list(0, 1).getFirst().sources()).isEqualTo(detail);
+        assertThat(service.list(0, 2).getFirst().sources()).isEqualTo(detail);
+    }
+
+    @Test
+    void defaultBatchSpiMethodsPreserveSingleLookupSemantics() {
+        SourceResource first = source("s1", "First", "mysql");
+        SourceResource second = source("s2", "Second", "postgres");
+        ArtifactStore minimalArtifacts = new ArtifactStore() {
+            @Override public ArtifactBatchWrite writeAll(List<ArtifactWrite> writes) { throw new UnsupportedOperationException(); }
+            @Override public ArtifactMutation create(Resource artifact) { throw new UnsupportedOperationException(); }
+            @Override public ArtifactMutation replace(String id, String expectedContentHash, Resource replacement) { throw new UnsupportedOperationException(); }
+            @Override public ArtifactMutation delete(String id, String expectedContentHash) { throw new UnsupportedOperationException(); }
+            @Override public void saveAll(List<Resource> artifacts) { throw new UnsupportedOperationException(); }
+            @Override public Optional<Resource> get(String id) {
+                return "s1".equals(id) ? Optional.of(first) : "s2".equals(id) ? Optional.of(second) : Optional.empty();
+            }
+            @Override public Optional<String> managedDefaultSourceId() { return Optional.of("s2"); }
+            @Override public List<Resource> list() { return List.of(first, second); }
+        };
+        assertThat(minimalArtifacts.readableInventory("source", java.util.Set.of()).resources()).isEmpty();
+        var batch = minimalArtifacts.readableInventory("source", java.util.Set.of("s1", "s2", "absent"));
+        assertThat(batch.resources()).extracting(Resource::id).containsExactlyInAnyOrder("s1", "s2");
+        assertThat(batch.managedDefaultSourceId()).contains("s2");
+
+        var model = new io.tapstate.spi.store.DiscoveredSourceModel("s1", "mysql", 1L,
+                new io.tapstate.spi.store.SourceModel(List.of()));
+        io.tapstate.spi.store.SchemaStore minimalSchemas = new io.tapstate.spi.store.SchemaStore() {
+            @Override public void save(io.tapstate.spi.store.DiscoveredSourceModel discovered) { throw new UnsupportedOperationException(); }
+            @Override public Optional<io.tapstate.spi.store.DiscoveredSourceModel> get(String connectionId) {
+                return "s1".equals(connectionId) ? Optional.of(model) : Optional.empty();
+            }
+        };
+        assertThat(minimalSchemas.getAll(java.util.Set.of())).isEmpty();
+        assertThat(minimalSchemas.getAll(java.util.Set.of("s1", "absent")))
+                .containsOnly(Map.entry("s1", model));
+
+        PipelineOutputNames minimalNames = pipeline -> List.of();
+        assertThat(minimalNames.forArtifactPage(id -> Optional.empty(), java.util.Set.of("s1"), Optional.empty())
+                .apply(pipeline("p", List.of("s1"))).outputs()).isEmpty();
+    }
+
+    @Test
     void listsPipelinesInStableIdOrderAndKeepsDeclaredSourceOrder() {
         ReadOnlyArtifactStore store = new ReadOnlyArtifactStore();
         store.seed(source("orders", "Orders", "mysql"));
@@ -386,6 +504,7 @@ class PipelineViewServiceTest {
     private static final class ReadOnlyArtifactStore implements ArtifactStore {
 
         private final Map<String, Resource> resources = new LinkedHashMap<>();
+        private final Map<String, String> pointAliases = new LinkedHashMap<>();
         private final List<StoredArtifactRecord> unreadable = new ArrayList<>();
 
         void seed(Resource resource) {
@@ -423,7 +542,29 @@ class PipelineViewServiceTest {
 
         @Override
         public Optional<Resource> get(String id) {
-            return Optional.ofNullable(resources.get(id));
+            getCalls++;
+            return Optional.ofNullable(resources.get(pointAliases.getOrDefault(id, id)));
+        }
+
+        private int getCalls;
+        private int batchCalls;
+
+        @Override
+        public ReadableInventory readableInventory(String kind, java.util.Set<String> ids) {
+            batchCalls++;
+            var found = new ArrayList<Resource>();
+            for (String id : ids) {
+                Resource resource = resources.get(id);
+                if (resource != null && kind.equals(resource.kind())) found.add(resource);
+            }
+            return new ReadableInventory(found, Optional.empty(), Optional.empty(),
+                    found.stream().map(Resource::id).collect(java.util.stream.Collectors.toUnmodifiableSet()));
+        }
+
+        @Override
+        public ReadableInventory readableInventory(String kind) {
+            var found = resources.values().stream().filter(r -> kind.equals(r.kind())).toList();
+            return new ReadableInventory(found, Optional.empty());
         }
 
         @Override

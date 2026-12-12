@@ -28,6 +28,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.function.Supplier;
 
 /**
@@ -380,6 +381,45 @@ public final class MongoArtifactStore implements ArtifactStore {
         Objects.requireNonNull(id, "id");
         Document document = StoreIo.call(() -> collection.find(new Document("_id", id)).first());
         return document == null ? Optional.empty() : Optional.of(codec.decode(document));
+    }
+
+    @Override
+    public ReadableInventory readableInventory(String kind, Set<String> ids) {
+        Objects.requireNonNull(kind, "kind");
+        Objects.requireNonNull(ids, "ids");
+        if (ids.isEmpty()) return new ReadableInventory(List.of(), Optional.empty());
+        var requested = List.copyOf(ids);
+        return StoreIo.call(() -> readInventorySlices(kind, requested));
+    }
+
+    private ReadableInventory readInventorySlices(String kind, List<String> requested) {
+        List<Resource> found = new ArrayList<>();
+        var exactIds = new java.util.HashSet<String>();
+        for (int at = 0; at < requested.size(); at += 64) {
+            var slice = requested.subList(at, Math.min(at + 64, requested.size()));
+            var batch = new ArrayList<Resource>();
+            if (readInventorySlice(kind, slice, batch)) batch.forEach(resource -> exactIds.add(resource.id()));
+            found.addAll(batch);
+        }
+        Optional<String> managed = "source".equals(kind) && !found.isEmpty() ? managedDefaultSourceId() : Optional.empty();
+        return new ReadableInventory(found, Optional.empty(), managed, exactIds);
+    }
+
+    private boolean readInventorySlice(String kind, List<String> slice, List<Resource> found) {
+        var requested = Set.copyOf(slice);
+        boolean exact = true;
+        try (MongoCursor<Document> cursor = collection.find(new Document("_id", new Document("$in", slice))).iterator()) {
+            while (cursor.hasNext()) {
+                Document doc = cursor.next();
+                if (doc.get("_id") instanceof String id && requested.contains(id)) {
+                    Resource resource = codec.decode(doc);
+                    if (kind.equals(resource.kind())) found.add(resource);
+                } else {
+                    exact = false;
+                }
+            }
+        }
+        return exact;
     }
 
     @Override

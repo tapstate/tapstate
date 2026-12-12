@@ -22,6 +22,7 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.Date;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -255,16 +256,102 @@ public final class MongoSchemaStore implements SchemaStore {
                 Map.of("connectionId", connectionId), null);
     }
 
+    @Override
+    public Map<String, DiscoveredSourceModel> getAll(Set<String> connectionIds) {
+        Objects.requireNonNull(connectionIds, "connectionIds");
+        if (connectionIds.isEmpty()) return Map.of();
+        var ids = List.copyOf(connectionIds);
+        if (ids.size() == 1) {
+            String only = ids.getFirst();
+            return get(only).map(model -> Map.of(only, model)).orElseGet(Map::of);
+        }
+        var envelopes = readEnvelopes(ids, connectionIds);
+        if (envelopes.isEmpty()) return Map.of();
+        var tablesById = readBatchTables(envelopes);
+        var verified = readEnvelopes(List.copyOf(envelopes.keySet()), envelopes.keySet());
+        var result = new LinkedHashMap<String, DiscoveredSourceModel>(envelopes.size());
+        for (var entry : envelopes.entrySet()) {
+            String id = entry.getKey();
+            Document before = entry.getValue();
+            Document after = verified.get(id);
+            if (after != null && Objects.equals(before.get(GENERATION), after.get(GENERATION))) {
+                List<Document> tables = tablesById.computeIfAbsent(id, ignored -> new ArrayList<>());
+                tables.sort(Comparator.comparingInt(table -> order(table, id)));
+                result.put(id, toDiscovered(before, tables));
+            } else {
+                get(id).ifPresent(model -> result.put(id, model));
+            }
+        }
+        return Map.copyOf(result);
+    }
+
+    private Map<String, Document> readEnvelopes(List<String> ids, Set<String> requested) {
+        var found = new LinkedHashMap<String, Document>();
+        for (int at = 0; at < ids.size(); at += 64) {
+            var slice = ids.subList(at, Math.min(at + 64, ids.size()));
+            StoreIo.run(() -> readEnvelopeSlice(slice, requested, found));
+        }
+        return found;
+    }
+
+    private void readEnvelopeSlice(List<String> slice, Set<String> requested, Map<String, Document> found) {
+        try (var cursor = collection.find(new Document("_id", new Document("$in", slice))).iterator()) {
+            while (cursor.hasNext()) {
+                collectEnvelope(cursor.next(), requested, found);
+            }
+        }
+    }
+
+    private void collectEnvelope(Document doc, Set<String> requested, Map<String, Document> found) {
+        if (!(doc.get("_id") instanceof String id) || !requested.contains(id) || !carriesResolvedTypes(doc)) {
+            return;
+        }
+        generation(doc, id);
+        found.put(id, doc);
+    }
+
+    private Map<String, List<Document>> readBatchTables(Map<String, Document> envelopes) {
+        var tablesById = new LinkedHashMap<String, List<Document>>(envelopes.size());
+        var entries = List.copyOf(envelopes.entrySet());
+        for (int at = 0; at < entries.size(); at += 32) {
+            var slice = entries.subList(at, Math.min(at + 32, entries.size()));
+            var branches = new ArrayList<Document>(slice.size());
+            for (var entry : slice) {
+                branches.add(new Document("_id", ownedKeys(entry.getKey()))
+                        .append(GENERATION, generation(entry.getValue(), entry.getKey())));
+            }
+            StoreIo.run(() -> readTableSlice(branches, envelopes, tablesById));
+        }
+        return tablesById;
+    }
+
+    private void readTableSlice(List<Document> branches, Map<String, Document> envelopes,
+            Map<String, List<Document>> tablesById) {
+        try (var cursor = collection.find(new Document("$or", branches)).iterator()) {
+            while (cursor.hasNext()) {
+                collectTableRow(cursor.next(), envelopes, tablesById);
+            }
+        }
+    }
+
+    private static void collectTableRow(Document table, Map<String, Document> envelopes,
+            Map<String, List<Document>> tablesById) {
+        if (!(table.get("_id") instanceof String key)) return;
+        int sep = key.indexOf(SEPARATOR);
+        if (sep <= 0) return;
+        String owner = key.substring(0, sep);
+        if (envelopes.containsKey(owner)) {
+            tablesById.computeIfAbsent(owner, ignored -> new ArrayList<>()).add(table);
+        }
+    }
+
     /**
      * The stored table documents of a connection's current discovery, in the order they were
      * discovered. An envelope carrying the current stamp but naming no generation is corrupt: the two
      * are written together.
      */
     private List<Document> storedTables(String connectionId, Document envelope) {
-        String generation = envelope.getString(GENERATION);
-        if (generation == null) {
-            throw unreadable(connectionId);
-        }
+        String generation = generation(envelope, connectionId);
         List<Document> tables = new ArrayList<>();
         StoreIo.run(() -> collection
                 .find(new Document("_id", ownedKeys(connectionId)).append(GENERATION, generation))
@@ -304,7 +391,21 @@ public final class MongoSchemaStore implements SchemaStore {
      * before readers are exposed; direct callers still cannot mistake an old envelope for a new one.
      */
     static boolean carriesResolvedTypes(Document document) {
-        return Integer.valueOf(RESOLVED_TYPES).equals(document.getInteger(MODEL_VERSION));
+        Object version = document.get(MODEL_VERSION);
+        if (version == null) {
+            return false;
+        }
+        if (!(version instanceof Integer resolved)) {
+            throw unreadable(String.valueOf(document.get("_id")));
+        }
+        return resolved == RESOLVED_TYPES;
+    }
+
+    static String generation(Document envelope, String connectionId) {
+        if (!(envelope.get(GENERATION) instanceof String value)) {
+            throw unreadable(connectionId);
+        }
+        return value;
     }
 
     /**

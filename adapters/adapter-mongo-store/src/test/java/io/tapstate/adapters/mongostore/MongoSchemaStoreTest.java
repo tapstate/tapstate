@@ -17,6 +17,7 @@ import java.util.stream.Stream;
 import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.catchThrowable;
 
 /**
@@ -355,5 +356,29 @@ class MongoSchemaStoreTest {
 
         assertThat(thrown).isInstanceOf(TapstateException.class);
         assertThat(((TapstateException) thrown).code()).isEqualTo(IoError.DOCUMENT_UNREADABLE);
+    }
+
+    @Test
+    void malformedEnvelopeModelVersionOrGenerationIsDocumentUnreadable() {
+        Document badVersion = new Document("_id", "bad-version").append("modelVersion", "bad");
+        assertThatThrownBy(() -> MongoSchemaStore.carriesResolvedTypes(badVersion))
+                .isInstanceOf(TapstateException.class)
+                .satisfies(error -> {
+                    TapstateException coded = (TapstateException) error;
+                    assertThat(coded.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE);
+                    assertThat(coded.args()).containsEntry("id", "bad-version");
+                });
+
+        Document badGeneration = new Document("_id", "bad-gen")
+                .append("modelVersion", MongoSchemaStore.RESOLVED_TYPES)
+                .append("generation", 42);
+        assertThatThrownBy(() -> MongoSchemaStore.generation(badGeneration, "bad-gen"))
+                .isInstanceOf(TapstateException.class)
+                .satisfies(error -> {
+                    TapstateException coded = (TapstateException) error;
+                    assertThat(coded.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE);
+                    assertThat(coded.args()).containsEntry("id", "bad-gen");
+                });
+        assertThat(MongoSchemaStore.generation(new Document("generation", "gen-1"), "ok")).isEqualTo("gen-1");
     }
 }

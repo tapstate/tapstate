@@ -5516,10 +5516,16 @@ final class StoreBackedDagSource implements DagSource {
 
     Function<PipelineResource, PipelineOutputNames.Description> catalogOutputNames(Map<String, Resource> resources,
             Function<String, Optional<Resource>> lookup) {
+        return catalogOutputNames(resources, lookup, Set.of(), Optional.empty());
+    }
+
+    Function<PipelineResource, PipelineOutputNames.Description> catalogOutputNames(Map<String, Resource> resources,
+            Function<String, Optional<Resource>> lookup, Set<String> schemaSourceIds,
+            Optional<String> prefetchedDefaultSourceId) {
         var live = artifacts();
         ArtifactStore catalogArtifacts = new ArtifactStore() {
-            private Optional<String> managedDefault = Optional.empty();
-            private boolean managedDefaultLoaded;
+            private Optional<String> managedDefault = prefetchedDefaultSourceId;
+            private boolean managedDefaultLoaded = prefetchedDefaultSourceId.isPresent();
             private List<Resource> allResources;
 
             @Override public Optional<String> managedDefaultSourceId() {
@@ -5537,10 +5543,37 @@ final class StoreBackedDagSource implements DagSource {
             @Override public void saveAll(List<Resource> artifacts) { throw new UnsupportedOperationException(); }
         };
         var models = new HashMap<SourceResource, Optional<SourceModel>>();
+        var schemaBatchLoaded = new java.util.concurrent.atomic.AtomicBoolean();
+        var prefetchedSchemas = new java.util.concurrent.atomic.AtomicReference<
+                Map<String, io.tapstate.spi.store.DiscoveredSourceModel>>();
         var captured = new StoreBackedDagSource(storePort, sinkWriterBinder, nestSettings, storeReachability,
                 sourcePlacement, catalogArtifacts, requireMarkedStore, members, parallelismBudget, modelRecords,
-                source -> models.computeIfAbsent(source, value -> Optional.ofNullable(modelInputs.apply(null, value))).orElse(null));
+                source -> models.computeIfAbsent(source, value -> {
+                    if (schemaSourceIds.contains(value.id())) {
+                        if (schemaBatchLoaded.compareAndSet(false, true)) {
+                            readCatalogSchemas(schemaSourceIds).ifPresent(prefetchedSchemas::set);
+                        }
+                        var loaded = prefetchedSchemas.get();
+                        if (loaded != null) {
+                            var model = Optional.ofNullable(loaded.get(value.id()));
+                            return Optional.ofNullable(SourceDiscovery.matched(model, value));
+                        }
+                    }
+                    return Optional.ofNullable(modelInputs.apply(null, value));
+                }).orElse(null));
         return definition -> captured.outputNameDetails(definition, resources);
+    }
+
+    private Optional<Map<String, io.tapstate.spi.store.DiscoveredSourceModel>> readCatalogSchemas(Set<String> ids) {
+        try {
+            return Optional.of(storePort.schemas().getAll(ids));
+        } catch (TapstateException failure) {
+            if (failure.code() != IoError.DOCUMENT_UNREADABLE && failure.code() != IoError.SCHEMA_READ_CONTENTION) {
+                throw failure;
+            }
+            // The original point path attributes an unreadable discovery to its own source.
+            return Optional.empty();
+        }
     }
 
     record CdcStartInput(CdcUnwindRequirements.Subject requirement, String table, SourceCaptureResolution selection,

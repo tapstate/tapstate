@@ -12,6 +12,7 @@ import io.tapstate.spi.store.StoredArtifactRecord;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 
 /**
  * The resource-type-agnostic read side of the double-layer model: the store is the truth layer, and a
@@ -86,6 +87,10 @@ public final class ArtifactQueryService {
 
     public ResourceInventory resourceInventory(String kind, String id) {
         return projectInventory(store.readableInventory(kind, id));
+    }
+
+    public ResourceInventory resourceInventory(String kind, Set<String> ids) {
+        return projectInventory(store.readableInventory(kind, ids));
     }
 
     public ResourceInventory resourceInventory(String kind) {
