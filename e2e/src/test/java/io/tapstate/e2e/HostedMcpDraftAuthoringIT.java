@@ -101,6 +101,7 @@ class HostedMcpDraftAuthoringIT {
                     HttpClient http = HttpClient.newBuilder()
                             .followRedirects(HttpClient.Redirect.NEVER)
                             .build()) {
+                server.awaitReady();
                 ControlPlane control = new ControlPlane(server.baseUrl());
                 String cookie = control.exchangeCloudCode(EXCHANGE_CODE);
                 storage.awaitBusiness(control);
