@@ -93,6 +93,10 @@ public final class ArtifactQueryService {
         return projectInventory(store.readableInventory(kind, ids));
     }
 
+    public ResourceInventory resourceInventory(String kind, Set<String> ids, boolean verifyUntypedLookup) {
+        return projectInventory(store.readableInventory(kind, ids, verifyUntypedLookup));
+    }
+
     public ResourceInventory resourceInventory(String kind) {
         return projectInventory(store.readableInventory(kind));
     }

@@ -429,6 +429,67 @@ class PipelineOutputNamesTest {
     }
 
     @Test
+    @SuppressWarnings("unchecked")
+    void hostedMcpPipelineListPreservesProjectionAndReadFailureSemanticsOverBatchedPage() {
+        var store = sources();
+        var parser = new DslParser();
+        store.artifacts().save(parser.parse("""
+                version: tapstate/v1
+                kind: pipeline
+                id: p-healthy
+                source: src
+                serve:
+                  from: src
+                  sync: [{id: sink, source: target}]
+                """));
+        store.artifacts().save(parser.parse("""
+                version: tapstate/v1
+                kind: pipeline
+                id: p-broken-view
+                source: src
+                view: {id: view, use: broken-view, from: src}
+                """));
+        var artifacts = mock(ArtifactStore.class, delegatesTo(store.artifacts()));
+        var viewFailure = new TapstateException(IoError.DOCUMENT_UNREADABLE, Map.of("id", "broken-view"), null);
+        doThrow(viewFailure).when(artifacts).readableInventory("view", Set.of("broken-view"));
+        doThrow(viewFailure).when(artifacts).get("broken-view");
+        var schemas = mock(SchemaStore.class, delegatesTo(store.schemas()));
+        doThrow(new TapstateException(IoError.DOCUMENT_UNREADABLE, Map.of("id", "src"), null))
+                .when(schemas).getAll(Set.of("src"));
+        var wrappedStore = mock(StorePort.class, delegatesTo(store));
+        doReturn(schemas).when(wrappedStore).schemas();
+        var service = new PipelineViewService(new ArtifactQueryService(artifacts),
+                new PipelineRepresentation(), null, new StoreBackedPipelineOutputNames(wrappedStore, false));
+        var hosted = new io.tapstate.hostedmcp.HostedMcpOperations(
+                null, service, null, new AuditGate(record -> { }, java.time.Clock.systemUTC()),
+                java.time.Clock.systemUTC());
+        var req = new io.tapstate.hostedmcp.HostedMcpCredentialVerifier.VerifiedRequest(
+                "user", "org", "cluster", "call-1", Set.of("workload:read"),
+                java.time.Instant.now().plusSeconds(60));
+
+        var response = (Map<String, Object>) hosted.execute(req, ControlOperations.PIPELINE_LIST, Map.of("offset", 0, "limit", 10));
+        var items = (List<Map<String, Object>>) response.get("items");
+        assertThat(items).hasSize(2);
+        assertThat(items).extracting(item -> item.get("id")).containsExactly("p-broken-view", "p-healthy");
+        assertThat(items).allSatisfy(item -> assertThat((String) item.get("contentHash")).isNotBlank());
+
+        var unreadableSourceArtifacts = mock(ArtifactStore.class, delegatesTo(store.artifacts()));
+        var sourceFailure = new TapstateException(IoError.DOCUMENT_UNREADABLE, Map.of("id", "src"), null);
+        doThrow(sourceFailure).when(unreadableSourceArtifacts).readableInventory("source", Set.of("src"));
+        doThrow(sourceFailure).when(unreadableSourceArtifacts).readableInventory("source", "src");
+        var failingHosted = new io.tapstate.hostedmcp.HostedMcpOperations(
+                null,
+                new PipelineViewService(new ArtifactQueryService(unreadableSourceArtifacts),
+                        new PipelineRepresentation(), null, new StoreBackedPipelineOutputNames(store, false)),
+                null,
+                new AuditGate(record -> { }, java.time.Clock.systemUTC()),
+                java.time.Clock.systemUTC());
+        assertThatThrownBy(() -> failingHosted.execute(req, ControlOperations.PIPELINE_LIST, Map.of("offset", 0, "limit", 10)))
+                .isInstanceOf(TapstateException.class)
+                .satisfies(error -> assertThat(((TapstateException) error).code()).isEqualTo(IoError.DOCUMENT_UNREADABLE));
+    }
+
+    @Test
     void undiscoveredUnwindListsOnlyItsDeclaredOutputWhileStartStillRequiresDiscovery() {
         var store = sources();
         var pipeline = pipeline(store, """

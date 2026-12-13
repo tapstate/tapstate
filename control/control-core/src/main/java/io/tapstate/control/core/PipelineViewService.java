@@ -156,7 +156,7 @@ public final class PipelineViewService {
         }
         var byId = new LinkedHashMap<String, StoredResource>();
         var exactLookupIds = new HashSet<String>();
-        fetchByKind(refsByKind, byId, exactLookupIds);
+        fetchByKind(refsByKind, schemaSourceIds, byId, exactLookupIds);
         return new PrefetchedPage(byId, exactLookupIds, schemaSourceIds);
     }
 
@@ -176,12 +176,17 @@ public final class PipelineViewService {
         }
     }
 
-    private void fetchByKind(Map<String, Set<String>> refsByKind,
+    private void fetchByKind(Map<String, Set<String>> refsByKind, Set<String> schemaSourceIds,
             Map<String, StoredResource> byId, Set<String> exactLookupIds) {
         for (var entry : refsByKind.entrySet()) {
+            String kind = entry.getKey();
             Set<String> ids = entry.getValue();
             if (ids.isEmpty()) continue;
-            var inventory = artifacts.resourceInventory(entry.getKey(), ids);
+            // Only sources used by sync output resolution need cross-kind proofs for untyped lookups.
+            boolean verifyUntyped = !"source".equals(kind) || (outputNames != null && !schemaSourceIds.isEmpty());
+            var inventory = verifyUntyped
+                    ? artifacts.resourceInventory(kind, ids)
+                    : artifacts.resourceInventory(kind, ids, false);
             for (StoredResource loaded : inventory.resources()) {
                 String id = loaded.resource().id();
                 if (inventory.exactLookupIds().contains(id)) {

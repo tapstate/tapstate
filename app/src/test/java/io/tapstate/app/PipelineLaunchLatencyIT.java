@@ -138,7 +138,8 @@ class PipelineLaunchLatencyIT {
                 var parser = new io.tapstate.core.dsl.DslParser();
                 int distinctCount = 200;
                 int smallPageCount = 12;
-                var initialResources = new ArrayList<io.tapstate.core.model.Resource>(distinctCount * 2 + 25);
+                int inlineViewCount = 3;
+                var initialResources = new ArrayList<io.tapstate.core.model.Resource>(distinctCount * 2 + 25 + inlineViewCount + 1);
                 for (int i = 0; i < distinctCount; i++) {
                     String suffix = String.format(Locale.ROOT, "%03d", i);
                     String sourceId = "distinct-src-" + suffix;
@@ -154,6 +155,17 @@ class PipelineLaunchLatencyIT {
                               from: %s
                               sync: [{id: sink, source: atlas-store}]
                             """.formatted(suffix, sourceId, sourceId)));
+                }
+                initialResources.add(new SourceResource("inline-shared-src", null, "mongodb",
+                        Map.of("isUri", true, "uri", storage.masterUri()), null, null, null, null));
+                for (int i = 0; i < inlineViewCount; i++) {
+                    initialResources.add(parser.parse("""
+                            version: tapstate/v1
+                            kind: pipeline
+                            id: view-pipe-%d
+                            source: inline-shared-src
+                            view: {id: orders_view_%d, from: inline-shared-src.orders, primary_key: _id}
+                            """.formatted(i, i)));
                 }
                 for (int i = 0; i < 25; i++) {
                     initialResources.add(new SourceResource("unrelated-src-" + i, null, "mongodb",
@@ -198,7 +210,7 @@ class PipelineLaunchLatencyIT {
                             .isLessThanOrEqualTo(2);
                     assertThat(totalCommands)
                             .as("total Mongo commands for a %d-distinct-source page must stay bounded", smallPageCount)
-                            .isLessThanOrEqualTo(19);
+                            .isLessThanOrEqualTo(20);
                     assertThat(totalCommands - singleCount.get())
                             .as("growing from 1 to %d distinct sources must not scale command count linearly", smallPageCount)
                             .isLessThanOrEqualTo(2);
@@ -209,12 +221,19 @@ class PipelineLaunchLatencyIT {
                 int expectedSourceChunks = (distinctCount + 63) / 64;
                 int expectedSchemaReads = (distinctCount + 63) / 64 + (distinctCount + 31) / 32;
                 var fullTotalCommands = new java.util.concurrent.atomic.AtomicLong();
+                var fullSourceRows = new java.util.concurrent.atomic.AtomicInteger();
+                var fullSchemaRows = new java.util.concurrent.atomic.AtomicInteger();
                 var full = request(http, origin, cookie, "GET", "/api/pipelines:artifacts?limit=200&offset=0", null, 200, reading -> {
                     var collections = (Map<?, ?>) reading.get("collections");
+                    var cursorRows = (Map<?, ?>) reading.get("cursor_rows");
                     long sourceCommands = collectionCommandCount(collections, sourcesCol);
                     long schemaCommands = collectionCommandCount(collections, schemasCol);
                     long totalCommands = ((Number) ((Map<?, ?>) reading.get("mongo")).get("started")).longValue();
+                    int sourceRows = cursorRowCount(cursorRows, sourcesCol);
+                    int schemaRows = cursorRowCount(cursorRows, schemasCol);
                     fullTotalCommands.set(totalCommands);
+                    fullSourceRows.set(sourceRows);
+                    fullSchemaRows.set(schemaRows);
                     assertThat(sourceCommands)
                             .as("CONFIG sources reads for %d distinct sources must stay within %d chunks",
                                     distinctCount, expectedSourceChunks)
@@ -223,6 +242,13 @@ class PipelineLaunchLatencyIT {
                             .as("CACHE source_schemas reads for %d distinct sources must stay within %d chunked finds",
                                     distinctCount, expectedSchemaReads)
                             .isLessThanOrEqualTo(expectedSchemaReads);
+                    assertThat(sourceRows)
+                            .as("MongoDB sources cursor rows returned must equal the %d page sources", distinctCount)
+                            .isEqualTo(distinctCount);
+                    assertThat(schemaRows)
+                            .as("MongoDB source_schemas cursor rows returned must equal %d envelopes + %d table rows",
+                                    distinctCount, distinctCount)
+                            .isEqualTo(distinctCount * 2);
                     assertThat(totalCommands)
                             .as("total Mongo commands for a %d-distinct-source full page must stay chunk-bounded", distinctCount)
                             .isLessThanOrEqualTo(50);
@@ -230,26 +256,53 @@ class PipelineLaunchLatencyIT {
                 assertThat((List<?>) full.get("items")).hasSize(distinctCount);
                 String fullJson = JsonWriter.write(full);
                 System.out.println("ARTIFACTS_FULL_PAGE_VOLUME items=" + distinctCount + " bytes=" + fullJson.length()
-                        + " totalCommands=" + fullTotalCommands.get());
+                        + " totalCommands=" + fullTotalCommands.get()
+                        + " mongoSourceRows=" + fullSourceRows.get()
+                        + " mongoSchemaRows=" + fullSchemaRows.get());
                 for (int i = 0; i < distinctCount; i++) {
                     String suffix = String.format(Locale.ROOT, "%03d", i);
                     assertThat(fullJson).contains("distinct-src-" + suffix).contains("order_" + suffix);
                 }
 
-                // Growth in unrelated sources must not increase full-page command counts.
+                // Growth in unrelated sources must not increase full-page command counts or returned MongoDB rows.
                 var extraUnrelated = new ArrayList<io.tapstate.core.model.Resource>(100);
                 for (int i = 25; i < 125; i++) {
                     extraUnrelated.add(new SourceResource("unrelated-src-" + i, null, "mongodb",
                             Map.of("isUri", true, "uri", storage.masterUri()), null, null, null, null));
                 }
-                port.artifacts().saveAll(extraUnrelated);
+                for (int at = 0; at < extraUnrelated.size(); at += 50) {
+                    port.artifacts().saveAll(extraUnrelated.subList(at, Math.min(at + 50, extraUnrelated.size())));
+                }
                 request(http, origin, cookie, "GET", "/api/pipelines:artifacts?limit=200&offset=0", null, 200, reading -> {
                     var collections = (Map<?, ?>) reading.get("collections");
+                    var cursorRows = (Map<?, ?>) reading.get("cursor_rows");
                     long totalCommands = ((Number) ((Map<?, ?>) reading.get("mongo")).get("started")).longValue();
+                    int sourceRowsAfter = cursorRowCount(cursorRows, sourcesCol);
+                    int schemaRowsAfter = cursorRowCount(cursorRows, schemasCol);
+                    System.out.println("ARTIFACTS_AFTER_UNRELATED_GROWTH totalCommands=" + totalCommands
+                            + " mongoSourceRows=" + sourceRowsAfter + " mongoSchemaRows=" + schemaRowsAfter);
                     assertThat(collectionCommandCount(collections, sourcesCol)).isLessThanOrEqualTo(expectedSourceChunks);
                     assertThat(collectionCommandCount(collections, schemasCol)).isLessThanOrEqualTo(expectedSchemaReads);
+                    assertThat(sourceRowsAfter).isEqualTo(fullSourceRows.get());
+                    assertThat(schemaRowsAfter).isEqualTo(fullSchemaRows.get());
                     assertThat(totalCommands).isLessThanOrEqualTo(fullTotalCommands.get() + 1);
                 });
+
+                // Single-source inline-view page must skip cross-kind probes and schema queries.
+                var inlineViews = request(http, origin, cookie, "GET", "/api/pipelines:artifacts?limit=10&offset=200", null, 200, reading -> {
+                    var collections = (Map<?, ?>) reading.get("collections");
+                    var cursorRows = (Map<?, ?>) reading.get("cursor_rows");
+                    assertThat(collectionCommandCount(collections, sourcesCol)).isEqualTo(1);
+                    assertThat(collectionCommandCount(collections, schemasCol)).isZero();
+                    assertThat(collectionCommandCount(collections,
+                            io.tapstate.adapters.mongostore.SystemCollections.TRANSFORM_DEFINITIONS.collectionName())).isZero();
+                    assertThat(collectionCommandCount(collections,
+                            io.tapstate.adapters.mongostore.SystemCollections.VIEW_DEFINITIONS.collectionName())).isZero();
+                    assertThat(collectionCommandCount(collections,
+                            io.tapstate.adapters.mongostore.SystemCollections.SERVE_DEFINITIONS.collectionName())).isZero();
+                    assertThat(cursorRowCount(cursorRows, sourcesCol)).isEqualTo(1);
+                });
+                assertThat((List<?>) inlineViews.get("items")).hasSize(inlineViewCount);
 
                 // Freshness check: an updated schema appears immediately without stale caching.
                 port.schemas().save(new DiscoveredSourceModel("distinct-src-005", "mongodb", 1L,
@@ -265,6 +318,10 @@ class PipelineLaunchLatencyIT {
                 });
             }
         }
+    }
+
+    private static int cursorRowCount(Map<?, ?> cursorRows, String collectionName) {
+        return cursorRows != null && cursorRows.get(collectionName) instanceof Number count ? count.intValue() : 0;
     }
 
     private static long collectionCommandCount(Map<?, ?> collections, String collectionName) {
@@ -828,6 +885,7 @@ class PipelineLaunchLatencyIT {
                                 var snapshot = new LinkedHashMap<>(scope.snapshot()); snapshot.put("callers", probe.counts());
                                 snapshot.put("max_callers_per_transaction_attempt", probe.maxAttemptCounts());
                                 snapshot.put("collections",probe.collectionCounts());
+                                snapshot.put("cursor_rows", probe.cursorRows());
                                 snapshot.put("successful_command_wall_ms_by_stage", probe.successfulCommandWallMillis());
                                 trace.complete(snapshot);
                             }

@@ -211,6 +211,8 @@ class PipelineViewServiceTest {
         var batch = minimalArtifacts.readableInventory("source", java.util.Set.of("s1", "s2", "absent"));
         assertThat(batch.resources()).extracting(Resource::id).containsExactlyInAnyOrder("s1", "s2");
         assertThat(batch.managedDefaultSourceId()).contains("s2");
+        assertThat(minimalArtifacts.readableInventory("source", java.util.Set.of("s1"), false).resources())
+                .extracting(Resource::id).containsExactly("s1");
 
         var model = new io.tapstate.spi.store.DiscoveredSourceModel("s1", "mysql", 1L,
                 new io.tapstate.spi.store.SourceModel(List.of()));

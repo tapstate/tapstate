@@ -180,6 +180,10 @@ final class SecretTrackingArtifactStore implements ArtifactStore {
         return trackedInventory(() -> Optional.of(delegate.readableInventory(kind, ids))).orElseThrow();
     }
 
+    @Override public ReadableInventory readableInventory(String kind, Set<String> ids, boolean verifyUntypedLookup) {
+        return trackedInventory(() -> Optional.of(delegate.readableInventory(kind, ids, verifyUntypedLookup))).orElseThrow();
+    }
+
     private Optional<ReadableInventory> trackedInventory(Supplier<Optional<ReadableInventory>> read) {
         return tracked(() -> {
             var result = read.get();

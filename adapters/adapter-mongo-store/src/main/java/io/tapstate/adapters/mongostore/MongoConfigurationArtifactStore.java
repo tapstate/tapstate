@@ -1260,21 +1260,26 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
     }
 
     @Override public ReadableInventory readableInventory(String kind, Set<String> ids) {
+        return readableInventory(kind, ids, true);
+    }
+
+    @Override public ReadableInventory readableInventory(String kind, Set<String> ids, boolean verifyUntypedLookup) {
         Objects.requireNonNull(kind, "kind");
         Objects.requireNonNull(ids, "ids");
         if (ids.isEmpty() || !collections.containsKey(kind)) {
             return new ReadableInventory(List.of(), Optional.empty());
         }
         var requested = List.copyOf(ids);
-        return readPointSnapshot(session -> readInventoryBatches(session, kind, requested));
+        return readPointSnapshot(session -> readInventoryBatches(session, kind, requested, verifyUntypedLookup));
     }
 
-    private ReadableInventory readInventoryBatches(ClientSession session, String kind, List<String> requested) {
+    private ReadableInventory readInventoryBatches(ClientSession session, String kind, List<String> requested,
+            boolean verifyUntypedLookup) {
         var resources = new ArrayList<Resource>(requested.size());
         var exactIds = new HashSet<String>(requested.size());
         Optional<String> managed = Optional.empty();
         for (List<String> chunk : chunkIds(requested)) {
-            var inventory = readInventoryChunk(session, kind, chunk);
+            var inventory = readInventoryChunk(session, kind, chunk, verifyUntypedLookup);
             resources.addAll(inventory.resources());
             exactIds.addAll(inventory.exactLookupIds());
             if (managed.isEmpty()) managed = inventory.managedDefaultSourceId();
@@ -1282,7 +1287,8 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
         return new ReadableInventory(resources, Optional.empty(), managed, exactIds);
     }
 
-    private ReadableInventory readInventoryChunk(ClientSession session, String kind, List<String> chunk) {
+    private ReadableInventory readInventoryChunk(ClientSession session, String kind, List<String> chunk,
+            boolean verifyUntypedLookup) {
         var requested = Set.copyOf(chunk);
         var resources = new ArrayList<Resource>(chunk.size());
         var exactIds = new HashSet<String>(chunk.size());
@@ -1308,7 +1314,9 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
                 resources.add(decoded);
             }
         }
-        if (aliasMatched || !exactIds.isEmpty() && anotherKindMatches(session, kind, exactIds)) exactIds.clear();
+        if (!verifyUntypedLookup || aliasMatched || !exactIds.isEmpty() && anotherKindMatches(session, kind, exactIds)) {
+            exactIds.clear();
+        }
         return new ReadableInventory(resources, Optional.empty(), managed, exactIds);
     }
 

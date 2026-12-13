@@ -95,6 +95,14 @@ public interface ArtifactStore {
         return new ReadableInventory(resources, Optional.empty(), managed, exactLookupIds);
     }
 
+    /**
+     * Typed batch point read that may skip cross-kind untyped-lookup proofs when the caller only
+     * consumes typed summaries and will not reuse the result for untyped {@link #get(String)} hits.
+     */
+    default ReadableInventory readableInventory(String kind, Set<String> ids, boolean verifyUntypedLookup) {
+        return readableInventory(kind, ids);
+    }
+
     /** Typed daily inventory; persistent adapters can select one physical collection directly. */
     default ReadableInventory readableInventory(String kind) {
         Objects.requireNonNull(kind, "kind");
