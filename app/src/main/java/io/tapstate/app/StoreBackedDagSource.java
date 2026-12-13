@@ -1357,7 +1357,7 @@ final class StoreBackedDagSource implements DagSource {
         Map<String, TargetTable> assembled = assembledTargets(pipeline, sourceTargets, vertices, compiledJoins);
         TerminalTargets terminal = terminalTargets(pipeline.id(), pipeline, serve.from(), sourceTargets,
                 assembled, vertices, this::discoveredColumns, verified);
-        Map<String, TargetTable> renamed = TargetModelResolver.syncTargets(
+        Map<String, TargetTable> renamed = TargetModelResolver.syncTargets(pipeline,
                 terminal.targets(), terminal.landing(), selected, sourceIdByTable(pipeline, vertices));
         Map<String, List<String>> keys = new LinkedHashMap<>();
         for (String stream : terminal.landing()) {
@@ -1726,7 +1726,7 @@ final class StoreBackedDagSource implements DagSource {
                 SyncElement element = serve.sync().get(index);
                 Map<String, SinkTarget> lands = new LinkedHashMap<>();
                 String node = syncNodeId(element);
-                TargetModelResolver.syncTargets(targets, serveStreams, element, sourceIdByTable)
+                TargetModelResolver.syncTargets(pipeline, targets, serveStreams, element, sourceIdByTable)
                         .forEach((stream, table) -> lands.put(stream, new SinkTarget(table.name(), table.writeKey(),
                                 verified.keys().containsKey(new MatchTarget(node, table.name())))));
                 sinks.add(new ExecutionShapes.Sink(
@@ -5222,11 +5222,14 @@ final class StoreBackedDagSource implements DagSource {
         SourceResource sink = StoredArtifacts.requireSource(artifacts(), element.source());
         var writer=sinkWriterBinder.bind(
                 sink.connector(), sink.config(), writeMode(element.writeMode()), ddl(element.ddl()),
-                verified.bind(syncNodeId(element), TargetModelResolver.syncTargets(
+                verified.bind(syncNodeId(element), TargetModelResolver.syncTargets(pipeline,
                         targets, serveStreams, element, sourceIdByTable)),
                 new PipelineNode(pipeline.id(), syncNodeId(element)),
                 onFullLoad(element.onFullLoad()), freshFullLoad);
-        return sinkWriterBinder.scoped(writer,fence,targetPreparations,targetGuard);
+        var scoped = sinkWriterBinder.scoped(writer,fence,targetPreparations,targetGuard);
+        if (scoped instanceof PdkSinkWriterFactory factory && writeMode(element.writeMode()) == WriteMode.APPEND
+                && io.tapstate.core.dsl.RenameRules.servesUnion(pipeline)) return factory.forUnionAppend();
+        return scoped;
     }
 
     /** A declared full-load policy as the sink takes it, keeping the rows already there when none is declared. */
@@ -6118,7 +6121,7 @@ final class StoreBackedDagSource implements DagSource {
             io.tapstate.core.model.OnFullLoad policy = element.onFullLoad() == null
                     ? io.tapstate.core.model.OnFullLoad.APPEND : element.onFullLoad();
             Set<String> tables = new LinkedHashSet<>();
-            for (var entry : TargetModelResolver.syncTargets(
+            for (var entry : TargetModelResolver.syncTargets(pipeline,
                     terminal.targets(), terminal.landing(), element, sourceIdByTable).entrySet()) {
                 TargetTable table = entry.getValue();
                 var coordinate = new PipelineWriteTargets.WriteTarget(syncNodeId(element),

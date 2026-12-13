@@ -63,7 +63,20 @@ final class TargetPreparationStart implements ProcessorMetaSupplier {
         var finish = group == null ? null : group.verify(context).get(node);
         // Graphs serialized before match fields were carried here have no selected map.
         if (selected == null || selected.isEmpty()) {
-            targets.prepareTargets(context.hazelcastInstance());
+            try {
+                targets.prepareTargets(context.hazelcastInstance());
+            } catch (io.tapstate.core.common.TapstateException failure) {
+                // Retain the connector-redacted refusal before Jet replaces it with terminal job text.
+                var conflict = io.tapstate.core.common.ConnectorErrorDefinitions.UNION_APPEND_CONFLICT;
+                if (conflict.code().equals(failure.code().code()) && context.hazelcastInstance() != null) {
+                    var safe = new io.tapstate.core.common.FailureFact.PublicFailure(conflict.code(),
+                            Map.of("table", String.valueOf(failure.args().get("table")),
+                                    "fields", String.valueOf(failure.args().get("fields"))));
+                    JobFailureRegistry.of(context.hazelcastInstance()).forPlanning(context)
+                            .record(new io.tapstate.core.common.FailureFact(failure, Map.of(), safe));
+                }
+                throw failure;
+            }
         } else {
             Map<String, TargetKeyConstraints> evidence = Map.of();
             if (finish != null) evidence = finish.finish();

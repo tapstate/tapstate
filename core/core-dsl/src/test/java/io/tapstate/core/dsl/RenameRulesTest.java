@@ -111,6 +111,43 @@ class RenameRulesTest {
         assertThatCode(() -> Workspace.of(batch)).doesNotThrowAnyException();
     }
 
+    @Test
+    void onlyTheSelectedUnionInputsMayShareOneSyncDestination() {
+        var spec = rename(Map.of("orders", "combined", "items", "combined"), null, null, null);
+        var sink = new SyncElement("a", "tgt", null, spec, null);
+        assertThatCode(() -> unionWorkspace(List.of(sink), List.of("orders", "items"))).doesNotThrowAnyException();
+        var other = new SyncElement("b", "tgt", null, spec, null);
+        assertThat(catchThrowable(() -> unionWorkspace(List.of(sink, other), List.of("orders", "items"))))
+                .isInstanceOfSatisfying(DslException.class, error -> assertThat(error.path()).isEqualTo("serve.sync[1].rename"));
+        assertThat(catchThrowable(() -> unionWorkspace(List.of(sink), List.of("orders", "items", "combined"))))
+                .isInstanceOfSatisfying(DslException.class, error -> assertThat(error.code()).isEqualTo(DslError.COMPOSITION));
+    }
+
+    @Test
+    void aFilteredUnionKeepsThePhysicalTableNamesOfBothBranches() {
+        var spec = rename(Map.of("orders", "combined", "items", "combined"), null, null, null);
+        var sync = List.of(new SyncElement("a", "tgt", null, spec, null));
+        var resources = batch(List.of("orders", "items"), sync, List.of("tgt"));
+        resources.removeLast();
+        var eligible = io.tapstate.core.model.Step.inline("eligible", io.tapstate.core.model.FromClause.list(
+                FromRef.literal("src.orders")), new io.tapstate.core.model.TransformBody.Filter("after.id > 0"), null);
+        var union = io.tapstate.core.model.Step.inline("merged", io.tapstate.core.model.FromClause.list(
+                FromRef.literal("eligible"), FromRef.literal("src.items")), new io.tapstate.core.model.TransformBody.Union(), null);
+        resources.add(new PipelineResource("p", null, List.of(SourceRef.bare("src")), List.of(eligible, union), null,
+                new ServeBlock.Inline(null, FromRef.literal("merged"), sync, null, null), null, null));
+        assertThatCode(() -> Workspace.of(resources)).doesNotThrowAnyException();
+    }
+
+    private static Workspace unionWorkspace(List<SyncElement> sync, List<String> tables) {
+        var resources = batch(tables, sync, List.of("tgt"));
+        resources.removeLast();
+        var union = io.tapstate.core.model.Step.inline("merged", io.tapstate.core.model.FromClause.list(
+                FromRef.literal("src.orders"), FromRef.literal("src.items")), new io.tapstate.core.model.TransformBody.Union(), null);
+        resources.add(new PipelineResource("p", null, List.of(SourceRef.bare("src")), List.of(union), null,
+                new ServeBlock.Inline(null, FromRef.literal("merged"), sync, null, null), null, null));
+        return Workspace.of(resources);
+    }
+
     // ---- fixtures ----------------------------------------------------------------------
 
     private static RenameSpec rename(Map<String, String> map, RenameCase caseMode, String prefix, String suffix) {
