@@ -26,10 +26,22 @@ import java.util.Objects;
  * parser working buffers and subsequent row ownership. These local charges bound the parsed tree,
  * not a driver's earlier allocation or the precise heap footprint of the parser.
  */
-final class PdkValidationJson {
+public final class PdkValidationJson {
     private PdkValidationJson() {}
 
+    /** Decode only array roots at a declared JSON expansion. Other root values retain scalar semantics. */
+    public static Object expansion(String text, String field, ValidationValues.Limits limits) {
+        int i = 0;
+        while (i < text.length() && " \t\r\n".indexOf(text.charAt(i)) >= 0) i++;
+        if (i == text.length() || text.charAt(i) != '[') return text;
+        return parse(text, "unwind", field, limits, true);
+    }
+
     static Object parse(String text, String connector, String field, ValidationValues.Limits limits) {
+        return parse(text, connector, field, limits, false);
+    }
+
+    private static Object parse(String text, String connector, String field, ValidationValues.Limits limits, boolean expansion) {
         Objects.requireNonNull(text, "text");
         Objects.requireNonNull(connector, "connector");
         Objects.requireNonNull(field, "field");
@@ -53,7 +65,7 @@ final class PdkValidationJson {
         try (JsonParser parser = factory.createParser(text)) {
             JsonToken first = parser.nextToken();
             if (first == null) throw new IOException("JSON has no value");
-            Object value = read(parser, first, 1, new Meter(limits));
+            Object value = read(parser, first, 1, new Meter(limits, expansion));
             if (parser.nextToken() != null) throw new IOException("JSON has trailing content");
             return value;
         } catch (StreamConstraintsException exceeded) {
@@ -80,6 +92,7 @@ final class PdkValidationJson {
             case VALUE_NUMBER_INT -> {
                 meter.charge(32L + parser.getTextLength());
                 BigInteger value = parser.getBigIntegerValue();
+                if (meter.expansion && value.bitLength() < Long.SIZE) yield value.longValue();
                 yield value;
             }
             case VALUE_NUMBER_FLOAT -> {
@@ -138,7 +151,11 @@ final class PdkValidationJson {
         private final ValidationValues.Limits limits;
         private long bytes;
         private int nodes;
-        private Meter(ValidationValues.Limits limits) { this.limits = limits; }
+        private final boolean expansion;
+        private Meter(ValidationValues.Limits limits, boolean expansion) {
+            this.limits = limits;
+            this.expansion = expansion;
+        }
         private void node(int depth) {
             if (depth > limits.depth()) throw limit("depth");
             if (++nodes > limits.nodes()) throw limit("nodes");

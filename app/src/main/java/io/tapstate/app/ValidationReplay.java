@@ -25,7 +25,7 @@ final class ValidationReplay implements AutoCloseable {
     private final boolean append;
     private final Runnable guard;
 
-    private record Operation(TransformBody body,java.util.function.Function<Envelope,List<Envelope>> apply) {}
+    private record Operation(TransformBody body, boolean jsonArray, java.util.function.Function<Envelope,List<Envelope>> apply) {}
 
     static boolean needed(ValidationDeclarations.Inspection inspection) {
         if (inspection.steps().values().stream().anyMatch(step -> step.body() instanceof TransformBody.Nest)) return false;
@@ -35,6 +35,11 @@ final class ValidationReplay implements AutoCloseable {
     }
 
     ValidationReplay(ValidationDeclarations.Inspection output,List<String> primary,String source,Runnable guard) {
+        this(output, primary, source, guard, Set.of());
+    }
+
+    ValidationReplay(ValidationDeclarations.Inspection output, List<String> primary, String source, Runnable guard,
+                     Set<String> jsonExpansions) {
         this.source=source;
         parentFields=List.copyOf(primary);
         append=output.sync().writeMode()==WriteMode.APPEND;
@@ -49,7 +54,7 @@ final class ValidationReplay implements AutoCloseable {
                 if(body instanceof TransformBody.Js js) {
                     var script=new ValidationScript(js.script(),guard,WINDOW,256);
                     resources.add(script);
-                    operations.add(new Operation(body, event->script.replay(event.src(),event.after())));
+                    operations.add(new Operation(body, false, event->script.replay(event.src(),event.after())));
                     continue;
                 }
                 TransformPort port=switch(body){
@@ -69,7 +74,7 @@ final class ValidationReplay implements AutoCloseable {
                     default -> throw new TapstateException(ValidationError.FULL_REPLAY_UNAVAILABLE,Map.of("node",step.id()),null);
                 };
                 resources.add(port::close);
-                operations.add(new Operation(body,port::transform));
+                operations.add(new Operation(body, jsonExpansions.contains(step.id()), port::transform));
             }
             outputFields=output.sync().matchFieldsForTable(io.tapstate.core.model.TableRename.apply(source,output.sync().rename())).orElse(List.copyOf(keys));
             projectedParentFields = List.copyOf(keys.subList(0, primary.size()));
@@ -83,9 +88,14 @@ final class ValidationReplay implements AutoCloseable {
     }
 
     boolean replacesParentId() {
-        if (append || !parentFields.contains("_id") || projectedParentFields.contains("_id")
-                || outputFields.contains("_id") || operations.isEmpty()
-                || !(operations.getLast().body() instanceof TransformBody.Unwind unwind)
+        return parentFields.contains("_id") && acceptsGeneratedId();
+    }
+
+    boolean acceptsGeneratedId() {
+        var writer = operations.reversed().stream().map(Operation::body)
+                .filter(body -> !(body instanceof TransformBody.Filter)).findFirst().orElse(null);
+        if (append || projectedParentFields.contains("_id") || outputFields.contains("_id")
+                || !(writer instanceof TransformBody.Unwind unwind)
                 || "_id".equals(unwind.path()) || unwind.elementKey()!=null) return false;
         for (var operation : operations) {
             if (operation.body() instanceof TransformBody.Filter || operation.body()==unwind) continue;
@@ -121,6 +131,8 @@ final class ValidationReplay implements AutoCloseable {
             var next=new ArrayList<Envelope>();
             for(var record:batch){
                 guard.run();
+                if (step.jsonArray() && step.body() instanceof TransformBody.Unwind unwind)
+                    record = DeclaredJsonUnwind.decode(record, unwind.path(), ROW);
                 var fields=record.after();
                 long count=1;
                 if(step.body() instanceof TransformBody.Unwind unwind && ConvertedValue.unwrap(fields.get(unwind.path())) instanceof List<?> list)

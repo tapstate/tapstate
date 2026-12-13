@@ -3551,21 +3551,27 @@ final class StoreBackedDagSource implements DagSource {
                 if (!renames.isEmpty()) guardedRenames.put(stream, renames);
             });
         }
-        return transformPortByStream(step, keys, guardedPath, guardedStreams, guardedRenames, previewExecutionId);
+        var jsonStreams = new HashSet<String>();
+        if (inline.body() instanceof TransformBody.Unwind unwind) {
+            states.forEach((stream, state) -> {
+                if (state.jsonFields().contains(unwind.path())) jsonStreams.add(stream);
+            });
+        }
+        return transformPortByStream(step, keys, guardedPath, guardedStreams, guardedRenames, previewExecutionId, jsonStreams);
     }
 
     /** Capture a serializable factory per logical stream; input tables need not share their key names. */
     static SupplierEx<? extends TransformPort> transformPortByStream(Step step,
             Map<String, List<String>> parentKeys, String guardedPath) {
-        return transformPortByStream(step, parentKeys, guardedPath, Set.copyOf(parentKeys.keySet()), Map.of(), null);
+        return transformPortByStream(step, parentKeys, guardedPath, Set.copyOf(parentKeys.keySet()), Map.of(), null, Set.of());
     }
 
     private static SupplierEx<? extends TransformPort> transformPortByStream(Step step,
             Map<String, List<String>> parentKeys, String guardedPath, Set<String> guardedStreams,
-            Map<String, Map<String, String>> guardedRenames, String previewExecutionId) {
+            Map<String, Map<String, String>> guardedRenames, String previewExecutionId, Set<String> jsonStreams) {
         Map<String, SupplierEx<? extends TransformPort>> factories = new LinkedHashMap<>();
         parentKeys.forEach((stream, key) -> factories.put(stream,
-                transformPort(step, key, previewExecutionId)));
+                transformPort(step, key, previewExecutionId, jsonStreams.contains(stream))));
         if (parentKeys.isEmpty()) {
             throw unresolvedParentKey(step.id(), "unknown", "no source identity reaches this step");
         }
@@ -3747,18 +3753,24 @@ final class StoreBackedDagSource implements DagSource {
                     .orElseThrow(() -> unresolvedParentKey(stepId, stream,
                             "the same stream reaches this step with conflicting parent-key columns"));
             return new ParentKeyState(shared, previous.knownFields().or(next.knownFields()),
-                    previous.possibleFields().or(next.possibleFields()));
+                    previous.possibleFields().or(next.possibleFields()), sharedJson(previous, next));
         });
     }
 
+    private static Set<String> sharedJson(ParentKeyState previous, ParentKeyState next) {
+        var shared = new HashSet<>(previous.jsonFields());
+        shared.retainAll(next.jsonFields());
+        return Set.copyOf(shared);
+    }
+
     private record ParentKeyState(List<Set<String>> candidates, Predicate<String> knownFields,
-            Predicate<String> possibleFields) {
+            Predicate<String> possibleFields, Set<String> jsonFields) {
         static ParentKeyState source(SourceTable table) {
-            if (table == null) return new ParentKeyState(List.of(), name -> false, name -> true);
+            if (table == null) return new ParentKeyState(List.of(), name -> false, name -> true, Set.of());
             Set<String> fields = new HashSet<>(table.primaryKey());
             table.fields().forEach(field -> fields.add(field.name()));
             return new ParentKeyState(table.primaryKey().stream().map(Set::of).toList(),
-                    fields::contains, fields::contains);
+                    fields::contains, fields::contains, DeclaredJsonUnwind.fields(table));
         }
 
         static ParentKeyState aggregate(TransformBody.Aggregate aggregate) {
@@ -3768,7 +3780,7 @@ final class StoreBackedDagSource implements DagSource {
             Set<String> fields = new HashSet<>(outputKey);
             fields.addAll(aggregate.fields().keySet());
             return new ParentKeyState(outputKey.stream().map(Set::of).toList(),
-                    fields::contains, fields::contains);
+                    fields::contains, fields::contains, Set.of());
         }
 
         KeyProjection.GuardedCandidates projectKeys(TransformBody.MapProjection map) {
@@ -3780,11 +3792,11 @@ final class StoreBackedDagSource implements DagSource {
                 case TransformBody.MapProjection map -> new ParentKeyState(
                         projectKeys(map).names(),
                         KeyProjection.projectedFields(map.fields(), knownFields),
-                        KeyProjection.projectedFields(map.fields(), possibleFields));
+                        KeyProjection.projectedFields(map.fields(), possibleFields), DeclaredJsonUnwind.through(jsonFields, map));
                 case TransformBody.Unwind unwind -> expanded(unwind);
                 case TransformBody.Filter ignored -> this;
                 case TransformBody.Union ignored -> this;
-                default -> new ParentKeyState(candidates, name -> false, name -> true);
+                default -> new ParentKeyState(candidates, name -> false, name -> true, Set.of());
             };
         }
 
@@ -3799,7 +3811,7 @@ final class StoreBackedDagSource implements DagSource {
             Predicate<String> added = name ->
                     name.equals(unwind.path()) || name.equals(unwind.includeArrayIndex())
                             || name.equals(unwind.elementKey());
-            return new ParentKeyState(key, added.or(knownFields), added.or(possibleFields));
+            return new ParentKeyState(key, added.or(knownFields), added.or(possibleFields), DeclaredJsonUnwind.through(jsonFields, unwind));
         }
     }
 
@@ -5143,6 +5155,11 @@ final class StoreBackedDagSource implements DagSource {
 
     private static SupplierEx<? extends TransformPort> transformPort(
             Step step, List<String> parentKey, String previewExecutionId) {
+        return transformPort(step, parentKey, previewExecutionId, false);
+    }
+
+    static SupplierEx<? extends TransformPort> transformPort(
+            Step step, List<String> parentKey, String previewExecutionId, boolean jsonArray) {
         if (!(step instanceof Step.Inline inline)) {
             throw new IllegalStateException("transform step '" + step.id() + "' is not inline");
         }
@@ -5158,7 +5175,13 @@ final class StoreBackedDagSource implements DagSource {
             }
             case TransformBody.Unwind unwind -> {
                 UnwindSpec spec = UnwindSpec.from(unwind, parentKey);
-                yield (SupplierEx<TransformPort>) () -> StatelessTransforms.unwind(spec);
+                if (!jsonArray) yield (SupplierEx<TransformPort>) () -> StatelessTransforms.unwind(spec);
+                String path = unwind.path();
+                yield (SupplierEx<TransformPort>) () -> {
+                    TransformPort port = StatelessTransforms.unwind(spec);
+                    var limits = new io.tapstate.core.validation.ValidationValues.Limits(16L * 1024 * 1024, 65536, 64);
+                    return event -> port.transform(DeclaredJsonUnwind.decode(event, path, limits));
+                };
             }
             case TransformBody.Js js -> {
                 String script = js.script();

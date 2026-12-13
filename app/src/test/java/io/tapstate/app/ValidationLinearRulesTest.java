@@ -35,6 +35,55 @@ class ValidationLinearRulesTest {
             """;
 
     @Test
+    void decodedArrayCardinalityIsChargedBeforeTheExpansionCanPublishAnyRow() {
+        var definition = declarations("""
+                transforms:
+                  - { id: expanded, type: unwind, from: src.orders, path: items, include_array_index: seq }
+                serve: { from: expanded, sync: [{ id: output, source: target }] }
+                """);
+        var body = "[" + "1,".repeat(1023) + "1]";
+        var input = row(Map.of("id", 7L, "items", body));
+        try (var replay = new ValidationReplay(definition, List.of("id"), "orders", () -> {}, java.util.Set.of("expanded"))) {
+            assertThatThrownBy(() -> replay.apply(input)).isInstanceOfSatisfying(TapstateException.class, error -> {
+                assertThat(error.code()).isEqualTo(ValidationError.VALUE_LIMIT_EXCEEDED);
+                assertThat(error.args()).containsEntry("limit", "validation.replay");
+            });
+        }
+        try (var plain = new ValidationReplay(definition, List.of("id"), "orders", () -> {})) {
+            assertThat(plain.apply(input)).singleElement().satisfies(value -> assertThat(value.fields()).containsEntry("items", body));
+        }
+    }
+
+    @Test
+    void onlyDeclaredArrayExpansionsSurviveRenameAndRetainPhysicalSamples() {
+        var declaration = declarations("""
+                transforms:
+                  - { id: renamed, type: map, from: src.orders, fields: { items: $payload } }
+                  - { id: expanded, type: unwind, from: renamed, path: items, include_array_index: seq }
+                  - { id: kept, type: filter, from: expanded, expr: 'after.seq == 1' }
+                serve: { from: kept, sync: [{ id: output, source: target }] }
+                """);
+        var steps = declaration.routes().getFirst().steps();
+        var input = new ValidationValues.Typed("text", "json", "codec", "builtin", "[9,9007199254740993]");
+        var record = row(Map.of("id", 102L, "payload", input));
+        for (var type : List.of(io.tapstate.core.common.TapstateType.JSON, io.tapstate.core.common.TapstateType.STRING)) {
+            var table = new io.tapstate.spi.store.SourceTable("orders",
+                    List.of(new io.tapstate.spi.store.SourceField("payload", "same-spelling", type)), List.of("id"), List.of());
+            var declared = DeclaredJsonUnwind.steps(table, steps);
+            try (var replay = new ValidationReplay(declaration, List.of("id"), "orders", () -> {}, declared)) {
+                if (type == io.tapstate.core.common.TapstateType.JSON) {
+                    assertThat(replay.apply(record)).singleElement().satisfies(result ->
+                            assertThat(result.fields()).containsEntry("seq", 1L).containsEntry("items", 9007199254740993L));
+                    assertThat(record.fields()).containsEntry("payload", input);
+                } else assertThat(replay.apply(record)).isEmpty();
+            }
+        }
+        var overwritten = new io.tapstate.core.model.TransformBody.MapProjection(
+                Map.of("items", io.tapstate.core.model.FieldRule.literal("[9,10]")));
+        assertThat(DeclaredJsonUnwind.through(java.util.Set.of("items"), overwritten)).isEmpty();
+    }
+
+    @Test
     void declaredReusableMapFilterMapUsesTheSourceInOrderAndPreservesOriginalFacts() {
         var rules = compile(CHAIN);
         var source = row(Map.of("id", 7, "amount", 9007199254740993L, "obsolete", "old"));

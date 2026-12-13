@@ -203,13 +203,23 @@ class ValidationSelectedDeclarationsTest {
     }
 
     @Test void anOrdinalTargetNeedsTheCompleteCurrentUniqueIndexInWriteOrder() {
+        checkOrdinalTarget(false);
+    }
+
+    @Test void aFilterAfterExpansionRetainsTheOriginalOrderedIdentity() {
+        checkOrdinalTarget(true);
+    }
+
+    private void checkOrdinalTarget(boolean filtered) {
         var selected = ValidationSelectedDeclarations.preflight(inputs("""
                 transforms:
                   - {id: live, type: filter, from: input.orders, expr: 'after.active == true'}
                   - {id: named, type: map, from: live, fields: {owner: $_id}}
                   - {id: expanded, type: unwind, from: named, path: badges, include_array_index: ordinal}
-                serve: {from: expanded, sync: [{id: out, source: target}]}
-                """,false),List.of(choice("orders")));
+                %s
+                serve: {from: %s, sync: [{id: out, source: target}]}
+                """.formatted(filtered ? "  - {id: kept, type: filter, from: expanded, expr: 'after.ordinal == 1'}" : "",
+                        filtered ? "kept" : "expanded"),false),List.of(choice("orders")));
         var draft = selected.operatorMappings().getFirst();
         var scope = org.mockito.Mockito.mock(NativeValidationMetadata.Scope.class);
         org.mockito.Mockito.when(scope.declarations()).thenReturn(selected);
@@ -229,7 +239,7 @@ class ValidationSelectedDeclarationsTest {
             assertThat(replay.replacesParentId()).isTrue();
             var row = io.tapstate.core.validation.ValidationValues.ownRow(
                     Map.of("_id",101L,"active",true,"badges",List.of("blue","gold")),ValidationOperatorProgram.ROW);
-            assertThat(replay.apply(row)).hasSize(2).allSatisfy(result ->
+            assertThat(replay.apply(row)).hasSize(filtered ? 1 : 2).allSatisfy(result ->
                     assertThat(result.fields()).containsEntry("owner",101L).doesNotContainKey("_id"));
         }
         var order = List.of("owner","ordinal");

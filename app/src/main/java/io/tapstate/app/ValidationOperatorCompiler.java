@@ -92,10 +92,12 @@ final class ValidationOperatorCompiler {
                         || !confirmed.fields().stream().map(ValidationTaskCompiler.Pair::target).toList().equals(spec.outputKey())))return null;
                 scope.aggregates.put(draft.mappingId(),spec);
             }
+            Set<String> jsonExpansions = Set.of();
             if(replay){
                 var model=scope.operatorModel(draft.source());
                 if(model==null || model.model().model().primaryKey().isEmpty())return null;
                 physicalFields=model.model().model().primaryKey();
+                jsonExpansions = DeclaredJsonUnwind.steps(model.model().model(), output.routes().getFirst().steps());
                 for(var step:output.routes().getFirst().steps()){
                     if(step.body() instanceof TransformBody.Unwind unwind){
                         var locator=io.tapstate.core.dsl.UnwindWriteKeys.elementLocator(unwind);
@@ -123,8 +125,10 @@ final class ValidationOperatorCompiler {
             }
             var source = side(scope,draft.source(),inputs.getFirst(),count && preservesRoots,
                     replay || aggregate!=null ? physicalFields : count ? null : confirmed.fields().stream().map(ValidationTaskCompiler.Pair::source).toList());
+            var lastWriter = replay ? output.routes().getFirst().steps().reversed().stream()
+                    .map(step -> step.body()).filter(body -> !(body instanceof TransformBody.Filter)).findFirst().orElse(null) : null;
             boolean ordinalWrite = !count && replay && output.sync().writeMode()!=WriteMode.APPEND
-                    && output.routes().getFirst().steps().getLast().body() instanceof TransformBody.Unwind unwind
+                    && lastWriter instanceof TransformBody.Unwind unwind
                     && unwind.elementKey()==null && !Boolean.TRUE.equals(unwind.preserveNullAndEmptyArrays())
                     && derived.size()==1 && confirmed.fields().size()==physicalFields.size()+1
                     && confirmed.fields().getLast().target().equals(unwind.includeArrayIndex())
@@ -136,7 +140,7 @@ final class ValidationOperatorCompiler {
                     count ? null : confirmed.fields().stream().map(ValidationTaskCompiler.Pair::target).toList(),ordinalWrite,false);
             if (source == null || target == null) return null;
             if(replay && source.binding.strategy()!=ORDERED_SCAN)return null;
-            var rules = ValidationOperatorProgram.confirmed(ValidationOperatorProgram.rules(output,hashes.get(pipeline)),
+            var rules = ValidationOperatorProgram.confirmed(ValidationOperatorProgram.rules(output,hashes.get(pipeline),jsonExpansions),
                     confirmed==null?null:confirmed.id());
             var keys = count ? List.<ValidationOperatorBinding.Component>of() : (replay||aggregate!=null?target:source).binding.physicalKey().stream()
                     .map(field -> aggregate!=null?new ValidationOperatorBinding.Component(ValidationOperatorBinding.Origin.DECLARATION,stepNode.id(),field):derived.containsKey(field.path().getFirst())

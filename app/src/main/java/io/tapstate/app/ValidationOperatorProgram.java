@@ -50,6 +50,16 @@ final class ValidationOperatorProgram {
     }
 
     static List<ValidationOperatorBinding.Rule> rules(ValidationDeclarations.Inspection output, String definition) {
+        return rules(output, definition, Set.of());
+    }
+
+    static Set<String> jsonExpansions(ValidationOperatorBinding binding) {
+        return binding.rules().stream().filter(rule -> rule.kind().equals("unwind") && rule.version().equals("json-array-v1"))
+                .map(ValidationOperatorBinding.Rule::stepId).collect(java.util.stream.Collectors.toUnmodifiableSet());
+    }
+
+    static List<ValidationOperatorBinding.Rule> rules(ValidationDeclarations.Inspection output, String definition,
+                                                       Set<String> jsonExpansions) {
         if(output.output().kind()==ValidationDeclarations.OutputKind.VIEW && output.steps().isEmpty())
             return List.of(new ValidationOperatorBinding.Rule(output.output().id(),"view","view-v1",CanonicalHash.ofText(definition+"/"+output.output().id())));
         var single=ValidationSelectedDeclarations.singleOperator(output).orElse(null);
@@ -76,7 +86,8 @@ final class ValidationOperatorProgram {
         }
         if (!output.pending().isEmpty() || output.routes().size() != 1) throw invalid("route");
         return output.routes().getFirst().steps().stream().map(step -> new ValidationOperatorBinding.Rule(
-                step.id(), step.body().type(), "linear-v1", CanonicalHash.ofText(definition + "/" + step.id()))).toList();
+                step.id(), step.body().type(), jsonExpansions.contains(step.id()) ? "json-array-v1" : "linear-v1",
+                CanonicalHash.ofText(definition + "/" + step.id()))).toList();
     }
 
     static List<ValidationOperatorBinding.Rule> confirmed(List<ValidationOperatorBinding.Rule> rules, UUID confirmation) {
@@ -110,7 +121,7 @@ final class ValidationOperatorProgram {
                 requireSide(mapping.target(),binding.target(),artifacts);
                 continue;
             }
-            var expected = rules(output, task.dependencyHashes().get(task.pipelineId()));
+            var expected = rules(output, task.dependencyHashes().get(task.pipelineId()), jsonExpansions(binding));
             if(saved.original().task().settings().full().method()!=ValidationMethod.COUNT)
                 expected=confirmed(expected,UUID.fromString(binding.rules().getFirst().version()));
             if (!binding.rules().equals(expected)) throw invalid("rules");

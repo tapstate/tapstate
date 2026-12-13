@@ -70,7 +70,7 @@ final class NativeValidationPdkRows implements NativeValidationFullJob.Plan {
             if (ValidationReplay.needed(inspection)) {
                 var item=declared.mapping();
                 replays.put(item.mappingId(),new ValidationReplay(inspection,item.operator().source().physicalKey().stream()
-                        .map(field->field.path().getFirst()).toList(),item.source().table(),this::require));
+                        .map(field->field.path().getFirst()).toList(),item.source().table(),this::require,ValidationOperatorProgram.jsonExpansions(item.operator())));
             } else if(join!=null) joins.put(declared.mapping().mappingId(),new ValidationJoinProgram(join,declared.mapping().operator()));
             else if (!saved.aggregates.containsKey(declared.mapping().mappingId()) && declared.mapping().operator()!=null && declared.mapping().operator().branches().isEmpty() && !programs.containsKey(declared.mapping().mappingId()))
                 trees.put(declared.mapping().mappingId(),new ValidationNestedProgram(saved, declared.mapping(), rollups, this::require));
@@ -365,7 +365,8 @@ final class NativeValidationPdkRows implements NativeValidationFullJob.Plan {
                             source.sampleValues(), Optional.ofNullable(source.key().physical())),List.of()),()->{require();guard.run();},(pair,result)->{
                         result.comparisonRule(mapping.operator().rules().getLast().stepId());
                         if(full())ValidationFieldCheck.check(observation,List.of(),pair.source().working(),pair.target().working(),
-                                pair.sourceSample(),pair.targetSample(),replacedId ? generated : Optional.empty(),String::equals,
+                                pair.sourceSample(),pair.targetSample(),replay != null && replay.acceptsGeneratedId()
+                                        && !pair.source().working().fields().containsKey("_id") ? generated : Optional.empty(),String::equals,
                                 new ValidationValueComparison.TraversalLimits(ROW,100000),result);
                     });
             var join=joins.get(mapping.mappingId());
