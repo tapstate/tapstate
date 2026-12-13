@@ -155,13 +155,8 @@ public final class PipelineViewService {
             collectDirectReferences(pipeline(stored.resource()), refsByKind, schemaSourceIds);
         }
         var byId = new LinkedHashMap<String, StoredResource>();
-        var queriedByKind = new HashMap<String, Set<String>>();
         var exactLookupIds = new HashSet<String>();
-        fetchByKind(refsByKind, byId, queriedByKind, exactLookupIds);
-        if (outputNames != null) {
-            var secondHop = collectSecondHopReferences(byId, queriedByKind);
-            fetchByKind(secondHop, byId, queriedByKind, exactLookupIds);
-        }
+        fetchByKind(refsByKind, byId, exactLookupIds);
         return new PrefetchedPage(byId, exactLookupIds, schemaSourceIds);
     }
 
@@ -170,40 +165,23 @@ public final class PipelineViewService {
         var sourceIds = refsByKind.computeIfAbsent("source", ignored -> new LinkedHashSet<>());
         for (SourceRef ref : pipeline.sources()) sourceIds.add(ref.id());
         if (outputNames == null) return;
+        // Artifact views read sync/push sink IDs directly without loading sink-only Source documents.
         for (ReferenceGraph.Edge edge : ReferenceGraph.declaredReferences(pipeline)) {
-            refsByKind.computeIfAbsent(edge.kind(), ignored -> new LinkedHashSet<>()).add(edge.id());
+            if (!"source".equals(edge.kind())) {
+                refsByKind.computeIfAbsent(edge.kind(), ignored -> new LinkedHashSet<>()).add(edge.id());
+            }
         }
         if (maySync(pipeline)) {
             for (SourceRef ref : pipeline.sources()) schemaSourceIds.add(ref.id());
         }
     }
 
-    private static Map<String, Set<String>> collectSecondHopReferences(
-            Map<String, StoredResource> byId, Map<String, Set<String>> queriedByKind) {
-        var secondHop = new LinkedHashMap<String, Set<String>>();
-        for (StoredResource loaded : byId.values()) {
-            if (loaded.resource() instanceof SourceResource) continue;
-            addUnqueriedReferences(loaded.resource(), queriedByKind, secondHop);
-        }
-        return secondHop;
-    }
-
-    private static void addUnqueriedReferences(Resource resource,
-            Map<String, Set<String>> queriedByKind, Map<String, Set<String>> target) {
-        for (ReferenceGraph.Edge edge : ReferenceGraph.declaredReferences(resource)) {
-            if (!queriedByKind.getOrDefault(edge.kind(), Set.of()).contains(edge.id())) {
-                target.computeIfAbsent(edge.kind(), ignored -> new LinkedHashSet<>()).add(edge.id());
-            }
-        }
-    }
-
     private void fetchByKind(Map<String, Set<String>> refsByKind,
-            Map<String, StoredResource> byId, Map<String, Set<String>> queriedByKind, Set<String> exactLookupIds) {
+            Map<String, StoredResource> byId, Set<String> exactLookupIds) {
         for (var entry : refsByKind.entrySet()) {
             Set<String> ids = entry.getValue();
             if (ids.isEmpty()) continue;
             var inventory = artifacts.resourceInventory(entry.getKey(), ids);
-            queriedByKind.computeIfAbsent(entry.getKey(), ignored -> new LinkedHashSet<>()).addAll(ids);
             for (StoredResource loaded : inventory.resources()) {
                 String id = loaded.resource().id();
                 if (inventory.exactLookupIds().contains(id)) {

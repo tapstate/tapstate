@@ -143,7 +143,6 @@ class PipelineViewServiceTest {
                     if (pipeline.serve() instanceof ServeBlock.Use use) {
                         var serve = lookup.apply(use.use());
                         assertThat(serve).isPresent();
-                        assertThat(lookup.apply("shared_sink")).isPresent();
                     }
                     return new Result(List.of(), List.of());
                 };
@@ -156,8 +155,8 @@ class PipelineViewServiceTest {
 
         assertThat(listed).hasSize(5);
         assertThat(store.batchCalls)
-                .as("1st hop: sources + serves; 2nd hop: shared_sink source")
-                .isEqualTo(3);
+                .as("1st hop: input sources + reusable serves; sink-only shared_sink is skipped")
+                .isEqualTo(2);
         assertThat(store.getCalls)
                 .as("only the missing source falls back to typed and generic point lookups")
                 .isEqualTo(2);

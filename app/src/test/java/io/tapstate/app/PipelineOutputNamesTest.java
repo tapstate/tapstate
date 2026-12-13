@@ -289,7 +289,7 @@ class PipelineOutputNamesTest {
 
         var sourceArtifacts = mock(ArtifactStore.class, delegatesTo(store.artifacts()));
         var sourceFailure = new TapstateException(IoError.STORE_UNAVAILABLE, Map.of("detail", "source timeout"), null);
-        doThrow(sourceFailure).when(sourceArtifacts).readableInventory("source", Set.of("src", "target"));
+        doThrow(sourceFailure).when(sourceArtifacts).readableInventory("source", Set.of("src"));
         doThrow(sourceFailure).when(sourceArtifacts).readableInventory("source", "src");
         var sourceService = new PipelineViewService(new ArtifactQueryService(sourceArtifacts),
                 new PipelineRepresentation(), null, new StoreBackedPipelineOutputNames(store, false));
@@ -326,11 +326,11 @@ class PipelineOutputNamesTest {
         var artifacts = mock(ArtifactStore.class, delegatesTo(store.artifacts()));
         // Simulate a stale systemRole marker on input source `src` while the verified binding points to `views`.
         doReturn(new ArtifactStore.ReadableInventory(
-                List.of(store.artifacts().get("src").orElseThrow(), store.artifacts().get("target").orElseThrow()),
+                List.of(store.artifacts().get("src").orElseThrow()),
                 Optional.empty(),
                 Optional.of("src"),
-                Set.of("src", "target")))
-                .when(artifacts).readableInventory("source", Set.of("src", "target"));
+                Set.of("src")))
+                .when(artifacts).readableInventory("source", Set.of("src"));
         doReturn(Optional.of("views")).when(artifacts).managedDefaultSourceId();
         var boundStore = mock(StorePort.class, delegatesTo(store));
         doReturn(artifacts).when(boundStore).artifacts();
@@ -389,6 +389,43 @@ class PipelineOutputNamesTest {
                 .containsExactlyInAnyOrder("orders", "customers");
         assertThat(rows.getLast().outputTargets().unresolved()).isEmpty();
         verify(schemas).getAll(ids);
+    }
+
+    @Test
+    void artifactPageSkipsUnreadableSinkOnlySourceReferencedByReusableServe() {
+        var store = sources();
+        var parser = new DslParser();
+        store.artifacts().save(parser.parse("""
+                version: tapstate/v1
+                kind: serve
+                id: shared-serve
+                sync: [{id: sink, source: broken-sink}]
+                """));
+        store.artifacts().save(parser.parse("""
+                version: tapstate/v1
+                kind: pipeline
+                id: p-reusable
+                source: src
+                serve: {use: shared-serve, from: src}
+                """));
+        var artifacts = mock(ArtifactStore.class, delegatesTo(store.artifacts()));
+        var unreadableSink = new TapstateException(IoError.DOCUMENT_UNREADABLE, Map.of("id", "broken-sink"), null);
+        doThrow(unreadableSink).when(artifacts).readableInventory("source", Set.of("broken-sink"));
+        doThrow(unreadableSink).when(artifacts).get("broken-sink");
+        var service = new PipelineViewService(new ArtifactQueryService(artifacts),
+                new PipelineRepresentation(), null, new StoreBackedPipelineOutputNames(store, false));
+
+        var rows = service.list(0, 2);
+        assertThat(rows).singleElement().satisfies(row -> {
+            assertThat(row.id()).isEqualTo("p-reusable");
+            assertThat(row.outputTargets().unresolved()).isEmpty();
+            assertThat(row.outputTargets().outputs()).extracting(PipelineOutputNames.Output::connection)
+                    .containsOnly("broken-sink");
+            assertThat(row.outputTargets().outputs()).extracting(PipelineOutputNames.Output::table)
+                    .containsExactlyInAnyOrder("orders", "customers");
+        });
+        verify(artifacts).readableInventory("source", Set.of("src"));
+        verify(artifacts).readableInventory("serve", Set.of("shared-serve"));
     }
 
     @Test

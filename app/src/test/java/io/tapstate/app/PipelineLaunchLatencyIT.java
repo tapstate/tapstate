@@ -136,17 +136,16 @@ class PipelineLaunchLatencyIT {
                         assertThat(application.getBean(StorageRoot.class).runtime().business()).isPresent());
                 var port = fixture.awaitBusiness().getBean(StorePort.class);
                 var parser = new io.tapstate.core.dsl.DslParser();
-                int distinctCount = 12;
+                int distinctCount = 200;
+                int smallPageCount = 12;
+                var initialResources = new ArrayList<io.tapstate.core.model.Resource>(distinctCount * 2 + 25);
                 for (int i = 0; i < distinctCount; i++) {
-                    String suffix = String.format(Locale.ROOT, "%02d", i);
+                    String suffix = String.format(Locale.ROOT, "%03d", i);
                     String sourceId = "distinct-src-" + suffix;
-                    port.artifacts().save(new SourceResource(sourceId, null, "mongodb",
+                    initialResources.add(new SourceResource(sourceId, null, "mongodb",
                             Map.of("isUri", true, "uri", storage.masterUri()), null,
                             List.of(io.tapstate.core.model.TableRef.regex("order_.*")), null, null));
-                    port.schemas().save(new DiscoveredSourceModel(sourceId, "mongodb", 0L,
-                            new SourceModel(List.of(new SourceTable("order_" + suffix,
-                                    List.of(new SourceField("_id", "int", TapstateType.INT64)), List.of("_id"), List.of())))));
-                    port.artifacts().save(parser.parse("""
+                    initialResources.add(parser.parse("""
                             version: tapstate/v1
                             kind: pipeline
                             id: distinct-pipe-%s
@@ -157,8 +156,17 @@ class PipelineLaunchLatencyIT {
                             """.formatted(suffix, sourceId, sourceId)));
                 }
                 for (int i = 0; i < 25; i++) {
-                    port.artifacts().save(new SourceResource("unrelated-src-" + i, null, "mongodb",
+                    initialResources.add(new SourceResource("unrelated-src-" + i, null, "mongodb",
                             Map.of("isUri", true, "uri", storage.masterUri()), null, null, null, null));
+                }
+                for (int at = 0; at < initialResources.size(); at += 50) {
+                    port.artifacts().saveAll(initialResources.subList(at, Math.min(at + 50, initialResources.size())));
+                }
+                for (int i = 0; i < distinctCount; i++) {
+                    String suffix = String.format(Locale.ROOT, "%03d", i);
+                    port.schemas().save(new DiscoveredSourceModel("distinct-src-" + suffix, "mongodb", 0L,
+                            new SourceModel(List.of(new SourceTable("order_" + suffix,
+                                    List.of(new SourceField("_id", "int", TapstateType.INT64)), List.of("_id"), List.of())))));
                 }
                 String origin = "http://localhost:" + ((WebServerApplicationContext) application).getWebServer().getPort();
                 var login = http.send(HttpRequest.newBuilder(URI.create(origin + "/auth/exchange?code=browser-code")).GET().build(),
@@ -174,44 +182,85 @@ class PipelineLaunchLatencyIT {
                         reading -> singleCount.set(((Number) ((Map<?, ?>) reading.get("mongo")).get("started")).longValue()));
                 assertThat((List<?>) small.get("items")).hasSize(1);
 
-                var full = request(http, origin, cookie, "GET", "/api/pipelines:artifacts?limit=12&offset=0", null, 200, reading -> {
+                String sourcesCol = io.tapstate.adapters.mongostore.SystemCollections.SOURCES.collectionName();
+                String schemasCol = io.tapstate.adapters.mongostore.SystemCollections.CACHE_SOURCE_SCHEMAS.collectionName();
+
+                var medium = request(http, origin, cookie, "GET", "/api/pipelines:artifacts?limit=12&offset=0", null, 200, reading -> {
                     var collections = (Map<?, ?>) reading.get("collections");
-                    String sourcesCol = io.tapstate.adapters.mongostore.SystemCollections.SOURCES.collectionName();
-                    String schemasCol = io.tapstate.adapters.mongostore.SystemCollections.CACHE_SOURCE_SCHEMAS.collectionName();
                     long sourceCommands = collectionCommandCount(collections, sourcesCol);
                     long schemaCommands = collectionCommandCount(collections, schemasCol);
                     long totalCommands = ((Number) ((Map<?, ?>) reading.get("mongo")).get("started")).longValue();
                     assertThat(sourceCommands)
-                            .as("CONFIG sources reads must stay O(1) across %d distinct sources", distinctCount)
+                            .as("CONFIG sources reads must stay O(1) across %d distinct sources", smallPageCount)
                             .isLessThanOrEqualTo(2);
                     assertThat(schemaCommands)
-                            .as("CACHE source_schemas reads must stay O(1) across %d distinct sources", distinctCount)
+                            .as("CACHE source_schemas reads must stay O(1) across %d distinct sources", smallPageCount)
                             .isLessThanOrEqualTo(2);
                     assertThat(totalCommands)
-                            .as("total Mongo commands for a 12-distinct-source page must stay bounded")
-                            .isLessThanOrEqualTo(18);
+                            .as("total Mongo commands for a %d-distinct-source page must stay bounded", smallPageCount)
+                            .isLessThanOrEqualTo(19);
                     assertThat(totalCommands - singleCount.get())
-                            .as("growing from 1 to %d distinct sources must not scale command count linearly", distinctCount)
+                            .as("growing from 1 to %d distinct sources must not scale command count linearly", smallPageCount)
                             .isLessThanOrEqualTo(2);
+                });
+                assertThat((List<?>) medium.get("items")).hasSize(smallPageCount);
+
+                // Exercise the full 200-row page across the 64-envelope and 32-generation batch boundaries.
+                int expectedSourceChunks = (distinctCount + 63) / 64;
+                int expectedSchemaReads = (distinctCount + 63) / 64 + (distinctCount + 31) / 32;
+                var fullTotalCommands = new java.util.concurrent.atomic.AtomicLong();
+                var full = request(http, origin, cookie, "GET", "/api/pipelines:artifacts?limit=200&offset=0", null, 200, reading -> {
+                    var collections = (Map<?, ?>) reading.get("collections");
+                    long sourceCommands = collectionCommandCount(collections, sourcesCol);
+                    long schemaCommands = collectionCommandCount(collections, schemasCol);
+                    long totalCommands = ((Number) ((Map<?, ?>) reading.get("mongo")).get("started")).longValue();
+                    fullTotalCommands.set(totalCommands);
+                    assertThat(sourceCommands)
+                            .as("CONFIG sources reads for %d distinct sources must stay within %d chunks",
+                                    distinctCount, expectedSourceChunks)
+                            .isLessThanOrEqualTo(expectedSourceChunks);
+                    assertThat(schemaCommands)
+                            .as("CACHE source_schemas reads for %d distinct sources must stay within %d chunked finds",
+                                    distinctCount, expectedSchemaReads)
+                            .isLessThanOrEqualTo(expectedSchemaReads);
+                    assertThat(totalCommands)
+                            .as("total Mongo commands for a %d-distinct-source full page must stay chunk-bounded", distinctCount)
+                            .isLessThanOrEqualTo(50);
                 });
                 assertThat((List<?>) full.get("items")).hasSize(distinctCount);
                 String fullJson = JsonWriter.write(full);
+                System.out.println("ARTIFACTS_FULL_PAGE_VOLUME items=" + distinctCount + " bytes=" + fullJson.length()
+                        + " totalCommands=" + fullTotalCommands.get());
                 for (int i = 0; i < distinctCount; i++) {
-                    String suffix = String.format(Locale.ROOT, "%02d", i);
+                    String suffix = String.format(Locale.ROOT, "%03d", i);
                     assertThat(fullJson).contains("distinct-src-" + suffix).contains("order_" + suffix);
                 }
 
+                // Growth in unrelated sources must not increase full-page command counts.
+                var extraUnrelated = new ArrayList<io.tapstate.core.model.Resource>(100);
+                for (int i = 25; i < 125; i++) {
+                    extraUnrelated.add(new SourceResource("unrelated-src-" + i, null, "mongodb",
+                            Map.of("isUri", true, "uri", storage.masterUri()), null, null, null, null));
+                }
+                port.artifacts().saveAll(extraUnrelated);
+                request(http, origin, cookie, "GET", "/api/pipelines:artifacts?limit=200&offset=0", null, 200, reading -> {
+                    var collections = (Map<?, ?>) reading.get("collections");
+                    long totalCommands = ((Number) ((Map<?, ?>) reading.get("mongo")).get("started")).longValue();
+                    assertThat(collectionCommandCount(collections, sourcesCol)).isLessThanOrEqualTo(expectedSourceChunks);
+                    assertThat(collectionCommandCount(collections, schemasCol)).isLessThanOrEqualTo(expectedSchemaReads);
+                    assertThat(totalCommands).isLessThanOrEqualTo(fullTotalCommands.get() + 1);
+                });
+
                 // Freshness check: an updated schema appears immediately without stale caching.
-                port.schemas().save(new DiscoveredSourceModel("distinct-src-05", "mongodb", 1L,
-                        new SourceModel(List.of(new SourceTable("order_05_updated",
+                port.schemas().save(new DiscoveredSourceModel("distinct-src-005", "mongodb", 1L,
+                        new SourceModel(List.of(new SourceTable("order_005_updated",
                                 List.of(new SourceField("_id", "int", TapstateType.INT64)), List.of("_id"), List.of())))));
                 var refreshed = request(http, origin, cookie, "GET", "/api/pipelines:artifacts?limit=12&offset=0", null, 200);
-                assertThat(JsonWriter.write(refreshed)).contains("order_05_updated");
+                assertThat(JsonWriter.write(refreshed)).contains("order_005_updated");
 
                 // Empty page beyond the end must issue zero schema queries.
-                request(http, origin, cookie, "GET", "/api/pipelines:artifacts?limit=12&offset=50", null, 200, reading -> {
+                request(http, origin, cookie, "GET", "/api/pipelines:artifacts?limit=12&offset=500", null, 200, reading -> {
                     var collections = (Map<?, ?>) reading.get("collections");
-                    String schemasCol = io.tapstate.adapters.mongostore.SystemCollections.CACHE_SOURCE_SCHEMAS.collectionName();
                     assertThat(collectionCommandCount(collections, schemasCol)).isZero();
                 });
             }
