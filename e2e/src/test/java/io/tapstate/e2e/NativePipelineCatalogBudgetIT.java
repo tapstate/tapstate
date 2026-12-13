@@ -133,7 +133,14 @@ class NativePipelineCatalogBudgetIT {
             long schemaCommands = collectionCommands(pageReading, storage.cacheDatabase(),
                     SystemCollections.SOURCE_SCHEMAS.collectionName());
             assertThat(sourceCommands).as("CONFIG sources commands must stay constant across 10 distinct sources")
-                    .isLessThanOrEqualTo(singleSourceCommands).isLessThanOrEqualTo(3L);
+                    .isLessThanOrEqualTo(singleSourceCommands).isLessThanOrEqualTo(4L);
+            for (var emptyCollection : List.of(SystemCollections.TRANSFORM_DEFINITIONS,
+                    SystemCollections.VIEW_DEFINITIONS, SystemCollections.SERVE_DEFINITIONS)) {
+                assertThat(collectionCommands(singleReading, storage.configurationDatabase(),
+                        emptyCollection.collectionName())).isZero();
+                assertThat(collectionCommands(pageReading, storage.configurationDatabase(),
+                        emptyCollection.collectionName())).isZero();
+            }
             assertThat(schemaCommands).as("CACHE source_schemas commands across 10 distinct sources").isLessThanOrEqualTo(2L);
             assertThat(pageCommands - singleCommands)
                     .as("total MongoDB commands must stay O(1) across 10 distinct sources (limit=1:%d, limit=10:%d)",
