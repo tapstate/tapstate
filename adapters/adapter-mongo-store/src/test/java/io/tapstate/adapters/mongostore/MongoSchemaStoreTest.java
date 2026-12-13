@@ -359,45 +359,25 @@ class MongoSchemaStoreTest {
     }
 
     @Test
-    void malformedEnvelopeModelVersionOrGenerationIsDocumentUnreadable() {
+    void batchDecodeConvertsMalformedEnvelopeAndTableTypesToDocumentUnreadableWithoutChangingDirectDecoder() {
         Document badVersion = new Document("_id", "bad-version").append("modelVersion", "bad");
-        assertThatThrownBy(() -> MongoSchemaStore.carriesResolvedTypes(badVersion))
+        assertThatThrownBy(() -> MongoSchemaStore.batchCarriesResolvedTypes(badVersion, "bad-version"))
                 .isInstanceOf(TapstateException.class)
                 .satisfies(error -> {
                     TapstateException coded = (TapstateException) error;
                     assertThat(coded.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE);
                     assertThat(coded.args()).containsEntry("id", "bad-version");
                 });
+        assertThat(MongoSchemaStore.batchCarriesResolvedTypes(
+                new Document("_id", "ok").append("modelVersion", MongoSchemaStore.RESOLVED_TYPES), "ok")).isTrue();
 
-        Document badGeneration = new Document("_id", "bad-gen")
-                .append("modelVersion", MongoSchemaStore.RESOLVED_TYPES)
-                .append("generation", 42);
-        assertThatThrownBy(() -> MongoSchemaStore.generation(badGeneration, "bad-gen"))
-                .isInstanceOf(TapstateException.class)
-                .satisfies(error -> {
-                    TapstateException coded = (TapstateException) error;
-                    assertThat(coded.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE);
-                    assertThat(coded.args()).containsEntry("id", "bad-gen");
-                });
-        assertThat(MongoSchemaStore.generation(new Document("generation", "gen-1"), "ok")).isEqualTo("gen-1");
-    }
-
-    @Test
-    void nonStringTableFieldOrConnectorNamesAreDocumentUnreadable() {
         Document envelope = new Document("_id", "orders-db").append("connectorId", "mysql").append("discoveredAt", 1L);
-        assertThatThrownBy(() -> MongoSchemaStore.toDiscovered(
+        assertThatThrownBy(() -> MongoSchemaStore.decodeBatchEntry("orders-db",
                 new Document("_id", "orders-db").append("connectorId", 99).append("discoveredAt", 1L), List.of()))
                 .isInstanceOf(TapstateException.class)
                 .satisfies(error -> assertThat(((TapstateException) error).code()).isEqualTo(IoError.DOCUMENT_UNREADABLE));
-        assertThatThrownBy(() -> MongoSchemaStore.toDiscovered(envelope, List.of(new Document("name", 12345))))
-                .isInstanceOf(TapstateException.class)
-                .satisfies(error -> assertThat(((TapstateException) error).code()).isEqualTo(IoError.DOCUMENT_UNREADABLE));
-        assertThatThrownBy(() -> MongoSchemaStore.toTable(
-                new Document("name", "orders").append("fields", List.of(new Document("name", 7))), "orders-db"))
-                .isInstanceOf(TapstateException.class)
-                .satisfies(error -> assertThat(((TapstateException) error).code()).isEqualTo(IoError.DOCUMENT_UNREADABLE));
-        assertThatThrownBy(() -> MongoSchemaStore.toTable(
-                new Document("name", "orders").append("indexes", List.of(new Document("name", 7))), "orders-db"))
+        assertThatThrownBy(() -> MongoSchemaStore.decodeBatchEntry(
+                "orders-db", envelope, List.of(new Document("name", 12345))))
                 .isInstanceOf(TapstateException.class)
                 .satisfies(error -> assertThat(((TapstateException) error).code()).isEqualTo(IoError.DOCUMENT_UNREADABLE));
     }

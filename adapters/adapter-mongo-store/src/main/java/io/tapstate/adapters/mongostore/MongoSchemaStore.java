@@ -265,11 +265,26 @@ public final class MongoSchemaStore implements SchemaStore {
             String only = ids.getFirst();
             return get(only).map(model -> Map.of(only, model)).orElseGet(Map::of);
         }
-        var envelopes = readEnvelopes(ids, connectionIds);
-        if (envelopes.isEmpty()) return Map.of();
+        var aliasMatched = new java.util.concurrent.atomic.AtomicBoolean();
+        var envelopes = readEnvelopes(ids, connectionIds, aliasMatched);
+        var result = new LinkedHashMap<String, DiscoveredSourceModel>(ids.size());
+        if (!envelopes.isEmpty()) {
+            decodeExactEnvelopes(envelopes, result);
+        }
+        if (aliasMatched.get()) {
+            for (String id : ids) {
+                if (!result.containsKey(id)) {
+                    readPointFallback(id).ifPresent(model -> result.put(id, model));
+                }
+            }
+        }
+        return Map.copyOf(result);
+    }
+
+    private void decodeExactEnvelopes(Map<String, Document> envelopes, Map<String, DiscoveredSourceModel> result) {
         var tablesById = readBatchTables(envelopes);
-        var verified = readEnvelopes(List.copyOf(envelopes.keySet()), envelopes.keySet());
-        var result = new LinkedHashMap<String, DiscoveredSourceModel>(envelopes.size());
+        var verified = readEnvelopes(List.copyOf(envelopes.keySet()), envelopes.keySet(),
+                new java.util.concurrent.atomic.AtomicBoolean());
         for (var entry : envelopes.entrySet()) {
             String id = entry.getKey();
             Document before = entry.getValue();
@@ -277,37 +292,67 @@ public final class MongoSchemaStore implements SchemaStore {
             if (after != null && Objects.equals(before.get(GENERATION), after.get(GENERATION))) {
                 List<Document> tables = tablesById.computeIfAbsent(id, ignored -> new ArrayList<>());
                 tables.sort(Comparator.comparingInt(table -> order(table, id)));
-                result.put(id, toDiscovered(before, tables));
+                result.put(id, decodeBatchEntry(id, before, tables));
             } else {
-                get(id).ifPresent(model -> result.put(id, model));
+                readPointFallback(id).ifPresent(model -> result.put(id, model));
             }
         }
-        return Map.copyOf(result);
     }
 
-    private Map<String, Document> readEnvelopes(List<String> ids, Set<String> requested) {
+    private Optional<DiscoveredSourceModel> readPointFallback(String id) {
+        try {
+            return get(id);
+        } catch (ClassCastException malformed) {
+            throw unreadable(id);
+        }
+    }
+
+    private Map<String, Document> readEnvelopes(List<String> ids, Set<String> requested,
+            java.util.concurrent.atomic.AtomicBoolean aliasMatched) {
         var found = new LinkedHashMap<String, Document>();
         for (int at = 0; at < ids.size(); at += 64) {
             var slice = ids.subList(at, Math.min(at + 64, ids.size()));
-            StoreIo.run(() -> readEnvelopeSlice(slice, requested, found));
+            StoreIo.run(() -> readEnvelopeSlice(slice, requested, found, aliasMatched));
         }
         return found;
     }
 
-    private void readEnvelopeSlice(List<String> slice, Set<String> requested, Map<String, Document> found) {
+    private void readEnvelopeSlice(List<String> slice, Set<String> requested, Map<String, Document> found,
+            java.util.concurrent.atomic.AtomicBoolean aliasMatched) {
         try (var cursor = collection.find(new Document("_id", new Document("$in", slice))).iterator()) {
             while (cursor.hasNext()) {
-                collectEnvelope(cursor.next(), requested, found);
+                collectEnvelope(cursor.next(), requested, found, aliasMatched);
             }
         }
     }
 
-    private void collectEnvelope(Document doc, Set<String> requested, Map<String, Document> found) {
-        if (!(doc.get("_id") instanceof String id) || !requested.contains(id) || !carriesResolvedTypes(doc)) {
+    private void collectEnvelope(Document doc, Set<String> requested, Map<String, Document> found,
+            java.util.concurrent.atomic.AtomicBoolean aliasMatched) {
+        if (!(doc.get("_id") instanceof String id) || !requested.contains(id)) {
+            aliasMatched.set(true);
             return;
         }
-        generation(doc, id);
+        if (!batchCarriesResolvedTypes(doc, id)) {
+            return;
+        }
+        if (!(doc.get(GENERATION) instanceof String)) throw unreadable(id);
         found.put(id, doc);
+    }
+
+    static boolean batchCarriesResolvedTypes(Document doc, String id) {
+        try {
+            return carriesResolvedTypes(doc);
+        } catch (ClassCastException malformed) {
+            throw unreadable(id);
+        }
+    }
+
+    static DiscoveredSourceModel decodeBatchEntry(String id, Document envelope, List<Document> tables) {
+        try {
+            return toDiscovered(envelope, tables);
+        } catch (ClassCastException malformed) {
+            throw unreadable(id);
+        }
     }
 
     private Map<String, List<Document>> readBatchTables(Map<String, Document> envelopes) {
@@ -318,7 +363,7 @@ public final class MongoSchemaStore implements SchemaStore {
             var branches = new ArrayList<Document>(slice.size());
             for (var entry : slice) {
                 branches.add(new Document("_id", ownedKeys(entry.getKey()))
-                        .append(GENERATION, generation(entry.getValue(), entry.getKey())));
+                        .append(GENERATION, entry.getValue().getString(GENERATION)));
             }
             StoreIo.run(() -> readTableSlice(branches, envelopes, tablesById));
         }
@@ -351,7 +396,10 @@ public final class MongoSchemaStore implements SchemaStore {
      * are written together.
      */
     private List<Document> storedTables(String connectionId, Document envelope) {
-        String generation = generation(envelope, connectionId);
+        String generation = envelope.getString(GENERATION);
+        if (generation == null) {
+            throw unreadable(connectionId);
+        }
         List<Document> tables = new ArrayList<>();
         StoreIo.run(() -> collection
                 .find(new Document("_id", ownedKeys(connectionId)).append(GENERATION, generation))
@@ -391,21 +439,7 @@ public final class MongoSchemaStore implements SchemaStore {
      * before readers are exposed; direct callers still cannot mistake an old envelope for a new one.
      */
     static boolean carriesResolvedTypes(Document document) {
-        Object version = document.get(MODEL_VERSION);
-        if (version == null) {
-            return false;
-        }
-        if (!(version instanceof Integer resolved)) {
-            throw unreadable(String.valueOf(document.get("_id")));
-        }
-        return resolved == RESOLVED_TYPES;
-    }
-
-    static String generation(Document envelope, String connectionId) {
-        if (!(envelope.get(GENERATION) instanceof String value)) {
-            throw unreadable(connectionId);
-        }
-        return value;
+        return Integer.valueOf(RESOLVED_TYPES).equals(document.getInteger(MODEL_VERSION));
     }
 
     /**
@@ -535,8 +569,11 @@ public final class MongoSchemaStore implements SchemaStore {
 
     /** Reconstructs a discovery from its envelope and its table documents, or fails coded when unreadable. */
     static DiscoveredSourceModel toDiscovered(Document envelope, List<Document> storedTables) {
-        String id = requiredString(envelope, "_id", String.valueOf(envelope.get("_id")));
-        String connectorId = requiredString(envelope, "connectorId", id);
+        String id = envelope.getString("_id");
+        String connectorId = envelope.getString("connectorId");
+        if (connectorId == null) {
+            throw unreadable(id);
+        }
         long discoveredAt = discoveredAt(envelope, id);
         List<SourceTable> tables = new ArrayList<>();
         for (Document table : storedTables) {
@@ -555,10 +592,16 @@ public final class MongoSchemaStore implements SchemaStore {
     }
 
     static SourceTable toTable(Document table, String id) {
-        String name = requiredString(table, "name", id);
+        String name = table.getString("name");
+        if (name == null) {
+            throw unreadable(id);
+        }
         List<SourceField> fields = new ArrayList<>();
         for (Document field : documentList(table.get("fields"), id)) {
-            String fieldName = requiredString(field, "name", id);
+            String fieldName = field.getString("name");
+            if (fieldName == null) {
+                throw unreadable(id);
+            }
             try {
                 fields.add(field(fieldName, field));
             } catch (IllegalArgumentException | ClassCastException error) {
@@ -567,7 +610,10 @@ public final class MongoSchemaStore implements SchemaStore {
         }
         List<SourceIndex> indexes = new ArrayList<>();
         for (Document index : documentList(table.get("indexes"), id)) {
-            String indexName = requiredString(index, "name", id);
+            String indexName = index.getString("name");
+            if (indexName == null) {
+                throw unreadable(id);
+            }
             indexes.add(new SourceIndex(indexName, stringList(index.get("fields"), id), unique(index, id)));
         }
         var required = new ArrayList<List<String>>();
@@ -641,13 +687,6 @@ public final class MongoSchemaStore implements SchemaStore {
             throw unreadable(id);
         }
         return flag;
-    }
-
-    private static String requiredString(Document document, String field, String id) {
-        if (!(document.get(field) instanceof String value)) {
-            throw unreadable(id);
-        }
-        return value;
     }
 
     private static TapstateException unreadable(String id) {

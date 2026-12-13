@@ -286,13 +286,46 @@ class MongoSchemaStoreIT {
                     .append("generation", 123)
                     .append("connectorId", "mysql")
                     .append("discoveredAt", 1L));
+            collection.insertOne(new Document("_id", "bad-table-conn")
+                    .append("modelVersion", MongoSchemaStore.RESOLVED_TYPES)
+                    .append("generation", "gen-bad-table")
+                    .append("connectorId", "mysql")
+                    .append("discoveredAt", 1L));
+            collection.insertOne(new Document("_id", "bad-table-conn.gen-bad-table.0")
+                    .append("generation", "gen-bad-table")
+                    .append("order", 0)
+                    .append("name", 12345));
             assertThatThrownBy(() -> store.getAll(java.util.Set.of("conn-a", "bad-version-conn")))
                     .isInstanceOf(TapstateException.class)
                     .satisfies(error -> assertThat(((TapstateException) error).code()).isEqualTo(IoError.DOCUMENT_UNREADABLE));
             assertThatThrownBy(() -> store.getAll(java.util.Set.of("conn-a", "bad-gen-conn")))
                     .isInstanceOf(TapstateException.class)
                     .satisfies(error -> assertThat(((TapstateException) error).code()).isEqualTo(IoError.DOCUMENT_UNREADABLE));
+            assertThatThrownBy(() -> store.getAll(java.util.Set.of("conn-a", "bad-table-conn")))
+                    .isInstanceOf(TapstateException.class)
+                    .satisfies(error -> assertThat(((TapstateException) error).code()).isEqualTo(IoError.DOCUMENT_UNREADABLE));
         });
+        try (MongoClient client = MongoClients.create(REPLICA_SET.getReplicaSetUrl())) {
+            var database = client.getDatabase(REPLICA_SET.database("tapstate"));
+            String ciCollection = "source_schemas_ci";
+            database.getCollection(ciCollection).drop();
+            database.createCollection(ciCollection, new com.mongodb.client.model.CreateCollectionOptions()
+                    .collation(com.mongodb.client.model.Collation.builder()
+                            .locale("en")
+                            .collationStrength(com.mongodb.client.model.CollationStrength.SECONDARY)
+                            .build()));
+            var ciStore = new MongoSchemaStore(database.getCollection(ciCollection));
+            var upper = new DiscoveredSourceModel("ORDERS", "mysql", 1L, ordersModel());
+            var exact = new DiscoveredSourceModel("other", "postgres", 2L, ordersModel());
+            ciStore.save(upper);
+            ciStore.save(exact);
+
+            var expectedOrders = ciStore.get("orders").orElseThrow();
+            var ciBatch = ciStore.getAll(java.util.Set.of("orders", "other", "missing"));
+            assertThat(ciBatch).containsOnlyKeys("orders", "other")
+                    .containsEntry("orders", expectedOrders)
+                    .containsEntry("other", exact);
+        }
     }
 
     /**
