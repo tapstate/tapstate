@@ -227,12 +227,13 @@ final class NativeValidationPdkRows implements NativeValidationFullJob.Plan {
         }
         if(source && mapping.operator()!=null && !mapping.operator().branches().isEmpty()) {
             var branches=new ArrayList<ValidationUnionRows.Input>();
-            branches.add(new ValidationUnionRows.Input(side,keys,rows));
+            branches.add(new ValidationUnionRows.Input(side,keys,rows,saved.unionFilter(mapping.mappingId(), side)));
             try {
                 for(var branch:mapping.operator().branches()){
                     var table=branch.table();
                     var physical=new ValidationKeyBinding("union",branch.read().physicalKey(),Set.of(),ROW);
-                    branches.add(new ValidationUnionRows.Input(table,physical,branch(table,physical,guard)));
+                    var filter = saved.unionFilter(mapping.mappingId(), table);
+                    branches.add(new ValidationUnionRows.Input(table,physical,branch(table,physical,guard,filter != null),filter));
                 }
                 boolean countOnlyIdentity = !full() && declarations.get(index).sync().writeMode() != io.tapstate.core.model.WriteMode.APPEND;
                 var union=new ValidationUnionRows(branches, countOnlyIdentity, ()->{require();guard.run();});
@@ -285,14 +286,14 @@ final class NativeValidationPdkRows implements NativeValidationFullJob.Plan {
         }finally{read.opened();}
     }
 
-    private ValidationRowCursor branch(ValidationTaskSpec.Table table,ValidationKeyBinding key,Runnable guard){
+    private ValidationRowCursor branch(ValidationTaskSpec.Table table,ValidationKeyBinding key,Runnable guard,boolean filtered){
         var source=resource(table);
         var ref=artifact(source);
         var read=admit(rowReadBytes(ref),ValidationTableFailure.Side.SOURCE);
         ValidationReadHandle raw=null;
         try{
             raw=PdkValidationReads.scan(connection(table,source),ref,CanonicalHash.of(source),table.table(),binding(table),
-                    key.components(),full(),()->{require();guard.run();},original.resources().queryExecutor(),
+                    key.components(),full() || filtered,()->{require();guard.run();},original.resources().queryExecutor(),
                     original.resources().decodeExecutor(),2,ROW,PdkValidationReads.POSTGRES_NATIVE_FIELDS,true);
             var handle=raw;
             read.attach(handle::close,handle.workersExited(),handle.rowsReleased(),PdkValidationReads.cleanupCompleted(handle));

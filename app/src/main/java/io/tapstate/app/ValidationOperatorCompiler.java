@@ -60,7 +60,8 @@ final class ValidationOperatorCompiler {
             var join=scope.join(draft.mappingId());
             var aliases=join==null?null:ValidationSelectedDeclarations.physicalAliases(output,
                     ValidationSelectedDeclarations.singleOperator(output).orElseThrow(),selected.artifacts()).orElseThrow();
-            boolean union=ValidationSelectedDeclarations.singleOperator(output).map(step->step.body() instanceof TransformBody.Union).orElse(false);
+            boolean union=ValidationSelectedDeclarations.terminalUnion(output).isPresent();
+            if (union) ValidationOperatorProgram.unionFilters(output);
             boolean linear=nest==null && join==null && !union;
             if (union && (output.routes().size()<2
                     || output.routes().size()>4 || inputs.size()!=output.routes().size()+1))return null;
@@ -116,7 +117,7 @@ final class ValidationOperatorCompiler {
                 }
             }
             boolean preservesRoots = aggregate==null && !replay && output.steps().values().stream().noneMatch(step -> step.body() instanceof TransformBody.Filter);
-            if(union)preservesRoots=output.sync().writeMode()==WriteMode.APPEND;
+            if(union)preservesRoots=preservesRoots && output.sync().writeMode()==WriteMode.APPEND;
             if (join!=null) {
                 var fact=join.factSource();
                 if (scope.relations(draft.mappingId()).relations().stream().anyMatch(rel->!fact.declared().equals(rel.parentAlias()))) return null;

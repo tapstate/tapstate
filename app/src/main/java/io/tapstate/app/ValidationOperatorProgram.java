@@ -63,8 +63,16 @@ final class ValidationOperatorProgram {
         if(output.output().kind()==ValidationDeclarations.OutputKind.VIEW && output.steps().isEmpty())
             return List.of(new ValidationOperatorBinding.Rule(output.output().id(),"view","view-v1",CanonicalHash.ofText(definition+"/"+output.output().id())));
         var single=ValidationSelectedDeclarations.singleOperator(output).orElse(null);
-        if (single!=null && single.body() instanceof TransformBody.Union)
-            return List.of(new ValidationOperatorBinding.Rule(single.id(),"union","union-v1",CanonicalHash.ofText(definition+"/"+single.id())));
+        var union = ValidationSelectedDeclarations.terminalUnion(output);
+        if (union.isPresent()) {
+            var steps = new LinkedHashMap<String,Step.Inline>();
+            for (var route : output.routes()) for (var step : route.steps())
+                if (step.body() instanceof TransformBody.Filter) steps.put(step.id(), step);
+            steps.put(union.get().id(), union.get());
+            return steps.values().stream().map(step -> new ValidationOperatorBinding.Rule(step.id(), step.body().type(),
+                    step.body() instanceof TransformBody.Union ? "union-v1" : "linear-v1",
+                    CanonicalHash.ofText(definition + "/" + step.id()))).toList();
+        }
         if (single!=null && single.body() instanceof TransformBody.Join)
             return List.of(new ValidationOperatorBinding.Rule(single.id(),"join","join-v1",CanonicalHash.ofText(definition+"/"+single.id())));
         var nest = ValidationSelectedDeclarations.nestRoute(output);
@@ -99,6 +107,16 @@ final class ValidationOperatorProgram {
         return List.copyOf(result);
     }
 
+    static Map<List<String>, ValidationLinearRules> unionFilters(ValidationDeclarations.Inspection output) {
+        var filters = new HashMap<List<String>, ValidationLinearRules>();
+        for (var route : output.routes()) {
+            if (route.steps().size() == 1) continue;
+            var prefix = route.steps().subList(0, route.steps().size() - 1);
+            filters.put(List.of(route.source(), route.table()), ValidationLinearRules.compile(output.output().id(), prefix, LIMITS));
+        }
+        return Map.copyOf(filters);
+    }
+
     static Map<String,ValidationLinearRules> compile(ValidationSavedDeclarations saved, Map<String,ConnectorRef> artifacts) {
         var programs = new HashMap<String,ValidationLinearRules>();
         var task = saved.original().task().comparison();
@@ -129,8 +147,16 @@ final class ValidationOperatorProgram {
             requireSide(mapping.target(), binding.target(), artifacts);
             if (ValidationReplay.needed(output) || saved.aggregates.containsKey(mapping.mappingId())) continue;
             if (!binding.branches().isEmpty()) {
-                if (!(ValidationSelectedDeclarations.singleOperator(output).orElseThrow().body() instanceof TransformBody.Union))
-                    throw invalid("unionShape");
+                if (ValidationSelectedDeclarations.terminalUnion(output).isEmpty()) throw invalid("unionShape");
+                var filters = unionFilters(output);
+                if (!filters.isEmpty()) {
+                    if (binding.source().strategy() != ORDERED_SCAN || binding.branches().stream()
+                            .anyMatch(branch -> branch.read().strategy() != ORDERED_SCAN)) throw invalid("unionScan");
+                    for (var filter : filters.values()) retained += filter.retainedBytes();
+                    if (retained > 2L * 1024 * 1024) throw new TapstateException(ValidationError.VALUE_LIMIT_EXCEEDED,
+                            Map.of("limit", "validation.programs"), null);
+                    saved.unionFilters.put(mapping.mappingId(), filters);
+                }
                 for(var branch:binding.branches()) requireSide(branch.table(),branch.read(),artifacts);
                 continue;
             }

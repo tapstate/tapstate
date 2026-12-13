@@ -8,7 +8,12 @@ import java.util.*;
 
 /** One paid lookahead per branch. Ties are never resolved by choosing a last writer. */
 final class ValidationUnionRows implements ValidationRowCursor {
-    record Input(ValidationTaskSpec.Table table,ValidationKeyBinding key,ValidationRowCursor cursor) {}
+    record Input(ValidationTaskSpec.Table table, ValidationKeyBinding key, ValidationRowCursor cursor,
+                 ValidationLinearRules filter) {
+        Input(ValidationTaskSpec.Table table, ValidationKeyBinding key, ValidationRowCursor cursor) {
+            this(table, key, cursor, null);
+        }
+    }
     private final List<Input> inputs;
     private final PriorityQueue<Head> heads=new PriorityQueue<>(Comparator.comparing(Head::key));
     private final Runnable guard;
@@ -39,14 +44,27 @@ final class ValidationUnionRows implements ValidationRowCursor {
     ValidationOrderedGroups.Key key(){return current;}
 
     private void advance(Input input,ValidationKey prior,long ordinal) {
-        guard.run();
-        var delivered=input.cursor().next();
-        if(delivered.isEmpty()) return;
-        try(var row=delivered.orElseThrow()) {
-            if(row.ordinal()!=ordinal || !(input.key().read(row.values()) instanceof ValidationKeyBinding.Bound bound)
-                    || prior!=null && prior.compareTo(bound.key())>=0)
-                throw new TapstateException(ValidationError.READ_PROTOCOL_VIOLATION,Map.of("table",input.table().table()),null);
-            heads.add(new Head(input,bound.key(),row.values(),ordinal));
+        while (true) {
+            guard.run();
+            var delivered = input.cursor().next();
+            if (delivered.isEmpty()) return;
+            try (var row = delivered.orElseThrow()) {
+                if (row.ordinal() != ordinal || !(input.key().read(row.values()) instanceof ValidationKeyBinding.Bound bound)
+                        || prior != null && prior.compareTo(bound.key()) >= 0)
+                    throw new TapstateException(ValidationError.READ_PROTOCOL_VIOLATION, Map.of("table", input.table().table()), null);
+                if (input.filter() != null) {
+                    var result = input.filter().evaluate(row.values(), guard);
+                    if (result.problem() != null)
+                        throw new TapstateException(ValidationError.READ_FAILED, Map.of("table", input.table().table()), null);
+                    if (result.disposition() == ValidationRelationRows.Disposition.EXCLUDED) {
+                        prior = bound.key();
+                        ordinal = ValidationOperatorScan.add(ordinal, 1);
+                        continue;
+                    }
+                }
+                heads.add(new Head(input, bound.key(), row.values(), ordinal));
+                return;
+            }
         }
     }
 

@@ -168,6 +168,24 @@ final class ValidationSelectedDeclarations {
         return Optional.of(inputs);
     }
 
+    /** Each physical branch has a unique route and can filter rows before the terminal Union. */
+    static Optional<Step.Inline> terminalUnion(ValidationDeclarations.Inspection output) {
+        if (output.sync() == null || !output.pending().isEmpty() || output.routes().size() < 2
+                || output.routes().size() > 4) return Optional.empty();
+        var sources = new HashSet<List<String>>();
+        Step.Inline union = null;
+        for (var route : output.routes()) {
+            var steps = route.steps();
+            if (route.table() == null || !sources.add(List.of(route.source(), route.table())) || steps.isEmpty()
+                    || !(steps.getLast().body() instanceof TransformBody.Union)
+                    || union != null && !union.id().equals(steps.getLast().id())) return Optional.empty();
+            for (var prefix : steps.subList(0, steps.size() - 1))
+                if (!(prefix.body() instanceof TransformBody.Filter)) return Optional.empty();
+            union = steps.getLast();
+        }
+        return Optional.ofNullable(union);
+    }
+
     static Optional<Step.Inline> singleOperator(ValidationDeclarations.Inspection output) {
         if(output.view()!=null||!output.pending().isEmpty()||output.steps().size()!=1)return Optional.empty();
         return output.steps().values().stream().findFirst();

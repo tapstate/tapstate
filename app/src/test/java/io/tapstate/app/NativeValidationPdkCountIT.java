@@ -150,6 +150,13 @@ class NativeValidationPdkCountIT {
         verifyOperators(method,false,"REPLAY");
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.EnumSource(value=ValidationMethod.class, names={"COUNT","UNIQUE_KEY","FULL_COLUMN"})
+    @Timeout(180)
+    void isolatedUnionFiltersOnlyItsSecondBranchBeforeKeyGrouping(ValidationMethod method) throws Exception {
+        verifyOperators(method, false, method == ValidationMethod.FULL_COLUMN ? "UNION_FILTER_FULL" : "UNION_FILTER");
+    }
+
     @Test @Timeout(180)
     void isolatedUnionFullColumnChecksDisjointRowsWithoutChoosingAnUpsertWinner() throws Exception {
         verifyOperators(ValidationMethod.FULL_COLUMN, false, "UNION_FULL");
@@ -332,8 +339,9 @@ class NativeValidationPdkCountIT {
         boolean renameExpand = "EXPAND_RENAME".equals(join);
         boolean expand = renameExpand || "EXPAND".equals(join);
         boolean left="LEFT".equals(join);
-        boolean fullUnion = "UNION_FULL".equals(join);
-        boolean union = fullUnion || "UNION".equals(join);
+        boolean filteredUnion = "UNION_FILTER".equals(join) || "UNION_FILTER_FULL".equals(join);
+        boolean fullUnion = "UNION_FULL".equals(join) || "UNION_FILTER_FULL".equals(join);
+        boolean union = filteredUnion || fullUnion || "UNION".equals(join);
         boolean aggregate="AGGREGATE".equals(join);
         boolean replay="REPLAY".equals(join) || aggregate;
         var artifact = artifact("mongodb");
@@ -369,9 +377,19 @@ class NativeValidationPdkCountIT {
                 f.raw.getDatabase(sourceDb).getCollection("items").insertMany(List.of(
                         new Document("_id", 2L).append("amount", 21L), new Document("_id", 3L),
                         new Document("_id", 4L).append("amount", 40L)));
+                if (filteredUnion) {
+                    var items = f.raw.getDatabase(sourceDb).getCollection("items");
+                    items.updateOne(new Document("_id", 3L), new Document("$set", new Document("amount", 30L)));
+                    items.insertOne(new Document("_id", 5L).append("amount", 50L));
+                }
             } else if (union) {
                 sourceRows.insertMany(List.of(new Document("_id",1L),new Document("_id",2L)));
                 f.raw.getDatabase(sourceDb).getCollection("items").insertMany(List.of(new Document("_id",2L),new Document("_id",3L)));
+                if (filteredUnion) {
+                    var items = f.raw.getDatabase(sourceDb).getCollection("items");
+                    items.updateMany(new Document(), new Document("$set", new Document("active", true)));
+                    items.insertOne(new Document("_id", 5L).append("active", false));
+                }
             } else if (join!=null) {
                 sourceRows.insertMany(List.of(new Document("_id",1L).append("item_id",11L),new Document("_id",2L).append("item_id",12L)));
                 f.raw.getDatabase(sourceDb).getCollection("items").insertOne(new Document("_id",11L).append("amount",349L));
@@ -602,7 +620,16 @@ class NativeValidationPdkCountIT {
                       - { id: price, from: input.orders, type: map, fields: { price: '=after.amount + 1' } }
                       - { id: scripted, from: price, type: js, script: 'function process(r,ctx){r.after.flag=1;ctx.emit(r);return null;}' }
                     serve: { from: scripted, sync: [{ id: out, source: dest }] }
-                    """ : union ? """
+                    """ : filteredUnion ? """
+                    version: tapstate/v1
+                    kind: pipeline
+                    id: flow
+                    source: input
+                    transforms:
+                      - { id: eligible, type: filter, from: input.items, expr: '%s' }
+                      - { id: merged, type: union, from: [input.orders, eligible] }
+                    serve: { from: merged, sync: [{ id: out, source: dest, rename: { map: { items: orders } } }] }
+                    """.formatted(fullUnion ? "after.amount < 50" : "after.active == true") : union ? """
                     version: tapstate/v1
                     kind: pipeline
                     id: flow

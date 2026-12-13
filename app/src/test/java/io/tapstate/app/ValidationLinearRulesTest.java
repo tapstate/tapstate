@@ -447,6 +447,35 @@ class ValidationLinearRulesTest {
     }
 
     @Test
+    void unionChecksPhysicalOrderEvenForExcludedRowsAndClosesEveryDeliveredRow() {
+        var filter = ValidationLinearRules.compile("out", List.of(io.tapstate.core.model.Step.inline(
+                "eligible", io.tapstate.core.model.FromClause.list(io.tapstate.core.model.FromRef.literal("src.orders")),
+                new io.tapstate.core.model.TransformBody.Filter("after.score >= 80"), null)), LIMITS);
+        var table = new ValidationTaskSpec.Table("src","src",null,null,"orders","model","codec");
+        var keys = binding(List.of("id"));
+        var excluded = row(Map.of("id", 7L, "score", 70L));
+        var included = row(Map.of("id", 8L, "score", 80L));
+        var cursor = new Cursor(List.of(excluded, included));
+        var branch = new ValidationUnionRows.Input(table, keys, cursor, filter);
+        assertThat(ValidationUnionRows.count(List.of(branch), io.tapstate.core.model.WriteMode.APPEND, () -> {})).isOne();
+        assertThat(cursor.closedRows).isEqualTo(2);
+        assertThat(cursor.closed).isTrue();
+        var duplicate = new Cursor(List.of(excluded, excluded));
+        var invalid = new ValidationUnionRows.Input(table, keys, duplicate, filter);
+        assertThatThrownBy(() -> ValidationUnionRows.count(List.of(invalid), io.tapstate.core.model.WriteMode.APPEND, () -> {}))
+                .isInstanceOfSatisfying(TapstateException.class, error ->
+                        assertThat(error.code()).isEqualTo(ValidationError.READ_PROTOCOL_VIOLATION));
+        assertThat(duplicate.closedRows).isEqualTo(2);
+        assertThat(duplicate.closed).isTrue();
+        var missing = new Cursor(List.of(row(Map.of("id", 7L))));
+        var unknown = new ValidationUnionRows.Input(table, keys, missing, filter);
+        assertThatThrownBy(() -> ValidationUnionRows.count(List.of(unknown), io.tapstate.core.model.WriteMode.APPEND, () -> {}))
+                .isInstanceOfSatisfying(TapstateException.class, error -> assertThat(error.code()).isEqualTo(ValidationError.READ_FAILED));
+        assertThat(missing.closedRows).isOne();
+        assertThat(missing.closed).isTrue();
+    }
+
+    @Test
     void scanUnionRespectsAppendAndUpsertForTheSameOverlappingBranches() {
         for(var mode:io.tapstate.core.model.WriteMode.values()){
             var branches=List.of("orders","history").stream().map(table -> new ValidationUnionRows.Input(
