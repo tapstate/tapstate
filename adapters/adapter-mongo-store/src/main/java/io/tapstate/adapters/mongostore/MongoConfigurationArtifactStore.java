@@ -37,6 +37,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -1278,17 +1279,21 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
         var resources = new ArrayList<Resource>(requested.size());
         var exactIds = new HashSet<String>(requested.size());
         Optional<String> managed = Optional.empty();
+        Set<String> occupiedOthers = null;
         for (List<String> chunk : chunkIds(requested)) {
-            var inventory = readInventoryChunk(session, kind, chunk, verifyUntypedLookup);
+            var inventory = readInventoryChunk(session, kind, chunk);
             resources.addAll(inventory.resources());
-            exactIds.addAll(inventory.exactLookupIds());
+            var chunkExact = inventory.exactLookupIds();
+            if (verifyUntypedLookup && !chunkExact.isEmpty()) {
+                if (occupiedOthers == null) occupiedOthers = occupiedOtherKinds(session, kind);
+                if (!anotherKindMatches(session, occupiedOthers, chunkExact)) exactIds.addAll(chunkExact);
+            }
             if (managed.isEmpty()) managed = inventory.managedDefaultSourceId();
         }
         return new ReadableInventory(resources, Optional.empty(), managed, exactIds);
     }
 
-    private ReadableInventory readInventoryChunk(ClientSession session, String kind, List<String> chunk,
-            boolean verifyUntypedLookup) {
+    private ReadableInventory readInventoryChunk(ClientSession session, String kind, List<String> chunk) {
         var requested = Set.copyOf(chunk);
         var resources = new ArrayList<Resource>(chunk.size());
         var exactIds = new HashSet<String>(chunk.size());
@@ -1314,18 +1319,44 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
                 resources.add(decoded);
             }
         }
-        if (!verifyUntypedLookup || aliasMatched || !exactIds.isEmpty() && anotherKindMatches(session, kind, exactIds)) {
-            exactIds.clear();
-        }
+        if (aliasMatched) exactIds.clear();
         return new ReadableInventory(resources, Optional.empty(), managed, exactIds);
     }
 
-    private boolean anotherKindMatches(ClientSession session, String kind, Set<String> ids) {
-        // Each collection evaluates IDs with its own collation inside the captured snapshot.
-        var filter = new Document("_id", new Document("$in", List.copyOf(ids)));
+    private Set<String> occupiedOtherKinds(ClientSession session, String kind) {
+        if (!MongoBindingReadFacts.supported(client)) return otherKinds(kind);
+        var stages = new ArrayList<Document>();
+        stages.add(new Document(LIMIT_STAGE, 1));
+        stages.add(new Document(PROJECT_STAGE, new Document("_id", 0).append("present", new Document("$literal", true))));
+        stages.add(new Document("$facet", new Document("probe", List.of(new Document(LIMIT_STAGE, 1)))));
+        for (var entry : collections.entrySet()) {
+            if (!entry.getKey().equals(kind)) stages.add(MongoBindingReadFacts.occupancy(entry.getValue()));
+        }
+        var envelope = collection(kind).aggregate(session, stages).first();
+        if (envelope == null) return otherKinds(kind);
+        var occupied = new LinkedHashSet<String>();
         for (var entry : collections.entrySet()) {
             if (entry.getKey().equals(kind)) continue;
-            if (entry.getValue().find(session, filter).projection(new Document("_id", 1)).first() != null) return true;
+            var rows = envelope.getList(entry.getValue().getNamespace().getCollectionName(), Document.class);
+            if (rows == null || !rows.isEmpty()) occupied.add(entry.getKey());
+        }
+        return occupied;
+    }
+
+    private Set<String> otherKinds(String kind) {
+        var others = new LinkedHashSet<String>();
+        for (String candidate : collections.keySet()) {
+            if (!candidate.equals(kind)) others.add(candidate);
+        }
+        return others;
+    }
+
+    private boolean anotherKindMatches(ClientSession session, Set<String> occupiedOthers, Set<String> ids) {
+        // Each populated collection evaluates IDs with its own collation inside the captured snapshot.
+        if (occupiedOthers.isEmpty()) return false;
+        var filter = new Document("_id", new Document("$in", List.copyOf(ids)));
+        for (String other : occupiedOthers) {
+            if (collection(other).find(session, filter).projection(new Document("_id", 1)).first() != null) return true;
         }
         return false;
     }

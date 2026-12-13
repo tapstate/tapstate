@@ -435,6 +435,13 @@ class PipelineOutputNamesTest {
         var parser = new DslParser();
         store.artifacts().save(parser.parse("""
                 version: tapstate/v1
+                kind: source
+                id: broken-schema-src
+                connector: mongodb
+                tables: [orders]
+                """));
+        store.artifacts().save(parser.parse("""
+                version: tapstate/v1
                 kind: pipeline
                 id: p-healthy
                 source: src
@@ -445,37 +452,68 @@ class PipelineOutputNamesTest {
         store.artifacts().save(parser.parse("""
                 version: tapstate/v1
                 kind: pipeline
-                id: p-broken-view
-                source: src
-                view: {id: view, use: broken-view, from: src}
+                id: p-broken-schema
+                source: broken-schema-src
+                serve:
+                  from: broken-schema-src
+                  sync: [{id: sink, source: target}]
                 """));
-        var artifacts = mock(ArtifactStore.class, delegatesTo(store.artifacts()));
-        var viewFailure = new TapstateException(IoError.DOCUMENT_UNREADABLE, Map.of("id", "broken-view"), null);
-        doThrow(viewFailure).when(artifacts).readableInventory("view", Set.of("broken-view"));
-        doThrow(viewFailure).when(artifacts).get("broken-view");
-        var schemas = mock(SchemaStore.class, delegatesTo(store.schemas()));
-        doThrow(new TapstateException(IoError.DOCUMENT_UNREADABLE, Map.of("id", "src"), null))
-                .when(schemas).getAll(Set.of("src"));
-        var wrappedStore = mock(StorePort.class, delegatesTo(store));
-        doReturn(schemas).when(wrappedStore).schemas();
-        var service = new PipelineViewService(new ArtifactQueryService(artifacts),
-                new PipelineRepresentation(), null, new StoreBackedPipelineOutputNames(wrappedStore, false));
-        var hosted = new io.tapstate.hostedmcp.HostedMcpOperations(
-                null, service, null, new AuditGate(record -> { }, java.time.Clock.systemUTC()),
-                java.time.Clock.systemUTC());
         var req = new io.tapstate.hostedmcp.HostedMcpCredentialVerifier.VerifiedRequest(
                 "user", "org", "cluster", "call-1", Set.of("workload:read"),
                 java.time.Instant.now().plusSeconds(60));
 
-        var response = (Map<String, Object>) hosted.execute(req, ControlOperations.PIPELINE_LIST, Map.of("offset", 0, "limit", 10));
-        var items = (List<Map<String, Object>>) response.get("items");
-        assertThat(items).hasSize(2);
-        assertThat(items).extracting(item -> item.get("id")).containsExactly("p-broken-view", "p-healthy");
-        assertThat(items).allSatisfy(item -> assertThat((String) item.get("contentHash")).isNotBlank());
+        // 1. Successful artifact prefetch with batched SchemaStore.getAll failure isolates the schema error.
+        var schemas = mock(SchemaStore.class, delegatesTo(store.schemas()));
+        var schemaIds = Set.of("src", "broken-schema-src");
+        var schemaFailure = new TapstateException(IoError.DOCUMENT_UNREADABLE, Map.of("id", "broken-schema-src"), null);
+        doThrow(schemaFailure).when(schemas).getAll(schemaIds);
+        doThrow(schemaFailure).when(schemas).get("broken-schema-src");
+        var schemaWrappedStore = mock(StorePort.class, delegatesTo(store));
+        doReturn(schemas).when(schemaWrappedStore).schemas();
+        var schemaHosted = new io.tapstate.hostedmcp.HostedMcpOperations(
+                null,
+                new PipelineViewService(new ArtifactQueryService(store.artifacts()),
+                        new PipelineRepresentation(), null, new StoreBackedPipelineOutputNames(schemaWrappedStore, false)),
+                null,
+                new AuditGate(record -> { }, java.time.Clock.systemUTC()),
+                java.time.Clock.systemUTC());
+        var schemaResponse = (Map<String, Object>) schemaHosted.execute(
+                req, ControlOperations.PIPELINE_LIST, Map.of("offset", 0, "limit", 10));
+        var schemaItems = (List<Map<String, Object>>) schemaResponse.get("items");
+        assertThat(schemaItems).extracting(item -> item.get("id")).containsExactly("p-broken-schema", "p-healthy");
+        assertThat(schemaItems).allSatisfy(item -> assertThat((String) item.get("contentHash")).isNotBlank());
+        verify(schemas).getAll(schemaIds);
 
+        // 2. Reusable-view preload failure stays isolated on its row and keeps pipeline_list healthy.
+        store.artifacts().save(parser.parse("""
+                version: tapstate/v1
+                kind: pipeline
+                id: p-broken-view
+                source: src
+                view: {id: view, use: broken-view, from: src}
+                """));
+        var viewArtifacts = mock(ArtifactStore.class, delegatesTo(store.artifacts()));
+        var viewFailure = new TapstateException(IoError.DOCUMENT_UNREADABLE, Map.of("id", "broken-view"), null);
+        doThrow(viewFailure).when(viewArtifacts).readableInventory("view", Set.of("broken-view"));
+        doThrow(viewFailure).when(viewArtifacts).get("broken-view");
+        var viewHosted = new io.tapstate.hostedmcp.HostedMcpOperations(
+                null,
+                new PipelineViewService(new ArtifactQueryService(viewArtifacts),
+                        new PipelineRepresentation(), null, new StoreBackedPipelineOutputNames(store, false)),
+                null,
+                new AuditGate(record -> { }, java.time.Clock.systemUTC()),
+                java.time.Clock.systemUTC());
+        var viewResponse = (Map<String, Object>) viewHosted.execute(
+                req, ControlOperations.PIPELINE_LIST, Map.of("offset", 0, "limit", 10));
+        var viewItems = (List<Map<String, Object>>) viewResponse.get("items");
+        assertThat(viewItems).extracting(item -> item.get("id"))
+                .containsExactly("p-broken-schema", "p-broken-view", "p-healthy");
+        assertThat(viewItems).allSatisfy(item -> assertThat((String) item.get("contentHash")).isNotBlank());
+
+        // 3. Unreadable declared input source still propagates DOCUMENT_UNREADABLE.
         var unreadableSourceArtifacts = mock(ArtifactStore.class, delegatesTo(store.artifacts()));
         var sourceFailure = new TapstateException(IoError.DOCUMENT_UNREADABLE, Map.of("id", "src"), null);
-        doThrow(sourceFailure).when(unreadableSourceArtifacts).readableInventory("source", Set.of("src"));
+        doThrow(sourceFailure).when(unreadableSourceArtifacts).readableInventory("source", Set.of("src", "broken-schema-src"));
         doThrow(sourceFailure).when(unreadableSourceArtifacts).readableInventory("source", "src");
         var failingHosted = new io.tapstate.hostedmcp.HostedMcpOperations(
                 null,

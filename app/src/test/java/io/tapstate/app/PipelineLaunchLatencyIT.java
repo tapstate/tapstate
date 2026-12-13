@@ -189,13 +189,27 @@ class PipelineLaunchLatencyIT {
                 // Warm up once so steady-state request measurements exclude first-request initialization.
                 request(http, origin, cookie, "GET", "/api/pipelines:artifacts?limit=1&offset=0", null, 200);
 
-                var singleCount = new java.util.concurrent.atomic.AtomicLong();
-                var small = request(http, origin, cookie, "GET", "/api/pipelines:artifacts?limit=1&offset=0", null, 200,
-                        reading -> singleCount.set(((Number) ((Map<?, ?>) reading.get("mongo")).get("started")).longValue()));
-                assertThat((List<?>) small.get("items")).hasSize(1);
-
                 String sourcesCol = io.tapstate.adapters.mongostore.SystemCollections.SOURCES.collectionName();
                 String schemasCol = io.tapstate.adapters.mongostore.SystemCollections.CACHE_SOURCE_SCHEMAS.collectionName();
+                String transformsCol = io.tapstate.adapters.mongostore.SystemCollections.TRANSFORM_DEFINITIONS.collectionName();
+                String viewsCol = io.tapstate.adapters.mongostore.SystemCollections.VIEW_DEFINITIONS.collectionName();
+                String servesCol = io.tapstate.adapters.mongostore.SystemCollections.SERVE_DEFINITIONS.collectionName();
+
+                // Singleton sync page must preserve the occupancy optimization and skip empty namespaces.
+                var singleCount = new java.util.concurrent.atomic.AtomicLong();
+                var small = request(http, origin, cookie, "GET", "/api/pipelines:artifacts?limit=1&offset=0", null, 200, reading -> {
+                    var collections = (Map<?, ?>) reading.get("collections");
+                    long total = ((Number) ((Map<?, ?>) reading.get("mongo")).get("started")).longValue();
+                    singleCount.set(total);
+                    assertThat(collectionCommandCount(collections, sourcesCol)).isLessThanOrEqualTo(2);
+                    assertThat(collectionCommandCount(collections, transformsCol)).isZero();
+                    assertThat(collectionCommandCount(collections, viewsCol)).isZero();
+                    assertThat(collectionCommandCount(collections, servesCol)).isZero();
+                    assertThat(total)
+                            .as("singleton sync page must preserve CONFIG occupancy budget without probing empty namespaces")
+                            .isLessThanOrEqualTo(18);
+                });
+                assertThat((List<?>) small.get("items")).hasSize(1);
 
                 var medium = request(http, origin, cookie, "GET", "/api/pipelines:artifacts?limit=12&offset=0", null, 200, reading -> {
                     var collections = (Map<?, ?>) reading.get("collections");
@@ -208,9 +222,12 @@ class PipelineLaunchLatencyIT {
                     assertThat(schemaCommands)
                             .as("CACHE source_schemas reads must stay O(1) across %d distinct sources", smallPageCount)
                             .isLessThanOrEqualTo(2);
+                    assertThat(collectionCommandCount(collections, transformsCol)).isZero();
+                    assertThat(collectionCommandCount(collections, viewsCol)).isZero();
+                    assertThat(collectionCommandCount(collections, servesCol)).isZero();
                     assertThat(totalCommands)
                             .as("total Mongo commands for a %d-distinct-source page must stay bounded", smallPageCount)
-                            .isLessThanOrEqualTo(20);
+                            .isLessThanOrEqualTo(18);
                     assertThat(totalCommands - singleCount.get())
                             .as("growing from 1 to %d distinct sources must not scale command count linearly", smallPageCount)
                             .isLessThanOrEqualTo(2);
@@ -235,23 +252,27 @@ class PipelineLaunchLatencyIT {
                     fullSourceRows.set(sourceRows);
                     fullSchemaRows.set(schemaRows);
                     assertThat(sourceCommands)
-                            .as("CONFIG sources reads for %d distinct sources must stay within %d chunks",
+                            .as("CONFIG sources reads for %d distinct sources must stay within %d chunks + 1 occupancy probe",
                                     distinctCount, expectedSourceChunks)
-                            .isLessThanOrEqualTo(expectedSourceChunks);
+                            .isLessThanOrEqualTo(expectedSourceChunks + 1);
                     assertThat(schemaCommands)
                             .as("CACHE source_schemas reads for %d distinct sources must stay within %d chunked finds",
                                     distinctCount, expectedSchemaReads)
                             .isLessThanOrEqualTo(expectedSchemaReads);
+                    assertThat(collectionCommandCount(collections, transformsCol)).isZero();
+                    assertThat(collectionCommandCount(collections, viewsCol)).isZero();
+                    assertThat(collectionCommandCount(collections, servesCol)).isZero();
                     assertThat(sourceRows)
-                            .as("MongoDB sources cursor rows returned must equal the %d page sources", distinctCount)
-                            .isEqualTo(distinctCount);
+                            .as("MongoDB sources cursor rows returned must equal %d page sources (+ 1 occupancy envelope)",
+                                    distinctCount)
+                            .isBetween(distinctCount, distinctCount + 1);
                     assertThat(schemaRows)
                             .as("MongoDB source_schemas cursor rows returned must equal %d envelopes + %d table rows",
                                     distinctCount, distinctCount)
                             .isEqualTo(distinctCount * 2);
                     assertThat(totalCommands)
                             .as("total Mongo commands for a %d-distinct-source full page must stay chunk-bounded", distinctCount)
-                            .isLessThanOrEqualTo(50);
+                            .isLessThanOrEqualTo(40);
                 });
                 assertThat((List<?>) full.get("items")).hasSize(distinctCount);
                 String fullJson = JsonWriter.write(full);
@@ -281,7 +302,7 @@ class PipelineLaunchLatencyIT {
                     int schemaRowsAfter = cursorRowCount(cursorRows, schemasCol);
                     System.out.println("ARTIFACTS_AFTER_UNRELATED_GROWTH totalCommands=" + totalCommands
                             + " mongoSourceRows=" + sourceRowsAfter + " mongoSchemaRows=" + schemaRowsAfter);
-                    assertThat(collectionCommandCount(collections, sourcesCol)).isLessThanOrEqualTo(expectedSourceChunks);
+                    assertThat(collectionCommandCount(collections, sourcesCol)).isLessThanOrEqualTo(expectedSourceChunks + 1);
                     assertThat(collectionCommandCount(collections, schemasCol)).isLessThanOrEqualTo(expectedSchemaReads);
                     assertThat(sourceRowsAfter).isEqualTo(fullSourceRows.get());
                     assertThat(schemaRowsAfter).isEqualTo(fullSchemaRows.get());
@@ -294,12 +315,9 @@ class PipelineLaunchLatencyIT {
                     var cursorRows = (Map<?, ?>) reading.get("cursor_rows");
                     assertThat(collectionCommandCount(collections, sourcesCol)).isEqualTo(1);
                     assertThat(collectionCommandCount(collections, schemasCol)).isZero();
-                    assertThat(collectionCommandCount(collections,
-                            io.tapstate.adapters.mongostore.SystemCollections.TRANSFORM_DEFINITIONS.collectionName())).isZero();
-                    assertThat(collectionCommandCount(collections,
-                            io.tapstate.adapters.mongostore.SystemCollections.VIEW_DEFINITIONS.collectionName())).isZero();
-                    assertThat(collectionCommandCount(collections,
-                            io.tapstate.adapters.mongostore.SystemCollections.SERVE_DEFINITIONS.collectionName())).isZero();
+                    assertThat(collectionCommandCount(collections, transformsCol)).isZero();
+                    assertThat(collectionCommandCount(collections, viewsCol)).isZero();
+                    assertThat(collectionCommandCount(collections, servesCol)).isZero();
                     assertThat(cursorRowCount(cursorRows, sourcesCol)).isEqualTo(1);
                 });
                 assertThat((List<?>) inlineViews.get("items")).hasSize(inlineViewCount);
