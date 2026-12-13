@@ -6,8 +6,6 @@ import io.tapstate.core.common.TapstateException;
 import io.tapstate.runtime.engine.StageTimer;
 import io.tapstate.spi.store.IoError;
 import io.tapstate.spi.store.NestReleaseStore;
-import java.io.ByteArrayOutputStream;
-import java.io.ObjectOutputStream;
 import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.List;
@@ -61,9 +59,7 @@ class NestReleaseRecoveryTest {
             });
         }
     }
-    private static NestReleaseStore.PendingKey pending(Object key) throws Exception {
-        var bytes = new ByteArrayOutputStream();
-        try (var out = new ObjectOutputStream(bytes)) { out.writeObject(key); }
-        return new NestReleaseStore.PendingKey(NestStateKeys.nameOf(key),bytes.toByteArray());
+    private static NestReleaseStore.PendingKey pending(Object key) {
+        return new NestReleaseStore.PendingKey(NestStateKeys.nameOf(key), NestStateEncoding.encodeRoute(key));
     }
 }

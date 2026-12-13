@@ -35,6 +35,223 @@ class AQuietNestTableResumesAfterRestartIT {
     }
 
     @Test
+    void oneExplicitClearRebuildsLegacyStateAndResumesTheNewGeneration(@TempDir Path plugins) throws Exception {
+        String uri = SharedMongo.replicaSetUrl("nest_upgrade_input");
+        var input = EndpointAddress.uri(uri);
+        try (var storage = PreparedNativeStore.create(); var mongo = new MongoEndpoints();
+                var documents = new NativeSrsDocuments(storage); var client = MongoClients.create(storage.cacheUri())) {
+            var target = EndpointAddress.uri(storage.masterUri());
+            var cache = client.getDatabase(storage.cacheDatabase());
+            var states = SystemCollections.CACHE_NEST_STATE.on(cache);
+            var progress = SystemCollections.CACHE_NEST_FULL_LOAD_PROGRESS.on(cache);
+            var generations = client.getDatabase(storage.configurationDatabase()).getCollection("operator_generations");
+            var generation = new Document("_id", PIPELINE);
+            var identity = new Document("_id.sourceId", SOURCE).append("_id.table", QUIET);
+            var replicas = SystemCollections.SRS_REPLICA_CONTROL.on(cache);
+            String chain;
+            String consumer;
+            long checkpoint;
+            try (var server = Tiers.IN_PROCESS.launch(storage, plugins)) {
+                var control = new ControlPlane(server.baseUrl());
+                storage.loginAndAwaitBusiness(control);
+                mongo.seed(input, "orders", List.of(Map.of("_id", 101, "id", 101, "note", "before")));
+                mongo.seed(input, QUIET, List.of(Map.of("_id", 42, "id", 42, "order_id", 101, "sku", "one")));
+                control.registerConnector("mongodb", ConnectorJars.bytesFor("mongodb"));
+                var resources = new java.util.LinkedHashMap<>(workspace(uri));
+                resources.compute(SOURCE + ".tap.yml", (file, yaml) -> yaml.replace("isUri: true,", "isUri: true, preImage: true,"));
+                resources.compute(PIPELINE + ".tap.yml", (file, yaml) -> yaml.replace("key: [ id ]", "key: [ _id ]")
+                        .replace("primary_key: id", "primary_key: _id").replace("order_id: id", "order_id: _id")
+                        .replace("srs: true", "srs: true, nodeConfig: { preImage: true }"));
+                control.apply(Map.of(SOURCE + ".tap.yml", resources.get(SOURCE + ".tap.yml")));
+                control.discoverSchema(SOURCE, "mongodb", Map.of("isUri", true, "uri", uri, "preImage", true));
+                control.apply(resources);
+                control.lifecycle(PIPELINE, LifecycleVerb.START);
+                awaitVersion(control, mongo, target, "one");
+                var key = documents.pipelineMembership(PIPELINE, SOURCE).get("_id", Document.class);
+                chain = key.getString("chain");
+                consumer = key.getString("consumer");
+                mongo.update(input, QUIET, Map.of("id", 42), Map.of("sku", "two"));
+                awaitVersion(control, mongo, target, "two");
+                Await.until("the old task to save its child offset", WAIT,
+                        () -> documents.consumerReadSeq(chain, consumer, QUIET) >= 0, () -> control.failure(PIPELINE).toString());
+                control.stop(PIPELINE, false);
+                Await.until("the original run to stop", WAIT,
+                        () -> control.state(PIPELINE).orElse(null) == PipelineState.STOPPED, () -> control.failure(PIPELINE).toString());
+                var held = replicas.find(identity).first();
+                var old = states.find(new Document("state.kind", "root")).first();
+                var oldId = new Document("_id", old.get("_id"));
+                var root = new io.tapstate.runtime.engine.nest.RootAssembly();
+                root.applyRoot(Map.of("_id", 101L, "id", 101L, "note", "legacy"), io.tapstate.core.event.SourceOrder.snapshotRow(1));
+                var bytes = new java.io.ByteArrayOutputStream();
+                try (var stream = new java.io.ObjectOutputStream(bytes)) { stream.writeObject(root); }
+                var legacy = new Document(old).append("formatVersion", 2).append("state", new org.bson.types.Binary(bytes.toByteArray()));
+                assertThat(states.replaceOne(oldId, legacy).getMatchedCount()).isOne();
+                var retained = documents.consumerOffset(chain, consumer);
+                var expected = io.tapstate.spi.store.IoError.PIPELINE_STATE_REBUILD_REQUIRED.code();
+                var checks = control.sourceResponse("GET", "/api/pipelines/" + PIPELINE + "/start-checks", null, null);
+                assertThat(checks.statusCode()).isEqualTo(409);
+                assertThat(checks.body()).contains(expected, PIPELINE, "solution");
+                assertThat(control.startExpectingRefusal(PIPELINE).code()).isEqualTo(expected);
+                assertThat(states.find(oldId).first()).isEqualTo(legacy);
+                assertThat(documents.consumerOffset(chain, consumer)).isEqualTo(retained);
+                assertThat(control.state(PIPELINE)).contains(PipelineState.STOPPED);
+                assertThat(items(mongo, target)).containsExactly("two");
+
+                control.stop(PIPELINE, true);
+                Await.until("the requested clear to publish a new generation", WAIT,
+                        () -> generations.countDocuments(new Document(generation).append("stateGeneration", 2L).append("phase", "ACTIVE")) == 1
+                                && control.state(PIPELINE).orElse(null) == PipelineState.STOPPED,
+                        () -> String.valueOf(generations.find(generation).first()));
+                mongo.update(input, "orders", Map.of("id", 101), Map.of("note", "rebuilt"));
+                mongo.insert(target, VIEW, List.of(Map.of("_id", 99, "id", 99, "note", "obsolete")));
+                var beforeDecision = mongo.documents(target, VIEW);
+                var blocked = control.start(PIPELINE, List.of(), null);
+                assertThat(blocked.status()).isEqualTo(409);
+                assertThat(blocked.findings()).extracting(finding -> finding.get("check")).contains("target-not-empty");
+                assertThat(control.state(PIPELINE)).contains(PipelineState.STOPPED);
+                assertThat(progress.countDocuments(new Document("_id.scope.stateGeneration", 2L))).isZero();
+                assertThat(mongo.documents(target, VIEW)).containsExactlyInAnyOrderElementsOf(beforeDecision);
+                control.startAnswering(PIPELINE, "target-not-empty", "clear");
+                awaitVersion(control, mongo, target, "two");
+                Await.until("the new root to come from the new scan", WAIT,
+                        () -> "rebuilt".equals(onlyRoot(mongo, target).getString("note")),
+                        () -> mongo.documents(target, VIEW).toString());
+                assertThat(replicas.find(identity).first()).containsEntry("generation", held.get("generation"))
+                        .containsEntry("collection", held.get("collection"));
+                assertThat(states.find(new Document("state.kind", "root").append("_id.placement.scope.stateGeneration", 2L)).first())
+                        .containsEntry("formatVersion", 3);
+                mongo.update(input, QUIET, Map.of("id", 42), Map.of("sku", "three"));
+                awaitVersion(control, mongo, target, "three");
+                Await.until("the rebuilt consumer to confirm its new position", WAIT,
+                        () -> documents.consumerReadSeq(chain, consumer, QUIET) >= 1,
+                        () -> control.failure(PIPELINE).toString());
+                checkpoint = documents.consumerReadSeq(chain, consumer, QUIET);
+            }
+            try (var server = Tiers.IN_PROCESS.launch(storage, plugins)) {
+                var control = new ControlPlane(server.baseUrl());
+                storage.loginAndAwaitBusiness(control);
+                Await.until("the rebuilt task to resume", WAIT,
+                        () -> control.state(PIPELINE).orElse(null) == PipelineState.RUNNING, () -> control.failure(PIPELINE).toString());
+                mongo.update(input, QUIET, Map.of("id", 42), Map.of("sku", "four"));
+                awaitVersion(control, mongo, target, "four");
+                Await.until("the cold consumer to advance", WAIT, () -> documents.consumerReadSeq(chain, consumer, QUIET) > checkpoint,
+                        () -> control.failure(PIPELINE).toString());
+                assertThat(onlyRoot(mongo, target)).containsEntry("note", "rebuilt").containsEntry("id", 101L);
+                assertThat(generations.find(generation).first()).containsEntry("stateGeneration", 2L);
+                assertThat(progress.find(new Document("_id.scope.stateGeneration", 2L)).first())
+                        .containsEntry("registered", 1L).containsEntry("settled", 1L);
+            }
+        }
+    }
+
+    private static void awaitVersion(ControlPlane control, MongoEndpoints mongo, EndpointAddress target, String sku) {
+        Await.until("the complete document with " + sku, WAIT, () -> {
+            var snapshots = control.snapshotTables(PIPELINE);
+            return snapshots.size() == 2 && snapshots.values().stream().allMatch(TableSnapshot::landed)
+                    && items(mongo, target).equals(List.of(sku));
+        }, () -> control.failure(PIPELINE) + " " + mongo.documents(target, VIEW));
+    }
+
+    @Test
+    void aRootDeletedDuringAStateGapIsRemovedAfterAProcessCrash(@TempDir Path plugins) throws Exception {
+        try (var db = new org.testcontainers.containers.MongoDBContainer(SharedMongo.IMAGE)
+                .withTmpFs(Map.of("/data/db", "rw,size=1g", "/data/configdb", "rw,size=16m"))
+                .withCommand("--replSet", "docker-rs", "--bind_ip_all", "--setParameter", "enableTestCommands=1")) {
+            db.start();
+            try (var storage = PreparedNativeStore.createOn(db); var mongo = new MongoEndpoints();
+                    var documents = new NativeSrsDocuments(storage); var client = MongoClients.create(storage.cacheUri())) {
+                String uri = db.getReplicaSetUrl("nest_crash_source");
+                var input = EndpointAddress.uri(uri);
+                var target = EndpointAddress.uri(storage.masterUri());
+                var admin = client.getDatabase("admin");
+                var cache = client.getDatabase(storage.cacheDatabase());
+                var batches = SystemCollections.CACHE_NEST_FULL_LOAD_REPLAY.on(cache);
+                var progress = SystemCollections.CACHE_NEST_FULL_LOAD_PROGRESS.on(cache);
+                var states = SystemCollections.CACHE_NEST_STATE.on(cache);
+                var firstBatch = new Document("_id.ordinal", 1L);
+                Document original;
+                String chain;
+                String consumer;
+                try (var first = (RealProcessServer) Tiers.REAL_PROCESS.launch(storage, plugins)) {
+                    var control = new ControlPlane(first.baseUrl());
+                    storage.loginAndAwaitBusiness(control);
+                    mongo.seed(input, "orders", List.of(Map.of("_id", 101, "id", 101, "note", "original")));
+                    mongo.seed(input, QUIET, List.of(Map.of("_id", 42, "id", 42, "order_id", 101, "sku", "one")));
+                    control.registerConnector("mongodb", ConnectorJars.bytesFor("mongodb"));
+                    var resources = new java.util.LinkedHashMap<>(workspace(uri));
+                    resources.compute(PIPELINE + ".tap.yml", (file, yaml) -> yaml.replace("key: [ id ]", "key: [ _id ]")
+                            .replace("primary_key: id", "primary_key: _id").replace("order_id: id", "order_id: _id"));
+                    control.apply(Map.of(SOURCE + ".tap.yml", resources.get(SOURCE + ".tap.yml")));
+                    control.discoverSchema(SOURCE, "mongodb", Map.of("isUri", true, "uri", uri));
+                    control.apply(resources);
+                    var hold = admin.runCommand(new Document("configureFailPoint", "failCommand")
+                            .append("mode", new Document("times", 1))
+                            .append("data", new Document("failCommands", List.of("update"))
+                                    .append("namespace", states.getNamespace().getFullName())
+                                    .append("blockConnection", true).append("blockTimeMS", 25000)));
+                    try {
+                        control.lifecycle(PIPELINE, LifecycleVerb.START);
+                        admin.runCommand(new Document("waitForFailPoint", "failCommand")
+                                .append("timesEntered", hold.get("count", Number.class).longValue() + 1)
+                                .append("maxTimeMS", 45000));
+                        Await.until("the protected document and receipt while the root write is held", Duration.ofSeconds(12),
+                                () -> batches.countDocuments(new Document(firstBatch).append("state", false)
+                                        .append("confirmed.0", new Document("$exists", true))) == 1
+                                        && items(mongo, target).equals(List.of("one")),
+                                () -> control.failure(PIPELINE) + " " + batches.find(firstBatch).first()
+                                        + " target=" + mongo.documents(target, VIEW) + " states=" + states.countDocuments());
+                        original = progress.find().first();
+                        assertThat(original.getLong("settled")).isZero();
+                        assertThat(states.countDocuments(new Document("state.kind", "root"))).isZero();
+                        var membership = documents.pipelineMembership(PIPELINE, SOURCE).get("_id", Document.class);
+                        chain = membership.getString("chain");
+                        consumer = membership.getString("consumer");
+                        assertThat(documents.consumerOffset(chain, consumer).get("progress", Document.class)
+                                .getList("snapshotCompletedTables", String.class)).doesNotContain("orders");
+                        first.kill();
+                    } finally {
+                        admin.runCommand(new Document("configureFailPoint", "failCommand").append("mode", "off"));
+                    }
+                }
+                mongo.delete(input, "orders", Map.of("id", 101));
+                assertThat(mongo.documents(input, "orders")).isEmpty();
+                assertThat(items(mongo, target)).containsExactly("one");
+                assertThat(states.countDocuments(new Document("state.kind", "root"))).as("no late root after process exit").isZero();
+                assertThat(batches.find(firstBatch).first().getBoolean("state")).isFalse();
+                assertThat(progress.find().first()).isEqualTo(original);
+                try (var second = Tiers.REAL_PROCESS.launch(storage, plugins)) {
+                    var control = new ControlPlane(second.baseUrl());
+                    storage.loginAndAwaitBusiness(control);
+                    Await.until("the delete alone to retire the original evidence after cold recovery", WAIT,
+                            () -> mongo.documents(target, VIEW).isEmpty() && batches.countDocuments(firstBatch) == 0
+                                    && documents.largestSequence(chain, "orders") >= 0
+                                    && documents.consumerReadSeq(chain, consumer, "orders") == documents.largestSequence(chain, "orders"),
+                            () -> control.failure(PIPELINE) + " " + progress.find().first()
+                                    + " target=" + mongo.documents(target, VIEW) + " sequence=" + documents.largestSequence(chain, "orders")
+                                    + " offset=" + documents.consumerOffset(chain, consumer));
+                    var delivered = documents.consumerOffset(chain, consumer);
+                    long deletedAt = documents.largestSequence(chain, "orders");
+                    var rootFloor = original.getList("cutoffs", Document.class).stream()
+                            .filter(row -> "orders".equals(row.getString("table"))).findFirst().orElseThrow().getLong("through");
+                    assertThat(deletedAt).isEqualTo(rootFloor + 1);
+                    assertThat(delivered.getList("ringDoneThrough", Document.class))
+                            .filteredOn(row -> "orders".equals(row.getString("table"))).singleElement()
+                            .satisfies(row -> assertThat(row).containsEntry("sequence", deletedAt));
+                    var cursor = delivered.get("progress", Document.class);
+                    assertThat(cursor.getList("snapshotCompletedTables", String.class)).contains("orders", QUIET);
+                    assertThat(cursor.getList("sinkAckedByTable", Document.class))
+                            .filteredOn(row -> "orders".equals(row.getString("table"))).singleElement()
+                            .satisfies(row -> assertThat(row.get("position", Document.class).getLong("sequence")).isGreaterThanOrEqualTo(deletedAt));
+                    var resumed = progress.find().first();
+                    assertThat(resumed).containsEntry("_id", original.get("_id")).containsEntry("cutoffs", original.get("cutoffs"))
+                            .containsEntry("binding", original.get("binding")).containsEntry("settled", 1L);
+                    assertThat(control.state(PIPELINE)).contains(PipelineState.RUNNING);
+                }
+            }
+        }
+    }
+
+    @Test
     void aQuietTablesFirstChangeReachesTheNestAfterServerRestart(@TempDir Path plugins) throws Exception {
         String uri = SharedMongo.replicaSetUrl("quiet_nest_input");
         var input = EndpointAddress.uri(uri);

@@ -327,6 +327,66 @@ class RootStateBatchTest {
         });
     }
 
+    @Test
+    void replacingAReplicaIdentityPreservesThePrivateSlotAndItsDeleteSemanticsOnReplay() throws Exception {
+        withBackedStore((topology, store, cold, counts) -> {
+            var originals = new TestOutbox(16);
+            var outputs = new TestOutbox(16);
+            var baseline = new AssemblerProcessor(topology.assembler(), topology.slots(), new HeapNestStore<>(),
+                    "doc", ReplayFloor.NONE);
+            var reads = new ArrayList<List<Object>>();
+            var physical = new java.util.LinkedHashMap<Object, Map<String, Object>>();
+            var replica = new NestBinding.ReplicaSnapshotRows() {
+                @Override public List<NestTopology.Branch> branches() { return topology.snapshotBranches(); }
+                @Override public List<String> rowKey(int ordinal) { return List.of("policy_id"); }
+                @Override public Optional<List<NestBinding.SnapshotChild>> read(List<Envelope> roots) {
+                    throw new AssertionError("the relationship is already known");
+                }
+                @Override public Map<Object, Map<String, Object>> selected(int ordinal, Map<Object, Map<String, Object>> keys) {
+                    reads.add(keys.values().stream().map(row -> row.get("policy_id")).toList());
+                    var found = new java.util.LinkedHashMap<Object, Map<String, Object>>();
+                    keys.forEach((key, row) -> {
+                        var image = physical.get(row.get("policy_id"));
+                        if (image != null) found.put(key, image);
+                    });
+                    return found;
+                }
+            };
+            var candidate = new AssemblerProcessor(topology.assembler(), topology.slots(), store, "doc", ReplayFloor.NONE)
+                    .withReplicaSnapshotRows(replica);
+            baseline.init(originals, new TestProcessorContext());
+            candidate.init(outputs, new TestProcessorContext());
+            var root = row("customer_id", "A");
+            var initial = Envelope.insert(1, "customer", root, null).withOrder(NestFixtures.at(1));
+            feed(baseline, 0, initial);
+            feed(candidate, 0, initial);
+            var one = row("customer_id", "A", "policy_id", 41L, "policy_no", "slot", "cost", 5);
+            var next = row("customer_id", "A", "policy_id", 42L, "policy_no", "slot", "cost", 7);
+            var other = row("customer_id", "A", "policy_id", 43L, "policy_no", "slot", "cost", 9);
+            var move = Envelope.update(3, "policy", one, next, null).withOrder(NestFixtures.at(3));
+            for (var event : List.of(Envelope.insert(2, "policy", one, null).withOrder(NestFixtures.at(2)),
+                    move, move, Envelope.insert(4, "policy", other, null).withOrder(NestFixtures.at(4)),
+                    Envelope.delete(5, "policy", other, null).withOrder(NestFixtures.at(5)))) {
+                originals.queue(0).clear();
+                outputs.queue(0).clear();
+                if (event.before() != null) physical.remove(event.before().get("policy_id"));
+                if (event.after() != null) physical.put(event.after().get("policy_id"), event.after());
+                feed(baseline, 1, event);
+                feed(candidate, 1, event);
+                assertThat(candidate.completeEdge(1)).isTrue();
+                assertThat(baseline.completeEdge(1)).isTrue();
+                assertThat(outputs.queue(0)).containsExactlyElementsOf(originals.queue(0));
+                var restored = cold.lastCommittedRoot(List.of("A"));
+                reads.clear();
+                RootAssembly.resolveChildren(List.of(restored), topology.assembler().inboundFor(List.of("policies")), replica, null, false);
+                var expected = event.after() == null ? List.of() : List.of(event.after());
+                if (event.after() == null) assertThat(reads).isEmpty();
+                else assertThat(reads).containsExactly(List.of(event.after().get("policy_id")));
+                assertThat(restored.render(topology.slots()).orElseThrow()).isEqualTo(row("customer_id", "A", "policies", expected));
+            }
+        });
+    }
+
     private static Envelope policy(long seq, String root, String id) {
         return Envelope.insert(seq, "policy",
                 row("customer_id", root, "policy_id", id, "policy_no", id), null)

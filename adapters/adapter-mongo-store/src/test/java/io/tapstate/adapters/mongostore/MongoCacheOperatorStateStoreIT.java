@@ -97,6 +97,64 @@ class MongoCacheOperatorStateStoreIT {
         });
     }
 
+    @Test void aLostTargetResponseDuringReplayKeepsBothWritersEvidenceAcrossAnotherTakeover() {
+        withFixture(f -> {
+            var context = new SrsConsumerContext(new SrsConsumerKey("orders-chain", "orders", "source"), 1);
+            var floors = Map.of("orders", 4L, "items", 100L);
+            var pin = new SrsSnapshotPin(7, "seam", Map.of(
+                    "orders", new SrsModelKey("orders-chain", "orders", "cache-a", 1, 2),
+                    "items", new SrsModelKey("orders-chain", "items", "cache-a", 1, 3)));
+            var offset = new ConsumerOffset(context.key().consumerId(), floors, null, List.of(),
+                    "seam", 7, Map.of(), ConsumerProgressKind.SRS);
+            var replicas = Map.of("items", new MongoNestFullLoadStore.Replica(1, 2));
+            var claims = f.domain.workloadClaims(BUSINESS);
+            var batches = SystemCollections.CACHE_NEST_FULL_LOAD_REPLAY.on(f.database);
+            var progress = SystemCollections.CACHE_NEST_FULL_LOAD_PROGRESS.on(f.database);
+            var keys = List.of("A");
+            class Attempt {
+                final MongoNestFullLoadStore store;
+                final SrsConsumerProgress position;
+                Attempt(WorkloadClaim claim, long revision) {
+                    var run = SrsConsumerRun.of(SCOPE, new SrsConsumerMembership(context, revision, false,
+                            floors.keySet(), WorkloadClaimFence.from(claim)));
+                    store = f.domain.nestFullLoad(run, "step", "orders", ACTIVE);
+                    position = new SrsConsumerProgress(context, revision, revision + 1, offset, pin, null, floors);
+                }
+                boolean resume() { return store.pin("binding", position, replicas); }
+            }
+            var first = new Attempt(f.claim, 1);
+            assertThat(first.resume()).isFalse();
+            long pending = first.store.register("view", "id", keys);
+            first.store.dispatch("view", "id", keys);
+            first.store.targetConfirmed("view", "id", keys);
+            var originalId = new Document("_id.ordinal", pending);
+            var original = batches.find(originalId).first();
+            var secondClaim = claims.advanceExecution(f.claim, 1, Set.of(OWNER.nodeId())).orElseThrow();
+            var second = new Attempt(secondClaim, 2);
+            assertThat(second.resume()).isTrue();
+            assertThat(second.store.recoveryKeys("view", "id")).containsExactly("A");
+            long retry = second.store.register("view", "id", keys);
+            second.store.dispatch("view", "id", keys);
+            // The target may already contain A. Neither its presence nor the new state proves a receipt.
+            second.store.stateConfirmed(retry);
+            var retryId = new Document("_id.ordinal", retry);
+            var unconfirmed = batches.find(retryId).first();
+            assertThat(unconfirmed).containsEntry("dispatched", keys).containsEntry("confirmed", List.of());
+            var safe = progress.find().first();
+            assertThat(safe).containsEntry("settled", 0L).containsEntry("registered", retry);
+            var third = new Attempt(claims.advanceExecution(secondClaim, 1, Set.of(OWNER.nodeId())).orElseThrow(), 3);
+            code(() -> first.store.stateConfirmed(pending), IoError.WORKLOAD_CLAIM_FENCED);
+            code(() -> second.store.targetConfirmed("view", "id", keys), IoError.WORKLOAD_CLAIM_FENCED);
+            assertThatThrownBy(third::resume).isInstanceOfSatisfying(TapstateException.class, error -> {
+                assertThat(error.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE);
+                assertThat(error.args()).containsEntry("field", "nest-load-writer");
+            });
+            assertThat(progress.find().first()).isEqualTo(safe);
+            assertThat(batches.find(originalId).first()).isEqualTo(original);
+            assertThat(batches.find(retryId).first()).isEqualTo(unconfirmed);
+        });
+    }
+
     @Test void nestLoadKeepsTheOriginalCutoffAndOnlyRetiresAConfirmedPrefix() {
         withFixture(f -> {
             var context = new SrsConsumerContext(new SrsConsumerKey("orders-chain", "orders", "source"), 1);

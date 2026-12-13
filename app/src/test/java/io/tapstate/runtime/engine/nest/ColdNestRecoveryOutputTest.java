@@ -25,6 +25,10 @@ import java.io.ByteArrayOutputStream;
 import java.io.ObjectInputStream;
 import java.io.ObjectOutputStream;
 import java.io.Serializable;
+import java.nio.charset.StandardCharsets;
+import org.bson.RawBsonDocument;
+import org.bson.json.JsonMode;
+import org.bson.json.JsonWriterSettings;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -73,7 +77,81 @@ class ColdNestRecoveryOutputTest {
     void allInboxGroupingsRecoverTheSameTwoCompleteDocuments(int splitPairs) throws Exception {
         var emissions = recoveredEmissions(splitPairs);
         assertThat(emissions).hasSize(2 + splitPairs);
+        assertThat(recoveredEmissions(splitPairs, true)).containsExactlyElementsOf(emissions);
         RecoveredNestDocuments.assertRecovered(member, materialize(emissions));
+    }
+
+    @Test void coldResolverRetainsWaitingOrderAndTheExactUnconfirmedRelease() {
+        var state = new ResolverState();
+        var childOrder = new SourceOrder(7, 95);
+        var childPosition = new io.tapstate.core.event.ChainPosition(childOrder, "child-95");
+        var path = new ElementRef(List.of("items", "discounts"), 42L, List.of(9L), null);
+        var child = new NestElement(path, Map.of("amount", 7L), childOrder, Map.of("discounts", childPosition));
+        var removal = new NestElement(path, null, new SourceOrder(7, 96), Map.of("discounts",
+                new io.tapstate.core.event.ChainPosition(new SourceOrder(7, 96), "child-96")));
+        state.resolve(child, 10);
+        state.resolve(removal, 11);
+        state.deleteMapping(new SourceOrder(7, 3));
+
+        var waiting = (ResolverState) NestStateEncoding.decode("resolver", persisted(state));
+        assertThat(waiting.deleted()).isTrue();
+        assertThat(waiting.lowestHeldByChain()).containsOnlyKeys("discounts").containsEntry("discounts", childPosition);
+        waiting.resolve(child, 12);
+        assertThat(waiting.declare(101L, new SourceOrder(7, 2))).isEmpty();
+        var parent = new SourceOrder(7, 4);
+        var positions = Map.of("items", new io.tapstate.core.event.ChainPosition(parent, "parent-4"));
+        assertThat(waiting.declare(101L, parent, positions)).containsExactly(child, removal);
+        var deliveries = List.of(new KeyedElement(101L, child, 20), new KeyedElement(101L, removal, 21));
+        waiting.retainRelease(parent, Map.of("items", parent), deliveries, 2);
+
+        var cold = (ResolverState) NestStateEncoding.decode("resolver", persisted(waiting));
+        assertThat(cold.declaredAt()).isEqualTo(positions);
+        assertThat(cold.repeats(101L, parent, false)).isTrue();
+        assertThat(cold.pending()).isEqualTo(2);
+        assertThat(cold.releases()).containsExactly(new ResolverState.Release(parent, Map.of("items", parent), deliveries, 2));
+        cold.forgetRelease(cold.releases().getFirst());
+        assertThat(cold.holdsChildren()).isFalse();
+    }
+
+    @Test void reverseMembershipSurvivesColdReadWithDistinctTypedCompositeKeys() {
+        var members = new java.util.LinkedHashSet<>(List.of(List.of(41L, "42"), List.of(41, "42"), List.of("42", 41L)));
+        var restored = (java.util.Set<?>) NestStateEncoding.decode("references", persisted(members));
+        assertThat(List.copyOf(restored)).isEqualTo(List.copyOf(members));
+        assertThat(restored.remove(List.of(41L, "42"))).isTrue();
+        assertThat(restored).isEqualTo(java.util.Set.of(List.of(41, "42"), List.of("42", 41L)));
+    }
+
+    @Test void everyPersistedShapeRejectsAnUnknownVersionOrMissingPayload() {
+        var element = new NestElement(new ElementRef(List.of("items"), null, List.of(42), null),
+                Map.of("sku", "item"), new SourceOrder(1, 2), Map.of());
+        var row = new LinkedHashMap<String, Object>();
+        row.put("price", null);
+        row.put("id", 42L);
+        var parked = new ParkedSubtree(List.of(element), 1);
+        for (var state : List.of(new RootAssembly(), new ResolverState(), parked, row, java.util.Set.of(List.of(41L)))) {
+            var encoded = org.bson.BsonDocument.parse(new String(persisted(state), StandardCharsets.UTF_8));
+            var kind = encoded.getString("kind").getValue();
+            assertThat(encoded.getInt32("payloadVersion").getValue()).isOne();
+            if (state == row || state == parked) assertThat(NestStateEncoding.decode(kind, persisted(state))).isEqualTo(state);
+            var future = encoded.clone().append("payloadVersion", new org.bson.BsonInt32(2));
+            encoded.remove("payload");
+            for (var broken : List.of(future, encoded)) {
+                var bytes = broken.toJson(JsonWriterSettings.builder().outputMode(JsonMode.EXTENDED).build())
+                        .getBytes(StandardCharsets.UTF_8);
+                assertThatThrownBy(() -> NestStateEncoding.decode(kind, bytes))
+                        .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class, error -> {
+                            assertThat(error.code()).isEqualTo(io.tapstate.spi.store.IoError.DOCUMENT_UNREADABLE);
+                            assertThat(error.args()).containsEntry("field",
+                                    broken == future ? "operator-state-payload-version-2" : "operator-state");
+                        });
+            }
+        }
+    }
+
+    private static byte[] persisted(Object state) {
+        var encoded = NestStateEncoding.encode(state);
+        var bson = RawBsonDocument.parse(new String(encoded, StandardCharsets.UTF_8));
+        return bson.toJson(JsonWriterSettings.builder().outputMode(JsonMode.EXTENDED).build()).getBytes(StandardCharsets.UTF_8);
     }
 
     @Test void aMissingRecoveredChildStillFailsTheDocumentAssertion() throws Exception {
@@ -106,8 +184,12 @@ class ColdNestRecoveryOutputTest {
     }
 
     private static List<Envelope> recoveredEmissions(int splitPairs) throws Exception {
-        var roots = new Bytes<RootAssembly>();
-        var states = new Bytes<ResolverState>();
+        return recoveredEmissions(splitPairs, false);
+    }
+
+    private static List<Envelope> recoveredEmissions(int splitPairs, boolean bson) throws Exception {
+        var roots = new Bytes<RootAssembly>(bson);
+        var states = new Bytes<ResolverState>(bson);
         var vertex = TOPOLOGY.vertexAt(List.of("$root"));
         for (int index = 1; index <= 2; index++) {
             var parent = Map.<String, Object>of("policy_id", "P" + index,
@@ -197,15 +279,23 @@ class ColdNestRecoveryOutputTest {
     }
 
     private static final class Bytes<T extends Serializable> implements NestStore<T> {
+        private final boolean bson;
+        private Bytes(boolean bson) { this.bson = bson; }
+
         private final Map<Object, byte[]> values = new LinkedHashMap<>();
         @SuppressWarnings("unchecked") public T load(Object key) {
             byte[] value = values.get(key);
             if (value == null) return null;
+            if (bson) return (T) NestStateEncoding.decode("state", value);
             try (var input = new ObjectInputStream(new ByteArrayInputStream(value))) {
                 return (T) input.readObject();
             } catch (Exception failure) { throw new AssertionError(failure); }
         }
         public void save(Object key, T value) {
+            if (bson) {
+                values.put(key, persisted(value));
+                return;
+            }
             try (var bytes = new ByteArrayOutputStream(); var output = new ObjectOutputStream(bytes)) {
                 output.writeObject(value); output.flush(); values.put(key, bytes.toByteArray());
             } catch (Exception failure) { throw new AssertionError(failure); }
