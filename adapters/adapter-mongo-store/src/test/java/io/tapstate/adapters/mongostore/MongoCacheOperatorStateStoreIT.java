@@ -424,6 +424,15 @@ class MongoCacheOperatorStateStoreIT {
 
     @Test void processOwnedStateFencesEachPlacementAndRejectsAnInFlightOldWriter() {
         withFixture(f -> {
+            // Releasing the original execution records its final authorization in the pipeline history.
+            try (var session = f.client.startSession()) {
+                session.withTransaction(() -> {
+                    var preparation = f.claims().find(session, new Document("_id", MongoWorkloadClaimStore.id(KEY)))
+                            .first().get("pipelinePreparation", Document.class);
+                    new MongoCacheClusterHistory(f.database).seedPipeline(session, SCOPE, preparation.getString("preparationId"));
+                    return null;
+                });
+            }
             var claims = f.domain.workloadClaims(BUSINESS);
             assertThat(claims.release(f.claim)).isTrue();
             var ttl = Duration.ofSeconds(30);
