@@ -827,7 +827,9 @@ class CdcStartAdmissionIT {
                   from: guarded
                   sync: [{ source: target, write_mode: upsert }]
                 """;
-        try (var storage = PreparedNativeStore.create().retainingConnectorDirectory()) {
+        try (var mongo = NetworkedMongo.startWithTestCommands();
+                var storage = PreparedNativeStore.createOn(mongo).retainingConnectorDirectory();
+                var observer = MongoClients.create(storage.cacheUri())) {
             MongoConfigurationDomain.enableStartAdmission(new MongoConnectionSettings(storage.configurationUri(), null,
                     Duration.ofSeconds(5)), storage.clusterId());
             try (var server = recoveryServer(storage, "first")) {
@@ -839,19 +841,29 @@ class CdcStartAdmissionIT {
                 control.discoverSchema("target", CONNECTOR, targetConfig);
                 control.apply(Map.of("source.tap.yml", source, "target.tap.yml", target, "flow.tap.yml", pipeline));
                 Files.createFile(gate);
-                var accepted = control.start(flow, List.of(), null);
-                assertThat(accepted.status()).as("START: %s", accepted.body()).isEqualTo(200);
-                Await.until("registered source and blocked target preparation", Duration.ofSeconds(35),
-                        () -> Files.exists(readers) && Files.exists(reached), () -> control.pipelineStatus(flow).toString());
-                try (var client = MongoClients.create(storage.cacheUri())) {
-                    var cache = client.getDatabase(storage.cacheDatabase());
+                var admin = observer.getDatabase("admin");
+                var cache = observer.getDatabase(storage.cacheDatabase());
+                var observations = SystemCollections.CACHE_PIPELINE_OBSERVATION.on(cache);
+                // Connector init can remain blocked while the scheduler reports RUNNING.
+                // Hold the observation write itself until this owned process has been killed.
+                admin.runCommand(new Document("configureFailPoint", "failCommand").append("mode", "alwaysOn")
+                        .append("data", new Document("failCommands", List.of("update"))
+                                .append("namespace", observations.getNamespace().getFullName())
+                                .append("blockConnection", true).append("blockTimeMS", 30000).append("errorCode", 13)));
+                try {
+                    var accepted = control.start(flow, List.of(), null);
+                    assertThat(accepted.status()).as("START: %s", accepted.body()).isEqualTo(200);
+                    Await.until("registered source and blocked target preparation", Duration.ofSeconds(35),
+                            () -> Files.exists(readers) && Files.exists(reached), () -> control.pipelineStatus(flow).toString());
                     assertThat(SystemCollections.DIRECT_CHANNEL_OFFSETS.on(cache)
                             .countDocuments(new Document("current.anchor", new Document("$ne", null)))).isOne();
-                    assertThat(SystemCollections.CACHE_PIPELINE_OBSERVATION.on(cache)
-                            .countDocuments(new Document("pipelineId", flow).append("state", "RUNNING"))).isZero();
+                    assertThat(observations.countDocuments(new Document("pipelineId", flow).append("state", "RUNNING")))
+                            .isZero();
+                    assertThat(admissionPhase(storage, flow)).isEqualTo("EFFECTS_POSSIBLE");
+                    server.kill();
+                } finally {
+                    admin.runCommand(new Document("configureFailPoint", "failCommand").append("mode", "off"));
                 }
-                assertThat(admissionPhase(storage, flow)).isEqualTo("EFFECTS_POSSIBLE");
-                server.kill();
             }
             Files.delete(gate);
             Files.writeString(mode, "NONE");

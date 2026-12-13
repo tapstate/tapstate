@@ -56,9 +56,10 @@ class PrivatePostgresSlotLifecycleIT {
         Map<String,String> targets = new LinkedHashMap<>();
         for (String p : List.of(A,B,S)) targets.put(p, SharedMongo.replicaSetUrl(databasePrefix+"_"+p));
         try (PreparedNativeStore storage = PreparedNativeStore.create();
-             var launch = RealProcessServer.prepareNative(storage.configurationUri(), "127.0.0.1", port -> List.of(
+             var launch = RealProcessServer.preparePrepared(storage.configurationUri(), "127.0.0.1", null, port -> List.of(
                      "--tapstate.cluster.id="+storage.clusterId(), "--tapstate.hz.member-port=0",
-                     "--tapstate.hz.jet.cooperative-thread-count=2"));
+                     "--tapstate.hz.jet.cooperative-thread-count=2"),
+                     List.of("-agentlib:jdwp=transport=dt_socket,server=y,suspend=n,address=127.0.0.1:0"));
              RealProcessServer server = launch.launch(); MongoEndpoints mongo = new MongoEndpoints()) {
             facts.put("serverOutput", launch.output().toString());
             facts.put("configurationDatabase", storage.configurationDatabase());
@@ -153,7 +154,7 @@ class PrivatePostgresSlotLifecycleIT {
             control.startAnswering(A,"target-not-empty","keep");state(control,A,PipelineState.RUNNING);row(mongo,targets.get(A),106);
             assertThat(PostgresSlots.names(source)).contains(fresh);
             facts.put("keepStopRetainedSlotAndResumedStoppedWindowCdc",true);save();
-            long beforeCarried=carryClearingStop(control,storage,A);
+            long beforeCarried=carryClearingStop(server,control,storage,A);
             facts.put("clearingStopCarriedByStartBeforeCheckpointBarrierReleased",true);
             replacementCompleted(control,storage,A,beforeCarried,PipelineState.RUNNING);
             Await.until("the carried clearing stop to remove its old private slot",BOUND,
@@ -174,7 +175,7 @@ class PrivatePostgresSlotLifecycleIT {
             control.stop(bounded,false);state(control,bounded,PipelineState.STOPPED);
             boundedResources.put(bounded+".tap.yml",pipeline(bounded,false));
             control.apply(boundedResources);
-            long oldBounded=carryClearingStop(control,storage,bounded);
+            long oldBounded=carryClearingStop(server,control,storage,bounded);
             replacementCompleted(control,storage,bounded,oldBounded,PipelineState.RUNNING);
             Await.until("one new live slot for the previously bounded source",BOUND,
                     () -> PostgresSlots.of(source).stream().filter(slot -> !beforeBounded.contains(slot.name()) && slot.active()).count()==1,
@@ -186,7 +187,7 @@ class PrivatePostgresSlotLifecycleIT {
             insert(source,109);row(mongo,boundedTarget,109);row(mongo,targets.get(B),109);
             boundedResources.put(bounded+".tap.yml",pipeline(bounded,false).replace("snapshot_and_cdc","snapshot_only"));
             control.apply(boundedResources);
-            long beforeBoundedRestart=carryClearingStop(control,storage,bounded);
+            long beforeBoundedRestart=carryClearingStop(server,control,storage,bounded);
             Await.until("a bounded successor to release its original direct slot",BOUND,
                     () -> !PostgresSlots.names(source).contains(originalDirect),() -> PostgresSlots.of(source).toString());
             replacementCompleted(control,storage,bounded,beforeBoundedRestart,PipelineState.RUNNING,PipelineState.COMPLETED);
@@ -236,7 +237,8 @@ class PrivatePostgresSlotLifecycleIT {
     private static void row(MongoEndpoints mongo,String uri,int id) {Await.until("actual PG CDC row "+id+" at "+uri.substring(uri.lastIndexOf('/')+1),BOUND,() -> mongo.documents(EndpointAddress.uri(uri),TABLE).stream().anyMatch(d -> String.valueOf(id).equals(String.valueOf(d.get("id")))),() -> mongo.documents(EndpointAddress.uri(uri),TABLE).toString());}
     private static void insert(Map<String,Object> settings,int id) throws Exception {try(Connection c=SharedPostgres.connect(settings);Statement s=c.createStatement()){s.execute("SELECT pg_current_xact_id()");s.execute("INSERT INTO orders VALUES ("+id+",'cdc-"+id+"')");}}
     private static long generation(PreparedNativeStore s,String p) {try(var c=MongoConfigurationDomain.openExisting(new MongoConnectionSettings(s.configurationUri(),null,Duration.ofSeconds(5)))){return c.pipelineStates().read(p).orElseThrow().stateGeneration();}}
-    private static long carryClearingStop(ControlPlane control,PreparedNativeStore storage,String pipeline) {
+    private static long carryClearingStop(RealProcessServer server, ControlPlane control,
+            PreparedNativeStore storage, String pipeline) throws Exception {
         long original=generation(storage,pipeline);
         try(var cache=MongoClients.create(storage.cacheUri());var held=cache.startSession();
                 var config=MongoConfigurationDomain.openExisting(new MongoConnectionSettings(storage.configurationUri(),null,Duration.ofSeconds(5)))) {
@@ -253,9 +255,19 @@ class PrivatePostgresSlotLifecycleIT {
                     return false;
                 }
             },() -> "checkpoint acquisition contention");
-            try {
+            // Holding CACHE does not prevent CONFIG from registering REBUILDING. START carries
+            // the pending clear while the original CONFIG mapping is still ACTIVE.
+            var debugger = server.attachDebugger();
+            try (AutoCloseable detach = debugger::dispose) {
+                var method = debugger.classesByName("io.tapstate.adapters.mongostore.MongoPipelineStateRebuilds")
+                        .getFirst().methodsByName("begin").getFirst();
+                var hold = debugger.eventRequestManager().createBreakpointRequest(method.location());
+                hold.setSuspendPolicy(com.sun.jdi.request.EventRequest.SUSPEND_EVENT_THREAD);
+                hold.enable();
                 control.stop(pipeline,true);
                 assertThat(config.intents().load(pipeline).orElseThrow().desired().purgeState()).isTrue();
+                assertThat(config.pipelineStates().read(pipeline).orElseThrow().phase())
+                        .isEqualTo(io.tapstate.spi.store.PipelineStateMapping.Phase.ACTIVE);
                 control.startAnswering(pipeline,"target-not-empty","keep");
                 var carried=config.intents().load(pipeline).orElseThrow().desired();
                 assertThat(carried.targetState()).isEqualTo(PipelineState.RUNNING);
