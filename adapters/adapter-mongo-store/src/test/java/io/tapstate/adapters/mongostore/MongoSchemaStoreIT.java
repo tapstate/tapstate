@@ -330,6 +330,25 @@ class MongoSchemaStoreIT {
                     .containsEntry("ORDERS", upper)
                     .containsEntry("orders", expectedOrders)
                     .containsEntry("other", exact);
+
+            String numericCollection = "source_schemas_numeric";
+            database.getCollection(numericCollection).drop();
+            database.createCollection(numericCollection, new com.mongodb.client.model.CreateCollectionOptions()
+                    .collation(com.mongodb.client.model.Collation.builder()
+                            .locale("en")
+                            .numericOrdering(true)
+                            .build()));
+            var numericStore = new MongoSchemaStore(database.getCollection(numericCollection));
+            var orders2 = new DiscoveredSourceModel("orders2", "mysql", 1L, ordersModel());
+            numericStore.save(orders2);
+            numericStore.save(exact);
+
+            var expectedOrders02 = numericStore.get("orders02").orElseThrow();
+            var numericBatch = numericStore.getAll(java.util.Set.of("orders2", "orders02", "other", "missing"));
+            assertThat(numericBatch).containsOnlyKeys("orders2", "orders02", "other")
+                    .containsEntry("orders2", orders2)
+                    .containsEntry("orders02", expectedOrders02)
+                    .containsEntry("other", exact);
         }
     }
 

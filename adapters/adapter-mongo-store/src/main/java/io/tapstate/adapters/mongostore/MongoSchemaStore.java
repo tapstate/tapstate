@@ -265,51 +265,23 @@ public final class MongoSchemaStore implements SchemaStore {
             String only = ids.getFirst();
             return get(only).map(model -> Map.of(only, model)).orElseGet(Map::of);
         }
-        var aliasMatched = new java.util.concurrent.atomic.AtomicBoolean();
-        var envelopes = readEnvelopes(ids, connectionIds, aliasMatched);
+        var aliasIds = new java.util.LinkedHashSet<String>();
+        var envelopes = readEnvelopes(ids, aliasIds);
         var result = new LinkedHashMap<String, DiscoveredSourceModel>(ids.size());
         if (!envelopes.isEmpty()) {
             decodeExactEnvelopes(envelopes, result);
         }
-        resolveCollationFallbacks(ids, envelopes.keySet(), aliasMatched.get(), result);
+        for (String aliasId : aliasIds) {
+            if (!result.containsKey(aliasId)) {
+                readPointFallback(aliasId).ifPresent(model -> result.put(aliasId, model));
+            }
+        }
         return Map.copyOf(result);
-    }
-
-    private void resolveCollationFallbacks(List<String> ids, Set<String> exactKeys, boolean aliasMatched,
-            Map<String, DiscoveredSourceModel> result) {
-        if (result.size() == ids.size()) return;
-        Set<String> foldedExact = aliasMatched || exactKeys.isEmpty() ? Set.of() : foldedKeys(exactKeys);
-        for (String id : ids) {
-            if (!result.containsKey(id) && (aliasMatched || foldedExact.contains(foldKey(id)))) {
-                readPointFallback(id).ifPresent(model -> result.put(id, model));
-            }
-        }
-    }
-
-    private static Set<String> foldedKeys(Set<String> keys) {
-        var folded = new HashSet<String>(keys.size());
-        for (String key : keys) {
-            folded.add(foldKey(key));
-        }
-        return folded;
-    }
-
-    private static String foldKey(String id) {
-        String decomposed = java.text.Normalizer.normalize(id, java.text.Normalizer.Form.NFD);
-        var stripped = new StringBuilder(decomposed.length());
-        for (int index = 0; index < decomposed.length(); index++) {
-            char ch = decomposed.charAt(index);
-            if (Character.getType(ch) != Character.NON_SPACING_MARK) {
-                stripped.append(Character.toLowerCase(ch));
-            }
-        }
-        return stripped.toString();
     }
 
     private void decodeExactEnvelopes(Map<String, Document> envelopes, Map<String, DiscoveredSourceModel> result) {
         var tablesById = readBatchTables(envelopes);
-        var verified = readEnvelopes(List.copyOf(envelopes.keySet()), envelopes.keySet(),
-                new java.util.concurrent.atomic.AtomicBoolean());
+        var verified = readEnvelopes(List.copyOf(envelopes.keySet()), new java.util.HashSet<>());
         for (var entry : envelopes.entrySet()) {
             String id = entry.getKey();
             Document before = entry.getValue();
@@ -332,36 +304,49 @@ public final class MongoSchemaStore implements SchemaStore {
         }
     }
 
-    private Map<String, Document> readEnvelopes(List<String> ids, Set<String> requested,
-            java.util.concurrent.atomic.AtomicBoolean aliasMatched) {
+    private Map<String, Document> readEnvelopes(List<String> ids, Set<String> aliasIds) {
         var found = new LinkedHashMap<String, Document>();
         for (int at = 0; at < ids.size(); at += 64) {
             var slice = ids.subList(at, Math.min(at + 64, ids.size()));
-            StoreIo.run(() -> readEnvelopeSlice(slice, requested, found, aliasMatched));
+            StoreIo.run(() -> readEnvelopeSlice(slice, found, aliasIds));
         }
         return found;
     }
 
-    private void readEnvelopeSlice(List<String> slice, Set<String> requested, Map<String, Document> found,
-            java.util.concurrent.atomic.AtomicBoolean aliasMatched) {
-        try (var cursor = collection.find(new Document("_id", new Document("$in", slice))).iterator()) {
+    private void readEnvelopeSlice(List<String> slice, Map<String, Document> found, Set<String> aliasIds) {
+        // Ask the collection's own collation which requested IDs matched each envelope.
+        var pipeline = List.of(
+                new Document("$match", new Document("_id", new Document("$in", slice))),
+                new Document("$addFields", new Document("_matchedRequestedIds",
+                        new Document("$filter", new Document("input", new Document("$literal", slice))
+                                .append("as", "req")
+                                .append("cond", new Document("$eq", List.of("$_id", "$$req")))))));
+        try (var cursor = collection.aggregate(pipeline).iterator()) {
             while (cursor.hasNext()) {
-                collectEnvelope(cursor.next(), requested, found, aliasMatched);
+                collectEnvelope(cursor.next(), found, aliasIds);
             }
         }
     }
 
-    private void collectEnvelope(Document doc, Set<String> requested, Map<String, Document> found,
-            java.util.concurrent.atomic.AtomicBoolean aliasMatched) {
-        if (!(doc.get("_id") instanceof String id) || !requested.contains(id)) {
-            aliasMatched.set(true);
-            return;
-        }
-        if (!batchCarriesResolvedTypes(doc, id)) {
+    private void collectEnvelope(Document doc, Map<String, Document> found, Set<String> aliasIds) {
+        Object matchedRaw = doc.remove("_matchedRequestedIds");
+        String id = doc.get("_id") instanceof String key ? key : null;
+        if (!classifyMatches(matchedRaw, id, aliasIds) || id == null || !batchCarriesResolvedTypes(doc, id)) {
             return;
         }
         if (!(doc.get(GENERATION) instanceof String)) throw unreadable(id);
         found.put(id, doc);
+    }
+
+    private static boolean classifyMatches(Object matchedRaw, String id, Set<String> aliasIds) {
+        if (!(matchedRaw instanceof List<?> matched)) return false;
+        boolean exactMatch = false;
+        for (Object entry : matched) {
+            if (!(entry instanceof String reqId)) continue;
+            if (reqId.equals(id)) exactMatch = true;
+            else aliasIds.add(reqId);
+        }
+        return exactMatch;
     }
 
     static boolean batchCarriesResolvedTypes(Document doc, String id) {
