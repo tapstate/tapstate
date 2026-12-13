@@ -29,14 +29,15 @@ public enum ValidationError implements TapstateErrorCode {
     READ_CANCELLED(ValidationErrorDefinitions.READ_CANCELLED),
     CODEC_FAILED(ValidationErrorDefinitions.CODEC_FAILED),
     CODEC_VALUE_UNAVAILABLE(ValidationErrorDefinitions.CODEC_VALUE_UNAVAILABLE),
-    FULL_WRITE_DISABLED(ValidationErrorDefinitions.FULL_WRITE_DISABLED),
+    UNEXPECTED_FAILURE(ValidationErrorDefinitions.UNEXPECTED_FAILURE),
     FULL_BINDING_UNVERIFIED(ValidationErrorDefinitions.FULL_BINDING_UNVERIFIED),
     FULL_EXACT_COUNT_UNAVAILABLE(ValidationErrorDefinitions.FULL_EXACT_COUNT_UNAVAILABLE),
     FULL_NATIVE_COUNT_REQUIRED(ValidationErrorDefinitions.FULL_NATIVE_COUNT_REQUIRED),
     FULL_REPLAY_UNAVAILABLE(ValidationErrorDefinitions.FULL_REPLAY_UNAVAILABLE),
     FULL_TABLE_MISSING(ValidationErrorDefinitions.FULL_TABLE_MISSING),
     FULL_KEY_STREAM_UNAVAILABLE(ValidationErrorDefinitions.FULL_KEY_STREAM_UNAVAILABLE),
-    FULL_RELATION_READ_INCOMPLETE(ValidationErrorDefinitions.FULL_RELATION_READ_INCOMPLETE);
+    FULL_RELATION_READ_INCOMPLETE(ValidationErrorDefinitions.FULL_RELATION_READ_INCOMPLETE),
+    FULL_WRITE_DISABLED(ValidationErrorDefinitions.FULL_WRITE_DISABLED);
 
     private final ProductErrorDefinition definition;
 

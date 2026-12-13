@@ -46,8 +46,8 @@ public final class ValidationErrorDefinitions {
     public static final ProductErrorDefinition CODEC_VALUE_UNAVAILABLE =
             DEFINITIONS.define(19, Severity.ERROR, Set.of("connector", "field"));
 
-    public static final ProductErrorDefinition FULL_WRITE_DISABLED =
-            DEFINITIONS.define(20, Severity.ERROR, Set.of("pipeline"));
+    public static final ProductErrorDefinition UNEXPECTED_FAILURE =
+            DEFINITIONS.define(20, Severity.ERROR, Set.of());
     public static final ProductErrorDefinition FULL_BINDING_UNVERIFIED =
             DEFINITIONS.define(21, Severity.ERROR, Set.of("node", "field"));
 
@@ -65,6 +65,9 @@ public final class ValidationErrorDefinitions {
             DEFINITIONS.define(26, Severity.ERROR, Set.of("node", "table"));
     public static final ProductErrorDefinition FULL_RELATION_READ_INCOMPLETE =
             DEFINITIONS.define(27, Severity.ERROR, Set.of("node", "table"));
+
+    public static final ProductErrorDefinition FULL_WRITE_DISABLED =
+            DEFINITIONS.define(28, Severity.ERROR, Set.of("pipeline"));
 
     private ValidationErrorDefinitions() {}
 

@@ -63,7 +63,8 @@ class NativeValidationApiIT {
                     .containsEntry("comparisonFingerprint",null);
             var mapping=(Map<?,?>)((List<?>)evaluated.get("mappings")).getFirst();
             assertThat(mapping.get("readiness")).isEqualTo("WRITE_DISABLED");
-            assertThat(mapping.get("findings").toString()).contains("TS0300020");
+            var disabled = Map.of("code", "TS0300028", "params", Map.of("pipeline", flow.id()));
+            assertThat(((List<?>) mapping.get("findings")).contains(disabled)).isTrue();
             var bypass=Map.of("input",input,"fingerprint","a".repeat(64),"commandId",UUID.randomUUID().toString(),
                     "historyLimit",10,"scheduleEnabled",true,
                     "schedule",Map.of("kind","CRON","expression","* * * * *","zoneId","UTC"));
@@ -72,7 +73,7 @@ class NativeValidationApiIT {
                             response.getStatusCode().value(),response.bodyTo(Map.class)));
             assertThat(denied.getKey()).isEqualTo(409);
             assertThat(denied.getValue()).containsEntry("outcome","PRECHECK_REQUIRED");
-            assertThat(denied.getValue().get("finding").toString()).contains("TS0300020");
+            assertThat(denied.getValue().get("finding")).isEqualTo(disabled);
             assertThat(tasks.read(flow.id(),task)).isEmpty();
         }
         var missing = new PipelineResource("missing_target_flow",null,List.of(SourceRef.spec("validation_input",false)),

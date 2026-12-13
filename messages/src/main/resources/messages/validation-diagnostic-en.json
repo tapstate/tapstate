@@ -76,8 +76,8 @@
     "solution": "Check the codec and logical type support. A missing result or raw driver value cannot establish equality."
   },
   "TS0300020": {
-    "message": "New full validation bindings cannot be saved or started for pipeline {pipeline} while versioned writes are disabled.",
-    "solution": "Wait until compatible runtimes are deployed and new writes are enabled. Existing direct validation remains available."
+    "message": "Validation failed unexpectedly.",
+    "solution": "Inspect the original validation report or Cluster diagnostics for the cause before retrying."
   },
   "TS0300021": {
     "message": "Full validation has not verified the required binding at {node}, field {field}.",
@@ -106,5 +106,9 @@
   "TS0300027": {
     "message": "Node {node} cannot read related rows from {table}.",
     "solution": "Use a connector with complete relationship queries or an applicable full read, then evaluate again."
+  },
+  "TS0300028": {
+    "message": "New full validation bindings cannot be saved or started for pipeline {pipeline} while versioned writes are disabled.",
+    "solution": "Wait until compatible runtimes are deployed and new writes are enabled. Existing direct validation remains available."
   }
 }
