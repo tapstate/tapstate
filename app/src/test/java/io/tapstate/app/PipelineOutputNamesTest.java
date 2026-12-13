@@ -11,6 +11,7 @@ import io.tapstate.core.model.PipelineResource;
 import io.tapstate.spi.store.DataBrowserTableInfo;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.time.Clock;
 import java.time.Instant;
@@ -27,6 +28,7 @@ import static org.mockito.AdditionalAnswers.delegatesTo;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 
 class PipelineOutputNamesTest {
@@ -294,6 +296,58 @@ class PipelineOutputNamesTest {
         assertThatThrownBy(() -> sourceService.list(0, 2))
                 .isInstanceOf(TapstateException.class)
                 .satisfies(error -> assertThat(((TapstateException) error).code()).isEqualTo(IoError.STORE_UNAVAILABLE));
+    }
+
+    @Test
+    void artifactPageVerifiesManagedDefaultSourceThroughBindingInsteadOfRowMarker() {
+        var store = sources();
+        store.artifacts().save(new DslParser().parse("""
+                version: tapstate/v1
+                kind: source
+                id: views
+                connector: mongodb
+                """));
+        store.artifacts().save(new DslParser().parse("""
+                version: tapstate/v1
+                kind: pipeline
+                id: p-sync
+                source: src
+                serve:
+                  from: src
+                  sync: [{id: sink, source: target}]
+                """));
+        store.artifacts().save(new DslParser().parse("""
+                version: tapstate/v1
+                kind: pipeline
+                id: p-view
+                source: src
+                view: {id: orders_view, from: src.orders, primary_key: id}
+                """));
+        var artifacts = mock(ArtifactStore.class, delegatesTo(store.artifacts()));
+        // Simulate a stale systemRole marker on input source `src` while the verified binding points to `views`.
+        doReturn(new ArtifactStore.ReadableInventory(
+                List.of(store.artifacts().get("src").orElseThrow(), store.artifacts().get("target").orElseThrow()),
+                Optional.empty(),
+                Optional.of("src"),
+                Set.of("src", "target")))
+                .when(artifacts).readableInventory("source", Set.of("src", "target"));
+        doReturn(Optional.of("views")).when(artifacts).managedDefaultSourceId();
+        var boundStore = mock(StorePort.class, delegatesTo(store));
+        doReturn(artifacts).when(boundStore).artifacts();
+        var service = new PipelineViewService(new ArtifactQueryService(artifacts),
+                new PipelineRepresentation(), null, new StoreBackedPipelineOutputNames(boundStore, false));
+
+        var rows = service.list(0, 2);
+        assertThat(rows).extracting(PipelineView::id).containsExactly("p-sync", "p-view");
+        assertThat(rows.getFirst().outputTargets().unresolved()).isEmpty();
+        assertThat(rows.getFirst().outputTargets().outputs()).extracting(PipelineOutputNames.Output::table)
+                .containsExactlyInAnyOrder("orders", "customers");
+        assertThat(rows.getLast().outputTargets().unresolved()).isEmpty();
+        assertThat(rows.getLast().outputTargets().outputs()).singleElement().satisfies(output -> {
+            assertThat(output.connection()).isEqualTo("views");
+            assertThat(output.table()).isEqualTo("orders_view");
+        });
+        verify(artifacts, times(1)).managedDefaultSourceId();
     }
 
     @Test

@@ -136,8 +136,7 @@ class PipelineViewServiceTest {
             @Override public List<Output> of(PipelineResource pipeline) { return List.of(); }
             @Override public java.util.function.Function<PipelineResource, Result> forArtifactPage(
                     java.util.function.Function<String, Optional<Resource>> lookup,
-                    java.util.Set<String> referencedSourceIds,
-                    Optional<String> managedDefaultSourceId) {
+                    java.util.Set<String> referencedSourceIds) {
                 capturedSources.addAll(referencedSourceIds);
                 return pipeline -> {
                     for (SourceRef ref : pipeline.sources()) lookup.apply(ref.id());
@@ -168,7 +167,7 @@ class PipelineViewServiceTest {
     }
 
     @Test
-    void artifactPagesResolveSourceAliasesFoundByTypedPointReads() {
+    void artifactPagesPreservePointReadMismatchRejectionForSourceAliases() {
         var store = new ReadOnlyArtifactStore();
         store.seed(source("canonical_src", "Canonical", "mysql"));
         store.seed(source("peer_src", "Peer", "mysql"));
@@ -178,14 +177,19 @@ class PipelineViewServiceTest {
         var service = new PipelineViewService(
                 new ArtifactQueryService(store), new PipelineRepresentation(), null, null);
 
-        var detail = service.get("a").sources();
-        assertThat(detail).singleElement().satisfies(summary -> {
+        assertThatThrownBy(() -> service.get("a"))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("source summaries must match");
+        assertThatThrownBy(() -> service.list(0, 1))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("source summaries must match");
+        assertThatThrownBy(() -> service.list(0, 2))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("source summaries must match");
+        assertThat(service.list(1, 1).getFirst().sources()).singleElement().satisfies(summary -> {
             assertThat(summary.resolved()).isTrue();
-            assertThat(summary.id()).isEqualTo("legacy_src");
-            assertThat(summary.metadata().description()).isEqualTo("Canonical");
+            assertThat(summary.id()).isEqualTo("peer_src");
         });
-        assertThat(service.list(0, 1).getFirst().sources()).isEqualTo(detail);
-        assertThat(service.list(0, 2).getFirst().sources()).isEqualTo(detail);
     }
 
     @Test
@@ -222,7 +226,7 @@ class PipelineViewServiceTest {
                 .containsOnly(Map.entry("s1", model));
 
         PipelineOutputNames minimalNames = pipeline -> List.of();
-        assertThat(minimalNames.forArtifactPage(id -> Optional.empty(), java.util.Set.of("s1"), Optional.empty())
+        assertThat(minimalNames.forArtifactPage(id -> Optional.empty(), java.util.Set.of("s1"))
                 .apply(pipeline("p", List.of("s1"))).outputs()).isEmpty();
     }
 

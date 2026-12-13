@@ -66,13 +66,12 @@ public interface PipelineOutputNames {
     }
 
     /**
-     * One artifact page may also pass the source ids that may require schema discovery and any
-     * managed default source already observed while preloading sources.
+     * One artifact page may also pass the source ids that may require schema discovery so the
+     * resolver can batch schema reads across the page while keeping storage-binding checks live.
      */
     default Function<PipelineResource, Result> forArtifactPage(
             Function<String, Optional<Resource>> lookup,
-            Set<String> referencedSourceIds,
-            Optional<String> managedDefaultSourceId) {
+            Set<String> referencedSourceIds) {
         return forArtifactPage(lookup);
     }
 

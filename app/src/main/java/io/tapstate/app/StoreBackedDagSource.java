@@ -5516,16 +5516,15 @@ final class StoreBackedDagSource implements DagSource {
 
     Function<PipelineResource, PipelineOutputNames.Description> catalogOutputNames(Map<String, Resource> resources,
             Function<String, Optional<Resource>> lookup) {
-        return catalogOutputNames(resources, lookup, Set.of(), Optional.empty());
+        return catalogOutputNames(resources, lookup, Set.of());
     }
 
     Function<PipelineResource, PipelineOutputNames.Description> catalogOutputNames(Map<String, Resource> resources,
-            Function<String, Optional<Resource>> lookup, Set<String> schemaSourceIds,
-            Optional<String> prefetchedDefaultSourceId) {
+            Function<String, Optional<Resource>> lookup, Set<String> schemaSourceIds) {
         var live = artifacts();
         ArtifactStore catalogArtifacts = new ArtifactStore() {
-            private Optional<String> managedDefault = prefetchedDefaultSourceId;
-            private boolean managedDefaultLoaded = prefetchedDefaultSourceId.isPresent();
+            private Optional<String> managedDefault = Optional.empty();
+            private boolean managedDefaultLoaded;
             private List<Resource> allResources;
 
             @Override public Optional<String> managedDefaultSourceId() {

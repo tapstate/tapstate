@@ -145,7 +145,7 @@ public final class PipelineViewService {
         return outputNames.forArtifactPage(id -> {
             if (prefetched.exactLookupIds().contains(id)) return Optional.of(prefetched.byId().get(id).resource());
             return fallback.computeIfAbsent(id, key -> artifacts.getResource(key).map(StoredResource::resource));
-        }, prefetched.schemaSourceIds(), prefetched.managedDefaultSourceId());
+        }, prefetched.schemaSourceIds());
     }
 
     private PrefetchedPage prefetchPage(List<StoredResource> page) {
@@ -157,13 +157,12 @@ public final class PipelineViewService {
         var byId = new LinkedHashMap<String, StoredResource>();
         var queriedByKind = new HashMap<String, Set<String>>();
         var exactLookupIds = new HashSet<String>();
-        Optional<String> managedDefault = fetchByKind(refsByKind, byId, queriedByKind, exactLookupIds);
+        fetchByKind(refsByKind, byId, queriedByKind, exactLookupIds);
         if (outputNames != null) {
             var secondHop = collectSecondHopReferences(byId, queriedByKind);
-            Optional<String> secondDefault = fetchByKind(secondHop, byId, queriedByKind, exactLookupIds);
-            if (managedDefault.isEmpty()) managedDefault = secondDefault;
+            fetchByKind(secondHop, byId, queriedByKind, exactLookupIds);
         }
-        return new PrefetchedPage(byId, exactLookupIds, schemaSourceIds, managedDefault);
+        return new PrefetchedPage(byId, exactLookupIds, schemaSourceIds);
     }
 
     private void collectDirectReferences(PipelineResource pipeline,
@@ -198,9 +197,8 @@ public final class PipelineViewService {
         }
     }
 
-    private Optional<String> fetchByKind(Map<String, Set<String>> refsByKind,
+    private void fetchByKind(Map<String, Set<String>> refsByKind,
             Map<String, StoredResource> byId, Map<String, Set<String>> queriedByKind, Set<String> exactLookupIds) {
-        Optional<String> managedDefault = Optional.empty();
         for (var entry : refsByKind.entrySet()) {
             Set<String> ids = entry.getValue();
             if (ids.isEmpty()) continue;
@@ -215,11 +213,7 @@ public final class PipelineViewService {
                     byId.putIfAbsent(id, loaded);
                 }
             }
-            if (managedDefault.isEmpty() && inventory.managedDefaultSourceId().isPresent()) {
-                managedDefault = inventory.managedDefaultSourceId();
-            }
         }
-        return managedDefault;
     }
 
     private static boolean maySync(PipelineResource pipeline) {
@@ -242,14 +236,13 @@ public final class PipelineViewService {
         if (stored == null || !(stored.resource() instanceof SourceResource source)) {
             return PipelineSourceSummary.unresolved(sourceId);
         }
-        return new PipelineSourceSummary(sourceId, source.metadata(), source.connector());
+        return new PipelineSourceSummary(source.id(), source.metadata(), source.connector());
     }
 
     private record PrefetchedPage(
             Map<String, StoredResource> byId,
             Set<String> exactLookupIds,
-            Set<String> schemaSourceIds,
-            Optional<String> managedDefaultSourceId) { }
+            Set<String> schemaSourceIds) { }
 
     private static PipelineResource pipeline(Resource resource) {
         if (resource instanceof PipelineResource pipeline) {

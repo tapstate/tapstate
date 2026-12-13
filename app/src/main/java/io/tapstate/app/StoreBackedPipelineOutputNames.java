@@ -38,9 +38,8 @@ final class StoreBackedPipelineOutputNames implements PipelineOutputNames {
 
     @Override public Function<PipelineResource, Result> forArtifactPage(
             Function<String, Optional<Resource>> lookup,
-            Set<String> referencedSourceIds,
-            Optional<String> managedDefaultSourceId) {
-        var page = source.catalogOutputNames(null, lookup, referencedSourceIds, managedDefaultSourceId);
+            Set<String> referencedSourceIds) {
+        var page = source.catalogOutputNames(null, lookup, referencedSourceIds);
         return pipeline -> page.apply(pipeline).names();
     }
 
