@@ -381,4 +381,24 @@ class MongoSchemaStoreTest {
                 });
         assertThat(MongoSchemaStore.generation(new Document("generation", "gen-1"), "ok")).isEqualTo("gen-1");
     }
+
+    @Test
+    void nonStringTableFieldOrConnectorNamesAreDocumentUnreadable() {
+        Document envelope = new Document("_id", "orders-db").append("connectorId", "mysql").append("discoveredAt", 1L);
+        assertThatThrownBy(() -> MongoSchemaStore.toDiscovered(
+                new Document("_id", "orders-db").append("connectorId", 99).append("discoveredAt", 1L), List.of()))
+                .isInstanceOf(TapstateException.class)
+                .satisfies(error -> assertThat(((TapstateException) error).code()).isEqualTo(IoError.DOCUMENT_UNREADABLE));
+        assertThatThrownBy(() -> MongoSchemaStore.toDiscovered(envelope, List.of(new Document("name", 12345))))
+                .isInstanceOf(TapstateException.class)
+                .satisfies(error -> assertThat(((TapstateException) error).code()).isEqualTo(IoError.DOCUMENT_UNREADABLE));
+        assertThatThrownBy(() -> MongoSchemaStore.toTable(
+                new Document("name", "orders").append("fields", List.of(new Document("name", 7))), "orders-db"))
+                .isInstanceOf(TapstateException.class)
+                .satisfies(error -> assertThat(((TapstateException) error).code()).isEqualTo(IoError.DOCUMENT_UNREADABLE));
+        assertThatThrownBy(() -> MongoSchemaStore.toTable(
+                new Document("name", "orders").append("indexes", List.of(new Document("name", 7))), "orders-db"))
+                .isInstanceOf(TapstateException.class)
+                .satisfies(error -> assertThat(((TapstateException) error).code()).isEqualTo(IoError.DOCUMENT_UNREADABLE));
+    }
 }

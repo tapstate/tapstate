@@ -1294,15 +1294,17 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
                 var row = cursor.next();
                 requireKind(row, kind);
                 String id = row.getString("_id");
-                if (requested.contains(id)) exactIds.add(id);
-                else {
+                boolean exactMatch = requested.contains(id);
+                if (!exactMatch) {
                     aliasMatched = true;
                     if (chunk.size() != 1) continue;
                 }
                 if (SOURCE_KIND.equals(kind) && MongoStorageBindingStore.DEFAULT_ROLE.equals(row.get(SYSTEM_ROLE))) {
                     managed = Optional.of(id);
                 }
-                resources.add(decode(row));
+                Resource decoded = decode(row);
+                if (exactMatch && id.equals(decoded.id())) exactIds.add(id);
+                resources.add(decoded);
             }
         }
         if (aliasMatched || !exactIds.isEmpty() && anotherKindMatches(session, kind, exactIds)) exactIds.clear();

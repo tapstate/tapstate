@@ -351,6 +351,47 @@ class PipelineOutputNamesTest {
     }
 
     @Test
+    void artifactPageKeepsHealthyOutputsWhenBatchSchemaReadIsUnavailable() {
+        var store = sources();
+        var parser = new DslParser();
+        store.artifacts().save(parser.parse("""
+                version: tapstate/v1
+                kind: source
+                id: flaky
+                connector: mongodb
+                tables: [orders]
+                """));
+        for (String source : List.of("src", "flaky")) {
+            store.artifacts().save(parser.parse("""
+                    version: tapstate/v1
+                    kind: pipeline
+                    id: p-%s
+                    source: %s
+                    serve:
+                      from: %s
+                      sync: [{id: sink, source: target}]
+                    """.formatted(source, source, source)));
+        }
+        var schemas = mock(SchemaStore.class, delegatesTo(store.schemas()));
+        var ids = Set.of("src", "flaky");
+        var failure = new TapstateException(IoError.STORE_UNAVAILABLE, Map.of("detail", "schema timeout"), null);
+        doThrow(failure).when(schemas).getAll(ids);
+        doThrow(failure).when(schemas).get("flaky");
+        var withUnavailableSchema = mock(StorePort.class, delegatesTo(store));
+        doReturn(schemas).when(withUnavailableSchema).schemas();
+        var service = new PipelineViewService(new ArtifactQueryService(store.artifacts()),
+                new PipelineRepresentation(), null, new StoreBackedPipelineOutputNames(withUnavailableSchema, false));
+
+        var rows = service.list(0, 2);
+        assertThat(rows).extracting(PipelineView::id).containsExactly("p-flaky", "p-src");
+        assertThat(rows.getFirst().outputTargets().outputs()).isEmpty();
+        assertThat(rows.getLast().outputTargets().outputs()).extracting(PipelineOutputNames.Output::table)
+                .containsExactlyInAnyOrder("orders", "customers");
+        assertThat(rows.getLast().outputTargets().unresolved()).isEmpty();
+        verify(schemas).getAll(ids);
+    }
+
+    @Test
     void undiscoveredUnwindListsOnlyItsDeclaredOutputWhileStartStillRequiresDiscovery() {
         var store = sources();
         var pipeline = pipeline(store, """

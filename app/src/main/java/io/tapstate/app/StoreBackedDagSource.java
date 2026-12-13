@@ -5678,10 +5678,12 @@ final class StoreBackedDagSource implements DagSource {
         try {
             return Optional.of(storePort.schemas().getAll(ids));
         } catch (TapstateException failure) {
-            if (failure.code() != IoError.DOCUMENT_UNREADABLE && failure.code() != IoError.SCHEMA_READ_CONTENTION) {
+            if (failure.code() != IoError.DOCUMENT_UNREADABLE
+                    && failure.code() != IoError.SCHEMA_READ_CONTENTION
+                    && failure.code() != IoError.STORE_UNAVAILABLE) {
                 throw failure;
             }
-            // The original point path attributes an unreadable discovery to its own source.
+            // The original point path attributes an unreadable or unavailable discovery to its own source.
             return Optional.empty();
         }
     }

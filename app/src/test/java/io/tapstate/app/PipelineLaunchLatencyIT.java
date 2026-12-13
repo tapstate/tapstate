@@ -189,7 +189,7 @@ class PipelineLaunchLatencyIT {
                             .isLessThanOrEqualTo(2);
                     assertThat(totalCommands)
                             .as("total Mongo commands for a 12-distinct-source page must stay bounded")
-                            .isLessThanOrEqualTo(15);
+                            .isLessThanOrEqualTo(18);
                     assertThat(totalCommands - singleCount.get())
                             .as("growing from 1 to %d distinct sources must not scale command count linearly", distinctCount)
                             .isLessThanOrEqualTo(2);

@@ -535,11 +535,8 @@ public final class MongoSchemaStore implements SchemaStore {
 
     /** Reconstructs a discovery from its envelope and its table documents, or fails coded when unreadable. */
     static DiscoveredSourceModel toDiscovered(Document envelope, List<Document> storedTables) {
-        String id = envelope.getString("_id");
-        String connectorId = envelope.getString("connectorId");
-        if (connectorId == null) {
-            throw unreadable(id);
-        }
+        String id = requiredString(envelope, "_id", String.valueOf(envelope.get("_id")));
+        String connectorId = requiredString(envelope, "connectorId", id);
         long discoveredAt = discoveredAt(envelope, id);
         List<SourceTable> tables = new ArrayList<>();
         for (Document table : storedTables) {
@@ -558,16 +555,10 @@ public final class MongoSchemaStore implements SchemaStore {
     }
 
     static SourceTable toTable(Document table, String id) {
-        String name = table.getString("name");
-        if (name == null) {
-            throw unreadable(id);
-        }
+        String name = requiredString(table, "name", id);
         List<SourceField> fields = new ArrayList<>();
         for (Document field : documentList(table.get("fields"), id)) {
-            String fieldName = field.getString("name");
-            if (fieldName == null) {
-                throw unreadable(id);
-            }
+            String fieldName = requiredString(field, "name", id);
             try {
                 fields.add(field(fieldName, field));
             } catch (IllegalArgumentException | ClassCastException error) {
@@ -576,10 +567,7 @@ public final class MongoSchemaStore implements SchemaStore {
         }
         List<SourceIndex> indexes = new ArrayList<>();
         for (Document index : documentList(table.get("indexes"), id)) {
-            String indexName = index.getString("name");
-            if (indexName == null) {
-                throw unreadable(id);
-            }
+            String indexName = requiredString(index, "name", id);
             indexes.add(new SourceIndex(indexName, stringList(index.get("fields"), id), unique(index, id)));
         }
         var required = new ArrayList<List<String>>();
@@ -653,6 +641,13 @@ public final class MongoSchemaStore implements SchemaStore {
             throw unreadable(id);
         }
         return flag;
+    }
+
+    private static String requiredString(Document document, String field, String id) {
+        if (!(document.get(field) instanceof String value)) {
+            throw unreadable(id);
+        }
+        return value;
     }
 
     private static TapstateException unreadable(String id) {

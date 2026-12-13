@@ -397,29 +397,31 @@ public final class MongoArtifactStore implements ArtifactStore {
         var exactIds = new java.util.HashSet<String>();
         for (int at = 0; at < requested.size(); at += 64) {
             var slice = requested.subList(at, Math.min(at + 64, requested.size()));
-            var batch = new ArrayList<Resource>();
-            if (readInventorySlice(kind, slice, batch)) batch.forEach(resource -> exactIds.add(resource.id()));
-            found.addAll(batch);
+            readInventorySlice(kind, slice, found, exactIds);
         }
         Optional<String> managed = "source".equals(kind) && !found.isEmpty() ? managedDefaultSourceId() : Optional.empty();
         return new ReadableInventory(found, Optional.empty(), managed, exactIds);
     }
 
-    private boolean readInventorySlice(String kind, List<String> slice, List<Resource> found) {
+    private void readInventorySlice(String kind, List<String> slice, List<Resource> found, Set<String> exactIds) {
         var requested = Set.copyOf(slice);
-        boolean exact = true;
+        var sliceExact = new java.util.HashSet<String>();
+        boolean clean = true;
         try (MongoCursor<Document> cursor = collection.find(new Document("_id", new Document("$in", slice))).iterator()) {
             while (cursor.hasNext()) {
                 Document doc = cursor.next();
                 if (doc.get("_id") instanceof String id && requested.contains(id)) {
                     Resource resource = codec.decode(doc);
-                    if (kind.equals(resource.kind())) found.add(resource);
+                    if (kind.equals(resource.kind())) {
+                        found.add(resource);
+                        if (id.equals(resource.id())) sliceExact.add(id);
+                    }
                 } else {
-                    exact = false;
+                    clean = false;
                 }
             }
         }
-        return exact;
+        if (clean) exactIds.addAll(sliceExact);
     }
 
     @Override
