@@ -139,7 +139,8 @@ final class NativeValidationPdkPlans implements NativeValidationFullJob.Factory 
                         var key=new ValidationKeyBinding("union",ref.read().physicalKey(),Set.of(),ValidationOperatorProgram.ROW);
                         var handle=PdkValidationReads.scan(NativeValidationPdkRows.rowConnection(resource,artifact),artifact,
                                 CanonicalHash.of(resource),table.table(),new PdkValidationReads.Binding(table.modelVersion(),table.codecBinding()),
-                                key.components(),false,active,allocation.queryExecutor(),allocation.decodeExecutor(),2,ValidationOperatorProgram.ROW);
+                                key.components(),false,active,allocation.queryExecutor(),allocation.decodeExecutor(),2,
+                                ValidationOperatorProgram.ROW, PdkValidationReads.POSTGRES_NATIVE_FIELDS, true);
                         unionReaders.add(handle);
                         inputs.add(new ValidationUnionRows.Input(table,key,handle));
                     }

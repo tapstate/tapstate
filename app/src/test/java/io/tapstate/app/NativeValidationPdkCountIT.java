@@ -367,7 +367,8 @@ class NativeValidationPdkCountIT {
                 sourceRows.insertMany(List.of(new Document("_id", 1L).append("amount", 349L),
                         new Document("_id", 2L).append("amount", 20L)));
                 f.raw.getDatabase(sourceDb).getCollection("items").insertMany(List.of(
-                        new Document("_id", 2L).append("amount", 21L), new Document("_id", 3L)));
+                        new Document("_id", 2L).append("amount", 21L), new Document("_id", 3L),
+                        new Document("_id", 4L).append("amount", 40L)));
             } else if (union) {
                 sourceRows.insertMany(List.of(new Document("_id",1L),new Document("_id",2L)));
                 f.raw.getDatabase(sourceDb).getCollection("items").insertMany(List.of(new Document("_id",2L),new Document("_id",3L)));
@@ -470,7 +471,8 @@ class NativeValidationPdkCountIT {
                         .append("price",999L).append("flag",1L));
             } else if (fullUnion) {
                 f.raw.getDatabase(database).getCollection("orders").insertMany(List.of(
-                        new Document("_id", 1L).append("amount", 999L), new Document("_id", 2L).append("amount", 20L)));
+                        new Document("_id", 1L).append("amount", 999L), new Document("_id", 2L).append("amount", 20L),
+                        new Document("_id", 4L).append("amount", 41L)));
             } else if(join!=null) {
                 f.raw.getDatabase(database).getCollection("orders").insertMany(List.of(
                         new Document("_id",1L).append("price",999L),new Document("_id",2L).append("price",null)));
@@ -895,7 +897,7 @@ class NativeValidationPdkCountIT {
                     assertThat(businessReads(f, database, "orders")).isPositive();
                 }
                 } else {
-                    assertThat(report.rootCount()).isEqualTo(renameExpand ? method == ValidationMethod.FULL_COLUMN ? 3 : 2 : referenceRollup ? 2 : fullUnion ? 3 : nestFilter || prefixNest ? method == ValidationMethod.FULL_COLUMN || filterDuplicate ? 3 : 2 : flat ? 3 : wrongParent || left ? 1 : join!=null && !replay ? (method==ValidationMethod.UNIQUE_KEY ? 1 : 2) : nested || replay ? (method==ValidationMethod.UNIQUE_KEY ? 0 : 1) : method==ValidationMethod.UNIQUE_KEY ? 3 : 4);
+                    assertThat(report.rootCount()).isEqualTo(renameExpand ? method == ValidationMethod.FULL_COLUMN ? 3 : 2 : referenceRollup ? 2 : fullUnion ? 4 : nestFilter || prefixNest ? method == ValidationMethod.FULL_COLUMN || filterDuplicate ? 3 : 2 : flat ? 3 : wrongParent || left ? 1 : join!=null && !replay ? (method==ValidationMethod.UNIQUE_KEY ? 1 : 2) : nested || replay ? (method==ValidationMethod.UNIQUE_KEY ? 0 : 1) : method==ValidationMethod.UNIQUE_KEY ? 3 : 4);
                     var roots=access.reports().roots(reference,new ValidationReports.Paging(0,100));
                     assertThat(roots.items()).hasSize((int)report.rootCount());
                     for (var summary:roots.items())assertThat(access.reports().root(reference,summary.id()).orElseThrow().root()).isEqualTo(summary.root());
@@ -915,6 +917,9 @@ class NativeValidationPdkCountIT {
                         assertThat(missing.getList("findings", Document.class).getFirst().toJson()).contains("items", "detail", "15");
                     }
                     if (fullUnion) {
+                        // A disjoint row found only on the second branch must retain its non-key fields.
+                        var disjoint = root(differences, "orders", 4).get("payload", Document.class);
+                        assertThat(disjoint.get("counts", Document.class)).containsOnlyKeys("TARGET_VALUE");
                         var overlap = root(differences, "orders", 2).get("payload", Document.class);
                         assertThat(overlap.get("counts", Document.class)).containsOnlyKeys("SOURCE_DUPLICATE");
                         assertThat(overlap.get("checks", Document.class))
@@ -1045,6 +1050,11 @@ class NativeValidationPdkCountIT {
                                 assertThat(difference.get("root", Document.class).toJson()).contains("102");
                                 assertThat(comparisonValue.get("source", Document.class).toJson()).contains(referenceRollup ? "14" : "7");
                                 assertThat(comparisonValue.get("target", Document.class).toJson()).contains(referenceRollup ? "15" : "8");
+                            } else if (fullUnion && difference.equals(root(differences, "orders", 4))) {
+                                assertThat(comparisonValue.get("source", Document.class)
+                                        .getEmbedded(List.of("value", "value", "value"), Long.class)).isEqualTo(40L);
+                                assertThat(comparisonValue.get("target", Document.class)
+                                        .getEmbedded(List.of("value", "value", "value"), Long.class)).isEqualTo(41L);
                             } else {
                                 if(nested && !flat)assertThat(comparisonValue.get("finding",Document.class).toJson()).contains("items","parts","501","amount");
                                 assertThat(comparisonValue.get("source",Document.class).toJson()).contains("349");

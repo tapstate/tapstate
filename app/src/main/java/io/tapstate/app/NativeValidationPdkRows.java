@@ -292,7 +292,8 @@ final class NativeValidationPdkRows implements NativeValidationFullJob.Plan {
         ValidationReadHandle raw=null;
         try{
             raw=PdkValidationReads.scan(connection(table,source),ref,CanonicalHash.of(source),table.table(),binding(table),
-                    key.components(),false,()->{require();guard.run();},original.resources().queryExecutor(),original.resources().decodeExecutor(),2,ROW);
+                    key.components(),full(),()->{require();guard.run();},original.resources().queryExecutor(),
+                    original.resources().decodeExecutor(),2,ROW,PdkValidationReads.POSTGRES_NATIVE_FIELDS,true);
             var handle=raw;
             read.attach(handle::close,handle.workersExited(),handle.rowsReleased(),PdkValidationReads.cleanupCompleted(handle));
             return new ValidationRowCursor(){
