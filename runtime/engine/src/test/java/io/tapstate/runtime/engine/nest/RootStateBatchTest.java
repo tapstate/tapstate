@@ -387,6 +387,113 @@ class RootStateBatchTest {
         });
     }
 
+    @Test
+    void aHotReplicaRootCannotEscapeAnEvidenceStallOrOverflowTheStateQueue() throws Exception {
+        var topology = NestTopology.compile("pipeline", "doc", nest("customer", List.of("customer_id"),
+                embed("policy", "customer_id", "customer_id", EmbedAs.ARRAY, "policies", List.of("policy_no"))), tables());
+        var protecting = new java.util.concurrent.CountDownLatch(1);
+        var evidence = new java.util.concurrent.CompletableFuture<Void>();
+        var state = new java.util.concurrent.CompletableFuture<Void>();
+        var later = new java.util.concurrent.CountDownLatch(1);
+        var third = new java.util.concurrent.CountDownLatch(1);
+        var protectedRoots = new java.util.concurrent.CopyOnWriteArrayList<String>();
+        var confirmed = java.util.concurrent.ConcurrentHashMap.<String>newKeySet();
+        var persisted = new java.util.concurrent.ConcurrentHashMap<Object, byte[]>();
+        var store = new NestStore<RootAssembly>() {
+            @Override public RootAssembly load(Object key) { return null; }
+            @Override public void save(Object key, RootAssembly root) {
+                if (key.equals(List.of("C1"))) state.orTimeout(30, java.util.concurrent.TimeUnit.SECONDS).join();
+                persisted.put(key, NestStateEncoding.encode(root));
+            }
+            @Override public void remove(Object key) { throw new AssertionError("unexpected removal"); }
+            @Override public long count() { return persisted.size(); }
+        };
+        var images = new java.util.LinkedHashMap<Object, Map<String, Object>>();
+        var replica = new NestBinding.ReplicaSnapshotRows() {
+            @Override public List<NestTopology.Branch> branches() { return topology.snapshotBranches(); }
+            @Override public List<String> rowKey(int ordinal) { return List.of("policy_id"); }
+            @Override public Optional<List<NestBinding.SnapshotChild>> read(List<Envelope> roots) {
+                throw new AssertionError("the prepared tree already contains the images");
+            }
+            @Override public Map<Object, Map<String, Object>> selected(int ordinal, Map<Object, Map<String, Object>> keys) {
+                var found = new java.util.LinkedHashMap<Object, Map<String, Object>>();
+                keys.forEach((key, row) -> found.put(key, images.get(row.get("policy_id"))));
+                return found;
+            }
+            @Override public NestBinding.SnapshotWrites writes() {
+                return documents -> {
+                    assertThat(documents).hasSize(1);
+                    String id = (String) documents.getFirst().after().get("customer_id");
+                    if (id.equals("C1")) {
+                        protecting.countDown();
+                        evidence.orTimeout(30, java.util.concurrent.TimeUnit.SECONDS).join();
+                    }
+                    protectedRoots.add(id);
+                    if (id.equals("C3")) third.countDown();
+                    return () -> {
+                        confirmed.add(id);
+                        if (id.equals("C2")) later.countDown();
+                    };
+                };
+            }
+        };
+        var processor = new AssemblerProcessor(topology.assembler(), topology.slots(), store, "doc")
+                .withReplicaSnapshotRows(replica);
+        var out = new TestOutbox(8);
+        processor.init(out, new TestProcessorContext());
+        var inbox = new TestInbox();
+        var expected = new ArrayList<Map<String, Object>>();
+        long maxPayload = 0;
+        for (int root = 1; root <= 3; root++) {
+            var children = new ArrayList<NestBinding.SnapshotChild>();
+            var lines = new ArrayList<Map<String, Object>>();
+            long payload = 0;
+            for (int line = 1; line <= (root == 1 ? 4096 : 1); line++) {
+                String id = root + "-" + line;
+                var fields = row("customer_id", "C" + root, "policy_id", id, "policy_no", line, "text", "x".repeat(1024));
+                images.put(id, fields);
+                lines.add(fields);
+                payload += io.tapstate.core.event.PayloadBytes.ofRow(fields);
+                children.add(new NestBinding.SnapshotChild(1, Envelope.read(line, "policy", fields, null).withOrder(SNAPSHOT)));
+            }
+            maxPayload = Math.max(maxPayload, payload);
+            expected.add(row("customer_id", "C" + root, "policies", lines));
+            var wave = NestSnapshotProcessor.assemble(topology, List.of(snapshotRoot(root)), children, replica);
+            inbox.add(wave.roots().getFirst());
+        }
+        var drained = new java.util.concurrent.FutureTask<>(() -> {
+            processor.process(0, inbox);
+            return processor.complete();
+        });
+        Thread.ofVirtual().start(drained);
+        try {
+            assertThat(protecting.await(10, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+            assertThat(out.queue(0)).isEmpty();
+            assertThat(persisted).isEmpty();
+            evidence.complete(null);
+            assertThat(later.await(10, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+            assertThat(third.await(1, java.util.concurrent.TimeUnit.SECONDS))
+                    .as("the third wave must wait behind two pending state batches").isFalse();
+            assertThat(confirmed).containsExactly("C2");
+            assertThat(protectedRoots).containsExactly("C1", "C2");
+            assertThat(persisted.keySet()).isEqualTo(Set.of(List.of("C2")));
+            assertThat(drained.isDone()).isFalse();
+        } finally {
+            evidence.complete(null);
+            state.complete(null);
+        }
+        assertThat(drained.get(15, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+        assertThat(confirmed).containsExactlyInAnyOrder("C1", "C2", "C3");
+        assertThat(out.queue(0)).extracting(item -> ((Envelope) item).after()).containsExactlyElementsOf(expected);
+        for (int root = 1; root <= 3; root++) {
+            var assembly = (RootAssembly) NestStateEncoding.decode("root", persisted.get(List.of("C" + root)));
+            RootAssembly.resolveChildren(List.of(assembly), topology.assembler().inboundFor(List.of("policies")), replica, null, false);
+            assertThat(assembly.render(topology.slots())).contains(expected.get(root - 1));
+        }
+        System.out.printf("NEST peak child payload=%d hot-state=%d children=%d%n", maxPayload,
+                persisted.get(List.of("C1")).length, images.size());
+    }
+
     private static Envelope policy(long seq, String root, String id) {
         return Envelope.insert(seq, "policy",
                 row("customer_id", root, "policy_id", id, "policy_no", id), null)
