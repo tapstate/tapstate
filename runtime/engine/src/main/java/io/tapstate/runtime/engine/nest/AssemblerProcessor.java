@@ -921,7 +921,11 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
         }
         inbox.remove();
         // Append settles each version; folding keeps at most one bounded drain of distinct roots.
-        if (!sending.foldingAllowed() || touched.size() >= (replicaSnapshotRows == null
+        // A recaptured delete may have another ring position. Preserve the original
+        // unconfirmed effect before a later delivery can replace its tombstone.
+        boolean replay = initialOutputs != null && item instanceof Envelope change && change.op() == Op.DELETE
+                && touched.values().stream().anyMatch(root -> root.replayedDelete != null);
+        if (replay || !sending.foldingAllowed() || touched.size() >= (replicaSnapshotRows == null
                 ? DrainFolding.MAX_KEYS_HELD : RootWrites.KEYS)) {
             settleInput(touched, ownedSnapshot, batchSnapshotSettlement);
             touched.clear();
@@ -1768,7 +1772,11 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
     // A persisted assembly can precede the target receipt. Consult the durable floor only
     // after the ordering check rejected a replay, never for an ordinary new row.
     private boolean confirmedReplay(Map<String, ChainPosition> positions) {
-        if (replicaSnapshotRows == null || positions.isEmpty()) return false;
+        return replicaSnapshotRows != null && confirmedPositions(positions);
+    }
+
+    private boolean confirmedPositions(Map<String, ChainPosition> positions) {
+        if (positions.isEmpty()) return false;
         for (var entry : positions.entrySet()) {
             var order = entry.getValue().order();
             if (order.seq() < 0 || floor.of(entry.getKey()).filter(resume -> order.compareTo(resume) < 0).isEmpty()) {
@@ -1819,6 +1827,35 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
         document.inputBytes = Math.max(document.inputBytes, PayloadBytes.of(event));
         document.ts = event.ts();
         if (NestKeys.isDeletion(event)) {
+            var pending = document.assembly.pendingDelete();
+            if (initialOutputs != null && pending != null && !pending.before().isEmpty()
+                    && !document.assembly.rootDeletedAt(order) && !document.assembly.rootHasPassed(order)) {
+                // Re-reading the source can assign a second sequence to an earlier deletion.
+                // A higher sequence cannot retire an effect inherited from another execution.
+                if (pending.covered().equals(deleted.get(key))) {
+                    if (first) touched.remove(key);
+                    SettledPositions.fold(settledAhead, event.positions());
+                    return;
+                }
+                if (!confirmedPositions(pending.covered())) throw RootMoveAcks.unconfirmed(vertex);
+            }
+            if (initialOutputs != null && !document.rootDeleted
+                    && (document.assembly.rootDeletedAt(order) || document.assembly.rootHasPassed(order))) {
+                if (confirmedPositions(event.positions())) {
+                    if (first) touched.remove(key);
+                    return;
+                }
+                var proof = pending;
+                var prior = history(document.assembly);
+                if (!document.assembly.rootDeletedAt(order) || proof == null || !proof.root().equals(key) || event.positions().isEmpty()
+                        || !proof.covered().entrySet().containsAll(event.positions().entrySet())
+                        || prior.outputs().values().stream().anyMatch(last -> last.visible()
+                                || !last.positions().entrySet().containsAll(event.positions().entrySet()))) {
+                    throw RootMoveAcks.unconfirmed(vertex);
+                }
+                document.replayedDelete = proof;
+                document.assembly.coverRootReplay(proof.covered());
+            }
             document.assembly.deleteRoot(order, event.positions());
             document.rootDeleted = true;
             return;
@@ -2382,7 +2419,17 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
         if (!document.rootDeleted) return;
         Map<String, ChainPosition> covered = document.assembly.coveredByADeletion();
         var deletion = Envelope.delete(document.ts, outputStream, keyRow(key), null).withPositions(covered);
-        var output = recordOutput(document.assembly, deletion);
+        Envelope output;
+        if (document.replayedDelete != null) {
+            var before = document.replayedDelete.before();
+            output = before.isEmpty() ? null : replayDeletion(key, document, before, covered);
+        } else {
+            output = recordOutput(document.assembly, deletion);
+            if (initialOutputs != null && !document.rootDeparture) {
+                document.assembly.rememberDelete(new ArrayList<>((List<?>) key),
+                        output == null ? Map.of() : output.before(), covered);
+            }
+        }
         if (output != null) outgoing.add(output);
         else if (!document.rootDeparture) SettledPositions.fold(settledAhead, covered);
         document.assembly.deletionSent();
@@ -2390,6 +2437,17 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
         // A removed root has no window left to hold a later arrival back.
         windows.remove(key);
         stopWaitingForReference(key);
+    }
+
+    private Envelope replayDeletion(Object key, Touched document, Map<String, Object> before,
+            Map<String, ChainPosition> covered) {
+        if (!outputStages.isEmpty() || !key.equals(NestKeys.valuesOf(before, vertex.partitionKey()))
+                || initialOutputs.outputs().keySet().stream().anyMatch(target ->
+                        target.key().stream().anyMatch(field -> before.get(field) == null))) {
+            throw RootMoveAcks.unconfirmed(vertex);
+        }
+        return Envelope.delete(document.ts, outputStream, before, null).withPositions(covered)
+                .withDeleteOwnerFields(vertex.partitionKey());
     }
 
     private void weighStoredRoot(Object key, Touched document) {
@@ -3022,6 +3080,7 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
         private final boolean heldNothing;
 
         private boolean rootDeleted;
+        private RootAssembly.PendingDelete replayedDelete;
         private boolean rootDeparture;
         private RootMoveAcks.Ticket moveTicket;
         private RootMoveAcks.Ticket handover;

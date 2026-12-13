@@ -110,11 +110,34 @@ public final class RootAssembly implements Serializable {
     // Null on legacy bytes. Only creation of a new root may initialize a never-emitted history.
     private transient NestOutputHistory outputHistory;
 
+    // The post-delete history is invisible even when the target has not received its delete.
+    // An empty key image records an intentional no-op (for example a filtered root).
+    record PendingDelete(List<Object> root, Map<String, Object> before,
+            Map<String, ChainPosition> covered) implements Serializable {
+        PendingDelete {
+            root = List.copyOf(root);
+            before = Collections.unmodifiableMap(new LinkedHashMap<>(before));
+            covered = Map.copyOf(covered);
+        }
+    }
+
+    private transient PendingDelete pendingDelete;
+
+    PendingDelete pendingDelete() { return pendingDelete; }
+
+    void rememberDelete(List<Object> key, Map<String, Object> before, Map<String, ChainPosition> covered) {
+        pendingDelete = new PendingDelete(key, before, covered);
+    }
+
     // Keep the UID 2 field list for ordinary roots. Only selected targets need extension data.
     @Serial
     private void writeObject(ObjectOutputStream out) throws IOException {
         out.defaultWriteObject();
         if (outputHistory != null) outputHistory.writeTo(out);
+        if (pendingDelete != null) {
+            out.write(1);
+            out.writeObject(pendingDelete);
+        }
     }
 
     @Serial
@@ -137,7 +160,12 @@ public final class RootAssembly implements Serializable {
             outputHistory = (NestOutputHistory) fields.get("outputHistory", null);
         } else {
             int version = in.read();
-            if (version >= 0) outputHistory = NestOutputHistory.readFrom(in, version);
+            if (version >= 0) {
+                outputHistory = NestOutputHistory.readFrom(in, version);
+                int receipt = in.read();
+                if (receipt == 1) pendingDelete = (PendingDelete) in.readObject();
+                else if (receipt != -1) throw new java.io.InvalidObjectException("unknown root delete version");
+            }
         }
     }
 
@@ -152,17 +180,22 @@ public final class RootAssembly implements Serializable {
     /** Encode an isolated stopped candidate, restoring the original even when encoding fails. */
     byte[] encodeCandidate(NestOutputHistory candidate) {
         var original = outputHistory;
+        var originalDelete = pendingDelete;
         try {
             outputHistory = candidate;
+            if (candidate == null || original == null || !candidate.outputs().keySet().equals(original.outputs().keySet())) {
+                pendingDelete = null;
+            }
             return NestStateEncoding.encode(this);
         } finally {
             outputHistory = original;
+            pendingDelete = originalDelete;
         }
     }
 
     Map<String, Object> coldState() {
         var nodes = new ColdNodes();
-        return doc("rootRow", value(rootFields), "rootOrder", order(rootOrder), "rootPresent", rootPresent,
+        var state = doc("rootRow", value(rootFields), "rootOrder", order(rootOrder), "rootPresent", rootPresent,
                 "flatFields", flatFields == null ? null : entries(flatFields, key -> key, keys -> List.copyOf(keys)),
                 "missing", missingObjectReferences == null ? null : array(missingObjectReferences,
                         ref -> doc("path", ref.path(), "namespace", ref.namespace(), "key", value(ref.key()))),
@@ -174,6 +207,12 @@ public final class RootAssembly implements Serializable {
                 "rootLowest", positions(fromRoot.lowest), "rootHighest", positions(fromRoot.highest),
                 "held", array(heldElements, NestStateEncoding::element), "history", history(outputHistory),
                 "nodes", nodes.documents);
+        if (pendingDelete != null) {
+            state.put("pendingDelete", doc("version", i32(1), "root", value(pendingDelete.root()),
+                    "emitted", !pendingDelete.before().isEmpty(), "before", value(pendingDelete.before()),
+                    "covered", positions(pendingDelete.covered())));
+        }
+        return state;
     }
 
     static RootAssembly fromColdState(Fields state) {
@@ -218,6 +257,16 @@ public final class RootAssembly implements Serializable {
         root.fromRoot.highest.putAll(readPositions(state.get("rootHighest")));
         root.heldElements = new ArrayList<>(readArray(state.get("held"), NestStateEncoding::readElement));
         root.outputHistory = readHistory(state.get("history"));
+        if (state.document().containsKey("pendingDelete")) {
+            var receipt = state.fields("pendingDelete");
+            if (receipt.integer("version") != 1 || root.rootPresent || root.rootOrder == null || root.outputHistory == null
+                    || root.outputHistory.outputs().values().stream().anyMatch(NestOutputHistory.Last::visible)) {
+                throw new IllegalArgumentException();
+            }
+            var before = row(receipt.get("before"));
+            if (before == null || receipt.bool("emitted") == before.isEmpty()) throw new IllegalArgumentException();
+            root.rememberDelete(tuple(receipt.get("root")), before, readPositions(receipt.get("covered")));
+        }
         return root;
     }
 
@@ -472,6 +521,7 @@ public final class RootAssembly implements Serializable {
         if (!wins(order, rootOrder)) {
             return false;
         }
+        pendingDelete = null;
         rootFields = copyOf(fields);
         rootOrder = order;
         rootPresent = true;
@@ -519,6 +569,7 @@ public final class RootAssembly implements Serializable {
         if (!wins(order, rootOrder)) {
             return false;
         }
+        pendingDelete = null;
         rootFields = null;
         rootOrder = order;
         rootPresent = false;

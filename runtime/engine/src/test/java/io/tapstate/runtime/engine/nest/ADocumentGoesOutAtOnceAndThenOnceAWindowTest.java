@@ -136,6 +136,86 @@ class ADocumentGoesOutAtOnceAndThenOnceAWindowTest {
     }
 
     @Test
+    void aNewerDeleteCannotDisposeOfAnUnconfirmedEarlierEffect() throws Exception {
+        var target = new NestBinding.OutputTarget("names", "people", "origin", List.of("name"), List.of("customer_id"));
+        var processor = throttled(0).withOutputTargets(List.of(target));
+        var key = List.of("C1");
+        feed(processor, ROOT_ROWS, customer(1, "C1", "101"));
+        feed(processor, ROOT_ROWS, customerGone(2, "C1").withSrcPos("initial"));
+        var bytes = NestStateEncoding.encode(store.load(key));
+        store.save(key, (RootAssembly) NestStateEncoding.decode("root", bytes));
+        var resumed = throttled(0).withOutputTargets(List.of(target));
+        var unrelated = customerGone(3, "C1").withSrcPos("other");
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> feed(resumed, ROOT_ROWS, unrelated))
+                .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class,
+                        failure -> assertThat(failure.code()).isEqualTo(NestError.ROOT_HANDOVER_UNCONFIRMED));
+        assertThat(outbox.queue(0)).isEmpty();
+        assertThat(NestStateEncoding.encode(store.load(key))).isEqualTo(bytes);
+    }
+
+    @Test
+    void unconfirmedDeleteReplaysItsOriginalKeyAfterColdRead() throws Exception {
+        var target = new NestBinding.OutputTarget("names", "people", "origin", List.of("name"), List.of("customer_id"));
+        var processor = throttled(0).withOutputTargets(List.of(target));
+        var key = List.of("C1");
+        feed(processor, ROOT_ROWS, customer(1, "C1", "101"));
+        var deletion = customerGone(2, "C1").withSrcPos("delete-2");
+        var initial = feed(processor, ROOT_ROWS, deletion);
+        assertThat(initial).singleElement().satisfies(event -> assertThat(event.before())
+                .containsExactlyInAnyOrderEntriesOf(Map.of("name", "101", "customer_id", "C1")));
+        var encoded = NestStateEncoding.encode(store.load(key));
+        var restored = (RootAssembly) NestStateEncoding.decode("root", encoded);
+        try (var in = new java.io.ObjectInputStream(new java.io.ByteArrayInputStream(StateWaveSize.encode(restored)))) {
+            assertThat(((RootAssembly) in.readObject()).pendingDelete()).isEqualTo(restored.pendingDelete());
+        }
+        assertThat(restored.outputHistory().outputs().get(target).visible()).isFalse();
+        store.save(key, restored);
+        var resumed = throttled(0).withOutputTargets(List.of(target));
+        var replay = feed(resumed, ROOT_ROWS, deletion);
+        assertThat(replay).singleElement().satisfies(event -> {
+            assertThat(event.op()).isEqualTo(Op.DELETE);
+            assertThat(initial.getFirst().deleteOwnerFields()).isEmpty();
+            assertThat(event.deleteOwnerFields()).containsExactly("customer_id");
+            assertThat(event.before()).isEqualTo(initial.getFirst().before());
+            assertThat(event.positions()).isEqualTo(initial.getFirst().positions());
+        });
+        feed(resumed, ROOT_ROWS, customer(3, "C1", "102"));
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> feed(resumed, ROOT_ROWS, deletion))
+                .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class,
+                        failure -> assertThat(failure.code()).isEqualTo(NestError.ROOT_HANDOVER_UNCONFIRMED));
+        assertThat(outbox.queue(0)).isEmpty();
+        assertThat(store.load(key).pendingDelete()).isNull();
+        assertThat(store.load(key).outputHistory().outputs().get(target).values()).containsEntry("name", "102");
+    }
+
+    @Test
+    void anUnprovenReplayCannotSettleAFormerBusinessKey() throws Exception {
+        var target = new NestBinding.OutputTarget("names", "people", "origin", List.of("name"), List.of("customer_id"));
+        var processor = throttled(0).withOutputTargets(List.of(target));
+        var key = List.of("C1");
+        feed(processor, ROOT_ROWS, customer(1, "C1", "101"));
+        var deletion = customerGone(2, "C1").withSrcPos("delete-2");
+        feed(processor, ROOT_ROWS, deletion);
+        var original = store.load(key);
+        var acknowledged = new AssemblerProcessor(TOPOLOGY.assembler(), TOPOLOGY.slots(), store, "doc",
+                stream -> java.util.Optional.of(at(3))).withOutputTargets(List.of(target));
+        acknowledged.init(outbox, new TestProcessorContext());
+        assertThat(feed(acknowledged, ROOT_ROWS, deletion)).isEmpty();
+        var cold = new java.util.LinkedHashMap<>(original.coldState());
+        var legacy = new java.util.LinkedHashMap<>(cold);
+        legacy.remove("pendingDelete");
+        for (var image : List.of(legacy, cold)) {
+            var event = image == legacy ? deletion : deletion.withSrcPos("another-token");
+            store.save(key, RootAssembly.fromColdState(NestStateEncoding.fields(image)));
+            var resumed = throttled(0).withOutputTargets(List.of(target));
+            org.assertj.core.api.Assertions.assertThatThrownBy(() -> feed(resumed, ROOT_ROWS, event))
+                    .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class,
+                            failure -> assertThat(failure.code()).isEqualTo(NestError.ROOT_HANDOVER_UNCONFIRMED));
+            assertThat(outbox.queue(0)).isEmpty();
+        }
+    }
+
+    @Test
     void foldingOnePositionRetainsTheHighestTokenAndOtherInputChains() {
         var target = new NestBinding.OutputTarget("names", "people", "origin", List.of("name"), List.of());
         var history = NestOutputHistory.fresh(List.of(target));

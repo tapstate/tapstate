@@ -50,15 +50,23 @@ class DefaultKeyMoveRecoveryIT {
 
     @Test
     void aDistinctBusinessKeyWaitsForStateAndRefusesAnUnconfirmedMove() throws Exception {
-        businessKeyRecovery(false);
+        businessKeyRecovery(false, null);
     }
 
     @Test
     void aConfirmedSourceKeyMoveRetiresBeforeTheNextBusinessKeyDelete() throws Exception {
-        businessKeyRecovery(true);
+        businessKeyRecovery(true, null);
     }
 
-    private static void businessKeyRecovery(boolean confirmed) throws Exception {
+    private enum DeleteGap { BEFORE_WRITE, AFTER_WRITE, REUSED_KEY }
+
+    @ParameterizedTest(name = "{0}")
+    @EnumSource(DeleteGap.class)
+    void onlyTheUnconfirmedDeleteOfTheOriginalOwnerCanBeReplayed(DeleteGap gap) throws Exception {
+        businessKeyRecovery(true, gap);
+    }
+
+    private static void businessKeyRecovery(boolean confirmed, DeleteGap gap) throws Exception {
         DockerGate.require();
         RealConnectorGate.require("mysql", "mongodb", "mongodb-atlas");
         String database = "nest_business_" + UUID.randomUUID().toString().replace("-", "");
@@ -67,12 +75,12 @@ class DefaultKeyMoveRecoveryIT {
                 .withTmpFs(Map.of("/data/db", "rw,size=1g", "/data/configdb", "rw,size=16m"))
                 .withCommand("--replSet", "docker-rs", "--bind_ip_all", "--setParameter", "enableTestCommands=1")) {
             db.start();
-            verifyBusinessKeyDelivery(db, database, mysql, confirmed);
+            verifyBusinessKeyDelivery(db, database, mysql, confirmed, gap);
         }
     }
 
     private static void verifyBusinessKeyDelivery(org.testcontainers.containers.MongoDBContainer db,
-            String database, Map<String, Object> mysql, boolean confirmed) throws Exception {
+            String database, Map<String, Object> mysql, boolean confirmed, DeleteGap gap) throws Exception {
         try (var connection = SharedMySql.connect(mysql); var sql = connection.createStatement();
                 var storage = PreparedNativeStore.createOn(db).retainingConnectorDirectory();
                 var client = MongoClients.create(storage.cacheUri());
@@ -166,6 +174,16 @@ class DefaultKeyMoveRecoveryIT {
             var initialWrites = profile.find(targetOperations).into(new ArrayList<>());
             assertThat(initialWrites).extracting(write -> write.get("command", Document.class).get("q"))
                     .containsExactlyInAnyOrder(new Document("ID", 101L), new Document("ID", 102L));
+            if (gap != null) {
+                assertThat(sql.executeUpdate("UPDATE MOVE_RECOVERY SET ROW_ID=51, VAL=21 WHERE ROW_ID=41")).isOne();
+                Await.until("the source move to settle before the independent deletion", BOUND,
+                        () -> acknowledged(documents, chain, consumer) >= 0 && windows.countDocuments(interval) == 0
+                                && expected.equals(rows.find(new Document("ID", 101)).first()),
+                        () -> control.pipelineStatus(PIPELINE) + " " + rows.find().into(new ArrayList<>()));
+                verifyInterruptedDeletion(gap, storage, server, sql, documents, cache, target, admin,
+                        chain, consumer, expected, untouched);
+                return;
+            }
             long safe = acknowledged(documents, chain, consumer);
             String fault = confirmed ? "failCommand" : HOLD;
             var rule = confirmed
@@ -225,6 +243,69 @@ class DefaultKeyMoveRecoveryIT {
                         () -> restarted.state(PIPELINE).orElse(null) == io.tapstate.core.lifecycle.PipelineState.STOPPED,
                         () -> restarted.pipelineStatus(PIPELINE).toString());
             }
+        }
+    }
+
+    private static void verifyInterruptedDeletion(DeleteGap gap, PreparedNativeStore storage, RealProcessServer server,
+            Statement sql, NativeSrsDocuments documents, MongoDatabase cache, MongoDatabase target, MongoDatabase admin,
+            String chain, String consumer, Document expected, Document untouched) throws Exception {
+        var rows = target.getCollection(TABLE);
+        var states = SystemCollections.CACHE_NEST_STATE.on(cache);
+        var profile = target.getCollection("system.profile");
+        var removes = new Document("ns", rows.getNamespace().getFullName()).append("op", "remove");
+        long safe = acknowledged(documents, chain, consumer);
+        boolean beforeWrite = gap == DeleteGap.BEFORE_WRITE;
+        String fault = beforeWrite ? "failCommand" : HOLD;
+        var rule = beforeWrite
+                ? new Document("failCommands", List.of("delete")).append("namespace", rows.getNamespace().getFullName())
+                        .append("blockConnection", true).append("blockTimeMS", 15000).append("errorCode", 13)
+                : new Document("ns", rows.getNamespace().getFullName()).append("commands", List.of("delete"));
+        var armed = admin.runCommand(new Document("configureFailPoint", fault).append("mode", "alwaysOn").append("data", rule));
+        String boot;
+        long event;
+        var tombstone = new Document("state.kind", "root").append("state.payload.rootPresent", false);
+        try {
+            assertThat(sql.executeUpdate("DELETE FROM MOVE_RECOVERY WHERE ROW_ID=51")).isOne();
+            admin.runCommand(new Document("waitForFailPoint", fault)
+                    .append("timesEntered", armed.get("count", Number.class).longValue() + 1).append("maxTimeMS", BOUND.toMillis()));
+            event = documents.largestSequence(chain, TABLE);
+            assertThat(event).isGreaterThan(safe);
+            assertThat(acknowledged(documents, chain, consumer)).isEqualTo(safe);
+            assertThat(rows.find(new Document("ID", 101)).first()).isEqualTo(beforeWrite ? expected : null);
+            assertThat(rows.find(new Document("ID", 102)).first()).isEqualTo(untouched);
+            assertThat(states.countDocuments(new Document(tombstone).append("state.payload.pendingDelete.version", 1))).isOne();
+            boot = originalBoot(storage, cache);
+            server.kill();
+        } finally {
+            admin.runCommand(new Document("configureFailPoint", fault).append("mode", "off"));
+        }
+        awaitOriginalBootExpired(storage, cache, boot);
+        assertThat(acknowledged(documents, chain, consumer)).isEqualTo(safe);
+        if (gap == DeleteGap.REUSED_KEY) {
+            rows.insertOne(new Document("ID", 101L).append("ROW_ID", 52L).append("VAL", 99L));
+        }
+        var retained = rows.find().into(new ArrayList<>());
+        long originalRemoves = profile.countDocuments(removes);
+        try (var replacement = Tiers.REAL_PROCESS.launch(storage)) {
+            var control = new ControlPlane(replacement.baseUrl());
+            storage.loginAndAwaitBusiness(control);
+            Await.until("the exact pending delete to be confirmed or refused", BOUND,
+                    () -> acknowledged(documents, chain, consumer) >= event || control.failure(PIPELINE).isPresent(),
+                    () -> control.pipelineStatus(PIPELINE) + " " + rows.find().into(new ArrayList<>()));
+            if (gap == DeleteGap.REUSED_KEY) {
+                assertThat(control.failure(PIPELINE).orElseThrow().code()).isEqualTo("TS0060003");
+                assertThat(acknowledged(documents, chain, consumer)).isEqualTo(safe);
+                assertThat(rows.find().into(new ArrayList<>())).containsExactlyInAnyOrderElementsOf(retained);
+                assertThat(profile.countDocuments(removes)).isEqualTo(originalRemoves);
+                return;
+            }
+            assertThat(control.failure(PIPELINE)).isEmpty();
+            assertThat(acknowledged(documents, chain, consumer)).isBetween(event, documents.largestSequence(chain, TABLE));
+            assertThat(rows.find().into(new ArrayList<>())).containsExactly(untouched);
+            assertThat(profile.countDocuments(removes)).isGreaterThan(originalRemoves);
+            var query = profile.find(removes).sort(new Document("$natural", -1)).first()
+                    .get("command", Document.class).get("q", Document.class);
+            assertThat(query).containsEntry("ID", 101L).containsEntry("ROW_ID", 51L);
         }
     }
 

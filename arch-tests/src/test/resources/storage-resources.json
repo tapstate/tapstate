@@ -4342,14 +4342,14 @@
     {
       "id": "mongo.cache.nest_state",
       "resourceVersion": 2,
-      "proposalVersion": 5,
+      "proposalVersion": 6,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "nest_state"
       ],
-      "responsibility": "Write-through Nest payload state. Outer format 3 retains the existing placement and key identity and carries a state document with kind, payloadVersion and payload. Supported shapes are root assembly, resolver state, parked subtree fragments, lookup rows and reverse-reference buckets. Preserve release routing, pending markers and target output history. The first BSON stage preserves full private images and ordered append assembly. Proven legacy state is retained for explicit reset and full rebuild; absence, corruption and unsupported formats are distinct.",
+      "responsibility": "Write-through Nest payload state. Outer format 3 retains the existing placement and key identity and carries a state document with kind, payloadVersion and payload. Supported shapes are root assembly, resolver state, parked subtree fragments, lookup rows and reverse-reference buckets. Preserve release routing, pending markers and target output history. Keep an optional versioned delete receipt on a root tombstone for explicit unique outputs. Persist the original projected key and owner values with the original root order and covered positions before dispatch. An exact unconfirmed replay must check its target binding and owner. Refuse ambiguous or missing evidence without acknowledging the event. Retire the receipt with the tombstone or on replacement of the root. The first BSON stage preserves full private images and ordered append assembly. Proven legacy state is retained for explicit reset and full rebuild; absence, corruption and unsupported formats are distinct.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoCacheOperatorStateStore"
       ],
@@ -4358,12 +4358,14 @@
       ],
       "recovery": "cache-nest-missing-objects-v1",
       "consistency": "cache-nest-single-root-v1",
-      "growth": "Existing Nest state growth and storage limits are retained. Bound one current output entry per explicit physical target and root by key widths and contributing source count. Omit history payloads for inferred keys. Retain complete typed values, original target identity and lossless source tokens. Count encoded history against root, handover and batch limits before release. The added set is proportional to currently missing references of each root, contains identities rather than copied customer rows, and is cleared or recomputed after completion, retargeting, deletion or subsequent root output; no extra per-event or per-run history. Count BSON payloads against the same root, handover and batch bounds. Remove redundant images only where the deployed replica read path proves it can recover them.",
+      "growth": "Existing Nest state growth and storage limits are retained. Bound one current output entry per explicit physical target and root by key widths and contributing source count. Omit history payloads for inferred keys. Retain complete typed values, original target identity and lossless source tokens. Count encoded history against root, handover and batch limits before release. The added set is proportional to currently missing references of each root, contains identities rather than copied customer rows, and is cleared or recomputed after completion, retargeting, deletion or subsequent root output; no extra per-event or per-run history. Count BSON payloads including at most one outstanding deletion image per deleted root against the same root, handover and batch bounds. Remove redundant images only where the deployed replica read path proves it can recover them.",
       "evidence": [
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoCacheOperatorStateStoreIT.java",
         "runtime/engine/src/main/java/io/tapstate/runtime/engine/nest/RootAssembly.java",
         "runtime/engine/src/main/java/io/tapstate/runtime/engine/nest/AssemblerProcessor.java",
         "runtime/engine/src/test/java/io/tapstate/runtime/engine/nest/AMissingObjectReferenceKeepsTheRootDocumentTest.java",
+        "runtime/engine/src/test/java/io/tapstate/runtime/engine/nest/ADocumentGoesOutAtOnceAndThenOnceAWindowTest.java",
+        "e2e/src/test/java/io/tapstate/e2e/DefaultKeyMoveRecoveryIT.java",
         "arch-tests/src/test/java/io/tapstate/archtests/NestStateSerialFormGatesTest.java"
       ]
     },
