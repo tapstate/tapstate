@@ -241,6 +241,92 @@ class RootStateBatchTest {
         @Override public long count() { return 1; }
     }
 
+    @Test
+    void replicaChangesFoldBeforeReadingOnlyMissingSiblingsAcrossRoots() throws Exception {
+        withBackedStore((topology, store, cold, counts) -> {
+            var out = new TestOutbox(32);
+            var reads = new ArrayList<List<Object>>();
+            var rows = new java.util.LinkedHashMap<Object, Map<String, Object>>();
+            var confirmed = new AtomicLong(-1);
+            var processor = new AssemblerProcessor(topology.assembler(), topology.slots(), store, "doc",
+                    stream -> confirmed.get() < 0 ? Optional.empty() : Optional.of(NestFixtures.at(confirmed.get())))
+                    .withReplicaSnapshotRows(new NestBinding.ReplicaSnapshotRows() {
+                        @Override public List<NestTopology.Branch> branches() { return topology.snapshotBranches(); }
+                        @Override public List<String> rowKey(int ordinal) { return List.of("policy_id"); }
+                        @Override public Optional<List<NestBinding.SnapshotChild>> read(List<Envelope> roots) {
+                            throw new AssertionError("known roots never rediscover their children");
+                        }
+                        @Override public Map<Object, Map<String, Object>> selected(int ordinal,
+                                Map<Object, Map<String, Object>> keys) {
+                            reads.add(keys.values().stream().map(key -> key.get("policy_id")).toList());
+                            var found = new java.util.LinkedHashMap<Object, Map<String, Object>>();
+                            keys.forEach((key, identity) -> found.put(key, rows.get(identity.get("policy_id"))));
+                            return found;
+                        }
+                    });
+            processor.init(out, new TestProcessorContext());
+            var changes = new TestInbox();
+            for (String root : List.of("A", "B")) {
+                feed(processor, 0, Envelope.insert(1, "customer", row("customer_id", root), null)
+                        .withOrder(NestFixtures.at(1)));
+                for (int line = 1; line <= 2; line++) {
+                    var policy = row("customer_id", root, "policy_id", root + line, "policy_no", line, "cost", 2);
+                    rows.put(root + line, policy);
+                    changes.add(Envelope.insert(line, "policy", policy, null).withOrder(NestFixtures.at(line)));
+                }
+            }
+            out.queue(0).clear();
+            cold.writes.clear();
+            processor.process(1, changes);
+            assertThat(processor.completeEdge(1)).isTrue();
+            assertThat(reads).isEmpty();
+            assertThat(out.queue(0)).hasSize(2);
+            assertThat(cold.writes).containsExactly(2);
+            out.queue(0).clear();
+            for (String root : List.of("A", "B")) {
+                for (int version = 3; version <= 4; version++) {
+                    var update = row("customer_id", root, "policy_id", root + 1, "policy_no", 1, "cost", version);
+                    changes.add(Envelope.update(version, "policy", rows.put(root + 1, update), update, null)
+                            .withOrder(NestFixtures.at(version)));
+                }
+            }
+            processor.process(1, changes);
+            assertThat(processor.completeEdge(1)).isTrue();
+            assertThat(reads).containsExactly(List.of("A2", "B2"));
+            assertThat(out.queue(0)).hasSize(2).allSatisfy(item -> {
+                var event = (Envelope) item;
+                var root = event.after().get("customer_id");
+                assertThat(event.after().get("policies")).isEqualTo(List.of(rows.get(root + "1"), rows.get(root + "2")));
+                assertThat(event.positions().get("policy").order()).isEqualTo(NestFixtures.at(4));
+            });
+            reads.clear();
+            out.queue(0).clear();
+            var edit = Envelope.update(5, "customer", row("customer_id", "A"),
+                    row("customer_id", "A", "note", "new"), null).withOrder(NestFixtures.at(5));
+            feed(processor, 0, edit);
+            assertThat(reads).containsExactly(List.of("A1", "A2"));
+            assertThat(out.queue(0)).hasSize(1);
+            reads.clear();
+            out.queue(0).clear();
+            // Persisted state alone cannot establish delivery. An unconfirmed replay must redraw.
+            feed(processor, 0, edit);
+            assertThat(reads).containsExactly(List.of("A1", "A2"));
+            assertThat(out.queue(0)).hasSize(1);
+            reads.clear();
+            out.queue(0).clear();
+            confirmed.set(6);
+            feed(processor, 0, edit);
+            assertThat(reads).isEmpty();
+            assertThat(out.queue(0)).noneMatch(Envelope.class::isInstance);
+            out.queue(0).clear();
+            feed(processor, 0, Envelope.delete(7, "customer", row("customer_id", "A"), null)
+                    .withOrder(NestFixtures.at(7)));
+            assertThat(reads).isEmpty();
+            assertThat(out.queue(0)).singleElement().satisfies(item ->
+                    assertThat(((Envelope) item).op()).isEqualTo(io.tapstate.core.event.Op.DELETE));
+        });
+    }
+
     private static Envelope policy(long seq, String root, String id) {
         return Envelope.insert(seq, "policy",
                 row("customer_id", root, "policy_id", id, "policy_no", id), null)
@@ -500,11 +586,9 @@ class RootStateBatchTest {
             values.forEach((key, value) -> backing.save(ns, key, value));
             lastNamespace = ns;
         }
-        RootAssembly lastCommittedRoot(Object key) throws Exception {
+        RootAssembly lastCommittedRoot(Object key) {
             var encoded = backing.load(lastNamespace, NestStateKeys.nameOf(key)).orElseThrow();
-            try (var stream = new java.io.ObjectInputStream(new java.io.ByteArrayInputStream(encoded))) {
-                return (RootAssembly) stream.readObject();
-            }
+            return (RootAssembly) NestStateMapStore.decodeState(lastNamespace, encoded);
         }
         private void checkWrite(int keys) {
             writes.add(keys);

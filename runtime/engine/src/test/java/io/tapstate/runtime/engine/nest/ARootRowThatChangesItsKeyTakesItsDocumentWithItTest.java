@@ -88,7 +88,7 @@ class ARootRowThatChangesItsKeyTakesItsDocumentWithItTest {
             @Override public Map<Object, Map<String, Object>> selected(int ordinal, Map<Object, Map<String, Object>> keys) {
                 assertThat(keys.values()).singleElement().satisfies(key -> assertThat(key)
                         .containsEntry("policy_id", "P1").doesNotContainKey("amount"));
-                return Map.of(List.of("PN-P1"), policy);
+                return Map.of(keys.keySet().iterator().next(), policy);
             }
         };
         var original = assembler().withReplicaSnapshotRows(rows);

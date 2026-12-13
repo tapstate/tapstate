@@ -79,6 +79,8 @@ public record NestBinding(
 
         default void await(int ordinal, Envelope event) {}
 
+        default void awaitCascade(int ordinal, Map<String, io.tapstate.core.event.ChainPosition> positions) {}
+
         default SnapshotWrites writes() { return null; }
     }
 
@@ -100,6 +102,14 @@ public record NestBinding(
         default Map<String, Object> selection(Map<String, Object> row) { return row; }
         default Map<Object, Map<String, Object>> discover(Set<List<Object>> keys) { return Map.of(); }
         Map<Object, Map<String, Object>> read(Map<Object, Map<String, Object>> selected);
+    }
+
+    /** Coalesce selections only for readers pinned to the same execution and replica. */
+    public interface SharedLookup extends ReplicaLookup {
+        Object readScope();
+        Object identity(Map<String, Object> selected);
+        boolean matches(Object key, Map<String, Object> row);
+        Map<Object, Map<String, Object>> readPhysical(Map<Object, Map<String, Object>> selected);
     }
 
     public record OutputStage(String node, SupplierEx<? extends TransformPort> factory) implements Serializable {}

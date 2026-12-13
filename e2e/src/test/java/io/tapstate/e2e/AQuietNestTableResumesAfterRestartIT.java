@@ -197,6 +197,26 @@ class AQuietNestTableResumesAfterRestartIT {
                 var key = documents.pipelineMembership(PIPELINE, SOURCE).get("_id", Document.class);
                 String chain = key.getString("chain");
                 String consumer = key.getString("consumer");
+                var profile = cache.getCollection("system.profile");
+                long before = profile.countDocuments(replicaReads);
+                mongo.update(input, "orders", Map.of("id", 1), Map.of("note", "redrawn"));
+                Await.until("the root edit using both references to be acknowledged", WAIT,
+                        () -> "redrawn".equals(onlyRoot(mongo, target).getString("note"))
+                                && documents.consumerOffset(chain, consumer).getList("ringDoneThrough", Document.class).stream()
+                                        .anyMatch(entry -> "orders".equals(entry.getString("table"))
+                                                && entry.getLong("sequence") >= 0),
+                        () -> control.failure(PIPELINE) + " " + mongo.documents(target, VIEW));
+                assertThat(customer(mongo, target, "by_id")).isEqualTo("A");
+                assertThat(customer(mongo, target, "by_code")).isEqualTo("A");
+                // The replica writer also probes its predecessor with an unrelated $in query.
+                var reads = profile.find(replicaReads).skip(Math.toIntExact(before)).into(new java.util.ArrayList<>()).stream()
+                        .map(command -> command.get("command", Document.class).get("filter", Document.class))
+                        .filter(filter -> filter.containsKey("$or") || filter.get("_id") instanceof Document predicate
+                                && predicate.containsKey("$eq")).toList();
+                assertThat(reads).as("one physical customer for two relation keys").singleElement().satisfies(predicate -> {
+                    assertThat(predicate.get("_id", Document.class).get("$eq", Number.class).longValue()).isEqualTo(41L);
+                });
+
                 mongo.insert(input, "customers", List.of(Map.of("_id", 42, "id", 42, "code", "X", "name", "B")));
                 awaitCustomer(control, mongo, target, "by_code", "B");
                 assertThat(customer(mongo, target, "by_id")).isEqualTo("A");
@@ -221,6 +241,10 @@ class AQuietNestTableResumesAfterRestartIT {
                         .count();
                 System.out.printf("Indexed SRS lookup commands: %d%n", lookups);
                 assertThat(lookups).isPositive();
+                control.stop(PIPELINE, false);
+                Await.until("lookup pipeline to stop", WAIT,
+                        () -> control.state(PIPELINE).orElse(null) == PipelineState.STOPPED,
+                        () -> control.failure(PIPELINE).toString());
             } finally {
                 cache.runCommand(new Document("profile", 0).append("filter", "unset"));
             }
@@ -394,14 +418,17 @@ class AQuietNestTableResumesAfterRestartIT {
                     Map.of("_id", 40, "id", 40, "order_id", 2, "sku", "before-parent")));
             sourceDb.getCollection(QUIET).createIndex(new Document("order_id", 1));
             control.registerConnector("mongodb", ConnectorJars.bytesFor("mongodb"));
-            var resources = workspace(uri);
+            var resources = new java.util.LinkedHashMap<>(workspace(uri));
+            resources.computeIfPresent(SOURCE + ".tap.yml", (file, yaml) ->
+                    yaml.replace("isUri: true,", "isUri: true, preImage: true,"));
             String definition = resources.get(PIPELINE + ".tap.yml")
+                    .replace("srs: true", "srs: true, nodeConfig: { preImage: true }")
                     .replace("key: [ id ]", "key: [ _id ]").replace("primary_key: id", "primary_key: _id")
                     .replace("order_id: id", "order_id: _id");
             String readyPipeline = "nest_t4_ready";
             String readyView = "nest_t4_ready_orders";
             control.apply(Map.of(SOURCE + ".tap.yml", resources.get(SOURCE + ".tap.yml")));
-            control.discoverSchema(SOURCE, "mongodb", Map.of("isUri", true, "uri", uri));
+            control.discoverSchema(SOURCE, "mongodb", Map.of("isUri", true, "uri", uri, "preImage", true));
             control.apply(Map.of(SOURCE + ".tap.yml", resources.get(SOURCE + ".tap.yml"),
                     PIPELINE + ".tap.yml", definition, readyPipeline + ".tap.yml",
                     definition.replace("id: " + VIEW, "id: " + readyView)
@@ -483,6 +510,31 @@ class AQuietNestTableResumesAfterRestartIT {
                                 .filter(row -> row.getList("ringDoneThrough", Document.class).stream()
                                         .allMatch(table -> table.getLong("sequence") >= 0)).count() == 2,
                         () -> control.failure(PIPELINE).toString());
+                var table = held.getString("collection");
+                var profile = cache.getCollection("system.profile");
+                var selected = new Document("command.find", table).append("command.hint._id", 1);
+                long start = profile.countDocuments(selected);
+                mongo.update(input, QUIET, Map.of("id", 40), Map.of("sku", "changed"));
+                Await.until("both roots to retain the unchanged fields and confirm the child update", WAIT,
+                        () -> consumers.find().into(new java.util.ArrayList<>()).stream()
+                                .filter(offset -> tableEntry(offset, "ringDoneThrough").getLong("sequence") >= 1).count() == 2
+                                && List.of(VIEW, readyView).stream().allMatch(view -> mongo.documents(target, view).stream()
+                                        .anyMatch(order -> "late".equals(order.getString("customer"))
+                                                && order.getList("items", Document.class).size() == 1
+                                                && "changed".equals(order.getList("items", Document.class).getFirst().getString("sku"))
+                                                && Long.valueOf(40L).equals(order.getList("items", Document.class).getFirst().get("id")))),
+                        () -> control.failure(PIPELINE) + " " + mongo.documents(target, VIEW));
+                var filters = profile.find(selected).skip(Math.toIntExact(start)).into(new java.util.ArrayList<>()).stream()
+                        .map(entry -> entry.get("command", Document.class).get("filter", Document.class)).toList();
+                assertThat(filters).as("only the replica writer may read the predecessor of an already complete child")
+                        .allSatisfy(filter -> assertThat(filter.get("_id", Document.class)).containsKey("$in"));
+                System.out.printf("NEST single child CDC: selected=0, predecessor probes=%d, consumers=2%n", filters.size());
+                for (String pipeline : List.of(PIPELINE, readyPipeline)) {
+                    control.stop(pipeline, false);
+                    Await.until("stop " + pipeline, WAIT,
+                            () -> control.state(pipeline).orElse(null) == PipelineState.STOPPED,
+                            () -> control.failure(pipeline).toString());
+                }
             } finally {
                 sourceDb.runCommand(new Document("profile", 0).append("filter", "unset"));
                 cache.runCommand(new Document("profile", 0).append("filter", "unset"));

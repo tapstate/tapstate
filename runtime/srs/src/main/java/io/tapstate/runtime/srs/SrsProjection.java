@@ -1,5 +1,8 @@
 package io.tapstate.runtime.srs;
 
+import io.tapstate.core.common.TapstateException;
+import io.tapstate.core.event.RowDelta;
+import io.tapstate.spi.store.IoError;
 import io.tapstate.core.event.ChainPosition;
 import io.tapstate.core.event.Envelope;
 import io.tapstate.core.event.Op;
@@ -38,6 +41,21 @@ final class SrsProjection {
     static Envelope toEnvelope(SrsItem item, String src, SourceOrder order) {
         return new Envelope(item.op(), item.ts(), src, item.before(), item.after(), null,
                 Map.of(src, new ChainPosition(order, item.srcPos() == null ? null : item.srcPos().token())));
+    }
+
+    static Envelope nestUpdate(Envelope row, RowDelta delta, SrsSourceProcessor.NestInput input) {
+        try {
+            var after = SrsReplicaRows.afterDelta(row, delta, input.preImage());
+            return new Envelope(row.op(), row.ts(), row.src(), row.before(), after, row.schema(), row.positions());
+        } catch (SrsReplicaRows.Failure failure) {
+            var code = switch (failure.reason()) {
+                case PREDECESSOR_UNAVAILABLE -> IoError.SRS_REPLICA_PREDECESSOR_UNAVAILABLE;
+                case UPDATE_AFTER_INCOMPLETE -> IoError.SRS_REPLICA_UPDATE_AFTER_INCOMPLETE;
+                default -> IoError.SRS_REPLICA_DELTA_SEMANTICS_UNPROVEN;
+            };
+            throw new TapstateException(code, Map.of("source", input.source(), "table", input.table(),
+                    "sequence", row.position().order().seq(), "fields", String.join(", ", failure.fields())), failure);
+        }
     }
 
     static Envelope copyWithVerifiedRemovals(Envelope row, String writeKey) {

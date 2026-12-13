@@ -145,6 +145,13 @@ record ScopedNestReplicaLookups(Map<String, Input> inputs, Map<String, List<Snap
             at(ordinal).reader().await(event);
         }
 
+        @Override
+        public void awaitCascade(int ordinal, Map<String, ChainPosition> positions) {
+            var read = at(ordinal);
+            var position = positions.get(read.child().stream());
+            if (position != null) read.reader().awaitPosition(position);
+        }
+
         private SnapshotRead at(int ordinal) {
             return reads.stream().filter(read -> read.child().inboundOrdinal() == ordinal).findFirst().orElseThrow();
         }
@@ -200,7 +207,7 @@ record ScopedNestReplicaLookups(Map<String, Input> inputs, Map<String, List<Snap
         }
     }
 
-    private static final class Read implements NestBinding.ReplicaLookup {
+    private static final class Read implements NestBinding.SharedLookup {
         private final Input input;
         private final NestLookup relation;
         private final Stores stores;
@@ -223,13 +230,39 @@ record ScopedNestReplicaLookups(Map<String, Input> inputs, Map<String, List<Snap
 
         @Override
         public synchronized void await(Envelope event) {
-            var position = event.position();
+            awaitPosition(event.position());
+        }
+
+        private synchronized void awaitPosition(ChainPosition position) {
             if (position == null) throw unavailable(null);
             ready(Math.max(input.floor(), position.order().seq()));
         }
 
         @Override
-        public synchronized Map<Object, Map<String, Object>> read(Map<Object, Map<String, Object>> selected) {
+        public synchronized Object readScope() {
+            ready(input.floor());
+            return List.of(input, generation);
+        }
+
+        @Override
+        public Object identity(Map<String, Object> selected) {
+            return input.rowKey().stream().map(selected::get).toList();
+        }
+
+        @Override
+        public boolean matches(Object key, Map<String, Object> row) {
+            return relation == null || !row.isEmpty() && relation.matchesRelation(key, row);
+        }
+
+        @Override
+        public Map<Object, Map<String, Object>> read(Map<Object, Map<String, Object>> selected) {
+            var resolved = readPhysical(selected);
+            if (relation != null) resolved.replaceAll((key, row) -> matches(key, row) ? row : Map.of());
+            return resolved;
+        }
+
+        @Override
+        public synchronized Map<Object, Map<String, Object>> readPhysical(Map<Object, Map<String, Object>> selected) {
             Map<Object, Map<String, Object>> resolved = new LinkedHashMap<>();
             Map<Object, Map<String, Object>> batch = new LinkedHashMap<>();
             ready(input.floor());
@@ -293,9 +326,7 @@ record ScopedNestReplicaLookups(Map<String, Input> inputs, Map<String, List<Snap
                 try {
                     var found = lookup.selected(id, generation, input.keyVersion(), input.floor(), batch);
                     if (found.isPresent()) {
-                        found.orElseThrow().forEach((key, row) -> {
-                            if (relation == null || relation.matchesRelation(key, row)) resolved.put(key, row);
-                        });
+                        resolved.putAll(found.orElseThrow());
                         return;
                     }
                 } catch (SrsReplicaRows.Failure invalid) {

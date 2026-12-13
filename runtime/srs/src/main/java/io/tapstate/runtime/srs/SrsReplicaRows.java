@@ -159,7 +159,7 @@ public final class SrsReplicaRows {
         var selected = new LinkedHashMap<String, Object>();
         for (String field : keyFields) selected.put(field, event.before().get(field));
         Object previous = identity(selected, Reason.UPDATE_OLD_KEY_MISSING);
-        applyDelta(selected, event, delta, Set.copyOf(keyFields));
+        applyDelta(selected, event, delta, Set.copyOf(keyFields), keyFields);
         return new SelectedDeltaKeys(previous, identity(selected, Reason.UPDATE_AFTER_INCOMPLETE));
     }
 
@@ -174,22 +174,39 @@ public final class SrsReplicaRows {
                 || destinationOccupied && !sameIdentity(keys.previous(), keys.next()))
             throw failure(Reason.PREDECESSOR_UNAVAILABLE);
         var after = new LinkedHashMap<>(before);
-        applyDelta(after, event, delta, null);
+        applyDelta(after, event, delta, null, keyFields);
         if (!sameIdentity(identity(after, Reason.UPDATE_AFTER_INCOMPLETE), keys.next()))
             throw failure(Reason.UPDATE_KEY_UNPROVEN);
         return replay(new Envelope(Op.UPDATE, event.ts(), event.src(), before, after, event.schema(), event.positions()),
                 Evidence.complete(generation, sequence));
     }
 
-    private void applyDelta(Map<String, Object> row, Envelope event, RowDelta delta, Set<String> roots) {
+    // Use only the source-attested operations. A lookup attached to an event can already show
+    // later edits to unrelated fields and cannot replace this event's predecessor.
+    static Map<String, Object> afterDelta(Envelope event, RowDelta delta, boolean preImage) {
+        var key = delta.stableKey();
+        // A key-only image cannot distinguish a sparse predecessor from an identity projection.
+        if (!preImage || event.op() != Op.UPDATE || event.before() == null || event.before().size() == 1
+                || event.after() == null
+                || event.before().get(key) == null || event.after().get(key) == null
+                || !sameIdentity(event.before().get(key), event.after().get(key))) {
+            throw new Failure(Reason.PREDECESSOR_UNAVAILABLE, List.of(key), null);
+        }
+        var after = new LinkedHashMap<>(event.before());
+        applyDelta(after, event, delta, null, List.of(key));
+        return after;
+    }
+
+    private static void applyDelta(Map<String, Object> row, Envelope event, RowDelta delta, Set<String> roots,
+            List<String> keyFields) {
         for (String path : delta.assignments()) {
             if (roots != null && !roots.contains(root(path))) continue;
             if (event.after() == null || !event.after().containsKey(path))
                 throw new Failure(Reason.UPDATE_AFTER_INCOMPLETE, List.of(path), null);
-            applyPath(row, path, event.after().get(path), false);
+            applyPath(row, path, event.after().get(path), false, keyFields);
         }
         for (String path : delta.removals()) {
-            if (roots == null || roots.contains(root(path))) applyPath(row, path, null, true);
+            if (roots == null || roots.contains(root(path))) applyPath(row, path, null, true, keyFields);
         }
     }
 
@@ -198,24 +215,24 @@ public final class SrsReplicaRows {
         return dot < 0 ? path : path.substring(0, dot);
     }
 
-    private void applyPath(Map<String, Object> row, String path, Object value, boolean remove) {
+    private static void applyPath(Map<String, Object> row, String path, Object value, boolean remove, List<String> keyFields) {
         String head = root(path);
         if (head.equals(path)) {
             if (remove) row.remove(head);
             else row.put(head, value);
             return;
         }
-        if (row.containsKey(path)) throw failure(Reason.DELTA_SEMANTICS_UNPROVEN);
+        if (row.containsKey(path)) throw new Failure(Reason.DELTA_SEMANTICS_UNPROVEN, keyFields, null);
         Object original = row.get(head);
         var branch = new LinkedHashMap<String, Object>();
         if (original instanceof Map<?, ?> object) {
             object.forEach((key, entry) -> branch.put((String) key, entry));
         } else if (row.containsKey(head)) {
-            throw failure(Reason.DELTA_SEMANTICS_UNPROVEN);
+            throw new Failure(Reason.DELTA_SEMANTICS_UNPROVEN, keyFields, null);
         } else if (remove) {
             return;
         }
-        applyPath(branch, path.substring(head.length() + 1), value, remove);
+        applyPath(branch, path.substring(head.length() + 1), value, remove, keyFields);
         row.put(head, branch);
     }
 

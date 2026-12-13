@@ -19,6 +19,7 @@ import java.io.Serial;
 import java.io.Serializable;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
@@ -222,6 +223,11 @@ public final class RootAssembly implements Serializable {
 
     /** Visit distinct slots even when two parents have elements with identical array keys. */
     private List<Map<List<Object>, ElementNode>> slotsAt(List<String> path) {
+        return slotsAt(children, path, false);
+    }
+
+    private static List<Map<List<Object>, ElementNode>> slotsAt(
+            Map<String, Map<List<Object>, ElementNode>> children, List<String> path, boolean visibleOnly) {
         var slots = new ArrayList<Map<List<Object>, ElementNode>>();
         var first = children.get(path.getFirst());
         if (first != null) slots.add(first);
@@ -229,6 +235,7 @@ public final class RootAssembly implements Serializable {
             var next = new ArrayList<Map<List<Object>, ElementNode>>();
             for (var slot : slots) {
                 for (var element : slot.values()) {
+                    if (visibleOnly && !element.visible()) continue;
                     var nested = element.children.get(path.get(depth));
                     if (nested != null) next.add(nested);
                 }
@@ -260,29 +267,41 @@ public final class RootAssembly implements Serializable {
         }
     }
 
-    // Resolve only keys without a row from this drain. Keep the stored slot order and relationship
-    // even if a newer replica already moved or removed the row and its log event is still pending.
-    void resolveChildren(NestInbound edge, NestBinding.ReplicaSnapshotRows rows) {
-        if (!rootPresent) return;
+    // The same physical row may still be named in two slots during a move. Read it once, then
+    // check each slot independently. A current image never establishes a historical relationship.
+    static void resolveChildren(Collection<RootAssembly> roots, NestInbound edge,
+            NestBinding.ReplicaSnapshotRows rows, ElementRef transfer, boolean transferring) {
+        var path = edge.pathId();
+        if (transfer != null) {
+            int depth = transfer.pathId().size();
+            if (path.size() <= depth || !path.subList(0, depth).equals(transfer.pathId())) return;
+            path = path.subList(depth, path.size());
+        }
+        var fields = rows.rowKey(edge.ordinal());
         var keys = new LinkedHashMap<Object, Map<String, Object>>();
-        var elements = new LinkedHashMap<Object, ElementNode>();
-        for (var slot : slotsAt(edge.pathId())) slot.forEach((key, node) -> {
-            if (node.replicaKey && node.image == null) {
-                // Two parents may have the same configured element key. Keep their row selections distinct.
-                Object selection = edge.pathId().size() == 1 ? key : List.of(NestKeys.valuesOf(node.fields, edge.keyFields()), key);
-                elements.put(selection, node);
-                keys.put(selection, node.fields);
+        var nodes = new LinkedHashMap<Object, List<ElementNode>>();
+        for (var root : roots) {
+            if (!root.rootPresent && !transferring) continue;
+            var parent = transfer == null ? root.children : root.nodeAt(transfer).children();
+            for (var slot : slotsAt(parent, path, !transferring)) {
+                for (var node : slot.values()) {
+                    if (!node.replicaKey || node.image != null) continue;
+                    var identity = fields.stream().map(node.fields::get).toList();
+                    keys.putIfAbsent(identity, node.fields);
+                    nodes.computeIfAbsent(identity, ignored -> new ArrayList<>()).add(node);
+                }
             }
-        });
+        }
         if (keys.isEmpty()) return;
         var selected = rows.selected(edge.ordinal(), keys);
-        keys.forEach((key, identity) -> {
+        nodes.forEach((key, targets) -> {
             var row = selected.get(key);
-            var node = elements.get(key);
-            boolean matches = row != null && !row.isEmpty()
-                    && NestKeys.valuesOf(identity, edge.elementKey()).equals(NestKeys.valuesOf(row, edge.elementKey()))
-                    && NestKeys.valuesOf(identity, edge.keyFields()).equals(NestKeys.valuesOf(row, edge.keyFields()));
-            node.image = matches ? row : Map.of();
+            for (var node : targets) {
+                boolean matches = row != null && !row.isEmpty()
+                        && NestKeys.valuesOf(node.fields, edge.elementKey()).equals(NestKeys.valuesOf(row, edge.elementKey()))
+                        && NestKeys.valuesOf(node.fields, edge.keyFields()).equals(NestKeys.valuesOf(row, edge.keyFields()));
+                node.image = matches ? row : Map.of();
+            }
         });
     }
 
@@ -1111,7 +1130,7 @@ public final class RootAssembly implements Serializable {
                 continue;
             }
             for (ElementNode element : elements.values()) {
-                if (!element.deleted()) {
+                if (element.visible()) {
                     collectReferences(element.fields(), element.children(), slot.children(), needed,
                             allowMissingObjects, completedObjectLookups, forLookup);
                 }
@@ -1188,7 +1207,7 @@ public final class RootAssembly implements Serializable {
                 continue;
             }
             for (ElementNode element : held.getOrDefault(slot.stateField(), Map.of()).values()) {
-                if (!element.deleted()) {
+                if (element.visible()) {
                     collectObjectReferences(element.fields(), element.children(), slot.children(), path, into, resolved);
                 }
             }
