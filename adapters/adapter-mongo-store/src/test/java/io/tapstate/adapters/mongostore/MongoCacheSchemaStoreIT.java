@@ -482,6 +482,23 @@ class MongoCacheSchemaStoreIT {
                     new Document("$set", new Document("cacheScope.cacheIncarnation", "another-owner")));
             assertThat(f.store().get("orders")).isEmpty();
             assertThat(f.store().getAll(java.util.Set.of("orders", "other"))).containsOnly(Map.entry("other", exact));
+
+            // Exact envelopes with an extra in-scope collation-matched table row (uppercased owner
+            // and generation) must still be rejected as DOCUMENT_UNREADABLE in batch reads.
+            f.rows().deleteOne(new Document("_id", "ORDERS"));
+            var exactOrders = discovery("orders", "orders_tbl", 42L);
+            f.store().save(exactOrders);
+            String ordersGen = f.envelope("orders").getString(MongoSchemaStore.GENERATION);
+            int nextOrder = f.envelope("orders").getInteger("tableCount");
+            String upperGen = ordersGen.toUpperCase(java.util.Locale.ROOT);
+            var extraRow = new Document(f.rows().find(new Document("_id", "orders." + ordersGen + ".0")).first());
+            extraRow.put("_id", "ORDERS." + upperGen + "." + nextOrder);
+            extraRow.put(MongoSchemaStore.GENERATION, upperGen);
+            extraRow.put("order", nextOrder);
+            f.rows().insertOne(extraRow);
+            assertUnreadable(() -> f.store().get("orders"));
+            assertUnreadable(() -> f.store().getAll(java.util.Set.of("orders", "other")));
+            assertThat(f.store().get("other")).contains(exact);
         });
     }
 

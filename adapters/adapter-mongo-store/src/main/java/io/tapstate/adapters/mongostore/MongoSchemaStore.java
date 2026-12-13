@@ -269,7 +269,7 @@ public final class MongoSchemaStore implements SchemaStore {
         var envelopes = readEnvelopes(ids, aliasIds);
         var result = new LinkedHashMap<String, DiscoveredSourceModel>(ids.size());
         if (!envelopes.isEmpty()) {
-            decodeExactEnvelopes(envelopes, result);
+            decodeExactEnvelopes(envelopes, result, aliasIds);
         }
         for (String aliasId : aliasIds) {
             if (!result.containsKey(aliasId)) {
@@ -279,12 +279,14 @@ public final class MongoSchemaStore implements SchemaStore {
         return Map.copyOf(result);
     }
 
-    private void decodeExactEnvelopes(Map<String, Document> envelopes, Map<String, DiscoveredSourceModel> result) {
-        var tablesById = readBatchTables(envelopes);
-        var verified = readEnvelopes(List.copyOf(envelopes.keySet()), new java.util.HashSet<>());
-        for (var entry : envelopes.entrySet()) {
-            String id = entry.getKey();
-            Document before = entry.getValue();
+    private void decodeExactEnvelopes(Map<String, Document> envelopes, Map<String, DiscoveredSourceModel> result,
+            Set<String> aliasIds) {
+        var tablesById = readBatchTables(envelopes, aliasIds);
+        var remaining = envelopes.keySet().stream().filter(id -> !aliasIds.contains(id)).toList();
+        if (remaining.isEmpty()) return;
+        var verified = readEnvelopes(remaining, new java.util.HashSet<>());
+        for (String id : remaining) {
+            Document before = envelopes.get(id);
             Document after = verified.get(id);
             if (after != null && Objects.equals(before.get(GENERATION), after.get(GENERATION))) {
                 List<Document> tables = tablesById.computeIfAbsent(id, ignored -> new ArrayList<>());
@@ -365,39 +367,45 @@ public final class MongoSchemaStore implements SchemaStore {
         }
     }
 
-    private Map<String, List<Document>> readBatchTables(Map<String, Document> envelopes) {
+    private Map<String, List<Document>> readBatchTables(Map<String, Document> envelopes, Set<String> aliasIds) {
         var tablesById = new LinkedHashMap<String, List<Document>>(envelopes.size());
         var entries = List.copyOf(envelopes.entrySet());
         for (int at = 0; at < entries.size(); at += 32) {
             var slice = entries.subList(at, Math.min(at + 32, entries.size()));
-            var branches = new ArrayList<Document>(slice.size());
-            for (var entry : slice) {
-                branches.add(new Document("_id", ownedKeys(entry.getKey()))
-                        .append(GENERATION, entry.getValue().getString(GENERATION)));
-            }
-            StoreIo.run(() -> readTableSlice(branches, envelopes, tablesById));
+            StoreIo.run(() -> readTableSlice(slice, tablesById, aliasIds));
         }
         return tablesById;
     }
 
-    private void readTableSlice(List<Document> branches, Map<String, Document> envelopes,
-            Map<String, List<Document>> tablesById) {
+    private void readTableSlice(List<Map.Entry<String, Document>> slice,
+            Map<String, List<Document>> tablesById, Set<String> aliasIds) {
+        var branches = new ArrayList<Document>(slice.size());
+        var sliceGenById = new LinkedHashMap<String, String>(slice.size());
+        for (var entry : slice) {
+            String id = entry.getKey();
+            String generation = entry.getValue().getString(GENERATION);
+            sliceGenById.put(id, generation);
+            branches.add(new Document("_id", ownedKeys(id)).append(GENERATION, generation));
+        }
         try (var cursor = collection.find(new Document("$or", branches)).iterator()) {
             while (cursor.hasNext()) {
-                collectTableRow(cursor.next(), envelopes, tablesById);
+                Document table = cursor.next();
+                String owner = ownerIdOfTable(table);
+                String expectedGen = owner == null ? null : sliceGenById.get(owner);
+                if (expectedGen == null || !expectedGen.equals(table.get(GENERATION))) {
+                    sliceGenById.keySet().forEach(tablesById::remove);
+                    aliasIds.addAll(sliceGenById.keySet());
+                    return;
+                }
+                tablesById.computeIfAbsent(owner, ignored -> new ArrayList<>()).add(table);
             }
         }
     }
 
-    private static void collectTableRow(Document table, Map<String, Document> envelopes,
-            Map<String, List<Document>> tablesById) {
-        if (!(table.get("_id") instanceof String key)) return;
+    private static String ownerIdOfTable(Document table) {
+        if (!(table.get("_id") instanceof String key)) return null;
         int sep = key.indexOf(SEPARATOR);
-        if (sep <= 0) return;
-        String owner = key.substring(0, sep);
-        if (envelopes.containsKey(owner)) {
-            tablesById.computeIfAbsent(owner, ignored -> new ArrayList<>()).add(table);
-        }
+        return sep > 0 ? key.substring(0, sep) : null;
     }
 
     /**

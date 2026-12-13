@@ -178,9 +178,10 @@ final class MongoCacheSchemaStore implements SchemaStore {
             var envelopes = readBatchEnvelopes(session, ids, fallbackIds);
             var result = new LinkedHashMap<String, DiscoveredSourceModel>(ids.size());
             if (!envelopes.isEmpty()) {
-                var rowsById = readBatchTableRows(session, envelopes);
+                var rowsById = readBatchTableRows(session, envelopes, fallbackIds);
                 for (var entry : envelopes.entrySet()) {
                     String id = entry.getKey();
+                    if (fallbackIds.contains(id)) continue;
                     var tableRows = rowsById.getOrDefault(id, List.of());
                     decodeDiscovered(id, entry.getValue(), tableRows.iterator())
                             .ifPresent(model -> result.put(id, model));
@@ -255,35 +256,41 @@ final class MongoCacheSchemaStore implements SchemaStore {
         return exactMatch;
     }
 
-    private Map<String, List<Document>> readBatchTableRows(ClientSession session, Map<String, Document> envelopes) {
+    private Map<String, List<Document>> readBatchTableRows(ClientSession session, Map<String, Document> envelopes,
+            Set<String> fallbackIds) {
         var rowsById = new LinkedHashMap<String, List<Document>>(envelopes.size());
         var entries = List.copyOf(envelopes.entrySet());
         for (int at = 0; at < entries.size(); at += 32) {
-            var slice = entries.subList(at, Math.min(at + 32, entries.size()));
-            var branches = new ArrayList<Document>(slice.size() * 2);
-            var idByGeneration = new LinkedHashMap<String, String>(slice.size());
-            for (var entry : slice) {
-                String id = entry.getKey();
-                String generation = entry.getValue().getString(GENERATION);
-                idByGeneration.putIfAbsent(generation, id);
-                branches.add(new Document("_id", ownedKeys(id)).append(GENERATION, generation));
-                branches.add(new Document("_id", keyRange("." + id)).append(GENERATION, generation));
-            }
-            try (var cursor = rows.find(session, scoped(new Document("$or", branches))).iterator()) {
-                while (cursor.hasNext()) {
-                    Document row = cursor.next();
-                    String owner = ownerIdOfTableRow(row);
-                    if (owner == null || !envelopes.containsKey(owner)) {
-                        owner = row.get(GENERATION) instanceof String gen ? idByGeneration.get(gen) : null;
-                    }
-                    if (owner != null) {
-                        rowsById.computeIfAbsent(owner, ignored -> new ArrayList<>()).add(row);
-                    }
-                }
-            }
+            readBatchTableSlice(session, entries.subList(at, Math.min(at + 32, entries.size())), rowsById, fallbackIds);
         }
         rowsById.forEach(MongoCacheSchemaStore::sortGenerationRows);
         return rowsById;
+    }
+
+    private void readBatchTableSlice(ClientSession session, List<Map.Entry<String, Document>> slice,
+            Map<String, List<Document>> rowsById, Set<String> fallbackIds) {
+        var branches = new ArrayList<Document>(slice.size() * 2);
+        var sliceGenById = new LinkedHashMap<String, String>(slice.size());
+        for (var entry : slice) {
+            String id = entry.getKey();
+            String generation = entry.getValue().getString(GENERATION);
+            sliceGenById.put(id, generation);
+            branches.add(new Document("_id", ownedKeys(id)).append(GENERATION, generation));
+            branches.add(new Document("_id", keyRange("." + id)).append(GENERATION, generation));
+        }
+        try (var cursor = rows.find(session, scoped(new Document("$or", branches))).iterator()) {
+            while (cursor.hasNext()) {
+                Document row = cursor.next();
+                String owner = ownerIdOfTableRow(row);
+                String expectedGen = owner == null ? null : sliceGenById.get(owner);
+                if (expectedGen == null || !expectedGen.equals(row.get(GENERATION))) {
+                    sliceGenById.keySet().forEach(rowsById::remove);
+                    fallbackIds.addAll(sliceGenById.keySet());
+                    return;
+                }
+                rowsById.computeIfAbsent(owner, ignored -> new ArrayList<>()).add(row);
+            }
+        }
     }
 
     private static void sortGenerationRows(String id, List<Document> tableRows) {
