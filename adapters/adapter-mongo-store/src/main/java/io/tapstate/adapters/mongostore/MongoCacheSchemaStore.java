@@ -15,6 +15,7 @@ import java.util.ArrayList;
 import java.util.Date;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -173,35 +174,65 @@ final class MongoCacheSchemaStore implements SchemaStore {
             ownedKeys(id);
         }
         return access.read(session -> {
-            var envelopes = readBatchEnvelopes(session, ids, connectionIds);
-            if (envelopes.isEmpty()) return Map.of();
-            var rowsById = readBatchTableRows(session, envelopes);
-            var result = new LinkedHashMap<String, DiscoveredSourceModel>(envelopes.size());
-            for (var entry : envelopes.entrySet()) {
-                String id = entry.getKey();
-                var tableRows = rowsById.getOrDefault(id, List.of());
-                decodeDiscovered(id, entry.getValue(), tableRows.iterator())
-                        .ifPresent(model -> result.put(id, model));
+            var fallbackIds = new LinkedHashSet<String>();
+            var envelopes = readBatchEnvelopes(session, ids, fallbackIds);
+            var result = new LinkedHashMap<String, DiscoveredSourceModel>(ids.size());
+            if (!envelopes.isEmpty()) {
+                var rowsById = readBatchTableRows(session, envelopes);
+                for (var entry : envelopes.entrySet()) {
+                    String id = entry.getKey();
+                    var tableRows = rowsById.getOrDefault(id, List.of());
+                    decodeDiscovered(id, entry.getValue(), tableRows.iterator())
+                            .ifPresent(model -> result.put(id, model));
+                }
+            }
+            for (String fallbackId : fallbackIds) {
+                if (!result.containsKey(fallbackId)) {
+                    readPointInSession(session, fallbackId).ifPresent(model -> result.put(fallbackId, model));
+                }
             }
             return Map.copyOf(result);
         });
     }
 
-    private Map<String, Document> readBatchEnvelopes(ClientSession session, List<String> ids, Set<String> requested) {
+    private Optional<DiscoveredSourceModel> readPointInSession(ClientSession session, String id) {
+        Document envelope = current(session, id);
+        if (envelope == null || !envelope.containsKey(GENERATION)) return Optional.empty();
+        String generation = envelope.getString(GENERATION);
+        try (var cursor = rows.find(session, scoped(generationRows(id).append(GENERATION, generation)))
+                .sort(generationOrder()).iterator()) {
+            return decodeDiscovered(id, envelope, cursor);
+        }
+    }
+
+    private Map<String, Document> readBatchEnvelopes(ClientSession session, List<String> ids, Set<String> fallbackIds) {
         var envelopes = new LinkedHashMap<String, Document>();
         for (int at = 0; at < ids.size(); at += INSERT_BATCH) {
             var slice = ids.subList(at, Math.min(at + INSERT_BATCH, ids.size()));
-            try (var cursor = rows.find(session, new Document("_id", new Document("$in", slice))).iterator()) {
+            // Ask the collection's own collation which requested IDs matched each envelope;
+            // oversized or collation-aliased envelopes defer to point reads in the same snapshot.
+            var projection = capturedRow().append("matched", new Document("$filter",
+                    new Document("input", new Document("$literal", slice))
+                            .append("as", "req")
+                            .append("cond", new Document("$eq", List.of("$_id", "$$req")))));
+            var pipeline = List.of(
+                    new Document("$match", new Document("_id", new Document("$in", slice))),
+                    new Document("$project", projection));
+            try (var cursor = rows.aggregate(session, pipeline).iterator()) {
                 while (cursor.hasNext()) {
-                    collectBatchEnvelope(cursor.next(), requested, envelopes);
+                    collectBatchEnvelope(cursor.next(), envelopes, fallbackIds);
                 }
             }
         }
         return envelopes;
     }
 
-    private void collectBatchEnvelope(Document row, Set<String> requested, Map<String, Document> envelopes) {
-        if (!(row.get("_id") instanceof String id) || !requested.contains(id) || !access.inScope(row, id)) {
+    private void collectBatchEnvelope(Document wrapped, Map<String, Document> envelopes, Set<String> fallbackIds) {
+        boolean large = Boolean.TRUE.equals(wrapped.get("large"));
+        Document row = large ? null : wrapped.get("value", Document.class);
+        String id = row != null && row.get("_id") instanceof String key ? key : null;
+        boolean exactMatch = classifyBatchMatches(wrapped.get("matched"), id, large, fallbackIds);
+        if (!exactMatch || row == null || id == null || !access.inScope(row, id)) {
             return;
         }
         validate(row, id);
@@ -210,15 +241,31 @@ final class MongoCacheSchemaStore implements SchemaStore {
         }
     }
 
+    private static boolean classifyBatchMatches(Object matchedRaw, String id, boolean large, Set<String> fallbackIds) {
+        if (!(matchedRaw instanceof List<?> matched)) return false;
+        boolean exactMatch = false;
+        for (Object entry : matched) {
+            if (!(entry instanceof String reqId)) continue;
+            if (!large && reqId.equals(id)) {
+                exactMatch = true;
+            } else {
+                fallbackIds.add(reqId);
+            }
+        }
+        return exactMatch;
+    }
+
     private Map<String, List<Document>> readBatchTableRows(ClientSession session, Map<String, Document> envelopes) {
         var rowsById = new LinkedHashMap<String, List<Document>>(envelopes.size());
         var entries = List.copyOf(envelopes.entrySet());
         for (int at = 0; at < entries.size(); at += 32) {
             var slice = entries.subList(at, Math.min(at + 32, entries.size()));
             var branches = new ArrayList<Document>(slice.size() * 2);
+            var idByGeneration = new LinkedHashMap<String, String>(slice.size());
             for (var entry : slice) {
                 String id = entry.getKey();
                 String generation = entry.getValue().getString(GENERATION);
+                idByGeneration.putIfAbsent(generation, id);
                 branches.add(new Document("_id", ownedKeys(id)).append(GENERATION, generation));
                 branches.add(new Document("_id", keyRange("." + id)).append(GENERATION, generation));
             }
@@ -226,7 +273,10 @@ final class MongoCacheSchemaStore implements SchemaStore {
                 while (cursor.hasNext()) {
                     Document row = cursor.next();
                     String owner = ownerIdOfTableRow(row);
-                    if (owner != null && envelopes.containsKey(owner)) {
+                    if (owner == null || !envelopes.containsKey(owner)) {
+                        owner = row.get(GENERATION) instanceof String gen ? idByGeneration.get(gen) : null;
+                    }
+                    if (owner != null) {
                         rowsById.computeIfAbsent(owner, ignored -> new ArrayList<>()).add(row);
                     }
                 }

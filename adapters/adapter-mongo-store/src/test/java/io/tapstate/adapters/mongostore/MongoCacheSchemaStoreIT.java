@@ -9,6 +9,9 @@ import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoClients;
 import com.mongodb.client.MongoCollection;
 import com.mongodb.client.MongoDatabase;
+import com.mongodb.client.model.Collation;
+import com.mongodb.client.model.CollationStrength;
+import com.mongodb.client.model.CreateCollectionOptions;
 import com.mongodb.event.CommandListener;
 import com.mongodb.event.CommandStartedEvent;
 import com.mongodb.event.CommandSucceededEvent;
@@ -413,10 +416,11 @@ class MongoCacheSchemaStoreIT {
             var commits = new AtomicInteger();
             var listener = new CommandListener() {
                 @Override public void commandStarted(CommandStartedEvent e) {
-                    if ("find".equals(e.getCommandName())
-                            && "source_schemas".equals(e.getCommand().getString("find").getValue())) {
+                    String cmd = e.getCommandName();
+                    if (("find".equals(cmd) || "aggregate".equals(cmd))
+                            && "source_schemas".equals(e.getCommand().getString(cmd).getValue())) {
                         schemaFinds.incrementAndGet();
-                    } else if ("commitTransaction".equals(e.getCommandName())) {
+                    } else if ("commitTransaction".equals(cmd)) {
                         commits.incrementAndGet();
                     }
                 }
@@ -454,6 +458,30 @@ class MongoCacheSchemaStoreIT {
             f.rows().updateOne(new Document("_id", "source-a." + gen + ".0"),
                     new Document("$set", new Document("name", 12345)));
             assertUnreadable(() -> f.store().getAll(java.util.Set.of("source-a", "source-b")));
+        });
+        // Retained CACHE source_schemas with case-insensitive collation must preserve point-read
+        // DOCUMENT_UNREADABLE diagnostics on collation-matched envelopes alongside exact matches.
+        withFixture(f -> {
+            f.rows().drop();
+            f.database().createCollection(SystemCollections.CACHE_SOURCE_SCHEMAS.collectionName(),
+                    new CreateCollectionOptions().collation(Collation.builder()
+                            .locale("en").collationStrength(CollationStrength.SECONDARY).build()));
+            var upper = discovery("ORDERS", "orders_tbl", 40L);
+            var exact = discovery("other", "other_tbl", 41L);
+            f.store().save(upper);
+            f.store().save(exact);
+
+            assertThat(f.store().get("other")).contains(exact);
+            assertThat(f.store().get("ORDERS")).contains(upper);
+            assertUnreadable(() -> f.store().get("orders"));
+            assertUnreadable(() -> f.store().getAll(java.util.Set.of("orders", "other")));
+            assertUnreadable(() -> f.store().getAll(java.util.Set.of("orders", "ORDERS")));
+
+            // An out-of-scope collation-matched envelope stays absent just like the point reader.
+            f.rows().updateOne(new Document("_id", "ORDERS"),
+                    new Document("$set", new Document("cacheScope.cacheIncarnation", "another-owner")));
+            assertThat(f.store().get("orders")).isEmpty();
+            assertThat(f.store().getAll(java.util.Set.of("orders", "other"))).containsOnly(Map.entry("other", exact));
         });
     }
 
