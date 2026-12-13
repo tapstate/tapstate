@@ -271,14 +271,39 @@ public final class MongoSchemaStore implements SchemaStore {
         if (!envelopes.isEmpty()) {
             decodeExactEnvelopes(envelopes, result);
         }
-        if (aliasMatched.get()) {
-            for (String id : ids) {
-                if (!result.containsKey(id)) {
-                    readPointFallback(id).ifPresent(model -> result.put(id, model));
-                }
+        resolveCollationFallbacks(ids, envelopes.keySet(), aliasMatched.get(), result);
+        return Map.copyOf(result);
+    }
+
+    private void resolveCollationFallbacks(List<String> ids, Set<String> exactKeys, boolean aliasMatched,
+            Map<String, DiscoveredSourceModel> result) {
+        if (result.size() == ids.size()) return;
+        Set<String> foldedExact = aliasMatched || exactKeys.isEmpty() ? Set.of() : foldedKeys(exactKeys);
+        for (String id : ids) {
+            if (!result.containsKey(id) && (aliasMatched || foldedExact.contains(foldKey(id)))) {
+                readPointFallback(id).ifPresent(model -> result.put(id, model));
             }
         }
-        return Map.copyOf(result);
+    }
+
+    private static Set<String> foldedKeys(Set<String> keys) {
+        var folded = new HashSet<String>(keys.size());
+        for (String key : keys) {
+            folded.add(foldKey(key));
+        }
+        return folded;
+    }
+
+    private static String foldKey(String id) {
+        String decomposed = java.text.Normalizer.normalize(id, java.text.Normalizer.Form.NFD);
+        var stripped = new StringBuilder(decomposed.length());
+        for (int index = 0; index < decomposed.length(); index++) {
+            char ch = decomposed.charAt(index);
+            if (Character.getType(ch) != Character.NON_SPACING_MARK) {
+                stripped.append(Character.toLowerCase(ch));
+            }
+        }
+        return stripped.toString();
     }
 
     private void decodeExactEnvelopes(Map<String, Document> envelopes, Map<String, DiscoveredSourceModel> result) {

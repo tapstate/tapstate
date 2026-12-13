@@ -412,9 +412,9 @@ public final class MongoArtifactStore implements ArtifactStore {
                 Document doc = cursor.next();
                 if (doc.get("_id") instanceof String id && requested.contains(id)) {
                     Resource resource = codec.decode(doc);
-                    if (kind.equals(resource.kind())) {
+                    if (kind.equals(resource.kind()) && id.equals(resource.id())) {
                         found.add(resource);
-                        if (id.equals(resource.id())) sliceExact.add(id);
+                        sliceExact.add(id);
                     }
                 } else {
                     clean = false;

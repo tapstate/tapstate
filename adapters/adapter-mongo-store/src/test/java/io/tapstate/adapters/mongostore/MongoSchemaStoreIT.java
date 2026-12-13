@@ -325,6 +325,11 @@ class MongoSchemaStoreIT {
             assertThat(ciBatch).containsOnlyKeys("orders", "other")
                     .containsEntry("orders", expectedOrders)
                     .containsEntry("other", exact);
+            var ciBothSpellings = ciStore.getAll(java.util.Set.of("ORDERS", "orders", "other", "missing"));
+            assertThat(ciBothSpellings).containsOnlyKeys("ORDERS", "orders", "other")
+                    .containsEntry("ORDERS", upper)
+                    .containsEntry("orders", expectedOrders)
+                    .containsEntry("other", exact);
         }
     }
 

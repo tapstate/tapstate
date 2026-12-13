@@ -1303,7 +1303,8 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
                     managed = Optional.of(id);
                 }
                 Resource decoded = decode(row);
-                if (exactMatch && id.equals(decoded.id())) exactIds.add(id);
+                if (exactMatch && !id.equals(decoded.id())) continue;
+                if (exactMatch) exactIds.add(id);
                 resources.add(decoded);
             }
         }
