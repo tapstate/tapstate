@@ -581,6 +581,56 @@ class ClearingStopKeepsItsDefinitionIT {
         }
     }
 
+    @Test void aClearingStopIgnoresAnEarlierGenerationMarkerOnANeverDeletedPipeline(@TempDir Path directory) throws Exception {
+        var fixture = setup(directory);
+        try (var mongo = ClearStateCompletionInterleaving.startMongo();
+                var storage = PreparedNativeStore.createOn(mongo);
+                var server = InProcessServer.startPrepared(storage);
+                var config = inspection(storage);
+                var client = MongoClients.create(storage.cacheUri())) {
+            var control = startFixture(storage, server, fixture);
+            var claims = client.getDatabase(storage.cacheDatabase())
+                    .getCollection(SystemCollections.CACHE_WORKLOAD_CLAIMS.collectionName());
+            var claim = new Document("_id.resourceType", "PIPELINE_ACTUATION").append("_id.resourceId", PIPELINE);
+
+            // Generation 1 -> 2 leaves its completed marker on the pipeline claim.
+            var firstClear = requestClear(control, config);
+            awaitSuccessor(server, config, firstClear);
+            awaitState(server, control, PipelineState.STOPPED);
+            var earlier = claims.find(claim).first().get("pipelineRebuild", Document.class);
+            assertThat(earlier).isNotNull();
+
+            // Generation 2 -> 3 on the same, never deleted pipeline.
+            control.startAnswering(PIPELINE, "target-not-empty", "keep");
+            awaitState(server, control, PipelineState.RUNNING);
+            var secondClear = requestClear(control, config);
+            awaitSuccessor(server, config, secondClear);
+            awaitState(server, control, PipelineState.STOPPED);
+            assertThat(claims.find(claim).first()).doesNotContainKey("pipelineRetirement");
+
+            // The stopped generation 3 claim still carries the marker of the earlier replacement.
+            assertThat(claims.updateOne(claim, new Document("$set", new Document("pipelineRebuild", earlier)))
+                    .getMatchedCount()).isEqualTo(1);
+            control.startAnswering(PIPELINE, "target-not-empty", "keep");
+            awaitState(server, control, PipelineState.RUNNING);
+            var thirdClear = requestClear(control, config);
+            var gen4 = awaitSuccessor(server, config, thirdClear);
+            assertThat(gen4.stateGeneration()).isEqualTo(4);
+            awaitState(server, control, PipelineState.STOPPED);
+            var replaced = claims.find(claim).first().get("pipelineRebuild", Document.class);
+            assertThat(replaced.getString("operationId")).isEqualTo(gen4.operationId());
+            assertThat(replaced.get("targetScope", Document.class).get("stateGeneration", Number.class).longValue()).isEqualTo(4L);
+
+            // An ordinary start and clearing stop continue from the replaced marker.
+            control.startAnswering(PIPELINE, "target-not-empty", "keep");
+            awaitState(server, control, PipelineState.RUNNING);
+            var fourthClear = requestClear(control, config);
+            assertThat(awaitSuccessor(server, config, fourthClear).stateGeneration()).isEqualTo(5);
+            awaitState(server, control, PipelineState.STOPPED);
+            control.deleteArtifact(PIPELINE, control.contentHash(PIPELINE));
+        }
+    }
+
     private static MongoConfigurationDomain inspection(PreparedNativeStore storage) {
         return MongoConfigurationDomain.openExisting(new MongoConnectionSettings(storage.configurationUri(), null, BOUND));
     }
