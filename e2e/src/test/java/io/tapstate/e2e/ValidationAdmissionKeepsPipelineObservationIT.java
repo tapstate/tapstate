@@ -29,6 +29,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
 import java.util.function.Function;
@@ -116,8 +117,15 @@ class ValidationAdmissionKeepsPipelineObservationIT {
                         long before = revisions.find().first().getLong("revision");
                         start = request(http, endpoint, token, "/api/validation:start", operation);
                         assertThat(start.get("outcome")).isIn("ACCEPTED", "PENDING");
-                        Await.until("validation admission", WAIT, () -> Boolean.TRUE.equals(request(http, endpoint, token,
-                                "/api/validation:progress", operation).get("admitted")), () -> operation.get("task").toString());
+                        var progress = new AtomicReference<Map<String, Object>>(Map.of());
+                        Await.until("validation admission", WAIT, () -> {
+                            var current = request(http, endpoint, token, "/api/validation:progress", operation);
+                            progress.set(current);
+                            return Boolean.TRUE.equals(current.get("admitted"));
+                        }, () -> operation.get("task") + ": outcome=" + progress.get().get("outcome")
+                                + ", state=" + progress.get().get("state") + ", waiting=" + progress.get().get("waiting")
+                                + ", controlUnknown=" + progress.get().get("controlUnknown")
+                                + ", reason=" + progress.get().get("reason"));
                         long after = revisions.find().first().getLong("revision");
                         assertThat(after).isGreaterThan(before);
                         write(source, ids, ++value);
@@ -157,9 +165,6 @@ class ValidationAdmissionKeepsPipelineObservationIT {
         RealConnectorGate.require("mongodb");
         try (var storage = PreparedNativeStore.create()) {
             prepareValidation(storage);
-            var settings = new MongoConnectionSettings(storage.configurationUri(), null, Duration.ofSeconds(5));
-            assertThat(MongoConfigurationDomain.prepareValidationAlerts(settings, storage.clusterId(),
-                    "installation", StorageBinding.Mode.OP, UUID.randomUUID()).ready()).isTrue();
             try (var server = InProcessServer.startPrepared(storage); var http = HttpClient.newHttpClient()) {
                 var control = new ControlPlane(server.baseUrl());
                 storage.loginAndAwaitBusiness(control);
@@ -236,6 +241,8 @@ class ValidationAdmissionKeepsPipelineObservationIT {
             schema.prepareCache(cache);
             while (!schema.advance(20).ready()) { }
         }
+        assertThat(MongoConfigurationDomain.prepareValidationAlerts(settings, storage.clusterId(),
+                "installation", StorageBinding.Mode.OP, UUID.randomUUID()).ready()).isTrue();
     }
 
     private static Map<String, Object> save(HttpClient http, URI endpoint, String token, String method) {
