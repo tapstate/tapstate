@@ -73,6 +73,7 @@ class NativeValidationRelationalApiIT {
                     schema.prepareCache(cache);
                     while (!schema.advance(20).ready()) {}
                 }
+                prepareValidationAlerts(storage);
                 var collection = raw.getDatabase(storage.masterDatabase()).getCollection(table);
                 try (var app = new SpringApplicationBuilder(Bootstrap.class).environment(CloudFixtureEnvironment.isolated()).run(
                         "--server.address=127.0.0.1", "--server.port=0", "--logging.level.root=ERROR",
@@ -278,6 +279,7 @@ class NativeValidationRelationalApiIT {
                     var cache=io.tapstate.adapters.mongostore.MongoCacheDomain.connect(new StorageBinding.Connection(StorageBinding.Connection.Kind.MONGODB,storage.cacheUri(),storage.cacheDatabase(),null),Duration.ofSeconds(5),"postgres-pair-fixture")){
                 schema.prepareCache(cache);while(!schema.advance(20).ready()){}
             }
+            prepareValidationAlerts(storage);
             try(var app=new SpringApplicationBuilder(Bootstrap.class).environment(CloudFixtureEnvironment.isolated()).run(
                     "--server.address=127.0.0.1","--server.port=0","--logging.level.root=ERROR","--logging.level.io.tapstate.app.NativeValidationOwnerReservations=WARN","--tapstate.hz.member-port=0","--tapstate.hz.jet.cooperative-thread-count=2",
                     "--tapstate.store.mongo.uri="+storage.configurationUri(),"--tapstate.connectors.seed-dir="+seeds,
@@ -423,6 +425,7 @@ class NativeValidationRelationalApiIT {
                 var cache=io.tapstate.adapters.mongostore.MongoCacheDomain.connect(new StorageBinding.Connection(StorageBinding.Connection.Kind.MONGODB,storage.cacheUri(),storage.cacheDatabase(),null),Duration.ofSeconds(5),"relational-http-fixture")){
             schema.prepareCache(cache);while(!schema.advance(20).ready()){}
         }
+        prepareValidationAlerts(storage);
         var targetName="relational_http_"+UUID.randomUUID().toString().replace("-","");
         try(var observer=MongoClients.create(storage.configurationUri())){
             var target=observer.getDatabase(targetName);
@@ -673,6 +676,13 @@ class NativeValidationRelationalApiIT {
                 });
         return completed.get();
     }
+    private static void prepareValidationAlerts(NativeAppStorage storage) {
+        var settings = new io.tapstate.adapters.mongostore.MongoConnectionSettings(
+                storage.configurationUri(), null, Duration.ofSeconds(5));
+        assertThat(io.tapstate.adapters.mongostore.MongoConfigurationDomain.prepareValidationAlerts(
+                settings, storage.clusterId(), "fixture-installation", StorageBinding.Mode.OP, UUID.randomUUID()).ready()).isTrue();
+    }
+
     private static Map<String,Object> run(RestClient http,String write,String read,Map<String,Object> operation){return run(http,write,read,operation,Duration.ofSeconds(25));}
     private static Map<String,Object> run(RestClient http,String write,String read,Map<String,Object> operation,Duration timeout){
         var start=post(http,write,"start",operation);assertThat(start.get("outcome")).isIn("PENDING","ACCEPTED");
