@@ -177,8 +177,13 @@ class NativeValidationPdkCountIT {
         verifyOperators(method, false, "EXPAND_RENAME");
     }
 
+    @Test @Timeout(180)
+    void anUnreadableNestedSourceValueKeepsItsRelationPathInTheFailedReport() throws Exception {
+        verifyOperators(ValidationMethod.FULL_COLUMN, true, null, NestFault.CHILD_CODEC);
+    }
+
     enum NestFault {
-        NONE, MISSING_MEMBER_KEY, WRONG_PARENT, NEST_MAP, TWO_NESTS_MAP, NEST_PREFIX, ROLLUP, ARRAY_ROLLUP, DESCENDANT_ROLLUP, REFERENCE_ROLLUP, FLAT, ROLLUP_OVERFLOW,
+        NONE, CHILD_CODEC, MISSING_MEMBER_KEY, WRONG_PARENT, NEST_MAP, TWO_NESTS_MAP, NEST_PREFIX, ROLLUP, ARRAY_ROLLUP, DESCENDANT_ROLLUP, REFERENCE_ROLLUP, FLAT, ROLLUP_OVERFLOW,
         FILTER, FILTER_MEMBER_OBJECT, FILTER_MISSING_MEMBER_VALUE, FILTER_DUPLICATE_MEMBER, FLAT_NESTED, FLAT_NESTED_MISSING_KEY, FLAT_NESTED_OBJECT
     }
 
@@ -332,7 +337,10 @@ class NativeValidationPdkCountIT {
                 sourceRows.insertOne(root);
                 db.getCollection("items").insertMany(List.of(new Document("_id",11L).append("order_id",102L),
                         new Document("_id",12L).append("order_id",102L)));
-                db.getCollection("parts").insertMany(List.of(new Document("_id",501L).append("item_id",11L).append("amount",349L),
+                var part = new Document("_id",501L).append("item_id",11L).append("amount",349L);
+                if (nestFault == NestFault.CHILD_CODEC)
+                    part.append("detail", new Document("fee", org.bson.types.Decimal128.NEGATIVE_ZERO));
+                db.getCollection("parts").insertMany(List.of(part,
                         new Document("_id",502L).append("item_id",12L).append("amount",22L)));
                 var tag = new Document("_id", 77L).append("order_id", 102L);
                 if (twoNests) tag.append("fee", 20L);
@@ -781,6 +789,18 @@ class NativeValidationPdkCountIT {
                 org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(60)).until(() ->
                         access.reports().find(reference).filter(row -> row.closed() && row.terminal()!=null).isPresent());
                 var report=access.reports().find(reference).orElseThrow();
+                if (nestFault == NestFault.CHILD_CODEC) {
+                    assertThat(report.terminal()).isEqualTo(ValidationRunState.FAILED);
+                    assertThat(report.rootCount()).isZero();
+                    assertThat(report.tableFailures()).isEmpty();
+                    assertThat(report.failure().code()).isEqualTo(ValidationError.CODEC_VALUE_UNAVAILABLE.code());
+                    assertThat(report.failure().params()).containsEntry("connector", "mongodb")
+                            .containsEntry("field", "items/parts/detail/fee");
+                    assertThat(report.failure().message()).contains("mongodb", "items/parts/detail/fee");
+                    assertThat(report.failure().technical()).contains("PdkValidationCodecs");
+                    assertThat(access.reports().find(reference).orElseThrow().failure()).isEqualTo(report.failure());
+                    return;
+                }
                 if (filterMissingValue && count) {
                     assertThat(report.terminal()).isEqualTo(ValidationRunState.FAILED);
                     assertThat(report.failure().code()).as("first run failure: %s", report.failure()).isEqualTo(ValidationError.READ_FAILED.code());

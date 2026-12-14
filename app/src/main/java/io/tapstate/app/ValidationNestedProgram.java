@@ -126,10 +126,11 @@ final class ValidationNestedProgram {
             if ( !relation.source().nodeId().equals(child.alias())
                     || !relation.shape().name().equals(ValidationNestPreflight.shape(child.shape()))) throw invalid();
             var lookup=new ValidationNestLookupBinding(plan.node(),child,relation.parentKey(),key(relation.lookupKey()),ROW);
+            Open member = (input, parent) -> new MemberRows(child.treePath(), open.read(input, parent));
             if (!branches.parts().isEmpty()) {
                 if (inputs.stream().anyMatch(part -> !branches.parts().get(part.source().nodeId()).alias().equals(child.alias())))
                     throw invalid();
-                bindings.put(child.treePath(),tagged(lookup,inputs,open));
+                bindings.put(child.treePath(),tagged(lookup,inputs,member));
                 continue;
             }
             var physical=key(relation.sourcePhysicalKey());
@@ -140,10 +141,27 @@ final class ValidationNestedProgram {
                     ? Optional.of(new ValidationNestTree.FlatKeys(key(relation.sourceMemberKey()), key(relation.targetMemberKey())))
                     : Optional.<ValidationNestTree.FlatKeys>empty();
             bindings.put(child.treePath(),new ValidationNestTree.Binding(lookup,request->
-                    new ValidationRootReader.Query(UUID.randomUUID().toString(),"pdk-relation-v1",()->open.read(relation,request.key())),
+                    new ValidationRootReader.Query(UUID.randomUUID().toString(),"pdk-relation-v1",()->member.read(relation,request.key())),
                     (context,raw)->row(relation.source(),physical,raw),array,flatKey));
             bind(child.children(),bindings,open);
         }
+    }
+
+    /** The connector sees only the physical row. Qualify its field once at the owning lookup. */
+    private record MemberRows(List<String> path, ValidationRowCursor rows) implements ValidationRowCursor {
+        @Override public Optional<Row> next() {
+            try {
+                return rows.next();
+            } catch (TapstateException failure) {
+                if (failure.code() != ValidationError.CODEC_VALUE_UNAVAILABLE && failure.code() != ValidationError.CODEC_FAILED)
+                    throw failure;
+                var args = new LinkedHashMap<>(failure.args());
+                args.put("field", String.join("/", path) + "/" + args.get("field"));
+                throw new TapstateException(failure.code(), args, failure);
+            }
+        }
+
+        @Override public void close() { rows.close(); }
     }
 
     /** A single logical array stream. Only one physical cursor is live at a time. */
