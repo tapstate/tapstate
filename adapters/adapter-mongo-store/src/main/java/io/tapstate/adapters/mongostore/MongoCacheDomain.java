@@ -349,8 +349,10 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
         if (MongoCacheClusterRecoveryPreparation.published(business)) required.addAll(MongoCacheClusterHistory.TABLES);
         if (business != null && business.get("validation") instanceof Document validation
                 && "READY".equals(validation.getString("phase"))) required.addAll(MongoValidationSchema.CACHE);
+        var selected = java.util.EnumSet.copyOf(required);
+        selected.add(SystemCollections.SRS_CDC_CAPABILITIES);
         var result = new ArrayList<>(MongoStructureInspection.inspect(database,
-                MongoStructureInspection.namespaces(required, required, rateRetention), budget));
+                MongoStructureInspection.namespaces(selected, required, rateRetention), budget));
         var scope = new CacheBusinessScope(auth.clusterId(), auth.bindingVersion(), auth.cacheIncarnation());
         if (operatorDatabases != null && operatorDatabases.scope().equals(scope)) {
             var namespaces = MongoStructureInspection.namespaces(MongoCacheOperatorDatabases.TABLES,
@@ -371,6 +373,13 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
             if (structures.currentGeneration() == inspectionGeneration) inspectedCollections.set(Set.copyOf(eligible));
         }
         return List.copyOf(result);
+    }
+
+    /** Prepares optional evidence after this member attaches to the admitted business CACHE. */
+    public void prepareSrsCapabilityStorage(CacheBusinessScope expected, Runnable requireActive) {
+        Runnable active = () -> { businessActive(); requireActive.run(); };
+        active.run();
+        new MongoCacheMetadataStructure(database, rateRetention).prepareSrsCapabilityStorage(client, expected, active);
     }
 
     /** Prepares newly introduced operator structures before admitting a retained business scope. */
@@ -812,7 +821,7 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
     }
 
     public io.tapstate.spi.store.PipelineCacheRetirements pipelineRetirements(CacheBusinessScope expected,Runnable requireActive) {
-        Objects.requireNonNull(requireActive);return new MongoCachePipelineRetirements(client,database,expected,() -> {businessActive();requireActive.run();});
+        Objects.requireNonNull(requireActive);return new MongoCachePipelineRetirements(client,database,expected,() -> {businessActive();requireActive.run();}, structures);
     }
 
     @Override

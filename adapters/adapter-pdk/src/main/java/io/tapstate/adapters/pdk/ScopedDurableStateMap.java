@@ -49,7 +49,11 @@ final class ScopedDurableStateMap implements KVMap<Object> {
 
     @Override
     public Object get(String key) {
-        return decoded(observe(capture(), key));
+        return read(key, true);
+    }
+
+    Object read(String key, boolean materializeCarry) {
+        return decoded(observe(capture(), key, materializeCarry));
     }
 
     @Override
@@ -93,24 +97,29 @@ final class ScopedDurableStateMap implements KVMap<Object> {
     }
 
     private RequiredNoteValue observe(RequiredNoteScope captured, String key) {
+        return observe(captured, key, true);
+    }
+
+    private RequiredNoteValue observe(RequiredNoteScope captured, String key, boolean materializeCarry) {
         RequiredNoteValue own = store.read(captured, key);
         if (own.present() || own.revision() > 0 || carriedFrom.isEmpty() || store.carryBlocked(captured, key)) return own;
-        byte[] candidate = null;
+        RequiredNoteValue candidate = null;
         for (RequiredNoteScope earlier : carriedFrom) {
             RequiredNoteValue retained = store.readCarried(new RequiredNoteCarry(captured, earlier), key);
             if (!retained.present()) continue;
-            byte[] value = retained.bytes();
-            if (candidate != null && !Arrays.equals(candidate, value)) {
+            if (candidate != null && !Arrays.equals(candidate.bytes(), retained.bytes())) {
                 throw new TapstateException(ConnectorError.STATE_UNREADABLE,
                         Map.of("detail", "earlier connector notes disagree; verify their retained scopes before resuming"), null);
             }
-            candidate = value;
+            candidate = retained;
         }
         if (candidate == null) return own;
+        if (!materializeCarry) return candidate;
         // Unreadable private bytes must not become authoritative shared notes.
-        ConnectorStateCodec.decode(candidate);
-        if (store.compareAndSet(captured, key, own.revision(), candidate, false)) {
-            return new RequiredNoteValue(own.revision() + 1, candidate);
+        byte[] bytes = candidate.bytes();
+        ConnectorStateCodec.decode(bytes);
+        if (store.compareAndSet(captured, key, own.revision(), bytes, false)) {
+            return new RequiredNoteValue(own.revision() + 1, bytes);
         }
         RequiredNoteValue winner = store.read(captured, key);
         if (!winner.present()) throw conflict();

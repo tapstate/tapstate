@@ -14,6 +14,7 @@ import io.tapstate.core.model.PipelineResource;
 import io.tapstate.core.model.SourceRef;
 import io.tapstate.core.model.canonical.CanonicalHash;
 import io.tapstate.spi.store.IoError;
+import io.tapstate.core.model.ReadMode;
 import io.tapstate.spi.store.PipelineDraft;
 import io.tapstate.spi.store.PipelineDraftMutation;
 import org.bson.Document;
@@ -268,6 +269,28 @@ class MongoPipelineDraftStoreTest {
                         new PipelineDraft.FieldPair("tenant_id", "tenant_id"));
         assertThat(restored.wizard().root().preTransforms().getFirst().fields())
                 .containsEntry("customer", "$customer_name").containsEntry("discard", false);
+    }
+
+    @Test
+    void preservesWizardSnapshotOnlyInPlainAndEncryptedDraftBodies() {
+        var wizard = new PipelineDraft.Wizard(null, List.of(), List.of(), null, Map.of(), ReadMode.SNAPSHOT_ONLY);
+        var draft = new PipelineDraft("orders", 1, 1, PipelineDraft.Mode.WIZARD,
+                "Orders", null, null, wizard, null, null, null, Instant.EPOCH, Instant.EPOCH, "author");
+        Document stored = MongoPipelineDraftStore.toDocument(draft);
+        var payload = stored.get("wizard", Document.class);
+        assertThat(payload).containsEntry("readMode", "snapshot_only");
+        assertThat(MongoPipelineDraftStore.fromDocument(stored)).isEqualTo(draft);
+
+        var codec = new EncryptedDraftCodec(SourceConfigCipherProvider.fixed(new SourceConfigCipher(new byte[32])));
+        var encrypted = codec.encode(draft, mock(ClientSession.class));
+        assertThat(encrypted.toJson()).doesNotContain("snapshot_only");
+        assertThat(codec.decode(encrypted)).isEqualTo(draft);
+
+        payload.remove("readMode");
+        var legacy = MongoPipelineDraftStore.fromDocument(stored);
+        assertThat(legacy.wizard().readMode()).isNull();
+        assertThat(MongoPipelineDraftStore.toDocument(legacy).get("wizard", Document.class))
+                .doesNotContainKey("readMode");
     }
 
     @Test

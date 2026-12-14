@@ -18,6 +18,7 @@ import io.tapstate.runtime.scheduler.LifecycleActuator;
 import io.tapstate.runtime.scheduler.RebuildAdmission;
 import io.tapstate.spi.store.ObservationStore;
 import io.tapstate.spi.store.PipelineIntentStore;
+import io.tapstate.spi.store.StartAdmission;
 import io.tapstate.spi.store.PipelineIntentScope;
 import io.tapstate.spi.store.PipelineIntentSnapshot;
 import io.tapstate.spi.store.PipelineStoreViews;
@@ -91,6 +92,13 @@ final class ConvergenceDriver implements AutoCloseable {
     private final PeriodicObservations periodicObservations;
     private final PipelineConvergences pipelineConvergences;
     private PipelineRunProgressEvents runProgress = PipelineRunProgressEvents.NONE;
+    private Function<PipelineIntentSnapshot, Optional<ObservationFailure>> startAdmissionCheck;
+
+    ConvergenceDriver withStartAdmissionCheck(Function<PipelineIntentSnapshot, Optional<ObservationFailure>> check) {
+        this.startAdmissionCheck = Objects.requireNonNull(check, "check");
+        return this;
+    }
+
     private SecretRedactor failureRedactor = new SecretRedactor();
 
     ConvergenceDriver withRunProgress(PipelineRunProgressEvents events) {
@@ -568,7 +576,10 @@ final class ConvergenceDriver implements AutoCloseable {
             return;
         }
         PipelineConvergencePass originalPass = attempt.pass;
-        if (scoped != null) expectingPublication(originalPass);
+        if (scoped != null) {
+            if (!admitStart(originalPass.intent(), true)) return;
+            expectingPublication(originalPass);
+        }
         LifecycleActuator actuator = scoped == null ? null : scoped.actuators().apply(originalPass);
         RebuildAdmission rebuilds = scoped == null ? null : scoped.rebuilds().apply(originalPass);
         attempt.initialStartAwaitingProof = false;
@@ -619,7 +630,9 @@ final class ConvergenceDriver implements AutoCloseable {
     }
 
     private void resumeRebuildIfConfigured(String pipelineId) {
-        if (scoped.resumeRebuild() != null) scoped.resumeRebuild().accept(pipelineId);
+        if (scoped.resumeRebuild() != null && !scoped.intents().hasStartRefusal(pipelineId)) {
+            scoped.resumeRebuild().accept(pipelineId);
+        }
     }
 
     private Optional<PipelineIntentStore.PendingStart> loadPendingStart(String pipelineId) {
@@ -1077,7 +1090,25 @@ final class ConvergenceDriver implements AutoCloseable {
     void awaitStopped(long deadline) { passes.awaitStopped(deadline); }
     @Override public void close() { passes.close(); }
 
+    private boolean admitStart(PipelineIntentSnapshot intent, boolean prepared) {
+        var admission = intent.startAdmission();
+        if (admission == null || admission.phase() == StartAdmission.Phase.EFFECTS_POSSIBLE) return true;
+        if (admission.phase() == StartAdmission.Phase.REFUSED || startAdmissionCheck == null) return false;
+        scoped.requireActive().run();
+        var refusal = startAdmissionCheck.apply(intent);
+        if (refusal.isPresent()) {
+            var diagnosis = refusal.orElseThrow();
+            if (scoped.intents().refuseStartBeforeEffects(intent, diagnosis)) {
+                runProgress.rejectedStart(intent, diagnosis.code(), java.time.Instant.now());
+            }
+            return false;
+        }
+        // Issuance for a deferred start advances this phase in the same CONFIG transaction.
+        return !prepared || scoped.intents().admitStartEffects(intent);
+    }
+
     private boolean prepareStart(PipelineIntentStore.PendingStart pending) {
+        if (!admitStart(pending.intent(), false)) return false;
         try {
             scoped.requireActive().run();
             scoped.prepareStart().accept(pending);

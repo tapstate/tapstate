@@ -38,7 +38,14 @@ public final class StartPlanner {
             Function<String, Optional<SrsMeta>> progress,
             Supplier<List<PipelineWriteTargets.WriteTarget>> targets, Runnable verify,
             Supplier<Optional<DesiredStore.StartPreparation>> preparation,
-            Function<String, Optional<io.tapstate.core.model.SourceResource>> targetConnections) {
+            Function<String, Optional<io.tapstate.core.model.SourceResource>> targetConnections,
+            Function<StartCheckContext, List<StartFinding>> cdcAssessment) {
+        public Reads(Supplier<List<String>> progressChains, Function<String, Optional<SrsMeta>> progress,
+                Supplier<List<PipelineWriteTargets.WriteTarget>> targets, Runnable verify,
+                Supplier<Optional<DesiredStore.StartPreparation>> preparation,
+                Function<String, Optional<io.tapstate.core.model.SourceResource>> targetConnections) {
+            this(progressChains, progress, targets, verify, preparation, targetConnections, ignored -> List.of());
+        }
         public Reads(Supplier<List<String>> progressChains, Function<String, Optional<SrsMeta>> progress,
                 Supplier<List<PipelineWriteTargets.WriteTarget>> targets, Runnable verify,
                 Supplier<Optional<DesiredStore.StartPreparation>> preparation) {
@@ -88,7 +95,7 @@ public final class StartPlanner {
                 mode == ReadMode.CDC_ONLY || firstStart ? List.of() : recordsAtStart(reads, prior, intent));
         var result=new StartPlan(load, reads.targets().get().stream()
                 .map(target -> new StartPlan.Entry(target, load))
-                .toList(), clearsFirst(prior, intent) ? Optional::empty : reads.preparation(), reads.targetConnections());
+                .toList(), clearsFirst(prior, intent) ? Optional::empty : reads.preparation(), reads.targetConnections(), reads.cdcAssessment(), clearsFirst(prior, intent));
         reads.verify().run();
         return result;
     }

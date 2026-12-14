@@ -90,6 +90,31 @@ class MongoArtifactStoreIT {
     }
 
     @Test
+    void typedBatchReadableInventoryFiltersByKindAndRequestedIds() {
+        withStore((store, collection) -> {
+            store.save(PARSER.parse(ORDERS));
+            store.save(PARSER.parse("""
+                    version: tapstate/v1
+                    kind: source
+                    id: inventory
+                    connector: postgres
+                    config:
+                      host: localhost
+                    """));
+            store.save(PARSER.parse(ORDERS_SYNC));
+
+            assertThat(store.readableInventory("source", java.util.Set.of()).resources()).isEmpty();
+            var batch = store.readableInventory("source",
+                    java.util.Set.of("orders", "inventory", "orders_sync", "absent"));
+            assertThat(batch.resources()).extracting(Resource::id)
+                    .containsExactlyInAnyOrder("orders", "inventory");
+            var pipelines = store.readableInventory("pipeline",
+                    java.util.Set.of("orders", "orders_sync"));
+            assertThat(pipelines.resources()).extracting(Resource::id).containsExactly("orders_sync");
+        });
+    }
+
+    @Test
     void listReturnsEveryStoredArtifact() {
         withStore((store, collection) -> {
             store.save(PARSER.parse(ORDERS));

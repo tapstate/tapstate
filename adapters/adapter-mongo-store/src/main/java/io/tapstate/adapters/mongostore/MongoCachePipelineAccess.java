@@ -667,6 +667,13 @@ final class MongoCachePipelineAccess {
         return state;
     }
 
+    /** Reuses a workload claim row already loaded in this same snapshot transaction. */
+    Document state(ClientSession session, Document claimRow) {
+        Document state = stateRow(session);
+        requirePreparedClaim(session, claimRow);
+        return state;
+    }
+
     Document stateRow(ClientSession session) {
         Document state = SystemCollections.CACHE_PIPELINE_STATE.on(database).find(session, new Document("_id", scope.pipelineId())).first();
         validateState(state);

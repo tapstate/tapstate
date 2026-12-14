@@ -31,15 +31,25 @@ import java.util.Set;
  */
 public final class PipelineStartService {
 
+    private static final int MAX_CDC_WARNING_LOGS = 128;
+
     private final PipelineLifecycleService lifecycle;
     private final StartCheckEvaluator evaluator;
     private final StartDefinitionWriter definitions;
+    private final java.util.function.BiConsumer<io.tapstate.spi.store.PipelineIntentScope, List<StartFinding>> warnings;
 
     public PipelineStartService(
             PipelineLifecycleService lifecycle, StartCheckEvaluator evaluator, StartDefinitionWriter definitions) {
+        this(lifecycle, evaluator, definitions, (scope, findings) -> {});
+    }
+
+    public PipelineStartService(PipelineLifecycleService lifecycle, StartCheckEvaluator evaluator,
+            StartDefinitionWriter definitions,
+            java.util.function.BiConsumer<io.tapstate.spi.store.PipelineIntentScope, List<StartFinding>> warnings) {
         this.lifecycle = Objects.requireNonNull(lifecycle, "lifecycle");
         this.evaluator = Objects.requireNonNull(evaluator, "evaluator");
         this.definitions = Objects.requireNonNull(definitions, "definitions");
+        this.warnings = Objects.requireNonNull(warnings, "warnings");
     }
 
     /** A start whose changes to the definition are written the way an edit of the pipeline is, and only there. */
@@ -126,7 +136,27 @@ public final class PipelineStartService {
             }
             throw refused;
         }
+        var cdcWarnings = started.findings().stream().filter(finding -> CdcStartCheck.ID.equals(finding.check())
+                        && finding.behavior() == StartFinding.Behavior.WARN)
+                .limit(MAX_CDC_WARNING_LOGS).toList();
+        if (!cdcWarnings.isEmpty()) {
+            startable.intent().scope().ifPresent(scope -> warnings.accept(scope, cdcWarnings));
+        }
         return new StartOutcome(desired, report, applied, taken.stale());
+    }
+
+    /** Revalidates only CDC before an already accepted explicit start can have effects. */
+    public java.util.Optional<io.tapstate.core.lifecycle.ObservationFailure> acceptedCdcRefusal(
+            PipelineResource definition, io.tapstate.spi.store.PipelineIntentSnapshot accepted) {
+        if (!CanonicalHash.of(definition).equals(accepted.desired().revision())) return java.util.Optional.empty();
+        return evaluator.evaluateAcceptedCdc(definition, accepted).stream()
+                .filter(finding -> finding.behavior() == StartFinding.Behavior.BLOCK)
+                .findFirst()
+                .map(finding -> {
+                    var params = new LinkedHashMap<String, String>();
+                    finding.params().forEach((key, value) -> params.put(key, String.valueOf(value)));
+                    return new io.tapstate.core.lifecycle.ObservationFailure(finding.code().code(), params);
+                });
     }
 
     private StartEvaluation evaluate(String pipelineId, PipelineLifecycleService.Startable startable,

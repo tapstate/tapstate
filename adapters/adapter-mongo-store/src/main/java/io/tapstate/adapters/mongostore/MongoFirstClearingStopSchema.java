@@ -26,8 +26,8 @@ final class MongoFirstClearingStopSchema {
     }
 
     static Document stopCompletionUpgrade(Document schema) {
-        return new Document("installedVersion", MongoStopReservation.CONFIG_VERSION)
-                .append(COMPONENT_VERSION, componentVersion(schema));
+        return MongoStartAdmissionSchema.updateBase(schema, new Document("installedVersion", MongoStopReservation.CONFIG_VERSION)
+                .append(COMPONENT_VERSION, componentVersion(schema)));
     }
 
     private static Document marker(String clusterId) {
@@ -47,7 +47,7 @@ final class MongoFirstClearingStopSchema {
     }
 
     static int componentVersion(Document schema) {
-        if (schema == null || !(schema.get("installedVersion") instanceof Integer installed)) throw unreadable();
+        int installed = MongoStartAdmissionSchema.baseVersion(schema);
         if (installed == VERSION || installed == MongoStopReservation.CONFIG_VERSION) {
             if (!(schema.get(COMPONENT_VERSION) instanceof Integer component) || component < 1 || component > 3)
                 throw unreadable();
@@ -64,8 +64,8 @@ final class MongoFirstClearingStopSchema {
     }
 
     static Document validationVersionUpdate(Document schema) {
-        return new Document(componentVersion(schema) != schema.getInteger("installedVersion")
-                ? COMPONENT_VERSION : "installedVersion", MongoValidationSchema.preparedConfigurationVersion(schema));
+        return MongoStartAdmissionSchema.updateBase(schema, new Document(componentVersion(schema) != MongoStartAdmissionSchema.baseVersion(schema)
+                ? COMPONENT_VERSION : "installedVersion", MongoValidationSchema.preparedConfigurationVersion(schema)));
     }
 
     private static TapstateException unreadable() {

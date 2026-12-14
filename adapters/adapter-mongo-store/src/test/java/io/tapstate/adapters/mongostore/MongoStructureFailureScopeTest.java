@@ -1,5 +1,6 @@
 package io.tapstate.adapters.mongostore;
 
+import com.mongodb.MongoCommandException;
 import com.mongodb.MongoException;
 import com.mongodb.client.ClientSession;
 import com.mongodb.client.ListCollectionsIterable;
@@ -9,17 +10,25 @@ import com.mongodb.client.TransactionBody;
 import com.mongodb.event.CommandFailedEvent;
 import com.mongodb.event.CommandListener;
 import com.mongodb.event.CommandStartedEvent;
+import com.mongodb.event.CommandSucceededEvent;
+import com.mongodb.session.ServerSession;
 import io.tapstate.core.common.OperationErrorDiagnostics;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.spi.store.IoError;
 import java.time.Duration;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.bson.BsonDocument;
+import org.bson.BsonInt32;
+import org.bson.BsonInt64;
 import org.bson.BsonString;
 import org.bson.Document;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+
 import static org.assertj.core.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
@@ -157,7 +166,7 @@ class MongoStructureFailureScopeTest {
         }
         verify(session).close();
     }
-    @org.junit.jupiter.params.ParameterizedTest
+    @ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(strings = {"returned", "threw", "other-client", "commit", "abort"})
     void commandsInsideNestedScopesCannotBecomeAZeroCommandRecoveryProof(String scenario) {
         var observer = new MongoStructureFailureScope.CommandObserver();
@@ -180,4 +189,55 @@ class MongoStructureFailureScopeTest {
         });
     }
 
+
+    @ParameterizedTest
+    @CsvSource({
+            "ack,true", "already-aborted,true", "write-concern,false", "wrong-session,false",
+            "wrong-transaction,false", "wrong-request,false", "wrong-command,false",
+            "unknown-commit,false", "network,false", "other-error,false", "missing-number,false"})
+    void evidenceRetryNeedsAnAcknowledgedAbortOfTheOriginalTransaction(String result, boolean canRetry) {
+        var observer = new MongoStructureFailureScope.CommandObserver();
+        observer.bind(client);
+        var session = mock(ClientSession.class);
+        var serverSession = mock(ServerSession.class);
+        var id = new BsonDocument("id", new BsonInt32(7));
+        when(session.getServerSession()).thenReturn(serverSession);
+        when(serverSession.getIdentifier()).thenReturn(id);
+        when(serverSession.getTransactionNumber()).thenReturn(9L);
+        when(session.hasActiveTransaction()).thenReturn(true);
+        org.mockito.Mockito.doAnswer(call -> {
+            var started = mock(CommandStartedEvent.class);
+            var command = new BsonDocument("lsid", result.equals("wrong-session") ? new BsonDocument() : id);
+            if (!result.equals("missing-number")) {
+                command.append("txnNumber", new BsonInt64(result.equals("wrong-transaction") ? 8L : 9L));
+            }
+            when(started.getCommand()).thenReturn(command);
+            when(started.getCommandName()).thenReturn("abortTransaction");
+            when(started.getRequestId()).thenReturn(3);
+            observer.commandStarted(started);
+            if (Set.of("already-aborted", "network", "unknown-commit", "other-error").contains(result)) {
+                var failed = mock(CommandFailedEvent.class);
+                when(failed.getCommandName()).thenReturn("abortTransaction");
+                when(failed.getRequestId()).thenReturn(3);
+                var rejected = mock(MongoCommandException.class);
+                when(rejected.getErrorCode()).thenReturn(result.equals("other-error") ? 13 : 251);
+                when(rejected.hasErrorLabel(MongoException.UNKNOWN_TRANSACTION_COMMIT_RESULT_LABEL))
+                        .thenReturn(result.equals("unknown-commit"));
+                when(failed.getThrowable()).thenReturn(result.equals("network") ? new MongoException("transport") : rejected);
+                observer.commandFailed(failed);
+            } else {
+                var reply = mock(CommandSucceededEvent.class);
+                when(reply.getCommandName()).thenReturn(result.equals("wrong-command") ? "commitTransaction" : "abortTransaction");
+                when(reply.getRequestId()).thenReturn(result.equals("wrong-request") ? 4 : 3);
+                var body = new BsonDocument();
+                if (result.equals("write-concern")) body.append("writeConcernError", new BsonDocument());
+                when(reply.getResponse()).thenReturn(body);
+                observer.commandSucceeded(reply);
+            }
+            return null;
+        }).when(session).abortTransaction();
+        assertThat(MongoStructureFailureScope.observe(client, null, false,
+                () -> MongoStructureFailureScope.confirmPreCommitAbort(session))).isEqualTo(canRetry);
+        assertThat(MongoStructureFailureScope.confirmPreCommitAbort(session)).isFalse();
+    }
 }
