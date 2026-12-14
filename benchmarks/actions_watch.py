@@ -40,6 +40,7 @@ def workflow_runs(repository, path):
 HEALTH_PATH = ".github/workflows/pipeline-performance-health.yml"
 ARTIFACT_LIMIT = 16 * 1024 * 1024
 REPORT_NAME = "performance-report-1"
+REPORT_MEMBER_LIMIT = 32 * 1024 * 1024
 OBSERVATION_ARTIFACT = "performance-health-observation"
 
 
@@ -75,7 +76,8 @@ def artifact(repository, source, name, filename):
     try:
         with ZipFile(BytesIO(archive)) as zipped:
             files = [entry for entry in zipped.infolist() if entry.filename == filename]
-            if len(files) != 1 or files[0].file_size > ARTIFACT_LIMIT:
+            member_limit = REPORT_MEMBER_LIMIT if (name, filename) == (REPORT_NAME, "report.json") else ARTIFACT_LIMIT
+            if len(files) != 1 or files[0].file_size > member_limit:
                 return {}
             value = json.loads(zipped.read(files[0]))
             return value if isinstance(value, dict) else {}
