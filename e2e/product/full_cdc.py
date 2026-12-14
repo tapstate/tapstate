@@ -29,6 +29,13 @@ class Blocked(Exception):
     """Unavailable or unsafe prerequisites, or missing execution evidence."""
 
 
+class ObservationUnavailable(Blocked):
+    """A transient HTTP response from a read-only observation."""
+
+    def __init__(self, status):
+        self.status = status
+
+
 class Failed(Exception):
     """An observed product response or destination violates the scenario."""
 
@@ -117,6 +124,8 @@ class Api:
                 return json.load(response)
         except HTTPError as exc:
             exc.close()
+            if method == "GET" and exc.code in (429, 502, 503, 504):
+                raise ObservationUnavailable(exc.code) from exc
             if exc.code in (401, 403, 407, 429, 502, 503, 504):
                 raise Blocked() from exc
             raise Failed() from exc
@@ -254,8 +263,12 @@ def run(api, fixture, profile, names, record, timeout=90):
 
     def running():
         nonlocal run_id
-        report = api.call("GET", progress_route)
-        status = api.call("GET", route + "/status")
+        try:
+            report = api.call("GET", progress_route)
+            status = api.call("GET", route + "/status")
+        except ObservationUnavailable as exc:
+            record("observation_unavailable", http_status=exc.status)
+            return False
         require(status.get("pipelineId") == names.pipeline, Blocked)
         if status.get("state") == "FAILED" or status.get("observedState") == "FAILED":
             failure = status.get("failure") or {}
@@ -290,7 +303,12 @@ def run(api, fixture, profile, names, record, timeout=90):
             last["rows_seen_up_to_four"] = None if rows is None else len(rows)
             last["matched_keys_and_values"] = [] if rows is None else [key for key, cents in expected
                                                                      if rows.count((key, cents)) == 1]
-            return rows == expected
+            if rows != expected:
+                return False
+            if running():
+                return True
+            last.clear()
+            return False
 
         try:
             wait_for(matches, timeout, TimeoutError)
@@ -298,12 +316,11 @@ def run(api, fixture, profile, names, record, timeout=90):
             record(stage + "_last_observation", **last)
             require(last, Blocked)
             raise Failed()
-        require(running(), Blocked)
         record(stage + "_observed", rows=expected)
 
     reconcile("snapshot", SNAPSHOT)
     for operation, expected in OPERATIONS:
-        require(running(), Blocked)
+        wait_for(running, timeout, Blocked)
         record(operation + "_requested")
         fixture.change(operation)
         require(fixture.source_rows() == expected, Blocked)

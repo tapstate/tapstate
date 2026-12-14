@@ -33,6 +33,7 @@ class ProductWire(BaseHandler):
         self.path = "/api/pipelines/" + NAMES.pipeline
         self.started = False
         self.fail_before_running = False
+        self.unavailable_reads = 0
         self.run_id = "first"
         self.sources = []
 
@@ -69,6 +70,9 @@ class ProductWire(BaseHandler):
                 result = {"pipelineId": NAMES.pipeline, "revision": DIGEST, "targetState": "RUNNING"}
             elif (verb, path) == ("GET", self.path + "/status"):
                 result = {"pipelineId": NAMES.pipeline, "state": "RUNNING"}
+                if self.unavailable_reads:
+                    self.unavailable_reads -= 1
+                    return Response(request, 503, {"code": "unavailable"})
                 if self.fail_before_running:
                     result = {"pipelineId": NAMES.pipeline, "state": "FAILED", "failure": {"code": "TS0440008"}}
             elif (verb, path) == ("GET", self.path + "/run-progress"):
@@ -153,6 +157,28 @@ class FullCdcTest(unittest.TestCase):
         with self.assertRaises(Failed):
             self.exercise(replace)
         self.assertEqual(self.pair.changes, ["insert"])
+
+    def test_transient_read_recovers_without_replaying_source_update(self):
+        wire = ProductWire()
+        api = Api("http://127.0.0.1")
+        api.opener = build_opener(wire)
+
+        class BriefOutage(DatabasePair):
+            def change(self, op):
+                super().change(op)
+                if op == "update":
+                    self.wire.unavailable_reads = 1
+
+        database = BriefOutage(wire)
+        observations = []
+
+        def record(stage, **fields):
+            observations.append((stage, fields))
+
+        run(api, database, PROFILE, NAMES, record, timeout=3)
+        self.assertEqual(["insert", "update", "delete"], database.changes)
+        self.assertIn(("observation_unavailable", {"http_status": 503}), observations)
+        self.assertEqual("completed", observations[-1][0])
 
     def test_failed_status_never_looks_like_a_readiness_timeout(self):
         wire = ProductWire()
