@@ -14,6 +14,8 @@ import java.util.Map;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.function.IntFunction;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -67,6 +69,26 @@ final class ProcessKeyAttempts implements AutoCloseable {
         attempts.attach(child.pid(), output, true);
         return attempts;
     }
+
+    // Leave the first update queued until close begins, with the target thread still live.
+    static void verifyPendingUpdate(String database, Process child, Path output) {
+        var attempts = new ProcessKeyAttempts(database, database + "_cache", false);
+        attempts.holdUntilClose = true;
+        attempts.attach(child.pid(), output, true);
+        var target = attempts.children.getFirst();
+        try {
+            Await.until("a live update waiting at its breakpoint", Duration.ofSeconds(15),
+                    target::pendingUpdate, () -> "pid=" + target.pid);
+        } catch (RuntimeException | Error failure) {
+            target.detach();
+            throw failure;
+        }
+        org.assertj.core.api.Assertions.assertThatThrownBy(attempts::close)
+                .isInstanceOf(AssertionError.class).hasMessageContaining("unexpected cross-process CONFIG key attempts")
+                .hasMessageContaining("executeUpdate");
+    }
+
+    private boolean holdUntilClose;
 
     static ProcessKeyAttempts watch(String database, String cache, RealProcessServer... members) {
         var attempts = new ProcessKeyAttempts(database, cache, false);
@@ -130,7 +152,7 @@ final class ProcessKeyAttempts implements AutoCloseable {
         final VirtualMachine vm;
         volatile boolean armed;
         volatile boolean readsArmed;
-        volatile boolean stopping;
+        final CountDownLatch drain = new CountDownLatch(1);
         volatile boolean exited;
         volatile Throwable failure;
         Thread reader;
@@ -171,10 +193,28 @@ final class ProcessKeyAttempts implements AutoCloseable {
             else armed = true;
         }
 
+        boolean pendingUpdate() {
+            for (var thread : vm.allThreads()) {
+                try {
+                    if (thread.isAtBreakpoint() && thread.frame(0).location().method().name().equals("executeUpdate"))
+                        return true;
+                } catch (IncompatibleThreadStateException resumed) {
+                    // A different thread resumed while the VM was being inspected.
+                }
+            }
+            return false;
+        }
+
         void read() {
             try {
-                while (!stopping) {
-                    var events = vm.eventQueue().remove();
+                while (true) {
+                    // Only an empty poll begun after the suspension barrier ends observation.
+                    boolean draining = drain.getCount() == 0;
+                    var events = vm.eventQueue().remove(draining ? 10 : 100);
+                    if (events == null) {
+                        if (draining) return;
+                        continue;
+                    }
                     try {
                         for (var event : events) {
                             if (event instanceof VMDeathEvent) exited = true;
@@ -191,9 +231,11 @@ final class ProcessKeyAttempts implements AutoCloseable {
                     } finally {
                         events.resume();
                     }
+                    if (holdUntilClose && armed && readsArmed && !drain.await(25, TimeUnit.SECONDS))
+                        throw new AssertionError("Pending update control did not close");
                 }
             } catch (VMDisconnectedException disconnected) {
-                if (!stopping && !exited) failure = disconnected;
+                if (!exited) failure = disconnected;
             } catch (Throwable problem) {
                 failure = problem;
                 detach();
@@ -294,8 +336,20 @@ final class ProcessKeyAttempts implements AutoCloseable {
             }
         }
 
+        void freeze() {
+            if (exited || !reader.isAlive()) return;
+            try {
+                // Suspend counts nest with SUSPEND_EVENT_THREAD. Resuming an event
+                // releases only its own count, so no new calls can enter during drain.
+                vm.suspend();
+                drain.countDown();
+            } catch (VMDisconnectedException disconnected) {
+                // The reader must still consume the death event or report a lost connection.
+            }
+        }
+
         void detach() {
-            stopping = true;
+            drain.countDown();
             try { vm.dispose(); } catch (VMDisconnectedException ignored) { }
         }
     }
@@ -348,11 +402,20 @@ final class ProcessKeyAttempts implements AutoCloseable {
     }
 
     @Override public void close() {
-        children.forEach(Child::detach);
+        try {
+            children.forEach(Child::freeze);
+            for (var child : children) {
+                child.reader.join(5000);
+                assertThat(child.reader.isAlive()).as("JVM %d drained pending events", child.pid).isFalse();
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError(e);
+        } finally {
+            // Disposing also releases the VM suspension, including on a failed drain.
+            children.forEach(Child::detach);
+        }
         for (var child : children) {
-            try { child.reader.join(5000); }
-            catch (InterruptedException e) { Thread.currentThread().interrupt(); throw new AssertionError(e); }
-            assertThat(child.reader.isAlive()).isFalse();
             assertThat(child.failure).as("JVM %d observation", child.pid).isNull();
             assertThat(child.readsArmed).as("JVM %d loaded read paths", child.pid).isTrue();
             assertThat(child.armed).as("JVM %d loaded all write paths", child.pid).isTrue();

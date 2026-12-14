@@ -136,6 +136,31 @@ class SourceConfigKeyringClusterIT {
         }
     }
 
+    @Test
+    void closingAnObserverCapturesAnAlreadyQueuedWrite() throws Exception {
+        try (var mongo = new MongoDBContainer(DockerImageName.parse("mongo:7.0"))) {
+            mongo.start();
+            String db = "pending_control";
+            try (var client = MongoClients.create(mongo.getReplicaSetUrl(db))) {
+                client.getDatabase(db).getCollection("cluster_keys").insertOne(new Document("_id", "cluster")
+                        .append("keyId", "control"));
+                var log = java.nio.file.Files.createTempFile("pending-attempt-", ".log");
+                var child = new ProcessBuilder(java.nio.file.Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+                        ProcessKeyAttempts.BEFORE_BOOT, "-cp", System.getProperty("surefire.test.class.path",
+                        System.getProperty("java.class.path")), WriteControl.class.getName(), mongo.getReplicaSetUrl(db), db, "pending")
+                        .redirectErrorStream(true).redirectOutput(log.toFile()).start();
+                try {
+                    ProcessKeyAttempts.verifyPendingUpdate(db, child, log);
+                    assertThat(child.waitFor(15, TimeUnit.SECONDS)).isTrue();
+                    assertThat(child.exitValue()).isZero();
+                } finally {
+                    if (child.isAlive()) child.destroyForcibly().waitFor(5, TimeUnit.SECONDS);
+                    java.nio.file.Files.deleteIfExists(log);
+                }
+            }
+        }
+    }
+
     public static final class WriteControl {
         public static void main(String[] args) throws Exception {
             var settings = com.mongodb.MongoClientSettings.builder().applyConnectionString(new com.mongodb.ConnectionString(args[0]))
@@ -143,6 +168,11 @@ class SourceConfigKeyringClusterIT {
             try (var client = MongoClients.create(settings)) {
                 var keys = client.getDatabase(args[1]).getCollection("cluster_keys");
                 var filter = new Document("_id", "cluster");
+                if (args.length == 3 && args[2].equals("pending")) {
+                    assertThatThrownBy(() -> keys.updateOne(filter, new Document("$inc", new Document("keyId", 1L))))
+                            .isInstanceOfSatisfying(com.mongodb.MongoException.class, e -> assertThat(e.getCode()).isEqualTo(14));
+                    return;
+                }
                 CompletableFuture.runAsync(() -> {
                     var meta = client.getDatabase(args[1]).getCollection("system_meta");
                     var id = new Document("kind", "source-config-keyring-node").append("clusterId", "control").append("nodeId", "a");
