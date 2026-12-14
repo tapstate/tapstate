@@ -31,7 +31,7 @@ public final class PdkApiLevels {
      * The 2.0.11-20261019.093332-6 PDK API has the same 174 class bytes as the old 2.0.8
      * baseline, but its entity companion adds 25 classes and changes 16 from 2.0.9. Level 2
      * includes that expanded entity/codec contract; API-jar equality alone does not imply level 1.
-     * The host therefore supplies the matching 2.0.11 entity and 2.11 runner/common line.
+     * Level 3 adds the optional CDC event capability callback to the shared contract.
      */
     private static final Map<String, Integer> LEVELS = Map.of(
             "2.0.5", 1,
@@ -39,7 +39,8 @@ public final class PdkApiLevels {
             "2.0.7", 1,
             "2.0.8", 1,
             "2.0.9", 1,
-            "2.0.11", 2);
+            "2.0.11", 2,
+            "2.0.12", 3);
 
     /** The release generation normalizes the API version aliases used by Maven publications. */
     public static java.util.OptionalInt generation(String version) {
@@ -81,7 +82,7 @@ public final class PdkApiLevels {
     }
 
     /** The frozen baseline the bridge compiles and runs against. */
-    private static final String ENGINE_VERSION = "2.0.11";
+    private static final String ENGINE_VERSION = "2.0.12";
 
     /** The level this bridge provides — the level of the baseline it is built against. */
     public static final int ENGINE_LEVEL = level(ENGINE_VERSION);

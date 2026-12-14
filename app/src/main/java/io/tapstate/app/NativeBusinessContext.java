@@ -178,7 +178,8 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
                                 budget -> cache.inspectStructure(auth, budget))),
                 observation -> alertRuntime.get().structureInspection(resource, this::requireAlertHost, observation.observedAt(),
                         observation.domain(), observation.differences(), observation.complete()));
-        storageInspection.start();
+        storageInspection.start(() -> cache.prepareSrsCapabilityStorage(original.preparation().businessScope(),
+                original::requireBusiness));
     }
 
     private boolean inspectionOwner(HazelcastInstance member, ClusterMembershipGate membership) {
@@ -1423,6 +1424,9 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
                                         }
                                     }), observationSampling, observationWrites, stopped), periodicObservations, pipelineConvergences)
                     .withRunProgress(runProgress).withFailureRedactor(redactor)
+                    .withStartAdmissionCheck(intent -> owner.context
+                            .getBean(io.tapstate.control.core.PipelineStartService.class)
+                            .acceptedCdcRefusal(StoredArtifacts.requirePipeline(owner.port.artifacts(), intent.scope().pipelineId()), intent))
                     .withDurableStopCompletion(owner.configuration.durableStopCompletionEnabled());
         }
         @Bean(destroyMethod = "close") PipelineStatusDiagnostics nativePipelineStatusDiagnostics(NativeBusinessContext owner, Engine engine,

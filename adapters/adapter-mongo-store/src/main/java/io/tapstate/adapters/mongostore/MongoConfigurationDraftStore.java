@@ -254,7 +254,7 @@ final class MongoConfigurationDraftStore implements PipelineDraftStore {
             if (row == null || deleted(row)) return PipelineDraftMutation.NOT_FOUND;
             var current = codec.summary(row);
             if (current.revision() != expectedRevision) return PipelineDraftMutation.REVISION_CONFLICT;
-            codec.cipherForWrite(session);
+            codec.verifyKeyForDeletion(session);
             drafts.replaceOne(session, new Document("_id", id).append("revision", expectedRevision).append("deleted", false),
                     new Document("_id", id).append("formatVersion", 1).append("revision", expectedRevision)
                             .append("deleted", true).append("updatedAt", deletedAt));

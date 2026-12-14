@@ -9,6 +9,10 @@ on:
       release-version:
         required: true
         type: string
+      max-parallel:
+        description: Maximum concurrent native build runner jobs
+        type: number
+        default: 4
       skip-smoke:
         type: boolean
         default: false
@@ -28,6 +32,7 @@ jobs:
   cli-native:
     strategy:
       fail-fast: false
+      max-parallel: ${{ inputs.max-parallel || 4 }}
       # Platform differences come from the runner + toolchain, never a Maven profile; os/arch are fixed
       # labels here so the published asset names are a stable contract, not uname output. Only the
       # newest two macOS versions are hosted, so a runner label ages out of existence rather than

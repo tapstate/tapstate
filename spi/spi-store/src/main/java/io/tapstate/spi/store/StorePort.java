@@ -22,7 +22,33 @@ public interface StorePort {
             java.util.Optional<io.tapstate.core.lifecycle.DesiredState> desired,
             java.util.Optional<io.tapstate.core.common.TapstateException> intentFailure, boolean runningObservationUnavailable,
             io.tapstate.core.lifecycle.PipelineState checkpoint, PipelineIntentScope scope, boolean completedStopClear,
-            io.tapstate.core.lifecycle.ObservationFailure stopClearFailure) {
+            io.tapstate.core.lifecycle.ObservationFailure stopClearFailure,
+            io.tapstate.core.lifecycle.ObservationFailure startAdmissionFailure, boolean retiring) {
+        public PipelineCatalogState(java.util.Optional<io.tapstate.core.lifecycle.Observation> observation,
+                java.util.Optional<io.tapstate.core.lifecycle.DesiredState> desired,
+                java.util.Optional<io.tapstate.core.common.TapstateException> intentFailure, boolean runningObservationUnavailable,
+                io.tapstate.core.lifecycle.PipelineState checkpoint, PipelineIntentScope scope, boolean completedStopClear,
+                io.tapstate.core.lifecycle.ObservationFailure stopClearFailure, boolean retiring) {
+            this(observation, desired, intentFailure, runningObservationUnavailable, checkpoint, scope, completedStopClear,
+                    stopClearFailure, null, retiring);
+        }
+        public PipelineCatalogState(java.util.Optional<io.tapstate.core.lifecycle.Observation> observation,
+                java.util.Optional<io.tapstate.core.lifecycle.DesiredState> desired,
+                java.util.Optional<io.tapstate.core.common.TapstateException> intentFailure, boolean runningObservationUnavailable,
+                io.tapstate.core.lifecycle.PipelineState checkpoint, PipelineIntentScope scope, boolean completedStopClear,
+                io.tapstate.core.lifecycle.ObservationFailure stopClearFailure,
+                io.tapstate.core.lifecycle.ObservationFailure startAdmissionFailure) {
+            this(observation, desired, intentFailure, runningObservationUnavailable, checkpoint, scope, completedStopClear,
+                    stopClearFailure, startAdmissionFailure, false);
+        }
+        public PipelineCatalogState(java.util.Optional<io.tapstate.core.lifecycle.Observation> observation,
+                java.util.Optional<io.tapstate.core.lifecycle.DesiredState> desired,
+                java.util.Optional<io.tapstate.core.common.TapstateException> intentFailure, boolean runningObservationUnavailable,
+                io.tapstate.core.lifecycle.PipelineState checkpoint, PipelineIntentScope scope, boolean completedStopClear,
+                io.tapstate.core.lifecycle.ObservationFailure stopClearFailure) {
+            this(observation, desired, intentFailure, runningObservationUnavailable, checkpoint, scope, completedStopClear,
+                    stopClearFailure, null);
+        }
         public PipelineCatalogState(java.util.Optional<io.tapstate.core.lifecycle.Observation> observation,
                 java.util.Optional<io.tapstate.core.lifecycle.DesiredState> desired,
                 java.util.Optional<io.tapstate.core.common.TapstateException> intentFailure, boolean runningObservationUnavailable,

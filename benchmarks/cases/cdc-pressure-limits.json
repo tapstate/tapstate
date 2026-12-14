@@ -7,7 +7,7 @@
         "connectors": {},
         "database_conditions": {
           "batch_size": 32,
-          "mongo_version": "7.0.48",
+          "mongo_version": "7.0.50",
           "pre_images": true,
           "replica_set": "docker-rs",
           "string_base_lengths": {
@@ -21,15 +21,15 @@
         },
         "environment": "ubuntu-24.04-x64-op"
       },
-      "lag_events_per_input": 3202,
-      "recovery_ms": 16101,
+      "lag_events_per_input": 3086,
+      "recovery_ms": 16158,
       "reference": {
-        "code_sha": "367685fc45fbc894ef427b9336744020e3fbf520",
+        "code_sha": "797bff758c5bdb35c609fe90cf854c55fddb84d9",
         "github_attempt": {
           "attempt": 1,
-          "run_id": 47479349764
+          "run_id": 48275381411
         },
-        "manifest_sha256": "ba96f71b320941a99e5c70c9aea6d6941838a0240e729a75134d43db41c6c2f9"
+        "manifest_sha256": "5294dd99d64a37d92d2d3374dd782aff1cc863441b566a68446caca15539fb9b"
       }
     },
     "aggregate.live.basic.standard@2/single/1dae8ac3a7c3c7b5ac90394eda1ce88e8ec02509bd716bb8dbfce65ed92eaa78": {
@@ -39,7 +39,7 @@
         "connectors": {},
         "database_conditions": {
           "batch_size": 32,
-          "mongo_version": "7.0.48",
+          "mongo_version": "7.0.50",
           "pre_images": true,
           "replica_set": "docker-rs",
           "string_base_lengths": {
@@ -53,15 +53,15 @@
         },
         "environment": "ubuntu-24.04-x64-op"
       },
-      "lag_events_per_input": 982,
-      "recovery_ms": 2034,
+      "lag_events_per_input": 977,
+      "recovery_ms": 2020,
       "reference": {
-        "code_sha": "367685fc45fbc894ef427b9336744020e3fbf520",
+        "code_sha": "901b06685166fdd9864bbfe0a155255198121628",
         "github_attempt": {
           "attempt": 1,
-          "run_id": 47479349764
+          "run_id": 48277850775
         },
-        "manifest_sha256": "ba96f71b320941a99e5c70c9aea6d6941838a0240e729a75134d43db41c6c2f9"
+        "manifest_sha256": "1c66cbf6bb79ecc3a2b0f8172a1e9eefde123556dcf54763369fee6ef1ffcb52"
       }
     },
     "copy.backlog.fixed-iud.standard@2/single/4b9a0fb851aa378c28e6f29daeac2f44e7266d3c262c9b62792525f84f3bf025": {
@@ -71,7 +71,7 @@
         "connectors": {},
         "database_conditions": {
           "batch_size": 32,
-          "mongo_version": "7.0.48",
+          "mongo_version": "7.0.50",
           "pre_images": true,
           "replica_set": "docker-rs",
           "string_base_lengths": {
@@ -85,15 +85,15 @@
         },
         "environment": "ubuntu-24.04-x64-op"
       },
-      "lag_events_per_input": 2973,
-      "recovery_ms": 15090,
+      "lag_events_per_input": 2874,
+      "recovery_ms": 16102,
       "reference": {
-        "code_sha": "367685fc45fbc894ef427b9336744020e3fbf520",
+        "code_sha": "797bff758c5bdb35c609fe90cf854c55fddb84d9",
         "github_attempt": {
           "attempt": 1,
-          "run_id": 47479349764
+          "run_id": 48275381411
         },
-        "manifest_sha256": "ba96f71b320941a99e5c70c9aea6d6941838a0240e729a75134d43db41c6c2f9"
+        "manifest_sha256": "5294dd99d64a37d92d2d3374dd782aff1cc863441b566a68446caca15539fb9b"
       }
     },
     "copy.live.basic.standard@2/single/b41681484ce671828ed272ec9f7b3c692382f72664952723de2e4feedbeb1a43": {
@@ -103,7 +103,7 @@
         "connectors": {},
         "database_conditions": {
           "batch_size": 32,
-          "mongo_version": "7.0.48",
+          "mongo_version": "7.0.50",
           "pre_images": true,
           "replica_set": "docker-rs",
           "string_base_lengths": {
@@ -117,25 +117,15 @@
         },
         "environment": "ubuntu-24.04-x64-op"
       },
-      "lag_events_per_input": 857,
-      "recovery_ms": 2112,
+      "lag_events_per_input": 862,
+      "recovery_ms": 2026,
       "reference": {
-        "code_sha": "367685fc45fbc894ef427b9336744020e3fbf520",
-        "followups": [
-          {
-            "code_sha": "960e3243e2a9d687bab722b7e0b778194b73d7be",
-            "github_attempt": {
-              "attempt": 1,
-              "run_id": 47494742378
-            },
-            "manifest_sha256": "87807f2f7365628c8e5f46796756e7f002b24bee853428d9772398638e71a321"
-          }
-        ],
+        "code_sha": "797bff758c5bdb35c609fe90cf854c55fddb84d9",
         "github_attempt": {
           "attempt": 1,
-          "run_id": 47479349764
+          "run_id": 48275381411
         },
-        "manifest_sha256": "ba96f71b320941a99e5c70c9aea6d6941838a0240e729a75134d43db41c6c2f9"
+        "manifest_sha256": "5294dd99d64a37d92d2d3374dd782aff1cc863441b566a68446caca15539fb9b"
       }
     },
     "copy.live.handoff.standard@2/single/73f28d3eddc35bb4186963439b92d436145c36fd020beae375c5239533edea72": {
@@ -145,7 +135,7 @@
         "connectors": {},
         "database_conditions": {
           "batch_size": 32,
-          "mongo_version": "7.0.48",
+          "mongo_version": "7.0.50",
           "pre_images": true,
           "replica_set": "docker-rs",
           "string_base_lengths": {
@@ -159,15 +149,15 @@
         },
         "environment": "ubuntu-24.04-x64-op"
       },
-      "lag_events_per_input": 969,
+      "lag_events_per_input": 958,
       "recovery_ms": 2020,
       "reference": {
-        "code_sha": "367685fc45fbc894ef427b9336744020e3fbf520",
+        "code_sha": "797bff758c5bdb35c609fe90cf854c55fddb84d9",
         "github_attempt": {
           "attempt": 1,
-          "run_id": 47479349764
+          "run_id": 48275381411
         },
-        "manifest_sha256": "ba96f71b320941a99e5c70c9aea6d6941838a0240e729a75134d43db41c6c2f9"
+        "manifest_sha256": "5294dd99d64a37d92d2d3374dd782aff1cc863441b566a68446caca15539fb9b"
       }
     },
     "copy.live.slow-target.large@3/limited/1181eb6ba670af13b5637225b6e14337cc43925a7be5326eeed91b1caa65ff47": {
@@ -176,10 +166,11 @@
         "connector_sha256": "7fbdbf1ef2965053c9c5e6d28c0c21c3aa2818938ab758b965cc278d61e0c7b4",
         "connectors": {},
         "database_conditions": {
-          "batch_size": 32,
-          "mongo_version": "7.0.48",
+          "batch_size": 96,
+          "mongo_version": "7.0.50",
           "pre_images": true,
           "replica_set": "docker-rs",
+          "source_pacing_protocol": "mongo-source-paced-bulk-v1",
           "string_base_lengths": {
             "records": 319
           },
@@ -191,25 +182,15 @@
         },
         "environment": "ubuntu-24.04-x64-op"
       },
-      "lag_events_per_input": 8157,
-      "recovery_ms": 10331,
+      "lag_events_per_input": 8352,
+      "recovery_ms": 10757,
       "reference": {
-        "code_sha": "367685fc45fbc894ef427b9336744020e3fbf520",
-        "followups": [
-          {
-            "code_sha": "960e3243e2a9d687bab722b7e0b778194b73d7be",
-            "github_attempt": {
-              "attempt": 1,
-              "run_id": 47492122569
-            },
-            "manifest_sha256": "60368f2bede2c24a2102614a3c0aca2e3b563c6aee752909906522dde934d7bd"
-          }
-        ],
+        "code_sha": "29ad848d21f4a5f01a184057306deb57cf8477cc",
         "github_attempt": {
           "attempt": 1,
-          "run_id": 47479349764
+          "run_id": 48517469950
         },
-        "manifest_sha256": "ba96f71b320941a99e5c70c9aea6d6941838a0240e729a75134d43db41c6c2f9"
+        "manifest_sha256": "f092a2f8d74a161763e9c5d6f86b6ce0d096c5a0c78b70b5ba806dbe9b6ea471"
       }
     },
     "copy.live.slow-target.large@3/unlimited/1181eb6ba670af13b5637225b6e14337cc43925a7be5326eeed91b1caa65ff47": {
@@ -218,10 +199,11 @@
         "connector_sha256": "7fbdbf1ef2965053c9c5e6d28c0c21c3aa2818938ab758b965cc278d61e0c7b4",
         "connectors": {},
         "database_conditions": {
-          "batch_size": 32,
-          "mongo_version": "7.0.48",
+          "batch_size": 96,
+          "mongo_version": "7.0.50",
           "pre_images": true,
           "replica_set": "docker-rs",
+          "source_pacing_protocol": "mongo-source-paced-bulk-v1",
           "string_base_lengths": {
             "records": 319
           },
@@ -233,25 +215,15 @@
         },
         "environment": "ubuntu-24.04-x64-op"
       },
-      "lag_events_per_input": 870,
-      "recovery_ms": 2239,
+      "lag_events_per_input": 864,
+      "recovery_ms": 1085,
       "reference": {
-        "code_sha": "367685fc45fbc894ef427b9336744020e3fbf520",
-        "followups": [
-          {
-            "code_sha": "960e3243e2a9d687bab722b7e0b778194b73d7be",
-            "github_attempt": {
-              "attempt": 1,
-              "run_id": 47492122569
-            },
-            "manifest_sha256": "60368f2bede2c24a2102614a3c0aca2e3b563c6aee752909906522dde934d7bd"
-          }
-        ],
+        "code_sha": "29ad848d21f4a5f01a184057306deb57cf8477cc",
         "github_attempt": {
           "attempt": 1,
-          "run_id": 47479349764
+          "run_id": 48517469950
         },
-        "manifest_sha256": "ba96f71b320941a99e5c70c9aea6d6941838a0240e729a75134d43db41c6c2f9"
+        "manifest_sha256": "f092a2f8d74a161763e9c5d6f86b6ce0d096c5a0c78b70b5ba806dbe9b6ea471"
       }
     },
     "filter.backlog.basic.standard@2/single/a1313795088185673eb1a5e78f81c7004b7bb9d5f116ec9b3a3423711aed5b7a": {
@@ -260,10 +232,11 @@
         "connector_sha256": "7fbdbf1ef2965053c9c5e6d28c0c21c3aa2818938ab758b965cc278d61e0c7b4",
         "connectors": {},
         "database_conditions": {
-          "batch_size": 32,
-          "mongo_version": "7.0.48",
+          "batch_size": 96,
+          "mongo_version": "7.0.50",
           "pre_images": true,
           "replica_set": "docker-rs",
+          "source_pacing_protocol": "mongo-source-paced-bulk-v1",
           "string_base_lengths": {
             "records": 82
           },
@@ -275,15 +248,15 @@
         },
         "environment": "ubuntu-24.04-x64-op"
       },
-      "lag_events_per_input": 3202,
-      "recovery_ms": 16100,
+      "lag_events_per_input": 3470,
+      "recovery_ms": 15397,
       "reference": {
-        "code_sha": "367685fc45fbc894ef427b9336744020e3fbf520",
+        "code_sha": "022a3aabcc94fa0521201d3d30edf189fe15d9fb",
         "github_attempt": {
           "attempt": 1,
-          "run_id": 47479349764
+          "run_id": 48531118248
         },
-        "manifest_sha256": "ba96f71b320941a99e5c70c9aea6d6941838a0240e729a75134d43db41c6c2f9"
+        "manifest_sha256": "32c0d170b21bbe53029cfb36a2c89927de4c40ae286556099b649e0929ae099c"
       }
     },
     "filter.live.basic.standard@2/single/2743c74a095d84c091916fe31e80c44a3b33802548b3863fff6b30934f1c10e0": {
@@ -293,7 +266,7 @@
         "connectors": {},
         "database_conditions": {
           "batch_size": 32,
-          "mongo_version": "7.0.48",
+          "mongo_version": "7.0.50",
           "pre_images": true,
           "replica_set": "docker-rs",
           "string_base_lengths": {
@@ -307,15 +280,15 @@
         },
         "environment": "ubuntu-24.04-x64-op"
       },
-      "lag_events_per_input": 958,
+      "lag_events_per_input": 962,
       "recovery_ms": 2021,
       "reference": {
-        "code_sha": "367685fc45fbc894ef427b9336744020e3fbf520",
+        "code_sha": "797bff758c5bdb35c609fe90cf854c55fddb84d9",
         "github_attempt": {
           "attempt": 1,
-          "run_id": 47479349764
+          "run_id": 48275381411
         },
-        "manifest_sha256": "ba96f71b320941a99e5c70c9aea6d6941838a0240e729a75134d43db41c6c2f9"
+        "manifest_sha256": "5294dd99d64a37d92d2d3374dd782aff1cc863441b566a68446caca15539fb9b"
       }
     },
     "join.backlog.basic.standard@2/single/f76dc9a958ca4bbe3ff054d2cce05b306413d019f4557a11bdc057567e7830f1": {
@@ -325,7 +298,7 @@
         "connectors": {},
         "database_conditions": {
           "batch_size": 32,
-          "mongo_version": "7.0.48",
+          "mongo_version": "7.0.50",
           "pre_images": true,
           "replica_set": "docker-rs",
           "string_base_lengths": {
@@ -341,15 +314,15 @@
         },
         "environment": "ubuntu-24.04-x64-op"
       },
-      "lag_events_per_input": 3159,
-      "recovery_ms": 14120,
+      "lag_events_per_input": 3837,
+      "recovery_ms": 9069,
       "reference": {
-        "code_sha": "367685fc45fbc894ef427b9336744020e3fbf520",
+        "code_sha": "797bff758c5bdb35c609fe90cf854c55fddb84d9",
         "github_attempt": {
           "attempt": 1,
-          "run_id": 47479349764
+          "run_id": 48275381411
         },
-        "manifest_sha256": "ba96f71b320941a99e5c70c9aea6d6941838a0240e729a75134d43db41c6c2f9"
+        "manifest_sha256": "5294dd99d64a37d92d2d3374dd782aff1cc863441b566a68446caca15539fb9b"
       }
     },
     "join.backlog.composite-key.standard@2/single/1e839b9b0460a381933f4eadee73fcf8c7bdd7a0a0da412e0a705e2b5de6cce4": {
@@ -359,7 +332,7 @@
         "connectors": {},
         "database_conditions": {
           "batch_size": 32,
-          "mongo_version": "7.0.48",
+          "mongo_version": "7.0.50",
           "pre_images": true,
           "replica_set": "docker-rs",
           "string_base_lengths": {
@@ -375,15 +348,15 @@
         },
         "environment": "ubuntu-24.04-x64-op"
       },
-      "lag_events_per_input": 1904,
-      "recovery_ms": 15181,
+      "lag_events_per_input": 2008,
+      "recovery_ms": 15241,
       "reference": {
-        "code_sha": "367685fc45fbc894ef427b9336744020e3fbf520",
+        "code_sha": "797bff758c5bdb35c609fe90cf854c55fddb84d9",
         "github_attempt": {
           "attempt": 1,
-          "run_id": 47479349764
+          "run_id": 48275381411
         },
-        "manifest_sha256": "ba96f71b320941a99e5c70c9aea6d6941838a0240e729a75134d43db41c6c2f9"
+        "manifest_sha256": "5294dd99d64a37d92d2d3374dd782aff1cc863441b566a68446caca15539fb9b"
       }
     },
     "join.backlog.rekey.standard@2/single/e6623e39487c296543ed1f05202bc6a5500bc95e0f99de95282ed1b57719b93f": {
@@ -393,9 +366,10 @@
         "connectors": {},
         "database_conditions": {
           "batch_size": 32,
-          "mongo_version": "7.0.48",
+          "mongo_version": "7.0.50",
           "pre_images": true,
           "replica_set": "docker-rs",
+          "source_pacing_protocol": "mongo-source-paced-bulk-v1",
           "string_base_lengths": {
             "dimensions": 83,
             "facts": 80
@@ -409,15 +383,15 @@
         },
         "environment": "ubuntu-24.04-x64-op"
       },
-      "lag_events_per_input": 1177,
-      "recovery_ms": 15302,
+      "lag_events_per_input": 1220,
+      "recovery_ms": 16051,
       "reference": {
-        "code_sha": "367685fc45fbc894ef427b9336744020e3fbf520",
+        "code_sha": "022a3aabcc94fa0521201d3d30edf189fe15d9fb",
         "github_attempt": {
           "attempt": 1,
-          "run_id": 47479349764
+          "run_id": 48531118248
         },
-        "manifest_sha256": "ba96f71b320941a99e5c70c9aea6d6941838a0240e729a75134d43db41c6c2f9"
+        "manifest_sha256": "32c0d170b21bbe53029cfb36a2c89927de4c40ae286556099b649e0929ae099c"
       }
     },
     "join.lifecycle.release.standard@3/single/f087881a5c73e936e2f2dc4dad48a2182f7690fa73340caac54d238a15f73e0d": {
@@ -427,7 +401,7 @@
         "connectors": {},
         "database_conditions": {
           "batch_size": 32,
-          "mongo_version": "7.0.48",
+          "mongo_version": "7.0.50",
           "pre_images": true,
           "replica_set": "docker-rs",
           "string_base_lengths": {
@@ -443,15 +417,15 @@
         },
         "environment": "ubuntu-24.04-x64-op"
       },
-      "lag_events_per_input": 301,
+      "lag_events_per_input": 299,
       "recovery_ms": 2068,
       "reference": {
-        "code_sha": "367685fc45fbc894ef427b9336744020e3fbf520",
+        "code_sha": "797bff758c5bdb35c609fe90cf854c55fddb84d9",
         "github_attempt": {
           "attempt": 1,
-          "run_id": 47479349764
+          "run_id": 48275381411
         },
-        "manifest_sha256": "ba96f71b320941a99e5c70c9aea6d6941838a0240e729a75134d43db41c6c2f9"
+        "manifest_sha256": "5294dd99d64a37d92d2d3374dd782aff1cc863441b566a68446caca15539fb9b"
       }
     },
     "join.live.basic.standard@2/single/a40fb9b6679bff1fdd38573d023bfd4f98cbe8a1f5ec7535f0ea42f7347e385b": {
@@ -461,7 +435,7 @@
         "connectors": {},
         "database_conditions": {
           "batch_size": 32,
-          "mongo_version": "7.0.48",
+          "mongo_version": "7.0.50",
           "pre_images": true,
           "replica_set": "docker-rs",
           "string_base_lengths": {
@@ -477,15 +451,15 @@
         },
         "environment": "ubuntu-24.04-x64-op"
       },
-      "lag_events_per_input": 1775,
-      "recovery_ms": 3025,
+      "lag_events_per_input": 944,
+      "recovery_ms": 2045,
       "reference": {
-        "code_sha": "367685fc45fbc894ef427b9336744020e3fbf520",
+        "code_sha": "797bff758c5bdb35c609fe90cf854c55fddb84d9",
         "github_attempt": {
           "attempt": 1,
-          "run_id": 47479349764
+          "run_id": 48275381411
         },
-        "manifest_sha256": "ba96f71b320941a99e5c70c9aea6d6941838a0240e729a75134d43db41c6c2f9"
+        "manifest_sha256": "5294dd99d64a37d92d2d3374dd782aff1cc863441b566a68446caca15539fb9b"
       }
     },
     "join.live.hot-update.standard@2/hot/fb08b788f014ea7f7e156b9ff23a4e3e3850fc82a105821ee19551f437a6698e": {
@@ -495,7 +469,7 @@
         "connectors": {},
         "database_conditions": {
           "batch_size": 32,
-          "mongo_version": "7.0.48",
+          "mongo_version": "7.0.50",
           "pre_images": true,
           "replica_set": "docker-rs",
           "string_base_lengths": {
@@ -512,14 +486,14 @@
         "environment": "ubuntu-24.04-x64-op"
       },
       "lag_events_per_input": 49,
-      "recovery_ms": 2400,
+      "recovery_ms": 3072,
       "reference": {
-        "code_sha": "367685fc45fbc894ef427b9336744020e3fbf520",
+        "code_sha": "797bff758c5bdb35c609fe90cf854c55fddb84d9",
         "github_attempt": {
           "attempt": 1,
-          "run_id": 47479349764
+          "run_id": 48275381411
         },
-        "manifest_sha256": "ba96f71b320941a99e5c70c9aea6d6941838a0240e729a75134d43db41c6c2f9"
+        "manifest_sha256": "5294dd99d64a37d92d2d3374dd782aff1cc863441b566a68446caca15539fb9b"
       }
     },
     "join.live.hot-update.standard@2/uniform/fb08b788f014ea7f7e156b9ff23a4e3e3850fc82a105821ee19551f437a6698e": {
@@ -529,7 +503,7 @@
         "connectors": {},
         "database_conditions": {
           "batch_size": 32,
-          "mongo_version": "7.0.48",
+          "mongo_version": "7.0.50",
           "pre_images": true,
           "replica_set": "docker-rs",
           "string_base_lengths": {
@@ -546,14 +520,14 @@
         "environment": "ubuntu-24.04-x64-op"
       },
       "lag_events_per_input": 49,
-      "recovery_ms": 2400,
+      "recovery_ms": 2434,
       "reference": {
-        "code_sha": "367685fc45fbc894ef427b9336744020e3fbf520",
+        "code_sha": "797bff758c5bdb35c609fe90cf854c55fddb84d9",
         "github_attempt": {
           "attempt": 1,
-          "run_id": 47479349764
+          "run_id": 48275381411
         },
-        "manifest_sha256": "ba96f71b320941a99e5c70c9aea6d6941838a0240e729a75134d43db41c6c2f9"
+        "manifest_sha256": "5294dd99d64a37d92d2d3374dd782aff1cc863441b566a68446caca15539fb9b"
       }
     },
     "join.live.hot-update.wide@3/hot/20e2fa659c7a922b7b2f8e1996604b3be68863b96530e14cdf22b7ba028b0a37": {
@@ -563,7 +537,7 @@
         "connectors": {},
         "database_conditions": {
           "batch_size": 32,
-          "mongo_version": "7.0.48",
+          "mongo_version": "7.0.50",
           "pre_images": true,
           "replica_set": "docker-rs",
           "string_base_lengths": {
@@ -579,15 +553,15 @@
         },
         "environment": "ubuntu-24.04-x64-op"
       },
-      "lag_events_per_input": 50,
-      "recovery_ms": 1200,
+      "lag_events_per_input": 49,
+      "recovery_ms": 2400,
       "reference": {
-        "code_sha": "367685fc45fbc894ef427b9336744020e3fbf520",
+        "code_sha": "797bff758c5bdb35c609fe90cf854c55fddb84d9",
         "github_attempt": {
           "attempt": 1,
-          "run_id": 47479349764
+          "run_id": 48275381411
         },
-        "manifest_sha256": "ba96f71b320941a99e5c70c9aea6d6941838a0240e729a75134d43db41c6c2f9"
+        "manifest_sha256": "5294dd99d64a37d92d2d3374dd782aff1cc863441b566a68446caca15539fb9b"
       }
     },
     "join.live.hot-update.wide@3/uniform/20e2fa659c7a922b7b2f8e1996604b3be68863b96530e14cdf22b7ba028b0a37": {
@@ -597,7 +571,7 @@
         "connectors": {},
         "database_conditions": {
           "batch_size": 32,
-          "mongo_version": "7.0.48",
+          "mongo_version": "7.0.50",
           "pre_images": true,
           "replica_set": "docker-rs",
           "string_base_lengths": {
@@ -613,15 +587,15 @@
         },
         "environment": "ubuntu-24.04-x64-op"
       },
-      "lag_events_per_input": 50,
-      "recovery_ms": 1200,
+      "lag_events_per_input": 49,
+      "recovery_ms": 2400,
       "reference": {
-        "code_sha": "367685fc45fbc894ef427b9336744020e3fbf520",
+        "code_sha": "797bff758c5bdb35c609fe90cf854c55fddb84d9",
         "github_attempt": {
           "attempt": 1,
-          "run_id": 47479349764
+          "run_id": 48275381411
         },
-        "manifest_sha256": "ba96f71b320941a99e5c70c9aea6d6941838a0240e729a75134d43db41c6c2f9"
+        "manifest_sha256": "5294dd99d64a37d92d2d3374dd782aff1cc863441b566a68446caca15539fb9b"
       }
     },
     "join.live.late-dimension.standard@2/single/b816e51d70ef86f62c6d0e4edc1196e1412620b2d23893d61f90eea18f7e56d1": {
@@ -631,7 +605,7 @@
         "connectors": {},
         "database_conditions": {
           "batch_size": 32,
-          "mongo_version": "7.0.48",
+          "mongo_version": "7.0.50",
           "pre_images": true,
           "replica_set": "docker-rs",
           "string_base_lengths": {
@@ -647,25 +621,15 @@
         },
         "environment": "ubuntu-24.04-x64-op"
       },
-      "lag_events_per_input": 1526,
-      "recovery_ms": 2011,
+      "lag_events_per_input": 1123,
+      "recovery_ms": 1870,
       "reference": {
-        "code_sha": "367685fc45fbc894ef427b9336744020e3fbf520",
-        "followups": [
-          {
-            "code_sha": "960e3243e2a9d687bab722b7e0b778194b73d7be",
-            "github_attempt": {
-              "attempt": 1,
-              "run_id": 47492122569
-            },
-            "manifest_sha256": "60368f2bede2c24a2102614a3c0aca2e3b563c6aee752909906522dde934d7bd"
-          }
-        ],
+        "code_sha": "901b06685166fdd9864bbfe0a155255198121628",
         "github_attempt": {
           "attempt": 1,
-          "run_id": 47479349764
+          "run_id": 48276474543
         },
-        "manifest_sha256": "ba96f71b320941a99e5c70c9aea6d6941838a0240e729a75134d43db41c6c2f9"
+        "manifest_sha256": "4e74de1c22a91c77f44e66f71ee1bf1a8d1491ec623178c89eaaf7084228d4c4"
       }
     },
     "join.live.steady-state.standard@3/single/720e22470808c7cc706f4fb5a3dcdb2dd0f407a2304a2626c4a68e6a7b5ac3fc": {
@@ -675,9 +639,10 @@
         "connectors": {},
         "database_conditions": {
           "batch_size": 32,
-          "mongo_version": "7.0.48",
+          "mongo_version": "7.0.50",
           "pre_images": true,
           "replica_set": "docker-rs",
+          "source_pacing_protocol": "mongo-source-paced-bulk-v1",
           "string_base_lengths": {
             "dimensions": 83,
             "facts": 80
@@ -691,15 +656,15 @@
         },
         "environment": "ubuntu-24.04-x64-op"
       },
-      "lag_events_per_input": 689,
-      "recovery_ms": 2031,
+      "lag_events_per_input": 672,
+      "recovery_ms": 2750,
       "reference": {
-        "code_sha": "367685fc45fbc894ef427b9336744020e3fbf520",
+        "code_sha": "77cb39ca9b41484eb79b596309138e56d3777a13",
         "github_attempt": {
           "attempt": 1,
-          "run_id": 47479349764
+          "run_id": 48457137047
         },
-        "manifest_sha256": "ba96f71b320941a99e5c70c9aea6d6941838a0240e729a75134d43db41c6c2f9"
+        "manifest_sha256": "3276cf4e5be832fbb2a411a79a7a2a5f64b89a6ca6b1e701c58503cf8509b296"
       }
     },
     "js.backlog.basic.standard@2/single/817a1d4ab3f40eb66c9672381d77e110d1d6837d5058c95c9d5213cd03fe9b9c": {
@@ -709,9 +674,10 @@
         "connectors": {},
         "database_conditions": {
           "batch_size": 32,
-          "mongo_version": "7.0.48",
+          "mongo_version": "7.0.50",
           "pre_images": true,
           "replica_set": "docker-rs",
+          "source_pacing_protocol": "mongo-source-paced-bulk-v1",
           "string_base_lengths": {
             "records": 82
           },
@@ -723,15 +689,15 @@
         },
         "environment": "ubuntu-24.04-x64-op"
       },
-      "lag_events_per_input": 2787,
-      "recovery_ms": 14072,
+      "lag_events_per_input": 3139,
+      "recovery_ms": 15440,
       "reference": {
-        "code_sha": "367685fc45fbc894ef427b9336744020e3fbf520",
+        "code_sha": "3db00d1e7e600b71796f83db8780eb6396cce5bd",
         "github_attempt": {
           "attempt": 1,
-          "run_id": 47479349764
+          "run_id": 48508544419
         },
-        "manifest_sha256": "ba96f71b320941a99e5c70c9aea6d6941838a0240e729a75134d43db41c6c2f9"
+        "manifest_sha256": "33c985d8834bd9db1cff574e13ab3105b1a1e0a6522907bc28f1e3e891138dab"
       }
     },
     "js.live.basic.standard@2/single/dcf1f65bb601ca1ba15f503447162e952ca65c1356ef3bc4d2bb48ed69b3620d": {
@@ -740,10 +706,11 @@
         "connector_sha256": "7fbdbf1ef2965053c9c5e6d28c0c21c3aa2818938ab758b965cc278d61e0c7b4",
         "connectors": {},
         "database_conditions": {
-          "batch_size": 32,
-          "mongo_version": "7.0.48",
+          "batch_size": 96,
+          "mongo_version": "7.0.50",
           "pre_images": true,
           "replica_set": "docker-rs",
+          "source_pacing_protocol": "mongo-source-paced-bulk-v1",
           "string_base_lengths": {
             "records": 82
           },
@@ -755,15 +722,15 @@
         },
         "environment": "ubuntu-24.04-x64-op"
       },
-      "lag_events_per_input": 972,
-      "recovery_ms": 2021,
+      "lag_events_per_input": 960,
+      "recovery_ms": 1925,
       "reference": {
-        "code_sha": "367685fc45fbc894ef427b9336744020e3fbf520",
+        "code_sha": "022a3aabcc94fa0521201d3d30edf189fe15d9fb",
         "github_attempt": {
           "attempt": 1,
-          "run_id": 47479349764
+          "run_id": 48531118248
         },
-        "manifest_sha256": "ba96f71b320941a99e5c70c9aea6d6941838a0240e729a75134d43db41c6c2f9"
+        "manifest_sha256": "32c0d170b21bbe53029cfb36a2c89927de4c40ae286556099b649e0929ae099c"
       }
     },
     "map.backlog.basic.standard@2/single/4b256ea3cf9a9ac787812aee08254d4e849f296d6f17f60b44f79f3fd60babe4": {
@@ -773,7 +740,7 @@
         "connectors": {},
         "database_conditions": {
           "batch_size": 32,
-          "mongo_version": "7.0.48",
+          "mongo_version": "7.0.50",
           "pre_images": true,
           "replica_set": "docker-rs",
           "string_base_lengths": {
@@ -787,15 +754,15 @@
         },
         "environment": "ubuntu-24.04-x64-op"
       },
-      "lag_events_per_input": 3202,
-      "recovery_ms": 16091,
+      "lag_events_per_input": 3303,
+      "recovery_ms": 16090,
       "reference": {
-        "code_sha": "367685fc45fbc894ef427b9336744020e3fbf520",
+        "code_sha": "797bff758c5bdb35c609fe90cf854c55fddb84d9",
         "github_attempt": {
           "attempt": 1,
-          "run_id": 47479349764
+          "run_id": 48275381411
         },
-        "manifest_sha256": "ba96f71b320941a99e5c70c9aea6d6941838a0240e729a75134d43db41c6c2f9"
+        "manifest_sha256": "5294dd99d64a37d92d2d3374dd782aff1cc863441b566a68446caca15539fb9b"
       }
     },
     "map.live.basic.standard@2/single/4e5648144d2eda4f5a2e1cd6ecf662a44c7e468443a0fac5186bfb6c4aedf945": {
@@ -805,9 +772,10 @@
         "connectors": {},
         "database_conditions": {
           "batch_size": 32,
-          "mongo_version": "7.0.48",
+          "mongo_version": "7.0.50",
           "pre_images": true,
           "replica_set": "docker-rs",
+          "source_pacing_protocol": "mongo-source-paced-bulk-v1",
           "string_base_lengths": {
             "records": 80
           },
@@ -819,15 +787,15 @@
         },
         "environment": "ubuntu-24.04-x64-op"
       },
-      "lag_events_per_input": 966,
-      "recovery_ms": 2020,
+      "lag_events_per_input": 992,
+      "recovery_ms": 1514,
       "reference": {
-        "code_sha": "367685fc45fbc894ef427b9336744020e3fbf520",
+        "code_sha": "77cb39ca9b41484eb79b596309138e56d3777a13",
         "github_attempt": {
           "attempt": 1,
-          "run_id": 47479349764
+          "run_id": 48457137047
         },
-        "manifest_sha256": "ba96f71b320941a99e5c70c9aea6d6941838a0240e729a75134d43db41c6c2f9"
+        "manifest_sha256": "3276cf4e5be832fbb2a411a79a7a2a5f64b89a6ca6b1e701c58503cf8509b296"
       }
     },
     "nest.backlog.basic.standard@2/single/782ff9cc87ae1cbcfa6f4d068922bb52e9c4f761bbf811aad79e6bd7c84c3e87": {
@@ -836,10 +804,11 @@
         "connector_sha256": "7fbdbf1ef2965053c9c5e6d28c0c21c3aa2818938ab758b965cc278d61e0c7b4",
         "connectors": {},
         "database_conditions": {
-          "batch_size": 32,
-          "mongo_version": "7.0.48",
+          "batch_size": 96,
+          "mongo_version": "7.0.50",
           "pre_images": true,
           "replica_set": "docker-rs",
+          "source_pacing_protocol": "mongo-source-paced-bulk-v1",
           "string_base_lengths": {
             "children": 81,
             "roots": 83
@@ -853,15 +822,15 @@
         },
         "environment": "ubuntu-24.04-x64-op"
       },
-      "lag_events_per_input": 4903,
-      "recovery_ms": 11126,
+      "lag_events_per_input": 3672,
+      "recovery_ms": 15388,
       "reference": {
-        "code_sha": "367685fc45fbc894ef427b9336744020e3fbf520",
+        "code_sha": "51a7ddffe5da8a6df82a8bb5dc35a5f1cbcdfee3",
         "github_attempt": {
           "attempt": 1,
-          "run_id": 47479349764
+          "run_id": 48553494252
         },
-        "manifest_sha256": "ba96f71b320941a99e5c70c9aea6d6941838a0240e729a75134d43db41c6c2f9"
+        "manifest_sha256": "b3154d9a30188b8361dd0c4260dac2d0120ac9b8dd375f06ea02bcdabec558d9"
       }
     },
     "nest.live.basic.standard@2/single/4d89704efa9661875bb8d103a8bcde9f312ccd905ea989b0a496bdf0105edc13": {
@@ -870,10 +839,11 @@
         "connector_sha256": "7fbdbf1ef2965053c9c5e6d28c0c21c3aa2818938ab758b965cc278d61e0c7b4",
         "connectors": {},
         "database_conditions": {
-          "batch_size": 32,
-          "mongo_version": "7.0.48",
+          "batch_size": 96,
+          "mongo_version": "7.0.50",
           "pre_images": true,
           "replica_set": "docker-rs",
+          "source_pacing_protocol": "mongo-source-paced-bulk-v1",
           "string_base_lengths": {
             "children": 81,
             "roots": 83
@@ -887,15 +857,15 @@
         },
         "environment": "ubuntu-24.04-x64-op"
       },
-      "lag_events_per_input": 975,
-      "recovery_ms": 2022,
+      "lag_events_per_input": 960,
+      "recovery_ms": 3848,
       "reference": {
-        "code_sha": "367685fc45fbc894ef427b9336744020e3fbf520",
+        "code_sha": "fc16cf9277f1f9ea9f969baf2bf67982f55e9587",
         "github_attempt": {
           "attempt": 1,
-          "run_id": 47479349764
+          "run_id": 48556427277
         },
-        "manifest_sha256": "ba96f71b320941a99e5c70c9aea6d6941838a0240e729a75134d43db41c6c2f9"
+        "manifest_sha256": "9ba680a9fa708e21969f925255f2caac6429cf632e9f67bec88ae3b27111a18d"
       }
     },
     "nest.live.child-update.standard@2/hot/c7d853e3409e4e2b9a980707194477f4f7f2af5a5eca6f63371e7bae9be77b26": {
@@ -905,7 +875,7 @@
         "connectors": {},
         "database_conditions": {
           "batch_size": 32,
-          "mongo_version": "7.0.48",
+          "mongo_version": "7.0.50",
           "pre_images": true,
           "replica_set": "docker-rs",
           "string_base_lengths": {
@@ -922,14 +892,14 @@
         "environment": "ubuntu-24.04-x64-op"
       },
       "lag_events_per_input": 196,
-      "recovery_ms": 2102,
+      "recovery_ms": 2160,
       "reference": {
-        "code_sha": "367685fc45fbc894ef427b9336744020e3fbf520",
+        "code_sha": "797bff758c5bdb35c609fe90cf854c55fddb84d9",
         "github_attempt": {
           "attempt": 1,
-          "run_id": 47479349764
+          "run_id": 48275381411
         },
-        "manifest_sha256": "ba96f71b320941a99e5c70c9aea6d6941838a0240e729a75134d43db41c6c2f9"
+        "manifest_sha256": "5294dd99d64a37d92d2d3374dd782aff1cc863441b566a68446caca15539fb9b"
       }
     },
     "nest.live.child-update.standard@2/uniform/c7d853e3409e4e2b9a980707194477f4f7f2af5a5eca6f63371e7bae9be77b26": {
@@ -939,7 +909,7 @@
         "connectors": {},
         "database_conditions": {
           "batch_size": 32,
-          "mongo_version": "7.0.48",
+          "mongo_version": "7.0.50",
           "pre_images": true,
           "replica_set": "docker-rs",
           "string_base_lengths": {
@@ -955,15 +925,15 @@
         },
         "environment": "ubuntu-24.04-x64-op"
       },
-      "lag_events_per_input": 195,
-      "recovery_ms": 2101,
+      "lag_events_per_input": 194,
+      "recovery_ms": 2191,
       "reference": {
-        "code_sha": "367685fc45fbc894ef427b9336744020e3fbf520",
+        "code_sha": "797bff758c5bdb35c609fe90cf854c55fddb84d9",
         "github_attempt": {
           "attempt": 1,
-          "run_id": 47479349764
+          "run_id": 48275381411
         },
-        "manifest_sha256": "ba96f71b320941a99e5c70c9aea6d6941838a0240e729a75134d43db41c6c2f9"
+        "manifest_sha256": "5294dd99d64a37d92d2d3374dd782aff1cc863441b566a68446caca15539fb9b"
       }
     },
     "nest.live.customer360.sustained@2/single/6bad5968f0a44ad9f88e4e4a43e389c7c0f714dc28d3aa08b34530798d82b116": {
@@ -1010,7 +980,7 @@
         "connectors": {},
         "database_conditions": {
           "batch_size": 32,
-          "mongo_version": "7.0.48",
+          "mongo_version": "7.0.50",
           "pre_images": true,
           "replica_set": "docker-rs",
           "string_base_lengths": {
@@ -1027,14 +997,14 @@
         "environment": "ubuntu-24.04-x64-op"
       },
       "lag_events_per_input": 253,
-      "recovery_ms": 14142,
+      "recovery_ms": 14167,
       "reference": {
-        "code_sha": "367685fc45fbc894ef427b9336744020e3fbf520",
+        "code_sha": "797bff758c5bdb35c609fe90cf854c55fddb84d9",
         "github_attempt": {
           "attempt": 1,
-          "run_id": 47479349764
+          "run_id": 48275381411
         },
-        "manifest_sha256": "ba96f71b320941a99e5c70c9aea6d6941838a0240e729a75134d43db41c6c2f9"
+        "manifest_sha256": "5294dd99d64a37d92d2d3374dd782aff1cc863441b566a68446caca15539fb9b"
       }
     },
     "union.live.basic.standard@2/single/e917b548433490281f78b1ad686803c44a14086fd5788917d272100801c33ae2": {
@@ -1044,9 +1014,10 @@
         "connectors": {},
         "database_conditions": {
           "batch_size": 32,
-          "mongo_version": "7.0.48",
+          "mongo_version": "7.0.50",
           "pre_images": true,
           "replica_set": "docker-rs",
+          "source_pacing_protocol": "mongo-source-paced-bulk-v1",
           "string_base_lengths": {
             "left": 82,
             "right": 82
@@ -1060,15 +1031,15 @@
         },
         "environment": "ubuntu-24.04-x64-op"
       },
-      "lag_events_per_input": 246,
-      "recovery_ms": 2043,
+      "lag_events_per_input": 224,
+      "recovery_ms": 2570,
       "reference": {
-        "code_sha": "367685fc45fbc894ef427b9336744020e3fbf520",
+        "code_sha": "77cb39ca9b41484eb79b596309138e56d3777a13",
         "github_attempt": {
           "attempt": 1,
-          "run_id": 47479349764
+          "run_id": 48457137047
         },
-        "manifest_sha256": "ba96f71b320941a99e5c70c9aea6d6941838a0240e729a75134d43db41c6c2f9"
+        "manifest_sha256": "3276cf4e5be832fbb2a411a79a7a2a5f64b89a6ca6b1e701c58503cf8509b296"
       }
     },
     "unwind.backlog.basic.standard@2/single/ad568e894b041e3cdb7b7a3a2c2f604e18bea6d21df89ed7cb1f0d5f725530a2": {
@@ -1078,7 +1049,7 @@
         "connectors": {},
         "database_conditions": {
           "batch_size": 32,
-          "mongo_version": "7.0.48",
+          "mongo_version": "7.0.50",
           "pre_images": true,
           "replica_set": "docker-rs",
           "string_base_lengths": {
@@ -1092,15 +1063,15 @@
         },
         "environment": "ubuntu-24.04-x64-op"
       },
-      "lag_events_per_input": 3251,
-      "recovery_ms": 12139,
+      "lag_events_per_input": 2525,
+      "recovery_ms": 15157,
       "reference": {
-        "code_sha": "367685fc45fbc894ef427b9336744020e3fbf520",
+        "code_sha": "797bff758c5bdb35c609fe90cf854c55fddb84d9",
         "github_attempt": {
           "attempt": 1,
-          "run_id": 47479349764
+          "run_id": 48275381411
         },
-        "manifest_sha256": "ba96f71b320941a99e5c70c9aea6d6941838a0240e729a75134d43db41c6c2f9"
+        "manifest_sha256": "5294dd99d64a37d92d2d3374dd782aff1cc863441b566a68446caca15539fb9b"
       }
     },
     "unwind.live.basic.standard@2/single/bf94f9766ab64c024ebdd4a63f85d4516733211176cabd879855c8b1e4300dcc": {
@@ -1110,7 +1081,7 @@
         "connectors": {},
         "database_conditions": {
           "batch_size": 32,
-          "mongo_version": "7.0.48",
+          "mongo_version": "7.0.50",
           "pre_images": true,
           "replica_set": "docker-rs",
           "string_base_lengths": {
@@ -1124,25 +1095,15 @@
         },
         "environment": "ubuntu-24.04-x64-op"
       },
-      "lag_events_per_input": 772,
-      "recovery_ms": 2027,
+      "lag_events_per_input": 776,
+      "recovery_ms": 2050,
       "reference": {
-        "code_sha": "367685fc45fbc894ef427b9336744020e3fbf520",
-        "followups": [
-          {
-            "code_sha": "960e3243e2a9d687bab722b7e0b778194b73d7be",
-            "github_attempt": {
-              "attempt": 1,
-              "run_id": 47492122569
-            },
-            "manifest_sha256": "60368f2bede2c24a2102614a3c0aca2e3b563c6aee752909906522dde934d7bd"
-          }
-        ],
+        "code_sha": "797bff758c5bdb35c609fe90cf854c55fddb84d9",
         "github_attempt": {
           "attempt": 1,
-          "run_id": 47479349764
+          "run_id": 48275381411
         },
-        "manifest_sha256": "ba96f71b320941a99e5c70c9aea6d6941838a0240e729a75134d43db41c6c2f9"
+        "manifest_sha256": "5294dd99d64a37d92d2d3374dd782aff1cc863441b566a68446caca15539fb9b"
       }
     }
   },

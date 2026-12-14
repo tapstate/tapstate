@@ -157,8 +157,17 @@ public final class ObservedMongoConnector implements TapConnector {
     }
 
     private static long sourceStartSecond(Object offset) {
-        if (offset instanceof Map<?, ?> position && position.get("cdcOffset") instanceof Integer second) {
-            return Integer.toUnsignedLong(second);
+        if (offset instanceof Map<?, ?> position) {
+            Object cdcOffset = position.get("cdcOffset");
+            if (cdcOffset instanceof Integer second) {
+                return Integer.toUnsignedLong(second);
+            }
+            if (cdcOffset instanceof Map<?, ?> operationTime
+                    && Boolean.TRUE.equals(operationTime.get("mongodb_v4_operation_time"))
+                    && operationTime.get("seconds") instanceof Integer second
+                    && operationTime.get("inc") instanceof Integer) {
+                return Integer.toUnsignedLong(second);
+            }
         }
         throw new AssertionError("the real Mongo connector did not receive a timestamp position");
     }

@@ -76,7 +76,7 @@ final class InProcessMvcControlTransport implements ControlTransport {
 
     @Override
     public ControlResponse get(String path) {
-        return dispatch("GET", path, null, null, ACCEPT_JSON, false);
+        return dispatch("GET", path, null, null, Map.of(), ACCEPT_JSON, false);
     }
 
     @Override
@@ -87,24 +87,29 @@ final class InProcessMvcControlTransport implements ControlTransport {
     @Override
     public ControlResponse post(String path, Object body, RequestBudget budget, String expectedContentHash) {
         Objects.requireNonNull(budget, "budget");
-        return dispatch("POST", path, body, expectedContentHash, ACCEPT_JSON, false);
+        return dispatch("POST", path, body, expectedContentHash, Map.of(), ACCEPT_JSON, false);
     }
 
     @Override
     public ControlResponse postNdjson(String path, Object body, RequestBudget budget) {
         Objects.requireNonNull(budget, "budget");
-        return dispatch("POST", path, body, null, ACCEPT_NDJSON, true);
+        return dispatch("POST", path, body, null, Map.of(), ACCEPT_NDJSON, true);
     }
 
     @Override
     public ControlResponse put(String path, Object body, RequestBudget budget, String expectedContentHash) {
         Objects.requireNonNull(budget, "budget");
-        return dispatch("PUT", path, body, expectedContentHash, ACCEPT_JSON, false);
+        return dispatch("PUT", path, body, expectedContentHash, Map.of(), ACCEPT_JSON, false);
     }
 
     @Override
     public ControlResponse delete(String path, String expectedContentHash) {
-        return dispatch("DELETE", path, null, expectedContentHash, ACCEPT_JSON, false);
+        return delete(path, expectedContentHash, Map.of());
+    }
+
+    @Override
+    public ControlResponse delete(String path, String expectedContentHash, Map<String, String> extraHeaders) {
+        return dispatch("DELETE", path, null, expectedContentHash, extraHeaders, ACCEPT_JSON, false);
     }
 
     @Override
@@ -118,6 +123,7 @@ final class InProcessMvcControlTransport implements ControlTransport {
             String path,
             Object body,
             String expectedContentHash,
+            Map<String, String> extraHeaders,
             String accept,
             boolean ndjson) {
         Objects.requireNonNull(path, "path");
@@ -133,6 +139,7 @@ final class InProcessMvcControlTransport implements ControlTransport {
             HttpServletResponse response = responseState.proxy();
             RequestState requestState = new RequestState(
                     servletContext, method, path, payload, body != null, expectedContentHash, accept, response);
+            requestState.addExtraHeaders(extraHeaders);
             HttpServletRequest request = requestState.proxy();
             dispatcherServlet.service(request, response);
             if (requestState.asyncStarted.get() && !finishAsyncDispatch(requestState, request, response)) {
@@ -409,6 +416,17 @@ final class InProcessMvcControlTransport implements ControlTransport {
                 throw new IllegalStateException("Async mode has not been started");
             }
             return state.proxy();
+        }
+
+        private void addExtraHeaders(Map<String, String> extraHeaders) {
+            if (extraHeaders == null || extraHeaders.isEmpty()) {
+                return;
+            }
+            for (Map.Entry<String, String> entry : extraHeaders.entrySet()) {
+                if (entry.getKey() != null && entry.getValue() != null) {
+                    addHeader(entry.getKey(), entry.getValue());
+                }
+            }
         }
 
         private void addHeader(String name, String value) {

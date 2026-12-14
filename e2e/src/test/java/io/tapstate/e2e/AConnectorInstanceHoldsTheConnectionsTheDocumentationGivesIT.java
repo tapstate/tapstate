@@ -43,6 +43,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import org.bson.Document;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.testcontainers.containers.MySQLContainer;
+import org.testcontainers.utility.DockerImageName;
 
 /**
  * How many connections one connector instance of each public connector holds, counted by the database itself: the
@@ -94,12 +96,17 @@ class AConnectorInstanceHoldsTheConnectionsTheDocumentationGivesIT {
     @Test
     void mysql() throws Exception {
         RealConnectorGate.require("mysql");
-        Map<String, Object> settings = SharedMySql.settings("connections_mysql");
-        try (JdbcSessions sessions = new JdbcSessions(SharedMySql.connect(settings), """
-                SELECT COUNT(*), COALESCE(SUM(CASE WHEN COMMAND <> 'Sleep' THEN 1 ELSE 0 END), 0)
-                FROM information_schema.PROCESSLIST WHERE USER = ? AND ID <> CONNECTION_ID()""",
-                String.valueOf(settings.get("username")))) {
-            measure("mysql", settings, sessions);
+        // PROCESSLIST counts by account. Earlier CDC readers on the shared instance can
+        // disappear between the baseline and the measurement, hiding the writer's sessions.
+        try (var mysql = new MySQLContainer<>(DockerImageName.parse("mysql:8.0")).withDatabaseName("connections_mysql")) {
+            mysql.start();
+            Map<String, Object> settings = Map.of("host", mysql.getHost(), "port", mysql.getMappedPort(MySQLContainer.MYSQL_PORT),
+                    "database", mysql.getDatabaseName(), "username", mysql.getUsername(), "password", mysql.getPassword());
+            try (JdbcSessions sessions = new JdbcSessions(SharedMySql.connect(settings), """
+                    SELECT COUNT(*), COALESCE(SUM(CASE WHEN COMMAND <> 'Sleep' THEN 1 ELSE 0 END), 0)
+                    FROM information_schema.PROCESSLIST WHERE USER = ? AND ID <> CONNECTION_ID()""", mysql.getUsername())) {
+                measure("mysql", settings, sessions);
+            }
         }
     }
 

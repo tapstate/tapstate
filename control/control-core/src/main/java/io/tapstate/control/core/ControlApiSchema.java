@@ -61,6 +61,7 @@ public final class ControlApiSchema {
         bind(refs, "source.reveal-config", "SourceRevealConfig");
         bind(refs, "source.create", "SourceCreate");
         bind(refs, "source.update", "SourceUpdate");
+        bind(refs, "source.delete", "SourceDelete");
         bind(refs, "source.draft", "SourceDraft");
         bind(refs, "source.schema", "SourceSchema");
         bind(refs, "source.discover-schema", "SourceDiscoverSchema");
@@ -73,6 +74,8 @@ public final class ControlApiSchema {
         bind(refs, "artifact.delete", "ArtifactDelete");
         bind(refs, "artifact.get", "ArtifactGet");
         bind(refs, "pipeline.list", "PipelineList");
+        bind(refs, "pipeline.delete", "PipelineDelete");
+        bind(refs, "pipeline-draft.delete", "PipelineDraftDelete");
         bind(refs, "pipeline.preview", "PipelinePreview");
         bind(refs, "pipeline.start", "PipelineStart");
         bind(refs, "pipeline.start-checks", "PipelineStartChecks");
@@ -205,6 +208,24 @@ public final class ControlApiSchema {
                 object(List.of("id", "expectedContentHash"), sourceUpdateProperties, false),
                 opaque);
 
+        Map<String, Object> sourceDeleteRequest = object(
+                List.of("id", "expectedContentHash"),
+                Map.of(
+                        "id", id,
+                        "expectedContentHash",
+                        string("Content hash of the Source version being removed, as returned by source_get, "
+                                + "source_create, source_update, or artifact_get")),
+                false);
+        Map<String, Object> sourceDeleteResult = object(
+                List.of("deleted", "id", "kind", "expectedContentHash"),
+                Map.of(
+                        "deleted", Map.of("type", "boolean", "description", "Always true when deletion succeeded"),
+                        "id", id,
+                        "kind", enumString("source"),
+                        "expectedContentHash", string("Source contentHash matched during deletion")),
+                false);
+        pair(defs, "SourceDelete", sourceDeleteRequest, sourceDeleteResult);
+
         pair(defs, "SourceDraft", sourceRequest, object(
                 List.of("yaml"),
                 Map.of("yaml", string("Canonical tapstate/v1 Source YAML"),
@@ -272,6 +293,45 @@ public final class ControlApiSchema {
 
         Map<String, Object> pipelineId = object(List.of("id"), Map.of("id", id), false);
         pair(defs, "PipelineList", listRequest, opaque);
+        Map<String, Object> pipelineDeleteProps = new LinkedHashMap<>();
+        pipelineDeleteProps.put("id", id);
+        pipelineDeleteProps.put("expectedContentHash",
+                string("Content hash of the applied Pipeline version being removed, as returned by pipeline_get, "
+                        + "pipeline_list, or artifact_get"));
+        pipelineDeleteProps.put("expectedDraftRevision", nullable(positiveInteger(
+                "Current authoring draft revision if a draft exists for this Pipeline; omit or pass null only "
+                        + "when no authoring draft exists")));
+        Map<String, Object> pipelineDeleteResultProps = new LinkedHashMap<>();
+        pipelineDeleteResultProps.put("deleted",
+                Map.of("type", "boolean", "description", "Always true when deletion succeeded"));
+        pipelineDeleteResultProps.put("id", id);
+        pipelineDeleteResultProps.put("kind", enumString("pipeline"));
+        pipelineDeleteResultProps.put("expectedContentHash",
+                string("Applied Pipeline contentHash matched during deletion"));
+        pipelineDeleteResultProps.put("draftDeleted",
+                Map.of("type", "boolean", "description", "True when a companion authoring draft was also removed"));
+        pipelineDeleteResultProps.put("expectedDraftRevision",
+                positiveInteger("Companion authoring draft revision matched and removed, when present"));
+        pair(defs, "PipelineDelete",
+                object(List.of("id", "expectedContentHash"), pipelineDeleteProps, false),
+                object(List.of("deleted", "id", "kind", "expectedContentHash", "draftDeleted"),
+                        pipelineDeleteResultProps, false));
+
+        Map<String, Object> pipelineDraftDeleteProps = new LinkedHashMap<>();
+        pipelineDraftDeleteProps.put("pipelineId", string("Pipeline draft identifier"));
+        pipelineDraftDeleteProps.put("expectedRevision", positiveInteger(
+                "Last read draft revision; deletion is refused if the draft has moved on"));
+        Map<String, Object> pipelineDraftDeleteResultProps = new LinkedHashMap<>();
+        pipelineDraftDeleteResultProps.put("deleted",
+                Map.of("type", "boolean", "description", "Always true when deletion succeeded"));
+        pipelineDraftDeleteResultProps.put("pipelineId", string("Pipeline draft identifier"));
+        pipelineDraftDeleteResultProps.put("kind", enumString("pipeline-draft"));
+        pipelineDraftDeleteResultProps.put("expectedRevision",
+                positiveInteger("Authoring draft revision matched during deletion"));
+        pair(defs, "PipelineDraftDelete",
+                object(List.of("pipelineId", "expectedRevision"), pipelineDraftDeleteProps, false),
+                object(List.of("deleted", "pipelineId", "kind", "expectedRevision"),
+                        pipelineDraftDeleteResultProps, false));
         pair(defs, "PipelinePreview", pipelinePreviewRequest(draft, opaque), pipelinePreviewResult(opaque));
         // A start carries the answers to its start checks, and the definition they were given against.
         // Neither is required, because a start with nothing to answer is a bare one; answers without the

@@ -291,7 +291,8 @@ class ManagedMongoStoreIsolationIT {
                 });
                 assertThat(files.stage().handoff()).isEqualTo(InstallationFiles.Handoff.CONFIGURED);
                 assertComposedConfiguration(admin.getDatabase(configDb), admin.getDatabase(cacheDb), null);
-                assertThat(admin.getDatabase(cacheDb).getCollection("schema_migrations").find(new Document("_id", "business")).first().getInteger("installedVersion")).isEqualTo(2);
+                assertThat(admin.getDatabase(cacheDb).getCollection("schema_migrations")
+                        .find(new Document("_id", "business")).first().getInteger("installedVersion")).isEqualTo(3);
                 assertThat(admin.getDatabase(cacheDb).listCollectionNames()).contains("validation_runs");
                 assertThat(files.configurationUri()).contains(uri(user, configDb));
                 assertThat(admin.getDatabase(configDb).getCollection("users").countDocuments()).isZero();
@@ -2873,7 +2874,8 @@ class ManagedMongoStoreIsolationIT {
             MongoDatabase cache, Map<?, ?> planned) {
         assertThat(files.stage().handoff()).isEqualTo(InstallationFiles.Handoff.CONFIGURED);
         assertComposedConfiguration(config, cache, (String) planned.get("operationId"));
-        assertThat(cache.getCollection("schema_migrations").find(new Document("_id", "business")).first().getInteger("installedVersion")).isEqualTo(2);
+        assertThat(cache.getCollection("schema_migrations").find(new Document("_id", "business"))
+                .first().getInteger("installedVersion")).isEqualTo(3);
         assertThat(cache.listCollectionNames()).contains("validation_runs");
         assertThat(files.capability()).isEmpty();
         var identity = cache.getCollection("cache_identity").find().first();

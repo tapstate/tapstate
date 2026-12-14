@@ -170,21 +170,25 @@ def card(health, updates, details_url):
             if case_counts.get(key):
                 outcomes.append(f"{label} {case_counts[key]} \u9879")
         lines.append("**\u6267\u884c** " + " · ".join(outcomes))
-        comparable = coverage.get("comparable", 0)
-        if comparable:
-            comparison = [f"\u53ef\u6bd4 {comparable} \u9879",
-                          f"\u7591\u4f3c\u56de\u9000 {comparison_counts.get('suspected-regression', 0)} \u9879"]
-        else:
-            comparison = ["\u6bd4\u8f83\u4e0d\u53ef\u7528"]
-        for key, label in (("incomparable", "\u4e0d\u53ef\u6bd4"), ("unavailable", "\u4e0d\u53ef\u7528")):
-            if coverage.get(key):
-                comparison.append(f"{label} {coverage[key]} \u9879")
-        lines.append("**\u6bd4\u8f83** " + " · ".join(comparison))
-
         snapshots = report.get("snapshot_coverage", {})
-        if snapshots:
-            lines.append(f"**Snapshot** {sum(fact['comparable'] for fact in snapshots.values())}/{len(snapshots)}")
         cdc = report.get("cdc_coverage", {})
+        if snapshots or cdc:
+            complete = actions_report.completed_primary_comparisons(report)
+            lines.append(f"**Primary comparisons complete** {complete}/{len(report['selected_ids'])}")
+        else:
+            comparable = coverage.get("comparable", 0)
+            if comparable:
+                comparison = [f"\u53ef\u6bd4 {comparable} \u9879",
+                              f"\u7591\u4f3c\u56de\u9000 {comparison_counts.get('suspected-regression', 0)} \u9879"]
+            else:
+                comparison = ["\u6bd4\u8f83\u4e0d\u53ef\u7528"]
+            for key, label in (("incomparable", "\u4e0d\u53ef\u6bd4"), ("unavailable", "\u4e0d\u53ef\u7528")):
+                if coverage.get(key):
+                    comparison.append(f"{label} {coverage[key]} \u9879")
+            lines.append("**\u6bd4\u8f83** " + " · ".join(comparison))
+
+        if snapshots:
+            lines.append(f"**Snapshot** {sum(fact['complete'] for fact in snapshots.values())}/{len(snapshots)}")
         if cdc:
             counts = Counter(fact["status"] for fact in cdc.values())
             lines.append(f"**CDC** {sum(fact['reference_matched'] for fact in cdc.values())}/{len(cdc)} references · "

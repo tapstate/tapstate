@@ -42,9 +42,17 @@ on:
         description: Enable the experimental Join hot-update wide latency probe for this manual run
         type: boolean
         default: false
+      cdc_pacing_trace:
+        description: Record source pacing diagnostics for this manual run
+        type: boolean
+        default: false
 
 permissions:
   contents: read
+
+env:
+  # MongoDB 7.0.50
+  TAPSTATE_BENCHMARK_MONGO_IMAGE: mongo@sha256:9cd8fe3671ece58fce719a18daf16aab516a971f5f5ba59bed330ae10778c20f
 
 jobs:
   reject-rerun:
@@ -64,6 +72,7 @@ jobs:
   eligibility:
     if: github.run_attempt == '1' && (github.event_name != 'workflow_dispatch' || inputs.review_pr == '')
     runs-on: ubuntu-24.04
+    timeout-minutes: 75
     permissions:
       contents: write
       actions: read
@@ -77,6 +86,8 @@ jobs:
       - id: check
         env:
           GH_TOKEN: ${{ github.token }}
+          PYTHONPATH: benchmarks
+          PERFORMANCE_GITHUB_READ_RETRY: 'true'
         run: |
           python3 - <<'PYTHON'
           from datetime import datetime
@@ -118,7 +129,8 @@ jobs:
     needs: eligibility
     if: needs.eligibility.outputs.eligible == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    # Leave room for a rate-limit reset inside the shared run deadline.
+    timeout-minutes: 75
     permissions:
       contents: read
       actions: read
@@ -137,11 +149,23 @@ jobs:
       - name: Read the start time for this attempt
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT" > "$RUNNER_TEMP/performance-run.json"
+          PYTHONPATH: benchmarks
+        run: |
+          python3 -B - <<'PY'
+          import os
+          from pathlib import Path
+          from baseline import get_bytes
+          repo = os.environ["GITHUB_REPOSITORY"]
+          run = os.environ["GITHUB_RUN_ID"]
+          attempt = os.environ["GITHUB_RUN_ATTEMPT"]
+          url = f"https://api.github.com/repos/{repo}/actions/runs/{run}/attempts/{attempt}"
+          (Path(os.environ["RUNNER_TEMP"]) / "performance-run.json").write_bytes(get_bytes(url))
+          PY
       - name: Select and allocate formal cases
         id: prepare
         env:
           GH_TOKEN: ${{ github.token }}
+          PERFORMANCE_GITHUB_READ_RETRY: 'true'
         run: |
           python3 -B benchmarks/actions_run.py \
             --workloads benchmarks/cases/formal-workloads.json \
@@ -257,10 +281,25 @@ jobs:
           path: ${{ env.STORE }}
           key: ${{ steps.seed.outputs.key }}
           lookup-only: true
-          fail-on-cache-miss: true
+      - name: Wait for the published Maven cache to become visible
+        if: steps.published.outputs.cache-hit != 'true'
+        run: |
+          remaining=$((SEED_STOP_AT - $(date +%s)))
+          if (( remaining <= 10 )); then
+            exit 124
+          fi
+          sleep 10
+      - name: Recheck the published Maven cache
+        id: published_retry
+        if: steps.published.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ env.STORE }}
+          key: ${{ steps.seed.outputs.key }}
+          lookup-only: true
       - name: Confirm the exact Maven cache is readable
         env:
-          CACHE_HIT: ${{ steps.published.outputs.cache-hit }}
+          CACHE_HIT: ${{ steps.published.outputs.cache-hit == 'true' || steps.published_retry.outputs.cache-hit == 'true' }}
         run: test "$CACHE_HIT" = 'true'
       - uses: actions/upload-artifact@v4
         if: always()
@@ -379,9 +418,9 @@ jobs:
           done <<< "$connector_ids"
           bash "$budget_script" "connector preparation" python3 -B deploy/cloud/prepare-test-inputs.py \
             --mongodb-only --with-dummy "${connector_args[@]}" --output "$RUNNER_TEMP/connectors" > "$output/connectors.log" 2>&1
-          bash "$budget_script" "MongoDB image pull" docker pull mongo:7.0 > "$output/mongo-pull.log" 2>&1
+          bash "$budget_script" "MongoDB image pull" docker pull "$TAPSTATE_BENCHMARK_MONGO_IMAGE" > "$output/mongo-pull.log" 2>&1
           bash "$budget_script" "MongoDB image inspection" \
-            docker image inspect mongo:7.0 --format '{{json .RepoDigests}}' > "$output/mongo-image.json"
+            docker image inspect "$TAPSTATE_BENCHMARK_MONGO_IMAGE" --format '{{json .RepoDigests}}' > "$output/mongo-image.json"
           for database in postgres:16 mysql:8.0; do
             connector="${database%%:*}"
             if grep -Fxq "$connector" <<< "$connector_ids"; then
@@ -410,6 +449,7 @@ jobs:
         env:
           STOP_AT: ${{ steps.budget.outputs.stop-at }}
           JOIN_WIDE_LATENCY_PROBE: ${{ github.event_name == 'workflow_dispatch' && inputs.join_wide_latency_probe }}
+          TAPSTATE_BENCHMARK_CDC_PACING_TRACE: ${{ github.event_name == 'workflow_dispatch' && inputs.daily-batch-run == '' && inputs.cdc_pacing_trace }}
         shell: bash
         run: |
           set -euo pipefail
@@ -429,6 +469,19 @@ jobs:
       - name: Confirm Performance expired before measurement entry
         if: ${{ !cancelled() && steps.measure_run.outputs.entry == 'expired' }}
         run: echo 'The runner rejected this batch before launching measurement.'
+      - name: Upload batch report inputs
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: performance-report-batch-${{ github.run_attempt }}-${{ matrix.batch }}
+          path: |
+            ${{ runner.temp }}/performance-batch/environment.txt
+            ${{ runner.temp }}/performance-batch/mongo-image.json
+            ${{ runner.temp }}/performance-batch/maven-cache.json
+            ${{ runner.temp }}/performance-batch/expired.txt
+            ${{ runner.temp }}/performance-batch/run/report-summary.json
+          if-no-files-found: error
+          retention-days: 30
       - name: Upload batch evidence
         uses: actions/upload-artifact@v4
         if: always()
@@ -476,7 +529,7 @@ jobs:
         if: github.run_attempt == '1'
         continue-on-error: true
         with:
-          pattern: performance-batch-${{ github.run_attempt }}-*
+          pattern: performance-report-batch-${{ github.run_attempt }}-*
           path: ${{ runner.temp }}/performance-batches
       - uses: actions/download-artifact@v4
         if: github.run_attempt == '1'
@@ -568,7 +621,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REVIEW_PR: ${{ inputs.review_pr }}
           BASELINE_VERSION: ${{ inputs.baseline_version }}
-          SINGLE_RUN_INPUTS: ${{ inputs.daily-batch-run != '' || inputs.mode != 'all' || inputs.group != '' || inputs.filters != '' || inputs.case_ids != '' || inputs.join_wide_latency_probe }}
+          SINGLE_RUN_INPUTS: ${{ inputs.daily-batch-run != '' || inputs.mode != 'all' || inputs.group != '' || inputs.filters != '' || inputs.case_ids != '' || inputs.join_wide_latency_probe || inputs.cdc_pacing_trace }}
         run: |
           if [[ "$SINGLE_RUN_INPUTS" == true ]]; then
             echo 'A review uses the case selection on the performance issue. Clear single-run inputs.' >&2

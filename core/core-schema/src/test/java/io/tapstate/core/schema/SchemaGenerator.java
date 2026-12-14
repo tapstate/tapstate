@@ -260,8 +260,13 @@ final class SchemaGenerator {
         Json.Obj properties = new Json.Obj(List.of(
                 new Json.Entry("write_mode", new Json.Obj(List.of(
                         new Json.Entry("const", new Json.Str("upsert")))))));
+        Json.Obj createsIndex = new Json.Obj(List.of(
+                new Json.Entry("properties", new Json.Obj(List.of(
+                        new Json.Entry("create_match_index", new Json.Obj(List.of(
+                                new Json.Entry("const", new Json.Bool(true)))))))),
+                new Json.Entry("required", new Json.Arr(List.of(new Json.Str("create_match_index"))))));
         Json.Obj hasExplicitFields = new Json.Obj(List.of(new Json.Entry("anyOf", new Json.Arr(List.of(
-                required("match_fields"), required("match_fields_by_table"))))));
+                required("match_fields"), required("match_fields_by_table"), createsIndex)))));
         Json.Obj then = new Json.Obj(List.of(new Json.Entry("properties", properties)));
         return new Json.Obj(List.of(
                 new Json.Entry("if", hasExplicitFields),

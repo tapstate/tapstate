@@ -32,6 +32,11 @@ public final class StartCheckDefinitions {
     public static final ProductErrorDefinition KEEP_EXISTING_ROWS =
             DEFINITIONS.define(12, Severity.WARNING, Set.of("target"));
 
+    public static final ProductErrorDefinition CDC_BEFORE_IMAGE_REFUSED =
+            DEFINITIONS.define(13, Severity.WARNING, Set.of("source", "table", "operation", "step"));
+    public static final ProductErrorDefinition CDC_BEFORE_IMAGE_UNVERIFIED =
+            DEFINITIONS.define(14, Severity.WARNING, Set.of("source", "table", "operation", "step"));
+
     private StartCheckDefinitions() {}
 
     public static List<ProductErrorDefinition> registered() {

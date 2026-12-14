@@ -23,6 +23,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.Set;
 
 /** Executes one registered MCP operation through a pluggable control transport and variable-expansion policy. */
@@ -38,6 +39,10 @@ public final class McpOperationExecutor {
     private static final Set<String> SOURCE_UPDATE_FIELDS = Set.of(
             "id", "expectedContentHash", "metadata", "connector", "config", "mode", "tables",
             "options", "srs", "execution", "experimental", "clearSecrets");
+    private static final Set<String> SOURCE_DELETE_FIELDS = Set.of("id", "expectedContentHash");
+    private static final Set<String> PIPELINE_DELETE_FIELDS =
+            Set.of("id", "expectedContentHash", "expectedDraftRevision");
+    private static final Set<String> PIPELINE_DRAFT_DELETE_FIELDS = Set.of("pipelineId", "expectedRevision");
     private static final String FIELD_METADATA = "metadata";
     private static final String FIELD_LABELS = "labels";
     private static final String FIELD_DESCRIPTION = "description";
@@ -70,6 +75,7 @@ public final class McpOperationExecutor {
                 case "source.get" -> get("/api/sources/" + segment(required(args, "id")));
                 case "source.create" -> sourceCreate(args);
                 case "source.update" -> sourceUpdate(args);
+                case "source.delete" -> sourceDelete(args);
                 case "source.draft" -> sourceDraft(args);
                 case "source.schema" -> get("/api/sources/" + segment(required(args, "id")) + "/schema");
                 case "source.discover-schema" -> post(
@@ -89,6 +95,8 @@ public final class McpOperationExecutor {
                 case "artifact.get" -> get("/api/artifacts/" + segment(required(args, "id")));
                 case "artifact.delete" -> artifactDelete(args);
                 case "pipeline.list" -> get(listPath("/api/pipelines:artifacts", args));
+                case "pipeline.delete" -> pipelineDelete(args);
+                case "pipeline-draft.delete" -> pipelineDraftDelete(args);
                 case "pipeline.preview" -> pipelinePreview(args);
                 case "pipeline.start" -> pipelineStart(args);
                 case "pipeline.start-checks" -> pipelineStartChecks(args);
@@ -508,6 +516,82 @@ public final class McpOperationExecutor {
         return McpResult.success(removed);
     }
 
+    private McpResult sourceDelete(Map<String, Object> arguments) {
+        rejectUnknownKeys(arguments, SOURCE_DELETE_FIELDS, "source delete request");
+        String id = required(arguments, "id");
+        String expectedContentHash = required(arguments, "expectedContentHash");
+        ControlResponse response = transport.delete("/api/sources/" + segment(id), expectedContentHash);
+        if (!(response instanceof ControlResponse.Success)) {
+            return McpResult.from(response);
+        }
+        Map<String, Object> deleted = new LinkedHashMap<>();
+        deleted.put("deleted", true);
+        deleted.put("id", id);
+        deleted.put("kind", "source");
+        deleted.put("expectedContentHash", expectedContentHash);
+        return McpResult.success(deleted);
+    }
+
+    private McpResult pipelineDelete(Map<String, Object> arguments) {
+        rejectUnknownKeys(arguments, PIPELINE_DELETE_FIELDS, "pipeline delete request");
+        String id = required(arguments, "id");
+        String expectedContentHash = required(arguments, "expectedContentHash");
+        OptionalLong expectedDraftRevision = optionalPositiveLong(arguments, "expectedDraftRevision");
+        String ifDraftMatch = expectedDraftRevision.isPresent()
+                ? "\"" + expectedDraftRevision.getAsLong() + "\""
+                : "\"none\"";
+        ControlResponse response = transport.delete(
+                "/api/pipelines/" + segment(id),
+                expectedContentHash,
+                Map.of("If-Draft-Match", ifDraftMatch));
+        if (!(response instanceof ControlResponse.Success)) {
+            return McpResult.from(response);
+        }
+        Map<String, Object> deleted = new LinkedHashMap<>();
+        deleted.put("deleted", true);
+        deleted.put("id", id);
+        deleted.put("kind", "pipeline");
+        deleted.put("expectedContentHash", expectedContentHash);
+        deleted.put("draftDeleted", expectedDraftRevision.isPresent());
+        if (expectedDraftRevision.isPresent()) {
+            deleted.put("expectedDraftRevision", expectedDraftRevision.getAsLong());
+        }
+        return McpResult.success(deleted);
+    }
+
+    private McpResult pipelineDraftDelete(Map<String, Object> arguments) {
+        rejectUnknownKeys(arguments, PIPELINE_DRAFT_DELETE_FIELDS, "pipeline draft delete request");
+        String pipelineId = required(arguments, "pipelineId");
+        long expectedRevision = requiredPositiveLong(arguments, "expectedRevision");
+        ControlResponse response = transport.delete(
+                "/api/pipelines/" + segment(pipelineId) + "/draft",
+                String.valueOf(expectedRevision));
+        if (!(response instanceof ControlResponse.Success)) {
+            return McpResult.from(response);
+        }
+        Map<String, Object> deleted = new LinkedHashMap<>();
+        deleted.put("deleted", true);
+        deleted.put("pipelineId", pipelineId);
+        deleted.put("kind", "pipeline-draft");
+        deleted.put("expectedRevision", expectedRevision);
+        return McpResult.success(deleted);
+    }
+
+    private static long requiredPositiveLong(Map<String, Object> arguments, String name) {
+        long parsed = integerArgument(arguments, name, 0L);
+        if (parsed < 1) {
+            throw malformedListArgument("`" + name + "` must be a positive integer");
+        }
+        return parsed;
+    }
+
+    private static OptionalLong optionalPositiveLong(Map<String, Object> arguments, String name) {
+        if (arguments.get(name) == null) {
+            return OptionalLong.empty();
+        }
+        return OptionalLong.of(requiredPositiveLong(arguments, name));
+    }
+
     private McpResult connectionWrite(Map<String, Object> arguments, String path) {
         Map<String, Object> expanded = new LinkedHashMap<>(arguments);
         expanded.put("settings", expander.expand(arguments.get("settings")));
@@ -746,10 +830,20 @@ public final class McpOperationExecutor {
         if (value instanceof Byte || value instanceof Short || value instanceof Integer || value instanceof Long) {
             return ((Number) value).longValue();
         }
+        if (value instanceof java.math.BigInteger big && big.bitLength() <= 63) {
+            return big.longValue();
+        }
+        if (value instanceof java.math.BigDecimal decimal && decimal.stripTrailingZeros().scale() <= 0) {
+            java.math.BigInteger exact = decimal.toBigInteger();
+            if (exact.bitLength() <= 63) {
+                return exact.longValue();
+            }
+        }
         if (value instanceof Float || value instanceof Double) {
             double number = ((Number) value).doubleValue();
+            // Long.MAX_VALUE widens to 0x1.0p63d in IEEE 754; use exclusive upper bound so 2^63 never clamps.
             if (Double.isFinite(number) && number == Math.rint(number)
-                    && number >= Long.MIN_VALUE && number <= Long.MAX_VALUE) {
+                    && number >= -0x1.0p63d && number < 0x1.0p63d) {
                 return (long) number;
             }
         }

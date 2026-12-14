@@ -70,11 +70,7 @@ class MongoPipelineLogWindowTest {
     void aBudgetedMappingReadPreservesIdentityAndRejectsInconsistentRows() {
         var fixture = new Fixture();
         var millis = java.util.concurrent.TimeUnit.MILLISECONDS;
-        when(fixture.database.withTimeout(org.mockito.ArgumentMatchers.anyLong(), eq(millis)))
-                .thenAnswer(call -> {
-                    assertThat(call.<Long>getArgument(0)).isBetween(1L, 5000L);
-                    return fixture.database;
-                });
+        var txOptions = org.mockito.ArgumentCaptor.forClass(TransactionOptions.class);
         var budget = new MongoReadBudget(java.time.Duration.ofSeconds(5));
         fixture.reads(true, mapping(4, "ACTIVE"));
         assertThat(fixture.store.read(PIPELINE, budget).orElseThrow().stateGeneration()).isEqualTo(4);
@@ -90,8 +86,12 @@ class MongoPipelineLogWindowTest {
         assertThatThrownBy(() -> fixture.store.read(PIPELINE, budget))
                 .isInstanceOfSatisfying(TapstateException.class,
                         failure -> assertThat(failure.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE));
-        org.mockito.Mockito.verify(fixture.database, org.mockito.Mockito.times(4))
-                .withTimeout(org.mockito.ArgumentMatchers.anyLong(), eq(millis));
+        org.mockito.Mockito.verify(fixture.session, org.mockito.Mockito.times(4))
+                .withTransaction(any(), txOptions.capture());
+        assertThat(txOptions.getAllValues())
+                .allSatisfy(options -> assertThat(options.getTimeout(millis)).isBetween(1L, 5000L));
+        org.mockito.Mockito.verify(fixture.database, org.mockito.Mockito.never())
+                .withTimeout(org.mockito.ArgumentMatchers.anyLong(), any());
     }
 
     private static void assertUnreadable(Fixture fixture) {

@@ -25,8 +25,11 @@ done <<< "$connector_ids"
 
 bash "$budget" "connector preparation" python3 -B "$main/deploy/cloud/prepare-test-inputs.py" \
   --mongodb-only --with-dummy "${connector_args[@]}" --output "$connectors" > "$output/main/connectors.log" 2>&1
-for database in mongo:7.0 postgres:16 mysql:8.0; do
+for database in mongo postgres:16 mysql:8.0; do
   connector="${database%%:*}"
+  if [[ "$connector" == mongo ]]; then
+    database="$TAPSTATE_BENCHMARK_MONGO_IMAGE"
+  fi
   if [[ "$connector" == mongo ]] || grep -Fxq "$connector" <<< "$connector_ids"; then
     bash "$budget" "database image pull" docker pull "$database" > "$output/main/$connector-pull.log" 2>&1
     bash "$budget" "database image inspection" docker image inspect "$database" --format '{{json .RepoDigests}}' \

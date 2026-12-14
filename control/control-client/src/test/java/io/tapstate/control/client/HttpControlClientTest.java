@@ -148,6 +148,45 @@ class HttpControlClientTest {
     }
 
     @Test
+    void deleteWithExtraHeadersForwardsConditionalDraftHeaderCleanly() throws Exception {
+        AtomicReference<String> ifMatch = new AtomicReference<>();
+        AtomicReference<String> ifDraftMatch = new AtomicReference<>();
+        HttpServer server = server(exchange -> {
+            ifMatch.set(exchange.getRequestHeaders().getFirst("If-Match"));
+            ifDraftMatch.set(exchange.getRequestHeaders().getFirst("If-Draft-Match"));
+            answer(exchange, 204, "");
+        });
+        try (HttpControlClient client = new HttpControlClient(Duration.ofSeconds(1), Duration.ofSeconds(2))) {
+            String hash = "b".repeat(64);
+            ControlResponse response = client.delete(
+                    baseOf(server), "secret", "/api/pipelines/orders", hash,
+                    Map.of("If-Draft-Match", "\"none\""));
+            assertThat(response).isInstanceOfSatisfying(ControlResponse.Success.class, success -> {
+                assertThat(success.status()).isEqualTo(204);
+                assertThat(success.body()).isNull();
+            });
+            assertThat(ifMatch.get()).isEqualTo("\"" + hash + "\"");
+            assertThat(ifDraftMatch.get()).isEqualTo("\"none\"");
+
+            Map<String, String> withNullEntry = new java.util.LinkedHashMap<>();
+            withNullEntry.put("If-Draft-Match", "\"3\"");
+            withNullEntry.put("X-Ignored", null);
+            withNullEntry.put(null, "ignored");
+            ControlResponse withRevision = client.delete(
+                    baseOf(server), "secret", "/api/pipelines/orders", hash, withNullEntry);
+            assertThat(withRevision).isInstanceOf(ControlResponse.Success.class);
+            assertThat(ifDraftMatch.get()).isEqualTo("\"3\"");
+
+            ControlResponse nullHeaders = client.delete(
+                    baseOf(server), "secret", "/api/pipelines/orders", hash, null);
+            assertThat(nullHeaders).isInstanceOf(ControlResponse.Success.class);
+            assertThat(ifDraftMatch.get()).isNull();
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
     void deleteWithoutAPreconditionSendsNoIfMatchRatherThanAnEmptyOne() throws Exception {
         // An empty or literal-null If-Match is a malformed precondition, which the server refuses as a
         // different thing than none at all. Omitting the header is what "the caller supplied nothing" means.

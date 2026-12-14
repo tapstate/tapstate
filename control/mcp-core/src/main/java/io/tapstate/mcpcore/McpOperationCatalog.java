@@ -30,7 +30,14 @@ public final class McpOperationCatalog {
 
     private static final List<Operation> CLOUD_WRITE_EXTENSIONS = List.of(
             ControlOperations.SOURCE_DISCOVER_SCHEMA,
-            ControlOperations.CONNECTION_TEST);
+            ControlOperations.CONNECTION_TEST,
+            ControlOperations.SOURCE_DELETE,
+            ControlOperations.PIPELINE_DELETE,
+            ControlOperations.PIPELINE_DRAFT_DELETE,
+            ControlOperations.PIPELINE_START,
+            ControlOperations.PIPELINE_STOP,
+            ControlOperations.PIPELINE_PAUSE,
+            ControlOperations.PIPELINE_RESUME);
 
     private McpOperationCatalog() {
     }
@@ -64,7 +71,7 @@ public final class McpOperationCatalog {
         return CLOUD_READ_ONLY_EXTENSIONS;
     }
 
-    /** Narrow write probe operations shared with Cloud MCP under workload:write without opening lifecycle writes. */
+    /** Write operations shared with Cloud MCP under workload:write (probes, lifecycle execution, and deletions). */
     public static List<Operation> cloudWriteExtensions() {
         return CLOUD_WRITE_EXTENSIONS;
     }

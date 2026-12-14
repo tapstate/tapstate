@@ -210,7 +210,7 @@ final class PdkSinkWriterFactory implements io.tapstate.runtime.engine.IndexedSi
     @Override
     public VerifiedPreparation verifyBeforePeerClear(
             HazelcastInstance coordinator, Map<String, java.util.function.Consumer<TargetKeyConstraints>> checks) {
-        if (!supportsParallelKeyMoves()) return PreparesTargets.super.verifyBeforePeerClear(coordinator, checks);
+        if (!supportsSelectedKeyVerification()) return PreparesTargets.super.verifyBeforePeerClear(coordinator, checks);
         var created = preparationPort(coordinator, "preparation").verifySelectedTables(config(), targets, checks);
         return () -> {
             preparationPort(coordinator, "preparation").finishVerifiedPreparation(config(), targets, checks, created);
@@ -227,6 +227,22 @@ final class PdkSinkWriterFactory implements io.tapstate.runtime.engine.IndexedSi
     }
 
     @Override
+    public boolean supportsSelectedKeyVerification() {
+        return supportsParallelKeyMoves()
+                || (PdkSinkPort.supportsSelectedKeyVerification(connectorId)
+                        && purpose == PipelineNode.Purpose.SYNC && writeMode == WriteMode.UPSERT && ddl != DdlPolicy.APPLY
+                        && !targets.isEmpty()
+                        && targets.values().stream().filter(target -> target.matchFields() != null && target.uniqueMatchKey())
+                                .allMatch(target -> target.unwindIdentity() == null));
+    }
+
+    @Override
+    public boolean defersCreation(String stream) {
+        TargetTable target = targets.get(stream);
+        return target != null && target.hasDeferredDecimal();
+    }
+
+    @Override
     public Map<String, TargetKeyConstraints> prepareTargetConstraints(HazelcastInstance coordinator) {
         return prepareTargetConstraints(coordinator, Map.of());
     }
@@ -234,8 +250,8 @@ final class PdkSinkWriterFactory implements io.tapstate.runtime.engine.IndexedSi
     @Override
     public Map<String, TargetKeyConstraints> prepareTargetConstraints(HazelcastInstance coordinator,
             Map<String, java.util.function.Consumer<TargetKeyConstraints>> selectedKeys) {
-        if (!supportsParallelKeyMoves()) {
-            throw new IllegalStateException("target equality inspection requires a native keyed MongoDB upsert sink");
+        if (!supportsSelectedKeyVerification()) {
+            throw new IllegalStateException("target equality inspection requires a verifiable upsert sink");
         }
         preparationPort(coordinator, "preparation").prepare(config(), targets, selectedKeys);
         return preparationPort(coordinator, "key-constraints").inspectTargetConstraints(config(), targets);

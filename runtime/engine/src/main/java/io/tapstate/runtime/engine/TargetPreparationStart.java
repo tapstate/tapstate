@@ -45,7 +45,7 @@ final class TargetPreparationStart implements ProcessorMetaSupplier {
     static ProcessorMetaSupplier of(ProcessorMetaSupplier delegate, String node, PreparesTargets targets,
             Map<String, SinkTarget> byStream, TargetPreparationGroup group) {
         var selected = byStream.entrySet().stream()
-                .filter(entry -> entry.getValue().explicitMatchFields())
+                .filter(entry -> entry.getValue().uniqueMatchFields())
                 .collect(Collectors.toUnmodifiableMap(Map.Entry::getKey, Map.Entry::getValue));
         return targets == null && selected.isEmpty()
                 ? delegate
@@ -67,15 +67,23 @@ final class TargetPreparationStart implements ProcessorMetaSupplier {
         } else {
             Map<String, TargetKeyConstraints> evidence = Map.of();
             if (finish != null) evidence = finish.finish();
-            else if (targets != null && targets.supportsParallelKeyMoves()) {
+            else if (targets != null && targets.supportsSelectedKeyVerification()) {
                 evidence = prepareConstraints(context, node, targets, selected);
             }
             for (var entry : selected.entrySet()) {
+                if (!entry.getValue().explicitMatchFields() && defersVerifiedCreation(targets, entry.getKey())) {
+                    // Existing deferred targets were verified in checkExisting; missing ones verify on first write.
+                    continue;
+                }
                 SinkLaneClaims.requireSelectedKey(node, entry.getKey(), entry.getValue(),
                         evidence.getOrDefault(entry.getKey(), TargetKeyConstraints.unknown()));
             }
         }
         delegate.init(context);
+    }
+
+    private static boolean defersVerifiedCreation(PreparesTargets targets, String stream) {
+        return targets != null && targets.supportsSelectedKeyVerification() && targets.defersCreation(stream);
     }
 
     static Map<String, TargetKeyConstraints> prepareConstraints(Context context, String node,
@@ -88,7 +96,7 @@ final class TargetPreparationStart implements ProcessorMetaSupplier {
     static Map<String, java.util.function.Consumer<TargetKeyConstraints>> checks(String node, Map<String, SinkTarget> streams) {
         var checks = new java.util.LinkedHashMap<String, java.util.function.Consumer<TargetKeyConstraints>>();
         streams.forEach((stream, target) -> {
-            if (target.explicitMatchFields()) {
+            if (target.uniqueMatchFields()) {
                 checks.put(stream, constraints -> SinkLaneClaims.requireSelectedKey(node, stream, target, constraints));
             }
         });

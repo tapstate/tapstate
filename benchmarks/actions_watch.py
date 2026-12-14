@@ -487,11 +487,9 @@ def prepare_test(output, repository, run_id, previous_id):
         earlier = test_report(repository, previous_id)
         if actions_health.timestamp(earlier["due_at"]) >= actions_health.timestamp(current["due_at"]):
             raise ValueError("The comparison report must come from an earlier run")
-        previous, _ = notifications.signals(earlier)
-    active, healthy = notifications.signals(current)
+        previous, _ = notifications.signals(earlier, include_legacy_gaps=True)
+    active, healthy = notifications.signals(current, include_legacy_gaps=True)
     notices, _ = notifications.changes(previous, active, healthy)
-    if not notices:
-        raise ValueError("The selected reports yield no notification for this test")
     details = f"https://github.com/{repository}/actions/runs/{run_id}/attempts/1"
     card = notifications.card(current, notices, details)
     output.mkdir(parents=True, exist_ok=True)

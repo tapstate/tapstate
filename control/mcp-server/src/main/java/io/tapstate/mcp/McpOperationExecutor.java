@@ -54,6 +54,11 @@ final class McpOperationExecutor {
             }
 
             @Override
+            public ControlResponse delete(String path, String expectedContentHash, Map<String, String> extraHeaders) {
+                return http.delete(target, credential, path, expectedContentHash, extraHeaders);
+            }
+
+            @Override
             public ControlResponse executeStorage(String operationId, Map<String, Object> arguments) {
                 return StorageControlClient.execute(http, target, credential, operationId, arguments);
             }

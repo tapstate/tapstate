@@ -465,4 +465,38 @@ class DslParserTest {
         assertThat(sync.matchFields()).containsExactly("12");
         assertThat(sync.matchFieldsByTable()).containsEntry("12", List.of("34"));
     }
+
+    @Test
+    void parsesOptionalCreateMatchIndexBooleanOnSyncElement() {
+        PipelineResource enabled = (PipelineResource) parser.parse("""
+                version: tapstate/v1
+                kind: pipeline
+                id: indexed_sync
+                source: orders
+                serve:
+                  from: orders
+                  sync:
+                    - source: warehouse
+                      match_fields: [customer_id]
+                      create_match_index: true
+                """);
+        io.tapstate.core.model.SyncElement sync =
+                ((ServeBlock.Inline) enabled.serve()).sync().getFirst();
+        assertThat(sync.createMatchIndex()).isTrue();
+        assertThat(sync.createsMatchIndex()).isTrue();
+
+        Throwable invalid = catchThrowable(() -> parser.parse("""
+                version: tapstate/v1
+                kind: pipeline
+                id: bad_flag
+                source: orders
+                serve:
+                  from: orders
+                  sync:
+                    - source: warehouse
+                      create_match_index: "yes"
+                """));
+        assertThat(invalid).isInstanceOf(DslException.class);
+        assertThat(((DslException) invalid).code()).isEqualTo(DslError.ILLEGAL_VALUE);
+    }
 }

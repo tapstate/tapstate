@@ -8,6 +8,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.mongodb.client.MongoClients;
 import com.mongodb.client.MongoCollection;
 import com.mongodb.client.MongoDatabase;
@@ -254,6 +255,221 @@ class MongoWorkloadGeneratorIT {
             assertEquals(TimeUnit.MILLISECONDS.toNanos(60), measured.scheduledWindowNanos());
             assertEquals(writes.size() / 0.06, measured.actualSubmittedEventsPerSecond(), 1e-9);
             assertEquals(acknowledgedAfterWindow, measured.acknowledgedAfterWindow());
+        });
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void pacedLiveBatchesShareRateSlotsAndKeepEachInputHistory(boolean union) throws Exception {
+        withSource(source -> {
+            String id = union ? "union.live.basic.standard" : "map.live.basic.standard";
+            var rowCounts = union ? Map.of("left", 40, "right", 40) : Map.of("records", 40);
+            var clock = new AtomicLong();
+            var scoredStart = new AtomicLong(-1);
+            var writes = new ArrayList<Long>();
+            var observed = observingPhases(source, () -> {}, () -> {
+                if (scoredStart.get() < 0) return;
+                writes.add(TimeUnit.NANOSECONDS.toMillis(clock.get() - scoredStart.get()));
+                clock.addAndGet(TimeUnit.MILLISECONDS.toNanos(writes.size() == 1 ? 48 : 4));
+            });
+            var generator = new MongoWorkloadGenerator(observed, WorkloadRecipe.fromCatalog(definition(id),
+                    rowCounts, null), id, 4, clock::get, clock::addAndGet);
+            generator.enablePacedBulkWrites();
+            var prepared = generator.prepare(generator.calibrateStringLengths());
+            var measured = prepared.inject(new LiveWindow(100, Duration.ofMillis(30), Duration.ofMillis(140)),
+                    new Mix(100, 0, 0), null, () -> scoredStart.set(clock.get())).measured();
+
+            assertTrue(measured.complete(), measured::toString);
+            for (var entry : measured.streams().entrySet()) {
+                var stream = entry.getValue();
+                int expected = union ? 7 : 14;
+                assertEquals(expected, stream.submittedOperations());
+                assertEquals(stream.acknowledged(), stream.observed());
+                assertEquals(expected, readHistory(source, entry.getKey(), stream).size());
+            }
+            assertEquals(union ? List.of(0L, 48L, 88L, 118L) : List.of(0L, 48L, 88L, 128L), writes);
+            assertEquals(4, measured.sourceRequestLatency().requests());
+            assertFalse(measured.acknowledgedAfterWindow());
+        });
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+            "copy.live.slow-target.large, 90, 740, 1",
+            "copy.live.slow-target.large, 90, 740, 32",
+            "copy.live.slow-target.large, 90, 740, 96",
+            "js.live.basic.standard, 100, 543, 1",
+            "js.live.basic.standard, 100, 543, 96",
+            "nest.live.basic.standard, 100, 370, 1",
+            "nest.live.basic.standard, 100, 370, 96"
+    })
+    void mixedLiveWindowsUnderDelayedAcknowledgements(String id, int rate, int delayMillis, int batchSize)
+            throws Exception {
+        withSource(source -> {
+            boolean nest = id.equals("nest.live.basic.standard");
+            String input = nest ? "children" : "records";
+            var rowCounts = nest ? Map.of("children", 320, "roots", 80) : Map.of("records", 120);
+            var clock = new AtomicLong();
+            var measuredWrites = new AtomicInteger();
+            var measuring = new AtomicBoolean();
+            var observed = observingPhases(source, () -> {}, () -> {
+                if (measuring.get()) {
+                    int millis = measuredWrites.incrementAndGet() == 1 ? delayMillis : 3;
+                    clock.addAndGet(TimeUnit.MILLISECONDS.toNanos(millis));
+                }
+            });
+            var generator = new MongoWorkloadGenerator(observed, WorkloadRecipe.fromCatalog(definition(id),
+                    rowCounts, null), id, batchSize, clock::get, clock::addAndGet);
+            if (batchSize > 1) generator.enablePacedBulkWrites();
+            var prepared = generator.prepare(generator.calibrateStringLengths());
+            var result = prepared.inject(new LiveWindow(rate, Duration.ofMillis(100), Duration.ofSeconds(10)),
+                    null, null, () -> measuring.set(true));
+            var window = result.measured();
+            var records = window.streams().get(input);
+            assertTrue(window.complete(), result::toString);
+            assertFalse(window.acknowledgedAfterWindow());
+            assertEquals(records.acknowledged(), records.observed());
+            assertEquals(records.observed().total(), readHistory(source, input, records).size());
+            if (batchSize == 96) {
+                assertEquals(records.planned(), records.observed());
+                assertEquals(rate, window.actualAcknowledgedEventsPerSecond());
+            } else {
+                assertTrue(window.actualAcknowledgedEventsPerSecond() < rate * 0.98, result::toString);
+            }
+            System.out.printf("%s, batch %d: %.2f acknowledgements/s, %d source requests%n",
+                    id, batchSize, window.actualAcknowledgedEventsPerSecond(), window.sourceRequestLatency().requests());
+        });
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+            "js.backlog.basic.standard, 100, 1, 45",
+            "js.backlog.basic.standard, 100, 32, 45",
+            "filter.backlog.basic.standard, 100, 1, 643",
+            "filter.backlog.basic.standard, 100, 96, 643",
+            "join.backlog.rekey.standard, 30, 1, 586",
+            "join.backlog.rekey.standard, 30, 32, 586",
+            "nest.backlog.basic.standard, 100, 1, 502",
+            "nest.backlog.basic.standard, 100, 96, 502"
+    })
+    void backlogBatchesOnlyAfterResume(String id, int rate, int batchSize, int delayMillis) throws Exception {
+        withSource(source -> {
+            boolean rekey = id.equals("join.backlog.rekey.standard");
+            String input = switch (id) {
+                case "join.backlog.rekey.standard" -> "facts";
+                case "nest.backlog.basic.standard" -> "children";
+                default -> "records";
+            };
+            var rowCounts = switch (input) {
+                case "facts" -> Map.of("facts", 200, "dimensions", 80);
+                case "children" -> Map.of("children", 320, "roots", 80);
+                default -> Map.of(input, 80);
+            };
+            var clock = new AtomicLong();
+            var measuring = new AtomicBoolean();
+            var initialWrites = new AtomicInteger();
+            var scoringWrites = new AtomicInteger();
+            var lastDispatch = new AtomicLong();
+            var observed = observingPhases(source, () -> {}, () -> {
+                if (measuring.get()) {
+                    lastDispatch.set(clock.get());
+                    int request = scoringWrites.incrementAndGet();
+                    boolean delayed = delayMillis == 45 ? request % 8 == 0 : request == 1;
+                    int millis = delayed ? delayMillis : 2;
+                    clock.addAndGet(TimeUnit.MILLISECONDS.toNanos(millis));
+                } else {
+                    initialWrites.incrementAndGet();
+                }
+            });
+            var generator = new MongoWorkloadGenerator(observed, WorkloadRecipe.fromCatalog(definition(id),
+                    rowCounts, null), id, batchSize, clock::get, clock::addAndGet);
+            if (batchSize > 1) generator.enablePacedBulkWrites();
+            var prepared = generator.prepare(generator.calibrateStringLengths());
+            initialWrites.set(0);
+            var resumedAt = new AtomicLong();
+            int scoringSeconds = rekey ? 2 : 1;
+            var result = prepared.pacedBacklog(new LiveWindow(rate, Duration.ofMillis(200), Duration.ofSeconds(scoringSeconds)),
+                    null, () -> {
+                        resumedAt.set(clock.get());
+                        measuring.set(true);
+                    });
+            var batch = result.batch();
+            var records = batch.streams().get(input);
+            assertTrue(batch.complete(), result::toString);
+            assertTrue(resumedAt.get() >= TimeUnit.MILLISECONDS.toNanos(200));
+            assertEquals(rekey ? 7 : 20, initialWrites.get());
+            assertTrue(lastDispatch.get() < resumedAt.get() + TimeUnit.SECONDS.toNanos(scoringSeconds));
+            assertEquals(records.acknowledged(), records.observed());
+            assertEquals(records.observed().total(), readHistory(source, input, records).size());
+            int scored = records.observed().total() - initialWrites.get();
+            double actualRate = (double) scored / scoringSeconds;
+            if (batchSize > 1) {
+                assertEquals(records.planned(), records.observed());
+                assertTrue(actualRate >= rate * 0.98, result::toString);
+                assertTrue(scoringWrites.get() < scored);
+            } else {
+                assertTrue(actualRate < rate * 0.98, result::toString);
+                assertEquals(scored, scoringWrites.get());
+            }
+            System.out.printf("%s, batch %d: %.2f acknowledgements/s after resume, %d seed writes%n",
+                    id, batchSize, actualRate, initialWrites.get());
+        });
+    }
+
+    @Test
+    void pacedBacklogTraceSeparatesResumeFromBulkPreparation() throws Exception {
+        String property = "tapstate.benchmarks.cdc-pacing-trace";
+        String previous = System.setProperty(property, "true");
+        try {
+            withSource(source -> {
+                String id = "js.backlog.basic.standard";
+                var clock = new AtomicLong();
+                var generator = new MongoWorkloadGenerator(source, WorkloadRecipe.fromCatalog(definition(id),
+                        Map.of("records", 80), null), id, 32, clock::get, clock::addAndGet);
+                generator.enablePacedBulkWrites();
+                var prepared = generator.prepare(generator.calibrateStringLengths());
+                long resumeNanos = TimeUnit.MILLISECONDS.toNanos(100);
+                var result = prepared.pacedBacklog(new LiveWindow(100, Duration.ofMillis(20), Duration.ofMillis(100)),
+                        null, () -> clock.addAndGet(resumeNanos));
+                assertTrue(result.batch().complete(), result::toString);
+                var trace = new ObjectMapper().valueToTree(generator.pacingTrace().getFirst());
+                var scoring = trace.path("seconds").get(1);
+                assertEquals(resumeNanos, scoring.path("resume_nanos").longValue());
+                assertEquals(0L, scoring.path("preparation_nanos").longValue());
+            });
+        } finally {
+            if (previous == null) System.clearProperty(property);
+            else System.setProperty(property, previous);
+        }
+    }
+
+    @Test
+    void pacedLiveBulkStopsBetweenMixedRequestsAtTheWarmupCutoff() throws Exception {
+        withSource(source -> {
+            String id = "map.live.basic.standard";
+            var clock = new AtomicLong();
+            var writes = new AtomicInteger();
+            var observed = observingPhases(source, () -> {}, () -> {
+                if (writes.incrementAndGet() == 1) clock.addAndGet(TimeUnit.MILLISECONDS.toNanos(30));
+            });
+            var generator = new MongoWorkloadGenerator(observed, WorkloadRecipe.fromCatalog(definition(id),
+                    Map.of("records", 20), null), id, 32, clock::get, clock::addAndGet);
+            generator.enablePacedBulkWrites();
+            var prepared = generator.prepare(generator.calibrateStringLengths());
+            var result = prepared.inject(new LiveWindow(100, Duration.ofMillis(20), Duration.ofMillis(20)),
+                    new Mix(50, 50, 0), null, () -> {});
+
+            assertTrue(result.warmup().complete(), result::toString);
+            assertTrue(result.warmup().acknowledgedAfterWindow());
+            assertTrue(result.measured().complete(), result::toString);
+            var warm = result.warmup().streams().get("records");
+            var scored = result.measured().streams().get("records");
+            assertEquals(new Operations(1, 0, 0), warm.observed());
+            assertEquals(new Operations(1, 1, 0), scored.observed());
+            var warmHistory = readHistory(source, "records", warm);
+            var scoredHistory = readHistory(source, "records", scored);
+            assertNotEquals(warmHistory.getFirst().getDocumentKey(), scoredHistory.getFirst().getDocumentKey());
+            assertEquals(scoredHistory.getFirst().getDocumentKey(), scoredHistory.getLast().getDocumentKey());
         });
     }
 
