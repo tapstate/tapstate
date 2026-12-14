@@ -333,10 +333,15 @@ final class PartitionableCluster implements AutoCloseable {
      * come back on its own, so a case that wants to see it rejoin has to restart it.
      */
     void restart(String nodeId) {
+        restart(nodeId, null);
+    }
+
+    void restart(String nodeId, ProcessKeyAttempts attempts) {
         String known = requireKnown(nodeId);
         servers.get(known).close();
-        RealProcessServer replacement =
-                prepared ? RealProcessServer.startPrepared(storeUri, "0.0.0.0", launchArguments.get(known))
+        RealProcessServer replacement = attempts != null
+                ? attempts.replacement(storeUri, launchArguments.get(known))
+                : prepared ? RealProcessServer.startPrepared(storeUri, "0.0.0.0", launchArguments.get(known))
                         : RealProcessServer.start(storeUri, "0.0.0.0", launchArguments.get(known));
         servers.put(known, replacement);
         remember(known, replacement);
