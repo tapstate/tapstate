@@ -718,7 +718,7 @@
       "version": 2
     },
     "nest.live.player360.step@1": {
-      "definition_sha256": "b98b5df83877caaf84ea2c87506f64d0b8b0a0ace6193dcf1e282088aee8a055",
+      "definition_sha256": "d93de031f34e7b6c71afa791a3326fa951da1e01879934b87e9a3ad9c9c87b42",
       "load": {
         "backlog_events": 6000,
         "measurement_seconds": 70,

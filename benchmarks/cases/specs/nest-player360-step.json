@@ -63,7 +63,7 @@
       "probe_p99_seconds": 2,
       "probe_grace_seconds": 2,
       "backlog_growth_seconds_of_input": 2,
-      "rule": "A step is held when the p99 of its scored probes, with unobserved probes counted as unbounded, is at most two seconds and the unconfirmed source backlog grows by at most two seconds of offered input over the scored window."
+      "rule": "A step is held when the source commits at least 98% of the offered rate, the p99 of its scored probes, with unobserved probes counted as unbounded, is at most two seconds and the unconfirmed source backlog grows by at most two seconds of offered input over the scored window."
     },
     "probes": {
       "events_per_second": 10,

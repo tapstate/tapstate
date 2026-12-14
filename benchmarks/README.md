@@ -235,7 +235,8 @@ moved or deleted child; run it by exact ID until that is fixed. Players and cont
 come from PostgreSQL and bets from MySQL. A filter drops soft-deleted contacts, a
 map removes `deleted_at`, and a Nest embeds the contacts as an array and rolls the
 bets up into a count, a sum and the latest game. Both embeds track key changes.
-The formal recipe seeds 2,000 players with three contacts and ten bets each.
+The formal recipe seeds 2,000 players with three contacts each and
+20,000 bets spread over random players, ten per player on average.
 
 The mix covers bet inserts, late bets, amount updates, deletes and moves,
 player updates, contact inserts, soft deletes and undeletes, moves and primary
@@ -248,9 +249,10 @@ progress; it does not prove that every earlier change was applied, which the
 readback checks instead.
 
 The ladder offers 25, 50, 100 and 200 mutations per second for 70 seconds each
-and scores the last 60 seconds. A step is held when the combined probe p99 is at
-most two seconds, with unobserved probes ranked above every observed one, and
-the unconfirmed backlog grows by at most two seconds of offered input. The
+and scores the last 60 seconds. A step is held when the source commits at least 98%
+of the offered rate, the combined probe p99 is at most two seconds, with
+unobserved probes ranked above every observed one, and the unconfirmed backlog
+grows by at most two seconds of offered input. The
 ladder stops after the first step that is not held and records
 `max_held_events_per_second`. After the backlog drains, 6,000 mutations are
 submitted at up to 1,000 per second. The burst completes when every committed

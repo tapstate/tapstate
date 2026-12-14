@@ -219,10 +219,10 @@ final class Player360Benchmark {
             boolean driven = Boolean.TRUE.equals(outcome.get("pressure_within_tolerance"));
             outcome.put("held", driven && latencyHeld && backlogHeld);
             results.add(outcome);
+            if (results.size() == 1) recordFloorLatency(evidence, step, latency, driven);
             if (formal && !driven) {
                 throw new BenchmarkRunIT.Unverified("Source pressure did not reach 98% of the step rate " + rate);
             }
-            if (results.size() == 1) recordFloorLatency(evidence, step, latency, driven);
             if (!driven || !latencyHeld || !backlogHeld) break;
             maxHeld = rate;
         }
@@ -681,11 +681,13 @@ final class Player360Benchmark {
                                 Filters.in("_id", NAME_PROBE, BET_PROBE)))) {
                             probes.observe(doc, System.nanoTime());
                         }
+                    } catch (RuntimeException transientRead) {
+                        // The change stream remains the primary observer; a failed poll is retried.
+                    }
+                    try {
                         Await.pauseBeforeNextPoll(Duration.ofMillis(100));
                     } catch (InterruptedException interrupted) {
                         return;
-                    } catch (RuntimeException transientRead) {
-                        // The change stream remains the primary observer; a failed poll is retried.
                     }
                 }
             });
@@ -897,6 +899,18 @@ final class Player360Benchmark {
         return result;
     }
 
+    /** An integral id widened to long; any other value is kept as is so it compares unequal instead of truncating. */
+    private static Object exactId(Object value) {
+        return value instanceof Integer || value instanceof Long || value instanceof Short ? ((Number) value).longValue() : value;
+    }
+
+    /** The key as an int when it is an integral number in range, otherwise null so it is reported, not truncated. */
+    private static Integer exactInt(Object key) {
+        if (!(key instanceof Integer || key instanceof Long || key instanceof Short)) return null;
+        long value = ((Number) key).longValue();
+        return value >= Integer.MIN_VALUE && value <= Integer.MAX_VALUE ? (int) value : null;
+    }
+
     private static Map<String, Object> compare(MongoCollection<Document> target, Map<Integer, Expected> expected) {
         var bad = new TreeMap<String, Integer>();
         var samples = new ArrayList<String>();
@@ -905,7 +919,12 @@ final class Player360Benchmark {
             while (cursor.hasNext()) {
                 var doc = cursor.next();
                 Object key = doc.containsKey("id") ? doc.get("id") : doc.get("_id");
-                int id = ((Number) key).intValue();
+                Integer exact = exactInt(key);
+                if (exact == null) {
+                    count(bad, samples, "document_key", -1, String.valueOf(key));
+                    continue;
+                }
+                int id = exact;
                 if (!seen.add(id)) {
                     count(bad, samples, "duplicate_document", id);
                     continue;
@@ -921,8 +940,8 @@ final class Player360Benchmark {
                 var got = new HashSet<List<Object>>();
                 for (var contact : doc.getList("contacts", Document.class, List.of())) {
                     if (contact.containsKey("deleted_at")) count(bad, samples, "contact_field", id, "deleted_at");
-                    var member = List.<Object>of(((Number) contact.get("id")).longValue(),
-                            ((Number) contact.get("player_id")).longValue(), contact.getString("kind"),
+                    var member = List.<Object>of(exactId(contact.get("id")),
+                            exactId(contact.get("player_id")), contact.getString("kind"),
                             contact.getString("value"));
                     if (!got.add(member)) count(bad, samples, "duplicate_contact", id, member.toString());
                 }
