@@ -20,6 +20,10 @@ final class AssistantWizardJson {
     private static final String TABLE = "table";
     private static final String PRIMARY_KEY = "primaryKey";
     private static final String TRANSFORMS = "transforms";
+    private static final String ROOT_TRANSFORMS = "root.transforms";
+    private static final String RELATIONS = "relations";
+    private static final String CHILDREN = "children";
+    private static final String CHILDREN_SUFFIX = ".children";
     private static final String PRE_TRANSFORMS = "preTransforms";
     private static final String FLATTEN = "flatten";
     private static final String SUB_ARRAY = "sub_array";
@@ -56,7 +60,7 @@ final class AssistantWizardJson {
     private static final String CREATE_MATCH_INDEX_SNAKE = "create_match_index";
     private AssistantWizardJson() { }
     static void validateViewShape(Map<String, Object> view) {
-        requireList(view, "relations", "relations");
+        requireList(view, RELATIONS, RELATIONS);
         requireList(view, TRANSFORMS, TRANSFORMS);
         validateDestinationOnFullLoad(view);
         validateDestinationMatchFields(view);
@@ -65,8 +69,8 @@ final class AssistantWizardJson {
         Map<String, Object> root = requireObject(view.get("root"), "root");
         requireList(root, "keys", "root.keys");
         requireList(root, "columns", "root.columns");
-        validateTransforms(requireList(root, TRANSFORMS, "root.transforms"), "root.transforms");
-        validateRelations(requireList(view, "relations", "relations"), "relations", 0, new int[1]);
+        validateTransforms(requireList(root, TRANSFORMS, ROOT_TRANSFORMS), ROOT_TRANSFORMS);
+        validateRelations(requireList(view, RELATIONS, RELATIONS), RELATIONS, 0, new int[1]);
         validateTransforms(requireList(view, TRANSFORMS, TRANSFORMS), TRANSFORMS);
     }
 
@@ -184,8 +188,8 @@ final class AssistantWizardJson {
             if (relation.containsKey(CONDITIONS)) requireList(relation, CONDITIONS, itemPath + "." + CONDITIONS);
             validateTransforms(requireList(relation, TRANSFORMS, itemPath + "." + TRANSFORMS),
                     itemPath + "." + TRANSFORMS);
-            validateRelations(requireList(relation, "children", itemPath + ".children"),
-                    itemPath + ".children", depth + 1, count);
+            validateRelations(requireList(relation, CHILDREN, itemPath + CHILDREN_SUFFIX),
+                    itemPath + CHILDREN_SUFFIX, depth + 1, count);
         }
     }
     private static void validateTransforms(List<?> transforms, String path) {
@@ -196,12 +200,11 @@ final class AssistantWizardJson {
                 Map<String, Object> config = requireObject(transform.get(CONFIG), itemPath + "." + CONFIG);
                 requireList(requireObject(config.get(UNION), itemPath + "." + CONFIG + "." + UNION),
                         "from", itemPath + "." + CONFIG + "." + UNION + ".from");
-                continue;
+            } else if ("map".equals(transform.get("type"))) {
+                Map<String, Object> config = requireObject(transform.get(CONFIG), itemPath + "." + CONFIG);
+                Map<String, Object> map = requireObject(config.get("map"), itemPath + "." + CONFIG + ".map");
+                requireList(map, FIELDS, itemPath + "." + CONFIG + ".map." + FIELDS);
             }
-            if (!"map".equals(transform.get("type"))) continue;
-            Map<String, Object> config = requireObject(transform.get(CONFIG), itemPath + "." + CONFIG);
-            Map<String, Object> map = requireObject(config.get("map"), itemPath + "." + CONFIG + ".map");
-            requireList(map, FIELDS, itemPath + "." + CONFIG + ".map." + FIELDS);
         }
     }
     private static List<?> requireList(Map<String, Object> value, String field, String path) {
@@ -227,7 +230,7 @@ final class AssistantWizardJson {
                 PRIMARY_KEY, String.join(", ", list(root.get("key")).stream().map(Object::toString).toList()),
                 "rowCount", "", "columns", List.of(), TRANSFORMS, readTransforms(root.get(PRE_TRANSFORMS))));
         List<Map<String, Object>> rows = list(wire.get("related")).stream().map(AssistantWizardJson::object).toList();
-        value.put("relations", readRelated(rows, rootId(root), text(root.get(TABLE)), 0, includeFallbacks));
+        value.put(RELATIONS, readRelated(rows, rootId(root), text(root.get(TABLE)), 0, includeFallbacks));
         value.put(TRANSFORMS, readTransforms(wire.get(TRANSFORMS)));
         value.put("destinationSourceId", text(config.get(SOURCE_ID)));
         value.put("destinationTable", text(config.get(TABLE)));
@@ -309,7 +312,7 @@ final class AssistantWizardJson {
                 node.put(TRACK_KEY_CHANGES, trackKeyChanges);
             }
             node.put(TRANSFORMS, readTransforms(row.get(PRE_TRANSFORMS)));
-            node.put("children", readRelated(rows, text(row.get("id")), text(row.get(TABLE)) + " · " + row.get("id"),
+            node.put(CHILDREN, readRelated(rows, text(row.get("id")), text(row.get(TABLE)) + " · " + row.get("id"),
                     depth + 1, includeFallbacks));
             result.add(node);
         }
@@ -335,7 +338,7 @@ final class AssistantWizardJson {
         String rootId = rootId(oldRoot);
         List<Map<String, Object>> related = new ArrayList<>();
         HashSet<String> clearedArrayKeyIds = new HashSet<>();
-        writeRelated(list(view.get("relations")), rootId, "relations", related, clearedArrayKeyIds, 0);
+        writeRelated(list(view.get(RELATIONS)), rootId, RELATIONS, related, clearedArrayKeyIds, 0);
         retainUnmodeledRelationFields(original, related, clearedArrayKeyIds);
         Map<String, Object> oldOutput = object(original.get(OUTPUT));
         Map<String, Object> output = new LinkedHashMap<>(object(oldOutput.get(CONFIG)));
@@ -351,7 +354,7 @@ final class AssistantWizardJson {
         writeDestinationCreateMatchIndex(view, output);
         var nextRoot = Map.<String, Object>of("id", rootId, SOURCE_ID, text(root.get(SOURCE)),
                 TABLE, text(root.get(TABLE)), "key", list(root.get("keys")),
-                PRE_TRANSFORMS, writeTransforms(root.get(TRANSFORMS), "root.transforms"));
+                PRE_TRANSFORMS, writeTransforms(root.get(TRANSFORMS), ROOT_TRANSFORMS));
         var candidate = new LinkedHashMap<>(Map.<String, Object>of("root", nextRoot, "related", related,
                 TRANSFORMS, writeTransforms(view.get(TRANSFORMS), TRANSFORMS),
                 OUTPUT, Map.of("kind", oldOutput.getOrDefault("kind", "atlas"), CONFIG, output)));
@@ -483,7 +486,7 @@ final class AssistantWizardJson {
         row.put(RELATION, relation(node, type));
         row.put(PRE_TRANSFORMS, writeTransforms(node.get(TRANSFORMS), path + "." + TRANSFORMS));
         rows.add(row);
-        writeRelated(list(node.get("children")), id, path + ".children", rows, clearedArrayKeyIds, depth + 1);
+        writeRelated(list(node.get(CHILDREN)), id, path + CHILDREN_SUFFIX, rows, clearedArrayKeyIds, depth + 1);
     }
     private static Map<String, Object> relation(Map<String, Object> node, String type) {
         String shape = relationShape(type);

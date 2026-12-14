@@ -365,14 +365,16 @@ class OnPremAiProviderSettingsIT {
         assertThat(result.containsKey("candidateWizard")).isFalse();
         var diagnostics = (List<?>) ((Map<?, ?>) result.get("validation")).get("diagnostics");
         assertThat(diagnostics).hasSize(2);
-        var first = (Map<?, ?>) diagnostics.getFirst();
-        assertThat(first.get("code")).isEqualTo(ControlError.AI_INVALID_PROPOSAL.code());
-        assertThat(first.get("params")).isEqualTo(Map.of());
-        var second = (Map<?, ?>) diagnostics.get(1);
-        assertThat(second.get("code")).isEqualTo(ControlError.MALFORMED_REQUEST.code());
-        assertThat(second.get("params")).isEqualTo(Map.of("reason", reason));
-        assertThat(second.get("path")).isEqualTo(path);
-        assertThat(second.get("reasonId")).isEqualTo(reasonId);
+        var first = new java.util.LinkedHashMap<Object, Object>((Map<?, ?>) diagnostics.getFirst());
+        assertThat(first)
+                .containsEntry("code", ControlError.AI_INVALID_PROPOSAL.code())
+                .containsEntry("params", Map.of());
+        var second = new java.util.LinkedHashMap<Object, Object>((Map<?, ?>) diagnostics.get(1));
+        assertThat(second)
+                .containsEntry("code", ControlError.MALFORMED_REQUEST.code())
+                .containsEntry("params", Map.of("reason", reason))
+                .containsEntry("path", path)
+                .containsEntry("reasonId", reasonId);
         assertThat(String.valueOf(second.get("message"))).contains(reason);
         assertThat(body).doesNotContain("private-policy-value", "private-field-value");
     }

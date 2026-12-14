@@ -13,7 +13,8 @@ public record ManagedAiProvider(AiProviderSettings settings, AiProviderClient cl
     public static final int DEFAULT_MAX_COMPLETION_TOKENS = 12288;
     public static final int MIN_MAX_COMPLETION_TOKENS = 1024;
     public static final int MAX_MAX_COMPLETION_TOKENS = 32768;
-    private static final Set<String> VALID_REASONING_EFFORTS = Set.of("none", "low", "medium", "high", "xhigh", "max");
+    private static final Set<String> VALID_REASONING_EFFORTS = Set.of(
+            "none", "low", DEFAULT_REASONING_EFFORT, "high", "xhigh", "max");
 
     @FunctionalInterface
     public interface Signer {

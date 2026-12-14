@@ -42,6 +42,7 @@ public final class PipelineDraftCompiler {
 
     /** Reads a relation's rollup fields under the same rules as a written nest embed's. */
     private static final DslParser ROLLUP_READER = new DslParser();
+    private static final String TRANSFORM_FILTER = "filter";
     private static final String TRANSFORM_UNION = "union";
     private static final String TRANSFORM_AGGREGATE = "aggregate";
     private static final String FIELD_SOURCE_ID = "sourceId";
@@ -49,6 +50,10 @@ public final class PipelineDraftCompiler {
     private static final String FIELD_SOURCE = "source";
     private static final String FIELD_TABLE = "table";
     private static final String FIELD_DESTINATION_TABLE = "destinationTable";
+    private static final String PATH_RELATIONS = "relations";
+    private static final String DUPLICATE_WIZARD_ID_PREFIX = "duplicate wizard id: ";
+    private static final String UNION_INVALID_REFERENCE_MESSAGE =
+            "wizard union input must be a source-qualified table reference";
     private static final int MAX_GRAPH_NODES = 512;
     private static final int MAX_GRAPH_EDGES = 2048;
     private static final int MAX_GRAPH_DEPTH = 128;
@@ -116,7 +121,7 @@ public final class PipelineDraftCompiler {
         WizardInput selected = null;
         for (var input : wizardInputs(wizard)) {
             if (input.id().equals(relationId)) {
-                if (selected != null) throw new IllegalArgumentException("duplicate wizard id: " + relationId);
+                if (selected != null) throw new IllegalArgumentException(DUPLICATE_WIZARD_ID_PREFIX + relationId);
                 selected = input;
             }
             if (input.source() != null && !input.source().isBlank()) {
@@ -213,9 +218,9 @@ public final class PipelineDraftCompiler {
         LinkedHashSet<String> unionSources = new LinkedHashSet<>();
         for (var input : wizardInputs(wizard)) {
             String sourceId = requiredWizardText(input.source(), "related source",
-                    "relations", "missing-relation-source", "relation source must be non-blank");
+                    PATH_RELATIONS, "missing-relation-source", "relation source must be non-blank");
             String table = requiredWizardText(input.table(), "related table",
-                    "relations", "missing-relation-table", "relation table must be non-blank");
+                    PATH_RELATIONS, "missing-relation-table", "relation table must be non-blank");
             inputSources.put(input.id(), sourceId);
             currentInputs.add(sourceId + "." + table);
             addUnionSources(input.transforms(), unionSources);
@@ -252,7 +257,7 @@ public final class PipelineDraftCompiler {
         for (PipelineDraft.Related related : wizard.related()) {
             if (!related.parentId().equals(root.id()) && !containsRelated(wizard.related(), related.parentId())) {
                 throw new WizardFailure("related table parent does not exist: " + related.parentId(),
-                        "relations", "missing-relation-parent", "related table parent does not exist");
+                        PATH_RELATIONS, "missing-relation-parent", "related table parent does not exist");
             }
             branches.children().computeIfAbsent(related.parentId(), ignored -> new ArrayList<>()).add(related);
             branches.outputAliases().put(related.id(), compileBranch(related.id(),
@@ -273,7 +278,7 @@ public final class PipelineDraftCompiler {
             throw new WizardFailure("wizard root requires a document key when relations exist",
                     "root.keys", "missing-root-key", "wizard root requires a non-empty keys list when relations exist");
         }
-        List<Embed> embeds = embedsFor(root.id(), branches.children(), "relations");
+        List<Embed> embeds = embedsFor(root.id(), branches.children(), PATH_RELATIONS);
         String nestId = draft.pipelineId() + "__nest";
         TransformBody.Nest nest = new TransformBody.Nest(null, null,
                 new NestRoot(root.id(), root.key(), null, null, embeds));
@@ -321,7 +326,7 @@ public final class PipelineDraftCompiler {
             if (isNoOpMap(transform)) {
                 continue;
             }
-            if (!"map".equals(transform.type()) && !"filter".equals(transform.type())) {
+            if (!"map".equals(transform.type()) && !TRANSFORM_FILTER.equals(transform.type())) {
                 return false;
             }
         }
@@ -337,7 +342,7 @@ public final class PipelineDraftCompiler {
     private static ServeBlock compileWizardOutput(PipelineDraft.Output output, String from, String inputTable) {
         if (output == null) {
             throw new WizardFailure("wizard output is required for publication",
-                    "destinationTable", "missing-destination",
+                    FIELD_DESTINATION_TABLE, "missing-destination",
                     "destination requires destinationSourceId and destinationTable");
         }
         if (!"atlas".equals(output.kind()) && !FIELD_SOURCE.equals(output.kind())) {
@@ -348,7 +353,7 @@ public final class PipelineDraftCompiler {
         String destinationTable = firstText(output.config(), FIELD_TABLE, FIELD_DESTINATION_TABLE);
         if (destinationId == null || destinationTable == null) {
             throw new WizardFailure("wizard output requires sourceId and table",
-                    destinationId == null ? "destinationSourceId" : "destinationTable", "missing-destination",
+                    destinationId == null ? "destinationSourceId" : FIELD_DESTINATION_TABLE, "missing-destination",
                     "destination requires destinationSourceId and destinationTable");
         }
         String syncId = wizardSyncId(output.config());
@@ -462,26 +467,26 @@ public final class PipelineDraftCompiler {
     private static void validateWizardIds(PipelineDraft.Root root, List<PipelineDraft.Related> related) {
         if (related.size() > MAX_WIZARD_RELATIONS) {
             throw new WizardFailure("wizard exceeds the maximum related-table count of "
-                    + MAX_WIZARD_RELATIONS, "relations", "too-many-relations",
+                    + MAX_WIZARD_RELATIONS, PATH_RELATIONS, "too-many-relations",
                     "wizard exceeds the maximum related-table count");
         }
         Set<String> ids = new HashSet<>();
         Map<String, PipelineDraft.Related> byId = new LinkedHashMap<>();
         if (!ids.add(root.id())) {
-            throw new WizardFailure("duplicate wizard id: " + root.id(),
-                    "relations", "duplicate-relation-id",
+            throw new WizardFailure(DUPLICATE_WIZARD_ID_PREFIX + root.id(),
+                    PATH_RELATIONS, "duplicate-relation-id",
                     "relation id must be unique across root and all relations");
         }
         for (PipelineDraft.Related child : related) {
             if (!ids.add(child.id())) {
-                throw new WizardFailure("duplicate wizard id: " + child.id(),
-                        "relations", "duplicate-relation-id",
+                throw new WizardFailure(DUPLICATE_WIZARD_ID_PREFIX + child.id(),
+                        PATH_RELATIONS, "duplicate-relation-id",
                         "relation id must be unique across root and all relations");
             }
             byId.put(child.id(), child);
             if (child.id().equals(child.parentId())) {
                 throw new WizardFailure("wizard relation cannot point to itself: " + child.id(),
-                        "relations", "self-parent-relation", "wizard relation cannot point to itself");
+                        PATH_RELATIONS, "self-parent-relation", "wizard relation cannot point to itself");
             }
         }
         for (PipelineDraft.Related child : related) {
@@ -490,18 +495,18 @@ public final class PipelineDraftCompiler {
             while (!parent.equals(root.id())) {
                 if (!seen.add(parent)) {
                     throw new WizardFailure("wizard related table cycle at: " + child.id(),
-                            "relations", "relation-cycle", "wizard related tables form a cycle");
+                            PATH_RELATIONS, "relation-cycle", "wizard related tables form a cycle");
                 }
                 if (seen.size() > MAX_WIZARD_RELATION_DEPTH) {
                     throw new WizardFailure("wizard relation depth exceeds "
                             + MAX_WIZARD_RELATION_DEPTH + " at: " + child.id(),
-                            "relations", "relation-depth-exceeded",
+                            PATH_RELATIONS, "relation-depth-exceeded",
                             "wizard relation nesting depth exceeded");
                 }
                 PipelineDraft.Related parentNode = byId.get(parent);
                 if (parentNode == null) {
                     throw new WizardFailure("related table parent does not exist: " + parent,
-                            "relations", "missing-relation-parent", "related table parent does not exist");
+                            PATH_RELATIONS, "missing-relation-parent", "related table parent does not exist");
                 }
                 parent = parentNode.parentId();
             }
@@ -547,89 +552,104 @@ public final class PipelineDraftCompiler {
         List<Embed> result = new ArrayList<>();
         List<PipelineDraft.Related> directChildren = children.getOrDefault(parentId, List.of());
         for (int index = 0; index < directChildren.size(); index++) {
-            PipelineDraft.Related related = directChildren.get(index);
-            String relationPath = parentPath + "[" + index + "]";
-            PipelineDraft.Relation relation = related.relation();
-            if (relation.shape().holdsRows() && relation.arrayKey().isEmpty() && relation.key().isEmpty()) {
-                throw new WizardFailure(shapeName(relation) + " relation requires an array key",
-                        relationPath + ".primaryKey", "missing-array-key",
-                        "sub_array and sub_rollup relations require a non-empty primaryKey");
-            }
-            if (!relation.shape().hasPath() && relation.path() != null
-                    && !relation.path().isBlank()) {
-                throw new WizardFailure(shapeName(relation) + " relation must not have a target path",
-                        relationPath + ".targetField", "forbidden-target-field",
-                        "flatten and sub_rollup relations must not set targetField");
-            }
-            if (relation.shape().hasPath() && (relation.path() == null || relation.path().isBlank())) {
-                throw new WizardFailure("object and array relations require a target path",
-                        relationPath + ".targetField", "missing-target-field",
-                        "object and array relations require a non-blank targetField");
-            }
-            if (relation.shape() == PipelineDraft.Shape.ROLLUP && relation.rollup() == null) {
-                throw new WizardFailure("rollup relation requires at least one rollup field",
-                        relationPath, "missing-rollup-fields",
-                        "rollup relation requires at least one rollup field");
-            }
-            if (relation.on().isEmpty()) {
-                throw new WizardFailure("relation requires at least one association condition",
-                        relationPath + ".conditions", "missing-relation-conditions",
-                        "relation requires at least one association condition");
-            }
-            for (int pairIndex = 0; pairIndex < relation.on().size(); pairIndex++) {
-                PipelineDraft.FieldPair pair = relation.on().get(pairIndex);
-                requiredWizardText(pair.childField(), "related child field",
-                        relationPath + ".conditions[" + pairIndex + "].childKey", "missing-condition-child-key",
-                        "relation condition requires a non-blank childKey");
-                requiredWizardText(pair.parentField(), "related parent field",
-                        relationPath + ".conditions[" + pairIndex + "].parentKey", "missing-condition-parent-key",
-                        "relation condition requires a non-blank parentKey");
-            }
-            Map<String, String> on = new LinkedHashMap<>();
-            for (PipelineDraft.FieldPair pair : relation.on()) {
-                if (on.putIfAbsent(pair.childField(), pair.parentField()) != null) {
-                    throw new WizardFailure(
-                            "related association contains duplicate child field: " + pair.childField(),
-                            relationPath + ".conditions", "duplicate-condition-child-key",
-                            "relation conditions contain a duplicate childKey");
-                }
-            }
-            if (relation.orOn() != null) {
-                for (Map<String, String> alternative : relation.orOn()) {
-                    if (alternative.isEmpty()) {
-                        throw new WizardFailure("relation alternative requires at least one association condition",
-                                relationPath + ".fallbackGroups", "missing-fallback-condition",
-                                "relation fallback alternative requires at least one condition");
-                    }
-                    alternative.forEach((child, parent) -> {
-                        requiredWizardText(child, "alternative child field",
-                                relationPath + ".fallbackGroups", "missing-fallback-child-key",
-                                "relation fallback condition requires a non-blank childKey");
-                        requiredWizardText(parent, "alternative parent field",
-                                relationPath + ".fallbackGroups", "missing-fallback-parent-key",
-                                "relation fallback condition requires a non-blank parentKey");
-                    });
-                }
-            }
-            List<String> key = relation.key().isEmpty() ? null : relation.key();
-            List<String> arrayKey = relation.shape().holdsRows() && !relation.arrayKey().isEmpty()
-                    ? relation.arrayKey() : null;
-            EmbedAs shape = switch (relation.shape()) {
-                case FLAT -> EmbedAs.FLAT;
-                case OBJECT -> EmbedAs.OBJECT;
-                case ARRAY -> EmbedAs.ARRAY;
-                case ROLLUP -> EmbedAs.ROLLUP;
-            };
-            Map<String, RollupField> rollup = relation.rollup() == null ? null
-                    : ROLLUP_READER.rollupFieldsFromTree(relation.rollup(),
-                            "wizard.related[" + related.id() + "].relation");
-            result.add(new Embed(related.id(), on,
-                    shape,
-                    relation.shape().hasPath() ? relation.path() : null,
-                    key, arrayKey, null, relation.tracksKeyChanges() ? Boolean.TRUE : relation.trackKeyChanges(),
-                    embedsFor(related.id(), children, relationPath + ".children"), rollup, relation.orOn()));
+            result.add(compileEmbed(directChildren.get(index), parentPath + "[" + index + "]", children));
         }
         return result;
+    }
+
+    private static Embed compileEmbed(PipelineDraft.Related related, String relationPath,
+            Map<String, List<PipelineDraft.Related>> children) {
+        PipelineDraft.Relation relation = related.relation();
+        validateRelationShape(relation, relationPath);
+        Map<String, String> on = compileRelationConditions(relation, relationPath);
+        validateFallbackConditions(relation, relationPath);
+        List<String> key = relation.key().isEmpty() ? null : relation.key();
+        List<String> arrayKey = relation.shape().holdsRows() && !relation.arrayKey().isEmpty()
+                ? relation.arrayKey() : null;
+        Map<String, RollupField> rollup = relation.rollup() == null ? null
+                : ROLLUP_READER.rollupFieldsFromTree(relation.rollup(),
+                        "wizard.related[" + related.id() + "].relation");
+        return new Embed(related.id(), on, embedShape(relation.shape()),
+                relation.shape().hasPath() ? relation.path() : null,
+                key, arrayKey, null, relation.tracksKeyChanges() ? Boolean.TRUE : relation.trackKeyChanges(),
+                embedsFor(related.id(), children, relationPath + ".children"), rollup, relation.orOn());
+    }
+
+    private static void validateRelationShape(PipelineDraft.Relation relation, String relationPath) {
+        if (relation.shape().holdsRows() && relation.arrayKey().isEmpty() && relation.key().isEmpty()) {
+            throw new WizardFailure(shapeName(relation) + " relation requires an array key",
+                    relationPath + ".primaryKey", "missing-array-key",
+                    "sub_array and sub_rollup relations require a non-empty primaryKey");
+        }
+        if (!relation.shape().hasPath() && relation.path() != null && !relation.path().isBlank()) {
+            throw new WizardFailure(shapeName(relation) + " relation must not have a target path",
+                    relationPath + ".targetField", "forbidden-target-field",
+                    "flatten and sub_rollup relations must not set targetField");
+        }
+        if (relation.shape().hasPath() && (relation.path() == null || relation.path().isBlank())) {
+            throw new WizardFailure("object and array relations require a target path",
+                    relationPath + ".targetField", "missing-target-field",
+                    "object and array relations require a non-blank targetField");
+        }
+        if (relation.shape() == PipelineDraft.Shape.ROLLUP && relation.rollup() == null) {
+            throw new WizardFailure("rollup relation requires at least one rollup field",
+                    relationPath, "missing-rollup-fields",
+                    "rollup relation requires at least one rollup field");
+        }
+    }
+
+    private static Map<String, String> compileRelationConditions(PipelineDraft.Relation relation, String relationPath) {
+        if (relation.on().isEmpty()) {
+            throw new WizardFailure("relation requires at least one association condition",
+                    relationPath + ".conditions", "missing-relation-conditions",
+                    "relation requires at least one association condition");
+        }
+        Map<String, String> on = new LinkedHashMap<>();
+        for (int pairIndex = 0; pairIndex < relation.on().size(); pairIndex++) {
+            PipelineDraft.FieldPair pair = relation.on().get(pairIndex);
+            requiredWizardText(pair.childField(), "related child field",
+                    relationPath + ".conditions[" + pairIndex + "].childKey", "missing-condition-child-key",
+                    "relation condition requires a non-blank childKey");
+            requiredWizardText(pair.parentField(), "related parent field",
+                    relationPath + ".conditions[" + pairIndex + "].parentKey", "missing-condition-parent-key",
+                    "relation condition requires a non-blank parentKey");
+            if (on.putIfAbsent(pair.childField(), pair.parentField()) != null) {
+                throw new WizardFailure(
+                        "related association contains duplicate child field: " + pair.childField(),
+                        relationPath + ".conditions", "duplicate-condition-child-key",
+                        "relation conditions contain a duplicate childKey");
+            }
+        }
+        return on;
+    }
+
+    private static void validateFallbackConditions(PipelineDraft.Relation relation, String relationPath) {
+        if (relation.orOn() == null) return;
+        String fallbackPath = relationPath + ".fallbackGroups";
+        for (Map<String, String> alternative : relation.orOn()) {
+            if (alternative.isEmpty()) {
+                throw new WizardFailure("relation alternative requires at least one association condition",
+                        fallbackPath, "missing-fallback-condition",
+                        "relation fallback alternative requires at least one condition");
+            }
+            alternative.forEach((child, parent) -> {
+                requiredWizardText(child, "alternative child field",
+                        fallbackPath, "missing-fallback-child-key",
+                        "relation fallback condition requires a non-blank childKey");
+                requiredWizardText(parent, "alternative parent field",
+                        fallbackPath, "missing-fallback-parent-key",
+                        "relation fallback condition requires a non-blank parentKey");
+            });
+        }
+    }
+
+    private static EmbedAs embedShape(PipelineDraft.Shape shape) {
+        return switch (shape) {
+            case FLAT -> EmbedAs.FLAT;
+            case OBJECT -> EmbedAs.OBJECT;
+            case ARRAY -> EmbedAs.ARRAY;
+            case ROLLUP -> EmbedAs.ROLLUP;
+        };
     }
 
     private static Step compileTransform(PipelineDraft.Transform transform, String previous,
@@ -650,7 +670,7 @@ public final class PipelineDraftCompiler {
         FromClause from = FromClause.list(FromRef.literal(previous));
         TransformBody body = switch (transform.type()) {
             case "map" -> wizardMapProjection(transform, transformPath);
-            case "filter" -> new TransformBody.Filter(requiredTransformText(transform.fields(), "expr",
+            case TRANSFORM_FILTER -> new TransformBody.Filter(requiredTransformText(transform.fields(), "expr",
                     transformPath + ".config.filter.expr", "missing-filter-expr",
                     "filter transform requires a non-blank expr"));
             case "js", "unwind", TRANSFORM_AGGREGATE -> wizardTransformBody(transform);
@@ -725,16 +745,14 @@ public final class PipelineDraftCompiler {
         Set<String> unique = new LinkedHashSet<>();
         for (Object value : values) {
             if (!(value instanceof String input) || !input.equals(input.trim())) {
-                throw new WizardFailure("wizard union input must be a source-qualified table reference",
-                        path, "union-invalid-reference",
-                        "wizard union input must be a source-qualified table reference");
+                throw new WizardFailure(UNION_INVALID_REFERENCE_MESSAGE,
+                        path, "union-invalid-reference", UNION_INVALID_REFERENCE_MESSAGE);
             }
             int separator = input.indexOf('.');
             if (separator < 1 || separator == input.length() - 1
                     || input.substring(0, separator).isBlank() || input.substring(separator + 1).isBlank()) {
-                throw new WizardFailure("wizard union input must be a source-qualified table reference",
-                        path, "union-invalid-reference",
-                        "wizard union input must be a source-qualified table reference");
+                throw new WizardFailure(UNION_INVALID_REFERENCE_MESSAGE,
+                        path, "union-invalid-reference", UNION_INVALID_REFERENCE_MESSAGE);
             }
             if (!unique.add(input)) {
                 throw new WizardFailure("wizard union inputs must be unique",
@@ -882,7 +900,7 @@ public final class PipelineDraftCompiler {
 
     public static String wizardModelTarget(PipelineDraft.Wizard wizard) {
         var output = wizard.output();
-        return output == null || firstText(output.config(), "table", "destinationTable") == null
+        return output == null || firstText(output.config(), FIELD_TABLE, FIELD_DESTINATION_TABLE) == null
                 ? null : wizardSyncId(output.config());
     }
 
@@ -1246,7 +1264,7 @@ public final class PipelineDraftCompiler {
 
     private static boolean isGraphTransform(PipelineDraft.Node node) {
         return switch (node.type()) {
-            case "map", "filter", "js", "unwind", TRANSFORM_UNION, "join", "nest", TRANSFORM_AGGREGATE -> true;
+            case "map", TRANSFORM_FILTER, "js", "unwind", TRANSFORM_UNION, "join", "nest", TRANSFORM_AGGREGATE -> true;
             default -> "transform".equals(node.metadata().get("editorKind"));
         };
     }

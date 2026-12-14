@@ -106,8 +106,9 @@ class OpenAiCompatibleClientTest {
                     .hasValueSatisfying(value -> assertThat(value.get("root")).isEqualTo(Map.of("table", "orders")));
             assertThat(text).hasToString("Map the order fields.");
             assertThat(requests.get(1).get("messages").toString()).contains("Orders.", "Add a mapping");
-            assertThat(requests.get(1).get("reasoning_effort")).isEqualTo("medium");
-            assertThat(requests.get(1).get("max_completion_tokens")).isEqualTo(12288L);
+            assertThat(new java.util.LinkedHashMap<Object, Object>(requests.get(1)))
+                    .containsEntry("reasoning_effort", "medium")
+                    .containsEntry("max_completion_tokens", 12288L);
             assertThat(requests.get(1).get("tools")).isNotNull();
 
             assertThatThrownBy(() -> client.propose(settings, List.of(second), Map.of(), ignored -> { }))
@@ -891,7 +892,7 @@ class OpenAiCompatibleClientTest {
                     .map(AiProviderClient.Reasoning::text)
                     .collect(java.util.stream.Collectors.joining());
             assertThat(reasoning).contains("[redacted]").doesNotContain("sk-test");
-            assertThat(text.toString()).isEqualTo("Done.");
+            assertThat(text).hasToString("Done.");
         });
 
         String fallbackStream = chunk(Map.of("reasoning", "Step one."), null)
@@ -925,7 +926,7 @@ class OpenAiCompatibleClientTest {
             sse.append(chunk(Map.of("reasoning_content", token), null));
         }
         sse.append(chunk(Map.of("content", "Finished."), "stop")).append("data: [DONE]\n\n");
-        assertThat(sse.toString().getBytes(StandardCharsets.UTF_8).length).isGreaterThan(524288);
+        assertThat(sse.toString().getBytes(StandardCharsets.UTF_8)).hasSizeGreaterThan(524288);
         withServer(200, sse.toString(), settings -> {
             StringBuilder text = new StringBuilder();
             List<AiProviderClient.Reasoning> parts = new ArrayList<>();
@@ -935,7 +936,7 @@ class OpenAiCompatibleClientTest {
             };
             assertThat(localClient().propose(settings, List.of(Map.of("role", "user", "content", "Analyze")),
                     Map.of("proposalEnabled", false), output)).isEmpty();
-            assertThat(text.toString()).isEqualTo("Finished.");
+            assertThat(text).hasToString("Finished.");
             assertThat(parts.getFirst().phase()).isEqualTo(AiProviderClient.Reasoning.Phase.START);
             assertThat(parts.getLast().phase()).isEqualTo(AiProviderClient.Reasoning.Phase.END);
         });
@@ -1017,7 +1018,7 @@ class OpenAiCompatibleClientTest {
             Map<String, Object> candidateWizard = (Map<String, Object>)
                     ((Map<String, Object>) parameters.get("properties")).get("candidateWizard");
             String wizardSchemaJson = JsonWriter.write(candidateWizard);
-            assertThat(wizardSchemaJson.getBytes(StandardCharsets.UTF_8).length).isLessThan(13 * 1024);
+            assertThat(wizardSchemaJson.getBytes(StandardCharsets.UTF_8)).hasSizeLessThan(13 * 1024);
             assertThat(wizardSchemaJson).doesNotContain("JavaScript receives all events including deletes");
 
             Map<String, Object> properties = (Map<String, Object>) candidateWizard.get("properties");

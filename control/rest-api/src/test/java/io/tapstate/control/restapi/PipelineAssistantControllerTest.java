@@ -877,8 +877,16 @@ class PipelineAssistantControllerTest {
                 .containsEntry("code", ControlError.AI_INVALID_PROPOSAL.code());
     }
 
-    @Test void validCandidateGetsServerDiffWithoutSavingOrPublishing() {
-        var store = new PipelineApiTest.FakePipelineDraftStore(); var base = draft(); store.create(base);
+    private record ValidationFixture(
+            PipelineApiTest.FakePipelineDraftStore store,
+            PipelineDraft base,
+            PipelineAssistantController controller,
+            Map<String, Object> view) { }
+
+    private static ValidationFixture ordersValidationFixture() {
+        var store = new PipelineApiTest.FakePipelineDraftStore();
+        var base = draft();
+        store.create(base);
         var artifacts = new PipelineApiTest.FakeArtifactStore();
         artifacts.seed("version: tapstate/v1\nkind: source\nid: src\nconnector: mysql\nconfig: {}\n");
         var schema = new io.tapstate.spi.store.DiscoveredSourceModel("src", "mysql", 1,
@@ -899,10 +907,17 @@ class PipelineAssistantControllerTest {
                 new OpenAiCompatibleClient(), mapper);
         Map<String, Object> view = AssistantWizardJson.view(AssistantWizardJson.object(PipelineDraftJson.write(mapper, base).get("wizard")));
         view.put("destinationTable", "changed_orders");
+        return new ValidationFixture(store, base, controller, view);
+    }
+
+    @Test void validCandidateGetsServerDiffWithoutSavingOrPublishing() {
+        ValidationFixture fixture = ordersValidationFixture();
+        var controller = fixture.controller();
+        var view = fixture.view();
         var result = controller.validate("orders", 1, view);
         assertThat(result).containsEntry("valid", true).containsKey("candidateWizard");
         assertThat(AssistantWizardJson.object(result.get("diff")).get("after").toString()).contains("changed_orders");
-        assertThat(store.get("orders")).contains(base);
+        assertThat(fixture.store().get("orders")).contains(fixture.base());
 
         for (String arrayField : List.of("relations", "transforms")) {
             Map<String, Object> nullArrayCandidate = new java.util.LinkedHashMap<>(view);
@@ -950,6 +965,12 @@ class PipelineAssistantControllerTest {
                     .as("null relation %s must not be normalized into an empty array", arrayField)
                     .containsEntry("valid", false).doesNotContainKey("candidateWizard");
         }
+    }
+
+    @Test void validCandidateValidatesMapTransformsRedactsInvalidExpressionsAndRejectsUnselectedDestination() {
+        ValidationFixture fixture = ordersValidationFixture();
+        var controller = fixture.controller();
+        var view = fixture.view();
 
         Map<String, Object> mapTransform = new java.util.LinkedHashMap<>(Map.of("id", "assistant-map", "name", "map",
                 "type", "map", "enabled", true, "config", Map.of("map", Map.of("fields", List.of(Map.of(

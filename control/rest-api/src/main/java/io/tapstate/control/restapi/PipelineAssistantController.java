@@ -67,6 +67,12 @@ class PipelineAssistantController {
     private static final String SOURCE_ID = "sourceId";
     private static final String ERROR_TEXT = "errorText";
     private static final String SOURCES = "sources";
+    private static final String AVAILABLE_SOURCES = "availableSources";
+    private static final String SCOPE_SELECTION_REQUIRED = "scopeSelectionRequired";
+    private static final String SCHEMA_UNAVAILABLE = "schemaUnavailable";
+    private static final String REASON = "reason";
+    private static final String MESSAGE = "message";
+    private static final String SOLUTION = "solution";
     private static final String TABLES = "tables";
     private static final String PROPOSAL_ENABLED = "proposalEnabled";
     private static final int MAX_AUTO_SOURCES = 3;
@@ -244,26 +250,32 @@ class PipelineAssistantController {
         } catch (AssistantWizardJson.InvalidField invalid) {
             return invalid(List.of(
                     diagnosticEntry(ControlError.AI_INVALID_PROPOSAL, Map.of(), null, null, id, locale),
-                    diagnosticEntry(ControlError.MALFORMED_REQUEST, Map.of("reason", invalid.safeReason()),
+                    diagnosticEntry(ControlError.MALFORMED_REQUEST, Map.of(REASON, invalid.safeReason()),
                             invalid.path(), invalid.reasonId(), id, locale)));
         } catch (IllegalArgumentException malformed) {
             return invalid(List.of(diagnosticEntry(ControlError.AI_INVALID_PROPOSAL, Map.of(), null, null, id, locale)));
         } catch (TapstateException invalid) {
-            if (invalid.code() == PipelineDraftError.REVISION_CONFLICT || invalid.code() == PipelineDraftError.NOT_FOUND) throw invalid;
-            TapstateException diagnostic = nestedDiagnostic(invalid);
-            Map<String, Object> params = new LinkedHashMap<>(safeDiagnosticParams(diagnostic.args()));
-            String path = params.get("path") instanceof String text ? text : null;
-            String reasonId = null;
-            if (diagnostic.code() == PipelineDraftError.INVALID) {
-                PipelineDraftCompiler.WizardFailure wizardFailure = findWizardFailure(invalid);
-                if (wizardFailure != null) {
-                    params.put("reason", wizardFailure.safeReason());
-                    if (!wizardFailure.path().isBlank()) path = wizardFailure.path();
-                    reasonId = wizardFailure.reasonId();
-                }
-            }
-            return invalid(List.of(diagnosticEntry(diagnostic.code(), Map.copyOf(params), path, reasonId, id, locale)));
+            return tapstateDiagnostic(invalid, id, locale);
         }
+    }
+
+    private Map<String, Object> tapstateDiagnostic(TapstateException invalid, String id, Locale locale) {
+        if (invalid.code() == PipelineDraftError.REVISION_CONFLICT || invalid.code() == PipelineDraftError.NOT_FOUND) {
+            throw invalid;
+        }
+        TapstateException diagnostic = nestedDiagnostic(invalid);
+        Map<String, Object> params = new LinkedHashMap<>(safeDiagnosticParams(diagnostic.args()));
+        String path = params.get("path") instanceof String text ? text : null;
+        String reasonId = null;
+        if (diagnostic.code() == PipelineDraftError.INVALID) {
+            PipelineDraftCompiler.WizardFailure wizardFailure = findWizardFailure(invalid);
+            if (wizardFailure != null) {
+                params.put(REASON, wizardFailure.safeReason());
+                if (!wizardFailure.path().isBlank()) path = wizardFailure.path();
+                reasonId = wizardFailure.reasonId();
+            }
+        }
+        return invalid(List.of(diagnosticEntry(diagnostic.code(), Map.copyOf(params), path, reasonId, id, locale)));
     }
     private String previewBefore(String id, long revision) {
         try {
@@ -351,21 +363,21 @@ class PipelineAssistantController {
             boolean inputSelectionPending, Map<String, Object> workingWizard,
             List<Map<String, Object>> lastValidationDiagnostics, Map<String, Object> focus) {
         Map<String, Object> ordered = new LinkedHashMap<>();
-        if (scoped.containsKey("availableSources")) ordered.put("availableSources", scoped.get("availableSources"));
+        if (scoped.containsKey(AVAILABLE_SOURCES)) ordered.put(AVAILABLE_SOURCES, scoped.get(AVAILABLE_SOURCES));
         if (scoped.containsKey(SOURCES)) ordered.put(SOURCES, scoped.get(SOURCES));
         if (scoped.containsKey(PROPOSAL_ENABLED)) ordered.put(PROPOSAL_ENABLED, scoped.get(PROPOSAL_ENABLED));
-        if (scoped.containsKey("scopeSelectionRequired")) ordered.put("scopeSelectionRequired", scoped.get("scopeSelectionRequired"));
-        if (scoped.containsKey("schemaUnavailable")) ordered.put("schemaUnavailable", scoped.get("schemaUnavailable"));
+        if (scoped.containsKey(SCOPE_SELECTION_REQUIRED)) ordered.put(SCOPE_SELECTION_REQUIRED, scoped.get(SCOPE_SELECTION_REQUIRED));
+        if (scoped.containsKey(SCHEMA_UNAVAILABLE)) ordered.put(SCHEMA_UNAVAILABLE, scoped.get(SCHEMA_UNAVAILABLE));
         ordered.put("currentWizard", currentWizard);
         ordered.put("inputSelectionPending", inputSelectionPending);
-        if (workingWizard != null) ordered.put(WORKING_WIZARD, workingWizard);
+        if (!workingWizard.isEmpty()) ordered.put(WORKING_WIZARD, workingWizard);
         if (!lastValidationDiagnostics.isEmpty()) ordered.put(LAST_VALIDATION_DIAGNOSTICS, lastValidationDiagnostics);
         if (!focus.isEmpty()) ordered.put("focus", focus);
         return ordered;
     }
 
     private Map<String, Object> validateWorkingWizard(PipelineDraft base, Object raw, Map<String, Object> scopeContext) {
-        if (raw == null) return null;
+        if (raw == null) return Map.of();
         if (!(raw instanceof Map<?, ?>)) throw malformed("workingWizard must be an object");
         Map<String, Object> candidate = AssistantWizardJson.object(raw);
         if (JsonWriter.write(candidate).getBytes(StandardCharsets.UTF_8).length > MAX_WORKING_WIZARD_BYTES) {
@@ -403,7 +415,7 @@ class PipelineAssistantController {
             }
             Map<String, Object> clean = new LinkedHashMap<>();
             clean.put("code", code);
-            for (String key : List.of("path", "reasonId", "reason")) {
+            for (String key : List.of("path", "reasonId", REASON)) {
                 String value = safeDiagnosticText(entry.get(key), 256);
                 if (value != null) clean.put(key, value);
             }
@@ -459,13 +471,13 @@ class PipelineAssistantController {
     }
 
     private static void requireSourceSelection(Map<String, Object> context, Set<String> sourceIds) {
-        context.put("availableSources", sourceIds.stream().limit(MAX_AVAILABLE_SOURCES)
+        context.put(AVAILABLE_SOURCES, sourceIds.stream().limit(MAX_AVAILABLE_SOURCES)
                 .map(sourceId -> Map.of(SOURCE_ID, sourceId)).toList());
         disableProposalForScopeSelection(context);
     }
 
     private static void requireSourceSelection(Map<String, Object> context, List<SourceSchemaInventory> discovered) {
-        context.put("availableSources", discovered.stream().limit(MAX_AVAILABLE_SOURCES).map(source -> Map.of(
+        context.put(AVAILABLE_SOURCES, discovered.stream().limit(MAX_AVAILABLE_SOURCES).map(source -> Map.of(
                 SOURCE_ID, source.sourceId(), "tableCount", source.schema().tables().size(),
                 TABLES, source.schema().tables().stream().limit(MAX_AVAILABLE_TABLES)
                         .map(SchemaReport.Table::name).toList())).toList());
@@ -475,7 +487,7 @@ class PipelineAssistantController {
     private static void disableProposalForScopeSelection(Map<String, Object> context) {
         context.put(SOURCES, List.of());
         context.put(PROPOSAL_ENABLED, false);
-        context.put("scopeSelectionRequired", true);
+        context.put(SCOPE_SELECTION_REQUIRED, true);
     }
 
     private static boolean fitsContext(Map<String, Object> context, Predicate<Map<String, Object>> fitsRequest) {
@@ -488,10 +500,10 @@ class PipelineAssistantController {
             Predicate<Map<String, Object>> fitsRequest) {
         scoped.put(SOURCES, List.of());
         scoped.put(PROPOSAL_ENABLED, false);
-        scoped.put("schemaUnavailable", "selected schema is too large to include");
-        if (!scoped.containsKey("availableSources")) requireSourceSelection(scoped, discovered);
+        scoped.put(SCHEMA_UNAVAILABLE, "selected schema is too large to include");
+        if (!scoped.containsKey(AVAILABLE_SOURCES)) requireSourceSelection(scoped, discovered);
         Map<String, Object> assembled = assembleContext(scoped, currentWizard, inputSelectionPending,
-                null, lastValidationDiagnostics, focus);
+                Map.of(), lastValidationDiagnostics, focus);
         if (JsonWriter.write(assembled).length() > MAX_CONTEXT_LENGTH) {
             throw malformed("pipeline context is too large for the assistant");
         }
@@ -585,7 +597,7 @@ class PipelineAssistantController {
 
     private static TapstateException invalidUnionDraft(PipelineDraft base, String reason) {
         return new TapstateException(PipelineDraftError.INVALID,
-                Map.of("id", base.pipelineId(), "reason", reason), null);
+                Map.of("id", base.pipelineId(), REASON, reason), null);
     }
     private Set<String> inputSources(SelectedInputScope selection) {
         if (!selection.sourceIds().isEmpty()) return selection.sourceIds();
@@ -670,39 +682,49 @@ class PipelineAssistantController {
         entry.put("params", safeParams);
         if (path != null && !path.isBlank()) entry.put("path", path);
         if (reasonId != null && !reasonId.isBlank()) entry.put("reasonId", reasonId);
-        Map<String, Object> renderArgs = new LinkedHashMap<>();
-        for (String name : errorCode.placeholders()) {
-            if (safeParams.containsKey(name)) renderArgs.put(name, safeParams.get(name));
-            else if ("id".equals(name) && pipelineId != null && !pipelineId.isBlank()) renderArgs.put("id", pipelineId);
-        }
+        Map<String, Object> renderArgs = renderArgs(errorCode, safeParams, pipelineId);
         var rendered = catalog.renderAvailable(errorCode.code(), renderArgs, locale);
         if (rendered.isPresent()) {
-            entry.put("message", rendered.get().message());
-            if (rendered.get().solution() != null && !rendered.get().solution().isBlank()) {
-                entry.put("solution", rendered.get().solution());
-            }
+            entry.put(MESSAGE, rendered.get().message());
+            String solution = rendered.get().solution();
+            if (solution != null && !solution.isBlank()) entry.put(SOLUTION, solution);
             return Map.copyOf(entry);
         }
+        populateRedactedFallback(entry, errorCode, renderArgs, path, pipelineId, locale);
+        return Map.copyOf(entry);
+    }
+
+    private static Map<String, Object> renderArgs(TapstateErrorCode errorCode, Map<String, Object> safeParams,
+            String pipelineId) {
+        Map<String, Object> args = new LinkedHashMap<>();
+        for (String name : errorCode.placeholders()) {
+            if (safeParams.containsKey(name)) args.put(name, safeParams.get(name));
+            else if ("id".equals(name) && pipelineId != null && !pipelineId.isBlank()) args.put("id", pipelineId);
+        }
+        return args;
+    }
+
+    private void populateRedactedFallback(Map<String, Object> entry, TapstateErrorCode errorCode,
+            Map<String, Object> renderArgs, String path, String pipelineId, Locale locale) {
         Map<String, Object> probeArgs = new LinkedHashMap<>(renderArgs);
         for (String name : errorCode.placeholders()) {
             probeArgs.putIfAbsent(name, REDACTED_PROBE);
         }
         var probed = catalog.renderAvailable(errorCode.code(), probeArgs, locale);
-        String summary = (path != null && !path.isBlank())
-                ? errorCode.code() + " at " + path
-                : errorCode.code();
+        String summary = (path != null && !path.isBlank()) ? errorCode.code() + " at " + path : errorCode.code();
         var fallback = catalog.renderAvailable(PipelineDraftError.INVALID.code(),
-                Map.of("id", pipelineId == null ? "" : pipelineId, "reason", summary), locale);
-        fallback.ifPresent(value -> entry.put("message", value.message()));
-        if (probed.isPresent() && probed.get().solution() != null
-                && !probed.get().solution().contains(REDACTED_PROBE)
-                && !probed.get().solution().isBlank()) {
-            entry.put("solution", probed.get().solution());
-        } else {
-            fallback.filter(value -> value.solution() != null && !value.solution().isBlank())
-                    .ifPresent(value -> entry.put("solution", value.solution()));
+                Map.of("id", pipelineId == null ? "" : pipelineId, REASON, summary), locale);
+        fallback.ifPresent(value -> entry.put(MESSAGE, value.message()));
+        String probedSolution = probed.map(io.tapstate.messages.MessageCatalog.Rendered::solution)
+                .filter(text -> !text.isBlank() && !text.contains(REDACTED_PROBE))
+                .orElse(null);
+        if (probedSolution != null) {
+            entry.put(SOLUTION, probedSolution);
+            return;
         }
-        return Map.copyOf(entry);
+        fallback.map(io.tapstate.messages.MessageCatalog.Rendered::solution)
+                .filter(text -> !text.isBlank())
+                .ifPresent(value -> entry.put(SOLUTION, value));
     }
 
     private static PipelineDraftCompiler.WizardFailure findWizardFailure(Throwable failure) {
@@ -741,7 +763,7 @@ class PipelineAssistantController {
             Object value = params.get(name);
             if (value instanceof String text && !text.isBlank() && text.length() <= 256) safe.put(name, text);
         }
-        Object reason = params.get("reason");
+        Object reason = params.get(REASON);
         if (reason instanceof String text && Set.of(
                 "wizard union requires at least one additional input",
                 "wizard union input must be a source-qualified table reference",
@@ -749,7 +771,7 @@ class PipelineAssistantController {
                 "wizard union input duplicates an existing pipeline input",
                 "wizard union input must reference a table in a selected Source schema",
                 PipelineDraftService.MAP_MARKER_WHITESPACE_REASON).contains(text)) {
-            safe.put("reason", text);
+            safe.put(REASON, text);
         }
         return Map.copyOf(safe);
     }
@@ -785,7 +807,7 @@ class PipelineAssistantController {
         }
         catch (ArithmeticException | NumberFormatException error) { throw malformed("revision must be a positive integer"); }
     }
-    private static TapstateException malformed(String reason) { return new TapstateException(ControlError.MALFORMED_REQUEST, Map.of("reason", reason), null); }
+    private static TapstateException malformed(String reason) { return new TapstateException(ControlError.MALFORMED_REQUEST, Map.of(REASON, reason), null); }
     static final class AssistantStream {
         private final OutputStream output;
         private final EventFlush flush;
@@ -828,17 +850,23 @@ class PipelineAssistantController {
             data.put(STATE, "needs-input");
             data.put(STATUS, "needs-input");
             data.put("code", code);
-            Map<String, Object> primary = diagnostics.isEmpty() ? Map.of()
-                    : diagnostics.size() > 1 && ControlError.AI_INVALID_PROPOSAL.code().equals(code)
-                            ? diagnostics.get(1) : diagnostics.getFirst();
-            String message = AssistantWizardJson.text(primary.get("message"));
-            String solution = AssistantWizardJson.text(primary.get("solution"));
-            if (!message.isBlank()) data.put("message", message);
-            if (!solution.isBlank()) data.put("solution", solution);
+            Map<String, Object> primary = primaryDiagnostic(code, diagnostics);
+            String message = AssistantWizardJson.text(primary.get(MESSAGE));
+            String solution = AssistantWizardJson.text(primary.get(SOLUTION));
+            if (!message.isBlank()) data.put(MESSAGE, message);
+            if (!solution.isBlank()) data.put(SOLUTION, solution);
             data.put(DIAGNOSTICS, diagnostics);
             event(Map.of("type", DATA_STATUS, "data", data));
             event(Map.of("type", FINISH, FINISH_REASON, "stop"));
             done();
+        }
+
+        private static Map<String, Object> primaryDiagnostic(String code, List<Map<String, Object>> diagnostics) {
+            if (diagnostics.isEmpty()) return Map.of();
+            if (diagnostics.size() > 1 && ControlError.AI_INVALID_PROPOSAL.code().equals(code)) {
+                return diagnostics.get(1);
+            }
+            return diagnostics.getFirst();
         }
 
         void failure(ApiError failure) {
