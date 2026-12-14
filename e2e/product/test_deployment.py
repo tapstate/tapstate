@@ -109,6 +109,10 @@ class DeploymentTest(unittest.TestCase):
 
         def adapter(command, **kwargs):
             calls.append(command[1])
+            if command[1] == "prepare":
+                self.assertEqual([], store.started)
+            if command[1] == "install":
+                self.assertEqual([("op-e2e", "deploy-10", "deployment")], store.started)
             if "--output" in command:
                 output = Path(command[command.index("--output") + 1])
                 output.write_text(json.dumps(ARTIFACT if command[1] == "prepare" else RECORD))
@@ -132,7 +136,7 @@ class DeploymentTest(unittest.TestCase):
             self.assertEqual(RECORD, execute_deployment(self.request(), REGISTRY, config, store, folder))
             adapter.assert_not_called()
 
-    def test_prepare_failure_releases_only_preparation_lease(self):
+    def test_prepare_failure_does_not_acquire_the_environment_lease(self):
         store = MemoryStore()
         config = {"environment": "op-e2e", "profile": "op", "nonproduction": True,
                   "deployment_adapter": ["/usr/local/bin/operator"]}
@@ -140,7 +144,8 @@ class DeploymentTest(unittest.TestCase):
             adapter.return_value = subprocess.CompletedProcess([], 1)
             with self.assertRaisesRegex(ContractError, "deployment_adapter_failed"):
                 execute_deployment(self.request(), REGISTRY, config, store, folder)
-        self.assertTrue(store.abandoned)
+        self.assertEqual([], store.started)
+        self.assertFalse(store.abandoned)
         self.assertFalse(store.held)
         self.assertIsNone(store.record)
 

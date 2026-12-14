@@ -41,7 +41,9 @@ A deployment request uses `--kind deployment` and a protected
 installs it in that environment, and observes the actual deployment twice. The
 adapter receipt binds the exact source and component revisions, connector
 digests, platform image digest, and producer identity. Reuse the known candidate
-when it matches. Prepare or build on the deployment side. The optional
+when it matches. The adapter prepare action is repeatable and reads immutable
+inputs before the deployment takes the environment lease. Installation alone
+can mutate the environment. The optional
 verification trigger calls the same executor after the exact deployment record
 has been written. A replaced deployment is rejected by the test admission gate.
 
@@ -65,6 +67,21 @@ intake. The CLI emits a portable result document for the operator's report
 transport. The workflow summary reports the published request and frozen
 selection. The protected host must be registered and the report transport wired
 before this becomes a scheduled product verdict.
+
+The protected report publisher reads the canonical request and results again
+from the same database. Publish the linked, non-required GitHub check only
+with the registered GitHub App installation token. The App needs Actions read
+and Checks write for this repository. Use `--kind deployment` for a deployment
+handoff.
+
+```sh
+python3 -B e2e/product/github_report.py --kind test --run-id "$TEST_RUN_ID" \
+  --store "$E2E_STORE" --reporter-state "$E2E_REPORTER_STATE" --app-id "$E2E_REPORTER_APP_ID"
+```
+
+The reporter state is private and shared by all publishers on the worker. A
+missing result produces a neutral conclusion. An uncertain first publication
+is held for readback before another creation can be attempted.
 
 The worker persists the first daily plan for its Beijing slot, issues one lease
 per environment, and records each planned instance. Separate environments can

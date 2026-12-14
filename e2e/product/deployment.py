@@ -146,35 +146,48 @@ def execute_deployment(request, registry, configuration, store, directory):
             not directory.stat().st_mode & 0o077, "unprotected_deployment_directory")
     request = store.freeze(request)
     validate_deployment(request, registry)
-    token = store.begin(environment, request["request_key"], "deployment")
-    if token is None:
-        original = store.installed(environment, request["request_key"])
+    def replay(original):
         deployment_identity(original)
         require(original["environment"] == environment and original["profile"] == request["profile"] and
                 original["product_version"] == request["product_version"], "deployment_replay_identity_mismatch")
         return original
-    installation_started = False
+
+    original = store.installed(environment, request["request_key"])
+    if original is not None:
+        return replay(original)
+
     deadline = time.monotonic() + timeout
+    request_path = directory / "deployment-request.json"
+    artifact_path = directory / "artifact.json"
+    write_private(request_path, request)
+
+    def call(action, *arguments):
+        remaining = deadline - time.monotonic()
+        require(remaining > 0, "deployment_deadline_exceeded")
+        try:
+            result = subprocess.run(
+                [*command, action, *arguments], stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=remaining, check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise ContractError("deployment_operation_unknown") from exc
+        require(result.returncode == 0, "deployment_adapter_failed")
+
+    # Preparing an immutable candidate cannot mutate the installed environment.
+    # It runs before lease acquisition so an existing deployment is still testable.
+    call("prepare", "--request", str(request_path), "--output", str(artifact_path))
+    artifact = private_json(artifact_path)
+    validate_artifact(request, artifact)
+
+    token = store.begin(environment, request["request_key"], "deployment")
+    if token is None:
+        return replay(store.installed(environment, request["request_key"]))
+    installation_started = False
     try:
-        request_path = directory / "deployment-request.json"
-        artifact_path = directory / "artifact.json"
-        write_private(request_path, request)
-
-        def call(action, *arguments):
-            remaining = deadline - time.monotonic()
-            require(remaining > 0, "deployment_deadline_exceeded")
-            try:
-                result = subprocess.run(
-                    [*command, action, *arguments], stdin=subprocess.DEVNULL,
-                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=remaining, check=False,
-                )
-            except (OSError, subprocess.TimeoutExpired) as exc:
-                raise ContractError("deployment_operation_unknown") from exc
-            require(result.returncode == 0, "deployment_adapter_failed")
-
-        call("prepare", "--request", str(request_path), "--output", str(artifact_path))
-        artifact = private_json(artifact_path)
-        validate_artifact(request, artifact)
+        write_private(directory / "installation-operation.json", {
+            "token": token, "request_key": request["request_key"], "environment": environment,
+            "image_digest": artifact["image_digest"],
+        })
         installation_started = True
         call("install", "--request", str(request_path), "--artifact", str(artifact_path))
         observations = []
