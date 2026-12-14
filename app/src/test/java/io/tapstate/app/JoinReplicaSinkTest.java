@@ -24,7 +24,7 @@ class JoinReplicaSinkTest {
         exercise(true, false);
     }
 
-    @Test void numericAndTextualSourceKeysHaveSeparateContributions() throws Exception {
+    @Test void typedSourceKeysHaveSeparateContributions() throws Exception {
         exercise(false, false);
     }
 
@@ -82,9 +82,12 @@ class JoinReplicaSinkTest {
                 }
                 if (!complete) {
                     var text = Envelope.read(0, "wide", Map.of("id", "42"), null);
-                    writer.write(List.of(row, text)).toCompletableFuture().join();
+                    var hex = "00112233445566778899aabb";
+                    var objectId = new io.tapstate.core.event.ConvertedValue(hex, "OBJECT_ID");
+                    writer.write(List.of(row, text, Envelope.read(0, "wide", Map.of("id", hex), null),
+                            Envelope.read(0, "wide", Map.of("id", objectId), null))).toCompletableFuture().join();
                     var identities = org.mockito.ArgumentCaptor.forClass(String.class);
-                    verify(load, times(2)).fact(identities.capture(), any());
+                    verify(load, times(4)).fact(identities.capture(), any());
                     assertThat(identities.getAllValues()).doesNotHaveDuplicates();
                     return;
                 }

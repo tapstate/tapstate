@@ -1643,6 +1643,12 @@ final class StoreBackedDagSource implements DagSource {
         Map<String, String> sourceIds = sourceIdByTable(pipeline, sourceVertices);
         if (replicaSnapshot) {
             requireDirectJoin(pipeline, compiledJoins, serving.landing());
+            var output = ((ServeBlock.Inline) pipeline.serve()).sync().getFirst();
+            var resolved = verifiedPlan.bind(syncNodeId(output), TargetModelResolver.syncTargets(
+                    serving.targets(), serving.landing(), output, sourceIds));
+            String step = compiledJoins.keySet().iterator().next();
+            var target = joinTargetBinding(pipeline, output, resolved.get(step));
+            ((ThreeLayerStorePort) storePort).requireSubmittedJoin(operators.pass(), step, target.contract());
         } else requireFactKeyPublishedWhereAWriteMatchesOnIt(pipeline, compiledJoins, serving.streams());
         requirePublishedIdentityWhereAWriteMatchesOnIt(
                 pipeline, bySourceTable, assembled, serving.targets(), serving.streams(), serving.landing(), sourceIds);

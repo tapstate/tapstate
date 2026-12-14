@@ -72,6 +72,14 @@ final class ThreeLayerStorePort implements StorePort {
         return bound.cache().hasJoinTarget(original.scope(), original.guardOriginal(original.claim()));
     }
 
+    /** Diagnose a missing or stale allocation before opening capture. The actual writer
+     * rechecks the statement against its original execution and consumes it only at admission. */
+    void requireSubmittedJoin(PipelineConvergencePass original, String step, String contract) {
+        var claim = original.claim();
+        var key = NativeJoinTargetApplications.verificationKey(joinPublicKey, original.scope().pipelineId());
+        bound.cache().submittedJoinTarget(original.scope(), claim, step, contract, key, original.guardOriginal(claim));
+    }
+
     Optional<JoinReplicaPreparation.Authorized> prepareJoinReplica(String step, io.tapstate.core.sql.JoinPlan plan,
             Map<String, JoinReplicaPreparation.Input> inputs, JoinReplicaPreparation.Target target, Runnable guard) {
         var run = inputs.get(plan.factSource().name()).binding().run();

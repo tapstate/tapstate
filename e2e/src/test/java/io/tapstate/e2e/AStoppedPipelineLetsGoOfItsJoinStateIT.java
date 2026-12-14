@@ -267,9 +267,22 @@ class AStoppedPipelineLetsGoOfItsJoinStateIT {
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
     void signedReplicaSnapshotSettlesEveryOccurrenceBeforePublishingEitherInput(boolean keyed) throws Exception {
-        var mysql = SharedMySql.settings(keyed ? "join_keyed" : "join_allocated");
+        verifySignedSnapshot(keyed, false);
+    }
+
+    @Test void interruptedReplicaSnapshotReconcilesAnAbsentFactBeforeAck() throws Exception {
+        verifySignedSnapshot(false, true);
+    }
+
+    private static void verifySignedSnapshot(boolean keyed, boolean interrupt) throws Exception {
+        var mysql = SharedMySql.settings(interrupt ? "join_interrupted" : keyed ? "join_keyed" : "join_allocated");
         seed(mysql);
         execute(mysql, "INSERT INTO customers (id, name) VALUES (3, 'ada')");
+        if (interrupt) {
+            var rows = java.util.stream.IntStream.range(20, 44).mapToObj(id -> "(" + id + ",2,5)")
+                    .collect(java.util.stream.Collectors.joining(","));
+            execute(mysql, "INSERT INTO orders (id, customer_id, qty) VALUES " + rows);
+        }
         var keys = java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
         var base64 = java.util.Base64.getEncoder();
         var out = "join_result_" + java.util.UUID.randomUUID().toString().substring(0, 8);
@@ -310,52 +323,103 @@ class AStoppedPipelineLetsGoOfItsJoinStateIT {
                                   sync: [{ id: out, source: join_output }]
                                 """.formatted(keyed ? "o.id AS order_id, " : "", keyed ? "id" : "match_id")));
                 control.discoverSchema("shop_db", "mysql", mysql);
-                var endpoint = "/api/pipelines/replica_load:";
-                var request = new LinkedHashMap<String, Object>();
-                request.put("step", "widen");
-                request.put("node", "out");
-                request.put("destination", out + "/orders");
-                request.put("principal", "fixture-writer");
-                request.put("allocation", out);
-                request.put("expiresAt", java.time.Instant.now().plusSeconds(300).getEpochSecond());
-                var export = control.sourceResponse("POST", endpoint + "request-join-target", request, null);
-                assertThat(export.statusCode()).as(export.body()).isEqualTo(200);
-                var statement = (String) ((Map<?, ?>) io.tapstate.core.common.JsonReader.parse(export.body())).get("statement");
-                var signer = java.security.Signature.getInstance("Ed25519");
-                signer.initSign(keys.getPrivate());
-                signer.update(statement.getBytes(StandardCharsets.UTF_8));
-                request.remove("allocation");
-                request.remove("expiresAt");
-                request.put("signature", base64.encodeToString(signer.sign()));
-                var submit = control.sourceResponse("POST", endpoint + "submit-join-receipt", request, null);
-                assertThat(submit.statusCode()).as(submit.body()).isEqualTo(204);
+                signTarget(control, keys, out);
             }
-            try (var restarted = RealProcessServer.startPrepared(storage.configurationUri(), "127.0.0.1",
-                    storage.connectorDirectory(), port -> java.util.List.of(trust, "--tapstate.cluster.id=" + storage.clusterId(),
-                            "--tapstate.hz.member-port=0", "--tapstate.hz.jet.cooperative-thread-count=2"))) {
+            if (interrupt) {
+                try (var interrupted = startSignedProcess(storage, trust)) {
+                    var first = new ControlPlane(interrupted.baseUrl());
+                    storage.loginAndAwaitBusiness(first);
+                    first.lifecycle("replica_load", LifecycleVerb.START);
+                    Await.until("a committed contribution before the fact scan closes", Duration.ofSeconds(75), () -> {
+                        var head = SystemCollections.CACHE_JOIN_PROGRESS.on(cache).find().first();
+                        return head != null && !head.getBoolean("complete") && head.getLong("prefix") > 0
+                                && orders.countDocuments(new Document("qty", 2)) == 2;
+                    }, () -> first.failureCode("replica_load").toString());
+                    interrupted.kill();
+                }
+                var original = SystemCollections.CACHE_JOIN_PROGRESS.on(cache).find().first();
+                assertThat(original.getBoolean("complete")).isFalse();
+                assertThat(orders.countDocuments(new Document("qty", 2))).isEqualTo(2);
+                execute(mysql, "DELETE FROM orders WHERE id=10");
+            }
+            try (var restarted = startSignedProcess(storage, trust)) {
                 var control = new ControlPlane(restarted.baseUrl());
                 storage.loginAndAwaitBusiness(control);
+                if (interrupt) {
+                    var priorHead = SystemCollections.CACHE_JOIN_PROGRESS.on(cache).find().first();
+                    Await.until("automatic takeover to refuse the already consumed receipt", Duration.ofSeconds(90),
+                            () -> control.failureCode("replica_load").isPresent(),
+                            () -> "state=" + control.state("replica_load"));
+                    var failure = control.failure("replica_load").orElseThrow();
+                    assertThat(failure.code()).isEqualTo(io.tapstate.spi.store.IoError.JOIN_TARGET_UNPROVEN.code());
+                    assertThat(failure.params()).containsEntry("pipeline", "replica_load");
+                    assertThat(SystemCollections.CACHE_JOIN_PROGRESS.on(cache).find().first()).isEqualTo(priorHead);
+                    assertThat(orders.countDocuments(new Document("qty", 2))).isEqualTo(2);
+                    control.stop("replica_load", false);
+                    var checkpoints = SystemCollections.CACHE_PIPELINE_STATE.on(cache);
+                    var key = new Document("_id", "replica_load");
+                    Await.until("the retained execution to commit Stop before requesting a new receipt",
+                            () -> "STOPPED".equals(checkpoints.find(key).first().getString("stateJson")),
+                            () -> "checkpoint=" + checkpoints.find(key).first().getString("stateJson")
+                                    + " observed=" + control.state("replica_load") + " failure=" + control.failureCode("replica_load"));
+                    assertThat(orders.countDocuments(new Document("qty", 2))).isEqualTo(2);
+                    signTarget(control, keys, out);
+                }
                 control.lifecycle("replica_load", LifecycleVerb.START);
                 Await.until("both input bounds and the complete Join receipt", Duration.ofSeconds(75), () -> {
                     var progress = SystemCollections.CACHE_JOIN_PROGRESS.on(cache).find().first();
                     if (control.state("replica_load").filter(io.tapstate.core.lifecycle.PipelineState.FAILED::equals).isPresent()) {
                         throw new AssertionError("Join start failed " + control.failureCode("replica_load")
-                                + ", progress present=" + (progress != null));
+                                + ", complete=" + (progress == null ? null : progress.get("complete"))
+                                + ", prefix=" + (progress == null ? null : progress.get("prefix"))
+                                + ", remaining=" + orders.countDocuments(new Document("qty", 2))
+                                + ", tables=" + control.snapshotTables("replica_load"));
                     }
                     var tables = control.snapshotTables("replica_load");
                     return progress != null && progress.getBoolean("complete") && tables.size() == 2
                             && tables.values().stream().allMatch(t -> t.landed());
                 }, () -> "state=" + control.state("replica_load") + " rows=" + orders.countDocuments()
                         + " snapshot=" + control.snapshotTables("replica_load"));
-                assertThat(orders.countDocuments()).isEqualTo(keyed ? 2 : 3);
+                long expectedAda = interrupt ? 0 : keyed ? 1 : 2;
+                long expectedBo = interrupt ? 25 : 1;
+                assertThat(orders.countDocuments()).isEqualTo(expectedAda + expectedBo);
                 if (keyed) assertThat(orders.countDocuments(new Document("order_id", 10))).isOne();
-                assertThat(orders.countDocuments(new Document("qty", 2).append("customer_name", "ada"))).isEqualTo(keyed ? 1 : 2);
-                assertThat(orders.countDocuments(new Document("qty", 5).append("customer_name", "bo"))).isOne();
+                assertThat(orders.countDocuments(new Document("qty", 2).append("customer_name", "ada"))).isEqualTo(expectedAda);
+                assertThat(orders.countDocuments(new Document("qty", 5).append("customer_name", "bo"))).isEqualTo(expectedBo);
                 assertThat(SystemCollections.CACHE_JOIN_TARGET_OWNERS.on(cache).find().first())
                         .containsKey("writer").doesNotContainKey("application");
                 assertThat(SystemCollections.CACHE_JOIN_DIMENSIONS.on(cache).countDocuments()).isZero();
             }
         }
+    }
+
+    private static RealProcessServer startSignedProcess(PreparedNativeStore storage, String trust) {
+        return RealProcessServer.startPrepared(storage.configurationUri(), "127.0.0.1", storage.connectorDirectory(),
+                port -> java.util.List.of(trust, "--tapstate.cluster.id=" + storage.clusterId(),
+                        "--tapstate.hz.member-port=0", "--tapstate.hz.jet.cooperative-thread-count=2"));
+    }
+
+    private static void signTarget(ControlPlane control, java.security.KeyPair keys, String out) throws Exception {
+        var base64 = java.util.Base64.getEncoder();
+        var endpoint = "/api/pipelines/replica_load:";
+        var request = new LinkedHashMap<String, Object>();
+        request.put("step", "widen");
+        request.put("node", "out");
+        request.put("destination", out + "/orders");
+        request.put("principal", "fixture-writer");
+        request.put("allocation", out);
+        request.put("expiresAt", java.time.Instant.now().plusSeconds(300).getEpochSecond());
+        var export = control.sourceResponse("POST", endpoint + "request-join-target", request, null);
+        assertThat(export.statusCode()).as(export.body()).isEqualTo(200);
+        var statement = (String) ((Map<?, ?>) io.tapstate.core.common.JsonReader.parse(export.body())).get("statement");
+        var signer = java.security.Signature.getInstance("Ed25519");
+        signer.initSign(keys.getPrivate());
+        signer.update(statement.getBytes(StandardCharsets.UTF_8));
+        request.remove("allocation");
+        request.remove("expiresAt");
+        request.put("signature", base64.encodeToString(signer.sign()));
+        var submit = control.sourceResponse("POST", endpoint + "submit-join-receipt", request, null);
+        assertThat(submit.statusCode()).as(submit.body()).isEqualTo(204);
     }
 
     private static void seed(Map<String, Object> settings) throws Exception {

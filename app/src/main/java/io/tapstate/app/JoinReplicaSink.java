@@ -97,11 +97,17 @@ record JoinReplicaSink(String step, JoinPlan plan, List<String> factKeys,
                 // A completed scan can owe the outer consumer its final bound after a crash.
                 // Only rows from the exact pinned snapshot reach this private edge.
                 if (complete) continue;
-                var values = factKeys.stream().map(field -> ConvertedValue.unwrap(record.after().get(field))).toList();
-                if (values.stream().anyMatch(java.util.Objects::isNull))
+                var values = factKeys.stream().map(record.after()::get).toList();
+                if (values.stream().anyMatch(value -> ConvertedValue.unwrap(value) == null))
                     throw NativeJoinTargetApplications.refused(fact.binding().run().scope().pipelineId());
-                String instance = fact.binding().snapshotEpoch() + "/" + java.util.Base64.getUrlEncoder()
-                        .withoutPadding().encodeToString(RowKeyV1.encode(Map.of("key", values)));
+                String instance;
+                try {
+                    instance = fact.binding().snapshotEpoch() + "/" + java.util.Base64.getUrlEncoder()
+                            .withoutPadding().encodeToString(RowKeyV1.encode(Map.of("key", values)));
+                } catch (RowKeyV1.UnsupportedValueException unsupported) {
+                    throw new TapstateException(IoError.DOCUMENT_INVALID,
+                            Map.of("id", fact.binding().run().scope().pipelineId(), "field", "join-fact-key"), unsupported);
+                }
                 if (!load.fact(instance, record.after())) throw new TapstateException(IoError.SRS_CONSUMER_UNAVAILABLE,
                         Map.of("chain", fact.binding().run().miningChainId()), null);
             }

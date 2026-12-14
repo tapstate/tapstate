@@ -594,7 +594,9 @@ public final class PipelineDagBuilder {
         // Held against the durable record the acks write, so a graph whose sinks record nothing holds nothing.
         boolean readsSnapshot = pipeline.settings() == null || pipeline.settings().readMode() != ReadMode.CDC_ONLY;
         if (sinkAck != null && chains != null && readsSnapshot) {
-            Map<String, List<AwaitedLoad>> gates = loadGates(sinks, chains, shape);
+            boolean settlingJoin = bindings.join() != null
+                    && bindings.join().stores() instanceof io.tapstate.runtime.engine.join.ReplicaSnapshotInputs;
+            Map<String, List<AwaitedLoad>> gates = loadGates(sinks, chains, shape, settlingJoin);
             for (String sourceId : pipeline.sourceBindings()) {
                 for (String sourceKey : bindings.sourceKeys().apply(sourceId)) {
                     List<AwaitedLoad> awaited = gates.get(frontier.chainOf(sourceKey));
@@ -863,9 +865,19 @@ public final class PipelineDagBuilder {
      * one processor for the cluster.
      */
     private static Map<String, List<AwaitedLoad>> loadGates(List<SinkNode> sinks, PipelineChains chains,
-            ExecutionShape shape) {
+            ExecutionShape shape, boolean settlingJoin) {
         Map<String, Set<AwaitedLoad>> byChain = new LinkedHashMap<>();
         for (SinkNode sink : sinks) {
+            if (settlingJoin) {
+                // The two input bounds close the scan. The writer still owes absent-fact
+                // retractions and durable receipts before either input may release CDC.
+                var sources = chains.union(sink.upstream());
+                var writers = writersOf(sink, shape);
+                var required = sources.stream().map(source -> new AwaitedLoad(sink.name(), source, writers)).toList();
+                for (var source : sources)
+                    byChain.computeIfAbsent(source, ignored -> new LinkedHashSet<>()).addAll(required);
+                continue;
+            }
             if (!shape.isNative(sink.name())) {
                 continue;
             }
