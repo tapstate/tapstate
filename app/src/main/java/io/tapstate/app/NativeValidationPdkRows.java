@@ -315,20 +315,8 @@ final class NativeValidationPdkRows implements NativeValidationFullJob.Plan {
         if(source && mapping.operator()!=null && !mapping.operator().branches().isEmpty()) {
             var branches=new ArrayList<ValidationUnionRows.Input>();
             branches.add(new ValidationUnionRows.Input(side,keys,rows,saved.unionFilter(mapping.mappingId(), side)));
-            try {
-                for(var branch:mapping.operator().branches()){
-                    var table=branch.table();
-                    var physical=new ValidationKeyBinding("union",branch.read().physicalKey(),Set.of(),ROW);
-                    var filter = saved.unionFilter(mapping.mappingId(), table);
-                    branches.add(new ValidationUnionRows.Input(table,physical,branch(table,physical,guard,filter != null),filter));
-                }
-                boolean countOnlyIdentity = !full() && declarations.get(index).sync().writeMode() != io.tapstate.core.model.WriteMode.APPEND;
-                return new ValidationUnionRows(branches, countOnlyIdentity, () -> { require(); guard.run(); })
-                        .orderedGroups(ROW.bytes(), clock);
-            }catch(RuntimeException|Error failed){
-                for(var input:branches)try{input.cursor().close();}catch(RuntimeException|Error cleanup){record(cleanup);}
-                throw failed;
-            }
+            var union = openUnion(index, mapping, branches, guard);
+            return ValidationUnionRows.orderedGroups(union, ROW.bytes(), clock);
         }
         if(sortLocally)rows=new ValidationSortedRows(rows,row->boundForSide(keys,row,source),ROW,
                 ()->{require();guard.run();},ValidationSortedRows.CHUNK_BYTES);
@@ -337,6 +325,25 @@ final class NativeValidationPdkRows implements NativeValidationFullJob.Plan {
             var key=boundForSide(keys,row,source);
             return new ValidationOrderedGroups.Key(key,physical(side,keys,key));
         },ROW.bytes(),clock);
+    }
+
+    private ValidationUnionRows openUnion(int index, ValidationTaskSpec.Mapping mapping,
+                                          List<ValidationUnionRows.Input> branches, Runnable guard) {
+        try {
+            for (var branch : mapping.operator().branches()) {
+                var table = branch.table();
+                var physical = new ValidationKeyBinding("union", branch.read().physicalKey(), Set.of(), ROW);
+                var filter = saved.unionFilter(mapping.mappingId(), table);
+                branches.add(new ValidationUnionRows.Input(table, physical, branch(table, physical, guard, filter != null), filter));
+            }
+            boolean distinct = !full() && declarations.get(index).sync().writeMode() != io.tapstate.core.model.WriteMode.APPEND;
+            return new ValidationUnionRows(branches, distinct, () -> { require(); guard.run(); });
+        } catch (RuntimeException | Error failure) {
+            for (var input : branches) {
+                try { input.cursor().close(); } catch (RuntimeException | Error cleanup) { record(cleanup); }
+            }
+            throw failure;
+        }
     }
 
     private ValidationReadHandle guarded(ValidationReadHandle handle, Read read, boolean source, Runnable guard) {

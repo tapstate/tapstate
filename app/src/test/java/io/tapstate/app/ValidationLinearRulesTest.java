@@ -542,7 +542,7 @@ class ValidationLinearRulesTest {
         var inputs = List.of(
                 new ValidationUnionRows.Input(new ValidationTaskSpec.Table("src", "src", null, null, "orders", "model", "codec"), key, first),
                 new ValidationUnionRows.Input(new ValidationTaskSpec.Table("src", "src", null, null, "history", "model", "codec"), key, other));
-        try (var groups = new ValidationUnionRows(inputs, false, () -> {}).orderedGroups(ROW.bytes(), Clock.systemUTC())) {
+        try (var groups = ValidationUnionRows.orderedGroups(new ValidationUnionRows(inputs, false, () -> {}), ROW.bytes(), Clock.systemUTC())) {
             try (var group = groups.next().orElseThrow()) {
                 assertThat(first.closed).isFalse();
                 assertThat(other.closed).isFalse();
@@ -552,6 +552,22 @@ class ValidationLinearRulesTest {
         assertThat(other.closed).isTrue();
         assertThat(first.closedRows).isOne();
         assertThat(other.closedRows).isOne();
+    }
+
+    @Test
+    void rejectedOrderedGroupAdmissionClosesEveryUnconsumedUnionBranch() {
+        var first = new Cursor(List.of(row(Map.of("id", 7L))));
+        var second = new Cursor(List.of(row(Map.of("id", 8L))));
+        var key = binding(List.of("id"));
+        var branches = List.of(
+                new ValidationUnionRows.Input(new ValidationTaskSpec.Table("src", "src", null, null, "orders", "model", "codec"), key, first),
+                new ValidationUnionRows.Input(new ValidationTaskSpec.Table("src", "src", null, null, "history", "model", "codec"), key, second));
+        var union = new ValidationUnionRows(branches, false, () -> {});
+        assertThatThrownBy(() -> ValidationUnionRows.orderedGroups(union, 0, Clock.systemUTC()))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("ordered-group admission");
+        assertThat(first.closed).isTrue();
+        assertThat(second.closed).isTrue();
+        assertThat(first.closedRows + second.closedRows).isZero();
     }
 
     @Test
