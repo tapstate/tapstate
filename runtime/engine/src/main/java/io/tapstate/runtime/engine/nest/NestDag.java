@@ -165,9 +165,12 @@ public final class NestDag {
         if (source.size() != 1) throw new IllegalStateException("prepared Nest needs a single root input");
         String name = root.name() + ":snapshot-lookup";
         long timeout = settings.migrationProtectionIn(root.mapName());
+        boolean singleOwner = !width.isNative() || width.local() == 1 && width.plannedMembers() == 1;
+        boolean groupReads = width.batch() == null && root.inbound().stream()
+                .noneMatch(edge -> edge.pathId().isEmpty() && edge.tracksKeyChanges());
         var independent = new NodeWidth(width.node(), lanes, width.plannedMembers(), null, width.drawn());
         var stage = independent.sized(dag.newVertex(name, independent.metaSupplier(name,
-                ProcessorSupplier.of(() -> new NestSnapshotProcessor(topology, replicas, timeout)))));
+                ProcessorSupplier.of(() -> new NestSnapshotProcessor(topology, replicas, timeout, groupReads, singleOwner)))));
         independent.buffer(stage, new io.tapstate.runtime.engine.VertexBufferBound(
                 Math.multiplyExact(3L, settings.elementsAllowedIn(root.mapName())), 1, true));
         draw(dag, source.getFirst(), stage, 0, fieldKey(root.partitionKey(), root.mapName(), false),
@@ -601,6 +604,7 @@ public final class NestDag {
     private static FunctionEx<Object, Object> fieldKey(List<String> fields, String namespace, boolean skipIncomplete) {
         return item -> {
             if (item instanceof SettledPositions) return SETTLED_POSITIONS_LANE;
+            if (item instanceof NestSnapshotBatch batch) item = batch.first();
             Envelope event = item instanceof Tuple2<?, ?> pair && pair.f1() instanceof NestSnapshotProcessor.Tree
                     ? (Envelope) pair.f0() : (Envelope) item;
             return NestKeys.stateKeyOf(NestKeys.rowOf(event), fields, namespace,

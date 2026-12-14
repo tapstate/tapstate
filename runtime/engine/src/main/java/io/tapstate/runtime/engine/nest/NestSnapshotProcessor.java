@@ -40,6 +40,9 @@ final class NestSnapshotProcessor extends AbstractProcessor implements Staged {
     private final NestTopology topology;
     private final NestBinding.ReplicaLookups replicas;
     private final long deadlineMillis;
+    private final boolean groupReads;
+    private final boolean singleOwner;
+    private NestSnapshotBatch sending;
     private NestBinding.ReplicaSnapshotRows rows;
     private RootMoveAcks.Inbox receipts;
     private FutureTask<Wave> reading;
@@ -52,7 +55,10 @@ final class NestSnapshotProcessor extends AbstractProcessor implements Staged {
     private int released;
     private long started;
 
-    NestSnapshotProcessor(NestTopology topology, NestBinding.ReplicaLookups replicas, long deadlineMillis) {
+    NestSnapshotProcessor(NestTopology topology, NestBinding.ReplicaLookups replicas, long deadlineMillis,
+            boolean groupReads, boolean singleOwner) {
+        this.groupReads = groupReads;
+        this.singleOwner = singleOwner;
         this.topology = topology;
         this.replicas = replicas;
         this.deadlineMillis = deadlineMillis;
@@ -79,7 +85,7 @@ final class NestSnapshotProcessor extends AbstractProcessor implements Staged {
             long size = 0;
             var root = topology.assembler();
             for (var item : inbox) {
-                if (!(item instanceof Envelope row) || row.op() != event.op() || batch.size() == 16) break;
+                if (!(item instanceof Envelope row) || row.op() != event.op() || batch.size() == NestSnapshotBatch.MAX_ROOTS) break;
                 long bytes = PayloadBytes.of(row);
                 if (!batch.isEmpty() && size + bytes > 8L * 1024 * 1024) break;
                 if (!keys.add(NestKeys.stateKeyOf(row.after(), root.partitionKey(), root.mapName(), row.src(), "root identity"))) break;
@@ -228,8 +234,18 @@ final class NestSnapshotProcessor extends AbstractProcessor implements Staged {
         }
         if (!pending.isEmpty()) return false;
         while (released < wave.roots().size()) {
-            if (!tryEmit(0, wave.roots().get(released))) return false;
-            released++;
+            var row = wave.roots().get(released);
+            if (groupReads && rows.writes() != null && row.f0().op() == Op.READ) {
+                // Retry the same object after backpressure. On a partitioned edge every key must
+                // still take its own route. Only the receiving assembler may group those fragments.
+                if (sending == null) sending = NestSnapshotBatch.next(wave.roots(), released, singleOwner);
+                if (!tryEmit(0, sending)) return false;
+                released += sending.roots().size();
+                sending = null;
+            } else {
+                if (!tryEmit(0, row)) return false;
+                released++;
+            }
         }
         for (int i = 0; i < released; i++) staged.removeFirst();
         wave = null;

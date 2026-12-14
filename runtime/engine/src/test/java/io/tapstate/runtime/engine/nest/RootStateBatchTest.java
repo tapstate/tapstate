@@ -388,7 +388,168 @@ class RootStateBatchTest {
     }
 
     @Test
-    void aHotReplicaRootCannotEscapeAnEvidenceStallOrOverflowTheStateQueue() throws Exception {
+    void aPreparedWaveSurvivesATwoSlotQueueWithoutSplittingTheReceipt() throws Exception {
+        var topology = NestTopology.compile("pipeline", "doc", nest("customer", List.of("customer_id"),
+                embed("policy", "customer_id", "customer_id", EmbedAs.ARRAY, "policies", List.of("policy_no"))), tables());
+        var protectedSizes = new ArrayList<Integer>();
+        var rows = preparedReads(topology, protectedSizes);
+        var bindings = new NestBinding.ReplicaLookups() {
+            @Override public NestBinding.ReplicaLookup bind(com.hazelcast.core.HazelcastInstance member,
+                    NestLookup lookup) { throw new AssertionError(); }
+            @Override public NestBinding.ReplicaSnapshotRows bindSnapshot(com.hazelcast.core.HazelcastInstance member,
+                    NestVertex root) { return rows; }
+        };
+        var hz = Hazelcast.newHazelcastInstance(memberConfig());
+        var stage = new NestSnapshotProcessor(topology, bindings, 30_000, true, true);
+        var queue = new TestOutbox(2);
+        var input = new TestInbox();
+        for (int i = 1; i <= 16; i++) input.add(snapshotRoot(i));
+        var out = new TestOutbox(32);
+        var store = new HeapNestStore<RootAssembly>();
+        var assembler = new AssemblerProcessor(topology.assembler(), topology.slots(), store, "doc")
+                .withReplicaSnapshotRows(rows);
+        assembler.init(out, new TestProcessorContext());
+        try {
+            stage.init(queue, new TestProcessorContext().setHazelcastInstance(hz));
+            stage.process(0, input);
+            assertThat(input.isEmpty()).isTrue();
+            long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(10);
+            assertThat(queue.offer(0, "held-1")).isTrue();
+            assertThat(queue.offer(0, "held-2")).isTrue();
+            while (!queue.hasUnfinishedItem() && System.nanoTime() < deadline) {
+                assertThat(stage.complete()).isFalse();
+                Thread.sleep(1);
+            }
+            assertThat(queue.hasUnfinishedItem()).isTrue();
+            var held = new ArrayList<Object>();
+            queue.drainQueueAndReset(0, held, false);
+            assertThat(held).containsExactly("held-1", "held-2");
+            boolean done;
+            do {
+                done = stage.complete();
+                var emitted = new ArrayList<Object>();
+                queue.drainQueueAndReset(0, emitted, false);
+                var arrived = new TestInbox();
+                arrived.queue().addAll(emitted);
+                if (!arrived.isEmpty()) assembler.process(0, arrived);
+                else Thread.sleep(1);
+                assertThat(arrived.isEmpty()).isTrue();
+                assertThat(System.nanoTime()).isLessThan(deadline);
+            } while (!done);
+            assertThat(assembler.complete()).isTrue();
+            assertThat(protectedSizes).containsExactly(16);
+            assertThat(out.queue(0)).extracting(event -> ((Envelope) event).after().get("customer_id"))
+                    .containsExactlyElementsOf(java.util.stream.IntStream.rangeClosed(1, 16).mapToObj(i -> "C" + i).toList());
+        } finally {
+            stage.close();
+            assembler.close();
+            hz.shutdown();
+        }
+    }
+
+    private static NestBinding.ReplicaSnapshotRows preparedReads(NestTopology topology, List<Integer> protectedSizes) {
+        return new NestBinding.ReplicaSnapshotRows() {
+            @Override public List<NestTopology.Branch> branches() { return topology.snapshotBranches(); }
+            @Override public List<String> rowKey(int ordinal) { return List.of("policy_id"); }
+            @Override public Optional<List<NestBinding.SnapshotChild>> read(List<Envelope> roots) {
+                return Optional.of(List.of());
+            }
+            @Override public NestBinding.SnapshotWrites writes() {
+                return documents -> { protectedSizes.add(documents.size()); return () -> {}; };
+            }
+        };
+    }
+
+    @Test
+    void aRoutedWaveFlushesWithoutItsLastRootAndCannotCrossTheNextObservation() throws Exception {
+        var topology = NestTopology.compile("pipeline", "doc", nest("customer", List.of("customer_id"),
+                embed("policy", "customer_id", "customer_id", EmbedAs.ARRAY, "policies", List.of("policy_no"))), tables());
+        var protectedSizes = new ArrayList<Integer>();
+        var rows = preparedReads(topology, protectedSizes);
+        var first = NestSnapshotProcessor.assemble(topology, List.of(snapshotRoot(1), snapshotRoot(2),
+                snapshotRoot(3), snapshotRoot(4)), List.of(), rows).roots();
+        var second = NestSnapshotProcessor.assemble(topology, List.of(snapshotRoot(5), snapshotRoot(6)),
+                List.of(), rows).roots();
+        var clock = new AtomicLong();
+        var processor = new AssemblerProcessor(topology.assembler(), topology.slots(), new HeapNestStore<>(), "doc",
+                ChainAxes.assign(List.of("customer", "policy")), Map.of(0, List.of("customer"), 1, List.of("policy")),
+                ReplayFloor.NONE, NestSettings.defaults(), clock::get, NestSendPolicy.within(50))
+                .withReplicaSnapshotRows(rows);
+        var out = new TestOutbox(8);
+        processor.init(out, new TestProcessorContext());
+        // The other owner receives rows two and four, including the final fragment.
+        accept(processor, NestSnapshotBatch.next(first, 0, false));
+        accept(processor, NestSnapshotBatch.next(first, 2, false));
+        assertThat(out.queue(0)).isEmpty();
+        clock.set(30);
+        assertThat(processor.tryProcess()).isTrue();
+        assertThat(protectedSizes).containsExactly(2);
+        accept(processor, NestSnapshotBatch.next(second, 0, false));
+        var third = NestSnapshotProcessor.assemble(topology, List.of(snapshotRoot(7), snapshotRoot(8)),
+                List.of(), rows).roots();
+        accept(processor, NestSnapshotBatch.next(third, 0, false));
+        assertThat(protectedSizes).containsExactly(2, 1);
+        assertThat(processor.completeEdge(0)).isTrue();
+        assertThat(protectedSizes).containsExactly(2, 1, 1);
+        assertThat(out.queue(0)).extracting(event -> ((Envelope) event).after().get("customer_id"))
+                .containsExactly("C1", "C3", "C5", "C7");
+        processor.close();
+    }
+
+    @Test
+    void theBoundaryWaitsForEveryOutputAndNeverRegistersTheBatchTwice() throws Exception {
+        var topology = NestTopology.compile("pipeline", "doc", nest("customer", List.of("customer_id"),
+                embed("policy", "customer_id", "customer_id", EmbedAs.ARRAY, "policies", List.of("policy_no"))), tables());
+        var sizes = new ArrayList<Integer>();
+        var rows = preparedReads(topology, sizes);
+        var wave = NestSnapshotProcessor.assemble(topology,
+                List.of(snapshotRoot(1), snapshotRoot(2), snapshotRoot(3)), List.of(), rows);
+        var processor = new AssemblerProcessor(topology.assembler(), topology.slots(), new HeapNestStore<>(), "doc")
+                .withReplicaSnapshotRows(rows);
+        var out = new TestOutbox(1);
+        processor.init(out, new TestProcessorContext());
+        var emitted = new ArrayList<Envelope>();
+        accept(processor, NestSnapshotBatch.next(wave.roots(), 0, true));
+        assertThat(processor.completeEdge(0)).isFalse();
+        out.drainQueueAndReset(0, emitted, false);
+        assertThat(processor.completeEdge(0)).isFalse();
+        out.drainQueueAndReset(0, emitted, false);
+        assertThat(processor.completeEdge(0)).isTrue();
+        out.drainQueueAndReset(0, emitted, false);
+        assertThat(emitted).extracting(event -> event.after().get("customer_id")).containsExactly("C1", "C2", "C3");
+        assertThat(sizes).containsExactly(3);
+        processor.close();
+    }
+
+    @Test
+    void aPreparedBatchSplitsOnChildAndReferenceBytesAndKeepsAnOversizedRootWhole() {
+        var topology = NestTopology.compile("pipeline", "doc", nest("customer", List.of("customer_id"),
+                embed("policy", "customer_id", "customer_id", EmbedAs.ARRAY, "policies", List.of("policy_no"))), tables());
+        var rows = preparedReads(topology, new ArrayList<>());
+        var wide = "x".repeat(2 * 1024 * 1024);
+        var child = new NestBinding.SnapshotChild(1, Envelope.read(1, "policy",
+                row("customer_id", "C1", "policy_id", "P1", "policy_no", 1, "wide", wide), null).withOrder(SNAPSHOT));
+        var wave = NestSnapshotProcessor.assemble(topology,
+                List.of(snapshotRoot(1), snapshotRoot(2), snapshotRoot(3), snapshotRoot(4)),
+                List.of(child), rows).roots();
+        wave.get(1).f1().references().put("lookup", Map.of("K", row("value", wide)));
+        wave.get(2).f1().references().put("lookup", Map.of("K", row("value", wide + wide)));
+        for (int i = 0; i < wave.size(); i++) {
+            assertThat(NestSnapshotBatch.next(wave, i, true).roots()).containsExactly(wave.get(i));
+        }
+        assertThat(NestSnapshotBatch.next(wave, 0, false).canAppend(NestSnapshotBatch.next(wave, 1, false))).isFalse();
+    }
+
+    private static void accept(AssemblerProcessor processor, NestSnapshotBatch batch) {
+        var input = new TestInbox();
+        input.add(batch);
+        processor.process(0, input);
+        assertThat(input.isEmpty()).isTrue();
+    }
+
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void aHotReplicaRootCannotEscapeAnEvidenceStallOrOverflowTheStateQueue(boolean batched) throws Exception {
         var topology = NestTopology.compile("pipeline", "doc", nest("customer", List.of("customer_id"),
                 embed("policy", "customer_id", "customer_id", EmbedAs.ARRAY, "policies", List.of("policy_no"))), tables());
         var protecting = new java.util.concurrent.CountDownLatch(1);
@@ -459,7 +620,7 @@ class RootStateBatchTest {
             maxPayload = Math.max(maxPayload, payload);
             expected.add(row("customer_id", "C" + root, "policies", lines));
             var wave = NestSnapshotProcessor.assemble(topology, List.of(snapshotRoot(root)), children, replica);
-            inbox.add(wave.roots().getFirst());
+            inbox.add(batched ? NestSnapshotBatch.next(wave.roots(), 0, true) : wave.roots().getFirst());
         }
         var drained = new java.util.concurrent.FutureTask<>(() -> {
             processor.process(0, inbox);
@@ -678,6 +839,19 @@ class RootStateBatchTest {
                 java.util.function.LongSupplier counts) throws Exception;
     }
 
+    private static Config memberConfig() {
+        var config = new Config();
+        config.setProperty("hazelcast.logging.type", "none");
+        config.setProperty("hazelcast.operation.thread.count", "2");
+        config.setProperty("hazelcast.operation.generic.thread.count", "2");
+        config.getNetworkConfig().setPort(0).setPortAutoIncrement(false);
+        config.getNetworkConfig().getInterfaces().setEnabled(true).addInterface("127.0.0.1");
+        config.getNetworkConfig().getJoin().getAutoDetectionConfig().setEnabled(false);
+        config.getNetworkConfig().getJoin().getMulticastConfig().setEnabled(false);
+        config.getJetConfig().setEnabled(false);
+        return config;
+    }
+
     private static void withBackedStore(BackedStoreTest test) throws Exception {
         var topology = NestTopology.compile("pipeline", "doc", nest("customer", List.of("customer_id"),
                 embed("policy", "customer_id", "customer_id", EmbedAs.ARRAY, "policies",
@@ -692,16 +866,7 @@ class RootStateBatchTest {
         var binding = new OperatorMapBinding(placement, "execution", "e".repeat(64));
         var manifest = new OperatorRunManifest("pipeline", "execution", List.of(binding));
         var cold = new RejectableStore();
-        var config = new Config();
-        config.setProperty("hazelcast.logging.type", "none");
-        config.setProperty("hazelcast.operation.thread.count", "2");
-        config.setProperty("hazelcast.operation.generic.thread.count", "2");
-        config.getNetworkConfig().setPort(0).setPortAutoIncrement(false);
-        config.getNetworkConfig().getInterfaces().setEnabled(true).addInterface("127.0.0.1");
-        config.getNetworkConfig().getJoin().getAutoDetectionConfig().setEnabled(false);
-        config.getNetworkConfig().getJoin().getMulticastConfig().setEnabled(false);
-        config.getJetConfig().setEnabled(false);
-
+        var config = memberConfig();
         try (var registry = OperatorMapBindings.prepare(config, (bound, active) -> cold, true)) {
             var member = Hazelcast.newHazelcastInstance(config);
             try {

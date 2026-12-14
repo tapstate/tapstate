@@ -82,6 +82,9 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
     private final Map<String, NestStore<Map<String, Object>>> referenced;
     private Map<String, NestBinding.ReplicaLookup> replicaLookups = Map.of();
     private NestBinding.ReplicaSnapshotRows replicaSnapshotRows;
+    private NestSnapshotBatch prepared;
+    private NestInbound preparedEdge;
+    private long preparedAt;
     private final Deque<PendingSnapshot> pendingSnapshots = new ArrayDeque<>();
     private record PendingSnapshot(Set<Object> keys, java.util.concurrent.CompletableFuture<Void> saved,
             Runnable publish) {}
@@ -472,6 +475,10 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
     }
 
     private boolean tryProcessRecording() {
+        if (prepared != null) {
+            if (!preparedDue()) return true;
+            if (!flushPrepared()) return false;
+        }
         if (!pendingSnapshots.isEmpty() && pendingSnapshots.peekFirst().saved().isDone()) drainSnapshotWrites();
         if (rootBatch != null && rootBatch.pending() && !rootBatch.due()) return true;
         if (!flush()) {
@@ -764,6 +771,8 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
             return;
         }
         NestInbound edge = vertex.inbound().get(ordinal);
+        if (prepared != null && (preparedEdge != edge || preparedDue() || !(inbox.peek() instanceof NestSnapshotBatch))
+                && !flushPrepared()) return;
         if (!pendingSnapshots.isEmpty() && (ordinal != 0 || !containsOnlyReads(inbox))) drainSnapshotWrites();
         Map<Object, Touched> touched = new LinkedHashMap<>();
         boolean snapshotWaves = canUseSnapshotWaves(edge);
@@ -777,15 +786,38 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
         Map<String, Map<Object, Map<String, Object>>> leafReferences = null;
         try {
             for (Object item; (item = inbox.peek()) != null; ) {
+                if (item instanceof NestSnapshotBatch batch) {
+                    if (!touched.isEmpty()) {
+                        settle(touched);
+                        touched.clear();
+                        if (!flush()) return;
+                    }
+                    if (prepared != null && (preparedDue() || !prepared.canAppend(batch)) && !flushPrepared()) return;
+                    if (prepared == null) {
+                        prepared = batch;
+                        preparedEdge = edge;
+                        preparedAt = clock.millis();
+                    } else {
+                        prepared.append(batch);
+                    }
+                    inbox.remove();
+                    if (!prepared.more() && !flushPrepared()) return;
+                    continue;
+                }
+                if (prepared != null && !flushPrepared()) return;
                 if (item instanceof Tuple2<?, ?> pair && pair.f1() instanceof NestSnapshotProcessor.Tree) {
                     if (!touched.isEmpty()) {
                         settle(touched);
                         touched.clear();
                         if (!flush()) return;
                     }
-                    processPrepared(edge, inbox, (Envelope) pair.f0());
+                    int consumed = processPrepared(edge, inbox, (Envelope) pair.f0());
+                    while (consumed-- > 0) inbox.remove();
                     if (!flush()) return;
                     continue;
+                }
+                if (!pendingSnapshots.isEmpty() && !(item instanceof Envelope read && read.op() == Op.READ)) {
+                    drainSnapshotWrites();
                 }
                 // A replica drain needs all of its new images before selecting missing siblings.
                 Object leafRoot = replicaSnapshotRows == null ? independentLeafRoot(edge, item) : null;
@@ -1033,6 +1065,7 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
     /** Only a pure snapshot drain may group ordinary child settlements; append retains every version. */
     private boolean containsOnlyReads(Inbox inbox) {
         for (Object item : inbox) {
+            if (item instanceof NestSnapshotBatch) continue;
             if (!(item instanceof Envelope row) || row.op() != io.tapstate.core.event.Op.READ) return false;
         }
         return true;
@@ -1311,7 +1344,30 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
         return rows;
     }
 
-    private void processPrepared(NestInbound edge, Inbox inbox, Envelope first) {
+    // A partition owner may never receive the last row of a wave. Always release its
+    // partial batch at the deadline, a change of observation or any input boundary.
+    private boolean preparedDue() {
+        return clock.millis() - preparedAt >= RootStateBatch.WAIT_MILLIS;
+    }
+
+    private boolean flushPrepared() {
+        if (prepared != null) {
+            var batch = prepared;
+            prepared = null;
+            int count = processPrepared(preparedEdge, batch.roots(), batch.first());
+            if (count != batch.roots().size()) throw RootMoveAcks.unconfirmed(vertex);
+        }
+        return flush();
+    }
+
+    private boolean finishPreparedInput() {
+        if (prepared == null && pendingSnapshots.isEmpty() && rootBatch == null) return true;
+        if (!flushPrepared()) return false;
+        drainSnapshotWrites();
+        return true;
+    }
+
+    private int processPrepared(NestInbound edge, Iterable<?> inbox, Envelope first) {
         var wave = new LinkedHashMap<Object, Touched>();
         var resolved = new LinkedHashMap<String, Map<Object, Map<String, Object>>>();
         int consumed = 0;
@@ -1344,7 +1400,7 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
         } else {
             settle(wave);
         }
-        while (consumed-- > 0) inbox.remove();
+        return consumed;
     }
 
     /** Apply each child in cursor order and settle its complete root as one state replacement. */
@@ -1476,7 +1532,8 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
      */
     @Override
     public boolean tryProcessWatermark(int ordinal, Watermark watermark) {
-        if ((rootBatch != null || batchDeepSnapshots) && !flush()) return false;
+        if ((prepared != null || rootBatch != null || batchDeepSnapshots || !pendingSnapshots.isEmpty())
+                && !flushPrepared()) return false;
         drainSnapshotWrites();
         observeLookupSnapshots(ordinal, watermark);
         if (!settleSnapshotWaiters()) {
@@ -1638,17 +1695,17 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
      */
     @Override
     public boolean tryProcessWatermark(Watermark watermark) {
-        return rootBatch == null || flush();
+        return finishPreparedInput();
     }
 
     @Override
     public boolean saveToSnapshot() {
-        return rootBatch == null || flush();
+        return finishPreparedInput();
     }
 
     @Override
     public boolean completeEdge(int ordinal) {
-        return rootBatch == null || flush();
+        return finishPreparedInput();
     }
 
     private void handle(NestInbound edge, Object item, Map<Object, Touched> touched) {
@@ -2477,7 +2534,7 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
     /** Bounded replacement writes for independent roots ready to be saved together. */
     private final class RootWrites {
         private NestBinding.SnapshotWrites replicaReceipts;
-        private static final int KEYS = 16;
+        private static final int KEYS = NestSnapshotBatch.MAX_ROOTS;
         private static final long BYTES = 8L * 1024 * 1024;
         private final Map<Object, Touched> pending = new LinkedHashMap<>();
         private final boolean referenceOnly = referenceOnlyRootShape();
@@ -2699,6 +2756,7 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
      */
     @Override
     public boolean complete() {
+        if (prepared != null && !flushPrepared()) return false;
         drainSnapshotWrites();
         if (!flush()) {
             return false;
